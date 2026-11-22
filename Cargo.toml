@@ -59,7 +59,7 @@ nom = "8"
 caldata = "0.18.0"
 
 # Time
-jiff = { version = "0.2", features = ["serde"] }
+jiff = { version = "1.0.2", features = ["serde"] }
 
 # Bytes
 bytes = "1"

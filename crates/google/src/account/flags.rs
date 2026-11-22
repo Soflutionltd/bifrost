@@ -848,7 +848,7 @@ mod tests {
     #[test]
     fn unread_label_removes_seen_flag() {
         let canonical = canonical_flags(&[LABEL_UNREAD.to_string()], &[]);
-        assert!(!canonical.flags.contains(&FLAG_SEEN.to_string()));
+        assert!(!canonical.flags.iter().any(|f| f == FLAG_SEEN));
     }
 
     #[test]
@@ -1025,7 +1025,7 @@ mod tests {
     fn set_removes_user_labels_the_new_set_omits() {
         let patch = translate_flag_op(&FlagOp::Set(set(&[FLAG_SEEN])), &work_label());
         assert!(
-            patch.remove_label_ids.contains(&"Label_1".to_string()),
+            patch.remove_label_ids.iter().any(|l| l == "Label_1"),
             "an exact-set operation removes omitted known user labels",
         );
         assert_eq!(
@@ -1057,7 +1057,8 @@ mod tests {
         assert!(
             canonical
                 .flags
-                .contains(&"$gmail-label:CATEGORY_PROMOTIONS:CATEGORY_PROMOTIONS".to_string())
+                .iter()
+                .any(|f| f == "$gmail-label:CATEGORY_PROMOTIONS:CATEGORY_PROMOTIONS")
         );
 
         let patch = translate_flag_op(&FlagOp::Add(canonical.flags.into_iter().collect()), &labels);
@@ -1126,7 +1127,8 @@ mod tests {
         assert!(
             !omitted
                 .remove_label_ids
-                .contains(&"CATEGORY_SOCIAL".to_string())
+                .iter()
+                .any(|l| l == "CATEGORY_SOCIAL")
         );
         assert!(omitted.unsupported_flags.is_empty());
 
@@ -1137,7 +1139,7 @@ mod tests {
             ])),
             &labels,
         );
-        assert!(!named.add_label_ids.contains(&"CATEGORY_SOCIAL".to_string()));
+        assert!(!named.add_label_ids.iter().any(|l| l == "CATEGORY_SOCIAL"));
         assert!(named.unsupported_flags.is_empty());
     }
 
@@ -1170,8 +1172,8 @@ mod tests {
             &FlagOp::Set(set(&[FLAG_SEEN, "$gmail-label:Label_1:OldName"])),
             &work_label(),
         );
-        assert!(patch.add_label_ids.contains(&"Label_1".to_string()));
-        assert!(!patch.remove_label_ids.contains(&"Label_1".to_string()));
+        assert!(patch.add_label_ids.iter().any(|l| l == "Label_1"));
+        assert!(!patch.remove_label_ids.iter().any(|l| l == "Label_1"));
         assert!(patch.unsupported_flags.is_empty());
     }
 
@@ -1285,18 +1287,19 @@ mod tests {
         assert!(
             canonical
                 .flags
-                .contains(&"$gmail-label:Label_9:Label_9".to_string())
+                .iter()
+                .any(|f| f == "$gmail-label:Label_9:Label_9")
         );
     }
 
     #[test]
     fn system_label_projection_is_case_insensitive() {
         let upper = canonical_flags(&[LABEL_UNREAD.to_string()], &[]);
-        assert!(!upper.flags.contains(&FLAG_SEEN.to_string()));
+        assert!(!upper.flags.iter().any(|f| f == FLAG_SEEN));
 
         let lower = canonical_flags(&["unread".to_string()], &[]);
         assert!(
-            !lower.flags.contains(&FLAG_SEEN.to_string()),
+            !lower.flags.iter().any(|f| f == FLAG_SEEN),
             "a lowercased UNREAD still projects as unread",
         );
         assert!(

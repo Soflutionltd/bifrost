@@ -93,11 +93,12 @@ pub(super) fn graph_iso8601_utc(
 /// Parse a Graph date-time (offset or zoneless UTC) into an instant.
 pub(super) fn parse_graph_datetime(value: &str) -> Option<SystemTime> {
     if let Ok(ts) = value.parse::<Timestamp>() {
-        return Some(ts.into());
+        return SystemTime::try_from(ts).ok();
     }
     // Graph also emits zoneless date-times; those are UTC by contract.
     let naive = civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S%.f", value).ok()?;
-    Offset::UTC.to_timestamp(naive).ok().map(SystemTime::from)
+    let ts = Offset::UTC.to_timestamp(naive).ok()?;
+    SystemTime::try_from(ts).ok()
 }
 
 /// A `SystemTime` as the UTC wall clock it names. An instant outside the

@@ -1803,7 +1803,6 @@ mod tests {
     /// EWS client, and that is the client's own invariant: `Internal`, where
     /// every EWS lane used to mint a `Network(Unsent)` error the engine
     /// retried forever on the mistaken belief that a reopen was coming.
-
     #[test]
     fn an_unattached_account_has_no_ews_client_and_says_why() {
         use super::super::{GraphAccount, PushMode};
@@ -2357,7 +2356,7 @@ mod tests {
                 assert!(!changes.iter().any(|c| matches!(
                     c, Change::ObjectChange(o) if o.id == emitted_id("known")
                 )));
-                assert!(cursor.live_ids.contains(&"fresh".to_string()));
+                assert!(cursor.live_ids.iter().any(|id| id == "fresh"));
                 *cursor
             }
             PollOutcome::Retry => panic!("complete poll must Apply"),
@@ -2387,7 +2386,7 @@ mod tests {
                 warnings, cursor, ..
             } => {
                 assert_eq!(warnings.len(), 1, "a scan-only unhandled class warns once");
-                assert!(cursor.warned_classes.contains(&"Task".to_string()));
+                assert!(cursor.warned_classes.iter().any(|class| class == "Task"));
                 *cursor
             }
             PollOutcome::Retry => panic!("complete poll must Apply"),
@@ -2443,7 +2442,7 @@ mod tests {
         let (_c1, _w1, cursor1) =
             unbox_apply(reduce_public_folder_poll(pf, &poll1, None, 2_000_050));
         assert!(
-            cursor1.live_ids.contains(&"fresh".to_string()),
+            cursor1.live_ids.iter().any(|id| id == "fresh"),
             "fresh must be folded into the persisted baseline"
         );
 
@@ -2461,7 +2460,7 @@ mod tests {
             1,
             "exactly one Destroyed for the vanished persisted id"
         );
-        assert!(!cursor2.live_ids.contains(&"fresh".to_string()));
+        assert!(!cursor2.live_ids.iter().any(|id| id == "fresh"));
     }
 
     /// A bare account, enough to exercise the item-class cache. The scripted
@@ -2677,7 +2676,7 @@ mod tests {
             0,
             "no false Destroyed"
         );
-        assert!(cursor1.live_ids.contains(&"fresh".to_string()));
+        assert!(cursor1.live_ids.iter().any(|id| id == "fresh"));
     }
 
     #[test]
@@ -2824,7 +2823,7 @@ mod tests {
             1,
             "the scan-only timestamped arrival emits, not absorbed"
         );
-        assert!(cursor1.live_ids.contains(&"T".to_string()));
+        assert!(cursor1.live_ids.iter().any(|id| id == "T"));
         assert!(
             cursor1.watermark.is_none(),
             "the scan does not advance the watermark"

@@ -84,9 +84,9 @@ pub(crate) fn next_pacific_midnight(now: SystemTime) -> SystemTime {
     let tomorrow = zoned.date().checked_add(1.day()).expect("next civil date");
     let midnight = tomorrow
         .at(0, 0, 0, 0)
-        .to_zoned(zoned.time_zone().clone())
+        .to_zoned_datetime(zoned.time_zone().clone())
         .expect("Pacific midnight exists");
-    SystemTime::from(midnight.timestamp())
+    SystemTime::try_from(midnight.timestamp()).expect("Pacific midnight representable")
 }
 
 #[cfg(test)]
@@ -108,12 +108,12 @@ mod tests {
     use std::sync::Arc;
 
     fn wall() -> SystemTime {
-        SystemTime::from("2026-10-19T12:00:00Z".parse::<Timestamp>().unwrap())
+        SystemTime::try_from("2026-10-19T12:00:00Z".parse::<Timestamp>().unwrap()).unwrap()
     }
 
     fn check_midnight(start: &str, end: &str, hours: u64) {
-        let start = SystemTime::from(start.parse::<Timestamp>().unwrap());
-        let end = SystemTime::from(end.parse::<Timestamp>().unwrap());
+        let start = SystemTime::try_from(start.parse::<Timestamp>().unwrap()).unwrap();
+        let end = SystemTime::try_from(end.parse::<Timestamp>().unwrap()).unwrap();
         assert_eq!(next_pacific_midnight(start), end);
         assert_eq!(
             end.duration_since(start).unwrap(),
@@ -243,7 +243,8 @@ mod tests {
                 .unwrap(),
             GmailErrorContext::inventory(),
         );
-        let midnight = SystemTime::from("2026-10-20T07:00:00Z".parse::<Timestamp>().unwrap());
+        let midnight =
+            SystemTime::try_from("2026-10-20T07:00:00Z".parse::<Timestamp>().unwrap()).unwrap();
         assert!(
             matches!(error.chain().outermost(), Cause::Server(ServerCause::QuotaExhausted { throttle: _,  retry_hint: Some(RetryHint::At(at)) }) if *at == midnight)
         );

@@ -2198,7 +2198,7 @@ mod tests {
         let patch = move_patch(&label("Label_42"), Some(&label("Label_42"))).expect("label scope");
         assert_eq!(patch.add_label_ids, vec!["Label_42".to_string()]);
         assert!(
-            !patch.remove_label_ids.contains(&"Label_42".to_string()),
+            !patch.remove_label_ids.iter().any(|l| l == "Label_42"),
             "one request must not both add and remove the same label"
         );
     }

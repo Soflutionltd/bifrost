@@ -306,14 +306,14 @@ fn render_headers(msg: &ComposedMessage<'_>) -> Result<Vec<String>, AccountError
 /// `Request(Malformed)` when the year falls outside `1900..=9999`: RFC 5322
 /// requires a year of at least 1900 and four digits.
 pub fn format_rfc5322_date(date: jiff::Timestamp) -> Result<String, AccountError> {
-    let zoned = date.to_zoned(jiff::tz::TimeZone::UTC);
+    let zoned = date.to_zoned_datetime(jiff::tz::TimeZone::UTC);
     if !(1900..=9999).contains(&zoned.year()) {
         return Err(malformed(
             "Date year outside the RFC 5322 range 1900..=9999",
         ));
     }
     jiff::fmt::rfc2822::DateTimePrinter::new()
-        .zoned_to_string(&zoned)
+        .zoned_datetime_to_string(&zoned)
         .map_err(|_| malformed("Date not representable as RFC 5322 date-time"))
 }
 

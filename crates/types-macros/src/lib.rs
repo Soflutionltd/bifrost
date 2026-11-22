@@ -184,12 +184,16 @@ fn forward(
             ));
         }
     };
-    let by_arc = receiver.reference.is_none();
-    let receiver_tokens = if by_arc {
-        let ty = &receiver.ty;
-        quote!(self: #ty)
-    } else {
-        quote!(&self)
+    let (by_arc, receiver_tokens) = match &receiver.kind {
+        syn::ReceiverKind::Reference(..) => (false, quote!(&self)),
+        syn::ReceiverKind::Typed(_, ty) => (true, quote!(self: #ty)),
+        syn::ReceiverKind::Value => (true, quote!(self: Self)),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                receiver,
+                "unsupported Account method receiver",
+            ));
+        }
     };
 
     let mut params = Vec::new();

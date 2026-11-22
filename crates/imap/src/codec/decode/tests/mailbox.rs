@@ -297,7 +297,7 @@ fn lsub_preserves_childinfo() {
         if let UntaggedResponse::Lsub(info) = *u {
             assert_eq!(info.name.as_str(), "Parent");
             assert!(
-                info.child_info.contains(&"SUBSCRIBED".to_string()),
+                info.child_info.iter().any(|c| c == "SUBSCRIBED"),
                 "LSUB must parse CHILDINFO extended data like LIST \
                      (RFC 3501 Section 7.2.3, RFC 5258 Section 4)"
             );

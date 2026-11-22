@@ -131,7 +131,10 @@ fn ticks(time: &EventTime, op: AccountOperation) -> Result<i64, AccountError> {
         None => {
             let local = time.local_datetime().ok_or_else(invalid)?;
             let zone = resolve_time_zone(time.timezone().unwrap_or("UTC")).ok_or_else(invalid)?;
-            local.to_zoned(zone).map_err(|_| invalid())?.timestamp()
+            local
+                .to_zoned_datetime(zone)
+                .map_err(|_| invalid())?
+                .timestamp()
         }
     };
     let nanos = instant.as_nanosecond();
@@ -663,7 +666,7 @@ fn project(folder: &str, node: &Node) -> Result<CalendarEvent, ews::EwsError> {
                     .as_deref()
                     .and_then(resolve_time_zone)
                     .ok_or_else(|| malformed("all-day calendar timezone cannot be resolved"))?;
-                value = instant.to_zoned(zone).date().to_string();
+                value = instant.to_zoned_datetime(zone).date().to_string();
             } else {
                 value = value
                     .parse::<civil::DateTime>()

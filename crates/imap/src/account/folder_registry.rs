@@ -1196,13 +1196,6 @@ mod tests {
     // The merge walks both range lists in order, so the edges worth pinning
     // are the ones where one side runs out before the other.
 
-    /// `subtract_ranges` is hand-rolled range algebra whose whole point is to
-    /// never expand an unchanged span, so a handful of examples cannot pin it:
-    /// the interesting failures are partial overlaps, adjacency, and cover
-    /// ranges that straddle a source-range boundary and must stay available to
-    /// the next source range. Diff every pair against the obvious
-    /// expand-and-compare answer over deterministic pseudo-random membership.
-
     // The cache is opportunistic, so the bound must hold without an
     // access-order structure: a full-mailbox inventory sweep leaves the
     // highest UIDs cached and nothing unbounded behind it.
