@@ -37,18 +37,25 @@ not verified against the code. Verification happens when an item is worked.
 Items that leak something or report success for something that did not
 happen, plus one surface gap that matters if the consumer relies on it.
 
-- **`AccountFactory` has no permanent-removal notification.** JMAP's
-  per-factory method refusal history (which keeps a server that refuses an
-  advertised method from looping account restarts) is pruned only through
-  `forget_account`, which a caller retaining the factory must invoke on
-  detach; clearing it on an ordinary account drop would reopen the restart
-  loop. Whether the shared factory trait gains a removal hook is an API
-  decision.
-  **Recommendation (owner-agreed, not a ruling):** add
-  `AccountFactory::forget_account(&self, id: &AccountId)` with a default no-op,
-  and a `SyncEngine` permanent-removal door beside `detach` that detaches and
-  then calls it. Plain `detach` and reattach keep the history: removing an
-  account forgets it, a reconnect keeps what was learned.
+- **`detach_with_teardown` resolves the account id twice.**
+  `crates/sync/src/engine/mod.rs`. It runs `unsubscribe_push(id)` and then
+  `detach(id)` as two separate lookups. A plain `detach` racing it can retire
+  slot S while `unsubscribe_push` is parked on S's reopen lock or a provider
+  delete, and a same-id `attach` can then install S2, which the trailing
+  `detach` removes: teardown hit one attachment, detach another. Even without a
+  successor, `unsubscribe_push` releases the reopen lock before `detach` claims
+  the slot, so a `subscribe_push` or recovery can install coverage in between.
+  The fix is one slot-owned transition: claim the slot first, seal
+  subscription admission, then settle push against the claimed slot before
+  closing its handle. Found while designing `remove_account`, which
+  deliberately does not compose `unsubscribe_push` for this reason.
+- **A panic in the detach teardown task strands the id's lifecycle
+  reservation.** `crates/sync/src/engine/mod.rs`, `detach_as`. The owned task
+  releases `lifecycle_inflight` only after `DetachingAccount::run` returns, so
+  a panic inside it (a provider `close` that panics, a poisoned lock
+  `expect`) leaves the id reserved for the engine's lifetime: every later
+  `attach` of that id fails. The factory forget hook is already caught; the
+  release itself is not unwind-safe.
 
 ## 2. Blocked on a live probe
 

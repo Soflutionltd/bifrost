@@ -68,6 +68,16 @@ the session. `Err(_)` from `open` therefore means the PRIMARY surface
 is unavailable. Like `Page`, `OpenedAccount` is deliberately not
 `#[non_exhaustive]`: every factory constructs it, so a future lane
 breaks every constructor.
+`AccountFactory::forget_account(&account_id)` releases state a factory
+retains for an id across opens (JMAP's method refusal history). It
+defaults to a no-op and is called only on permanent removal
+(`SyncEngine::remove_account`), never on detach or reopen: a user who
+reconnects expects the client to keep what it learned about the server,
+and a user who deletes the account expects none of it to survive. A
+direct caller must ensure no `open` of that id is outstanding or can
+start. Graph and IMAP keep the no-op: Graph's webhook rows are released
+by its close path, and a row erased after a failed delete would lose the
+server id the next open uses to clean up.
 `Account::close()` is idempotent local teardown. It closes protocol
 connections and workers. It does not delete durable server-side push
 subscriptions unless the provider documents that it does (Graph deletes its

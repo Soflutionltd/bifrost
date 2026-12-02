@@ -2550,6 +2550,22 @@ and the teardown error is returned unless the detach itself failed. Pinned by
 `detach_drops_push_records_so_a_reattach_cannot_reuse_dead_handles`, which
 pins that plain `detach` still does not tear down.
 
+Permanent removal has a third door: `SyncEngine::remove_account` detaches
+and then calls the slot factory's `AccountFactory::forget_account`, so state a
+factory keeps across opens (JMAP's method refusal history) does not survive
+into a later account under the same id, while plain `detach` and `reattach`
+keep it. It does not tear push down; call `unsubscribe_push` first. The forget
+runs inside the owned teardown task, holding the reopen lock the close phase
+took and before the lifecycle reservation is released, so neither a stale
+reattach still inside `factory.open` nor a same-id attach can see or
+repopulate the forgotten state, and dropping the caller's future cannot lose
+it. If a reopen still holds the lock after a further `detach_timeout`, the
+call answers with the detach result and the forget runs when the lock yields,
+the id staying reserved until then. A panicking hook is reported as an error
+rather than stranding the reservation. `AccountNotAttached` forgets nothing.
+Pinned by `detach_keeps_factory_state_and_removal_forgets_it_once` and
+`removal_forgets_only_after_a_held_reopen_lock_yields`.
+
 Two races with detach DO tear down, because what they would otherwise leave is
 a live subscription no handle anywhere names (ruled 2026-10-04):
 

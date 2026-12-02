@@ -317,6 +317,24 @@ fn scope_local_establish_failure(error: &AccountError) -> bool {
 /// Owns teardown independently of the caller's future. Users cancelling a
 /// detach still expect the account to stop, and a later attach must not race
 /// the old incarnation's writer, close or registry cleanup.
+/// Whether a detach also removes the account for good, and so tells its
+/// factory to forget what it retains for the id.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Departure {
+    Detach,
+    Remove,
+}
+
+/// Run a factory's forget hook. A panicking hook is reported as an error
+/// rather than taking the teardown task down, which would strand the id's
+/// lifecycle reservation.
+fn forget(factory: &dyn AccountFactory, account_id: &AccountId) -> Result<(), Error> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        factory.forget_account(account_id);
+    }))
+    .map_err(|_| Error::Other("account factory forget_account panicked".to_owned()))
+}
+
 struct DetachingAccount {
     slot: Arc<AccountSlot>,
     teardown_writer: Option<WriterHandle>,
@@ -352,7 +370,10 @@ impl DetachingAccount {
         slot.coverage.wake_capacity();
     }
 
-    async fn run(self, account_id: &AccountId) -> Result<(), Error> {
+    /// Returns the reopen guard the close phase took, or `None` when a
+    /// reattach held it past the budget. `remove_account` keeps the guard
+    /// through its factory forget, so no reopen can slip between the two.
+    async fn run(self, account_id: &AccountId) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let slot = &self.slot;
         let teardown_writer = self.teardown_writer;
 
@@ -511,7 +532,7 @@ impl DetachingAccount {
         // detach. On expiry the close proceeds without the lock - the race is
         // open again, but only for a reattach that already overran a full
         // timeout - and the log says so.
-        let _reopen_guard =
+        let reopen_guard =
             match tokio::time::timeout(self.timeout, Arc::clone(&slot.reopen_lock).lock_owned())
                 .await
             {
@@ -614,7 +635,7 @@ impl DetachingAccount {
                 .expect("registration lock poisoned")
                 .take(),
         );
-        Ok(())
+        reopen_guard
     }
 }
 
@@ -989,6 +1010,41 @@ impl SyncEngine {
     /// that wants events to queue while it is down is a legitimate
     /// pattern that unconditional teardown would break silently.
     pub async fn detach(&self, account_id: &AccountId) -> Result<(), Error> {
+        self.detach_as(account_id, Departure::Detach).await
+    }
+
+    /// Remove an account for good: detach it, then tell its factory to
+    /// release what it retains for the id across opens
+    /// ([`AccountFactory::forget_account`]; JMAP's refusal history is the
+    /// case that motivated it).
+    ///
+    /// This is the door for a user deleting the account. Plain [`Self::detach`]
+    /// and [`Self::reattach`] keep that state on purpose, because a user who
+    /// reconnects expects the client to remember what it learned about the
+    /// server, and a user who removes the account expects nothing of it to
+    /// survive into a later account under the same id.
+    ///
+    /// Like `detach`, this leaves server-side push subscriptions alone; call
+    /// [`Self::unsubscribe_push`] first to delete them.
+    ///
+    /// The forget runs inside the owned teardown task, before the id's
+    /// lifecycle reservation is released, holding the reopen lock the close
+    /// phase took, so neither a stale reattach nor a same-id attach can see
+    /// the old state, and dropping this future cannot lose it. Ordinarily it
+    /// completes before this returns. Only when a reattach still holds the
+    /// reopen lock after a further `detach_timeout` does this return the
+    /// detach result early: the forget then runs when that reopen yields,
+    /// with the id still reserved (a same-id attach is refused as for an
+    /// in-flight detach), and only if the runtime is alive by then.
+    ///
+    /// `AccountNotAttached` forgets nothing, because the engine no longer
+    /// holds a factory for the id. After a plain detach or a failed attach,
+    /// call `forget_account` on the factory the consumer retains.
+    pub async fn remove_account(&self, account_id: &AccountId) -> Result<(), Error> {
+        self.detach_as(account_id, Departure::Remove).await
+    }
+
+    async fn detach_as(&self, account_id: &AccountId, departure: Departure) -> Result<(), Error> {
         // Claim the lifecycle guard and remove the slot under the same
         // lock, so an `attach` cannot slip into the teardown window
         // below and have its brand-new registrations unregistered by
@@ -1009,23 +1065,71 @@ impl SyncEngine {
         };
         // No await between claiming the reservation and spawning its owner:
         // even a caller dropped before the task's first poll cannot strand it.
+        let timeout = self.config.detach_timeout;
+        let factory = Arc::clone(&slot.factory);
+        let reopen_lock = Arc::clone(&slot.reopen_lock);
         let teardown = DetachingAccount {
             teardown_writer: slot.take_writer(),
             slot,
-            timeout: self.config.detach_timeout,
+            timeout,
         };
         teardown.begin();
         let lifecycle = Arc::clone(&self.lifecycle_inflight);
         let account_id = account_id.clone();
-        // Dropping this join handle only detaches the task. The reservation is
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        // Dropping the answer only detaches the task. The reservation is
         // released after ALL teardown, including when this final wait is cancelled.
+        // The task owns only the factory and the reopen lock past `run`, so a
+        // deferred forget does not pin the retired slot.
         tokio::spawn(async move {
-            let result = teardown.run(&account_id).await;
+            let guard = teardown.run(&account_id).await;
+            if departure == Departure::Remove {
+                let guard = match guard {
+                    Some(guard) => Some(guard),
+                    // The close phase timed out on the lock. Give it one more
+                    // budget; beyond that, answer the caller now and keep the
+                    // reservation until the reopen lets go.
+                    None => tokio::time::timeout(timeout, Arc::clone(&reopen_lock).lock_owned())
+                        .await
+                        .ok(),
+                };
+                let guard = match guard {
+                    Some(guard) => guard,
+                    None => {
+                        tracing::warn!(
+                            target: "bifrost.sync.reopen",
+                            account = ?account_id,
+                            "account removed but a reopen still holds its lock; the factory \
+                             forgets the account, and the id becomes reusable, once it yields"
+                        );
+                        let _ = reply.send(Ok(()));
+                        let guard = reopen_lock.lock_owned().await;
+                        if let Err(error) = forget(&*factory, &account_id) {
+                            tracing::warn!(
+                                target: "bifrost.sync.changes",
+                                account = ?account_id,
+                                error = %error,
+                                "deferred factory forget failed"
+                            );
+                        }
+                        drop(guard);
+                        lifecycle.lock().await.remove(&account_id);
+                        return;
+                    }
+                };
+                let result = forget(&*factory, &account_id);
+                drop(guard);
+                lifecycle.lock().await.remove(&account_id);
+                let _ = reply.send(result);
+                return;
+            }
+            drop(guard);
             lifecycle.lock().await.remove(&account_id);
-            result
-        })
-        .await
-        .map_err(|error| Error::Other(format!("detach task failed: {error}")))?
+            let _ = reply.send(Ok(()));
+        });
+        answer
+            .await
+            .map_err(|_| Error::Other("detach task failed before answering".to_owned()))?
     }
 
     /// Tear down the account's server-side push subscriptions, then detach

@@ -96,23 +96,6 @@ impl std::fmt::Debug for JmapCredentials {
 }
 
 impl JmapAccountFactory {
-    /// Forget refusal history when permanently removing an engine account.
-    /// Do not call during restart: unchanged rediscovery must still converge.
-    pub fn forget_account(&self, account_id: &AccountId) {
-        if let Some(history) = self
-            .config
-            .method_refusals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(account_id)
-        {
-            history
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-        }
-    }
-
     pub fn new(url: impl Into<String>, credentials: JmapCredentials) -> Self {
         Self {
             config: JmapAccountFactoryBuilder::new(url, credentials),
@@ -218,6 +201,25 @@ impl JmapAccountFactoryBuilder {
 }
 
 impl AccountFactory for JmapAccountFactory {
+    /// Forget refusal history when permanently removing an engine account,
+    /// across every clone of this factory and every client already handed
+    /// the history. Never called on restart or reattach: unchanged
+    /// rediscovery must still converge on what the server refused.
+    fn forget_account(&self, account_id: &AccountId) {
+        if let Some(history) = self
+            .config
+            .method_refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(account_id)
+        {
+            history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+    }
+
     fn open(&self, account_id: AccountId) -> AccountFuture<Result<OpenedAccount, AccountError>> {
         let config = self.config.clone();
         Box::pin(async move {

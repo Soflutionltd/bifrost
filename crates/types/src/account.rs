@@ -1546,6 +1546,26 @@ pub trait AccountFactory: Send + Sync + 'static {
     /// out of the handle's surface, and the omission is recorded on
     /// [`OpenedAccount::skipped_scopes`] with its classified error.
     fn open(&self, account_id: AccountId) -> AccountFuture<Result<OpenedAccount, AccountError>>;
+
+    /// Release state this factory retains for `account_id` across opens,
+    /// because the account is being removed for good.
+    ///
+    /// Factories may keep per-account knowledge that outlives any one opened
+    /// handle (JMAP remembers methods a server refused despite advertising
+    /// them, so restarts converge instead of looping). Detach and reopen keep
+    /// that knowledge: a reconnecting user keeps what was learned. Removal is
+    /// the one point at which it is dropped, and `SyncEngine::remove_account`
+    /// calls this after the account's teardown, once no reopen of it is in
+    /// flight. A consumer calling it directly (after a plain detach, or for
+    /// an account whose attach failed) must likewise ensure no `open` of the
+    /// same id is outstanding or can start; a detach returning is not that
+    /// signal, since a reopen that overran its budget may still be running.
+    ///
+    /// Must be idempotent, synchronous and cheap. The default does nothing,
+    /// which is right for a factory that retains no per-account state.
+    fn forget_account(&self, account_id: &AccountId) {
+        let _ = account_id;
+    }
 }
 
 /// The result of a successful [`AccountFactory::open`].

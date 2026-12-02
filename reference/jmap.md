@@ -2262,11 +2262,12 @@ including implicit responses. Rediscovery compares session capability URI sets
 and each native account's capability URI set; a changed advertisement clears
 history, while unchanged rediscovery preserves the terminal-refusal guard.
 State tokens and capability configuration values alone do not reset history.
-Permanent account removal calls `JmapAccountFactory::forget_account`, which
-prunes the engine account's map entry across factory clones. Ordinary handle
-drop during restart preserves history. Dropping the last factory owner releases
-its map. `AccountFactory` exposes no permanent-removal notification, so consumers
-retaining a factory after detach must explicitly call `forget_account`.
+Permanent account removal (`SyncEngine::remove_account`) calls the factory's
+`AccountFactory::forget_account`, which prunes the engine account's map entry
+across factory clones and clears the history already handed to live clients.
+Ordinary handle drop during restart, plain `detach` and `reattach` preserve
+history. Dropping the last factory owner releases its map. A consumer removing
+an account it already detached calls `forget_account` on the factory itself.
 An enterprise Outlook user expects one reconnect attempt followed by a clear
 unsupported result rather than repeated reconnects. Other method doors retain
 their own discovery attempt. Implicit responses use the same history as explicit

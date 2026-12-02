@@ -278,6 +278,117 @@ mod tests {
     use crate::scheduler::WorkKind;
     use crate::test_common::{StubAccount, StubFactory};
 
+    /// A factory recording its forget calls, so the tests can pin when (and
+    /// whether) the engine reaches the hook.
+    struct ForgetRecorder {
+        inner: StubFactory,
+        forgotten: std::sync::Mutex<Vec<AccountId>>,
+    }
+
+    impl AccountFactory for ForgetRecorder {
+        fn open(
+            &self,
+            account_id: AccountId,
+        ) -> bifrost_types::AccountFuture<
+            Result<bifrost_types::OpenedAccount, bifrost_types::AccountError>,
+        > {
+            self.inner.open(account_id)
+        }
+
+        fn forget_account(&self, account_id: &AccountId) {
+            self.forgotten.lock().unwrap().push(account_id.clone());
+        }
+    }
+
+    fn recorder(opens: usize) -> Arc<ForgetRecorder> {
+        Arc::new(ForgetRecorder {
+            inner: StubFactory::queue(
+                (0..opens)
+                    .map(|_| Arc::new(StubAccount::new(Vec::new())))
+                    .collect(),
+            ),
+            forgotten: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn detach_keeps_factory_state_and_removal_forgets_it_once() {
+        let engine = SyncEngine::builder().build().expect("engine");
+        let account_id = AccountId("removed".into());
+        let factory = recorder(2);
+        let dyn_factory: Arc<dyn AccountFactory> = Arc::<ForgetRecorder>::clone(&factory);
+        engine
+            .attach(account_id.clone(), Arc::clone(&dyn_factory))
+            .await
+            .expect("attach");
+        engine.detach(&account_id).await.expect("detach");
+        assert!(
+            factory.forgotten.lock().unwrap().is_empty(),
+            "a plain detach keeps what the factory learned"
+        );
+        engine
+            .attach(account_id.clone(), dyn_factory)
+            .await
+            .expect("reattach");
+        engine.remove_account(&account_id).await.expect("remove");
+        assert_eq!(*factory.forgotten.lock().unwrap(), vec![account_id.clone()]);
+        assert!(matches!(
+            engine.remove_account(&account_id).await,
+            Err(Error::AccountNotAttached(_))
+        ));
+        assert_eq!(factory.forgotten.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removal_forgets_only_after_a_held_reopen_lock_yields() {
+        let engine = SyncEngine::builder().build().expect("engine");
+        let account_id = AccountId("removed-mid-reopen".into());
+        let factory = recorder(2);
+        let dyn_factory: Arc<dyn AccountFactory> = Arc::<ForgetRecorder>::clone(&factory);
+        engine
+            .attach(account_id.clone(), Arc::clone(&dyn_factory))
+            .await
+            .expect("attach");
+        // Stands in for a reattach that is inside its open: it holds the
+        // reopen lock past both of the removal's lock budgets.
+        let held = Arc::clone(&engine.slot(&account_id).expect("slot").reopen_lock)
+            .lock_owned()
+            .await;
+        engine
+            .remove_account(&account_id)
+            .await
+            .expect("removal answers once the lock budgets are spent");
+        assert!(
+            factory.forgotten.lock().unwrap().is_empty(),
+            "a forget while an open may still run would be repopulated by it"
+        );
+        assert!(
+            engine
+                .attach(account_id.clone(), Arc::clone(&dyn_factory))
+                .await
+                .is_err(),
+            "the id stays reserved until the forget lands"
+        );
+        drop(held);
+        for _ in 0..100 {
+            if !factory.forgotten.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*factory.forgotten.lock().unwrap(), vec![account_id.clone()]);
+        for _ in 0..100 {
+            if !engine.lifecycle_inflight.lock().await.contains(&account_id) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        engine
+            .attach(account_id, dyn_factory)
+            .await
+            .expect("the id is reusable once the forget landed");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn retained_slot_neither_pins_writer_drain_nor_retires_a_later_attach() {
         let engine = SyncEngine::builder().build().expect("engine");
