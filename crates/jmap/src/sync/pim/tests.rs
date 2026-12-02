@@ -418,7 +418,7 @@ async fn an_omitted_mail_set_answer_is_a_partial_response() {
         (mail())
             .view::<crate::core::capability::Submission>()
             .unwrap(),
-        ObjectId("sub".into()),
+        bifrost_types::ScheduledSendHandle("sub".into()),
     )
     .await
     .unwrap_err();
@@ -2317,7 +2317,8 @@ struct SendTransport {
     /// How the implicit Email/set (emitted only while
     /// `implicit_email_state` is set) answers for the Email: `"applied"`,
     /// `"refused"` (`notUpdated` / `notDestroyed`), `"unanswered"` (the id
-    /// omitted) or `"method"` (a method-level `forbidden`).
+    /// omitted), `"notfound"` (`notUpdated` / `notDestroyed` with
+    /// `notFound`) or `"method"` (a method-level `forbidden`).
     implicit_answer: &'static str,
 }
 
@@ -2704,6 +2705,14 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     ("refused", false) => {
                         implicit["notDestroyed"] = Self::keyed(&email_id, refusal);
                     }
+                    ("notfound", true) => {
+                        implicit["notUpdated"] =
+                            Self::keyed(&email_id, serde_json::json!({"type": "notFound"}));
+                    }
+                    ("notfound", false) => {
+                        implicit["notDestroyed"] =
+                            Self::keyed(&email_id, serde_json::json!({"type": "notFound"}));
+                    }
                     ("unanswered", _) => {}
                     (_, true) => {
                         implicit["updated"] = Self::keyed(&email_id, serde_json::Value::Null);
@@ -2897,7 +2906,7 @@ async fn send_advances_email_state_from_implicit_email_set_response() {
     .await
     .expect("submission succeeds");
 
-    assert_eq!(sent.id, ObjectId("email-created".to_string()));
+    assert_eq!(sent.id, message_ref("email-created"));
     assert!(matches!(
         sent.sent_copy,
         bifrost_types::SentCopy::Filed { id: Some(ref id) } if id.0 == "email-created"
@@ -2957,11 +2966,12 @@ async fn draft_send_uses_implicit_email_set_state_without_a_probe() {
         .view::<crate::core::capability::Submission>()
         .unwrap(),
         bifrost_types::DraftHandle("email-old".to_string()),
+        None,
     )
     .await
     .expect("submission succeeds without a post-send probe");
 
-    assert_eq!(sent.id, ObjectId("email-old".to_string()));
+    assert_eq!(sent.id, message_ref("email-old"));
     assert!(matches!(
         sent.sent_copy,
         bifrost_types::SentCopy::Filed { id: Some(ref id) } if id.0 == "email-old"
@@ -2974,6 +2984,63 @@ async fn draft_send_uses_implicit_email_set_state_without_a_probe() {
         transport.method_sequence(),
         vec!["Mailbox/get", "EmailSubmission/set"]
     );
+}
+
+fn message_ref(id: &str) -> bifrost_types::SubmissionRef {
+    bifrost_types::SubmissionRef::Message(ObjectId(id.to_owned()))
+}
+
+fn correlation_ref(id: &str) -> bifrost_types::SubmissionRef {
+    bifrost_types::SubmissionRef::Correlation(bifrost_types::CorrelationToken(id.to_owned()))
+}
+
+/// The receipt id names the submitted Email as a message unless the implicit
+/// `Email/set` established it is gone: an applied `save_to_sent = false`
+/// destroy, or a `notFound` answer to either the move or the destroy. A
+/// refused or unconfirmed outcome leaves the Email possibly in place, so the
+/// id stays addressable.
+#[tokio::test]
+async fn the_receipt_id_is_a_message_unless_the_email_is_known_gone() {
+    let cases = [
+        ("applied", None, message_ref("email-created")),
+        ("refused", None, message_ref("email-created")),
+        ("unanswered", None, message_ref("email-created")),
+        ("notfound", None, correlation_ref("email-created")),
+        ("applied", Some(false), correlation_ref("email-created")),
+        ("refused", Some(false), message_ref("email-created")),
+        ("unanswered", Some(false), message_ref("email-created")),
+        ("notfound", Some(false), correlation_ref("email-created")),
+    ];
+    for (answer, save_to_sent, expected) in cases {
+        let receipt = send_with_implicit_answer(answer, save_to_sent).await;
+        assert_eq!(receipt.id, expected, "{answer} {save_to_sent:?}");
+    }
+}
+
+/// A per-call `save_to_sent = Some(false)` is a JMAP provider limit on
+/// `draft_send`: the draft is filed to Sent exactly as with `None`, and the
+/// receipt reports the filing, so the caller sees the decline was not honoured.
+#[tokio::test]
+async fn draft_send_files_to_sent_even_when_the_copy_is_declined() {
+    let mut transport = SendTransport::new(false, false, true, false);
+    transport.implicit_email_state = Some("email-after-draft-send");
+    let receipt = draft_send(
+        (crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map()))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::DraftHandle("email-old".to_string()),
+        Some(false),
+    )
+    .await
+    .expect("submission succeeds");
+    assert!(matches!(
+        receipt.sent_copy,
+        bifrost_types::SentCopy::Filed { id: Some(ref id) } if id.0 == "email-old"
+    ));
+    assert_eq!(receipt.id, message_ref("email-old"));
+    let sets = transport.calls("EmailSubmission/set");
+    assert!(sets[0].get("onSuccessDestroyEmail").is_none());
+    assert!(sets[0]["onSuccessUpdateEmail"].is_object());
 }
 
 async fn send_with_implicit_answer(
@@ -3079,6 +3146,7 @@ async fn raw_and_draft_sends_report_a_refused_sent_move() {
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         bifrost_types::DraftHandle("email-old".to_string()),
+        None,
     )
     .await
     .expect("submission succeeds");
@@ -3113,7 +3181,7 @@ async fn foreign_send_files_its_sent_copy_under_the_foreign_id() {
     let expected = super::super::foreign::encode_object("shared", "email-created");
     // The receipt id and the Sent copy agree on ownership: a bare native
     // id would route an id-only reader to the primary account.
-    assert_eq!(receipt.id, ObjectId(expected.clone()));
+    assert_eq!(receipt.id, message_ref(&expected));
     assert!(matches!(
         receipt.sent_copy,
         bifrost_types::SentCopy::Filed { id: Some(ref id) } if id.0 == expected
@@ -3200,12 +3268,13 @@ async fn draft_send_keeps_success_when_the_post_send_state_probe_fails() {
         .view::<crate::core::capability::Submission>()
         .unwrap(),
         bifrost_types::DraftHandle("email-old".to_string()),
+        None,
     )
     .await;
 
     assert_eq!(
         result.expect("send was committed").id,
-        ObjectId("email-old".to_string())
+        message_ref("email-old")
     );
     assert_eq!(
         transport.method_sequence(),
@@ -3308,7 +3377,7 @@ async fn replacement_failure_preserves_confirmed_cancellation() {
                 .view::<crate::core::capability::Submission>()
                 .unwrap(),
             3600,
-            ObjectId("old-submission".to_string()),
+            bifrost_types::ScheduledSendHandle("old-submission".to_string()),
             SystemTime::now() + std::time::Duration::from_secs(60),
         )
         .await
@@ -3556,7 +3625,9 @@ async fn scheduled_send_omits_server_owned_undo_status() {
 
     assert_eq!(
         result.expect("scheduled send was committed").id,
-        ObjectId("new-submission".to_string())
+        bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(
+            "new-submission".to_string()
+        ))
     );
     let submissions = transport.calls("EmailSubmission/set");
     assert_eq!(submissions.len(), 1);
@@ -3682,14 +3753,14 @@ async fn reschedule_cancels_before_creating_and_preserves_the_email() {
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         usize::MAX,
-        ObjectId("old-submission".to_string()),
+        bifrost_types::ScheduledSendHandle("old-submission".to_string()),
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800),
     )
     .await;
 
     assert_eq!(
         result.expect("replacement submission was committed"),
-        ObjectId("new-submission".to_string())
+        bifrost_types::ScheduledSendHandle("new-submission".to_string())
     );
     assert_eq!(
         transport.method_sequence(),
@@ -3720,7 +3791,7 @@ async fn reschedule_does_not_create_when_cancellation_is_refused() {
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         usize::MAX,
-        ObjectId("old-submission".to_string()),
+        bifrost_types::ScheduledSendHandle("old-submission".to_string()),
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800),
     )
     .await;
@@ -3739,7 +3810,7 @@ async fn reschedule_checks_the_email_before_canceling_legacy_destroyed_schedules
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         usize::MAX,
-        ObjectId("old-submission".to_string()),
+        bifrost_types::ScheduledSendHandle("old-submission".to_string()),
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800),
     )
     .await;
@@ -4204,6 +4275,7 @@ async fn partial_commit_draft_send_missing_submission_result_requires_a_check() 
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         bifrost_types::DraftHandle("draft".into()),
+        None,
     )
     .await
     .unwrap_err();
@@ -4228,7 +4300,7 @@ async fn partial_commit_reschedule_refused_replacement_reports_cancellation() {
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         3600,
-        ObjectId("old-submission".into()),
+        bifrost_types::ScheduledSendHandle("old-submission".into()),
         SystemTime::now() + std::time::Duration::from_secs(60),
     )
     .await
@@ -4252,7 +4324,7 @@ async fn partial_commit_reschedule_unsent_replacement_is_not_uncertain() {
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         3600,
-        ObjectId("old-submission".into()),
+        bifrost_types::ScheduledSendHandle("old-submission".into()),
         SystemTime::now() + std::time::Duration::from_secs(60),
     )
     .await

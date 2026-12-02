@@ -182,6 +182,20 @@ pub(super) async fn draft_send_scripted(
     store_reply: &'static str,
     tail: DiscardTail,
 ) -> Result<bifrost_types::SendReceipt, bifrost_types::AccountError> {
+    draft_send_scripted_saving(greeting_caps, store_reply, tail, false, None).await
+}
+
+/// `draft_send_scripted` with the account's Sent-copy default and the call's
+/// own `save_to_sent` chosen. The scripted account resolves no Sent folder,
+/// so a requested copy reports `NotFiled(NoSentFolder)` without IMAP traffic,
+/// while a declined one reports `NotRequested`.
+pub(super) async fn draft_send_scripted_saving(
+    greeting_caps: &'static str,
+    store_reply: &'static str,
+    tail: DiscardTail,
+    save_default: bool,
+    save_to_sent: Option<bool>,
+) -> Result<bifrost_types::SendReceipt, bifrost_types::AccountError> {
     use bifrost_smtp::transport::smtp::extension::ClientId;
     use bifrost_smtp::transport::smtp::{ScriptedConnector, Transcript};
 
@@ -206,7 +220,7 @@ pub(super) async fn draft_send_scripted(
         crate::account::SubmissionTls::None,
         bifrost_types::Address::bare("user@example.com"),
     )
-    .with_save_to_sent_default(false);
+    .with_save_to_sent_default(save_default);
     let submission = crate::account::submission::SubmissionTransport::build_with_connector(
         &cfg,
         &crate::types::Credentials::password("user", "pass"),
@@ -298,6 +312,7 @@ pub(super) async fn draft_send_scripted(
         crate::account::compose::draft_send_with_clock(
             account,
             bifrost_types::DraftHandle(draft.0),
+            save_to_sent,
             draft_send_clock,
         ),
     )

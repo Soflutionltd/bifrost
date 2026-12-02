@@ -9,7 +9,7 @@ use crate::account::graph_error::{
 use crate::client::Resource;
 use base64::Engine;
 use bifrost_types::{
-    AccountError, AccountOperation, Address, AttachmentInline, DraftHandle, DraftPatch, ObjectId,
+    AccountError, AccountOperation, Address, AttachmentInline, DraftHandle, DraftPatch,
 };
 use serde_json::{Map, Value, json};
 
@@ -83,10 +83,10 @@ pub(crate) async fn draft_discard(
 pub(crate) async fn draft_send(
     account: GraphAccount,
     draft: DraftHandle,
-) -> Result<ObjectId, AccountError> {
+) -> Result<bifrost_types::SubmissionRef, AccountError> {
     send_draft_message(account.mailboxes.primary(), &draft).await?;
     evict_draft_etag(&account, None, &draft).await;
-    Ok(ObjectId(draft.0))
+    Ok(super::send::sent_draft_correlation(&draft))
 }
 
 /// A confirmed draft write invalidates the observed message validator. The

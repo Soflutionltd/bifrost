@@ -58,14 +58,51 @@ pub struct AttachmentHandle(pub String);
 /// [`crate::Created`]); `draft_update`, `draft_discard`, and
 /// `draft_send` accept one. Distinct from `ObjectId` so the type
 /// system catches mix-ups between "this is a draft handle" and "this
-/// is a message id".
+/// is a message id"; deliberately no conversion into `ObjectId`, so a
+/// draft handle cannot reach a message door.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DraftHandle(pub String);
 
-impl From<DraftHandle> for ObjectId {
-    fn from(d: DraftHandle) -> Self {
-        Self(d.0)
-    }
+/// Opaque, provider-minted handle to a pending scheduled send: what
+/// [`SubmissionRef::Scheduled`] carries and the only key
+/// `cancel_scheduled_send` and `reschedule_send` accept. Not an
+/// `ObjectId` and not convertible to one: on JMAP it names an
+/// EmailSubmission, on Graph an owner-qualified deferred draft, neither of
+/// which the message doors address.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ScheduledSendHandle(pub String);
+
+/// Opaque, provider-minted token for a submission that names no object this
+/// account can address. Comparable and persistable, never an `ObjectId`.
+/// What it correlates with is provider-specific: IMAP's
+/// `imapmsgid1:<Message-ID>` carries the message's `Message-ID` (or, for a
+/// raw message or stored draft that had none, a generated fallback that the
+/// transmitted bytes do not carry, so it matches nothing); Graph's is
+/// the pre-send draft id, which is not guaranteed to match anything sync
+/// later reports for the Sent copy; JMAP's is the id of an Email the response
+/// proved gone.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CorrelationToken(pub String);
+
+/// What a send's [`SendReceipt::id`] identifies. Each identity has its own
+/// type and nothing converts between them, so a scheduled-send handle cannot
+/// be handed to a message door, nor a correlation token decoded as a message.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SubmissionRef {
+    /// The submitted message, addressable through the message doors (no
+    /// promise the lookup succeeds later). Where it sits is what
+    /// [`SendReceipt::sent_copy`] reports: JMAP's submitted Email may remain
+    /// in Drafts when the Sent move was refused. Gmail's sent message, JMAP's
+    /// submitted Email unless the response established it is gone, IMAP's
+    /// APPENDUID-identified Sent copy.
+    Message(ObjectId),
+    /// A pending scheduled send (JMAP, Graph).
+    Scheduled(ScheduledSendHandle),
+    /// No addressable object: IMAP without an APPENDUID-identified Sent copy,
+    /// Graph's immediate sends, JMAP's Email once its `save_to_sent = false`
+    /// destroy applied or the server answered it `notFound`.
+    Correlation(CorrelationToken),
 }
 
 /// A single named recipient. `name` is `None` when only the address
@@ -398,12 +435,9 @@ pub struct IdentityId(pub String);
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SendReceipt {
-    /// The id the call has always returned: what `cancel_scheduled_send` and
-    /// `reschedule_send` accept for a scheduled send, otherwise the
-    /// provider's message id (IMAP: the APPENDUID-derived Sent id when one
-    /// exists, else an `imapmsgid1:<Message-ID>` correlation token, which is
-    /// not an addressable IMAP object).
-    pub id: ObjectId,
+    /// What the submission produced: an addressable message, a scheduled-send
+    /// handle, or a correlation token. See [`SubmissionRef`].
+    pub id: SubmissionRef,
     /// What became of the sender's Sent copy.
     pub sent_copy: SentCopy,
     /// `draft_send` only: the post-send discard of the draft failed. `None`
@@ -421,7 +455,7 @@ pub struct SendReceipt {
 
 impl SendReceipt {
     #[must_use]
-    pub fn new(id: ObjectId, sent_copy: SentCopy) -> Self {
+    pub fn new(id: SubmissionRef, sent_copy: SentCopy) -> Self {
         Self {
             id,
             sent_copy,
@@ -438,7 +472,7 @@ impl SendReceipt {
 
     /// A receipt whose Sent copy is [`SentCopy::ProviderManaged`].
     #[must_use]
-    pub fn provider_managed(id: ObjectId) -> Self {
+    pub fn provider_managed(id: SubmissionRef) -> Self {
         Self::new(id, SentCopy::ProviderManaged)
     }
 

@@ -38,6 +38,45 @@ async fn draft_send_with_a_clean_discard_reports_none() {
     assert!(receipt.draft_discard.is_none());
 }
 
+/// The call's own `save_to_sent` overrides the account default in both
+/// directions: a decline over a requesting default files nothing
+/// (`NotRequested`), and a request over a declining default attempts the copy
+/// (`NotFiled(NoSentFolder)`, the scripted account resolving no Sent folder).
+/// Either way the receipt id is a correlation token, since no APPENDUID
+/// identifies a Sent copy.
+#[tokio::test]
+async fn draft_send_save_to_sent_overrides_the_account_default() {
+    let cases = [
+        (true, Some(false), None),
+        (
+            false,
+            Some(true),
+            Some(bifrost_types::SentCopyNotFiled::NoSentFolder),
+        ),
+    ];
+    for (default, save_to_sent, not_filed) in cases {
+        let receipt = draft_send_scripted_saving(
+            "IMAP4rev1 UIDPLUS",
+            "OK stored",
+            DiscardTail::UidExpunge("OK expunged"),
+            default,
+            save_to_sent,
+        )
+        .await
+        .expect("the message was sent");
+        match (not_filed, &receipt.sent_copy) {
+            (None, bifrost_types::SentCopy::NotRequested) => {}
+            (Some(expected), bifrost_types::SentCopy::NotFiled { reason, .. })
+                if *reason == expected => {}
+            (_, other) => panic!("default {default}, call {save_to_sent:?}: {other:?}"),
+        }
+        assert!(matches!(
+            receipt.id,
+            bifrost_types::SubmissionRef::Correlation(_)
+        ));
+    }
+}
+
 /// Without UIDPLUS, `draft_send` still discards: `UID SEARCH DELETED` finds
 /// only the draft just marked, so the plain EXPUNGE runs and the receipt is
 /// clean.

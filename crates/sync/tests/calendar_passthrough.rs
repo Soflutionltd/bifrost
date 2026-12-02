@@ -270,17 +270,24 @@ impl Account for CalendarAccount {
     fn draft_discard(&self, _draft: DraftHandle) -> AccountFuture<Result<(), AccountError>> {
         self.inner.draft_discard(_draft)
     }
-    fn draft_send(&self, _draft: DraftHandle) -> AccountFuture<Result<SendReceipt, AccountError>> {
-        self.inner.draft_send(_draft)
+    fn draft_send(
+        &self,
+        _draft: DraftHandle,
+        _save_to_sent: Option<bool>,
+    ) -> AccountFuture<Result<SendReceipt, AccountError>> {
+        self.inner.draft_send(_draft, _save_to_sent)
     }
-    fn cancel_scheduled_send(&self, _handle: ObjectId) -> AccountFuture<Result<(), AccountError>> {
+    fn cancel_scheduled_send(
+        &self,
+        _handle: bifrost_types::ScheduledSendHandle,
+    ) -> AccountFuture<Result<(), AccountError>> {
         self.inner.cancel_scheduled_send(_handle)
     }
     fn reschedule_send(
         &self,
-        _handle: ObjectId,
+        _handle: bifrost_types::ScheduledSendHandle,
         _scheduled: std::time::SystemTime,
-    ) -> AccountFuture<Result<ObjectId, AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ScheduledSendHandle, AccountError>> {
         self.inner.reschedule_send(_handle, _scheduled)
     }
     fn search(

@@ -3332,6 +3332,14 @@ same owner encoder/decoder as folders, messages and threads, and resolve their
 client through `GraphAccount::client_for_owner`. Their existing send-as refusal
 classification remains at the send API boundary.
 
+Only a scheduled `send_message` returns `SubmissionRef::Scheduled` carrying
+that handle. An immediate `send_message`, `send_raw_message` and `draft_send`
+return `SubmissionRef::Correlation` of the pre-send draft id: sending moves
+the draft to Sent Items, and without immutable ids (this crate requests none)
+that id is not guaranteed to address the Sent copy, so it is never offered as
+a message id. `draft_send`'s per-call `save_to_sent` is ignored like
+`SendRequest::save_to_sent`, since Graph files the Sent copy server-side.
+
 Owner encoding, decoding and comparison are already centralized here; no
 shared `Qualified<T>` is needed to synchronize Graph entry points. Graph owner
 comparison folds ASCII case and resolves configured `/users/{id}` routes. JMAP

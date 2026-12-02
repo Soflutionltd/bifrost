@@ -164,53 +164,87 @@ face.
   Outlook user on Exchange or Gmail always gets a Sent copy; refusing the send
   would block mail, and a post-send delete is a destructive compensation that
   can race the server's own filing.
-- **`SendReceipt::id` multiplexes three identities.** It is a message id, a
-  scheduled-send handle (JMAP returns the EmailSubmission id when scheduled), or
-  an IMAP `imapmsgid1:` correlation token that names no addressable object.
-  Separate fields (message id, correlation id, scheduled handle) would let
-  `cancel_scheduled_send` / `reschedule_send` take the handle by type. Also
-  `draft_send` has no per-call `save_to_sent`; IMAP uses the account default.
-  The November 2026 design hunt (types scope) proposed the same split as
-  `SendReceipt::id: SubmissionRef` (`Message(ObjectId)`,
-  `Scheduled(ScheduledSendHandle)`, `Correlation(String)`), with the scheduled
-  primitives taking `ScheduledSendHandle`, and noted that `DraftHandle` exists
-  "so the type system catches mix-ups" while `impl From<DraftHandle> for
-  ObjectId` undoes it. The imap-account scope of the same hunt reached the same
-  shape from `append_to_sent_or_fallback`, which returns either an
-  APPENDUID-derived id or `ObjectId("imapmsgid1:<Message-ID>")` that
-  `decode_object_id` rejects, and noted `SentCopy::Filed { id: Option<..> }`
-  already carries the addressable case separately.
-  **Recommendation (owner-agreed, "type it properly"; not a ruling):** each
-  identity gets its own type, and nothing converts between them implicitly.
-
-  ```rust
-  #[non_exhaustive]
-  pub enum SubmissionRef {
-      /// The sent message, addressable through the message doors.
-      Message(ObjectId),
-      /// A pending scheduled send; the only key the scheduled doors take.
-      Scheduled(ScheduledSendHandle),
-      /// A correlation token naming no addressable object (IMAP's
-      /// Message-ID based token). Not an `ObjectId`; never decodes as one.
-      Correlation(CorrelationToken),
-  }
-  pub struct ScheduledSendHandle(/* opaque, provider-minted */);
-  pub struct CorrelationToken(/* opaque */);
-  ```
-
-  `SendReceipt::id: SubmissionRef`; `cancel_scheduled_send(ScheduledSendHandle)`
-  and `reschedule_send(ScheduledSendHandle, ..)`; delete
-  `impl From<DraftHandle> for ObjectId` so a draft handle cannot reach a
-  message door. `draft_send` gains a per-call `save_to_sent` matching
-  `send_message`.
+- **JMAP send ids are bare when the Submission account is not the primary Mail
+  account.** All three sends (and `draft_*`) run on the session's primary
+  Submission account, but hand back bare native ids: `SendReceipt::id`
+  (`SubmissionRef::Message`), `SentCopy::Filed`, and the draft handles. Id-only
+  readers route a bare id to the primary Mail account (`Registry::object` in
+  `crates/jmap/src/sync/registry.rs`), so where the two primaries differ a
+  lookup misses the Email or, on a native-id collision, finds another message.
+  `reference/jmap.md` already notes draft editing follows the Submission
+  account to match `draft_send`'s bare namespace. Decide whether such ids get
+  an owner qualification the registry can route (the Submission account is not
+  a `shared` slot today, so foreign encoding alone would route it `Departed`).
+  Found by the cold review of the typed receipt id; pre-existing.
+- **JMAP `draft_send` submits any Email its handle names.** JMAP accepts a
+  submission of any Email (RFC 8621 s7.1) and a successful `draft_send` keeps
+  the Email id while moving it to Sent, so a stale handle re-sends a message
+  already sent; IMAP refuses non-Drafts handles (`reference/imap.md`). A
+  sparred fix: read the handle's `keywords` first and refuse
+  `Request(Malformed)` without `$draft` (case-insensitive, failing closed on a
+  server that drops it), `NotFound` when absent, with the read's errors
+  stamped `idempotency_override(true)` since nothing was written. It cannot
+  stop two concurrent sends of one draft (JMAP cannot condition the submission
+  on the read), nor a later send after a filing that left `$draft` set.
+  Found by the cold review of the typed receipt id.
+- **JMAP `draft_send` cannot honour a declined Sent copy.** The per-call
+  `save_to_sent = Some(false)` is a documented provider limit on JMAP
+  `draft_send` (the draft is filed anyway; `reference/jmap.md`), because the
+  decline means destroying the caller's own Email. Doing it safely needs: the
+  `$draft` preflight above; destroy only when Drafts is the Email's only
+  membership, else a path patch removing Drafts and `$draft`; a Drafts role
+  that resolves (refuse otherwise); the cleanup as a separate `Email/set`
+  after a confirmed submission, guarded by `ifInState` from the preflight and
+  recomputed on `stateMismatch`; and a failed cleanup reported without
+  steering the caller to `draft_discard`, which destroys the whole Email.
+  Decide whether an Outlook user's "don't keep a copy" on a draft send is
+  worth that machinery. Found while adding the per-call flag.
+- **Graph's scheduled-send handle is unconfirmed, and cancel is a plain
+  DELETE.** `send_message` in `crates/graph/src/account/pim/send.rs` mints the
+  `ScheduledSendHandle` from the pre-send draft id; `/send` answers an empty
+  202, so nothing confirms that id still addresses the deferred message, and
+  `cancel_scheduled_send` reports success on any successful message `DELETE`
+  without checking the item is still queued (it may already be delivered and
+  filed, in which case the DELETE removes a Sent item or 404s). Decide what
+  evidence cancel needs (MS-OXOMSG queued-submission semantics) and whether
+  the handle should be re-read after send. Pre-existing; the typed handle only
+  made it visible. Found by the cold review of the typed receipt id.
+- **Smaller receipt-id edges.** A JMAP Sent move answered `notFound` yields
+  `SubmissionRef::Correlation` (the Email is gone) while `implicit_sent_copy`
+  still says `NotFiled { MoveRefused }` with a "may remain in Drafts" warning
+  (`crates/jmap/src/sync/pim/submission.rs`), so the receipt contradicts
+  itself. And Gmail's send paths wrap any response id, including `""`, in
+  `SubmissionRef::Message` (`provider_managed` in
+  `crates/google/src/account/mod.rs`) without the empty-id check other create
+  paths apply. Found by the cold review of the typed receipt id.
+- **Send-path preflight reads carry non-idempotent recovery.** `role_mailboxes`
+  (`crates/jmap/src/sync/pim/containers.rs`) runs its `Mailbox/get` stamped
+  with the send's own operation (`Send`, `DraftSend`), so an unanswered or
+  transport-dropped read before any submission derives the reconcile-first
+  recovery of a possibly completed send, though retrying is safe. Found by the
+  cold review of the typed receipt id; pre-existing.
+- **A JMAP scheduled send that declines the Sent copy cannot be rescheduled.**
+  With `save_to_sent = Some(false)` the scheduled submission carries
+  `onSuccessDestroyEmail`, so the Email is destroyed when the submission is
+  created, not when it is delivered (RFC 8621 s7.5 leaves the queued
+  submission in place). `reschedule_send` needs that Email to recreate the
+  submission, so its preflight refuses (`reschedule_not_found` in
+  `crates/jmap/src/sync/pim/submission.rs`; documented in `reference/jmap.md`)
+  while `cancel_scheduled_send` still works. An Outlook user who schedules a
+  send without keeping a copy would expect to move its send time. Decide
+  whether a scheduled send keeps its Email until delivery and cleans it up
+  afterwards, or whether the receipt or capabilities should say the schedule
+  is cancel-only. Found while typing the scheduled-send handle.
 - **A JMAP send's leftover staging Email has no routable handle on the
   receipt.** When the implicit `Email/set` refuses or does not confirm the
   Sent move, the created/imported Email (or, for `draft_send`, the submitted
   draft, which now looks sendable) may remain in Drafts with `$draft`; when it
   refuses or does not confirm the `save_to_sent = false` destroy, the staging
-  Email may survive. The receipt says `NotFiled` / `Uncertain` / `NotRequested`
-  and the destroy case is only logged (`implicit_sent_copy` in
-  `crates/jmap/src/sync/pim.rs`). Reusing `DraftDiscardFailure` was rejected:
+  Email may survive. The receipt says
+  `NotFiled` / `Uncertain` / `NotRequested` and the destroy case is only logged
+  (`implicit_sent_copy` in `crates/jmap/src/sync/pim/submission.rs`). The
+  receipt id is `SubmissionRef::Message` of that Email in those cases, so a
+  primary-account consumer can address it, but nothing says it needs cleanup. Reusing `DraftDiscardFailure` was rejected:
   no discard was attempted on the move path, and `draft_discard` routes only
   through the primary draft account, so a foreign send-as staging Email cannot
   be addressed by a `DraftHandle`. Decide whether `SendReceipt` grows a field
@@ -218,7 +252,8 @@ face.
   handle, distinguishing refused, uncertain and failed-destroy.
   **Recommendation (owner unsure, not endorsed; not a ruling):** an optional
   `SendReceipt` field naming the leftover Email by a properly typed,
-  owner-preserving handle (see the `SubmissionRef` entry), with state
+  owner-preserving handle (typed like `bifrost_types::SubmissionRef`'s
+  members, no implicit conversion to `ObjectId`), with state
   `Retained` / `PossiblyRetained` / `DestroyFailed`, so a sent message never
   sits sendable in Drafts unseen. The low-priority `.ok()` staging-Email entry
   would fold in as the same record on the failure path. Revisit with the owner.

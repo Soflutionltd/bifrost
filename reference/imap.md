@@ -1345,9 +1345,12 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   and use it as the reverse path. Header decoding does not rewrite the transmitted draft bytes; only
   the Bcc header is stripped from the SMTP copy.
 - Receipt id rule: the `SendReceipt::id` of `send_message`, `send_raw_message`
-  and `draft_send` is the APPENDUID-derived id from the Sent APPEND when UIDPLUS
-  yields one, else the generated/parsed `Message-ID` (`imapmsgid1:<id>`). `Ok`
-  means SMTP accepted the submission; nothing after it turns into `Err`.
+  and `draft_send` is `SubmissionRef::Message` of the APPENDUID-derived id from
+  the Sent APPEND when UIDPLUS yields one, else `SubmissionRef::Correlation` of
+  the generated/parsed `Message-ID` (`imapmsgid1:<id>`), a token that names no
+  addressable IMAP object and is not an `ObjectId`. `Ok` means SMTP accepted
+  the submission; nothing after it turns into `Err`. All three sends take a
+  per-call `save_to_sent`; `None` falls back to the configured default.
 - Sent-APPEND contract: after a committed send, a Sent APPEND failure is
   non-fatal (SMTP is never re-driven) and is reported in `SendReceipt::sent_copy`
   (`append_to_sent_or_fallback`): `Filed { id }` on a tagged OK (`id: None`

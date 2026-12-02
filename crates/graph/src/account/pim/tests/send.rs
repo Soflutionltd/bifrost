@@ -8,7 +8,7 @@ use crate::account::{GraphAccount, PushMode};
 use crate::client::{GraphClient, ScriptedRestResponse};
 use crate::etag::GraphETag;
 use base64::Engine;
-use bifrost_types::{AccountOperation, ObjectId, PrincipalId, SendAs};
+use bifrost_types::{AccountOperation, PrincipalId, SendAs};
 use bytes::Bytes;
 use serde_json::{Value, json};
 
@@ -40,7 +40,14 @@ async fn raw_mime_import_posts_the_base64_octets_as_text_plain() {
     let sent = send_raw_message(account, raw.clone(), None)
         .await
         .expect("MIME import returns the draft id");
-    assert_eq!(sent.0, "draft-1");
+    // The pre-send draft id is not guaranteed to address the Sent copy, so it
+    // is a correlation token, never a message the doors would address.
+    assert_eq!(
+        sent,
+        bifrost_types::SubmissionRef::Correlation(bifrost_types::CorrelationToken(
+            "draft-1".to_owned()
+        ))
+    );
 
     let requests = client.take_rest_requests();
     assert_eq!(requests.len(), 2);
@@ -427,7 +434,7 @@ async fn cancelling_scheduled_send_evicts_only_the_owning_mailbox_after_success(
             }
             let result = cancel_scheduled_send(
                 account.clone(),
-                ObjectId(encode_scheduled_send_handle(owner, "draft")),
+                bifrost_types::ScheduledSendHandle(encode_scheduled_send_handle(owner, "draft")),
             )
             .await;
             assert_eq!(result.is_ok(), succeeds);
@@ -442,6 +449,31 @@ async fn cancelling_scheduled_send_evicts_only_the_owning_mailbox_after_success(
             assert_eq!(requests[0].method, "DELETE");
         }
     }
+}
+
+#[tokio::test]
+async fn scheduled_send_returns_a_scheduled_send_handle() {
+    let client = GraphClient::new("token");
+    client.script_rest([
+        ScriptedRestResponse::json(reqwest::StatusCode::CREATED, json!({"id": "draft"})),
+        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({"id": "draft"})),
+        ScriptedRestResponse::empty(reqwest::StatusCode::ACCEPTED),
+    ]);
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    let mut request = bifrost_types::SendRequest::default();
+    request.scheduled = Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600));
+    let sent = send_message(account, request)
+        .await
+        .expect("scheduled send");
+    assert_eq!(
+        sent,
+        bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(
+            encode_scheduled_send_handle(None, "draft")
+        ))
+    );
+    let requests = client.take_rest_requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].method, "PATCH");
 }
 
 #[tokio::test]
@@ -467,9 +499,17 @@ async fn sending_created_drafts_evicts_the_cached_validator() {
             .await
             .expect("raw send");
         } else {
-            send_message(account.clone(), bifrost_types::SendRequest::default())
+            let sent = send_message(account.clone(), bifrost_types::SendRequest::default())
                 .await
                 .expect("structured send");
+            // An immediate send has nothing to cancel: its id is a
+            // correlation token, not a scheduled-send handle.
+            assert_eq!(
+                sent,
+                bifrost_types::SubmissionRef::Correlation(bifrost_types::CorrelationToken(
+                    "draft".to_owned()
+                ))
+            );
         }
         assert_eq!(account.etag_index.write().await.get("draft"), None);
         assert_eq!(client.take_rest_requests().len(), 2);

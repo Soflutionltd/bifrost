@@ -106,7 +106,7 @@ async fn draft_actions_refuse_ordinary_messages_before_any_write() {
         drop(server);
         let handle = DraftHandle("imap1:5:INBOX:7:1".into());
         let error = if send {
-            draft_send(account, handle).await.unwrap_err()
+            draft_send(account, handle, None).await.unwrap_err()
         } else {
             draft_discard(account, handle).await.unwrap_err()
         };

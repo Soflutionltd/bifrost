@@ -185,19 +185,26 @@ macro_rules! dav_unsupported_account_methods {
         $crate::collection_account::DavCollectionAccount::<$dialect>::unsupported_future(AccountOperation::DraftDiscard)
     }
 
-    fn draft_send(&self, _draft: DraftHandle) -> AccountFuture<Result<SendReceipt, AccountError>> {
+    fn draft_send(
+        &self,
+        _draft: DraftHandle,
+        _save_to_sent: Option<bool>,
+    ) -> AccountFuture<Result<SendReceipt, AccountError>> {
         $crate::collection_account::DavCollectionAccount::<$dialect>::unsupported_future(AccountOperation::DraftSend)
     }
 
-    fn cancel_scheduled_send(&self, _handle: ObjectId) -> AccountFuture<Result<(), AccountError>> {
+    fn cancel_scheduled_send(
+        &self,
+        _handle: ::bifrost_types::ScheduledSendHandle,
+    ) -> AccountFuture<Result<(), AccountError>> {
         $crate::collection_account::DavCollectionAccount::<$dialect>::unsupported_future(AccountOperation::CancelScheduledSend)
     }
 
     fn reschedule_send(
         &self,
-        _handle: ObjectId,
+        _handle: ::bifrost_types::ScheduledSendHandle,
         _scheduled: std::time::SystemTime,
-    ) -> AccountFuture<Result<ObjectId, AccountError>> {
+    ) -> AccountFuture<Result<::bifrost_types::ScheduledSendHandle, AccountError>> {
         $crate::collection_account::DavCollectionAccount::<$dialect>::unsupported_future(AccountOperation::RescheduleSend)
     }
 

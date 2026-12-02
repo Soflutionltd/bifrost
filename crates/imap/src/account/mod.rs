@@ -879,11 +879,18 @@ impl Account for ImapAccount {
         compose::draft_discard(self.clone(), draft)
     }
 
-    fn draft_send(&self, draft: DraftHandle) -> AccountFuture<Result<SendReceipt, AccountError>> {
-        compose::draft_send(self.clone(), draft)
+    fn draft_send(
+        &self,
+        draft: DraftHandle,
+        save_to_sent: Option<bool>,
+    ) -> AccountFuture<Result<SendReceipt, AccountError>> {
+        compose::draft_send(self.clone(), draft, save_to_sent)
     }
 
-    fn cancel_scheduled_send(&self, _handle: ObjectId) -> AccountFuture<Result<(), AccountError>> {
+    fn cancel_scheduled_send(
+        &self,
+        _handle: bifrost_types::ScheduledSendHandle,
+    ) -> AccountFuture<Result<(), AccountError>> {
         // SMTP FUTURERELEASE is fire-and-submit: RFC 4865 has no verb to
         // recall an accepted HOLDUNTIL submission. Honest provider limit.
         settings::unsupported_unit(AccountOperation::CancelScheduledSend)
@@ -891,10 +898,10 @@ impl Account for ImapAccount {
 
     fn reschedule_send(
         &self,
-        _handle: ObjectId,
+        _handle: bifrost_types::ScheduledSendHandle,
         _scheduled: std::time::SystemTime,
-    ) -> AccountFuture<Result<ObjectId, AccountError>> {
-        settings::unsupported_object(AccountOperation::RescheduleSend)
+    ) -> AccountFuture<Result<bifrost_types::ScheduledSendHandle, AccountError>> {
+        settings::unsupported_value(AccountOperation::RescheduleSend)
     }
 
     fn search(

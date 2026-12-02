@@ -8,7 +8,10 @@ use crate::account::graph_error::{
 };
 use crate::client::Resource;
 use base64::Engine;
-use bifrost_types::{AccountError, AccountOperation, DraftHandle, ObjectId, PrincipalId, SendAs};
+use bifrost_types::{
+    AccountError, AccountOperation, CorrelationToken, DraftHandle, ObjectId, PrincipalId,
+    ScheduledSendHandle, SendAs, SubmissionRef,
+};
 use bifrost_types::{
     Application, ErrorScope, PartialCommitBuilder, PrimaryLeg, StepEffect, StepReplay, StepTargets,
     TargetRef, TargetRole,
@@ -21,7 +24,7 @@ use super::drafts::*;
 pub(crate) async fn send_message(
     account: GraphAccount,
     request: bifrost_types::SendRequest,
-) -> Result<ObjectId, AccountError> {
+) -> Result<SubmissionRef, AccountError> {
     if !request.attachments_uploaded.is_empty() {
         return Err(unsupported_account_error(AccountOperation::Send));
     }
@@ -75,22 +78,29 @@ pub(crate) async fn send_message(
     // For a scheduled send-as, the draft lives in the shared mailbox, not
     // `/me`; the cancel/reschedule handle must carry the owning mailbox so
     // those ops route to the same `/users/{id}` client the draft was
-    // created on (a bare draft id would 404 against `/me`). A non-scheduled
-    // send has nothing to cancel, so the discriminator is moot there.
-    let owning_mailbox = scheduled
-        .and(request.send_as.as_ref())
-        .map(|send_as| send_as.mailbox().0.clone());
-    Ok(ObjectId(encode_scheduled_send_handle(
-        owning_mailbox.as_deref(),
-        &draft.0,
-    )))
+    // created on (a bare draft id would 404 against `/me`).
+    if scheduled.is_some() {
+        return Ok(SubmissionRef::Scheduled(ScheduledSendHandle(
+            encode_scheduled_send_handle(owner, &draft.0),
+        )));
+    }
+    Ok(sent_draft_correlation(&draft))
+}
+
+/// The receipt id of an immediate Graph send. Graph mints no id for the sent
+/// message: sending moves the draft to Sent Items, and without immutable ids
+/// (this crate requests none) the pre-send draft id is not guaranteed to
+/// address the Sent copy. It is therefore a correlation token, never a
+/// `SubmissionRef::Message` a consumer would hand to a message door.
+pub(super) fn sent_draft_correlation(draft: &DraftHandle) -> SubmissionRef {
+    SubmissionRef::Correlation(CorrelationToken(draft.0.clone()))
 }
 
 pub(crate) async fn send_raw_message(
     account: GraphAccount,
     raw: bytes::Bytes,
     _save_to_sent: Option<bool>,
-) -> Result<ObjectId, AccountError> {
+) -> Result<SubmissionRef, AccountError> {
     // Graph has no raw-MIME sendMail. It imports raw MIME by POSTing the
     // base64 of the octets to `/messages` with `Content-Type: text/plain`,
     // which creates a draft; we then send that draft. Graph always files
@@ -112,7 +122,7 @@ pub(crate) async fn send_raw_message(
         .await
         .map_err(|e| send_progress_error(e, &draft, false, true))?;
     evict_draft_etag(&account, None, &draft).await;
-    Ok(ObjectId(draft.0))
+    Ok(sent_draft_correlation(&draft))
 }
 
 /// Encode the owning-mailbox discriminator into a scheduled-send handle.
@@ -272,7 +282,7 @@ pub(super) fn deferred_send_time_body(
 
 pub(crate) async fn cancel_scheduled_send(
     account: GraphAccount,
-    handle: ObjectId,
+    handle: ScheduledSendHandle,
 ) -> Result<(), AccountError> {
     // A Graph deferred message sits in the mailbox until its send time;
     // deleting it cancels the send. The handle carries the owning mailbox
@@ -300,9 +310,9 @@ pub(crate) async fn cancel_scheduled_send(
 
 pub(crate) async fn reschedule_send(
     account: GraphAccount,
-    handle: ObjectId,
+    handle: ScheduledSendHandle,
     scheduled: std::time::SystemTime,
-) -> Result<ObjectId, AccountError> {
+) -> Result<ScheduledSendHandle, AccountError> {
     bifrost_types::validate_scheduled(scheduled, None)?;
     // Graph reschedule is an in-place PATCH of the deferred-send time.
     // Route through the client the draft was created on (the handle's

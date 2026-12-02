@@ -325,11 +325,16 @@ fn shutdown_stream<T: Send + 'static>(
 /// progress nor a target continuation; multi-step writes need a richer
 /// operation boundary to retain resource-specific recovery scope.
 /// Gmail files the Sent copy itself (and ignores `save_to_sent = false`), so a
-/// send receipt reports it as provider-managed.
+/// send receipt reports it as provider-managed. Gmail message ids are stable
+/// and the sent message carries the SENT label, so the id `messages.send` or
+/// `drafts.send` returns addresses the sent message through the message doors.
 fn provider_managed(
     send: AccountFuture<Result<ObjectId, AccountError>>,
 ) -> AccountFuture<Result<SendReceipt, AccountError>> {
-    Box::pin(async move { send.await.map(SendReceipt::provider_managed) })
+    Box::pin(async move {
+        send.await
+            .map(|id| SendReceipt::provider_managed(bifrost_types::SubmissionRef::Message(id)))
+    })
 }
 
 fn shutdown_future<T: Send + 'static>(
@@ -890,14 +895,23 @@ impl Account for GoogleAccount {
         )
     }
 
-    fn draft_send(&self, draft: DraftHandle) -> AccountFuture<Result<SendReceipt, AccountError>> {
+    fn draft_send(
+        &self,
+        draft: DraftHandle,
+        _save_to_sent: Option<bool>,
+    ) -> AccountFuture<Result<SendReceipt, AccountError>> {
+        // Gmail files the Sent copy itself and has no toggle for it, as
+        // `send_message` documents for `SendRequest::save_to_sent`.
         self.shutdown_future(
             AccountOperation::DraftSend,
             provider_managed(pim::draft_send(Arc::clone(&self.client), draft)),
         )
     }
 
-    fn cancel_scheduled_send(&self, _handle: ObjectId) -> AccountFuture<Result<(), AccountError>> {
+    fn cancel_scheduled_send(
+        &self,
+        _handle: bifrost_types::ScheduledSendHandle,
+    ) -> AccountFuture<Result<(), AccountError>> {
         // Gmail's REST API exposes no scheduled-send model.
         self.shutdown_future(
             AccountOperation::CancelScheduledSend,
@@ -907,9 +921,9 @@ impl Account for GoogleAccount {
 
     fn reschedule_send(
         &self,
-        _handle: ObjectId,
+        _handle: bifrost_types::ScheduledSendHandle,
         _scheduled: std::time::SystemTime,
-    ) -> AccountFuture<Result<ObjectId, AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ScheduledSendHandle, AccountError>> {
         self.shutdown_future(
             AccountOperation::RescheduleSend,
             pim::reschedule_send_unsupported(),

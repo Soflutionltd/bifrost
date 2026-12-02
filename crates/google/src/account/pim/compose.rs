@@ -535,7 +535,8 @@ pub(crate) fn cancel_scheduled_send_unsupported() -> AccountFuture<Result<(), Ac
     })
 }
 
-pub(crate) fn reschedule_send_unsupported() -> AccountFuture<Result<ObjectId, AccountError>> {
+pub(crate) fn reschedule_send_unsupported()
+-> AccountFuture<Result<bifrost_types::ScheduledSendHandle, AccountError>> {
     Box::pin(async {
         Err(refusal(
             bifrost_types::AccountOperation::RescheduleSend,

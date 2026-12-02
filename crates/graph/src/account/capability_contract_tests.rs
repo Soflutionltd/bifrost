@@ -402,7 +402,7 @@ async fn every_false_pim_flag_refuses_without_touching_the_wire() {
         caps,
         draft_send,
         AccountOperation::DraftSend,
-        account.draft_send(DraftHandle("d1".to_string()))
+        account.draft_send(DraftHandle("d1".to_string()), None)
     );
     // `scheduled_send` gates two primitives outright (it also gates
     // `SendRequest::scheduled`, which is a request-field rejection this file
@@ -411,14 +411,14 @@ async fn every_false_pim_flag_refuses_without_touching_the_wire() {
         caps,
         scheduled_send,
         AccountOperation::CancelScheduledSend,
-        account.cancel_scheduled_send(ObjectId("s1".to_string()))
+        account.cancel_scheduled_send(bifrost_types::ScheduledSendHandle("s1".to_string()))
     );
     refuses!(
         caps,
         scheduled_send,
         AccountOperation::RescheduleSend,
         account.reschedule_send(
-            ObjectId("s1".to_string()),
+            bifrost_types::ScheduledSendHandle("s1".to_string()),
             std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4_000_000_000),
         )
     );

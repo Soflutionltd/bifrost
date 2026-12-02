@@ -533,6 +533,10 @@ awaits session cleanup rather than dropping the multi-request future.
     scheduled-send lever (web-UI only), so a scheduled `SendRequest` is
     rejected `Unsupported(Send)` before any wire call, and
     `cancel_scheduled_send` / `reschedule_send` are `Unsupported`.
+    Every send's receipt id is `SubmissionRef::Message` of the Gmail
+    message id `messages.send` / `drafts.send` returns, which is stable and
+    addressable; `draft_send`'s per-call `save_to_sent` is ignored like
+    `SendRequest::save_to_sent`, since Gmail files the Sent copy itself.
     `send_as` is likewise false, so a `Some(send_as)` request is the
     `Unsupported(Send)` branch of the rule stated on `SendRequest::send_as`.
 - `filter_rule_shape: Rules`. Gmail filters are wired for

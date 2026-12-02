@@ -6,7 +6,6 @@ use crate::types::MailboxName;
 use bifrost_types::cloud::HostedAttachment;
 use bifrost_types::compose::{AttachmentHandle, IdentityId};
 use bifrost_types::container::FolderRole;
-use bifrost_types::ids::ObjectId;
 use bifrost_types::settings::{Identity, IdentityPatch, QuotaInfo, VacationConfig};
 use bifrost_types::{AccountError, AccountFuture, AccountOperation};
 
@@ -16,9 +15,9 @@ pub(crate) fn unsupported_unit(
     Box::pin(async move { Err(super::error::unsupported(operation)) })
 }
 
-pub(crate) fn unsupported_object(
+pub(crate) fn unsupported_value<T: Send + 'static>(
     operation: bifrost_types::AccountOperation,
-) -> AccountFuture<Result<ObjectId, AccountError>> {
+) -> AccountFuture<Result<T, AccountError>> {
     Box::pin(async move { Err(super::error::unsupported(operation)) })
 }
 

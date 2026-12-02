@@ -1009,35 +1009,46 @@ pub trait Account: Send + Sync {
     /// atomicity; protocols that don't support atomic draft->send
     /// implement this as draft fetch + send + discard. A discard that fails
     /// after the send commits is reported in
-    /// [`SendReceipt::draft_discard`], not as `Err`.
+    /// [`SendReceipt::draft_discard`], not as `Err`. `save_to_sent` mirrors
+    /// [`SendRequest::save_to_sent`]: `None` leaves the choice to the
+    /// provider default. IMAP honours it; Gmail, Graph and JMAP file the Sent
+    /// copy regardless (JMAP because declining would destroy the caller's own
+    /// draft Email), and [`SendReceipt::sent_copy`] reports what happened.
     #[admission(DraftSend)]
-    fn draft_send(&self, draft: DraftHandle) -> AccountFuture<Result<SendReceipt, AccountError>>;
+    fn draft_send(
+        &self,
+        draft: DraftHandle,
+        save_to_sent: Option<bool>,
+    ) -> AccountFuture<Result<SendReceipt, AccountError>>;
 
     /// Cancel a previously scheduled (not yet delivered) send. `handle`
-    /// is the `ObjectId` `send_message` returned for the scheduled
-    /// submission. Returns `Unsupported(CancelScheduledSend)` where the
+    /// is the [`crate::SubmissionRef::Scheduled`] handle `send_message`
+    /// returned. Returns `Unsupported(CancelScheduledSend)` where the
     /// provider has no scheduled-send model, and `NotFound` /
     /// `ConcurrencyConflict` where the send already left the queue.
     ///
     /// Gated by `capabilities().pim_methods.scheduled_send`; a
     /// `false` flag means this returns `Unsupported`.
     #[admission(CancelScheduledSend)]
-    fn cancel_scheduled_send(&self, handle: ObjectId) -> AccountFuture<Result<(), AccountError>>;
+    fn cancel_scheduled_send(
+        &self,
+        handle: crate::ScheduledSendHandle,
+    ) -> AccountFuture<Result<(), AccountError>>;
 
     /// Reschedule a previously scheduled send to a new instant. Same
     /// `handle` semantics as `cancel_scheduled_send`; `scheduled` is
     /// the new absolute send time, validated exactly as
-    /// `SendRequest::scheduled` is. Returns the (possibly new)
-    /// `ObjectId` of the rescheduled submission.
+    /// `SendRequest::scheduled` is. Returns the (possibly new) handle of
+    /// the rescheduled submission; the old one may no longer be valid.
     ///
     /// Gated by `capabilities().pim_methods.scheduled_send`; a
     /// `false` flag means this returns `Unsupported`.
     #[admission(RescheduleSend)]
     fn reschedule_send(
         &self,
-        handle: ObjectId,
+        handle: crate::ScheduledSendHandle,
         scheduled: std::time::SystemTime,
-    ) -> AccountFuture<Result<ObjectId, AccountError>>;
+    ) -> AccountFuture<Result<crate::ScheduledSendHandle, AccountError>>;
 
     // ------------------------------------------------------------
     // Search primitives (S1-W1)

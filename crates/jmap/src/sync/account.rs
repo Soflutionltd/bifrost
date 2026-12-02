@@ -960,7 +960,11 @@ impl Account for JmapAccount {
         pim::draft_discard(draft_account, draft)
     }
 
-    fn draft_send(&self, draft: DraftHandle) -> AccountFuture<Result<SendReceipt, AccountError>> {
+    fn draft_send(
+        &self,
+        draft: DraftHandle,
+        save_to_sent: Option<bool>,
+    ) -> AccountFuture<Result<SendReceipt, AccountError>> {
         let Some(submission) = self
             .registry
             .family(&self.registry.families.submission)
@@ -977,10 +981,13 @@ impl Account for JmapAccount {
         };
         // The `EmailSubmission/set` and the Sent-folder move both target
         // the resolved submission account, not necessarily `self.registry.primary.mail`.
-        pim::draft_send(submission, draft)
+        pim::draft_send(submission, draft, save_to_sent)
     }
 
-    fn cancel_scheduled_send(&self, handle: ObjectId) -> AccountFuture<Result<(), AccountError>> {
+    fn cancel_scheduled_send(
+        &self,
+        handle: bifrost_types::ScheduledSendHandle,
+    ) -> AccountFuture<Result<(), AccountError>> {
         let cancellable = self
             .registry
             .family(&self.registry.families.submission)
@@ -1003,9 +1010,9 @@ impl Account for JmapAccount {
 
     fn reschedule_send(
         &self,
-        handle: ObjectId,
+        handle: bifrost_types::ScheduledSendHandle,
         scheduled: std::time::SystemTime,
-    ) -> AccountFuture<Result<ObjectId, AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ScheduledSendHandle, AccountError>> {
         let reschedulable = self
             .registry
             .family(&self.registry.families.submission)

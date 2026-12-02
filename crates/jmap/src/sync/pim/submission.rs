@@ -275,6 +275,37 @@ fn take_implicit_email_set(
     (state, outcome)
 }
 
+/// The receipt id of an immediate JMAP send: the submitted Email, unless the
+/// implicit `Email/set` established it no longer exists - its
+/// `save_to_sent = false` destroy applied, or the server answered the id
+/// `notFound` - in which case the id names nothing and is only a correlation
+/// token. An unconfirmed outcome stays `Message`: the Email may still be
+/// there, and the id is what a consumer looks it up by. Where a surviving
+/// Email sits (Sent, or Drafts after a refused move) is `SentCopy`'s report.
+fn submitted_email_ref(
+    outcome: Option<&ImplicitOutcome>,
+    on_success: OnSuccess,
+    public_id: &ObjectId,
+) -> bifrost_types::SubmissionRef {
+    use bifrost_types::{CorrelationToken, SubmissionRef};
+    let not_found = |error: &crate::Error| {
+        matches!(
+            error,
+            crate::Error::Set(e) if e.error_type() == &crate::core::set::SetErrorType::NotFound
+        )
+    };
+    let gone = match outcome {
+        Some(ImplicitOutcome::Applied) => on_success == OnSuccess::Destroy,
+        Some(ImplicitOutcome::Refused(error)) => not_found(error),
+        Some(ImplicitOutcome::Unknown(_)) | None => false,
+    };
+    if gone {
+        SubmissionRef::Correlation(CorrelationToken(public_id.0.clone()))
+    } else {
+        SubmissionRef::Message(public_id.clone())
+    }
+}
+
 /// The `SentCopy` a JMAP send reports from its implicit `Email/set`.
 /// `public_id` is the email id as the consumer addresses it (foreign-encoded
 /// for a send-as through a foreign account). A destroy that did not confirm
@@ -582,22 +613,25 @@ pub(crate) fn send_message(
             acknowledged_send_error(error, None, public_submission.as_deref())
         })?;
         let public_email_id = EmailId::new(public(email_id.as_str()));
-        let sent_copy = implicit_sent_copy(
-            implicit.expect("the implicit outcome is read whenever the email id is"),
-            on_success,
-            ObjectId(public_email_id.as_str().to_owned()),
-        );
+        let public_object = ObjectId(public_email_id.as_str().to_owned());
 
         // A scheduled send returns its EmailSubmission id for
         // cancel/reschedule (scheduled send-as is refused upstream, so this
-        // arm is primary-only). An immediate send returns the Email id.
+        // arm is primary-only). An immediate send returns the Email.
         let id = if scheduled.is_some() {
             let submission_id = require_created_submission_id(&submission, AccountOperation::Send)
                 .map_err(|error| acknowledged_send_error(error, Some(&public_email_id), None))?;
-            ObjectId(public(submission_id.as_str()))
+            bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(public(
+                submission_id.as_str(),
+            )))
         } else {
-            ObjectId(public_email_id.as_str().to_owned())
+            submitted_email_ref(implicit.as_ref(), on_success, &public_object)
         };
+        let sent_copy = implicit_sent_copy(
+            implicit.expect("the implicit outcome is read whenever the email id is"),
+            on_success,
+            public_object,
+        );
         // deliveryStatus is asynchronous delivery evidence, not the SMTP
         // acceptance transcript for this submission. Even delivered=no can
         // describe a later bounce after acceptance. An Outlook user must not
@@ -764,11 +798,12 @@ pub(crate) fn send_raw_message(
                     .map(crate::email_submission::EmailSubmissionId::as_str),
             )
         })?;
-        let id = ObjectId(email_id.into_string());
+        let email = ObjectId(email_id.into_string());
+        let id = submitted_email_ref(implicit.as_ref(), on_success, &email);
         let sent_copy = implicit_sent_copy(
             implicit.expect("the implicit outcome is read whenever the email id is"),
             on_success,
-            id.clone(),
+            email,
         );
         // deliveryStatus is asynchronous delivery evidence, not the SMTP
         // acceptance transcript for this submission. Even delivered=no can
@@ -806,6 +841,7 @@ async fn discard_created_send_email(mail: &MailAccount, email_id: &EmailId) -> C
 pub(crate) fn draft_send(
     mail: SubmissionAccount,
     draft: bifrost_types::DraftHandle,
+    save_to_sent: Option<bool>,
 ) -> AccountFuture<Result<bifrost_types::SendReceipt, AccountError>> {
     let email_states = mail.email_states.clone();
 
@@ -815,6 +851,16 @@ pub(crate) fn draft_send(
             .map_err(to_acct_err(AccountOperation::DraftSend))?;
 
         let draft_id = EmailId::new(draft.0.clone());
+        // A per-call `save_to_sent = Some(false)` is a JMAP provider limit on
+        // this door, as it is for Gmail and Graph on every send: the draft is
+        // still filed to Sent and the receipt reports what happened to it.
+        // Honouring the decline would mean destroying the caller's own Email,
+        // which can be filed in other mailboxes, be a stale handle to a
+        // message already sent, or change between read and submit; JMAP has
+        // no conditional `onSuccessDestroyEmail` to make that safe. An
+        // Outlook user who declines a copy still keeps their sent mail rather
+        // than lose a message they filed elsewhere.
+        let _ = save_to_sent;
         // Sent and Drafts in one `Mailbox/get`: the submission patch
         // needs the Drafts id to un-file the draft by path rather than
         // by replacing `mailboxIds` wholesale.
@@ -874,8 +920,9 @@ pub(crate) fn draft_send(
                 .observe_probe(prior_state.as_ref(), fresh)
                 .await;
         }
-        let id = ObjectId(draft_id.into_string());
-        let sent_copy = implicit_sent_copy(implicit, OnSuccess::File, id.clone());
+        let email = ObjectId(draft_id.into_string());
+        let id = submitted_email_ref(Some(&implicit), OnSuccess::File, &email);
+        let sent_copy = implicit_sent_copy(implicit, OnSuccess::File, email);
         // deliveryStatus is asynchronous delivery evidence, not the SMTP
         // acceptance transcript for this submission. Even delivered=no can
         // describe a later bounce after acceptance. An Outlook user must not
@@ -894,7 +941,7 @@ fn submission_address_from_compose(address: &bifrost_types::Address) -> Submissi
 /// update setting `undoStatus: canceled`.
 pub(crate) fn cancel_scheduled_send(
     submission_account: SubmissionAccount,
-    handle: ObjectId,
+    handle: bifrost_types::ScheduledSendHandle,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
         let submission_id = crate::email_submission::EmailSubmissionId::from(handle.0.as_str());
@@ -928,9 +975,9 @@ pub(crate) fn cancel_scheduled_send(
 pub(crate) fn reschedule_send(
     submission_account: SubmissionAccount,
     max_delayed_send: usize,
-    handle: ObjectId,
+    handle: bifrost_types::ScheduledSendHandle,
     scheduled: SystemTime,
-) -> AccountFuture<Result<ObjectId, AccountError>> {
+) -> AccountFuture<Result<bifrost_types::ScheduledSendHandle, AccountError>> {
     Box::pin(async move {
         let window = std::time::Duration::from_secs(max_delayed_send as u64);
         bifrost_types::validate_scheduled(scheduled, Some(window))?;
@@ -1085,7 +1132,7 @@ pub(crate) fn reschedule_send(
                     );
                     finish_partial(error, record)
                 })?;
-        Ok(ObjectId(new_id.into_string()))
+        Ok(bifrost_types::ScheduledSendHandle(new_id.into_string()))
     })
 }
 

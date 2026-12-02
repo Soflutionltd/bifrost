@@ -431,19 +431,26 @@ impl Account for StubAccount {
         Box::pin(async { Err(unsupported(AccountOperation::DraftDiscard)) })
     }
 
-    fn draft_send(&self, _draft: DraftHandle) -> AccountFuture<Result<SendReceipt, AccountError>> {
+    fn draft_send(
+        &self,
+        _draft: DraftHandle,
+        _save_to_sent: Option<bool>,
+    ) -> AccountFuture<Result<SendReceipt, AccountError>> {
         Box::pin(async { Err(unsupported(AccountOperation::DraftSend)) })
     }
 
-    fn cancel_scheduled_send(&self, _handle: ObjectId) -> AccountFuture<Result<(), AccountError>> {
+    fn cancel_scheduled_send(
+        &self,
+        _handle: bifrost_types::ScheduledSendHandle,
+    ) -> AccountFuture<Result<(), AccountError>> {
         Box::pin(async { Err(unsupported(AccountOperation::CancelScheduledSend)) })
     }
 
     fn reschedule_send(
         &self,
-        _handle: ObjectId,
+        _handle: bifrost_types::ScheduledSendHandle,
         _scheduled: std::time::SystemTime,
-    ) -> AccountFuture<Result<ObjectId, AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ScheduledSendHandle, AccountError>> {
         Box::pin(async { Err(unsupported(AccountOperation::RescheduleSend)) })
     }
 

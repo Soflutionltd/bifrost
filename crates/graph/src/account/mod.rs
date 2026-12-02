@@ -959,8 +959,14 @@ impl Account for GraphAccount {
         Box::pin(async move { pim::draft_discard(account, draft).await })
     }
 
-    fn draft_send(&self, draft: DraftHandle) -> AccountFuture<Result<SendReceipt, AccountError>> {
+    fn draft_send(
+        &self,
+        draft: DraftHandle,
+        _save_to_sent: Option<bool>,
+    ) -> AccountFuture<Result<SendReceipt, AccountError>> {
         let account = self.clone();
+        // Graph files the Sent copy server-side and has no toggle for it,
+        // exactly as `send_message` documents for `SendRequest::save_to_sent`.
         Box::pin(async move {
             pim::draft_send(account, draft)
                 .await
@@ -968,16 +974,19 @@ impl Account for GraphAccount {
         })
     }
 
-    fn cancel_scheduled_send(&self, handle: ObjectId) -> AccountFuture<Result<(), AccountError>> {
+    fn cancel_scheduled_send(
+        &self,
+        handle: bifrost_types::ScheduledSendHandle,
+    ) -> AccountFuture<Result<(), AccountError>> {
         let account = self.clone();
         Box::pin(async move { pim::cancel_scheduled_send(account, handle).await })
     }
 
     fn reschedule_send(
         &self,
-        handle: ObjectId,
+        handle: bifrost_types::ScheduledSendHandle,
         scheduled: std::time::SystemTime,
-    ) -> AccountFuture<Result<ObjectId, AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ScheduledSendHandle, AccountError>> {
         let account = self.clone();
         Box::pin(async move { pim::reschedule_send(account, handle, scheduled).await })
     }

@@ -699,9 +699,12 @@ impl SyncEngine {
         &self,
         account_id: &AccountId,
         draft: bifrost_types::DraftHandle,
+        save_to_sent: Option<bool>,
     ) -> Result<bifrost_types::SendReceipt, Error> {
-        self.direct_call(account_id, |account| account.draft_send(draft))
-            .await
+        self.direct_call(account_id, |account| {
+            account.draft_send(draft, save_to_sent)
+        })
+        .await
     }
 
     /// Cancel a previously scheduled send. Forwards to
@@ -710,7 +713,7 @@ impl SyncEngine {
     pub async fn cancel_scheduled_send(
         &self,
         account_id: &AccountId,
-        handle: bifrost_types::ObjectId,
+        handle: bifrost_types::ScheduledSendHandle,
     ) -> Result<(), Error> {
         self.direct_call(account_id, |account| account.cancel_scheduled_send(handle))
             .await
@@ -718,13 +721,13 @@ impl SyncEngine {
 
     /// Reschedule a previously scheduled send to a new instant. Forwards
     /// to [`Account::reschedule_send`]; returns the (possibly new)
-    /// submission id.
+    /// scheduled-send handle.
     pub async fn reschedule_send(
         &self,
         account_id: &AccountId,
-        handle: bifrost_types::ObjectId,
+        handle: bifrost_types::ScheduledSendHandle,
         scheduled: std::time::SystemTime,
-    ) -> Result<bifrost_types::ObjectId, Error> {
+    ) -> Result<bifrost_types::ScheduledSendHandle, Error> {
         self.direct_call(account_id, |account| {
             account.reschedule_send(handle, scheduled)
         })

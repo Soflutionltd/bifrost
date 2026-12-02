@@ -1,5 +1,11 @@
 use super::test_support::*;
 
+/// The receipt id IMAP reports when no APPENDUID identifies a Sent copy: a
+/// correlation token, never an `ObjectId` a message door would decode.
+fn correlation(token: &str) -> bifrost_types::SubmissionRef {
+    bifrost_types::SubmissionRef::Correlation(bifrost_types::CorrelationToken(token.to_owned()))
+}
+
 /// Save a draft against a LITERAL+ UIDPLUS server that answers the APPEND to
 /// Drafts with `reply`.
 async fn draft_create_answered(
@@ -90,7 +96,10 @@ async fn sent_append_with_appenduid_reports_the_filed_copy() {
         crate::types::UidValidity::new(7).expect("nonzero epoch"),
         crate::types::Uid::new(3).expect("valid protocol test value"),
     );
-    assert_eq!(receipt.id, filed);
+    assert_eq!(
+        receipt.id,
+        bifrost_types::SubmissionRef::Message(filed.clone())
+    );
     assert!(matches!(
         receipt.sent_copy,
         bifrost_types::SentCopy::Filed { id: Some(ref id) } if *id == filed
@@ -100,7 +109,7 @@ async fn sent_append_with_appenduid_reports_the_filed_copy() {
 #[tokio::test]
 async fn sent_append_without_appenduid_is_filed_but_unidentified() {
     let receipt = sent_append_receipt(Some("OK done")).await;
-    assert_eq!(receipt.id.0, "imapmsgid1:m1@example.com");
+    assert_eq!(receipt.id, correlation("imapmsgid1:m1@example.com"));
     assert!(matches!(
         receipt.sent_copy,
         bifrost_types::SentCopy::Filed { id: None }
@@ -110,7 +119,7 @@ async fn sent_append_without_appenduid_is_filed_but_unidentified() {
 #[tokio::test]
 async fn refused_sent_append_reports_the_copy_not_filed() {
     let receipt = sent_append_receipt(Some("NO [OVERQUOTA] full")).await;
-    assert_eq!(receipt.id.0, "imapmsgid1:m1@example.com");
+    assert_eq!(receipt.id, correlation("imapmsgid1:m1@example.com"));
     assert!(
         matches!(
             receipt.sent_copy,
@@ -129,7 +138,7 @@ async fn refused_sent_append_reports_the_copy_not_filed() {
 #[tokio::test]
 async fn sent_append_cut_off_after_the_write_is_uncertain() {
     let receipt = sent_append_receipt(None).await;
-    assert_eq!(receipt.id.0, "imapmsgid1:m1@example.com");
+    assert_eq!(receipt.id, correlation("imapmsgid1:m1@example.com"));
     assert!(
         matches!(receipt.sent_copy, bifrost_types::SentCopy::Uncertain { .. }),
         "{:?}",
@@ -163,7 +172,7 @@ async fn sent_copy_without_a_sent_folder_or_request_writes_nothing() {
         declined.sent_copy,
         bifrost_types::SentCopy::NotRequested
     ));
-    assert_eq!(declined.id.0, "imapmsgid1:m1@example.com");
+    assert_eq!(declined.id, correlation("imapmsgid1:m1@example.com"));
 }
 
 /// The wire drops the Bcc while the filed Sent copy keeps it; both carry the
@@ -204,7 +213,10 @@ async fn send_message_files_the_bcc_bearing_copy_and_transmits_without_it() {
         crate::types::UidValidity::new(7).expect("nonzero epoch"),
         crate::types::Uid::new(3).expect("valid protocol test value"),
     );
-    assert_eq!(receipt.id, filed);
+    assert_eq!(
+        receipt.id,
+        bifrost_types::SubmissionRef::Message(filed.clone())
+    );
     assert!(matches!(
         receipt.sent_copy,
         bifrost_types::SentCopy::Filed { id: Some(ref id) } if *id == filed
@@ -235,7 +247,10 @@ async fn send_message_partial_accept_reports_the_refused_recipient_and_still_fil
     assert!(rendered.sent_copy.is_none());
     assert_eq!(sent.appended.unwrap(), rendered.raw);
     assert_refused(&receipt, "b@example.com");
-    assert_eq!(receipt.id.0, format!("imapmsgid1:{}", rendered.message_id));
+    assert_eq!(
+        receipt.id,
+        correlation(&format!("imapmsgid1:{}", rendered.message_id))
+    );
     assert!(matches!(
         receipt.sent_copy,
         bifrost_types::SentCopy::Filed { id: None }
@@ -264,7 +279,7 @@ async fn send_raw_message_transmits_as_given_and_files_the_verbatim_original() {
     let receipt = sent.outcome.expect("a recipient accepted the message");
     assert_eq!(sent.appended.unwrap(), RAW_WITH_BCC.as_bytes());
     assert_refused(&receipt, "b@example.com");
-    assert_eq!(receipt.id.0, "imapmsgid1:r1@example.com");
+    assert_eq!(receipt.id, correlation("imapmsgid1:r1@example.com"));
     assert!(matches!(
         receipt.sent_copy,
         bifrost_types::SentCopy::Filed { id: None }
@@ -295,7 +310,7 @@ async fn send_raw_message_declined_copy_writes_nothing() {
             receipt.sent_copy,
             bifrost_types::SentCopy::NotRequested
         ));
-        assert_eq!(receipt.id.0, "imapmsgid1:r1@example.com");
+        assert_eq!(receipt.id, correlation("imapmsgid1:r1@example.com"));
     }
 }
 

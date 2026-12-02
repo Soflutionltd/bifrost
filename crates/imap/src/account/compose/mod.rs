@@ -6,8 +6,8 @@ use super::message_targets::pim_operand;
 use super::{DecodedObjectId, ImapAccount, decode_object_id, encode_object_id};
 use crate::types::Flag;
 use bifrost_types::compose::{
-    Address, DraftDiscardFailure, DraftHandle, DraftPatch, RecipientNotAccepted, SendReceipt,
-    SendRequest, SentCopy, SentCopyNotFiled,
+    Address, CorrelationToken, DraftDiscardFailure, DraftHandle, DraftPatch, RecipientNotAccepted,
+    SendReceipt, SendRequest, SentCopy, SentCopyNotFiled, SubmissionRef,
 };
 use bifrost_types::container::FolderRole;
 use bifrost_types::ids::ObjectId;
@@ -219,8 +219,9 @@ pub(crate) fn send_raw_message(
 pub(crate) fn draft_send(
     account: ImapAccount,
     draft: DraftHandle,
+    save_to_sent: Option<bool>,
 ) -> AccountFuture<Result<SendReceipt, AccountError>> {
-    draft_send_with_clock(account, draft, jiff::Timestamp::now)
+    draft_send_with_clock(account, draft, save_to_sent, jiff::Timestamp::now)
 }
 
 /// `draft_send` with the send-time clock injected, so a scripted test can
@@ -230,6 +231,7 @@ pub(crate) fn draft_send(
 pub(super) fn draft_send_with_clock(
     account: ImapAccount,
     draft: DraftHandle,
+    save_to_sent: Option<bool>,
     now: fn() -> jiff::Timestamp,
 ) -> AccountFuture<Result<SendReceipt, AccountError>> {
     Box::pin(async move {
@@ -272,14 +274,10 @@ pub(super) fn draft_send_with_clock(
         // Sent. The Sent copy is the saved draft `raw`, which retains the
         // `Bcc:` header (the sender's record of who was blind copied) -
         // only `parsed.body` (the transmitted bytes) strips it.
-        let receipt = append_to_sent_or_fallback(
-            &account,
-            raw,
-            submission.save_to_sent_default(),
-            &parsed.message_id,
-        )
-        .await
-        .with_recipients_not_accepted(not_accepted);
+        let save = save_to_sent.unwrap_or_else(|| submission.save_to_sent_default());
+        let receipt = append_to_sent_or_fallback(&account, raw, save, &parsed.message_id)
+            .await
+            .with_recipients_not_accepted(not_accepted);
 
         // Discard the original draft. The draft is discarded even when the
         // Sent copy above was not filed: a submitted message left in Drafts,
@@ -317,9 +315,11 @@ pub(super) fn draft_send_with_clock(
 }
 
 /// Append the raw message to the Sent folder when requested and a Sent
-/// role folder resolves. Returns the real APPENDUID-derived `ObjectId`
-/// when the server surfaces one under UIDPLUS, else the supplied
-/// fallback `Message-ID` (controlled domain). A failed APPEND after a
+/// role folder resolves. The receipt id is `SubmissionRef::Message` of the
+/// APPENDUID-derived `ObjectId` when the server surfaces one under UIDPLUS,
+/// else `SubmissionRef::Correlation` of the supplied `Message-ID`
+/// (`imapmsgid1:<Message-ID>`), which names no addressable IMAP object and
+/// is deliberately not an `ObjectId`. A failed APPEND after a
 /// committed send is non-fatal: the send already succeeded, so we never
 /// re-drive SMTP. The receipt's `sent_copy` says what happened: an APPEND
 /// failure whose transmission evidence leaves its application unknown is
@@ -335,7 +335,11 @@ pub(super) async fn append_to_sent_or_fallback(
     save: bool,
     fallback_message_id: &str,
 ) -> SendReceipt {
-    let fallback = || ObjectId(format!("imapmsgid1:{fallback_message_id}"));
+    let fallback = || {
+        SubmissionRef::Correlation(CorrelationToken(format!(
+            "imapmsgid1:{fallback_message_id}"
+        )))
+    };
     let not_filed =
         |reason, detail| SendReceipt::new(fallback(), SentCopy::NotFiled { reason, detail });
     if !save {
@@ -378,7 +382,10 @@ pub(super) async fn append_to_sent_or_fallback(
             uid,
         })) => {
             let id = encode_object_id(&sent, uidvalidity, uid);
-            SendReceipt::new(id.clone(), SentCopy::Filed { id: Some(id) })
+            SendReceipt::new(
+                SubmissionRef::Message(id.clone()),
+                SentCopy::Filed { id: Some(id) },
+            )
         }
         // Filed, but the server gave no UIDPLUS code to identify the copy.
         Ok(None) => SendReceipt::new(fallback(), SentCopy::Filed { id: None }),
