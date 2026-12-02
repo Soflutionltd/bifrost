@@ -112,8 +112,11 @@ through discovery. Bare public cursors cannot resume under the old scope.
 - `public_folders.rs` - `PublicFolders`: discovery policy, routing and metadata,
   discovery completeness, missing-route classification and bounded item shapes.
   Routing and metadata publish together under one discovery write lock.
-- `public_write.rs` - unversioned public mail flag updates and permanent
-  deletion over EWS, with one operation verdict per submitted item.
+- `public_write.rs` - unversioned public mail flag updates, permanent deletion
+  and moves with a public folder on either side over EWS, with one verdict
+  per submitted item.
+- `translate.rs` - `translateExchangeIds` wire types and the owner-scoped call
+  (`/me` or `/users/{key}`) shared by EWS push and mixed public-folder moves.
 - `etag_index.rs` - the bounded `EtagIndex` and its observation transitions.
 - `capabilities.rs` - `build_capabilities` per `PushConfig`.
 - `cursor.rs` - `GraphCursorKind`, `GraphCursorPayload`,
@@ -2328,25 +2331,60 @@ selects `AlwaysOverwrite`. A server that requires a key returns a per-item
 unsupported failure with acknowledged evidence. The versioned flag door
 refuses public ids before preflight.
 
-The EWS verdict requires one response message for the submitted operation,
-a consistent class and response code, and a matching native id when the
-server returns one. A correlated `ErrorItemNotFound` skips the single source.
+The EWS flag and destroy verdict requires one response message for the
+submitted operation, a consistent class and response code, and a matching
+native id when the server returns one. A correlated `ErrorItemNotFound`
+skips the single source.
 An explicit refusal fails the item and leaves folder routing intact. Missing,
 contradictory or unreadable verdicts carry non-replayable `PartialResponse`
 evidence for target read-back. Missing source routing fails locally. In
 particular the synthetic, unsent message `NotFound` after discovery cannot
 establish that an uncertain destroy landed.
 
-Moves and typed PIM mail writes still refuse public items. Bulk and typed
-moves reject tagged public destinations before any REST request, including
-`add_to_container` before thread expansion. A tagged destination without
-routing fails locally with an unsent routing conflict. A browse cannot prove
-the destination is absent, and Outlook users expect the source to stay in
-place while the destination is unavailable. A known bare public destination
-retains its legacy refusal. Every other destination must prove itself a REST
-folder before any move is sent: `admit_move_destination` GETs
-`mailFolders/{native}?$select=id` on the destination's owning mailbox, once
-per bulk chunk and once per typed call (before thread expansion), and the
+Unversioned bulk moves with a tagged public mail folder on either side use one
+EWS `MoveItem` per source item with `ReturnNewItemIds` enabled and replay
+disabled. This covers public to public, Graph mailbox (primary or a configured
+shared mailbox) to public, and public to Graph mailbox, because filing mail
+between the Inbox and a public folder is how Outlook users use public folders,
+and Exchange documents MoveItem in both directions. Every request rides the
+content route of its public side, the pair Microsoft requires for public
+content operations: the source folder's for a public source, the destination
+folder's for a mailbox source. A public destination needs discovery metadata
+identifying a mail container. A mailbox destination first passes the REST
+folder proof below, then its concrete id is translated restId to ewsId through
+its own mailbox's `translateExchangeIds`; a mailbox source message is
+translated the same way, grouped per owner. A translation that is refused,
+omitted or fails fails that item unsent (a destination failure fails every
+public source of the chunk, destination-scoped) and nothing is moved for it.
+Each translated id needs exactly one answer that converts or refuses; a
+repeated or contradictory answer is a contract violation, and a repeated
+input is converted once. A destination route lost between admission and a
+mailbox source's MoveItem fails that item as unsent stale state scoped to the
+destination, never as a missing source message.
+Cross-store routing has no live verification on Exchange.
+
+An acknowledged move reports `MutationSuccess::Moved` under the original
+batch key. A replacement is the returned EWS id qualified with a public
+destination, or translated ewsId to restId in a mailbox destination and
+owner-qualified. A missing or unusable returned id, or a failed back
+translation, leaves `replacement: None`: the acknowledgment never depends on
+the optional correlation. A missing or contradictory verdict remains uncertain
+because the source id cannot identify the resulting item. Move
+`ErrorItemNotFound` alone fails the item because it does not independently
+establish source absence. Outlook users expect an unavailable destination to
+leave the source in view. A mailbox source moved over EWS drops its cached
+REST validator.
+
+A move with a caller version that has a public folder on either side is
+refused unsent: EWS `MoveItem` has no equivalent of the REST `If-Match`
+precondition, and the caller's guard must not be silently dropped. Typed PIM
+public mail writes are refused before write dispatch. Tagged public destinations take the EWS
+admission path before REST. An unrouted tagged destination fails locally with
+an unsent conflict. Known bare public destinations retain the legacy refusal.
+A REST move requires positive proof of the destination folder.
+`admit_move_destination` GETs `mailFolders/{native}?$select=id` on the
+destination's owning mailbox, once per bulk chunk with REST sources and once
+per typed call (before thread expansion), and the
 move names the concrete id that lookup returned, so well-known names resolve
 to the folder observed. A bare id cannot say whether it is a primary folder or
 a legacy pre-tagging public EWS folder held by a queued move, and discovery
@@ -3536,10 +3574,11 @@ bulk mutation and typed PIM PATCH/move writes. It constructs owner-routed
 message URLs, native move destinations and observed If-Match headers.
 `same_mailbox_destination` owns the cross-mailbox rule; `refuse_message_write`
 owns the REST-side public item refusal, and `admit_move_destination` owns
-destination admission: the public refusal, then the REST folder proof. Unversioned bulk flags and destroy take the EWS arm before REST
-preflight. Destination admission remains before
-thread expansion and at the direct move door: either entry point must refuse
-without contacting a public folder through REST.
+REST destination admission: the public refusal, then the REST folder proof.
+Unversioned bulk flags, destroy, and moves touching a public folder select EWS
+before REST write preflight; a mailbox destination of a public-source move is
+still REST-proved first. Typed destination admission remains before thread expansion
+and at the direct move door.
 
 `fetch_message_observation` owns routed message GETs and owner-qualified etag
 cache admission for both preflights. Bulk writes retain cache-or-GET behavior
@@ -3617,7 +3656,8 @@ in `reference/types.md`. Bulk flags/moves/destroy and PIM message PATCH/move app
 it to 404 answers, including message-scoped NotFound during validator preflight. A move response
 needs native ErrorItemNotFound to establish subject absence: a bare 404 or
 folder-not-found answer may instead name its destination and retains its error.
-Unsupported public-folder routes are refused before those observations. Missing
+Unsupported public-folder routes are refused before those observations.
+Public EWS move refusals use the separate EWS verdict rules above. Missing
 destinations are errors. PIM read-modify-write resolution skips vanished subjects
 without shifting a surviving message's routing id. A 404 invalidates its cached
 validator and contributes no committed partial-effect step. Property-clear absence

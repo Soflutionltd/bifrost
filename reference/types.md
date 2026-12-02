@@ -1112,6 +1112,12 @@ this owner. A skip is `MutationSuccess::Skipped`, never an applied write or a
 committed partial-effect step. Other provider adapters must explicitly apply the
 policy where they establish subject absence.
 
+An acknowledged identity-changing move can report
+`MutationSuccess::Moved { replacement }`. Its batch key is still the
+submitted source id. The optional replacement addresses the destination
+item. An omitted replacement leaves its identity unknown even though the
+provider acknowledged the move.
+
 Recipient validation accepts the calling `Protocol` and stamps empty-send
 refusals. Provider-neutral MIME rendering and header resolution pass `Unknown`;
 account boundaries stamp their protocol when propagating renderer failures.

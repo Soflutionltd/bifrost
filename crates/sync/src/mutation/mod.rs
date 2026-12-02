@@ -74,6 +74,10 @@ pub struct MutationReport {
 pub enum TargetOutcome {
     /// The provider reported the requested change applied.
     Applied,
+    /// An acknowledged move, with the destination id if the provider returned one.
+    Moved {
+        replacement: Option<bifrost_types::ObjectId>,
+    },
     /// The provider changed the target in a weaker way than requested. The
     /// request is not claimed satisfied.
     Downgraded(bifrost_types::MutationEffect),
@@ -123,7 +127,12 @@ impl MutationReport {
             .count() as u64
     }
     pub fn applied(&self) -> u64 {
-        self.count(|outcome| matches!(outcome, TargetOutcome::Applied))
+        self.count(|outcome| {
+            matches!(
+                outcome,
+                TargetOutcome::Applied | TargetOutcome::Moved { .. }
+            )
+        })
     }
     /// Targets successfully changed in a weaker way than requested.
     pub fn downgraded(&self) -> u64 {

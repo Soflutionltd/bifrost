@@ -6,13 +6,11 @@
 //! The engine drives sessions in `super::super::ews_stream`. Registration
 //! creates no EWS subscription and starts no provider worker.
 
-use crate::client::Resource;
 use std::collections::{HashMap, HashSet};
 
 use bifrost_types::{
     AccountError, AccountOperation, CursorScope, ErrorScope, ProtocolErrorKind, SubscriptionHandle,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::account::GraphAccount;
 use crate::account::graph_error::{
@@ -40,46 +38,11 @@ pub(crate) struct EwsSubscriptionScope {
     pub(crate) ews_folder_id: String,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TranslateExchangeIdsRequest {
-    input_ids: Vec<String>,
-    source_id_type: &'static str,
-    target_id_type: &'static str,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct TranslateExchangeIdsResponse {
-    pub(super) value: Vec<TranslatedExchangeId>,
-}
-
-/// One `convertIdResult`.
-///
-/// Graph answers PER input id inside an otherwise successful 200: a converted
-/// id carries `targetId`, an id it could not convert carries `errorDetails`
-/// and no target. Requiring `targetId` made a single refused id fail
-/// deserialization of the whole response, so one stale folder surfaced as a
-/// terminal `Protocol(ParseFailed)` naming nothing instead of a
-/// scope-correlated refusal naming the folder and Graph's own code.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct TranslatedExchangeId {
-    pub(super) source_id: String,
-    pub(super) target_id: Option<String>,
-    pub(super) error_details: Option<ConvertIdError>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ConvertIdError {
-    pub(super) code: Option<String>,
-    pub(super) message: Option<String>,
-}
-
-/// Graph caps `translateExchangeIds`' `inputIds` collection at 1,000 strings
-/// and rejects the whole request above it.
-pub(super) const TRANSLATE_EXCHANGE_IDS_MAX_INPUTS: usize = 1_000;
+#[cfg(test)]
+pub(super) use crate::account::translate::{ConvertIdError, TranslateExchangeIdsResponse};
+pub(super) use crate::account::translate::{
+    TRANSLATE_EXCHANGE_IDS_MAX_INPUTS, TranslatedExchangeId,
+};
 
 /// The Graph `restId` this scope contributes to the EWS Subscribe request, or
 /// `None` when an EWS streaming session cannot subscribe to it at all.
@@ -199,21 +162,13 @@ pub(super) async fn translate_ews_scopes(
     let mut translated = Vec::new();
     let mut chunk_failures: HashMap<String, AccountError> = HashMap::new();
     for input_ids in translation_input_chunks(&pending) {
-        let request = TranslateExchangeIdsRequest {
-            input_ids,
-            source_id_type: "restId",
-            target_id_type: "ewsId",
-        };
-        match account
-            .mailboxes
-            .primary()
-            .post::<TranslateExchangeIdsResponse, _>(
-                Resource::Outlook,
-                "/me/translateExchangeIds",
-                &request,
-                bifrost_net::ReplayPolicy::Idempotent,
-            )
-            .await
+        match crate::account::translate::translate(
+            account.mailboxes.primary(),
+            input_ids.clone(),
+            "restId",
+            "ewsId",
+        )
+        .await
         {
             Ok(response) => translated.extend(response.value),
             Err(error) => {
@@ -231,7 +186,7 @@ pub(super) async fn translate_ews_scopes(
                 // as a whole-request `Err`, which is the behavior that was
                 // there before.
                 let error = into_account_error(error, translate_error_context());
-                for source_id in &request.input_ids {
+                for source_id in &input_ids {
                     chunk_failures.insert(source_id.clone(), error.clone());
                 }
             }
@@ -357,6 +312,7 @@ pub(super) fn reconcile_translated_ews_scopes(
                 error_scope,
                 details.code.as_deref(),
                 details.message.as_deref(),
+                bifrost_types::TransmissionState::Acknowledged,
             ),
             None => protocol_violation(
                 ProtocolErrorKind::ContractViolation,

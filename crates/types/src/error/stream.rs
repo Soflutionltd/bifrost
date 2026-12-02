@@ -45,6 +45,9 @@ impl<T, K> ItemOutcome<T, K> {
 pub enum MutationSuccess {
     /// The requested mutation was performed as asked.
     Applied,
+    /// The provider acknowledged the move. The batch key remains the source
+    /// id. A replacement, when returned, identifies the destination item.
+    Moved { replacement: Option<ObjectId> },
     /// Nothing was done, and nothing needed to be: the target was already
     /// in the requested state.
     Skipped,

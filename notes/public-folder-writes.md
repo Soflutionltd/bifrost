@@ -193,6 +193,65 @@ because the two executors share nothing below the decision.
    - Whether source routing headers suffice across content mailboxes is
      unverified.
 
+   Link 4 implementation: unversioned bulk moves between tagged public
+   mail folders resolve both routes before dispatch. The single MoveItem uses
+   the source content headers and native destination id, requests
+   ReturnNewItemIds, and disables replay. The destination must have a
+   discovered mail class. Tagged destinations bypass REST admission. A
+   successful reply with or without a returned id reports Moved under the
+   source batch key. Sync counts both as applied and preserves the optional
+   replacement in its report. Uncertain EWS moves are unconfirmed without
+   source-id read-back. A MoveItem ErrorItemNotFound does not prove source
+   absence and stays in the failure lane, so Outlook users do not see a
+   source disappear on an ambiguous refusal. Explicit provider verdicts
+   govern attempts across public content mailboxes. The transcript pins
+   source-header selection. Cross-content delivery has no live verification.
+   The Graph transcript fails when the EWS dispatch is disabled. The Sync
+   regression fails when uncertain EWS moves enter source-id read-back.
+
+   **Ruling: mixed Graph mailbox and public-folder bulk moves are built, both
+   directions, primary and shared mailboxes.** Sparred with codex (session
+   01a238de-b1eb-7a22-b168-c749100f553a). Filing mail between the Inbox and a
+   public folder is the Outlook use of public folders, and Microsoft documents
+   MoveItem in both directions; refusal had no evidence beyond the missing
+   live check, which every EWS write here shares. Mechanism:
+   - Route: every MoveItem rides the content header pair of its public side
+     (source folder for a public source, destination folder for a mailbox
+     source). Microsoft lists MoveItem among public content operations that
+     need both headers; a mailbox-only route has no evidence it reaches a
+     public folder. Public-to-public keeps the source pair. One route per
+     attempt, replay disabled, never a re-dispatch through another anchor.
+   - Ids: translateExchangeIds runs in the owning mailbox through the
+     configured client (`/me` or `/users/{key}`), the same key every REST call
+     for that mailbox uses. Mailbox sources are grouped per owner; a mailbox
+     destination is REST-proved first, then its concrete id translated. The
+     wire types moved out of push into one shared module.
+   - Failures before MoveItem are per item and unsent; a destination
+     translation failure fails every public source of the chunk,
+     destination-scoped. A translation miss never claims source absence.
+   - After a correlated Success/NoError the move is acknowledged first. The
+     replacement is the returned id qualified with a public destination, or
+     translated back to restId in the destination mailbox and owner-qualified;
+     a missing, unusable or untranslatable id yields `Moved { replacement:
+     None }`. This also changed link 4's parser: an unusable returned id on a
+     well-formed success no longer makes the move uncertain.
+   - A caller version on any move touching a public folder is refused unsent:
+     MoveItem has no If-Match equivalent, and the guard must not be dropped.
+   - No item-class refusal for public to mailbox: no evidence Graph hides
+     IPM.Post items in mail folders from message delta or hydration.
+   Rejected: primary-only (draws the line at configuration, not evidence) and
+   keeping the refusal (C). Residual, unverified live: cross-store routing in
+   each combination, and whether a shared-mailbox key accepted for REST mail
+   is also accepted by `/users/{key}/translateExchangeIds` (a refusal there is
+   an unsent item failure). Cancellation between an acknowledged MoveItem and
+   the stream's chunk delivery, including during the replacement lookup, is a
+   cross-cutting bulk-stream gap filed in `notes/todo.md`. Link 5 must reuse
+   this planner and the version rule for `move_messages`, `add_to_container`
+   and `move_thread`, with per-item verdicts on thread expansion.
+
+   - [Microsoft public-folder access and routing](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/public-folder-access-with-ews-in-exchange)
+   - [Microsoft MoveItem response contract](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/moveitem-operation)
+
 5. **Typed doors.** `set_is_read`, `set_category` (read-modify-write under a
    fresh `ChangeKey`, which is the Outlook "categorize" action), the starred
    flag, `add_to_container` and `move_messages`, with typed partial-commit

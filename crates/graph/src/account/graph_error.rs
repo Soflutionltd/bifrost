@@ -1255,6 +1255,7 @@ pub(crate) fn id_translation_refused(
     scope: ErrorScope,
     code: Option<&str>,
     _message: Option<&str>,
+    transmission: TransmissionState,
 ) -> AccountError {
     let code = code.and_then(bifrost_net::account_error::correlation_id);
     let detail = DiagnosticText::support_only("translateExchangeIds refused an id");
@@ -1272,9 +1273,10 @@ pub(crate) fn id_translation_refused(
                 code,
             ))));
     }
-    // A complete response arrived and named this id; only the conversion
-    // failed.
-    builder = push_attempt(builder, TransmissionState::Acknowledged);
+    // `transmission` is the state of the operation the error is filed
+    // against: a subscription preflight reports the translation request it
+    // made, a move reports that the move itself was never sent.
+    builder = push_attempt(builder, transmission);
     builder
         .try_build()
         .expect("valid account error classification")

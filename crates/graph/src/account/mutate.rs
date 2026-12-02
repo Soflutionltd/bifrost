@@ -259,16 +259,45 @@ async fn submit_batch_with_version(
     // One destination proof per chunk, metered with the chunk it admits.
     let (metered, tally) = account.metered();
     let account = &metered;
-    // Public item identities cannot go to REST, whose 404 would look like
-    // subject absence. Only the unversioned flag/destroy doors admit them.
-    // The destination is admitted once per chunk: a stream pulls targets
-    // incrementally, so one proof for the whole stream could grow stale.
+    // Select the EWS destination before any REST proof. Public sources never
+    // go to REST, whose 404 could look like absence. Every move touching a
+    // public folder is one EWS MoveItem per item; a public destination takes
+    // every source of the chunk, a mailbox destination only public sources.
     let mut admitted_kind = None;
+    let mut public_move = None;
+    let mut public_destination = false;
+    let mut landing_error = None;
     let destination_error = match kind {
         MutationKind::Move(destination) => match folder_destination(destination.clone()) {
+            Some(folder) if super::foreign::public_folder_native(&folder.0).is_some() => {
+                public_destination = true;
+                match super::public_write::admit_move(account, &folder).await {
+                    Ok(write) => {
+                        public_move = Some(write);
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
+            }
             Some(folder) => {
                 match admit_move_destination(account, &folder, operation_for_kind(kind)).await {
                     Ok(concrete) => {
+                        // Only an unversioned chunk with a public source pays
+                        // for the destination's EWS id.
+                        if expected.is_none()
+                            && ids.iter().any(|id| {
+                                super::foreign::parse_message_id(id)
+                                    .public_folder()
+                                    .is_some()
+                            })
+                        {
+                            match super::public_write::admit_mailbox_landing(account, &concrete)
+                                .await
+                            {
+                                Ok(write) => public_move = Some(write),
+                                Err(error) => landing_error = Some(error),
+                            }
+                        }
                         admitted_kind = Some(MutationKind::Move(MembershipScope::Folder(concrete)));
                         None
                     }
@@ -283,6 +312,7 @@ async fn submit_batch_with_version(
     let (supported, refused): (Vec<ObjectId>, Vec<ObjectId>) =
         ids.iter().cloned().partition(|id| {
             destination_error.is_none()
+                && !public_destination
                 && refuse_message_write(id, operation_for_kind(kind)).is_ok()
         });
     let ids = supported.as_slice();
@@ -310,18 +340,66 @@ async fn submit_batch_with_version(
             Some(super::public_write::Write::Flags(FlagPatch::from_op(op)))
         }
         (MutationKind::Destroy, None) => Some(super::public_write::Write::Destroy),
+        (MutationKind::Move(_), None) => public_move,
         _ => None,
+    };
+    // Mailbox sources moving into a public folder need EWS ids, converted
+    // per owning mailbox before the first MoveItem of the chunk.
+    let translated_sources = match public_write
+        .as_ref()
+        .and_then(super::public_write::Write::public_landing)
+    {
+        Some(_) if destination_error.is_none() => {
+            let mailbox: Vec<ObjectId> = refused
+                .iter()
+                .filter(|id| {
+                    super::foreign::parse_message_id(id)
+                        .public_folder()
+                        .is_none()
+                })
+                .cloned()
+                .collect();
+            super::public_write::translate_sources(account, &mailbox).await
+        }
+        _ => HashMap::new(),
     };
     for id in refused {
         let parsed = super::foreign::parse_message_id(&id);
+        let landing = public_write
+            .as_ref()
+            .and_then(super::public_write::Write::public_landing);
         if let (Some(write), Some(folder)) = (&public_write, parsed.public_folder()) {
             preflight_outcomes.push(
                 super::public_write::submit(account, &id, folder, parsed.native_id(), write).await,
             );
+        } else if let (Some(write), Some(destination)) = (&public_write, landing)
+            && let Some(source) = translated_sources.get(&id).cloned()
+        {
+            let outcome = match source {
+                Ok(ews) => {
+                    super::public_write::submit(account, &id, &destination.0, &ews, write).await
+                }
+                Err(error) => ItemOutcome::Failed(BatchFailure::new(id.clone(), error)),
+            };
+            if matches!(outcome, ItemOutcome::Succeeded(_)) {
+                // The REST validator named the item in its old folder.
+                account.etag_index.write().await.remove(&id.0);
+            }
+            preflight_outcomes.push(outcome);
+        } else if let (Some(error), Some(_)) = (&landing_error, parsed.public_folder()) {
+            preflight_outcomes.push(ItemOutcome::Failed(BatchFailure::new(
+                id.clone(),
+                error.clone(),
+            )));
         } else {
             preflight_outcomes.push(ItemOutcome::Failed(BatchFailure::new(
                 id.clone(),
                 destination_error.clone().unwrap_or_else(|| {
+                    if matches!(kind, MutationKind::Move(_)) {
+                        return super::public_write::versioned_public_move_refusal(
+                            ErrorScope::Message { id: id.clone() },
+                        );
+                    }
                     super::graph_error::unsupported_item_error(
                         operation_for_kind(kind),
                         ErrorScope::Message { id: id.0.into() },

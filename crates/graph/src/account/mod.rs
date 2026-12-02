@@ -36,6 +36,7 @@ mod push_tasks;
 mod reactions;
 mod scope;
 mod scopes;
+mod translate;
 mod wire_item;
 
 #[cfg(test)]

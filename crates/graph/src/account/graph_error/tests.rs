@@ -1567,6 +1567,7 @@ fn auxiliary_provider_prose_never_enters_support_exports() {
             ErrorScope::Account,
             Some(code),
             Some("Bearer echoed-credential"),
+            bifrost_types::TransmissionState::Acknowledged,
         );
         assert!(!format!("{:?}", error.support_internal()).contains("echoed-credential"));
     }

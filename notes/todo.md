@@ -490,8 +490,34 @@ face.
   public-folder items where permissions allow). The chain, its link plan and
   the spar findings live in `notes/public-folder-writes.md`. Links 1 to 3
   built flag observation, unversioned bulk flags, bulk destroy, tagged public
-  folder ids, and positive REST admission of bare move destinations. Public
-  moves, typed writes and versioned flag updates remain refused.
+  folder ids, and positive REST admission of bare move destinations. Link 4
+  built unversioned bulk moves with a public folder on either side (public to
+  public, and mixed with primary or shared Graph mailboxes, ruled in the
+  design document). Link 5 (typed doors) remains; typed writes and versioned
+  flag updates and moves stay refused until then.
+
+- **Graph bulk mutation streams lose acknowledged per-item outcomes on drop.**
+  `bulk_mutation_stream` yields a chunk's outcomes only after `submit_batch`
+  returns. For the per-item EWS writes (public flags, destroy, moves) a
+  stream dropped after item A's write was acknowledged but before the chunk
+  finishes loses A's verdict; a mixed move into a Graph mailbox widens the
+  window past the last write by the optional replacement translation. The
+  REST `$batch` lane has the same shape at chunk granularity. A fix changes
+  the chunk contract (one Batch per chunk, metering) for every bulk op, so it
+  needs its own ruling. Surfaced by the link 4 mixed-move spar.
+
+- **Check permission-masked EWS item absence in public flag and destroy writes.**
+  The single-source UpdateItem and DeleteItem verdict maps ErrorItemNotFound
+  to Skipped. Microsoft's response-code contract also allows that response
+  for denied access. Establish whether an item the user can still read can
+  receive this code on a write before trusting the skip in that case. The
+  MoveItem path retains the refusal.
+  [Microsoft EWS response codes](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/responsecode)
+
+- **Reconcile the Graph EWS flag judge reference with the bulk writer.**
+  The flag judge section in `reference/graph.md` still says EWS can only judge
+  seen because there is no EWS flag writer. Link 2 shipped the shared flag
+  projection and the public FlagsOnly verdict now uses that projection.
 
 - **A Graph move whose destination vanishes mid-flight is filed `Skipped`.**
   Moves now prove the destination before sending, but a folder deleted

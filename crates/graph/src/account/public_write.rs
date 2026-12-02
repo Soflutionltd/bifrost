@@ -16,6 +16,23 @@ pub(super) enum Write {
     // This is the shared bulk flag projection, before either wire encoding.
     Flags(FlagPatch),
     Destroy,
+    /// `to` is the EWS id of the destination folder, `landing` names the
+    /// namespace a returned replacement id belongs to.
+    Move {
+        to: String,
+        landing: Landing,
+    },
+}
+
+/// Where a moved item lands, which decides both its replacement-id spelling
+/// and, for a mailbox source, the EWS route of the move.
+pub(super) enum Landing {
+    /// A discovered public mail folder (native EWS id). Its content route
+    /// also carries a move whose source is a Graph mailbox message.
+    Public(FolderId),
+    /// A Graph mailbox folder of the primary (`None`) or a shared mailbox.
+    /// A returned EWS id is translated back to a REST id in that mailbox.
+    Mailbox(Option<String>),
 }
 
 impl Write {
@@ -23,6 +40,7 @@ impl Write {
         match self {
             Self::Flags(_) => AccountOperation::UpdateFlags,
             Self::Destroy => AccountOperation::BulkDestroy,
+            Self::Move { .. } => AccountOperation::BulkMove,
         }
     }
 
@@ -30,6 +48,17 @@ impl Write {
         match self {
             Self::Flags(_) => ("UpdateItemResponse", "UpdateItemResponseMessage"),
             Self::Destroy => ("DeleteItemResponse", "DeleteItemResponseMessage"),
+            Self::Move { .. } => ("MoveItemResponse", "MoveItemResponseMessage"),
+        }
+    }
+
+    pub(super) fn public_landing(&self) -> Option<&FolderId> {
+        match self {
+            Self::Move {
+                landing: Landing::Public(folder),
+                ..
+            } => Some(folder),
+            _ => None,
         }
     }
 
@@ -75,6 +104,12 @@ impl Write {
                     r#"<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite" SuppressReadReceipts="true"><m:ItemChanges><t:ItemChange><t:ItemId Id="{id}"/><t:Updates>{updates}</t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"#
                 )
             }
+            Self::Move { to, .. } => {
+                let destination = xml_escape(to);
+                format!(
+                    r#"<m:MoveItem><m:ToFolderId><t:FolderId Id="{destination}"/></m:ToFolderId><m:ItemIds><t:ItemId Id="{id}"/></m:ItemIds><m:ReturnNewItemIds>true</m:ReturnNewItemIds></m:MoveItem>"#
+                )
+            }
             Self::Destroy => format!(
                 r#"<m:DeleteItem DeleteType="HardDelete" SuppressReadReceipts="true"><m:ItemIds><t:ItemId Id="{id}"/></m:ItemIds></m:DeleteItem>"#
             ),
@@ -86,6 +121,281 @@ fn set_field(updates: &mut String, path: &str, item_type: &str, property: &str) 
     use std::fmt::Write;
     write!(updates, r#"<t:SetItemField><t:FieldURI FieldURI="{path}"/><t:{item_type}>{property}</t:{item_type}></t:SetItemField>"#)
         .expect("writing to String cannot fail");
+}
+
+pub(super) async fn admit_move(
+    account: &GraphAccount,
+    destination: &FolderId,
+) -> Result<Write, AccountError> {
+    let operation = AccountOperation::BulkMove;
+    let scope = ErrorScope::Mailbox {
+        id: destination.0.clone().into(),
+    };
+    let identity = GraphErrorContext::ews(operation).identity();
+    let error = |error: AccountError| {
+        error
+            .into_builder()
+            .context(identity)
+            .try_build()
+            .expect("valid EWS move destination refusal")
+    };
+    let Some(native) = super::foreign::valid_public_folder_native(&destination.0) else {
+        return Err(error(super::graph_error::invalid_item_error(
+            operation,
+            scope,
+            "invalid public folder id",
+        )));
+    };
+    let native = FolderId(native.into());
+    let discovery = account.public_folders.snapshot().await;
+    if !discovery.routing.contains_key(&native) {
+        // Discovery cannot prove absence. Outlook users expect a move to
+        // report the unavailable destination while leaving the source alone.
+        return Err(error(super::graph_error::stale_local_state_error(
+            operation,
+            scope,
+            "public move destination has no EWS routing entry",
+        )));
+    }
+    if !discovery
+        .metadata
+        .get(&native)
+        .and_then(|meta| meta.folder_class.as_deref())
+        .is_some_and(|class| {
+            crate::ews::EwsItemKind::from_folder_class(class) == crate::ews::EwsItemKind::Mail
+        })
+    {
+        return Err(error(super::graph_error::unsupported_item_error(
+            operation, scope,
+        )));
+    }
+    Ok(Write::Move {
+        to: native.0.clone(),
+        landing: Landing::Public(native),
+    })
+}
+
+/// Admit a Graph mailbox folder, already proved over REST and spelled by its
+/// concrete id, as the destination of a public-source move. EWS cannot read a
+/// REST folder id, so it is translated in its own mailbox. A failure leaves
+/// every public source of the chunk unsent, destination-scoped.
+pub(super) async fn admit_mailbox_landing(
+    account: &GraphAccount,
+    concrete: &FolderId,
+) -> Result<Write, AccountError> {
+    let parsed = super::foreign::parse_folder(concrete);
+    let owner = parsed.foreign().map(|foreign| foreign.mailbox.clone());
+    let native = parsed.native_id().to_owned();
+    let mut answers = translate_ids(
+        account,
+        owner.as_deref(),
+        vec![native.clone()],
+        "restId",
+        "ewsId",
+        |_| ErrorScope::Mailbox {
+            id: concrete.0.clone().into(),
+        },
+    )
+    .await;
+    let to = answers
+        .remove(&native)
+        .expect("translate_ids answers every input")?;
+    Ok(Write::Move {
+        to,
+        landing: Landing::Mailbox(owner),
+    })
+}
+
+/// Translate Graph mailbox message ids to EWS ids for a move into a public
+/// folder, grouped by owning mailbox. Each id gets its own verdict: a refused
+/// or unanswered id fails alone, unsent, and its siblings proceed.
+pub(super) async fn translate_sources(
+    account: &GraphAccount,
+    ids: &[ObjectId],
+) -> std::collections::HashMap<ObjectId, Result<String, AccountError>> {
+    let mut owners: Vec<(Option<String>, Vec<ObjectId>)> = Vec::new();
+    for id in ids {
+        let owner = super::foreign::parse_message_id(id)
+            .owner()
+            .map(str::to_owned);
+        match owners
+            .iter_mut()
+            .find(|(known, _)| super::foreign::same_owner(known.as_deref(), owner.as_deref()))
+        {
+            Some((_, group)) => group.push(id.clone()),
+            None => owners.push((owner, vec![id.clone()])),
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    for (owner, group) in owners {
+        let natives: Vec<String> = group
+            .iter()
+            .map(|id| super::foreign::parse_message_id(id).native_id().to_owned())
+            .collect();
+        let by_native: std::collections::HashMap<&str, &ObjectId> = natives
+            .iter()
+            .map(String::as_str)
+            .zip(group.iter())
+            .collect();
+        let mut answers = translate_ids(
+            account,
+            owner.as_deref(),
+            natives.clone(),
+            "restId",
+            "ewsId",
+            |native| ErrorScope::Message {
+                id: by_native
+                    .get(native)
+                    .map_or_else(|| ObjectId(native.to_owned()), |id| (*id).clone()),
+            },
+        )
+        .await;
+        for (native, id) in natives.iter().zip(group.iter()) {
+            // Two ids of one mailbox can share a native spelling only when
+            // the caller repeated a target; both get the one verdict.
+            let answer = answers
+                .get(native)
+                .cloned()
+                .expect("translate_ids answers every input");
+            out.insert(id.clone(), answer);
+        }
+        answers.clear();
+    }
+    out
+}
+
+/// One owner-scoped `translateExchangeIds` pass with a verdict per input.
+/// Every failure here precedes the move, so none of them says anything about
+/// the source or the destination beyond "not converted".
+async fn translate_ids(
+    account: &GraphAccount,
+    owner: Option<&str>,
+    inputs: Vec<String>,
+    source_type: &'static str,
+    target_type: &'static str,
+    scope: impl Fn(&str) -> ErrorScope,
+) -> std::collections::HashMap<String, Result<String, AccountError>> {
+    use super::graph_error::{id_translation_refused, into_account_error, protocol_violation};
+    let operation = AccountOperation::BulkMove;
+    let context = |input: &str| {
+        GraphErrorContext::graph(operation)
+            .with_scope(scope(input))
+            .idempotent()
+    };
+    let rescope = |error: &AccountError, input: &str| {
+        error
+            .clone()
+            .into_builder()
+            .scope(scope(input))
+            .try_build()
+            .unwrap_or_else(|_| error.clone())
+    };
+    let mut out = std::collections::HashMap::new();
+    let client = match account.mailboxes.client_for_owner(owner) {
+        Ok(client) => client,
+        Err(error) => {
+            let error =
+                into_account_error(error, context(inputs.first().map_or("", String::as_str)));
+            for input in inputs {
+                out.insert(input.clone(), Err(rescope(&error, &input)));
+            }
+            return out;
+        }
+    };
+    // A repeated target is converted once and its verdict reused.
+    let mut seen = std::collections::HashSet::new();
+    let inputs: Vec<String> = inputs
+        .into_iter()
+        .filter(|input| seen.insert(input.clone()))
+        .collect();
+    for chunk in inputs.chunks(super::translate::TRANSLATE_EXCHANGE_IDS_MAX_INPUTS) {
+        let received =
+            match super::translate::translate(client, chunk.to_vec(), source_type, target_type)
+                .await
+            {
+                Ok(response) => response.value,
+                Err(error) => {
+                    let error = into_account_error(error, context(&chunk[0]));
+                    for input in chunk {
+                        out.insert(input.clone(), Err(rescope(&error, input)));
+                    }
+                    continue;
+                }
+            };
+        let mut answers: std::collections::HashMap<String, Vec<_>> =
+            std::collections::HashMap::new();
+        for answer in received {
+            answers
+                .entry(answer.source_id.clone())
+                .or_default()
+                .push(answer);
+        }
+        for input in chunk {
+            let violation = |detail: &'static str| {
+                protocol_violation(
+                    ProtocolErrorKind::ContractViolation,
+                    operation,
+                    Some(scope(input)),
+                    AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+                    detail,
+                )
+            };
+            // Exactly one answer, and it either converts or refuses: an id
+            // that is moved or a folder that is targeted must be unambiguous.
+            let verdict = match answers.get(input).map(Vec::as_slice) {
+                None | Some([]) => Err(violation("translateExchangeIds omitted a moved id")),
+                Some([answer]) => match (&answer.target_id, &answer.error_details) {
+                    (Some(target), None) if usable_ews_id(target) => Ok(target.clone()),
+                    (None, Some(details)) => Err(id_translation_refused(
+                        operation,
+                        scope(input),
+                        details.code.as_deref(),
+                        details.message.as_deref(),
+                        bifrost_types::TransmissionState::Unsent,
+                    )),
+                    _ => Err(violation(
+                        "translateExchangeIds answered without one usable target id",
+                    )),
+                },
+                Some(_) => Err(violation("translateExchangeIds answered a moved id twice")),
+            };
+            out.insert(input.clone(), verdict);
+        }
+    }
+    out
+}
+
+fn usable_ews_id(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// The owner-qualified REST id of an item a move landed in a Graph mailbox,
+/// when Exchange returned one and its mailbox converts it. Anything else
+/// leaves the acknowledged move without a replacement.
+async fn mailbox_replacement(
+    account: &GraphAccount,
+    owner: Option<&str>,
+    ews: String,
+) -> Option<ObjectId> {
+    let mut answers = translate_ids(account, owner, vec![ews.clone()], "ewsId", "restId", |_| {
+        ErrorScope::Account
+    })
+    .await;
+    let rest = answers.remove(&ews)?.ok()?;
+    (!rest.contains(['\u{1e}', '\u{1f}']))
+        .then(|| ObjectId(super::foreign::qualify_with_owner(owner, &rest)))
+}
+
+/// Refuses a move touching a public folder that carries a caller version:
+/// EWS MoveItem has no equivalent of the REST `If-Match` precondition, so
+/// proceeding would silently drop the caller's guard.
+pub(super) fn versioned_public_move_refusal(scope: ErrorScope) -> AccountError {
+    AccountError::unsupported(AccountOperation::BulkMove, Protocol::Ews)
+        .into_builder()
+        .context(GraphErrorContext::ews(AccountOperation::BulkMove).identity())
+        .scope(scope)
+        .try_build()
+        .expect("valid EWS mixed move refusal")
 }
 
 pub(super) async fn submit(
@@ -111,6 +421,25 @@ pub(super) async fn submit(
     }
     let folder = FolderId(folder.to_owned());
     let Some(route) = account.public_folders.public_folder_routing(&folder).await else {
+        if super::foreign::parse_message_id(id).public_folder() != Some(folder.0.as_str()) {
+            // The route was the destination's (a mailbox source) and was
+            // lost after admission: report the destination, never the
+            // source, which still exists in its mailbox.
+            return ItemOutcome::Failed(BatchFailure::new(
+                id.clone(),
+                super::graph_error::stale_local_state_error(
+                    operation,
+                    ErrorScope::Mailbox {
+                        id: super::foreign::public_folder_id(&folder.0).0.into(),
+                    },
+                    "public move destination has no EWS routing entry",
+                )
+                .into_builder()
+                .context(context.identity())
+                .try_build()
+                .expect("valid EWS destination-route refusal"),
+            ));
+        }
         return ItemOutcome::Failed(BatchFailure::new(
             id.clone(),
             account
@@ -131,6 +460,10 @@ pub(super) async fn submit(
             ));
         }
     };
+    // `folder` is the public side whose content route carries the request:
+    // the source for a public source, the destination for a mailbox source.
+    // Microsoft lists MoveItem among public content operations that need
+    // both headers; Exchange decides whether it reaches the other side.
     let answer = ews
         .execute_write(&write.body(native), &route.headers())
         .await;
@@ -156,7 +489,27 @@ pub(super) async fn submit(
         Some(Verdict::Applied) => {
             ItemOutcome::Succeeded(BatchSuccess::new(id.clone(), MutationSuccess::Applied))
         }
-        // Each admitted operation names a single source and no destination.
+        Some(Verdict::Moved(replacement)) => {
+            let Write::Move { landing, .. } = write else {
+                unreachable!("only a move can return a replacement");
+            };
+            // The acknowledgment is fixed before the optional lookup: a
+            // failed or unusable conversion loses only the correlation.
+            let replacement = match (landing, replacement) {
+                (_, None) => None,
+                (Landing::Public(destination), Some(native)) => {
+                    Some(super::foreign::encode_public_item_id(destination, &native))
+                }
+                (Landing::Mailbox(owner), Some(native)) => {
+                    mailbox_replacement(account, owner.as_deref(), native).await
+                }
+            };
+            ItemOutcome::Succeeded(BatchSuccess::new(
+                id.clone(),
+                MutationSuccess::Moved { replacement },
+            ))
+        }
+        // Only operations whose response proves source absence use this lane.
         Some(Verdict::Absent) => {
             ItemOutcome::Succeeded(BatchSuccess::new(id.clone(), MutationSuccess::Skipped))
         }
@@ -224,6 +577,7 @@ const TYPES: &str = "http://schemas.microsoft.com/exchange/services/2006/types";
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Applied,
+    Moved(Option<String>),
     Absent,
     Refused(String),
     SoapRefused(SoapFaultCode),
@@ -246,7 +600,7 @@ fn parse_verdict(xml: &str, write: &Write, native: &str) -> Option<Verdict> {
     let mut results = false;
     let mut items = false;
     let mut item = false;
-    let mut identity = false;
+    let mut identity = None;
     loop {
         let (namespace, event) = reader.read_resolved_event().ok()?;
         match &event {
@@ -341,14 +695,21 @@ fn parse_verdict(xml: &str, write: &Write, native: &str) -> Option<Verdict> {
                     ["Envelope", "Body", _, "ResponseMessages", _, "Items", _]
                         if name == "ItemId" =>
                     {
-                        if namespace != TYPES
-                            || identity
-                            || extract_attribute(element, "Id").ok()? != native
-                            || native.is_empty()
-                        {
+                        // A move's missing Id reads as an unusable one; the
+                        // element still counts, so a second one is refused.
+                        let returned = match extract_attribute(element, "Id") {
+                            Ok(returned) => returned,
+                            Err(_) if matches!(write, Write::Move { .. }) => String::new(),
+                            Err(_) => return None,
+                        };
+                        // A move's id is a new identity, not a correlation:
+                        // an unusable one costs only the replacement.
+                        let valid = matches!(write, Write::Move { .. })
+                            || (!native.is_empty() && returned == native);
+                        if namespace != TYPES || identity.is_some() || !valid {
                             return None;
                         }
-                        identity = true;
+                        identity = Some(returned);
                     }
                     ["Envelope", "Body", _, "ResponseMessages", _, "ResponseCode"]
                     | [
@@ -409,7 +770,7 @@ fn parse_verdict(xml: &str, write: &Write, native: &str) -> Option<Verdict> {
             _ => {}
         }
     }
-    if !path.is_empty() || item != identity {
+    if !path.is_empty() || item != identity.is_some() {
         return None;
     }
     if fault {
@@ -428,8 +789,14 @@ fn parse_verdict(xml: &str, write: &Write, native: &str) -> Option<Verdict> {
     }
     let code = code?;
     match (class.as_deref()?, code.trim()) {
+        ("Success", "NoError") if matches!(write, Write::Move { .. }) => {
+            Some(Verdict::Moved(identity.filter(|id| usable_ews_id(id))))
+        }
         ("Success", "NoError") => Some(Verdict::Applied),
-        ("Error", "ErrorItemNotFound") => Some(Verdict::Absent),
+        ("Error", _) if matches!(write, Write::Move { .. }) && identity.is_some() => None,
+        ("Error", "ErrorItemNotFound") if !matches!(write, Write::Move { .. }) => {
+            Some(Verdict::Absent)
+        }
         ("Error", code)
             if code.starts_with("Error")
                 && code.len() > "Error".len()
@@ -652,6 +1019,435 @@ mod tests {
             assert_eq!(body.matches("<t:ItemId ").count(), 1);
             assert!(!body.contains("ChangeKey"));
         }
+    }
+
+    #[tokio::test]
+    async fn public_bulk_move_correlates_only_acknowledged_replacements() {
+        use crate::account::{
+            GraphClient, PushMode,
+            cursor::PublicFolderRouting,
+            foreign::{encode_public_item_id, public_folder_id},
+            mutate,
+            public_folder::PublicFolderMeta,
+        };
+        use bifrost_types::MembershipScope;
+        use reqwest::{StatusCode, header::HeaderMap};
+
+        let script = ScriptedDispatch::new([
+            answer("MoveItem", "Success", "NoError",
+                r#"<m:Items><t:PostItem><t:ItemId Id="replacement&amp;1"/></t:PostItem></m:Items>"#),
+            answer("MoveItem", "Success", "NoError", "<m:Items/>"),
+            answer("MoveItem", "Success", "NoError",
+                r#"<m:Items><t:PostItem><t:ItemId Id=""/></t:PostItem></m:Items>"#),
+            answer("MoveItem", "Success", "NoError", "<m:Items/>").replace("</s:Envelope>", ""),
+            answer("MoveItem", "Error", "ErrorItemNotFound", ""),
+        ].map(|xml| Canned::Response {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: xml.into(),
+        }));
+        let token: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
+        let net = scripted_net(&script, NetConfig::default()).attach_account(
+            AccountId("public-move".into()),
+            AccountSpec::new(Some(Arc::clone(&token))),
+        );
+        let client = GraphClient::with_account_net(net, "https://graph.contoso.test/v1.0", token);
+        let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
+        let source = FolderId("source".into());
+        let destination = FolderId("dest&1".into());
+        for (folder, anchor, class) in [
+            (&source, "source@contoso.com", "IPF.Note"),
+            (&destination, "destination@contoso.com", "IPF.Note"),
+            (
+                &FolderId("contacts".into()),
+                "contacts@contoso.com",
+                "IPF.Contact",
+            ),
+        ] {
+            account
+                .seed_public_folder_meta_for_tests(
+                    folder.clone(),
+                    PublicFolderRouting {
+                        anchor_mailbox: anchor.into(),
+                        public_folder_mailbox: Some(anchor.into()),
+                    },
+                    PublicFolderMeta {
+                        display_name: folder.0.clone(),
+                        folder_class: Some(class.into()),
+                        parent: None,
+                        effective_rights: crate::ews::EwsEffectiveRights::default(),
+                    },
+                )
+                .await;
+        }
+        let collect = |target: FolderId, ids| {
+            mutate::bulk_move_stream(
+                account.clone(),
+                Box::pin(futures::stream::iter(ids)),
+                MembershipScope::Folder(target),
+            )
+            .collect::<Vec<_>>()
+        };
+        let first = encode_public_item_id(&source, "item&1");
+        let events = collect(
+            public_folder_id(&destination.0),
+            vec![
+                first.clone(),
+                encode_public_item_id(&source, "item2"),
+                encode_public_item_id(&source, "item3"),
+                encode_public_item_id(&source, "item4"),
+                encode_public_item_id(&source, "item5"),
+            ],
+        )
+        .await;
+        let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        let [
+            ItemOutcome::Succeeded(with_id),
+            ItemOutcome::Succeeded(without_id),
+            ItemOutcome::Succeeded(unusable_id),
+            ItemOutcome::Uncertain(unreadable),
+            ItemOutcome::Failed(ambiguous_absence),
+        ] = batch.items.as_slice()
+        else {
+            panic!("{batch:?}");
+        };
+        // An unusable returned id costs only the replacement.
+        assert_eq!(
+            unusable_id.output,
+            MutationSuccess::Moved { replacement: None }
+        );
+        assert_eq!(with_id.item, first);
+        assert_eq!(
+            with_id.output,
+            MutationSuccess::Moved {
+                replacement: Some(encode_public_item_id(&destination, "replacement&1")),
+            }
+        );
+        assert_eq!(
+            without_id.output,
+            MutationSuccess::Moved { replacement: None }
+        );
+        assert_eq!(unreadable.error.protocol(), Some(Protocol::Ews));
+        assert_eq!(
+            unreadable.error.operation(),
+            Some(AccountOperation::BulkMove)
+        );
+        assert_eq!(ambiguous_absence.error.protocol(), Some(Protocol::Ews));
+        for (target, id) in [
+            (public_folder_id("missing"), first.clone()),
+            (public_folder_id("contacts"), first.clone()),
+            (
+                public_folder_id(&destination.0),
+                encode_public_item_id(&FolderId("missing".into()), "m"),
+            ),
+        ] {
+            let events = collect(target, vec![id]).await;
+            let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
+                panic!("{events:?}");
+            };
+            assert!(
+                matches!(batch.items.as_slice(), [ItemOutcome::Failed(_)]),
+                "{batch:?}"
+            );
+        }
+
+        let requests = script.requests();
+        assert_eq!(requests.len(), 5);
+        for request in &requests {
+            assert_eq!(request.headers["X-AnchorMailbox"], "source@contoso.com");
+            assert_eq!(
+                request.headers["X-PublicFolderMailbox"],
+                "source@contoso.com"
+            );
+            let xml =
+                std::str::from_utf8(request.body.as_deref().expect("SOAP body")).expect("UTF-8");
+            assert!(xml.contains(r#"<m:ToFolderId><t:FolderId Id="dest&amp;1"/></m:ToFolderId>"#));
+            assert!(xml.contains("<m:ReturnNewItemIds>true</m:ReturnNewItemIds>"));
+            assert_eq!(xml.matches("<t:ItemId ").count(), 1);
+        }
+    }
+
+    /// Mixed Graph mailbox and public-folder moves: ids are translated in
+    /// their own mailbox, every MoveItem rides the public side's route, and
+    /// a replacement in a mailbox is translated back or dropped, never the
+    /// acknowledgment.
+    #[tokio::test]
+    async fn mixed_moves_translate_per_mailbox_and_route_through_the_public_side() {
+        use crate::account::{
+            GraphClient, PushMode,
+            cursor::PublicFolderRouting,
+            foreign::{encode_foreign, encode_public_item_id, public_folder_id},
+            mutate,
+            public_folder::PublicFolderMeta,
+        };
+        use bifrost_types::MembershipScope;
+        use reqwest::{StatusCode, header::HeaderMap};
+
+        let json = |body: &str| (body.to_owned(), true);
+        let soap = |body: String| (body, false);
+        let ok_move = |id: &str| {
+            answer(
+                "MoveItem",
+                "Success",
+                "NoError",
+                &format!(r#"<m:Items><t:Message><t:ItemId Id="{id}"/></t:Message></m:Items>"#),
+            )
+        };
+        let script = ScriptedDispatch::new(
+            [
+                // Mailbox sources into a public folder, primary then shared.
+                json(
+                    r#"{"value":[{"sourceId":"m1","targetId":"ews1"},{"sourceId":"m3","errorDetails":{"code":"ErrorInvalidIdMalformed","message":"bad"}}]}"#,
+                ),
+                json(r#"{"value":[{"sourceId":"m2","targetId":"ews2"}]}"#),
+                soap(ok_move("new1")),
+                soap(answer("MoveItem", "Success", "NoError", "<m:Items/>")),
+                // A public source into the primary Inbox.
+                json(r#"{"id":"inbox-concrete"}"#),
+                json(r#"{"value":[{"sourceId":"inbox-concrete","targetId":"ews-inbox"}]}"#),
+                soap(ok_move("ews-new")),
+                json(r#"{"value":[{"sourceId":"ews-new","targetId":"rest-new"}]}"#),
+                // A public source into a shared folder; the replacement
+                // does not convert.
+                json(r#"{"id":"box"}"#),
+                json(r#"{"value":[{"sourceId":"box","targetId":"ews-box"}]}"#),
+                soap(ok_move("ews-new2")),
+                json(
+                    r#"{"value":[{"sourceId":"ews-new2","errorDetails":{"code":"ErrorInvalidIdMalformed"}}]}"#,
+                ),
+                // The destination cannot be translated: nothing is moved.
+                json(r#"{"id":"inbox-concrete"}"#),
+                json(
+                    r#"{"value":[{"sourceId":"inbox-concrete","errorDetails":{"code":"ErrorInvalidIdMalformed"}}]}"#,
+                ),
+                // A repeated source converts once; ambiguous answers refuse.
+                json(
+                    r#"{"value":[{"sourceId":"m4","targetId":"ews4"},{"sourceId":"m5","targetId":"ews5a"},{"sourceId":"m5","targetId":"ews5b"},{"sourceId":"m6","targetId":"ews6","errorDetails":{"code":"ErrorInvalidIdMalformed"}}]}"#,
+                ),
+                soap(answer("MoveItem", "Success", "NoError", "<m:Items/>")),
+                soap(answer(
+                    "MoveItem",
+                    "Success",
+                    "NoError",
+                    "<m:Items><t:Message><t:ItemId/></t:Message></m:Items>",
+                )),
+            ]
+            .map(|(body, json)| {
+                let mut headers = HeaderMap::new();
+                if json {
+                    headers.insert(
+                        reqwest::header::CONTENT_TYPE,
+                        "application/json".parse().expect("header"),
+                    );
+                }
+                Canned::Response {
+                    status: StatusCode::OK,
+                    headers,
+                    body: body.into(),
+                }
+            }),
+        );
+        let token: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
+        let net = scripted_net(&script, NetConfig::default()).attach_account(
+            AccountId("mixed-move".into()),
+            AccountSpec::new(Some(Arc::clone(&token))),
+        );
+        let client = GraphClient::with_account_net(net, "https://graph.contoso.test/v1.0", token);
+        let account = GraphAccount::new_for_tests_with_shared(
+            client,
+            PushMode::EwsStreaming,
+            &["shared@contoso.com".into()],
+        );
+        let source = FolderId("source".into());
+        let destination = FolderId("dest".into());
+        for (folder, anchor) in [
+            (&source, "source@contoso.com"),
+            (&destination, "destination@contoso.com"),
+        ] {
+            account
+                .seed_public_folder_meta_for_tests(
+                    folder.clone(),
+                    PublicFolderRouting {
+                        anchor_mailbox: anchor.into(),
+                        public_folder_mailbox: Some(anchor.into()),
+                    },
+                    PublicFolderMeta {
+                        display_name: folder.0.clone(),
+                        folder_class: Some("IPF.Note".into()),
+                        parent: None,
+                        effective_rights: crate::ews::EwsEffectiveRights::default(),
+                    },
+                )
+                .await;
+        }
+        let collect = |target: FolderId, ids: Vec<ObjectId>| {
+            mutate::bulk_move_stream(
+                account.clone(),
+                Box::pin(futures::stream::iter(ids)),
+                MembershipScope::Folder(target),
+            )
+            .collect::<Vec<_>>()
+        };
+        let items = |events: Vec<SyncEvent<ItemOutcome<MutationSuccess>>>| {
+            let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
+                panic!("{events:?}");
+            };
+            batch.items.clone()
+        };
+        let moved = |outcome: &ItemOutcome<MutationSuccess>| match outcome {
+            ItemOutcome::Succeeded(success) => match &success.output {
+                MutationSuccess::Moved { replacement } => replacement.clone(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+
+        let shared = ObjectId(encode_foreign("shared@contoso.com", "m2").0);
+        let outcomes = items(
+            collect(
+                public_folder_id(&destination.0),
+                vec![ObjectId("m1".into()), shared.clone(), ObjectId("m3".into())],
+            )
+            .await,
+        );
+        let [first, second, refused] = outcomes.as_slice() else {
+            panic!("{outcomes:?}");
+        };
+        assert_eq!(
+            moved(first),
+            Some(encode_public_item_id(&destination, "new1"))
+        );
+        assert_eq!(moved(second), None);
+        let ItemOutcome::Failed(refused) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(refused.item, ObjectId("m3".into()));
+
+        let public = |native: &str| encode_public_item_id(&source, native);
+        let outcomes = items(collect(FolderId("inbox".into()), vec![public("p1")]).await);
+        assert_eq!(moved(&outcomes[0]), Some(ObjectId("rest-new".into())));
+        let outcomes = items(
+            collect(
+                encode_foreign("shared@contoso.com", "box"),
+                vec![public("p2")],
+            )
+            .await,
+        );
+        assert_eq!(moved(&outcomes[0]), None);
+        let outcomes = items(collect(FolderId("inbox".into()), vec![public("p3")]).await);
+        assert!(
+            matches!(outcomes.as_slice(), [ItemOutcome::Failed(_)]),
+            "{outcomes:?}"
+        );
+
+        let outcomes = items(
+            collect(
+                public_folder_id(&destination.0),
+                ["m4", "m4", "m5", "m6"]
+                    .map(|id| ObjectId(id.into()))
+                    .to_vec(),
+            )
+            .await,
+        );
+        let [first, repeat, twice, both] = outcomes.as_slice() else {
+            panic!("{outcomes:?}");
+        };
+        assert_eq!(moved(first), None);
+        assert_eq!(moved(repeat), None);
+        for refused in [twice, both] {
+            let ItemOutcome::Failed(refused) = refused else {
+                panic!("{refused:?}");
+            };
+            assert_eq!(
+                refused.error.kind(),
+                &AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation)
+            );
+        }
+
+        let requests = script.requests();
+        assert_eq!(requests.len(), 17);
+        let body = |index: usize| {
+            std::str::from_utf8(requests[index].body.as_deref().unwrap_or_default())
+                .expect("UTF-8")
+                .to_owned()
+        };
+        let url = |index: usize| requests[index].url.as_str().to_owned();
+        assert!(url(0).ends_with("/me/translateExchangeIds"));
+        assert!(body(0).contains(r#""inputIds":["m1","m3"]"#), "{}", body(0));
+        assert!(body(0).contains(r#""targetIdType":"ewsId""#));
+        assert!(
+            url(1).ends_with("/users/shared%40contoso.com/translateExchangeIds"),
+            "{}",
+            url(1)
+        );
+        for (index, item, to, anchor) in [
+            (2, "ews1", "dest", "destination@contoso.com"),
+            (3, "ews2", "dest", "destination@contoso.com"),
+            (6, "p1", "ews-inbox", "source@contoso.com"),
+            (10, "p2", "ews-box", "source@contoso.com"),
+        ] {
+            assert_eq!(requests[index].headers["X-AnchorMailbox"], anchor);
+            assert_eq!(requests[index].headers["X-PublicFolderMailbox"], anchor);
+            let xml = body(index);
+            assert!(
+                xml.contains(&format!(r#"<t:ItemId Id="{item}"/>"#)),
+                "{xml}"
+            );
+            assert!(
+                xml.contains(&format!(r#"<t:FolderId Id="{to}"/>"#)),
+                "{xml}"
+            );
+        }
+        assert!(body(7).contains(r#""sourceIdType":"ewsId""#));
+        assert!(body(7).contains(r#""targetIdType":"restId""#));
+        assert!(url(8).contains("/users/shared%40contoso.com/mailFolders/box"));
+        assert!(url(11).ends_with("/users/shared%40contoso.com/translateExchangeIds"));
+        assert!(
+            body(14).contains(r#""inputIds":["m4","m5","m6"]"#),
+            "{}",
+            body(14)
+        );
+        for index in [15, 16] {
+            assert!(body(index).contains(r#"<t:ItemId Id="ews4"/>"#));
+        }
+    }
+
+    /// A mailbox source rides the destination's route. Losing that route
+    /// after admission must name the destination, not report the source
+    /// message missing from a mailbox it still sits in.
+    #[tokio::test]
+    async fn a_lost_destination_route_never_reports_a_mailbox_source_missing() {
+        use crate::account::{GraphClient, PushMode};
+        let script = ScriptedDispatch::new([]);
+        let token: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
+        let net = scripted_net(&script, NetConfig::default()).attach_account(
+            AccountId("lost-route".into()),
+            AccountSpec::new(Some(Arc::clone(&token))),
+        );
+        let client = GraphClient::with_account_net(net, "https://graph.contoso.test/v1.0", token);
+        let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
+        let write = Write::Move {
+            to: "dest".into(),
+            landing: Landing::Public(FolderId("dest".into())),
+        };
+        let source = ObjectId("m1".into());
+        let ItemOutcome::Failed(failure) = submit(&account, &source, "dest", "ews1", &write).await
+        else {
+            panic!("a lost route is a local failure");
+        };
+        assert!(
+            !matches!(failure.error.kind(), AccountErrorKind::NotFound(_)),
+            "{failure:?}"
+        );
+        assert_eq!(
+            failure.error.scope(),
+            Some(&ErrorScope::Mailbox {
+                id: crate::account::foreign::public_folder_id("dest").0.into(),
+            })
+        );
+        assert!(script.requests().is_empty());
     }
 
     #[test]

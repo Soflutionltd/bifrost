@@ -2899,8 +2899,10 @@ Forwarded directives are deduplicated across the campaign by directive
 variant and target scope.
 
 `ItemOutcome::Succeeded` buckets by its `MutationSuccess` payload:
-`Applied` -> `applied`, `Skipped` -> `skipped`, and `Downgraded { actual }`
--> `downgraded`. Each downgraded object's reported effect is retained in its
+`Applied` and `Moved { replacement }` count as applied. `Skipped` counts as
+skipped, and `Downgraded { actual }` counts as downgraded. The report retains
+acknowledged moves as `TargetOutcome::Moved` under the submitted source id,
+including the optional replacement. Each downgraded object's effect is retained in its
 `TargetOutcome::Downgraded`. Like an applied success, the weaker
 successful effect is taken from the provider report. It does not assert that
 the original request was satisfied. Downgrades are neither replayed nor
@@ -3010,8 +3012,10 @@ part of the move itself, so the trait's default impl forwards to
 workaround. The read-back guard is unchanged either way - it
 reconciles membership of `destination`, the property that says the
 move landed, and does not separately re-verify absence from `source`.
-Moves never reassert: source membership cannot authorize another COPY after
-partial completion.
+Uncertain EWS bulk moves remain `Unconfirmed` without source-id read-back.
+The original EWS id cannot correlate the resulting destination item. Moves
+never reassert: source membership cannot authorize another COPY after partial
+completion.
 
 `bifrost_sync::mutation::IdempotencyKey` is
 `{ run_id, sequence, protocol_salt }` and stays inside the engine. `run_id`

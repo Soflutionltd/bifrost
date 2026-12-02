@@ -25,6 +25,7 @@ pub(crate) struct Campaign {
     identities: HashMap<bifrost_types::ThrottleKey, usize>,
     cohorts: Vec<MutationCohort>,
     outcomes: HashMap<bifrost_types::ObjectId, MutationBucket>,
+    acknowledged_moves: HashMap<bifrost_types::ObjectId, Option<bifrost_types::ObjectId>>,
     effects: HashMap<bifrost_types::ObjectId, bifrost_types::MutationEffect>,
     /// Targets whose latest provider answer was an explicit `Failed`.
     refused: HashSet<bifrost_types::ObjectId>,
@@ -124,6 +125,7 @@ impl Campaign {
             identities,
             cohorts,
             outcomes: HashMap::new(),
+            acknowledged_moves: HashMap::new(),
             effects: HashMap::new(),
             refused: HashSet::new(),
             ever_unanswered: HashSet::new(),
@@ -545,10 +547,17 @@ impl Campaign {
             }
         }
 
-        if let ItemOutcome::Succeeded(success) = &item
-            && let MutationSuccess::Downgraded { actual } = &success.output
-        {
-            self.effects.insert(success.item.clone(), actual.clone());
+        if let ItemOutcome::Succeeded(success) = &item {
+            match &success.output {
+                MutationSuccess::Moved { replacement } => {
+                    self.acknowledged_moves
+                        .insert(success.item.clone(), replacement.clone());
+                }
+                MutationSuccess::Downgraded { actual } => {
+                    self.effects.insert(success.item.clone(), actual.clone());
+                }
+                _ => {}
+            }
         }
         let error = match &item {
             ItemOutcome::Failed(failure) => Some(failure.error.clone()),
@@ -915,11 +924,15 @@ impl Campaign {
                 } else {
                     Handoff::Submitted
                 };
-                let outcome = target_outcome(
-                    self.outcomes.get(&id).copied(),
-                    handoff,
-                    self.effects.remove(&id),
-                );
+                let outcome = if let Some(replacement) = self.acknowledged_moves.remove(&id) {
+                    super::TargetOutcome::Moved { replacement }
+                } else {
+                    target_outcome(
+                        self.outcomes.get(&id).copied(),
+                        handoff,
+                        self.effects.remove(&id),
+                    )
+                };
                 (id, outcome)
             })
             .collect();
@@ -1317,7 +1330,8 @@ fn keep_longer_advice(current: &mut Option<RetryAdvice>, candidate: RetryAdvice)
 ///   - `Engine(_)` -> `BlockedByEngine` and returns the original
 ///     structured error plus directive target for the reopen listener.
 ///   - terminal -> `FailedTerminal`.
-/// - `Uncertain { error }` always -> read-back, even if the carried
+/// - `Uncertain { error }` -> read-back where source identity can verify the
+///   write. EWS moves remain unresolved. This holds even if the carried
 ///   recovery says retryable; the uncertainty lane exists precisely
 ///   to avoid blindly replaying writes whose first attempt may have
 ///   landed. Reconcile dedupe, engine and terminal guidance protects such
@@ -1344,7 +1358,7 @@ pub(crate) fn classify_item_outcome(
         ItemOutcome::Succeeded(success) => {
             let id = success.item;
             let bucket = match success.output {
-                MutationSuccess::Applied => MutationBucket::Applied,
+                MutationSuccess::Applied | MutationSuccess::Moved { .. } => MutationBucket::Applied,
                 MutationSuccess::Skipped => MutationBucket::Skipped,
                 // A weaker successful effect is authoritative in the same
                 // way as Applied. Preserve it separately: comparing against
@@ -1430,10 +1444,16 @@ pub(crate) fn classify_item_outcome(
         ItemOutcome::Uncertain(uncertain) => {
             crate::recovery::observe_failure_throttles(throttles, account_id, &uncertain.error);
             let id = uncertain.item;
-            outcomes.insert(
-                id,
-                MutationBucket::PendingReadback(uncertain_origin(&uncertain.error)),
-            );
+            let bucket = if uncertain.error.protocol() == Some(bifrost_types::Protocol::Ews)
+                && uncertain.error.operation() == Some(bifrost_types::AccountOperation::BulkMove)
+            {
+                // The source id cannot address the moved item. Outlook users
+                // need an unresolved outcome until destination evidence exists.
+                MutationBucket::Unresolved
+            } else {
+                MutationBucket::PendingReadback(uncertain_origin(&uncertain.error))
+            };
+            outcomes.insert(id, bucket);
             // An explicit engine directive is evidence the engine's state is
             // stale; observing the item without acting would leave the user
             // looking at that stale state. Forward it (the caller blocks
@@ -1710,6 +1730,85 @@ mod campaign_tests {
             assert_eq!(actual.sequence, expected.sequence);
             assert_eq!(actual.protocol_salt, expected.protocol_salt);
         }
+    }
+
+    #[test]
+    fn ews_move_report_retains_acknowledgements_and_omits_source_readback() {
+        use bifrost_types::{
+            AccountErrorBuilder, AccountOperation, AttemptCause, BatchUncertain, Cause, FolderId,
+            PrimaryCause, Protocol, ProtocolKind, TransmissionState, TransportCause,
+            TransportErrorKind,
+        };
+
+        let account_id = AccountId("public-move".into());
+        let vendor = super::super::IdempotencyVendor::with_run_id(
+            bifrost_types::RunId("public-move".into()),
+            Box::new(|_| String::new()),
+        );
+        let mut targets = vec![
+            ObjectId("known".into()),
+            ObjectId("unknown".into()),
+            ObjectId("lost".into()),
+        ];
+        let mut campaign = Campaign::new(
+            targets.clone().into(),
+            BulkPipelineOp::Move {
+                destination: MembershipScope::Folder(FolderId("destination".into())),
+                source: None,
+            },
+            &crate::test_common::StubAccount::new(Vec::new()),
+            &account_id,
+            &vendor,
+            ProtocolKind::Graph,
+            &crate::types::EngineConfig::default(),
+        );
+        let mut submission = campaign
+            .begin_submission(0, &mut targets, &Default::default())
+            .expect("submission");
+        let replacement = Some(ObjectId("new-id".into()));
+        let lost = AccountErrorBuilder::new(PrimaryCause::Transport(TransportCause::new(
+            TransportErrorKind::Network,
+            None,
+        )))
+        .operation(AccountOperation::BulkMove)
+        .protocol(Protocol::Ews)
+        .push_cause(Cause::Attempt(AttemptCause::new(
+            TransmissionState::InFlight,
+        )))
+        .try_build()
+        .expect("lost EWS move response");
+        let throttles = crate::throttle::ThrottleBucket::new();
+        for item in [
+            ItemOutcome::Succeeded(BatchSuccess::new(
+                targets[0].clone(),
+                MutationSuccess::Moved {
+                    replacement: replacement.clone(),
+                },
+            )),
+            ItemOutcome::Succeeded(BatchSuccess::new(
+                targets[1].clone(),
+                MutationSuccess::Moved { replacement: None },
+            )),
+            ItemOutcome::Uncertain(BatchUncertain::new(targets[2].clone(), lost)),
+        ] {
+            assert!(campaign.record_item(item, &mut submission, &throttles, &account_id));
+        }
+        assert!(submission.retry_ids.is_empty());
+        assert!(unresolved_readback_ids(&campaign.outcomes).is_empty());
+        let report = campaign.finalize();
+        use crate::mutation::TargetOutcome;
+        assert_eq!(report.applied(), 2);
+        assert_eq!(
+            report.targets,
+            vec![
+                (targets[0].clone(), TargetOutcome::Moved { replacement }),
+                (
+                    targets[1].clone(),
+                    TargetOutcome::Moved { replacement: None }
+                ),
+                (targets[2].clone(), TargetOutcome::Unconfirmed),
+            ]
+        );
     }
 
     #[test]
