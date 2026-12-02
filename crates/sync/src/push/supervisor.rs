@@ -336,6 +336,29 @@ impl PushSupervisor {
             if stop.is_cancelled() {
                 return backoff.failures();
             }
+            // Pause starts no new Connection session. An enterprise user who
+            // pauses an account expects no new connections in the background;
+            // what keeps push coverage alive is the session already up (it runs
+            // through the pause, and its invalidations wait in the reconciler,
+            // so resuming needs no resync) and the Registration lanes' renewal,
+            // which is never gated here. This is the last admission check,
+            // after backoff and throttle waits, and it reads `Run`, not "not
+            // `Pause`": a checkpoint taken inside a pause writes
+            // `CheckpointNow` over `Pause` and restores it, and must not admit
+            // a session in between. A session admitted under `Run` may finish
+            // its own setup after a pause lands. `owe` is untouched, so the
+            // session admitted on resume still reconciles a lost one's gap.
+            if connection && boundary.peek() != BoundaryRequest::Run {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return backoff.failures(),
+                    changed = boundary.changed() => if changed.is_none() {
+                        stop.cancelled().await;
+                        return backoff.failures();
+                    },
+                }
+                continue;
+            }
             let topo_seen = *topology.borrow_and_update();
             let (stopper, session_stop) = SessionStop::pair();
             let throttles = Arc::clone(&self.throttles);

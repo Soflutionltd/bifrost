@@ -1,6 +1,7 @@
 //! Scope lifecycle observation and ordered topology transitions.
 
 use super::*;
+use crate::cancel::BoundaryRequest;
 
 pub(super) struct LifecycleWorker {
     pub account: Arc<ArcSwap<crate::types::Incarnation>>,
@@ -13,6 +14,7 @@ pub(super) struct LifecycleWorker {
     pub generation: watch::Receiver<crate::types::AccountGeneration>,
     pub throttles: Arc<crate::throttle::ThrottleBucket>,
     pub account_id: AccountId,
+    pub boundary: BoundaryView,
 }
 
 impl LifecycleWorker {
@@ -28,6 +30,7 @@ impl LifecycleWorker {
             mut generation,
             throttles,
             account_id,
+            mut boundary,
         } = self;
         let mut backoff = crate::backoff::ReconnectBackoff::new(LIFECYCLE_BACKOFF);
         let mut carry = false;
@@ -56,13 +59,41 @@ impl LifecycleWorker {
                 }
                 continue;
             }
+            // A paused account polls no lifecycle. Opening waits for `Run`,
+            // not merely for "not `Pause`": a checkpoint taken inside a pause
+            // writes `CheckpointNow` over `Pause` and restores it afterwards,
+            // and must not open a stream in between.
+            match boundary.peek() {
+                BoundaryRequest::Run => {}
+                BoundaryRequest::Stop => return,
+                _ => {
+                    tokio::select! {
+                        () = shutdown.cancelled() => return,
+                        changed = generation.changed() => {
+                            if changed.is_err() { return; }
+                        }
+                        changed = boundary.changed() => {
+                            if changed.is_none() { return; }
+                        }
+                    }
+                    continue;
+                }
+            }
             let acc = account.load_full();
             let mut stream = acc.scope_lifecycle_stream();
             let mut retry_wait = Duration::ZERO;
             let mut reopened = false;
+            let mut paused = false;
             let mut failure_delay = None;
             loop {
                 tokio::select! {
+                        // Boundary ahead of the stream: once a pause is
+                        // observable the reader pulls nothing more, since a
+                        // `next()` cannot tell a buffered event from advancing
+                        // the provider into a new request. A JMAP page dropped
+                        // part-way is replayed on resume, repeating deletions
+                        // already applied; that is the accepted cost.
+                        biased;
                         () = shutdown.cancelled() => return,
                         changed = generation.changed() => {
                             if changed.is_err() {
@@ -70,6 +101,30 @@ impl LifecycleWorker {
                             }
                             reopened = true;
                             break;
+                        }
+                        // Pause drops the open stream, cancelling any poll in
+                        // flight; resume opens a fresh one. Every provider
+                        // stream tolerates the drop, as it already must on a
+                        // generation change: JMAP commits its position only
+                        // after yielding a page, so a dropped page replays,
+                        // and Google hands each event over from a queue shared
+                        // with the next reader. Only an observed `Pause`
+                        // drops: an ordinary `Run -> CheckpointNow -> Run`
+                        // keeps the stream, since reopening polls at once. So
+                        // a pause coalesced under a checkpoint latch is seen
+                        // when the latch restores it, and the stream may make
+                        // progress until then. The arm sits in the pull, never
+                        // in the apply below, so a transition already pulled
+                        // always applies to completion.
+                        changed = boundary.changed() => {
+                            match changed {
+                                None | Some(BoundaryRequest::Stop) => return,
+                                Some(BoundaryRequest::Pause) => {
+                                    paused = true;
+                                    break;
+                                }
+                                Some(_) => continue,
+                            }
                         }
                         next = stream.next() => {
                         let Some(ev) = next else { break; };
@@ -166,6 +221,11 @@ impl LifecycleWorker {
             }
             if reopened {
                 carry = true;
+                continue;
+            }
+            if paused {
+                // Not a failure: backoff is untouched, and the reader parks
+                // at the open above until the boundary reads `Run`.
                 continue;
             }
             let delay = failure_delay

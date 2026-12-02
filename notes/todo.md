@@ -338,17 +338,14 @@ face.
 
 ### Engine behaviour
 
-- **Push and lifecycle pause policy.** Lifecycle streams continue polling
-  while the account boundary is paused; the multiplexer owns their pacing but
-  does not consult the boundary. Push sessions gate only directive submission;
-  registration maintenance may need to keep server watches alive, while
-  Connection lanes retain live transports. Decide their pause semantics
-  together.
-  **Recommendation (yardstick, not a ruling):** pause means no new user-visible
-  work and no new traffic beyond keeping server registrations alive: lifecycle
-  polling stops, push stops submitting, watch renewal continues (so resuming
-  does not cost a full resubscribe), idle connections may be released.
-  Resume picks up without a resync.
+- **`PauseReason::TenantThrottle` has no producer.** `crates/sync/src/consumer.rs`
+  documents it as "Engine paused this account because a tenant-level throttle
+  covers it. Resumes automatically once the throttle clears", but nothing in
+  the workspace constructs it, and no engine path auto-resumes a pause.
+  Tenant throttles are honoured today as throttle holds, not as a boundary
+  pause. Either an engine path pauses and auto-resumes on a tenant hold (and
+  must then not be undone by a consumer `resume`), or the variant promises a
+  behaviour nobody implements.
 - **Graph and JMAP keep the no-op `push_withdraw_scope`.** `DisableScope` now
   calls `Account::push_withdraw_scope` and re-establishment calls
   `push_restore_scope`; only IMAP implements them. Graph webhook: a withdrawn

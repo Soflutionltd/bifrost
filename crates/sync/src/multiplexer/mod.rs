@@ -231,6 +231,7 @@ impl Multiplexer {
                 generation: account_generation,
                 throttles: Arc::clone(&throttles),
                 account_id: account_id.clone(),
+                boundary: boundary.clone(),
             }
             .run(),
         ));

@@ -10,10 +10,12 @@
 //! rewriting the very rows a `delete_backfill: true` reset had just removed.
 //!
 //! Staging that needs a park point with NO page in hand and NO pre-reset fence
-//! reading, and the account pause is exactly one: `run_partition` holds the
-//! control's activity guard for its whole pass, so a `pause()` that returns has
-//! proved the producer is parked at the top of the next partition rather than
-//! mid-page. The trigger is a provider folder DELETION, because it purges the
+//! reading, and the scheduler's admission queue is one: with a one-permit
+//! budget held by the test, the walk finishes its pass, releases the permit and
+//! queues for it again at the top of the next partition rather than mid-page. A
+//! pause would park it too, but a paused account polls no lifecycle, so the
+//! deletion could not arrive during it. The trigger is a provider folder
+//! DELETION, because it purges the
 //! scope's durable rows in full and drops the scope from the registry - so any
 //! row or page appearing afterwards can only have come from the walk that
 //! should have stopped.
@@ -27,10 +29,9 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bifrost_sync::Control;
 use bifrost_sync::{
-    BackfillConfig, CheckpointStore, EngineConfig, InMemoryCheckpointStore, MultiplexerConfig,
-    MultiplexerEvent, SyncEngine,
+    BackfillConfig, CheckpointStore, ConcurrencyBudget, EngineConfig, InMemoryCheckpointStore,
+    MultiplexerConfig, MultiplexerEvent, Priority, SyncEngine, WorkKind,
 };
 use bifrost_types::{
     AccountFactory, AccountId, Checkpoint, CoverageDomain, CursorScope, Fingerprint, FolderId,
@@ -147,6 +148,14 @@ async fn a_reset_between_partitions_stops_the_walk_it_invalidated() {
             lane_capacity: 16,
             ..BackfillConfig::default()
         },
+        // One sync permit for the whole engine, so the test can hold it and
+        // stop the walk between partitions.
+        budget: ConcurrencyBudget {
+            per_account: 2,
+            global: 1,
+            mutation_share_num: 1,
+            mutation_share_den: 4,
+        },
         ..EngineConfig::default()
     };
 
@@ -158,7 +167,7 @@ async fn a_reset_between_partitions_stops_the_walk_it_invalidated() {
             .expect("engine config is valid"),
     );
     let factory: Arc<dyn AccountFactory> = Arc::new(common::StubFactory::queue(vec![stub]));
-    let control = engine
+    engine
         .attach(account_id.clone(), factory)
         .await
         .expect("attach succeeds");
@@ -168,9 +177,7 @@ async fn a_reset_between_partitions_stops_the_walk_it_invalidated() {
         .expect("attached account has a change stream");
 
     // A consumer that reads and acknowledges everything, forwarding each page it
-    // saw. Acknowledging is not incidental: `pause` waits for every outstanding
-    // publication to be answered, so a consumer that only reads would leave the
-    // pause hanging and stage nothing.
+    // saw, so the walk is never held at the lane bound.
     let (page_tx, mut page_rx) = tokio::sync::mpsc::unbounded_channel();
     let reader_engine = Arc::clone(&engine);
     let reader_account = account_id.clone();
@@ -183,7 +190,6 @@ async fn a_reset_between_partitions_stops_the_walk_it_invalidated() {
                 .ack_token()
                 .cloned()
                 .expect("a checkpointed page carries its publication");
-            assert!(event.checkpoint.is_some(), "a checkpointed page");
             let _ = page_tx.send(event.scope.cursor().expect("cursor event").clone());
             // This reader only drains capacity while the test checks producer
             // scope ownership. Reset may fence the ack; durability is irrelevant.
@@ -191,17 +197,21 @@ async fn a_reset_between_partitions_stops_the_walk_it_invalidated() {
         }
     });
 
-    // Let the walk get going, then pause. `run_partition` holds the activity
-    // guard for a whole pass, so a pause that returns has proved the producer is
-    // between partitions: no page in hand, and no fence reading taken.
+    // Let the walk get going, then take the engine's only sync permit. The walk
+    // releases it at the end of a pass and queues for it again before its next
+    // partition, so holding it parks the producer between partitions: no page
+    // in hand, and no fence reading taken. The account stays `Run`, so its
+    // lifecycle stream stays open for the deletion below.
     tokio::time::timeout(Duration::from_secs(10), page_rx.recv())
         .await
-        .expect("the walk must publish before it is paused")
+        .expect("the walk must publish before it is parked")
         .expect("the reader stays alive");
-    tokio::time::timeout(Duration::from_secs(30), control.pause())
+    let permit = engine
+        .scheduler()
+        .admit(account_id.clone(), Priority::Normal, WorkKind::Sync)
         .await
-        .expect("the pause must reach a boundary")
-        .expect("an acknowledged account pauses");
+        .expect("the engine's sync permit is obtainable");
+    tokio::time::sleep(Duration::from_secs(1)).await;
 
     // The durable footprint the reset is about to remove.
     assert!(
@@ -239,9 +249,9 @@ async fn a_reset_between_partitions_stops_the_walk_it_invalidated() {
     .await
     .expect("the deletion must purge the scope's backfill rows");
 
-    // Now let the old walk run again. It has a partition left, and nothing about
-    // its own state has changed.
-    control.resume();
+    // Now let the old walk run again. It has a partition left, and nothing
+    // about its own state has changed.
+    drop(permit);
 
     assert!(
         tokio::time::timeout(Duration::from_secs(30), page_rx.recv())

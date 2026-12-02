@@ -69,7 +69,9 @@ impl AccountFactory for ParkedReopenFactory {
 /// changes. The reader must neither reconnect immediately (the handover
 /// prefers waiting for the replacement connection) nor park forever (a
 /// reopen that exhausts its budget produces no generation change): it must
-/// come back on its own after the 30s bound.
+/// come back on its own after the 30s bound. The exhausted budget also
+/// auto-pauses the account, so it comes back to a parked open, which resume
+/// releases; a reader still waiting on the generation would ignore resume.
 #[tokio::test(start_paused = true)]
 async fn lifecycle_reader_unparks_after_the_bounded_reopen_wait() {
     use bifrost_types::StateCause;
@@ -95,10 +97,20 @@ async fn lifecycle_reader_unparks_after_the_bounded_reopen_wait() {
         .expect("default engine config is valid");
 
     let start = tokio::time::Instant::now();
-    engine
+    let control = engine
         .attach(account_id.clone(), factory)
         .await
         .expect("attach");
+
+    // The failing replacements exhaust the reopen budget, which auto-pauses
+    // the account, and a paused account polls no lifecycle.
+    tokio::time::sleep(std::time::Duration::from_secs(100)).await;
+    assert_eq!(
+        lifecycle_calls.lock().expect("lifecycle calls lock").len(),
+        1,
+        "an auto-paused account must poll no lifecycle"
+    );
+    bifrost_sync::Control::resume(&control);
 
     let mut reconnects = 0;
     for _ in 0..200 {
@@ -110,7 +122,7 @@ async fn lifecycle_reader_unparks_after_the_bounded_reopen_wait() {
     }
     assert!(
         reconnects >= 2,
-        "the lifecycle reader must reconnect after the bounded wait"
+        "the lifecycle reader must reconnect after the bounded wait, once resumed"
     );
     assert!(
         start.elapsed() >= std::time::Duration::from_secs(30),

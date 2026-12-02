@@ -165,10 +165,12 @@ fn throttle(seconds: u64) -> bifrost_types::AccountError {
     .unwrap()
 }
 
+// A Registration lane: renewal runs through a pause, while a paused
+// Connection lane opens no session to fail.
 #[tokio::test(start_paused = true)]
 async fn a_lane_failing_restart_account_through_a_long_pause_submits_one_request() {
     let mut f = Fixture::new(
-        PushLaneKind::Connection,
+        PushLaneKind::Registration,
         vec![vec![S::Emit(E::Failed(restart()))]; 5],
         0,
         true,
@@ -578,7 +580,7 @@ async fn a_scope_repair_failed_during_a_pause_is_submitted_after_resume() {
     .try_build()
     .unwrap();
     let mut f = Fixture::new(
-        PushLaneKind::Connection,
+        PushLaneKind::Registration,
         vec![vec![S::Emit(E::Failed(error))]],
         0,
         true,
@@ -593,6 +595,96 @@ async fn a_scope_repair_failed_during_a_pause_is_submitted_after_resume() {
     assert!(
         matches!(f.recovery.try_recv(), Ok(SupervisorRequest::Worker(ReopenRequest::Recovery { scope: Some(s), .. })) if s == scope)
     );
+    f.finish().await;
+}
+
+/// A paused Connection lane opens no session, including across a checkpoint
+/// taken inside the pause, and opens one at once on resume. Ablation: without
+/// the admission check the session opens while paused; with a "not `Pause`"
+/// check instead of "`Run`", the checkpoint opens it.
+#[tokio::test(start_paused = true)]
+async fn a_paused_connection_lane_opens_no_session_until_resume() {
+    let f = Fixture::new(
+        PushLaneKind::Connection,
+        vec![vec![S::Emit(E::Established), S::AwaitStop]],
+        0,
+        true,
+        false,
+    )
+    .await;
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    settle().await;
+    assert_eq!(f.opens(), 0);
+    f.boundary.send_replace(BoundaryRequest::CheckpointNow);
+    settle().await;
+    assert_eq!(f.opens(), 0, "a checkpoint inside a pause admits nothing");
+    f.boundary.send_replace(BoundaryRequest::Pause);
+    settle().await;
+    f.boundary.send_replace(BoundaryRequest::Run);
+    settle().await;
+    assert_eq!(f.opens(), 1);
+    f.finish().await;
+}
+
+/// An established Connection session runs through a pause; once it is lost,
+/// its replacement waits for `Run` and still owes the gap's reconcile.
+/// Ablation: without the admission check the replacement opens at the
+/// backoff, during the pause.
+#[tokio::test(start_paused = true)]
+async fn a_live_connection_session_survives_a_pause_and_its_replacement_waits() {
+    let lose = Arc::new(tokio::sync::Notify::new());
+    let f = Fixture::new(
+        PushLaneKind::Connection,
+        vec![
+            vec![
+                S::Emit(E::Established),
+                S::Park(Arc::clone(&lose)),
+                S::Emit(E::Ended(End::Lost)),
+            ],
+            vec![S::Emit(E::Established), S::AwaitStop],
+        ],
+        0,
+        false,
+        false,
+    )
+    .await;
+    let _ = f.ingress.take();
+    f.boundary.send_replace(BoundaryRequest::Pause);
+    settle().await;
+    assert!(
+        !f.stub.push_session_log.lock().unwrap()[0].ended,
+        "pause leaves the live session up"
+    );
+    lose.notify_one();
+    settle().await;
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    settle().await;
+    assert_eq!(f.opens(), 1);
+    f.boundary.send_replace(BoundaryRequest::Run);
+    settle().await;
+    assert_eq!(f.opens(), 2);
+    assert!(matches!(
+        f.ingress.take().intent,
+        crate::push::InvalidationIntent::Full
+    ));
+    f.finish().await;
+}
+
+/// Registration renewal keeps server watches alive through a pause.
+#[tokio::test(start_paused = true)]
+async fn a_registration_lane_reopens_through_a_pause() {
+    let f = Fixture::new(
+        PushLaneKind::Registration,
+        vec![vec![S::Emit(E::Ended(End::Lost))], vec![S::AwaitStop]],
+        0,
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(f.opens(), 1);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    settle().await;
+    assert_eq!(f.opens(), 2);
     f.finish().await;
 }
 

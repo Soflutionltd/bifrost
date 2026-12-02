@@ -1362,6 +1362,30 @@ and the accompanying warning is what tells the consumer to reconcile.
   schema reset, capability downgrade, operator override) is handled
   without swapping the account, so the reader reconnects on its own
   backoff instead of parking for a signal that is never coming.
+  A paused account polls no lifecycle. The reader opens a stream only
+  while the boundary reads `Run` (not merely "not `Pause`": a checkpoint
+  taken inside a pause writes `CheckpointNow` over `Pause` and restores
+  it), and an observed `Pause` drops the open stream, cancelling any poll
+  in flight, with no failure recorded; resume opens a fresh one at once.
+  An ordinary `Run -> CheckpointNow -> Run` keeps the stream, since a
+  reopen polls immediately, so a pause coalesced under a checkpoint latch
+  is seen only when the latch restores it and the stream may make
+  progress until then. Once a pause is observable the reader pulls
+  nothing more: the boundary arm is biased ahead of the stream, because a
+  `next()` cannot tell a buffered event from advancing the provider into
+  a new request. The cost is that a JMAP page dropped part-way replays on
+  resume, repeating deletions already applied. The pause arm sits in the
+  pull, not in the apply, so a transition already pulled applies to
+  completion; that is the one
+  way a `Created` still reaches the reopen listener under a pause, where
+  its establishment declines and parks until `Run`. `pause()` does not
+  wait for the reader: it holds no activity, publishes no checkpoint, and
+  a guard spanning the provider's cadence wait would block quiescence.
+  The drop relies on the same tolerance a generation change already
+  needs: JMAP commits its position only after yielding a page, so a
+  dropped page replays, and Google hands each event over from a queue
+  shared with the next reader. An enterprise user who pauses an account
+  expects it to stop talking to the server, and resuming needs no resync.
 - **Reopen requests** go out through a `ReopenSender`: engine directives as
   `ReopenRequest::Recovery`, lifecycle facts as `ScopeCreated` /
   `ScopeDeleted`. Of the directives, `RestartScope` deletes the in-memory
@@ -2430,7 +2454,19 @@ request (see the reattach section). A lane reads its generation from the
 watch before loading the incarnation, so its stamp is never newer than the
 account it runs on. Pending directives flush only
 while the account boundary reads Run, without blocking session polling or
-stop. Every engine subscribe/unsubscribe call outside reattach bumps topology,
+stop.
+
+Pause starts no new Connection session and leaves everything else running.
+A Connection lane's last admission check, after backoff and throttle waits,
+requires the boundary to read `Run`; a lane parked there exits on its
+generation's stop token, so retirement never waits for a resume. A session
+admitted under `Run` keeps running through a pause, including any setup it
+had not finished, and its invalidations wait in the reconciler, which parks
+with its work set; Registration lanes keep renewing. So a pause itself owes
+no reconcile: an enterprise user who pauses an account expects no new
+connections in the background, and expects resume to pick up without a
+resync. A session lost during the pause still owes the full reconcile its
+replacement pays at establishment, after resume. Every engine subscribe/unsubscribe call outside reattach bumps topology,
 including cancellation and orphan retries. Maintenance sessions receive a gate
 that rechecks account holds before each request.
 

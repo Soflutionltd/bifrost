@@ -58,6 +58,71 @@ async fn an_empty_lifecycle_stream_keeps_growing_its_backoff() {
     check_delays(Vec::new(), &[30, 60, 120, 240, 480, 480]).await;
 }
 
+/// Pause polls no lifecycle: the open stream is dropped, nothing reopens
+/// through an hour of pause or a checkpoint taken inside it, and resume
+/// reopens at once. Ablation: without the reader's boundary arm the stream is
+/// never dropped.
+#[tokio::test(start_paused = true)]
+async fn a_paused_account_polls_no_lifecycle_and_resume_reopens_it() {
+    use bifrost_sync::Control;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Dropped(Arc<AtomicUsize>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let opens = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut stub = common::StubAccount::new(Vec::new());
+    stub.lanes.lifecycle.scope_lifecycle_stream = Some({
+        let opens = Arc::clone(&opens);
+        let drops = Arc::clone(&drops);
+        Arc::new(move || {
+            opens.fetch_add(1, Ordering::SeqCst);
+            let guard = Dropped(Arc::clone(&drops));
+            Box::pin(futures::stream::unfold(guard, |guard| async move {
+                futures::future::pending::<()>().await;
+                drop(guard);
+                None::<(ScopeLifecycleEvent, Dropped)>
+            }))
+        })
+    });
+    let engine = SyncEngine::builder().build().expect("engine builds");
+    let control = engine
+        .attach(
+            AccountId("paused-lifecycle".into()),
+            Arc::new(common::StubFactory::queue(vec![Arc::new(stub)])),
+        )
+        .await
+        .expect("attach");
+    settle().await;
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    control.pause().await.expect("an idle account pauses");
+    settle().await;
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "pause drops the open stream"
+    );
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    settle().await;
+    control
+        .checkpoint_now()
+        .await
+        .expect("a checkpoint inside a pause");
+    settle().await;
+    assert_eq!(
+        opens.load(Ordering::SeqCst),
+        1,
+        "nothing reopens while paused"
+    );
+    control.resume();
+    settle().await;
+    assert_eq!(opens.load(Ordering::SeqCst), 2, "resume reopens at once");
+    engine.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_lifecycle_restart_account_loop_is_paced_across_generations() {
     use bifrost_types::{AccountErrorBuilder, PrimaryCause, StateCause};

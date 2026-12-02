@@ -270,15 +270,81 @@ fn new_folder() -> FolderId {
     FolderId("created".to_owned())
 }
 
-/// A lifecycle account: one folder scope, and a lifecycle stream the test drives.
-fn lifecycle_account() -> (
-    Arc<StubAccount>,
-    tokio::sync::mpsc::Sender<ScopeLifecycleEvent>,
-) {
-    let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let mut account = StubAccount::new(vec![CursorScope::Folder(FolderId("inbox".to_owned()))]);
-    account.lifecycle_rx = std::sync::Mutex::new(Some(rx));
-    (Arc::new(account), tx)
+/// A lifecycle account attached with its reopen listener held busy: a parked
+/// `subscribe_push` holds the reopen lock, so the lifecycle requests the test
+/// raises while the account runs queue behind it.
+///
+/// A paused account polls no lifecycle, so a `Created` reaches the listener
+/// under a pause only when the reader pulled it before observing the pause.
+/// That is the case staged here: raise the events, pause, then `release`, and
+/// the listener handles them under the pause.
+struct BusyListener {
+    engine: Arc<SyncEngine>,
+    control: bifrost_sync::SyncControl,
+    account: Arc<StubAccount>,
+    lifecycle: tokio::sync::mpsc::Sender<ScopeLifecycleEvent>,
+    store: Arc<InMemoryCheckpointStore>,
+    park: Arc<tokio::sync::Notify>,
+    subscribing: tokio::task::JoinHandle<Result<(), bifrost_sync::Error>>,
+}
+
+impl BusyListener {
+    async fn attach(id: &AccountId) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut account = StubAccount::new(vec![CursorScope::Folder(FolderId("inbox".to_owned()))]);
+        account.caps.push = bifrost_types::PushCapability::Webhook;
+        account.push_lane_specs = StubAccount::registration_lanes();
+        account.lifecycle_rx = std::sync::Mutex::new(Some(rx));
+        let park = Arc::new(tokio::sync::Notify::new());
+        *account
+            .push_subscribe_park
+            .lock()
+            .expect("subscribe park lock") = Some((0, Arc::clone(&park)));
+        let push_log = Arc::clone(&account.push_log);
+        let account = Arc::new(account);
+        let factory: Arc<dyn AccountFactory> =
+            Arc::new(StubFactory::queue(vec![Arc::clone(&account)]));
+        let store = Arc::new(InMemoryCheckpointStore::default());
+        let engine = engine_over(&store);
+        let control = engine
+            .attach(id.clone(), factory)
+            .await
+            .expect("attach succeeds");
+        let subscribing = {
+            let engine = Arc::clone(&engine);
+            let id = id.clone();
+            let inbox = CursorScope::Folder(FolderId("inbox".to_owned()));
+            tokio::spawn(async move { engine.subscribe_push(&id, &[inbox]).await.map(|_| ()) })
+        };
+        tokio::time::timeout(BOUND, async {
+            while push_log.subscribed().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the subscription never reached the account");
+        Self {
+            engine,
+            control,
+            account,
+            lifecycle: tx,
+            store,
+            park,
+            subscribing,
+        }
+    }
+
+    /// Let the reader pull what was raised, pause, then free the listener to
+    /// handle it under the pause.
+    async fn pause_then_release(&mut self) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        self.control.pause().await.expect("the account pauses");
+        self.park.notify_one();
+        (&mut self.subscribing)
+            .await
+            .expect("subscribe task")
+            .expect("subscribe succeeds once released");
+    }
 }
 
 async fn create_folder(tx: &tokio::sync::mpsc::Sender<ScopeLifecycleEvent>) {
@@ -315,18 +381,17 @@ fn times_established(account: &StubAccount, scope: &CursorScope) -> usize {
 #[tokio::test(start_paused = true)]
 async fn a_created_scope_declined_under_a_pause_is_established_after_resume() {
     let id = AccountId("created-pause".to_owned());
-    let (account, lifecycle) = lifecycle_account();
-    let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&account)]));
-    let store = Arc::new(InMemoryCheckpointStore::default());
-    let engine = engine_over(&store);
-    let control = engine
-        .attach(id.clone(), factory)
-        .await
-        .expect("attach succeeds");
+    let mut h = BusyListener::attach(&id).await;
+    let (account, store, engine) = (
+        Arc::clone(&h.account),
+        Arc::clone(&h.store),
+        Arc::clone(&h.engine),
+    );
 
-    control.pause().await.expect("an idle account pauses");
-    create_folder(&lifecycle).await;
-    create_folder(&lifecycle).await;
+    create_folder(&h.lifecycle).await;
+    create_folder(&h.lifecycle).await;
+    h.pause_then_release().await;
+    let control = h.control.clone();
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_eq!(
         times_established(&account, &created_scope()),
@@ -369,18 +434,13 @@ async fn delete_folder(tx: &tokio::sync::mpsc::Sender<ScopeLifecycleEvent>) {
 #[tokio::test(start_paused = true)]
 async fn a_parked_scope_whose_folder_is_deleted_during_the_pause_is_not_established() {
     let id = AccountId("created-deleted-pause".to_owned());
-    let (account, lifecycle) = lifecycle_account();
-    let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&account)]));
-    let store = Arc::new(InMemoryCheckpointStore::default());
-    let engine = engine_over(&store);
-    let control = engine
-        .attach(id.clone(), factory)
-        .await
-        .expect("attach succeeds");
+    let mut h = BusyListener::attach(&id).await;
+    let (account, engine) = (Arc::clone(&h.account), Arc::clone(&h.engine));
 
-    control.pause().await.expect("an idle account pauses");
-    create_folder(&lifecycle).await;
-    delete_folder(&lifecycle).await;
+    create_folder(&h.lifecycle).await;
+    delete_folder(&h.lifecycle).await;
+    h.pause_then_release().await;
+    let control = h.control.clone();
     tokio::time::sleep(Duration::from_secs(30)).await;
 
     control.resume();
@@ -410,19 +470,14 @@ async fn a_parked_scope_whose_folder_is_deleted_during_the_pause_is_not_establis
 #[tokio::test(start_paused = true)]
 async fn a_folder_deleted_and_recreated_during_a_pause_is_established_once() {
     let id = AccountId("created-deleted-created-pause".to_owned());
-    let (account, lifecycle) = lifecycle_account();
-    let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&account)]));
-    let store = Arc::new(InMemoryCheckpointStore::default());
-    let engine = engine_over(&store);
-    let control = engine
-        .attach(id.clone(), factory)
-        .await
-        .expect("attach succeeds");
+    let mut h = BusyListener::attach(&id).await;
+    let (account, engine) = (Arc::clone(&h.account), Arc::clone(&h.engine));
 
-    control.pause().await.expect("an idle account pauses");
-    create_folder(&lifecycle).await;
-    delete_folder(&lifecycle).await;
-    create_folder(&lifecycle).await;
+    create_folder(&h.lifecycle).await;
+    delete_folder(&h.lifecycle).await;
+    create_folder(&h.lifecycle).await;
+    h.pause_then_release().await;
+    let control = h.control.clone();
     tokio::time::sleep(Duration::from_secs(30)).await;
 
     control.resume();
@@ -528,17 +583,11 @@ async fn a_folder_deleted_while_its_repair_is_queued_leaves_no_live_cursor() {
 #[tokio::test(start_paused = true)]
 async fn a_parked_scope_is_dropped_by_detach() {
     let id = AccountId("created-detach".to_owned());
-    let (account, lifecycle) = lifecycle_account();
-    let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&account)]));
-    let store = Arc::new(InMemoryCheckpointStore::default());
-    let engine = engine_over(&store);
-    let control = engine
-        .attach(id.clone(), factory)
-        .await
-        .expect("attach succeeds");
+    let mut h = BusyListener::attach(&id).await;
+    let (account, engine) = (Arc::clone(&h.account), Arc::clone(&h.engine));
 
-    control.pause().await.expect("an idle account pauses");
-    create_folder(&lifecycle).await;
+    create_folder(&h.lifecycle).await;
+    h.pause_then_release().await;
     tokio::time::sleep(Duration::from_secs(30)).await;
 
     engine.detach(&id).await.expect("detach");
