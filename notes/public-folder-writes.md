@@ -258,6 +258,46 @@ because the two executors share nothing below the decision.
    accounting. `set_importance` and generic extended-property writes are not
    part of the request, and stay refused pending their own ruling.
 
+   Link 5 implementation: the typed read and starred setters use the
+   unversioned single-field EWS UpdateItem. For named categories, a
+   category-only GetItem must return a correlated item and a fresh ChangeKey.
+   An omitted categories property means empty; malformed observations and
+   missing keys refuse before dispatch. The update uses NeverOverwrite with
+   that key, clears the property when removing its last member, and surfaces
+   an acknowledged stale guard as a concurrency conflict. The category edit
+   preserves the typed REST door's exact-name edit behavior. An ambiguous
+   guarded category update records blocking replay because the write replaced
+   the observed category set. The caller-versioned bulk flag door remains
+   closed under link 2's ruling.
+
+   Typed move_messages, add_to_container and move_thread reuse the EWS move
+   admissions, owner-scoped ID translation and per-item verdicts from link 4.
+   Typed destinations are admitted before expanding a Graph conversation.
+   Public mail has no Graph conversation id, so a typed thread handle carrying
+   a qualified public item id denotes that one item. The typed doors have no
+   caller version to propagate. The versioned bulk move refusal stays in
+   force. A thread move completes each started group of up to 20 members,
+   then stops opening new groups after the first group with a failure.
+   Its partial commit retains the source, any acknowledged replacement,
+   and per-member refusal or uncertainty. The REST-only importance and
+   extended-property doors still refuse public ids.
+
+   Microsoft's EWS protocol specifies the NeverOverwrite conflict refusal
+   and uses ChangeKey to identify the observed item version. This supports
+   the guarded edit of a stored property without assuming the same guarantee
+   for per-user read state. Live Exchange acceptance and concurrent category
+   conflict behavior remain unverified.
+
+   The new hermetic transcripts cover direct read/star writes, category
+   preservation and clearing, and typed move accounting with successful,
+   refused and uncertain members. The category transcript fails with
+   AlwaysOverwrite substituted for NeverOverwrite. The move transcript
+   fails when committed move legs are omitted from the typed ledger.
+   Both production paths were restored after those checks.
+
+   - [Microsoft EWS conflict resolution contract](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxwscore/0dc48948-2f1b-425a-9e53-0c247657ef12)
+   - [Microsoft EWS item version identifiers](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/ews-identifiers-in-exchange)
+
 ## Standing constraints
 
 Exchange Online is retiring EWS, and Microsoft has announced no Graph

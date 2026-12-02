@@ -4,16 +4,20 @@
 
 use crate::account::GraphAccount;
 use crate::account::GraphClient;
+use crate::account::foreign::{parse_message_id, public_folder_native};
 use crate::account::graph_error::{
     GraphErrorContext, batch_response_missing, into_account_error, mutation_item_outcome,
     unsupported_account_error,
 };
 use crate::account::inventory::graph_etag;
+use crate::account::mutate::FlagPatch;
+use crate::account::public_write::{self, Write};
 use crate::client::Resource;
 use crate::etag::GraphETag;
 use crate::types::{BatchRequest, BatchRequestItem, BatchResponse, ODataCollection};
 use bifrost_types::{
-    AccountError, AccountOperation, ContainerId, ErrorScope, Importance, MutationTarget, ObjectId,
+    AccountError, AccountOperation, ContainerId, ErrorScope, FolderId, Importance, ItemOutcome,
+    MutationSuccess, MutationTarget, ObjectId,
 };
 use bifrost_types::{
     Application, PartialCommitBuilder, PrimaryLeg, StepEffect, StepReplay, StepTargets, TargetRef,
@@ -37,32 +41,85 @@ pub(crate) async fn add_to_container(
     target: MutationTarget,
     container: ContainerId,
 ) -> Result<(), AccountError> {
-    // Admitted before thread expansion, which is itself a Graph REST read, so
-    // an empty expansion cannot turn an unresolvable destination into Ok.
-    let destination = bifrost_types::FolderId(container.0);
-    // A message target is refused from its identity alone, before even the
-    // destination proof reaches the wire.
-    if let MutationTarget::Message(id) = &target {
-        refuse_cross_mailbox(
-            std::slice::from_ref(id),
-            &destination,
-            AccountOperation::AddToContainer,
-        )?;
-    }
-    let destination = crate::account::mutate::admit_move_destination(
+    move_messages(
         &account,
-        &destination,
-        AccountOperation::AddToContainer,
-    )
-    .await?;
-    let ids = resolve_target_ids(&account, target, AccountOperation::AddToContainer).await?;
-    move_admitted(
-        &account,
-        &ids,
-        destination,
+        target,
+        FolderId(container.0),
         AccountOperation::AddToContainer,
     )
     .await
+}
+
+pub(super) async fn move_messages(
+    account: &GraphAccount,
+    target: MutationTarget,
+    destination: FolderId,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    let target = public_singleton(target);
+    let public_source = matches!(&target, MutationTarget::Message(id)
+        if parse_message_id(id).public_folder().is_some());
+    let public_destination = public_folder_native(&destination.0).is_some();
+    if !public_source
+        && !public_destination
+        && let MutationTarget::Message(id) = &target
+    {
+        refuse_cross_mailbox(std::slice::from_ref(id), &destination, operation)?;
+    }
+    // Admit before thread expansion, so an empty conversation cannot turn a
+    // stale destination into success. Typed doors carry no caller version.
+    let (concrete, write) = if public_destination {
+        (
+            destination.clone(),
+            Some(public_write::admit_move(account, &destination, operation).await?),
+        )
+    } else {
+        let concrete =
+            crate::account::mutate::admit_move_destination(account, &destination, operation)
+                .await?;
+        let write = if public_source {
+            Some(public_write::admit_mailbox_landing(account, &concrete, operation).await?)
+        } else {
+            None
+        };
+        (concrete, write)
+    };
+    let ids = match target {
+        MutationTarget::Message(id) => vec![id],
+        target => resolve_target_ids(account, target, operation).await?,
+    };
+    let Some(write) = write else {
+        return move_admitted(account, &ids, concrete, operation).await;
+    };
+    let mut progress = BatchProgress::default();
+    for (chunk_index, chunk) in ids.chunks(crate::account::batch::LIMIT).enumerate() {
+        let translated = if public_destination && !public_source {
+            public_write::translate_sources(account, chunk, operation).await
+        } else {
+            Default::default()
+        };
+        for (index, id) in chunk.iter().enumerate() {
+            let outcome =
+                public_write::submit_move(account, id, &write, &translated, operation).await;
+            progress.record_ews(chunk_index * crate::account::batch::LIMIT + index, outcome);
+        }
+        if !progress.failed.is_empty() {
+            break;
+        }
+    }
+    batch_progress_error(progress, &ids, StepEffect::Moved, StepReplay::Blocking)
+}
+
+// Public mail has no Graph conversation id. A thread handle carrying the
+// qualified item identity represents just that item.
+fn public_singleton(target: MutationTarget) -> MutationTarget {
+    if let MutationTarget::Thread(thread) = &target {
+        let id = ObjectId(thread.0.clone());
+        if parse_message_id(&id).public_folder().is_some() {
+            return MutationTarget::Message(id);
+        }
+    }
+    target
 }
 
 pub(crate) async fn set_category(
@@ -71,6 +128,43 @@ pub(crate) async fn set_category(
     category: String,
     value: bool,
 ) -> Result<(), AccountError> {
+    let target = public_singleton(target);
+    if let MutationTarget::Message(id) = &target {
+        let parsed = parse_message_id(id);
+        if let Some(folder) = parsed.public_folder() {
+            let (write, replay) = if is_starred_category(&category) {
+                (
+                    Write::Flags(FlagPatch {
+                        flagged: Some(value),
+                        ..FlagPatch::default()
+                    }),
+                    StepReplay::Repeatable,
+                )
+            } else {
+                let Some((mut values, change_key)) =
+                    public_write::category_observation(&account, id, folder, parsed.native_id())
+                        .await?
+                else {
+                    return Ok(());
+                };
+                edit_categories(&mut values, &category, value);
+                (
+                    Write::Categories { values, change_key },
+                    StepReplay::Blocking,
+                )
+            };
+            return submit_public_patch(
+                &account,
+                id,
+                folder,
+                parsed.native_id(),
+                &write,
+                AccountOperation::SetCategory,
+                replay,
+            )
+            .await;
+        }
+    }
     let values = resolve_target_values(
         &account,
         target,
@@ -103,14 +197,7 @@ pub(crate) async fn set_category(
             })
         } else {
             let mut categories = categories_from_value(&message);
-            if value {
-                if !categories.iter().any(|existing| existing == &category) {
-                    categories.push(category.clone());
-                }
-            } else {
-                categories.retain(|existing| existing != &category);
-            }
-            categories.sort();
+            edit_categories(&mut categories, &category, value);
             json!({ "categories": categories })
         };
         patches.push(MessagePatch { id, body, etag });
@@ -226,6 +313,26 @@ pub(crate) async fn set_is_read(
     target: MutationTarget,
     is_read: bool,
 ) -> Result<(), AccountError> {
+    let target = public_singleton(target);
+    if let MutationTarget::Message(id) = &target {
+        let parsed = parse_message_id(id);
+        if let Some(folder) = parsed.public_folder() {
+            let write = Write::Flags(FlagPatch {
+                read: Some(is_read),
+                ..FlagPatch::default()
+            });
+            return submit_public_patch(
+                &account,
+                id,
+                folder,
+                parsed.native_id(),
+                &write,
+                AccountOperation::SetIsRead,
+                StepReplay::Repeatable,
+            )
+            .await;
+        }
+    }
     let values = resolve_target_values(
         &account,
         target,
@@ -257,6 +364,39 @@ pub(crate) async fn set_is_read(
         });
     }
     patch_messages(&account, patches, AccountOperation::SetIsRead).await
+}
+
+fn edit_categories(categories: &mut Vec<String>, category: &str, value: bool) {
+    if value {
+        if !categories.iter().any(|existing| existing == category) {
+            categories.push(category.to_owned());
+        }
+    } else {
+        categories.retain(|existing| existing != category);
+    }
+    categories.sort();
+}
+
+async fn submit_public_patch(
+    account: &GraphAccount,
+    id: &ObjectId,
+    folder: &str,
+    native: &str,
+    write: &Write,
+    operation: AccountOperation,
+    replay: StepReplay,
+) -> Result<(), AccountError> {
+    let mut progress = BatchProgress::default();
+    progress.record_ews(
+        0,
+        public_write::submit(account, id, folder, native, write, operation).await,
+    );
+    batch_progress_error(
+        progress,
+        std::slice::from_ref(id),
+        StepEffect::Updated,
+        replay,
+    )
 }
 
 /// Exclusive importance overwrite: one `If-Match`-conditioned PATCH of
@@ -375,12 +515,8 @@ pub(super) struct ResolvedMessage {
     pub(super) value: Value,
 }
 
-/// Refuse a write whose target is a public-folder item. Its id wraps a raw
-/// EWS `ItemId` that no Graph REST route can address, and this crate has no
-/// EWS write arm: sending it to `/me/messages/{itemId}` answers
-/// `ErrorItemNotFound`, which a write would report as the item being gone
-/// (or, for a tolerated-404 clear, as success). `Unsupported(operation)` is
-/// the true answer.
+/// Refuse a public item at a REST-only write boundary. A REST 404 on this
+/// identity could otherwise make an Outlook user see a false absence.
 pub(crate) fn refuse_public_write(
     id: &ObjectId,
     operation: AccountOperation,
@@ -1219,6 +1355,25 @@ pub(super) struct BatchProgress {
     pub failed: Vec<(usize, Application, AccountError)>,
 }
 impl BatchProgress {
+    fn record_ews(&mut self, index: usize, outcome: ItemOutcome<MutationSuccess>) {
+        match outcome {
+            ItemOutcome::Succeeded(success) => match success.output {
+                MutationSuccess::Applied => self.committed.push((index, None)),
+                MutationSuccess::Moved { replacement } => self.committed.push((index, replacement)),
+                MutationSuccess::Skipped => {}
+                _ => unreachable!("typed EWS writes never downgrade the requested effect"),
+            },
+            ItemOutcome::Failed(failure) => {
+                self.failed
+                    .push((index, Application::NotApplied, failure.error));
+            }
+            ItemOutcome::Uncertain(failure) => {
+                self.failed
+                    .push((index, Application::Uncertain, failure.error));
+            }
+        }
+    }
+
     /// Fold a later chunk's progress in, shifting its indexes by the chunk's
     /// start so they address the operation's full target list.
     pub fn append(&mut self, other: Self, offset: usize) {

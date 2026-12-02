@@ -15,6 +15,10 @@ use super::graph_error::{GraphErrorContext, ews_error_to_account_error, protocol
 pub(super) enum Write {
     // This is the shared bulk flag projection, before either wire encoding.
     Flags(FlagPatch),
+    Categories {
+        values: Vec<String>,
+        change_key: String,
+    },
     Destroy,
     /// `to` is the EWS id of the destination folder, `landing` names the
     /// namespace a returned replacement id belongs to.
@@ -36,17 +40,11 @@ pub(super) enum Landing {
 }
 
 impl Write {
-    fn operation(&self) -> AccountOperation {
-        match self {
-            Self::Flags(_) => AccountOperation::UpdateFlags,
-            Self::Destroy => AccountOperation::BulkDestroy,
-            Self::Move { .. } => AccountOperation::BulkMove,
-        }
-    }
-
     fn response(&self) -> (&'static str, &'static str) {
         match self {
-            Self::Flags(_) => ("UpdateItemResponse", "UpdateItemResponseMessage"),
+            Self::Flags(_) | Self::Categories { .. } => {
+                ("UpdateItemResponse", "UpdateItemResponseMessage")
+            }
             Self::Destroy => ("DeleteItemResponse", "DeleteItemResponseMessage"),
             Self::Move { .. } => ("MoveItemResponse", "MoveItemResponseMessage"),
         }
@@ -65,9 +63,26 @@ impl Write {
     fn body(&self, native: &str) -> String {
         let id = xml_escape(native);
         match self {
-            Self::Flags(flags) => {
+            Self::Flags(_) | Self::Categories { .. } => {
+                let (read, flagged, categories, conflict, validator) = match self {
+                    Self::Flags(flags) => (
+                        flags.read,
+                        flags.flagged,
+                        flags.categories.as_deref(),
+                        "AlwaysOverwrite",
+                        String::new(),
+                    ),
+                    Self::Categories { values, change_key } => (
+                        None,
+                        None,
+                        Some(values.as_slice()),
+                        "NeverOverwrite",
+                        format!(r#" ChangeKey="{}""#, xml_escape(change_key)),
+                    ),
+                    _ => unreachable!("only field writes enter UpdateItem"),
+                };
                 let mut updates = String::new();
-                if let Some(read) = flags.read {
+                if let Some(read) = read {
                     set_field(
                         &mut updates,
                         "message:IsRead",
@@ -75,7 +90,7 @@ impl Write {
                         &format!("<t:IsRead>{read}</t:IsRead>"),
                     );
                 }
-                if let Some(status) = flags.flagged {
+                if let Some(status) = flagged {
                     let status = if status { "Flagged" } else { "NotFlagged" };
                     set_field(
                         &mut updates,
@@ -84,7 +99,7 @@ impl Write {
                         &format!("<t:Flag><t:FlagStatus>{status}</t:FlagStatus></t:Flag>"),
                     );
                 }
-                if let Some(categories) = &flags.categories {
+                if let Some(categories) = categories {
                     if categories.is_empty() {
                         updates.push_str(r#"<t:DeleteItemField><t:FieldURI FieldURI="item:Categories"/></t:DeleteItemField>"#);
                     } else {
@@ -101,7 +116,7 @@ impl Write {
                     }
                 }
                 format!(
-                    r#"<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="AlwaysOverwrite" SuppressReadReceipts="true"><m:ItemChanges><t:ItemChange><t:ItemId Id="{id}"/><t:Updates>{updates}</t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"#
+                    r#"<m:UpdateItem MessageDisposition="SaveOnly" ConflictResolution="{conflict}" SuppressReadReceipts="true"><m:ItemChanges><t:ItemChange><t:ItemId Id="{id}"{validator}/><t:Updates>{updates}</t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"#
                 )
             }
             Self::Move { to, .. } => {
@@ -126,8 +141,8 @@ fn set_field(updates: &mut String, path: &str, item_type: &str, property: &str) 
 pub(super) async fn admit_move(
     account: &GraphAccount,
     destination: &FolderId,
+    operation: AccountOperation,
 ) -> Result<Write, AccountError> {
-    let operation = AccountOperation::BulkMove;
     let scope = ErrorScope::Mailbox {
         id: destination.0.clone().into(),
     };
@@ -182,6 +197,7 @@ pub(super) async fn admit_move(
 pub(super) async fn admit_mailbox_landing(
     account: &GraphAccount,
     concrete: &FolderId,
+    operation: AccountOperation,
 ) -> Result<Write, AccountError> {
     let parsed = super::foreign::parse_folder(concrete);
     let owner = parsed.foreign().map(|foreign| foreign.mailbox.clone());
@@ -192,6 +208,7 @@ pub(super) async fn admit_mailbox_landing(
         vec![native.clone()],
         "restId",
         "ewsId",
+        operation,
         |_| ErrorScope::Mailbox {
             id: concrete.0.clone().into(),
         },
@@ -212,6 +229,7 @@ pub(super) async fn admit_mailbox_landing(
 pub(super) async fn translate_sources(
     account: &GraphAccount,
     ids: &[ObjectId],
+    operation: AccountOperation,
 ) -> std::collections::HashMap<ObjectId, Result<String, AccountError>> {
     let mut owners: Vec<(Option<String>, Vec<ObjectId>)> = Vec::new();
     for id in ids {
@@ -243,6 +261,7 @@ pub(super) async fn translate_sources(
             natives.clone(),
             "restId",
             "ewsId",
+            operation,
             |native| ErrorScope::Message {
                 id: by_native
                     .get(native)
@@ -264,6 +283,34 @@ pub(super) async fn translate_sources(
     out
 }
 
+pub(super) async fn submit_move(
+    account: &GraphAccount,
+    id: &ObjectId,
+    write: &Write,
+    translated_sources: &std::collections::HashMap<ObjectId, Result<String, AccountError>>,
+    operation: AccountOperation,
+) -> ItemOutcome<MutationSuccess> {
+    let parsed = super::foreign::parse_message_id(id);
+    if let Some(folder) = parsed.public_folder() {
+        return submit(account, id, folder, parsed.native_id(), write, operation).await;
+    }
+    let destination = write
+        .public_landing()
+        .expect("mailbox source needs a public landing");
+    let outcome = match translated_sources
+        .get(id)
+        .expect("every mailbox source was translated")
+    {
+        Ok(native) => submit(account, id, &destination.0, native, write, operation).await,
+        Err(error) => ItemOutcome::Failed(BatchFailure::new(id.clone(), error.clone())),
+    };
+    if matches!(outcome, ItemOutcome::Succeeded(_)) {
+        // The REST validator named the item in its old folder.
+        account.etag_index.write().await.remove(&id.0);
+    }
+    outcome
+}
+
 /// One owner-scoped `translateExchangeIds` pass with a verdict per input.
 /// Every failure here precedes the move, so none of them says anything about
 /// the source or the destination beyond "not converted".
@@ -273,10 +320,10 @@ async fn translate_ids(
     inputs: Vec<String>,
     source_type: &'static str,
     target_type: &'static str,
+    operation: AccountOperation,
     scope: impl Fn(&str) -> ErrorScope,
 ) -> std::collections::HashMap<String, Result<String, AccountError>> {
     use super::graph_error::{id_translation_refused, into_account_error, protocol_violation};
-    let operation = AccountOperation::BulkMove;
     let context = |input: &str| {
         GraphErrorContext::graph(operation)
             .with_scope(scope(input))
@@ -376,10 +423,17 @@ async fn mailbox_replacement(
     account: &GraphAccount,
     owner: Option<&str>,
     ews: String,
+    operation: AccountOperation,
 ) -> Option<ObjectId> {
-    let mut answers = translate_ids(account, owner, vec![ews.clone()], "ewsId", "restId", |_| {
-        ErrorScope::Account
-    })
+    let mut answers = translate_ids(
+        account,
+        owner,
+        vec![ews.clone()],
+        "ewsId",
+        "restId",
+        operation,
+        |_| ErrorScope::Account,
+    )
     .await;
     let rest = answers.remove(&ews)?.ok()?;
     (!rest.contains(['\u{1e}', '\u{1f}']))
@@ -404,20 +458,13 @@ pub(super) async fn submit(
     folder: &str,
     native: &str,
     write: &Write,
+    operation: AccountOperation,
 ) -> ItemOutcome<MutationSuccess> {
-    let operation = write.operation();
     let scope = ErrorScope::Message { id: id.clone() };
     let mut context = GraphErrorContext::ews(operation).with_scope(scope.clone());
     context.idempotency_override = Some(false);
-    if folder.is_empty() || native.is_empty() {
-        return ItemOutcome::Failed(BatchFailure::new(
-            id.clone(),
-            super::graph_error::invalid_item_error(operation, scope, "empty EWS folder or item id")
-                .into_builder()
-                .context(context.identity())
-                .try_build()
-                .expect("valid EWS target refusal"),
-        ));
+    if let Some(error) = invalid_ews_target(folder, native, &context, &scope) {
+        return ItemOutcome::Failed(BatchFailure::new(id.clone(), error));
     }
     let folder = FolderId(folder.to_owned());
     let Some(route) = account.public_folders.public_folder_routing(&folder).await else {
@@ -465,7 +512,11 @@ pub(super) async fn submit(
     // Microsoft lists MoveItem among public content operations that need
     // both headers; Exchange decides whether it reaches the other side.
     let answer = ews
-        .execute_write(&write.body(native), &route.headers())
+        .execute_correlated(
+            &write.body(native),
+            &route.headers(),
+            bifrost_net::ReplayPolicy::Never,
+        )
         .await;
     let verdict = match answer {
         Ok(xml) => parse_verdict(&xml, write, native),
@@ -501,7 +552,7 @@ pub(super) async fn submit(
                     Some(super::foreign::encode_public_item_id(destination, &native))
                 }
                 (Landing::Mailbox(owner), Some(native)) => {
-                    mailbox_replacement(account, owner.as_deref(), native).await
+                    mailbox_replacement(account, owner.as_deref(), native, operation).await
                 }
             };
             ItemOutcome::Succeeded(BatchSuccess::new(
@@ -532,6 +583,23 @@ pub(super) async fn submit(
                     )))
                     .try_build()
                     .expect("valid EWS ChangeKey refusal")
+            } else if matches!(write, Write::Categories { .. })
+                && matches!(
+                    code.as_str(),
+                    "ErrorIrresolvableConflict" | "ErrorStaleObject" | "ErrorInvalidChangeKey"
+                )
+            {
+                bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
+                    bifrost_types::StateCause::ConcurrencyConflict,
+                ))
+                .operation(operation)
+                .context(context.identity())
+                .scope(scope)
+                .push_cause(Cause::Attempt(AttemptCause::new(
+                    bifrost_types::TransmissionState::Acknowledged,
+                )))
+                .try_build()
+                .expect("valid EWS category conflict")
             } else {
                 ews_error_to_account_error(
                     EwsError::SoapFault {
@@ -570,6 +638,134 @@ pub(super) async fn submit(
     }
 }
 
+fn invalid_ews_target(
+    folder: &str,
+    native: &str,
+    context: &GraphErrorContext,
+    scope: &ErrorScope,
+) -> Option<AccountError> {
+    if folder.is_empty() || native.is_empty() {
+        return Some(
+            super::graph_error::invalid_item_error(
+                context.operation,
+                scope.clone(),
+                "empty EWS folder or item id",
+            )
+            .into_builder()
+            .context(context.identity())
+            .try_build()
+            .expect("valid EWS target refusal"),
+        );
+    }
+    None
+}
+
+/// Observe only the field a category edit will replace, plus its validator.
+pub(super) async fn category_observation(
+    account: &GraphAccount,
+    id: &ObjectId,
+    folder: &str,
+    native: &str,
+) -> Result<Option<(Vec<String>, String)>, AccountError> {
+    let operation = AccountOperation::SetCategory;
+    let scope = ErrorScope::Message { id: id.clone() };
+    let context = GraphErrorContext::ews(operation)
+        .with_scope(scope.clone())
+        .idempotent();
+    if let Some(error) = invalid_ews_target(folder, native, &context, &scope) {
+        return Err(error);
+    }
+    let folder = FolderId(folder.to_owned());
+    let Some(route) = account.public_folders.public_folder_routing(&folder).await else {
+        return Err(account
+            .public_folders
+            .missing_public_route_error(operation, id, &folder)
+            .into_builder()
+            .context(context.identity())
+            .try_build()
+            .expect("valid route refusal"));
+    };
+    let protocol_error = |kind, detail| {
+        protocol_violation_on(
+            context.clone(),
+            kind,
+            Some(scope.clone()),
+            AttemptCause::new(bifrost_types::TransmissionState::Acknowledged),
+            detail,
+        )
+    };
+    let ews = super::public_folder::ews_client(account)
+        .map_err(|error| ews_error_to_account_error(error, context.clone()))?;
+    let native_xml = xml_escape(native);
+    let body = format!(
+        r#"<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:Categories"/></t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id="{native_xml}"/></m:ItemIds></m:GetItem>"#
+    );
+    let xml = ews
+        .execute_correlated(
+            &body,
+            &route.headers(),
+            bifrost_net::ReplayPolicy::Idempotent,
+        )
+        .await
+        .map_err(|error| ews_error_to_account_error(error, context.clone()))?;
+    match parse_reply(&xml, None, native) {
+        Some(Verdict::Applied) => {}
+        Some(Verdict::Absent) => return Ok(None),
+        Some(Verdict::Refused(code)) => {
+            return Err(ews_error_to_account_error(
+                EwsError::SoapFault {
+                    code: SoapFaultCode::parse(&code),
+                    detail: DiagnosticText::support_only("EWS category observation refused"),
+                },
+                context,
+            ));
+        }
+        Some(Verdict::SoapRefused(code)) => {
+            return Err(ews_error_to_account_error(
+                EwsError::SoapFault {
+                    code,
+                    detail: DiagnosticText::support_only("EWS category observation refused"),
+                },
+                context,
+            ));
+        }
+        _ => {
+            return Err(protocol_error(
+                ProtocolErrorKind::ParseFailed,
+                "unusable EWS category observation",
+            ));
+        }
+    }
+    let item = crate::ews::parse_get_item_response(&xml)
+        .map_err(|error| ews_error_to_account_error(error, context.clone()))?;
+    if item.item_id != native {
+        return Err(protocol_error(
+            ProtocolErrorKind::ParseFailed,
+            "EWS category observation answered a different item",
+        ));
+    }
+    let categories = match item.categories {
+        crate::ews::Observed::Value(categories) => categories,
+        crate::ews::Observed::Absent => Vec::new(),
+        crate::ews::Observed::Malformed => {
+            return Err(protocol_error(
+                ProtocolErrorKind::ParseFailed,
+                "malformed EWS categories",
+            ));
+        }
+    };
+    let key = item
+        .change_key
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| {
+            protocol_error(
+                ProtocolErrorKind::MissingField,
+                "EWS category observation missing ChangeKey",
+            )
+        })?;
+    Ok(Some((categories, key)))
+}
+
 const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const MESSAGES: &str = "http://schemas.microsoft.com/exchange/services/2006/messages";
 const TYPES: &str = "http://schemas.microsoft.com/exchange/services/2006/types";
@@ -586,7 +782,14 @@ enum Verdict {
 /// Read through EOF before publishing a verdict. A response code in an
 /// unrelated operation, result, namespace or SOAP header proves nothing.
 fn parse_verdict(xml: &str, write: &Write, native: &str) -> Option<Verdict> {
-    let (response, message) = write.response();
+    parse_reply(xml, Some(write), native)
+}
+
+fn parse_reply(xml: &str, write: Option<&Write>, native: &str) -> Option<Verdict> {
+    let (response, message) = write.map_or(
+        ("GetItemResponse", "GetItemResponseMessage"),
+        Write::response,
+    );
     let mut reader = NsReader::from_str(xml);
     let mut path = Vec::new();
     let mut class = None;
@@ -676,7 +879,7 @@ fn parse_verdict(xml: &str, write: &Write, native: &str) -> Option<Verdict> {
                     ["Envelope", "Body", _, "ResponseMessages", _, "Items"] => {
                         if namespace != TYPES
                             || item
-                            || matches!(write, Write::Destroy)
+                            || matches!(write, Some(Write::Destroy))
                             || !matches!(
                                 name,
                                 "Message"
@@ -699,17 +902,34 @@ fn parse_verdict(xml: &str, write: &Write, native: &str) -> Option<Verdict> {
                         // element still counts, so a second one is refused.
                         let returned = match extract_attribute(element, "Id") {
                             Ok(returned) => returned,
-                            Err(_) if matches!(write, Write::Move { .. }) => String::new(),
+                            Err(_) if matches!(write, Some(Write::Move { .. })) => String::new(),
                             Err(_) => return None,
                         };
                         // A move's id is a new identity, not a correlation:
                         // an unusable one costs only the replacement.
-                        let valid = matches!(write, Write::Move { .. })
+                        let valid = matches!(write, Some(Write::Move { .. }))
                             || (!native.is_empty() && returned == native);
                         if namespace != TYPES || identity.is_some() || !valid {
                             return None;
                         }
                         identity = Some(returned);
+                    }
+                    ["Envelope", "Body", _, "ResponseMessages", _, "Items", _]
+                        if write.is_none() && name == "Categories" && namespace != TYPES =>
+                    {
+                        return None;
+                    }
+                    [
+                        "Envelope",
+                        "Body",
+                        _,
+                        "ResponseMessages",
+                        _,
+                        "Items",
+                        _,
+                        "Categories",
+                    ] if write.is_none() && namespace != TYPES => {
+                        return None;
                     }
                     ["Envelope", "Body", _, "ResponseMessages", _, "ResponseCode"]
                     | [
@@ -789,12 +1009,17 @@ fn parse_verdict(xml: &str, write: &Write, native: &str) -> Option<Verdict> {
     }
     let code = code?;
     match (class.as_deref()?, code.trim()) {
-        ("Success", "NoError") if matches!(write, Write::Move { .. }) => {
+        ("Success", "NoError") if matches!(write, Some(Write::Move { .. })) => {
             Some(Verdict::Moved(identity.filter(|id| usable_ews_id(id))))
         }
-        ("Success", "NoError") => Some(Verdict::Applied),
-        ("Error", _) if matches!(write, Write::Move { .. }) && identity.is_some() => None,
-        ("Error", "ErrorItemNotFound") if !matches!(write, Write::Move { .. }) => {
+        ("Success", "NoError") if write.is_some() || identity.is_some() => Some(Verdict::Applied),
+        ("Error", _)
+            if (write.is_none() || matches!(write, Some(Write::Move { .. })))
+                && identity.is_some() =>
+        {
+            None
+        }
+        ("Error", "ErrorItemNotFound") if !matches!(write, Some(Write::Move { .. })) => {
             Some(Verdict::Absent)
         }
         ("Error", code)
@@ -829,6 +1054,206 @@ mod tests {
         envelope(&format!(
             r#"<m:{op}Response><m:ResponseMessages><m:{op}ResponseMessage ResponseClass="{class}"><m:ResponseCode>{code}</m:ResponseCode>{extra}</m:{op}ResponseMessage></m:ResponseMessages></m:{op}Response>"#
         ))
+    }
+
+    async fn typed_write_account(script: &Arc<ScriptedDispatch>) -> GraphAccount {
+        use crate::account::public_folder::PublicFolderMeta;
+        use crate::account::{GraphClient, PushMode, cursor::PublicFolderRouting};
+
+        let token: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
+        let net = scripted_net(script, NetConfig::default()).attach_account(
+            AccountId("typed-public-write".into()),
+            AccountSpec::new(Some(Arc::clone(&token))),
+        );
+        let client = GraphClient::with_account_net(net, "https://graph.contoso.test/v1.0", token);
+        let account = GraphAccount::new_for_tests_with_shared(
+            client,
+            PushMode::EwsStreaming,
+            &["shared@contoso.com".into()],
+        );
+        account
+            .seed_public_folder_meta_for_tests(
+                FolderId("public".into()),
+                PublicFolderRouting {
+                    anchor_mailbox: "content@contoso.com".into(),
+                    public_folder_mailbox: Some("pf@contoso.com".into()),
+                },
+                PublicFolderMeta {
+                    display_name: "Public".into(),
+                    folder_class: Some("IPF.Note".into()),
+                    parent: None,
+                    effective_rights: crate::ews::EwsEffectiveRights::default(),
+                },
+            )
+            .await;
+        account
+    }
+
+    fn typed_write_reply(body: String) -> Canned {
+        Canned::Response {
+            status: reqwest::StatusCode::OK,
+            headers: reqwest::header::HeaderMap::new(),
+            body: body.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_public_flags_and_categories_use_distinct_guards() {
+        use crate::account::foreign::encode_public_item_id;
+        use bifrost_types::{Account, AccountConveniences, MutationTarget};
+
+        let observation = |identity: &str, categories: &str| {
+            answer(
+                "GetItem",
+                "Success",
+                "NoError",
+                &format!("<m:Items><t:PostItem>{identity}{categories}</t:PostItem></m:Items>"),
+            )
+        };
+        let id_and_key = r#"<t:ItemId Id="item" ChangeKey="now&amp;fresh"/>"#;
+        let script = ScriptedDispatch::new(
+            [
+                answer("UpdateItem", "Success", "NoError", ""),
+                answer("UpdateItem", "Success", "NoError", ""),
+                observation(
+                    id_and_key,
+                    "<t:Categories><t:String>Blue &amp; Green</t:String></t:Categories>",
+                ),
+                answer("UpdateItem", "Error", "ErrorIrresolvableConflict", ""),
+                observation(
+                    id_and_key,
+                    "<t:Categories><t:String>Blue</t:String></t:Categories>",
+                ),
+                answer("UpdateItem", "Success", "NoError", ""),
+                observation(r#"<t:ItemId Id="item"/>"#, ""),
+                observation(id_and_key, "<t:Categories/><t:Categories/>"),
+                answer("FindItem", "Error", "ErrorItemNotFound", ""),
+            ]
+            .map(typed_write_reply),
+        );
+        let account = typed_write_account(&script).await;
+        let target =
+            MutationTarget::Message(encode_public_item_id(&FolderId("public".into()), "item"));
+
+        account
+            .set_is_read(target.clone(), true)
+            .await
+            .expect("read");
+        account
+            .set_starred(target.clone(), true)
+            .await
+            .expect("star");
+        let conflict = account
+            .set_category(target.clone(), "Red".into(), true)
+            .await
+            .expect_err("stale guard");
+        assert_eq!(conflict.kind(), &AccountErrorKind::ConcurrencyConflict);
+        account
+            .set_category(target.clone(), "Blue".into(), false)
+            .await
+            .expect("remove last");
+        for expected in [
+            ProtocolErrorKind::MissingField,
+            ProtocolErrorKind::ParseFailed,
+            ProtocolErrorKind::ParseFailed,
+        ] {
+            let error = account
+                .set_category(target.clone(), "Red".into(), true)
+                .await
+                .expect_err("invalid observation");
+            assert_eq!(error.kind(), &AccountErrorKind::Protocol(expected));
+        }
+        let requests = script.requests();
+        assert_eq!(requests.len(), 9);
+        let body = |index: usize| {
+            std::str::from_utf8(requests[index].body.as_deref().expect("SOAP")).expect("UTF-8")
+        };
+        for index in [0, 1] {
+            let xml = body(index);
+            assert!(xml.contains(r#"ConflictResolution="AlwaysOverwrite""#));
+            assert!(xml.contains(r#"SuppressReadReceipts="true""#));
+            assert!(!xml.contains("ChangeKey="));
+        }
+        assert!(body(0).contains("<t:IsRead>true</t:IsRead>"));
+        assert!(body(1).contains("<t:FlagStatus>Flagged</t:FlagStatus>"));
+        assert!(body(2).contains(r#"FieldURI="item:Categories""#));
+        assert!(body(3).contains(r#"ConflictResolution="NeverOverwrite""#));
+        assert!(body(3).contains(r#"Id="item" ChangeKey="now&amp;fresh""#));
+        assert!(body(3).contains("<t:String>Blue &amp; Green</t:String><t:String>Red</t:String>"));
+        assert!(body(5).contains(r#"<t:DeleteItemField><t:FieldURI FieldURI="item:Categories"/>"#));
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.headers["X-AnchorMailbox"] == "content@contoso.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_public_moves_account_for_each_thread_member() {
+        use crate::account::foreign::{encode_foreign, encode_public_item_id, public_folder_id};
+        use bifrost_types::{
+            Account, AccountConveniences, Application, ContainerId, MutationTarget, ThreadId,
+        };
+
+        let script = ScriptedDispatch::new([
+            r#"{"value":[{"id":"m1"},{"id":"m2"},{"id":"m3"}]}"#.to_owned(),
+            r#"{"value":[{"sourceId":"m1","targetId":"ews1"},{"sourceId":"m2","targetId":"ews2"},{"sourceId":"m3","targetId":"ews3"}]}"#.to_owned(),
+            answer("MoveItem", "Success", "NoError", r#"<m:Items><t:Message><t:ItemId Id="new1"/></t:Message></m:Items>"#),
+            answer("MoveItem", "Error", "ErrorAccessDenied", ""),
+            answer("MoveItem", "Success", "NoError", "").replace("</s:Envelope>", ""),
+            r#"{"id":"inbox-concrete"}"#.to_owned(),
+            r#"{"value":[{"sourceId":"inbox-concrete","targetId":"ews-inbox"}]}"#.to_owned(),
+            answer("MoveItem", "Success", "NoError", r#"<m:Items><t:Message><t:ItemId Id="new2"/></t:Message></m:Items>"#),
+            r#"{"value":[{"sourceId":"new2","targetId":"rest-new2"}]}"#.to_owned(),
+        ].map(typed_write_reply));
+        let account = typed_write_account(&script).await;
+        let thread = ThreadId(encode_foreign("shared@contoso.com", "conversation").0);
+        let error = account
+            .move_thread(thread, ContainerId(public_folder_id("public").0), None)
+            .await
+            .expect_err("partial move");
+        let record = error.partial_commit().expect("member evidence");
+        assert_eq!(error.operation(), Some(AccountOperation::MoveThread));
+        assert_eq!(record.primary().application, Application::NotApplied);
+        assert_eq!(record.steps().len(), 2);
+        assert_eq!(
+            record.steps()[0].targets().refs[1].scope,
+            ErrorScope::Message {
+                id: encode_public_item_id(&FolderId("public".into()), "new1"),
+            }
+        );
+        let public = encode_public_item_id(&FolderId("public".into()), "item");
+        account
+            .add_to_container(MutationTarget::Message(public), ContainerId("Inbox".into()))
+            .await
+            .expect("public to primary");
+
+        let requests = script.requests();
+        assert_eq!(requests.len(), 9);
+        assert!(
+            requests[0]
+                .url
+                .path()
+                .contains("/users/shared%40contoso.com/messages")
+        );
+        assert!(
+            requests[1]
+                .url
+                .path()
+                .contains("/users/shared%40contoso.com/translateExchangeIds")
+        );
+        assert!(requests[5].url.path().contains("/me/mailFolders/Inbox"));
+        assert!(requests[6].url.path().contains("/me/translateExchangeIds"));
+        assert!(requests[8].url.path().contains("/me/translateExchangeIds"));
+        for index in [2, 3, 4, 7] {
+            assert_eq!(
+                requests[index].headers["X-PublicFolderMailbox"],
+                "pf@contoso.com"
+            );
+        }
+        let xml = std::str::from_utf8(requests[7].body.as_deref().expect("SOAP")).expect("UTF-8");
+        assert!(xml.contains(r#"<t:FolderId Id="ews-inbox"/>"#));
+        assert!(xml.contains(r#"<t:ItemId Id="item"/>"#));
     }
 
     #[tokio::test]
@@ -1433,7 +1858,15 @@ mod tests {
             landing: Landing::Public(FolderId("dest".into())),
         };
         let source = ObjectId("m1".into());
-        let ItemOutcome::Failed(failure) = submit(&account, &source, "dest", "ews1", &write).await
+        let ItemOutcome::Failed(failure) = submit(
+            &account,
+            &source,
+            "dest",
+            "ews1",
+            &write,
+            AccountOperation::BulkMove,
+        )
+        .await
         else {
             panic!("a lost route is a local failure");
         };

@@ -112,9 +112,9 @@ through discovery. Bare public cursors cannot resume under the old scope.
 - `public_folders.rs` - `PublicFolders`: discovery policy, routing and metadata,
   discovery completeness, missing-route classification and bounded item shapes.
   Routing and metadata publish together under one discovery write lock.
-- `public_write.rs` - unversioned public mail flag updates, permanent deletion
-  and moves with a public folder on either side over EWS, with one verdict
-  per submitted item.
+- `public_write.rs` - public mail flag updates, guarded category edits,
+  permanent deletion and moves with a public folder on either side over EWS,
+  with one verdict per submitted item.
 - `translate.rs` - `translateExchangeIds` wire types and the owner-scoped call
   (`/me` or `/users/{key}`) shared by EWS push and mixed public-folder moves.
 - `etag_index.rs` - the bounded `EtagIndex` and its observation transitions.
@@ -1682,9 +1682,9 @@ was indistinguishable from a primary folder's.
 `bulk_move` also decodes the destination
 `FolderId` (the `destinationId` body must be the native id) and rejects a
 cross-mailbox move - destination owner != source owner - as `Request(Malformed)`,
-since one endpoint can't express it. The PIM `move_messages` path (reached from
-`add_to_container` and `delete_thread`) refuses the same condition the same way,
-decided from the ids alone and before its etag GET. The etag cache stays keyed by the encoded
+since one endpoint can't express it. PIM moves between Graph mailboxes
+apply the same rule from the ids before the etag GET. Moves with a public
+folder on either side follow EWS admission. The etag cache stays keyed by the encoded
 id; only the URL uses the native id. `push/webhook.rs resource_for_scope` routes a
 foreign subscription via `client_for_scope` + the native folder id, never
 percent-encoding a raw `\u{1f}` id into the URL.
@@ -2377,9 +2377,9 @@ REST validator.
 
 A move with a caller version that has a public folder on either side is
 refused unsent: EWS `MoveItem` has no equivalent of the REST `If-Match`
-precondition, and the caller's guard must not be silently dropped. Typed PIM
-public mail writes are refused before write dispatch. Tagged public destinations take the EWS
-admission path before REST. An unrouted tagged destination fails locally with
+precondition, and the caller's guard must not be silently dropped.
+Typed PIM moves use the same EWS planner and carry no caller version.
+Tagged public destinations take the EWS admission path before REST. An unrouted tagged destination fails locally with
 an unsent conflict. Known bare public destinations retain the legacy refusal.
 A REST move requires positive proof of the destination folder.
 `admit_move_destination` GETs `mailFolders/{native}?$select=id` on the
@@ -2417,15 +2417,32 @@ last, buying the consumer nothing. Pinned by
 
 ## PIM primitives
 
-Mail mutation primitives live in `pim/messages.rs`, per-message, fanning out a
-`MutationTarget::Thread` via `/messages?$filter=conversationId eq ...`.
-`add_to_container` is `POST /messages/{id}/move` (no symmetric remove ->
-`remove_from_container` unsupported). `set_is_read` patches `isRead`;
-`set_category` patches `categories[]` (reserved `$flagged`/`starred` ->
-`flag.flagStatus`). `set_extended_property` patches
+Mail mutation primitives live in `pim/messages.rs`. Graph conversations
+fan out via `/messages?$filter=conversationId eq ...`. A thread handle built
+from a qualified public message id names a singleton for the typed read,
+category and move setters.
+
+`add_to_container` and `move_thread` use Graph's message move or EWS
+`MoveItem`, according to the source and destination namespaces.
+`remove_from_container` is unsupported. `set_is_read` patches `isRead` in
+Graph or uses the EWS read field. The reserved `$flagged` and starred aliases
+use the provider's flag field. The two public flag setters send absolute
+field updates without a ChangeKey and suppress read receipts.
+
+A named public category edit gets `item:Categories` and a fresh ChangeKey
+from the correlated EWS `GetItem` result, edits the set, and submits
+`UpdateItem` with `NeverOverwrite` and that key. An Outlook user expects
+other categories to survive the edit, so missing validators and malformed
+observations fail before the update, and stale guards return a conflict.
+An omitted categories property represents an empty set. The final removal
+clears the property. Ambiguous write verdicts require reconciliation.
+The guarded category request and conflict handling are verified by
+transcripts. Live Exchange behavior is unverified.
+
+`set_extended_property` patches
 `singleValueExtendedProperties` when `Some`, else `DELETE`s it (404-tolerant).
-PATCH and move requests use typed `If-Match` validators from the fetched
-message. The property-clear DELETE is unconditional and 404-tolerant.
+Graph PATCH and move requests use typed `If-Match` validators from the fetched
+message. Public items refuse importance and extended-property writes. The property-clear DELETE is unconditional and 404-tolerant.
 Successful PIM batch writes evict the message's cached validator even when a
 response contains an etag, so a subsequent bulk write refreshes its observation.
 Property clears retain their parent message targets for this eviction and for
@@ -3578,7 +3595,8 @@ REST destination admission: the public refusal, then the REST folder proof.
 Unversioned bulk flags, destroy, and moves touching a public folder select EWS
 before REST write preflight; a mailbox destination of a public-source move is
 still REST-proved first. Typed destination admission remains before thread expansion
-and at the direct move door.
+and at the direct move door. The EWS planner shares destination admission,
+owner-scoped translation and the per-item verdict with bulk moves.
 
 `fetch_message_observation` owns routed message GETs and owner-qualified etag
 cache admission for both preflights. Bulk writes retain cache-or-GET behavior
@@ -3595,6 +3613,11 @@ retain incomplete target evidence. An enterprise Outlook user expects earlier
 successful edits to remain visible when a later part of a large action fails.
 The shared batch transport still owns replay policy and absence semantics;
 chunking and partial-commit reporting remain with the write operation.
+Typed EWS moves translate at most 20 targets per chunk, then retain each
+member's verdict independently. They complete the current chunk before
+stopping on failure. The partial commit records acknowledged source and
+replacement identities, incomplete targets when no replacement is available,
+and the application state of refused or uncertain siblings.
 
 ## Calendar wire ownership
 

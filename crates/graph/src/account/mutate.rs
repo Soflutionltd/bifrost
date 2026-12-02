@@ -271,7 +271,9 @@ async fn submit_batch_with_version(
         MutationKind::Move(destination) => match folder_destination(destination.clone()) {
             Some(folder) if super::foreign::public_folder_native(&folder.0).is_some() => {
                 public_destination = true;
-                match super::public_write::admit_move(account, &folder).await {
+                match super::public_write::admit_move(account, &folder, operation_for_kind(kind))
+                    .await
+                {
                     Ok(write) => {
                         public_move = Some(write);
                         None
@@ -291,8 +293,12 @@ async fn submit_batch_with_version(
                                     .is_some()
                             })
                         {
-                            match super::public_write::admit_mailbox_landing(account, &concrete)
-                                .await
+                            match super::public_write::admit_mailbox_landing(
+                                account,
+                                &concrete,
+                                operation_for_kind(kind),
+                            )
+                            .await
                             {
                                 Ok(write) => public_move = Some(write),
                                 Err(error) => landing_error = Some(error),
@@ -359,7 +365,8 @@ async fn submit_batch_with_version(
                 })
                 .cloned()
                 .collect();
-            super::public_write::translate_sources(account, &mailbox).await
+            super::public_write::translate_sources(account, &mailbox, operation_for_kind(kind))
+                .await
         }
         _ => HashMap::new(),
     };
@@ -368,24 +375,32 @@ async fn submit_batch_with_version(
         let landing = public_write
             .as_ref()
             .and_then(super::public_write::Write::public_landing);
-        if let (Some(write), Some(folder)) = (&public_write, parsed.public_folder()) {
-            preflight_outcomes.push(
-                super::public_write::submit(account, &id, folder, parsed.native_id(), write).await,
-            );
-        } else if let (Some(write), Some(destination)) = (&public_write, landing)
-            && let Some(source) = translated_sources.get(&id).cloned()
+        if let Some(write) = &public_write
+            && matches!(kind, MutationKind::Move(_))
+            && (parsed.public_folder().is_some() || landing.is_some())
         {
-            let outcome = match source {
-                Ok(ews) => {
-                    super::public_write::submit(account, &id, &destination.0, &ews, write).await
-                }
-                Err(error) => ItemOutcome::Failed(BatchFailure::new(id.clone(), error)),
-            };
-            if matches!(outcome, ItemOutcome::Succeeded(_)) {
-                // The REST validator named the item in its old folder.
-                account.etag_index.write().await.remove(&id.0);
-            }
-            preflight_outcomes.push(outcome);
+            preflight_outcomes.push(
+                super::public_write::submit_move(
+                    account,
+                    &id,
+                    write,
+                    &translated_sources,
+                    operation_for_kind(kind),
+                )
+                .await,
+            );
+        } else if let (Some(write), Some(folder)) = (&public_write, parsed.public_folder()) {
+            preflight_outcomes.push(
+                super::public_write::submit(
+                    account,
+                    &id,
+                    folder,
+                    parsed.native_id(),
+                    write,
+                    operation_for_kind(kind),
+                )
+                .await,
+            );
         } else if let (Some(error), Some(_)) = (&landing_error, parsed.public_folder()) {
             preflight_outcomes.push(ItemOutcome::Failed(BatchFailure::new(
                 id.clone(),

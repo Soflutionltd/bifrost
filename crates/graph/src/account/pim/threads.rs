@@ -45,7 +45,13 @@ pub(crate) async fn move_thread(
     thread: ThreadId,
     target: ContainerId,
 ) -> Result<(), AccountError> {
-    add_to_container(account, MutationTarget::Thread(thread), target).await
+    move_messages(
+        &account,
+        MutationTarget::Thread(thread),
+        bifrost_types::FolderId(target.0),
+        AccountOperation::MoveThread,
+    )
+    .await
 }
 
 /// Delete a thread: move its members to Trash, or destroy only the members

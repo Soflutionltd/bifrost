@@ -409,11 +409,10 @@ fn partial_commit_batch_reconciling_subresponse_is_uncertain() {
     );
 }
 
-/// Typed writes on a public-folder item are refused before any Graph REST
-/// request: the read-modify-write paths, the tolerated-404 property clear
-/// (which would otherwise report success), and the move door.
+/// Public property clears and legacy bare public move destinations are
+/// refused before REST can report a false absence.
 #[tokio::test]
-async fn typed_writes_refuse_public_folder_items_without_a_request() {
+async fn rest_only_typed_writes_refuse_public_folders_without_a_request() {
     let client = GraphClient::new("token");
     // An installed (empty) script makes any dispatch observable.
     client.script_rest([]);
@@ -433,15 +432,6 @@ async fn typed_writes_refuse_public_folder_items_without_a_request() {
         assert_eq!(error.kind(), &AccountErrorKind::Unsupported(operation));
     };
     expect_unsupported(
-        set_is_read(
-            account.clone(),
-            MutationTarget::Message(public.clone()),
-            true,
-        )
-        .await,
-        AccountOperation::SetIsRead,
-    );
-    expect_unsupported(
         set_extended_property(
             account.clone(),
             MutationTarget::Message(public.clone()),
@@ -451,17 +441,7 @@ async fn typed_writes_refuse_public_folder_items_without_a_request() {
         .await,
         AccountOperation::SetExtendedProperty,
     );
-    expect_unsupported(
-        add_to_container(
-            account.clone(),
-            MutationTarget::Message(public.clone()),
-            ContainerId("Inbox".into()),
-        )
-        .await,
-        AccountOperation::AddToContainer,
-    );
-    // A thread move into a discovered public folder is refused before the
-    // thread expansion GET.
+    // A known bare public destination is refused before thread expansion.
     expect_unsupported(
         add_to_container(
             account.clone(),

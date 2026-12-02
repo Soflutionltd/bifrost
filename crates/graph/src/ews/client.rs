@@ -179,19 +179,16 @@ impl EwsClient {
         Ok(resp.body)
     }
 
-    pub(crate) async fn execute_write(
+    pub(crate) async fn execute_correlated(
         &self,
         body: &str,
         headers: &EwsHeaders,
+        replay: bifrost_net::ReplayPolicy,
     ) -> Result<String, EwsError> {
-        // Only the operation-specific parser may attribute an application
-        // verdict to this write. The read scanner accepts unrelated errors.
+        // The operation-specific parser correlates the verdict. The general
+        // read scanner accepts unrelated errors.
         let response = self
-            .execute_envelope(
-                build_soap_envelope(body),
-                headers,
-                bifrost_net::ReplayPolicy::Never,
-            )
+            .execute_envelope(build_soap_envelope(body), headers, replay)
             .await?;
         String::from_utf8(response.to_vec()).map_err(|_| {
             EwsError::MalformedXml(bifrost_types::DiagnosticText::support_only(
