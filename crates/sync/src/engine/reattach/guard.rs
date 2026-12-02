@@ -29,8 +29,12 @@ pub(super) async fn unwind_replacement_subscriptions(
 ) {
     let teardown = ctx.subscriptions.teardown(&ctx.account_id, &ctx.throttles);
     while let Some(front) = replacements.live.first() {
-        let result = teardown.delete_or_orphan(next, front).await;
-        replacements.live.remove(0);
+        let result = teardown.delete(next, &front.handle).await;
+        // Out of the guard before its debt unit is settled, so a panic in the
+        // settlement (a log line) cannot leave the record for the guard's
+        // `Drop` to settle a second time.
+        let record = replacements.live.remove(0);
+        teardown.settle_replacement(record, &result);
         if let Err(refusal) = result {
             pacing.local_deadline = pacing.local_deadline.max(refusal.local_deadline);
         }
@@ -154,8 +158,14 @@ impl ReattachGuard {
         }
     }
 
+    /// Take ownership of a replacement handle, and count it in the registry's
+    /// pending push debt in the same step. This runs inside a live reattach,
+    /// which holds the reopen lock, so a teardown departure that takes the
+    /// lock afterwards already sees every handle a guard holds outside the
+    /// registry, whatever order a dropped reattach's frames unwind in.
     pub(super) fn push(&mut self, record: RegisteredSubscription) {
         self.live.push(record);
+        self.subscriptions.owe(1);
     }
 
     /// The commit exit, called only AFTER the registry has accepted clones of
@@ -163,7 +173,9 @@ impl ReattachGuard {
     /// guard letting go second, so no panic or drop between can leave a
     /// replacement handle owned by nothing.
     pub(super) fn disarm(&mut self) -> Vec<RegisteredSubscription> {
-        std::mem::take(&mut self.live)
+        let live = std::mem::take(&mut self.live);
+        self.subscriptions.settle(live.len());
+        live
     }
 
     /// The cutover happened: the replacement is now the live account and the
@@ -277,6 +289,10 @@ impl Drop for ReattachGuard {
         let reopen_lock = Arc::clone(&self.reopen_lock);
         match runtime {
             Some(runtime) => {
+                let debt = PendingDebt {
+                    subscriptions: Arc::clone(&subscriptions),
+                    owed: live.len(),
+                };
                 runtime.spawn(retire_stranded(Stranded {
                     account,
                     subscriptions,
@@ -284,6 +300,7 @@ impl Drop for ReattachGuard {
                     throttles,
                     reopen_lock,
                     live,
+                    debt,
                     close,
                     delete_wait: self.delete_wait,
                 }));
@@ -305,11 +322,37 @@ impl Drop for ReattachGuard {
                     "reattach dropped with no runtime to clean up on; registering replacement \
                      handles as orphans, and an account owed a close cannot be closed"
                 );
+                let owed = live.len();
                 subscriptions
                     .teardown(&account_id, &throttles)
-                    .retain_orphans(live);
+                    .retain_orphans(live, owed);
             }
         }
+    }
+}
+
+/// The pending push debt a dropped reattach's cleanup still owes. Units are
+/// released as the cleanup settles each handle; whatever is left when this is
+/// dropped (the task cancelled, or panicking past its containment) moves to
+/// the registry's stranded tally, so a teardown departure waiting on the debt
+/// reports the handles as unconfirmed rather than seeing them vanish.
+struct PendingDebt {
+    subscriptions: Arc<SubscriptionRegistry>,
+    owed: usize,
+}
+
+impl PendingDebt {
+    /// Hand `count` units to a step that settles them itself.
+    fn hand_over(&mut self, count: usize) -> usize {
+        let count = count.min(self.owed);
+        self.owed -= count;
+        count
+    }
+}
+
+impl Drop for PendingDebt {
+    fn drop(&mut self) {
+        self.subscriptions.strand(self.owed);
     }
 }
 
@@ -322,6 +365,8 @@ struct Stranded {
     throttles: Arc<crate::throttle::ThrottleBucket>,
     reopen_lock: Arc<AsyncMutex<()>>,
     pub(super) live: Vec<RegisteredSubscription>,
+    /// The pending push debt `live` carries, one unit per handle.
+    debt: PendingDebt,
     /// The account still owed a `close()`: the replacement before the swap, the
     /// previous account after it.
     close: Option<Arc<dyn Account>>,
@@ -339,9 +384,20 @@ struct Stranded {
 /// erased, and the provider subscription could never be retried. Under the lock
 /// the restore lands either before that reattach snapshots (which then carries it
 /// as it carries any orphan) or after it commits (`restore_orphans` merges into
-/// what it installed). The lock is for THAT ordering only; the detach race is
-/// closed by the registry's own check, which the lock could not close because
-/// detach does not take it.
+/// what it installed). The lock is for THAT ordering only.
+///
+/// Detach does take the lock, and a teardown departure
+/// (`detach_with_teardown`, `remove_account`) holding it reads what this task
+/// could not delete. That read cannot rely on the lock, since the deletes run
+/// outside it: every handle here is counted as pending push debt from the
+/// moment the reattach received it, a confirmed delete releases its unit, and
+/// a refusal releases or strands its unit in the same update that retains or
+/// refuses the record. The departure waits on that debt within its own budget.
+/// Because it waits while holding the lock, the lock wait below races the
+/// registry's seal: once sealed, `restore_orphans` refuses whatever arrives,
+/// so the restore needs no ordering against a reattach and goes ahead without
+/// the lock, rather than deadlocking with the departure until its budget runs
+/// out.
 ///
 /// The dropped reattach's own reopen guard cannot deadlock this: the guard is
 /// released by the drop, independently of this task, and this task only ever
@@ -362,6 +418,7 @@ async fn retire_stranded(stranded: Stranded) {
         throttles,
         reopen_lock,
         live,
+        mut debt,
         close,
         delete_wait,
     } = stranded;
@@ -376,7 +433,11 @@ async fn retire_stranded(stranded: Stranded) {
             teardown.delete(account.as_ref(), &record.handle)
         })
         .await;
-        if !matches!(deleted, crate::engine::Caught::Answered(Ok(()))) {
+        if matches!(deleted, crate::engine::Caught::Answered(Ok(()))) {
+            // Settled at once, so a departure waiting on the debt is not
+            // held, nor told "unconfirmed", by a delete that already landed.
+            subscriptions.settle(debt.hand_over(1));
+        } else {
             refused.push(record);
         }
     }
@@ -389,8 +450,18 @@ async fn retire_stranded(stranded: Stranded) {
         ));
     }
     if !refused.is_empty() {
-        let _reopen_guard = reopen_lock.lock().await;
-        teardown.retain_orphans(refused);
+        tokio::select! {
+            biased;
+            () = subscriptions.sealed() => {
+                let owed = debt.hand_over(refused.len());
+                teardown.retain_orphans(refused, owed);
+            }
+            reopen_guard = reopen_lock.lock() => {
+                let owed = debt.hand_over(refused.len());
+                teardown.retain_orphans(refused, owed);
+                drop(reopen_guard);
+            }
+        }
     }
 }
 

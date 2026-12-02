@@ -37,19 +37,17 @@ not verified against the code. Verification happens when an item is worked.
 Items that leak something or report success for something that did not
 happen, plus one surface gap that matters if the consumer relies on it.
 
-- **A dropped reattach's cleanup can land its stranded tally after
-  `detach_with_teardown` read it.** `crates/sync/src/engine/reattach/guard.rs`,
-  `retire_stranded`. The guard's `Drop` task deletes the replacement's handles
-  WITHOUT the reopen lock (deliberately, so a reattach never waits on its
-  network calls) and takes the lock only afterwards, to retain the refusals. A
-  `detach_with_teardown` (or `remove_account`, which now runs the same push
-  phase) can take the lock in between, read
-  `subscriptions.stranded()`, and answer `Ok` while the cleanup's failed
-  delete is about to be counted. Since cutover panics now also reach this path
-  (the guard keeps the replacement handles until the registry accepted
-  clones), it is more reachable than before. A fix would register the
-  outstanding debt (a pending count) before the dropped reattach's own reopen
-  guard is released, and have detach wait on or report it.
+- **A reattach guard dropped off-runtime restores orphans without the lock
+  even when a runtime exists.** `crates/sync/src/engine/reattach/guard.rs`,
+  `ReattachGuard`'s `Drop`. It picks the no-runtime branch with
+  `Handle::try_current()`, which only says whether the DROPPING thread has a
+  runtime entered. A guard dropped on a plain thread while the engine's
+  runtime is live (a future moved to and dropped on a non-runtime thread)
+  skips the deletes and the owed close, and restores the handles unlocked, so
+  a reattach on the runtime between its snapshot and its `replace` can erase
+  them. The branch's comment assumes no runtime means nothing concurrent. A
+  fix would capture the runtime `Handle` when the guard is built (always
+  inside the reattach's async body) and always spawn on it.
 - **An aborted ack writer's store work can outlive its future.**
   `crates/sync/src/engine/teardown.rs`, `crates/sync/src/cursor/store.rs`.
   Detach and failed attach now join an aborted writer before releasing the id,

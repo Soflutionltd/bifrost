@@ -81,32 +81,34 @@ impl SubscriptionTeardown<'_> {
         }
     }
 
-    /// Delete an owned handle whose coverage is no longer wanted, then settle
-    /// it without another suspension point. Its caller retains the original
-    /// record so a replacement guard still owns cancellation before the reply.
-    pub(crate) async fn delete_or_orphan(
+    /// Settle a replacement handle, counted as one unit of pending debt, whose
+    /// delete has answered: retire it, or retain it as an orphan. The caller
+    /// hands the record over only after the delete answered, so the guard owns
+    /// it across the await and no longer owns it once its unit is settled.
+    pub(crate) fn settle_replacement(
         &self,
-        account: &dyn Account,
-        record: &RegisteredSubscription,
-    ) -> Result<(), TeardownRefusal> {
-        let result = self.delete(account, &record.handle).await;
+        record: RegisteredSubscription,
+        result: &Result<(), TeardownRefusal>,
+    ) {
         if result.is_ok() {
             self.registry.remove_orphan(&record.handle);
+            self.registry.settle(1);
         } else {
-            self.retain_orphans(vec![record.clone()]);
+            self.retain_orphans(vec![record], 1);
         }
-        result
     }
 
     /// Callers restoring after a snapshot/replace acquire the reopen lock first.
     /// The registry's own shutdown check orders this transfer against detach.
-    pub(crate) fn retain_orphans(&self, records: Vec<RegisteredSubscription>) {
+    /// `owed` is how many of `records` are counted as pending debt; see
+    /// [`SubscriptionRegistry::restore_orphans`].
+    pub(crate) fn retain_orphans(&self, records: Vec<RegisteredSubscription>, owed: usize) {
         let count = records.len();
         let orphans = records
             .into_iter()
             .map(RegisteredSubscription::into_orphan)
             .collect();
-        if self.registry.restore_orphans(orphans) {
+        if self.registry.restore_orphans(orphans, owed) {
             if count > 0 {
                 tracing::warn!(
                     target: "bifrost.sync.push",

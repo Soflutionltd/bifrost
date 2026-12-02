@@ -45,13 +45,40 @@ impl RegisteredSubscription {
     }
 }
 
+/// Push handles whose teardown this attachment cannot yet account for from
+/// its registry rows alone.
+///
+/// Both counts live in one value behind one channel, so every transition
+/// between them is a single update and every read is one consistent snapshot:
+/// a refusal moving from `pending` to `stranded` is never seen in both or in
+/// neither.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PushDebt {
+    /// Replacement handles a reattach holds OUTSIDE the registry and has not
+    /// settled yet: counted when the reattach receives the handle, released
+    /// when the registry accepts it, when its delete is confirmed, or when it
+    /// is retained as an orphan; moved to `stranded` when the sealed registry
+    /// refuses it or its owner is dropped unsettled.
+    pub(crate) pending: usize,
+    /// Handles whose provider-side teardown is unconfirmed and that could not
+    /// be retained because detach had already sealed the registry. Nothing
+    /// will retry them.
+    pub(crate) stranded: usize,
+}
+
 /// Subscription handles for one attachment. A later attachment always gets a
 /// fresh registry, even when it uses the same account id.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SubscriptionRegistry {
     inner: Mutex<Vec<RegisteredSubscription>>,
     shutdown: CancellationToken,
-    stranded: std::sync::atomic::AtomicUsize,
+    debt: tokio::sync::watch::Sender<PushDebt>,
+}
+
+impl Default for SubscriptionRegistry {
+    fn default() -> Self {
+        Self::new(CancellationToken::default())
+    }
 }
 
 impl SubscriptionRegistry {
@@ -60,7 +87,7 @@ impl SubscriptionRegistry {
         Self {
             inner: Mutex::new(Vec::new()),
             shutdown,
-            stranded: std::sync::atomic::AtomicUsize::new(0),
+            debt: tokio::sync::watch::Sender::new(PushDebt::default()),
         }
     }
 
@@ -96,8 +123,18 @@ impl SubscriptionRegistry {
             .collect()
     }
 
-    pub(crate) fn restore_orphans(&self, restored: Vec<RegisteredSubscription>) -> bool {
+    /// Retain refused handles as orphans, settling `owed` units of
+    /// [`PushDebt::pending`] that these records carried. Retained, the units
+    /// are released; refused by the seal, they move to `stranded` together
+    /// with any uncounted records, in the same single update, so a departure
+    /// reading the debt never counts a handle twice or not at all.
+    pub(crate) fn restore_orphans(
+        &self,
+        restored: Vec<RegisteredSubscription>,
+        owed: usize,
+    ) -> bool {
         if restored.is_empty() {
+            self.settle(owed);
             return true;
         }
         let mut records = self
@@ -105,26 +142,64 @@ impl SubscriptionRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.shutdown.is_cancelled() {
-            self.note_stranded(restored.len());
+            let count = restored.len();
+            self.debt.send_modify(|debt| {
+                debt.pending = debt.pending.saturating_sub(owed);
+                debt.stranded += count;
+            });
             return false;
         }
         records.extend(restored);
+        drop(records);
+        self.settle(owed);
         true
     }
 
-    /// Count handles whose provider-side teardown is unconfirmed and that
-    /// could not be retained because detach had already sealed the registry.
-    /// Nothing will retry them, so the departure that asked for push teardown
-    /// reads the count and reports it rather than answering a false `Ok`.
-    pub(crate) fn note_stranded(&self, count: usize) {
-        self.stranded
-            .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    /// Count `count` replacement handles held outside the registry.
+    pub(crate) fn owe(&self, count: usize) {
+        if count > 0 {
+            self.debt.send_modify(|debt| debt.pending += count);
+        }
     }
 
-    /// Unconfirmed handles stranded against the sealed registry so far.
+    /// Release `count` pending handles whose ownership was settled: the
+    /// registry accepted them, or their delete was confirmed.
+    pub(crate) fn settle(&self, count: usize) {
+        if count > 0 {
+            self.debt
+                .send_modify(|debt| debt.pending = debt.pending.saturating_sub(count));
+        }
+    }
+
+    /// Move `count` pending handles to `stranded`: their owner was dropped
+    /// before it could settle them, so nothing will.
+    pub(crate) fn strand(&self, count: usize) {
+        if count > 0 {
+            self.debt.send_modify(|debt| {
+                debt.pending = debt.pending.saturating_sub(count);
+                debt.stranded += count;
+            });
+        }
+    }
+
+    /// The debt as it stands, one consistent snapshot.
     #[must_use]
-    pub(crate) fn stranded(&self) -> usize {
-        self.stranded.load(std::sync::atomic::Ordering::Relaxed)
+    pub(crate) fn debt(&self) -> PushDebt {
+        *self.debt.borrow()
+    }
+
+    /// Wait until no pending handle is left or `deadline` passes, then return
+    /// a fresh snapshot. Whatever is still pending at the deadline is the
+    /// caller's to count as unconfirmed.
+    pub(crate) async fn debt_settled_by(&self, deadline: tokio::time::Instant) -> PushDebt {
+        let mut debt = self.debt.subscribe();
+        let _ = tokio::time::timeout_at(deadline, debt.wait_for(|debt| debt.pending == 0)).await;
+        self.debt()
+    }
+
+    /// Resolves once detach has sealed this registry.
+    pub(crate) async fn sealed(&self) {
+        self.shutdown.cancelled().await;
     }
 
     pub(crate) fn mark_unconfirmed(&self, handle: &SubscriptionHandle) {
@@ -243,8 +318,34 @@ mod tests {
     fn a_live_slot_keeps_its_restored_orphans() {
         let registry = SubscriptionRegistry::new(CancellationToken::new());
         assert!(registry.record(SubscriptionHandle("wanted".to_owned()), vec![]));
-        assert!(registry.restore_orphans(vec![orphan("refused")]));
+        assert!(registry.restore_orphans(vec![orphan("refused")], 0));
         assert_eq!(registry.len(), 2);
+    }
+
+    /// A pending handle refused by the seal moves to `stranded` with its
+    /// pending unit released; one retained by a live slot is only released.
+    #[test]
+    fn a_refused_pending_handle_moves_to_stranded() {
+        let shutdown = CancellationToken::new();
+        let registry = SubscriptionRegistry::new(shutdown.clone());
+        registry.owe(2);
+        assert!(registry.restore_orphans(vec![orphan("kept")], 1));
+        assert_eq!(
+            registry.debt(),
+            PushDebt {
+                pending: 1,
+                stranded: 0
+            }
+        );
+        shutdown.cancel();
+        assert!(!registry.restore_orphans(vec![orphan("late")], 1));
+        assert_eq!(
+            registry.debt(),
+            PushDebt {
+                pending: 0,
+                stranded: 1
+            }
+        );
     }
 
     /// Once the slot's token is cancelled, an orphan is refused: detach cancels
@@ -258,7 +359,7 @@ mod tests {
         shutdown.cancel();
         // Detach's order: cancel, then take.
         assert!(registry.take().is_empty());
-        assert!(!registry.restore_orphans(vec![orphan("late")]));
+        assert!(!registry.restore_orphans(vec![orphan("late")], 0));
         assert_eq!(registry.len(), 0);
         assert!(
             registry.take().is_empty(),

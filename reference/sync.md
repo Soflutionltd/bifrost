@@ -781,7 +781,19 @@ commits with `replace` built from its own snapshot, so an unlocked restore
 landing between that snapshot and the commit would be erased and the provider
 subscription never retried. Under the lock the restore lands before the
 snapshot (carried like any orphan) or after the commit (`restore_orphans`
-merges).
+merges). The lock wait races the registry's seal: once detach has sealed it,
+`restore_orphans` refuses whatever arrives, so the write needs no ordering
+and goes ahead unlocked instead of waiting on a departure that holds the lock.
+Because the deletes run outside the lock, a teardown departure
+(`detach_with_teardown`, `remove_account`) cannot learn their outcome from the
+lock either. Every replacement handle is therefore counted as pending push
+debt in the registry from the moment the reattach receives it (always under
+the lock), and the debt is settled at each ownership transition: the registry
+accepting the commit, a confirmed delete, a retained orphan, or a refusal by
+the seal, which moves the unit to the stranded tally in the same update. A
+cleanup task dropped before it settles moves what it still owes to the
+stranded tally. Pending and stranded live in one watched value, so a reader
+never counts a handle twice or not at all.
 With no runtime to spawn on the handles are registered as undeleted orphans
 without the lock (Drop cannot await, the dropping reattach usually still holds
 it, and with no runtime nothing can be running a concurrent reattach) and the
@@ -2637,13 +2649,20 @@ close phase takes, and before the close. `subscribe_push` and
 lock, so the registry the teardown takes is everything the attachment still
 owns. A racing reattach or subscribe that had to compensate for the seal and
 could not confirm its own delete counts that handle in the registry's stranded
-tally, and the teardown reports the tally rather than answering `Ok`. If a
+tally, and the teardown reports the tally rather than answering `Ok`. A
+dropped reattach's cleanup deletes outside the lock and may still be running,
+so after its own deletes the teardown waits, within the same budget, for the
+registry's pending push debt to settle, then reads pending and stranded as
+one snapshot and counts both: a cleanup delete still unanswered at the
+deadline is unconfirmed, and one that confirms in time costs nothing. If a
 reattach held the reopen lock past its budget, no delete is attempted, because
 the registry and `current` may straddle its swap and a handle paired with the
 wrong connection is a silent no-op on IMAP and JMAP; the caller is always told
 the teardown is unconfirmed, even with an empty registry, since the lock holder
 may be a `subscribe_push` whose handle has no row yet. The error's `known`
-count is a lower bound for that reason. The deletes share one fresh `detach_timeout`, a fifth
+count is a lower bound for that reason, and that branch leaves pending debt
+out of it: a live reattach between its commit and its disarm holds a handle
+that is both a row and a pending unit. The deletes share one fresh `detach_timeout`, a fifth
 budget on this path only, and a refusal does not stop the loop.
 
 The account is detached whatever the teardown's outcome. The first provider
@@ -5484,7 +5503,8 @@ when the task finishes in time. A reattach future dropped before `close_owed`
 first runs still owes the close, and its guard's cleanup task
 (`retire_stranded`) bounds each subscription delete by the same timeout (an
 unanswered delete is retained as an orphan), then starts the owed close in its
-own task before waiting on the reopen lock for the orphan write. The close
+own task before waiting on the reopen lock (or the registry's seal) for the
+orphan write. The close
 itself is unbounded there: its task is the owner. The push retirement wait is
 bounded separately.
 

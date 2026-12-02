@@ -855,7 +855,9 @@ fn salvage_after_panic(slot: &AccountSlot) {
 /// sealed, so what the take below finds is everything this attachment still
 /// owns. A racing reattach or subscribe that had to compensate for the seal
 /// and could not confirm its delete counts its handle in the registry's
-/// stranded tally, which is reported here rather than answered with `Ok`.
+/// stranded tally, which is reported here rather than answered with `Ok`. A
+/// dropped reattach's cleanup, which deletes outside the lock, is waited on
+/// through the registry's pending push debt before the tally is read.
 ///
 /// A reattach that held the reopen lock past the budget means the registry
 /// and `current` may straddle its swap, so no delete is attempted: pairing a
@@ -885,7 +887,11 @@ async fn teardown_push_subscriptions(
             .iter()
             .filter(|record| !record.torn_down())
             .count();
-        let unconfirmed = live + slot.subscriptions.stranded();
+        // Pending replacement debt is deliberately left out: without the lock
+        // a live reattach may be between its `replace` and its `disarm`, so
+        // the same handle would be both a row and a pending unit, and `known`
+        // is promised as a lower bound.
+        let unconfirmed = live + slot.subscriptions.debt().stranded;
         tracing::warn!(
             target: "bifrost.sync.push",
             account = ?account_id,
@@ -927,7 +933,14 @@ async fn teardown_push_subscriptions(
             Caught::TimedOut => unconfirmed += 1,
         }
     }
-    unconfirmed += slot.subscriptions.stranded();
+    // A dropped reattach's cleanup deletes its replacement handles without the
+    // reopen lock, so it can still be settling them now that this phase holds
+    // it. Wait for that debt within the phase's own budget: with the lock held
+    // and the registry sealed no live reattach can add to it, so the set is
+    // closed. One snapshot then counts both what the seal refused and what
+    // is still unsettled at the deadline, which is unconfirmed by definition.
+    let debt = slot.subscriptions.debt_settled_by(deadline).await;
+    unconfirmed += debt.stranded + debt.pending;
     if unconfirmed > 0 {
         tracing::warn!(
             target: "bifrost.sync.push",
@@ -999,7 +1012,7 @@ fn spawn_push_deletes(
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 settled.unconfirmed += 1;
-                teardown.retain_orphans(vec![record]);
+                teardown.retain_orphans(vec![record], 0);
                 continue;
             }
             let _topology = TopologyBump(&topology);
@@ -1011,11 +1024,11 @@ fn spawn_push_deletes(
                 Caught::Answered(Ok(())) => subscriptions.remove_orphan(&record.handle),
                 Caught::Answered(Err(refusal)) => {
                     settled.first_refusal.get_or_insert(refusal.error);
-                    teardown.retain_orphans(vec![record]);
+                    teardown.retain_orphans(vec![record], 0);
                 }
                 Caught::TimedOut => {
                     settled.unconfirmed += 1;
-                    teardown.retain_orphans(vec![record]);
+                    teardown.retain_orphans(vec![record], 0);
                 }
                 Caught::Panicked => {
                     tracing::error!(
@@ -1024,7 +1037,7 @@ fn spawn_push_deletes(
                         "push unsubscribe panicked; retaining the handle for retry"
                     );
                     settled.unconfirmed += 1;
-                    teardown.retain_orphans(vec![record]);
+                    teardown.retain_orphans(vec![record], 0);
                 }
             }
         }

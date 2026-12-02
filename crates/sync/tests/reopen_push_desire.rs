@@ -616,7 +616,7 @@ async fn a_reattach_dropped_between_two_replacement_subscribes_retires_the_first
 /// as an orphan and retried by the next consumer teardown, against the account
 /// that is current then (here the still-installed old one).
 ///
-/// Reverting `register_orphans` (the restore in the retire task) drops the
+/// Reverting `retain_orphans` (the restore in the retire task) drops the
 /// `call("old", "replacement")` entry.
 #[tokio::test]
 async fn a_refused_cleanup_after_a_dropped_reattach_is_carried_as_an_orphan() {
@@ -710,8 +710,8 @@ async fn an_ordinary_abort_does_not_unwind_the_replacement_twice() {
 /// never retried; under the slot's reopen lock the restore waits for B's commit
 /// and merges into what B installed.
 ///
-/// Removing the lock acquisition around `register_orphans` in
-/// `retire_stranded_subscriptions` drops `call("r2", "r1")` from the log.
+/// Removing the lock acquisition around `retain_orphans` in `retire_stranded`
+/// drops `call("r2", "r1")` from the log.
 #[tokio::test]
 async fn a_cleanup_refusal_restored_mid_reattach_is_not_overwritten_by_its_commit() {
     let id = AccountId("reopen-cleanup-restore-vs-commit".into());
@@ -765,4 +765,89 @@ async fn a_cleanup_refusal_restored_mid_reattach_is_not_overwritten_by_its_commi
     );
 
     engine.detach(&id).await.expect("detach");
+}
+
+/// Drop a reattach with `r1`'s subscription live and its cleanup delete parked
+/// on `cleanup_gate`, then run `detach_with_teardown` until its push phase has
+/// deleted the consumer's own record, release the cleanup, and return what the
+/// departure answered.
+async fn teardown_racing_a_dropped_reattach_cleanup(
+    id: &AccountId,
+    cleanup_refuses: bool,
+) -> Result<(), Error> {
+    let log = Arc::new(PushLog::default());
+    let old = pushing("old", &log, 0);
+    *old.push_unsubscribe_park.lock().expect("park lock") = Some(parked_forever());
+    let r1 = pushing("r1", &log, if cleanup_refuses { usize::MAX } else { 0 });
+    let cleanup_gate = parked_forever();
+    *r1.push_unsubscribe_park.lock().expect("park lock") = Some(Arc::clone(&cleanup_gate));
+    let engine = attached(id, vec![Arc::clone(&old), Arc::clone(&r1)]).await;
+
+    // The dropped reattach's cleanup parks inside r1's delete, outside the lock.
+    drop_reattach_once(&engine, id, || log.unsubscribed().len() == 1).await;
+    settle(|| log.unsubscribed().len() == 2).await;
+
+    // The departure takes the reopen lock and deletes the consumer's record.
+    let departure = engine.detach_with_teardown(id);
+    tokio::pin!(departure);
+    tokio::select! {
+        biased;
+        result = &mut departure => panic!("departure answered before its own delete: {result:?}"),
+        () = settle(|| log.unsubscribed().len() == 3) => {}
+    }
+    assert_eq!(log.unsubscribed()[2], call("old", "old"));
+    // With the cleanup still in flight the departure must wait on it.
+    for _ in 0..100 {
+        tokio::select! {
+            biased;
+            result = &mut departure => {
+                panic!("departure answered with the cleanup in flight: {result:?}")
+            }
+            () = tokio::task::yield_now() => {}
+        }
+    }
+
+    cleanup_gate.notify_one();
+    // And answer promptly once the cleanup settles: bounded by yields, not
+    // the clock, so a cleanup that waits on the lock the departure holds
+    // (instead of on the registry's seal) fails here rather than running out
+    // the departure's budget.
+    for _ in 0..10_000 {
+        tokio::select! {
+            biased;
+            result = &mut departure => return result,
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    panic!("departure did not answer once the cleanup settled");
+}
+
+/// A dropped reattach's cleanup deletes outside the reopen lock, so a
+/// `detach_with_teardown` holding the lock can finish its own deletes while
+/// the cleanup's is still in flight. A refusal landing after that must still
+/// reach the departure's answer: nothing will retry the handle once the
+/// registry is sealed.
+///
+/// Before the pending push debt, the departure read the stranded tally before
+/// the cleanup had settled and answered `Ok`.
+#[tokio::test]
+async fn a_teardown_departure_reports_a_dropped_reattachs_late_cleanup_refusal() {
+    let id = AccountId("reopen-dropped-cleanup-vs-teardown".into());
+    let result = teardown_racing_a_dropped_reattach_cleanup(&id, true).await;
+    assert!(
+        matches!(result, Err(Error::PushTeardownUnconfirmed { known: 1, .. })),
+        "the late refusal is reported, got {result:?}"
+    );
+}
+
+/// The same race with a cleanup delete that succeeds: the departure waits for
+/// it rather than counting the in-flight handle as unconfirmed.
+#[tokio::test]
+async fn a_teardown_departure_waits_out_a_dropped_reattachs_confirmed_cleanup() {
+    let id = AccountId("reopen-dropped-cleanup-confirmed".into());
+    let result = teardown_racing_a_dropped_reattach_cleanup(&id, false).await;
+    assert!(
+        result.is_ok(),
+        "the cleanup confirmed its delete, got {result:?}"
+    );
 }
