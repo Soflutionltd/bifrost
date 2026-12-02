@@ -329,6 +329,10 @@ impl BackfillRunner {
         let mut scope_walk = ScopeWalkStep::RequestNextPartition;
         let mut end = None;
         let mut walk = InventoryWalk::default();
+        let stamp = crate::cursor::coverage::WalkStamp {
+            scope: scope.clone(),
+            fence: walk_fence,
+        };
         // Every page of this pass is judged against `walk_fence`, the scope
         // fence the WALK started under, never against a reading taken here. A
         // reset that closes between the orchestrator's own fence check and this
@@ -396,7 +400,9 @@ impl BackfillRunner {
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
                         return Err(Error::Account(error));
                     }
-                    let verdict = walk.judge(&batch.coverage, publisher, generation).await?;
+                    let verdict = walk
+                        .judge(&batch.coverage, publisher, generation, &stamp)
+                        .await?;
                     if verdict == PageVerdict::Stop {
                         match publisher.publish_inventory(
                             &scope,
@@ -520,7 +526,7 @@ impl BackfillRunner {
                     }
                     end = Some(completion.end);
                     let verdict = walk
-                        .judge(&completion.coverage, publisher, generation)
+                        .judge(&completion.coverage, publisher, generation, &stamp)
                         .await?;
                     walk.warn_coverage(delivery, &scope, &completion.coverage, verdict, true);
                     if verdict == PageVerdict::Stop {

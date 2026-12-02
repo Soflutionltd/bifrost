@@ -147,8 +147,14 @@ fn unrepresentable(key: &str) -> bifrost_types::InventoryObligation {
 fn start_flaky_writer(
     store: Arc<FlakyLedgerStore>,
 ) -> (mpsc::Sender<WriterRequest>, tokio::task::JoinHandle<()>) {
+    start_flaky_writer_on(store, Arc::new(PendingCoverage::new()))
+}
+
+fn start_flaky_writer_on(
+    store: Arc<FlakyLedgerStore>,
+    coverage: Arc<PendingCoverage>,
+) -> (mpsc::Sender<WriterRequest>, tokio::task::JoinHandle<()>) {
     let account = AccountId("acct".into());
-    let coverage = Arc::new(PendingCoverage::new());
     let (boundary, _view) = crate::cancel::Boundary::new();
     let (priority, _priority_view) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
     let (bandwidth, _bandwidth_view) = tokio::sync::watch::channel(None);
@@ -268,7 +274,8 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
 async fn provisional_ack_abort_case(case: &str) {
     let store = seeded_store().await;
     let account = AccountId("acct".into());
-    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let coverage = Arc::new(PendingCoverage::new());
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::ReattachInsert {
         attempt: crate::engine::ReattachAttempt::for_test(71),
@@ -303,16 +310,24 @@ async fn provisional_ack_abort_case(case: &str) {
     } else {
         Checkpoint::Change(cursor)
     };
+    let empty_claim = || crate::cursor::CoverageClaim {
+        reports: Vec::new(),
+        generation: crate::cursor::WalkGeneration::for_test(0),
+    };
+    // "publication": a repair-lane token from another ledger, rejected.
+    // "withheld": this marker's own publication minted by a prior attachment,
+    // withheld `Unvouchable`. Every other case acknowledges a publication this
+    // writer's ledger minted for exactly this checkpoint.
+    let publication = match case {
+        "publication" => PendingCoverage::new().publish(empty_claim()),
+        "withheld" => PendingCoverage::new().register(checkpoint.clone(), empty_claim()),
+        _ => coverage.register(checkpoint.clone(), empty_claim()),
+    };
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::Ack(AckRequest {
         scope: email_scope(),
         checkpoint,
-        publication: (case == "publication").then(|| {
-            PendingCoverage::new().publish(crate::cursor::CoverageClaim {
-                reports: Vec::new(),
-                generation: crate::cursor::WalkGeneration::for_test(0),
-            })
-        }),
+        publication,
         complete: Some(done),
     }))
     .await
@@ -498,7 +513,9 @@ async fn unread_ledger_refuses_writes_then_recovers_without_erasing_debt() {
     tx.send(WriterRequest::Ack(AckRequest {
         scope: email_scope(),
         checkpoint: Checkpoint::Change(change_cursor(b"acked")),
-        publication: None,
+        // Refused before any lookup: the ledger is unread.
+        publication: crate::cursor::PendingCoverage::new()
+            .publish_without_report(crate::cursor::WalkGeneration::for_test(0)),
         complete: Some(done),
     }))
     .await
@@ -642,7 +659,7 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
     let request = AckRequest {
         scope: email_scope(),
         checkpoint,
-        publication: Some(publication),
+        publication,
         complete: None,
     };
     let shared = Arc::clone(&store);
@@ -657,7 +674,8 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
             &coverage,
             &mut ledger,
             &request,
-            &mut HashSet::new()
+            &mut HashSet::new(),
+            &mut super::BackfillPermits::default(),
         )
         .await
         .is_err()
@@ -686,7 +704,8 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
             &coverage,
             &mut ledger,
             &request,
-            &mut HashSet::new()
+            &mut HashSet::new(),
+            &mut super::BackfillPermits::default(),
         )
         .await
         .is_ok()
@@ -789,18 +808,7 @@ async fn writer_refuses_a_partial_resume_after_completion_and_forgets_it_on_rese
     let (tx, task) = start_flaky_writer(Arc::clone(&store));
     let writer = WriterHandle::new(tx);
     let scope = email_scope();
-    writer
-        .persist_backfill(bifrost_types::BackfillCheckpoint {
-            scope: scope.clone(),
-            partition: crate::backfill::partitioner::completion_partition(),
-            progress_marker: None,
-            progress: bifrost_types::BackfillProgress::default(),
-            envelope_version: bifrost_types::TraitEnvelopeVersion::new(
-                crate::cursor::ENGINE_VERSION,
-            ),
-        })
-        .await
-        .expect("complete");
+    seed_completion(&store, &writer, completion_row(&scope)).await;
     store
         .wrong_backfill_selection
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -829,30 +837,22 @@ async fn refused_marker_ack_preserves_completion_selection_guard() {
         let (tx, task) = start_flaky_writer(Arc::clone(&store));
         let writer = WriterHandle::new(tx.clone());
         let scope = email_scope();
-        let checkpoint = bifrost_types::BackfillCheckpoint {
-            scope: scope.clone(),
-            partition: crate::backfill::partitioner::completion_partition(),
-            progress_marker: None,
-            progress: bifrost_types::BackfillProgress::default(),
-            envelope_version: bifrost_types::TraitEnvelopeVersion::new(
-                crate::cursor::ENGINE_VERSION,
-            ),
+        let checkpoint = completion_row(&scope);
+        seed_completion(&store, &writer, checkpoint.clone()).await;
+        // Either a token from another lane (rejected), or this marker's own
+        // publication minted by a prior attachment (withheld `Unvouchable`).
+        let claim = crate::cursor::CoverageClaim::new(
+            bifrost_types::InventoryCoverageReport::complete(bifrost_types::CoverageDomain::full(
+                scope.clone(),
+            )),
+            crate::cursor::WalkGeneration::for_test(2),
+        );
+        let publication = if rejected {
+            PendingCoverage::new()
+                .register(Checkpoint::Change(change_cursor(b"different lane")), claim)
+        } else {
+            PendingCoverage::new().register(Checkpoint::Backfill(checkpoint.clone()), claim)
         };
-        writer
-            .persist_backfill(checkpoint.clone())
-            .await
-            .expect("complete");
-        let publication = rejected.then(|| {
-            PendingCoverage::new().register(
-                Checkpoint::Change(change_cursor(b"different lane")),
-                crate::cursor::CoverageClaim::new(
-                    bifrost_types::InventoryCoverageReport::complete(
-                        bifrost_types::CoverageDomain::full(scope.clone()),
-                    ),
-                    crate::cursor::WalkGeneration::for_test(2),
-                ),
-            )
-        });
         let (done, wait) = oneshot::channel();
         tx.send(WriterRequest::Ack(AckRequest {
             scope: scope.clone(),
@@ -884,4 +884,200 @@ async fn refused_marker_ack_preserves_completion_selection_guard() {
         drop(tx);
         task.await.expect("writer drained");
     }
+}
+
+fn backfill_row(scope: &CursorScope, partition: &[u8], items: u64) -> BackfillCheckpoint {
+    BackfillCheckpoint {
+        scope: scope.clone(),
+        partition: bifrost_types::Partition(partition.to_vec()),
+        progress_marker: None,
+        progress: bifrost_types::BackfillProgress {
+            items_done: items,
+            ..Default::default()
+        },
+        envelope_version: bifrost_types::TraitEnvelopeVersion::new(crate::cursor::ENGINE_VERSION),
+    }
+}
+
+fn completion_row(scope: &CursorScope) -> BackfillCheckpoint {
+    BackfillCheckpoint {
+        partition: crate::backfill::partitioner::completion_partition(),
+        ..backfill_row(scope, b"", 0)
+    }
+}
+
+/// A durable completion the writer has observed, written straight to the store:
+/// the seeded ledger owes debt on this scope, so no writer path would land it.
+async fn seed_completion(store: &FlakyLedgerStore, writer: &WriterHandle, row: BackfillCheckpoint) {
+    let account = AccountId("acct".into());
+    let ledger = store.inner.get_ledger(&account).await.expect("ledger");
+    let scope = row.scope.clone();
+    store
+        .inner
+        .apply_transition(
+            &account,
+            CheckpointTransition {
+                checkpoint: Checkpoint::Backfill(row),
+                ledger,
+            },
+        )
+        .await
+        .expect("seed completion");
+    writer
+        .get_backfill(scope)
+        .await
+        .expect("the writer observes the completion");
+}
+
+/// A consumer backfill attempt must not write into the state a reset left.
+///
+/// Each destructive operation is checked against a permit issued BEFORE it:
+/// a change-cursor restart deletes no backfill rows and revokes nothing, while
+/// an account reset, a provider-deletion reset and a deleting lost-page discard
+/// each revoke it. A permit issued afterwards is fresh work and lands.
+#[tokio::test]
+async fn a_backfill_permit_is_revoked_by_every_row_deletion_and_only_by_one() {
+    let store = seeded_store().await;
+    let coverage = Arc::new(PendingCoverage::new());
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
+    let writer = WriterHandle::new(tx);
+    let scope = email_scope();
+    let account = AccountId("acct".into());
+    let page = |n: u64| backfill_row(&scope, format!("page:0:{n}").as_bytes(), n);
+
+    let (permit, resume) = writer
+        .issue_backfill_permit(scope.clone())
+        .await
+        .expect("permit");
+    assert!(resume.is_none());
+    writer
+        .reset_scope_for_restart(scope.clone())
+        .await
+        .expect("restart");
+    assert_eq!(
+        writer
+            .persist_backfill(permit.clone(), page(10))
+            .await
+            .expect("a restart keeps backfill rows, so the attempt stays current"),
+        AckOutcome::Durable,
+    );
+
+    for name in ["account reset", "provider deletion", "lost-page discard"] {
+        let (permit, _) = writer
+            .issue_backfill_permit(scope.clone())
+            .await
+            .expect("permit");
+        assert_eq!(
+            writer
+                .persist_backfill(permit.clone(), page(20))
+                .await
+                .expect("fresh permit lands"),
+            AckOutcome::Durable,
+        );
+        match name {
+            "account reset" => writer
+                .reset_account_for_schema_recovery()
+                .await
+                .expect("account reset"),
+            "provider deletion" => writer
+                .reset_scope_for_deletion(scope.clone())
+                .await
+                .expect("deletion reset"),
+            _ => {
+                let request =
+                    coverage.backfill_discard_for_walk(&scope, coverage.scope_fence(&scope));
+                writer
+                    .discard_backfill_progress(request)
+                    .await
+                    .expect("writer alive")
+                    .expect("discard");
+            }
+        }
+        assert!(
+            matches!(
+                writer.persist_backfill(permit, page(30)).await,
+                Err(Error::Superseded)
+            ),
+            "{name} must revoke an attempt that read the rows it deleted"
+        );
+        assert!(
+            store
+                .inner
+                .get_backfill(&account, &scope)
+                .await
+                .expect("read")
+                .is_none(),
+            "{name}: the refused write must not recreate the deleted position"
+        );
+    }
+
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+/// Revocation is recorded when a deleting reset is ADMITTED. A deletion reset
+/// whose first ledger write fails never reaches its delete, and the attempt
+/// issued before it is still revoked: the reset will be retried and must not
+/// find a position written in between.
+#[tokio::test]
+async fn a_deletion_reset_that_fails_before_deleting_still_revokes_the_permit() {
+    let store = seeded_store().await;
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    let scope = email_scope();
+    let (permit, _) = writer
+        .issue_backfill_permit(scope.clone())
+        .await
+        .expect("permit");
+    store
+        .fail_writes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        writer
+            .reset_scope_for_deletion(scope.clone())
+            .await
+            .is_err()
+    );
+    store
+        .fail_writes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        writer
+            .persist_backfill(permit, backfill_row(&scope, b"page:0:10", 10))
+            .await,
+        Err(Error::Superseded)
+    ));
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+/// A consumer-asserted completion marker over open debt would make the next
+/// attach skip a scope that still owes objects; it is withheld, nothing written.
+#[tokio::test]
+async fn a_consumer_completion_over_open_debt_is_withheld() {
+    let store = seeded_store().await;
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    let scope = email_scope();
+    let (permit, _) = writer
+        .issue_backfill_permit(scope.clone())
+        .await
+        .expect("permit");
+    assert_eq!(
+        writer
+            .persist_backfill(permit, completion_row(&scope))
+            .await
+            .expect("answered"),
+        AckOutcome::Withheld(CompletionRefusal::OpenDebt),
+    );
+    assert!(
+        store
+            .inner
+            .get_backfill(&AccountId("acct".into()), &scope)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    drop(writer);
+    task.await.expect("writer drained");
 }

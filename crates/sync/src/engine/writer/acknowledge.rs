@@ -33,6 +33,7 @@ impl Writer {
             ledger,
             &req,
             &mut self.completed_backfills,
+            &mut self.backfill_permits,
         )
         .await;
         match result {
@@ -47,9 +48,7 @@ impl Writer {
                 // retired instead, exactly as a failed write retires it, so
                 // boundary waiters stop being gated. The consumer's ack itself
                 // succeeded: its batch was empty and was honoured.
-                if let Some(publication) = req.publication {
-                    control.retire_publication(publication);
-                }
+                control.retire_publication(req.publication);
                 if let Some(done) = req.complete {
                     let _ = done.send(Ok(AckOutcome::Withheld(reason)));
                 }
@@ -72,11 +71,9 @@ impl Writer {
                 // watermark moves here for the same reason: a retried
                 // acknowledgement may only report "already persisted"
                 // for a write that actually landed.
-                if let Some(publication) = req.publication.clone() {
-                    coverage.settle_checkpoint(publication, &req.checkpoint);
-                }
+                coverage.settle_checkpoint(req.publication.clone(), &req.checkpoint);
                 control
-                    .record_publication(req.publication, req.checkpoint)
+                    .record_publication(Some(req.publication), req.checkpoint)
                     .await;
                 if let Some(done) = req.complete {
                     let _ = done.send(Ok(AckOutcome::Durable));
@@ -101,9 +98,7 @@ impl Writer {
                 // this acknowledgement must report `Unknown` and fail
                 // again, never "already persisted" for a write that
                 // never landed.
-                if let Some(publication) = req.publication {
-                    control.retire_publication(publication);
-                }
+                control.retire_publication(req.publication);
                 if let Some(done) = req.complete {
                     let _ = done.send(Err(Error::AckStore(Box::new(err))));
                 }
@@ -169,14 +164,12 @@ pub(super) enum AckFailure {
 ///
 /// A marker whose registration is already gone reports no watermark, and that is
 /// refused too: an abandoned or evicted marker is precisely the case where
-/// delivery cannot be vouched for. So is an acknowledgement carrying no
-/// publication at all, which skips the reading, the reset fence and the claim
-/// lookup alike.
+/// delivery cannot be vouched for.
 fn completion_refusal(
     coverage: &PendingCoverage,
     ledger: &crate::cursor::DebtLedger,
     checkpoint: &bifrost_types::BackfillCheckpoint,
-    publication: Option<&crate::cursor::AckToken>,
+    publication: &crate::cursor::AckToken,
 ) -> Option<CompletionRefusal> {
     // Evaluated FIRST and independently of the debt, because the two answers
     // call for different repairs and the stronger one must not be masked. When
@@ -190,18 +183,6 @@ fn completion_refusal(
     // entry a later publication superseded, still carries its reading and is
     // still judged here. What is left over is an acknowledgement replayed across
     // a detach, and that one is `Unvouchable` - withheld, with nothing touched.
-    // A completion sentinel acknowledged with NO publication at all is refused
-    // too, and for the same reason: with no id there is no reading, no reset
-    // fence and no claim lookup, so every check that stands between an
-    // acknowledgement and a durable completion is skipped and the marker becomes
-    // durable on the caller's say-so alone. Nothing in the engine acknowledges a
-    // completion marker without its publication - the live driver refuses a
-    // backfill checkpoint outright, and the orchestrator always publishes one -
-    // so this is reachable only from a consumer that dropped the id, which is the
-    // case that must not settle a scope for good.
-    let Some(publication) = publication else {
-        return Some(CompletionRefusal::Unvouchable);
-    };
     match coverage.walk_watermark(publication) {
         Some(recorded) if recorded != coverage.undelivered_watermark(&checkpoint.scope) => {
             return Some(CompletionRefusal::WalkNotWhole);
@@ -227,9 +208,7 @@ fn completion_refusal(
 ///
 /// `Unvouchable` says this ledger cannot answer the question at all: the marker
 /// was minted by a PRIOR attachment, so the reading its receipt carries belongs
-/// to a per-scope counter that no longer exists - or it arrived with no
-/// publication, in which case there is no reading, no fence and no claim to check
-/// it against. Neither writing it nor
+/// to a per-scope counter that no longer exists. Neither writing it nor
 /// discarding on it is defensible. Writing it lets a cross-attachment replay land
 /// a completion nothing can vouch for - the interleaving is ordinary: a consumer
 /// holds an unacknowledged page, a replacement receives the marker, the detach
@@ -249,7 +228,7 @@ impl CompletionRefusal {
                 "the walk that produced this marker did not reach a consumer with every page"
             }
             Self::Unvouchable => {
-                "this ledger cannot judge the walk behind the marker: no publication, or one \
+                "this ledger cannot judge the walk behind the marker: its publication was \
                  minted by a prior attachment"
             }
         }
@@ -281,6 +260,7 @@ pub(super) async fn persist_ack_request(
     ledger: &mut crate::cursor::DebtLedger,
     req: &AckRequest,
     completed_backfills: &mut HashSet<CursorScope>,
+    permits: &mut BackfillPermits,
 ) -> Result<AckPersistOutcome, AckFailure> {
     if let Checkpoint::Change(cursor) = &req.checkpoint {
         cursor
@@ -321,14 +301,12 @@ pub(super) async fn persist_ack_request(
     // another lane presented with a backfill checkpoint is evidence about the
     // caller, not a replay, and keeps its `Rejected` answer below.
     if let Checkpoint::Backfill(acked) = &req.checkpoint
-        && req.publication.as_ref().is_some_and(|id| {
-            !coverage.minted_here(id)
-                && matches!(
-                    id.1.checkpoint.as_ref(),
-                    Some(Checkpoint::Backfill(saved))
-                        if saved.scope == acked.scope && saved.partition == acked.partition
-                )
-        })
+        && !coverage.minted_here(&req.publication)
+        && matches!(
+            req.publication.1.checkpoint.as_ref(),
+            Some(Checkpoint::Backfill(saved))
+                if saved.scope == acked.scope && saved.partition == acked.partition
+        )
     {
         tracing::warn!(
             target: "bifrost.sync.backfill",
@@ -344,12 +322,8 @@ pub(super) async fn persist_ack_request(
         return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
     }
     let mut candidate = ledger.stage();
-    match req
-        .publication
-        .clone()
-        .map(|id| coverage.claim_checkpoint(id, &req.checkpoint))
-    {
-        Some(ClaimLookup::Apply(claim)) => {
+    match coverage.claim_checkpoint(req.publication.clone(), &req.checkpoint) {
+        ClaimLookup::Apply(claim) => {
             let now = jiff::Timestamp::now().as_second();
             for report in &claim.reports {
                 // Enterprise users expect a failed save to retry owed work,
@@ -363,7 +337,7 @@ pub(super) async fn persist_ack_request(
                 candidate.ingest(report, claim.generation, now);
             }
         }
-        Some(ClaimLookup::Replay(reports)) => {
+        ClaimLookup::Replay(reports) => {
             let now = jiff::Timestamp::now().as_second();
             for report in &reports {
                 ledger.accrue().replay_ack_debt(report, now);
@@ -375,8 +349,8 @@ pub(super) async fn persist_ack_request(
         // make a successful ack non-idempotent. This is still Durable: the
         // caller must promote a provisional change row on this path too, so a
         // delayed reattach abort cannot delete an acknowledged cursor.
-        Some(ClaimLookup::AlreadyPersisted) => return Ok(AckPersistOutcome::Durable),
-        Some(ClaimLookup::Unknown) => {
+        ClaimLookup::AlreadyPersisted => return Ok(AckPersistOutcome::Durable),
+        ClaimLookup::Unknown => {
             // Emphatically NOT treated as complete coverage. An unknown
             // publication is a stale or buggy caller, and inventing a
             // completeness claim for it is the lying record this whole
@@ -385,14 +359,11 @@ pub(super) async fn persist_ack_request(
                 AckRejection::UnknownPublication,
             )));
         }
-        // An engine-internal ack with no coverage claim: leave the ledger
-        // exactly as it is.
-        None => {}
     }
 
     if let Checkpoint::Backfill(b) = &req.checkpoint
         && crate::backfill::marker::BackfillKey::decode(&b.partition).is_completion()
-        && let Some(reason) = completion_refusal(coverage, &candidate, b, req.publication.as_ref())
+        && let Some(reason) = completion_refusal(coverage, &candidate, b, &req.publication)
     {
         tracing::warn!(
             target: "bifrost.sync.backfill",
@@ -426,8 +397,9 @@ pub(super) async fn persist_ack_request(
                 coverage,
                 ledger,
                 &b.scope,
-                req.publication.as_ref(),
+                Some(&req.publication),
                 completed_backfills,
+                permits,
             )
             .await
             .map_err(AckFailure::Store)?;

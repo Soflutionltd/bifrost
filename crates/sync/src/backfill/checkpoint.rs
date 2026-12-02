@@ -8,8 +8,9 @@
 use std::sync::Arc;
 
 use crate::cursor::store::{CheckpointTransition, DynCheckpointStore};
-use crate::engine::writer::WriterHandle;
+use crate::engine::writer::{BackfillPermit, WriterHandle};
 use crate::error::Error;
+use crate::{AckOutcome, CompletionRefusal};
 use bifrost_types::{AccountId, BackfillCheckpoint, Checkpoint};
 
 /// Where a `BackfillCheckpointWriter` sends its durable writes.
@@ -18,10 +19,12 @@ use bifrost_types::{AccountId, BackfillCheckpoint, Checkpoint};
 /// through the account's single writer task, which owns the authoritative debt
 /// ledger in memory; that is the only route with no lost update, because a
 /// helper that reads the ledger itself, awaits, and writes it back will clobber
-/// whatever the writer committed in between. `direct` is the older
-/// read-modify-write shape against a bare store, preserved because it is what
-/// externally-constructed writers had before the writer task existed - it
-/// carries that race and is not what an attached engine should use.
+/// whatever the writer committed in between. It is also the only route a
+/// reset can revoke: it carries a writer-issued permit for ONE backfill attempt
+/// on ONE scope. `direct` is the older read-modify-write shape against a bare
+/// store, preserved because it is what externally-constructed writers had
+/// before the writer task existed - it carries that race, no reset can revoke
+/// it, and it is not what an attached engine should use.
 #[derive(Clone)]
 pub struct BackfillCheckpointTarget {
     inner: TargetRoute,
@@ -29,15 +32,16 @@ pub struct BackfillCheckpointTarget {
 
 #[derive(Clone)]
 enum TargetRoute {
-    Writer(WriterHandle),
+    Writer(WriterHandle, BackfillPermit),
     Store(Arc<DynCheckpointStore>),
 }
 
 impl BackfillCheckpointTarget {
-    /// Route writes through the account's single durable writer.
-    pub(crate) fn attached(tx: WriterHandle) -> Self {
+    /// Route writes through the account's single durable writer under a permit
+    /// that writer issued.
+    pub(crate) fn attached(tx: WriterHandle, permit: BackfillPermit) -> Self {
         Self {
-            inner: TargetRoute::Writer(tx),
+            inner: TargetRoute::Writer(tx, permit),
         }
     }
 
@@ -56,6 +60,11 @@ impl BackfillCheckpointTarget {
     /// a published consumer-implemented interface and therefore the repository
     /// owner's call, not a fix to make here. Do not re-file the
     /// read-modify-write as an unnoticed defect.
+    ///
+    /// The same missing primitive makes this the consumer-assertion route for
+    /// resets: nothing here can tell that an account or scope reset deleted the
+    /// rows the caller's position was derived from, so a stale position lands.
+    /// A completion partition is still refused against the ledger it reads.
     #[must_use]
     pub fn direct(store: Arc<DynCheckpointStore>) -> Self {
         Self {
@@ -85,11 +94,33 @@ impl BackfillCheckpointWriter {
     /// carries no coverage report means "leave the ledger unchanged", never
     /// "everything is accounted for". The distinction is the whole point of the
     /// ledger, because a spurious `Complete` discharges debt nothing re-read.
-    pub async fn persist(&self, checkpoint: BackfillCheckpoint) -> Result<(), Error> {
+    ///
+    /// `AckOutcome::Withheld(CompletionRefusal::OpenDebt)` with nothing written
+    /// answers a completion partition while the scope still owes obligations:
+    /// the marker is what makes the next attach skip the scope, and an Outlook
+    /// user expects owed mail to be fetched, not hidden behind it.
+    ///
+    /// On the attached route, `Error::Superseded` answers a write for a scope
+    /// whose backfill rows a reset set out to delete after this helper was
+    /// built - provider deletion of the folder, a lost-page discard, or an
+    /// account schema reset. Revocation happens when the reset is admitted,
+    /// so it holds even if that reset's store work then fails. The position
+    /// was derived from rows the reset invalidated; landing it would undo the
+    /// reset. Start the attempt again from a fresh helper. A
+    /// change-cursor-only restart revokes nothing, since the rows survive it.
+    pub async fn persist(&self, checkpoint: BackfillCheckpoint) -> Result<AckOutcome, Error> {
         match &self.store.inner {
-            TargetRoute::Writer(writer) => writer.persist_backfill(checkpoint).await,
+            TargetRoute::Writer(writer, permit) => {
+                writer.persist_backfill(permit.clone(), checkpoint).await
+            }
             TargetRoute::Store(store) => {
                 let ledger = store.get_ledger(&self.account_id).await?;
+                if crate::backfill::marker::BackfillKey::decode(&checkpoint.partition)
+                    .is_completion()
+                    && !ledger.completion_permitted(&checkpoint.scope)
+                {
+                    return Ok(AckOutcome::Withheld(CompletionRefusal::OpenDebt));
+                }
                 store
                     .apply_transition(
                         &self.account_id,
@@ -98,7 +129,8 @@ impl BackfillCheckpointWriter {
                             ledger,
                         },
                     )
-                    .await
+                    .await?;
+                Ok(AckOutcome::Durable)
             }
         }
     }

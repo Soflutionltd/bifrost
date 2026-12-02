@@ -1083,17 +1083,34 @@ impl SyncEngine {
         tx.ack(token).await
     }
 
-    /// Build the published backfill checkpoint helper on this account's single
-    /// durable writer. The helper cannot race the acknowledgement ledger.
-    pub fn backfill_checkpoint_writer(
+    /// Build the published backfill checkpoint helper for ONE backfill attempt
+    /// on `scope`, on this account's single durable writer, together with the
+    /// scope's resume position. The helper cannot race the acknowledgement
+    /// ledger.
+    ///
+    /// Build it before reading or starting the work whose positions it will
+    /// record, and start from the position returned here: both come from one
+    /// writer turn, so the helper is never newer than the rows the attempt
+    /// extends. A reset that deletes those rows afterwards revokes the helper
+    /// the moment the reset is admitted, even if its delete then fails, and
+    /// its writes then answer `Error::Superseded`. A helper built AFTER
+    /// such a reset for work begun before it cannot be told apart from fresh
+    /// work; that ordering is the caller's to keep.
+    pub async fn backfill_checkpoint_writer(
         &self,
         account_id: &AccountId,
-    ) -> Result<crate::backfill::BackfillCheckpointWriter, Error> {
-        let tx = self.slot(account_id)?.writer();
-        Ok(crate::backfill::BackfillCheckpointWriter::new(
-            account_id.clone(),
-            crate::backfill::BackfillCheckpointTarget::attached(tx),
-        ))
+        scope: CursorScope,
+    ) -> Result<
+        (
+            crate::backfill::BackfillCheckpointWriter,
+            Option<bifrost_types::BackfillCheckpoint>,
+        ),
+        Error,
+    > {
+        self.slot(account_id)?
+            .writer()
+            .backfill_checkpoint_writer(scope)
+            .await
     }
 
     /// Everything this account still owes: obligations no walk has resolved and

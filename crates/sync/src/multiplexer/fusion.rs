@@ -157,6 +157,10 @@ impl InventoryFusion {
         // be a barrier, this is the position a future walk resumes from - it
         // certifies a prefix ending before the barrier region begins.
         let mut walk = InventoryWalk::default();
+        let stamp = crate::cursor::coverage::WalkStamp {
+            scope: scope.clone(),
+            fence: self.expected_fence,
+        };
         loop {
             // The shutdown arm wraps the provider poll and nothing else. Every
             // other await in this loop - barrier recording, waived-barrier
@@ -190,9 +194,18 @@ impl InventoryFusion {
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
                         return Ok(FusionOutcome::Terminated(error));
                     }
-                    let verdict = walk
-                        .judge(&completion.coverage, &self.publisher, self.generation)
-                        .await?;
+                    let verdict = match walk
+                        .judge(
+                            &completion.coverage,
+                            &self.publisher,
+                            self.generation,
+                            &stamp,
+                        )
+                        .await
+                    {
+                        Ok(verdict) => verdict,
+                        Err(error) => return Self::judge_failed(&scope, delivery, error),
+                    };
                     if verdict == PageVerdict::Stop {
                         walk.warn_coverage(delivery, &scope, &completion.coverage, verdict, true);
                         return Ok(FusionOutcome::NoCursor);
@@ -272,9 +285,13 @@ impl InventoryFusion {
                     // taken and the walk stops here. Checkpoints already
                     // accepted earlier in this walk stand: each of them
                     // certifies a prefix that ends before this region begins.
-                    let verdict = walk
-                        .judge(&batch.coverage, &self.publisher, self.generation)
-                        .await?;
+                    let verdict = match walk
+                        .judge(&batch.coverage, &self.publisher, self.generation, &stamp)
+                        .await
+                    {
+                        Ok(verdict) => verdict,
+                        Err(error) => return Self::judge_failed(&scope, delivery, error),
+                    };
                     if verdict == PageVerdict::Stop {
                         match self.forward_inventory_batch(&scope, &batch, None) {
                             Ok(Forwarded::Published) => {}
@@ -334,6 +351,21 @@ impl InventoryFusion {
                 "inventory walk superseded by a reset or deletion of its scope",
             ),
         );
+    }
+
+    /// A reset closed while this walk was at a barrier: the writer refused its
+    /// barrier request, so the walk ends the way a fence-refused publication
+    /// ends it. Anything else stays an error.
+    fn judge_failed(
+        scope: &CursorScope,
+        delivery: &Arc<ChangeDelivery>,
+        error: Error,
+    ) -> Result<FusionOutcome, Error> {
+        if matches!(error, Error::Superseded) {
+            Self::warn_invalidated(scope, delivery);
+            return Ok(FusionOutcome::Invalidated);
+        }
+        Err(error)
     }
 
     async fn refused(

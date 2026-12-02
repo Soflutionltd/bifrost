@@ -93,14 +93,17 @@ impl PageVerdict {
 impl InventoryWalk {
     /// Crossing is ordered by the writer against operator decisions. A refused
     /// barrier write fails the walk before any barrier page or warning goes out.
+    /// A walk a reset has replaced gets `Error::Superseded` from either writer
+    /// request, with nothing recorded and nothing crossed.
     pub(crate) async fn judge(
         &mut self,
         coverage: &InventoryCoverageReport,
         publisher: &crate::delivery::PagePublisher,
         generation: crate::cursor::WalkGeneration,
+        stamp: &crate::cursor::coverage::WalkStamp,
     ) -> Result<PageVerdict, Error> {
         if coverage.has_barrier()
-            && cross_waived_barriers(Some(&publisher.writer), coverage, generation).await?
+            && cross_waived_barriers(Some(&publisher.writer), coverage, generation, stamp).await?
         {
             self.degraded |= coverage
                 .obligations()
@@ -112,9 +115,17 @@ impl InventoryWalk {
             self.degraded = true;
         }
         if let WalkDecision::StopAtBarrier { resume_from } = self.inspect(coverage) {
-            let result =
-                record_barriers(Some(&publisher.writer), coverage, generation, resume_from).await;
-            if let Err(error) = &result {
+            let result = record_barriers(
+                Some(&publisher.writer),
+                coverage,
+                generation,
+                resume_from,
+                stamp,
+            )
+            .await;
+            if let Err(error) = &result
+                && !matches!(error, Error::Superseded)
+            {
                 tracing::error!(
                     target: "bifrost.sync.inventory",
                     account = ?publisher.control.account(),
@@ -275,12 +286,13 @@ pub(crate) async fn record_barriers(
     coverage: &InventoryCoverageReport,
     generation: crate::cursor::WalkGeneration,
     resume_from: Option<Checkpoint>,
+    stamp: &crate::cursor::coverage::WalkStamp,
 ) -> Result<(), Error> {
     let Some(writer) = writer else {
         return Ok(());
     };
     for incident in barrier_incidents(coverage, generation, resume_from.clone()) {
-        match writer.record_barrier(incident).await {
+        match writer.record_barrier(incident, stamp.clone()).await {
             Ok(result) => result?,
             Err(_) => return Ok(()),
         }
@@ -298,12 +310,13 @@ pub(crate) async fn cross_waived_barriers(
     writer: Option<&crate::engine::writer::WriterHandle>,
     coverage: &InventoryCoverageReport,
     generation: crate::cursor::WalkGeneration,
+    stamp: &crate::cursor::coverage::WalkStamp,
 ) -> Result<bool, Error> {
     let Some(writer) = writer else {
         return Ok(false);
     };
     match writer
-        .cross_waived_barriers(coverage.clone(), generation)
+        .cross_waived_barriers(coverage.clone(), generation, stamp.clone())
         .await
     {
         Ok(result) => result,
@@ -560,6 +573,13 @@ mod tests {
         assert_eq!(error.recovery(), &RecoveryClass::InternalFailure);
     }
 
+    fn stamp() -> crate::cursor::coverage::WalkStamp {
+        crate::cursor::coverage::WalkStamp {
+            scope: barrier().domain.scope,
+            fence: crate::cursor::ScopeFence::for_test(0),
+        }
+    }
+
     fn incident_writer(
         answer: Option<Result<(), Error>>,
     ) -> (
@@ -605,6 +625,7 @@ mod tests {
             &barrier(),
             crate::cursor::WalkGeneration::for_test(7),
             None,
+            &stamp(),
         )
         .await;
         assert!(
@@ -623,6 +644,7 @@ mod tests {
             &barrier(),
             crate::cursor::WalkGeneration::for_test(7),
             Some(checkpoint(10)),
+            &stamp(),
         )
         .await
         .expect("the writer accepted the incident");
@@ -641,6 +663,7 @@ mod tests {
             &barrier(),
             crate::cursor::WalkGeneration::for_test(7),
             None,
+            &stamp(),
         )
         .await
         .expect("a departed writer is not a store failure");
@@ -656,6 +679,7 @@ mod tests {
             &barrier(),
             crate::cursor::WalkGeneration::for_test(7),
             None,
+            &stamp(),
         )
         .await
         .expect("a closed writer channel is not a store failure");
@@ -668,8 +692,86 @@ mod tests {
             &barrier(),
             crate::cursor::WalkGeneration::for_test(7),
             None,
+            &stamp(),
         )
         .await
         .expect("nothing to record against");
+    }
+
+    /// A barrier request from a walk a reset has replaced lands nothing.
+    ///
+    /// Accepting it would park the replacement walk at an incident about rows
+    /// the reset deleted and ask an operator to rule on it. The same request
+    /// under the live stamp does land, which is what makes the refusal bite.
+    #[tokio::test]
+    async fn barrier_requests_from_a_replaced_walk_are_refused_before_the_ledger() {
+        let account = bifrost_types::AccountId("acct".into());
+        let store: std::sync::Arc<crate::cursor::store::DynCheckpointStore> =
+            std::sync::Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+        let coverage = std::sync::Arc::new(crate::cursor::PendingCoverage::new());
+        let (boundary, _view) = crate::cancel::Boundary::new();
+        let (priority, _priority) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+        let (bandwidth, _bandwidth) = tokio::sync::watch::channel(None);
+        let control = crate::control::SyncControl::new_with_publications(
+            account.clone(),
+            boundary,
+            priority,
+            bandwidth,
+            std::sync::Arc::clone(&coverage),
+        );
+        let (writer, task) = crate::engine::writer::WriterHandle::spawn(account, store, control, 8);
+        let report = barrier();
+        let scope = report.domain.scope.clone();
+        let generation = crate::cursor::WalkGeneration::for_test(7);
+
+        let stale = crate::cursor::coverage::WalkStamp {
+            scope: scope.clone(),
+            fence: coverage.scope_fence(&scope),
+        };
+        coverage.raise_scope_fence(&scope);
+        assert!(matches!(
+            record_barriers(Some(&writer), &report, generation, None, &stale).await,
+            Err(Error::Superseded)
+        ));
+        assert!(matches!(
+            cross_waived_barriers(Some(&writer), &report, generation, &stale).await,
+            Err(Error::Superseded)
+        ));
+        assert!(
+            writer
+                .get_ledger()
+                .await
+                .expect("ledger")
+                .completion_permitted(&scope),
+            "a refused barrier must not reach the ledger"
+        );
+
+        // A report about another scope than the walk's is a contract breach.
+        let foreign = crate::cursor::coverage::WalkStamp {
+            scope: bifrost_types::CursorScope::Account,
+            fence: coverage.scope_fence(&bifrost_types::CursorScope::Account),
+        };
+        assert!(matches!(
+            record_barriers(Some(&writer), &report, generation, None, &foreign).await,
+            Err(Error::Other(_))
+        ));
+
+        let live = crate::cursor::coverage::WalkStamp {
+            fence: coverage.scope_fence(&scope),
+            scope: scope.clone(),
+        };
+        record_barriers(Some(&writer), &report, generation, None, &live)
+            .await
+            .expect("a current walk records its barrier");
+        assert!(
+            !writer
+                .get_ledger()
+                .await
+                .expect("ledger")
+                .completion_permitted(&scope)
+        );
+
+        drop(writer);
+        task.await.expect("writer drained");
     }
 }

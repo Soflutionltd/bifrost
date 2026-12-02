@@ -854,6 +854,22 @@ pub(crate) struct BackfillDiscard {
     fence: ScopeFence,
 }
 
+/// The incarnation an inventory walk started under: its scope and the scope
+/// fence it snapshotted before its first await.
+///
+/// Carried by the ledger-only writer requests a walk sends (`RecordBarrier`,
+/// `CrossWaivedBarriers`), which ride no publication and so would otherwise
+/// pass no fence at all. A barrier recorded by a walk that a scope or account
+/// reset has since replaced is an incident about rows that no longer exist:
+/// accepting it parks the replacement walk and asks an operator to rule on
+/// it. An Outlook user who reset an account expects the reset to stick, so
+/// the writer refuses such a request before it touches the ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WalkStamp {
+    pub(crate) scope: CursorScope,
+    pub(crate) fence: ScopeFence,
+}
+
 /// Loss recording takes the primary ledger lock before these locks, so reset
 /// fences and loss attribution share one ordering. Delivery locks come first.
 #[derive(Debug, Default)]
@@ -1936,6 +1952,12 @@ impl PendingCoverage {
     /// with deletion, and the segment also rejects a different attachment.
     pub(crate) fn backfill_discard_is_current(&self, request: &BackfillDiscard) -> bool {
         self.segment == request.segment && self.scope_fence(&request.scope) == request.fence
+    }
+
+    /// Whether no scope or account reset has closed since the walk stamped
+    /// `stamp` started.
+    pub(crate) fn walk_is_current(&self, stamp: &WalkStamp) -> bool {
+        self.scope_fence(&stamp.scope) == stamp.fence
     }
 
     /// Snapshot of one scope's undelivered counter. A walk compares two

@@ -3,11 +3,45 @@
 use super::*;
 
 impl Writer {
+    /// Admission for the ledger-only requests a walk sends. They ride no
+    /// publication, so this is the only fence they pass.
+    ///
+    /// A report about another scope than the walk's is a producer contract
+    /// breach, not staleness, and is answered as one: `Superseded` would tell
+    /// the walk to stand down quietly and let it retry the same breach.
+    ///
+    /// What this does not cover: an incident admitted BEFORE a reset stays in
+    /// the ledger the reset keeps, exactly like debt. Writer order cannot tell
+    /// "admitted just before the reset" from "recorded by a current walk long
+    /// before it". A walk superseded by a lost-page discard is not refused
+    /// either: a discard moves the backfill receipt fence, not the scope fence.
+    fn admit_walk_request(
+        &self,
+        stamp: &crate::cursor::coverage::WalkStamp,
+        reported: &CursorScope,
+    ) -> Result<(), Error> {
+        if *reported != stamp.scope {
+            return Err(Error::Other(format!(
+                "inventory walk on {:?} reported a barrier for {reported:?}",
+                stamp.scope
+            )));
+        }
+        if !self.coverage.walk_is_current(stamp) {
+            return Err(Error::Superseded);
+        }
+        Ok(())
+    }
+
     pub(super) async fn record_barrier(
         &mut self,
         incident: crate::cursor::BarrierIncident,
+        stamp: &crate::cursor::coverage::WalkStamp,
         done: oneshot::Sender<Result<(), Error>>,
     ) {
+        if let Err(error) = self.admit_walk_request(stamp, &incident.domain.scope) {
+            let _ = done.send(Err(error));
+            return;
+        }
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
@@ -24,8 +58,13 @@ impl Writer {
         &mut self,
         report: bifrost_types::InventoryCoverageReport,
         generation: crate::cursor::WalkGeneration,
+        stamp: &crate::cursor::coverage::WalkStamp,
         done: oneshot::Sender<Result<bool, Error>>,
     ) {
+        if let Err(error) = self.admit_walk_request(stamp, &report.domain.scope) {
+            let _ = done.send(Err(error));
+            return;
+        }
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");

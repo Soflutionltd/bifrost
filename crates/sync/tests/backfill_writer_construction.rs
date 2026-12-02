@@ -37,7 +37,7 @@ async fn an_external_consumer_can_still_build_and_use_the_writer() {
     assert_eq!(literal.account_id, account);
 
     let scope = CursorScope::Account;
-    writer
+    let outcome = writer
         .persist(BackfillCheckpoint {
             scope: scope.clone(),
             partition: Partition(b"page:0:50".to_vec()),
@@ -50,6 +50,7 @@ async fn an_external_consumer_can_still_build_and_use_the_writer() {
         })
         .await
         .expect("the direct route still writes");
+    assert_eq!(outcome, bifrost_sync::AckOutcome::Durable);
 
     let persisted = store
         .get_backfill(&account, &scope)

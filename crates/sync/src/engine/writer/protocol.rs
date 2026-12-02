@@ -16,8 +16,13 @@ pub(crate) struct AckRequest {
     /// publishes its final checkpoint twice. Without the identity, one
     /// publication's coverage claim gets applied to another's checkpoint.
     ///
-    /// `None` only for engine-internal acks that carry no coverage claim.
-    pub publication: Option<crate::cursor::AckToken>,
+    /// Required, not optional. The publication is what the claim lookup and
+    /// every reset fence are checked against, so an acknowledgement without one
+    /// would land a change cursor or a backfill resume position past every
+    /// fence - after an account reset, a position past windows the replacement
+    /// walk never re-mints. No producer ever built one: the only production
+    /// constructor is `WriterHandle::ack`, which always carries the token.
+    pub publication: crate::cursor::AckToken,
     /// Completion channel for consumer-driven acks. `ack`
     /// waits on this so it returns only after the checkpoint store
     /// has accepted or rejected the write.
@@ -120,11 +125,23 @@ pub(crate) enum WriterRequest {
         cursor: ChangeCursor,
         done: oneshot::Sender<Result<(), Error>>,
     },
+    /// Issue a permit for one consumer backfill attempt on `scope`, together
+    /// with the resume position read in the same writer turn, so the permit
+    /// can never be newer than the position the attempt starts from.
+    IssueBackfillPermit {
+        scope: CursorScope,
+        done: oneshot::Sender<
+            Result<(BackfillPermit, Option<bifrost_types::BackfillCheckpoint>), Error>,
+        >,
+    },
     /// Persist a standalone backfill checkpoint while preserving the writer's
-    /// authoritative in-memory debt ledger.
+    /// authoritative in-memory debt ledger. Refused `Superseded` when the
+    /// scope's rows were deleted after `permit` was issued, and withheld
+    /// `OpenDebt` for a completion partition the ledger does not permit.
     PersistBackfill {
+        permit: BackfillPermit,
         checkpoint: bifrost_types::BackfillCheckpoint,
-        done: oneshot::Sender<Result<(), Error>>,
+        done: oneshot::Sender<Result<crate::AckOutcome, Error>>,
     },
     /// Drop a scope's durable BACKFILL progress, leaving its change cursor and
     /// the debt ledger untouched.
@@ -170,15 +187,21 @@ pub(crate) enum WriterRequest {
     /// cannot ride the acknowledgement path like every other durable mutation.
     /// It still goes through this writer, because it shares the ledger with
     /// everything that does.
+    ///
+    /// `stamp` is the walk's incarnation; a stale one is refused `Superseded`
+    /// with the ledger untouched.
     RecordBarrier {
         incident: crate::cursor::BarrierIncident,
+        stamp: crate::cursor::coverage::WalkStamp,
         done: oneshot::Sender<Result<(), Error>>,
     },
     /// Re-check every barrier in a report against the writer's current ledger
     /// and convert an all-waived set into accepted-loss debt before crossing.
+    /// Stamped and refused exactly as `RecordBarrier` is.
     CrossWaivedBarriers {
         report: bifrost_types::InventoryCoverageReport,
         generation: crate::cursor::WalkGeneration,
+        stamp: crate::cursor::coverage::WalkStamp,
         done: oneshot::Sender<Result<bool, Error>>,
     },
     /// Read whether operator policy currently parks this scope at a barrier.
@@ -282,6 +305,10 @@ impl std::fmt::Debug for WriterRequest {
                 .debug_struct("PersistEstablished")
                 .field("scope", &cursor.scope)
                 .finish(),
+            Self::IssueBackfillPermit { scope, .. } => f
+                .debug_struct("IssueBackfillPermit")
+                .field("scope", scope)
+                .finish(),
             Self::PersistBackfill { checkpoint, .. } => f
                 .debug_struct("PersistBackfill")
                 .field("scope", &checkpoint.scope)
@@ -360,7 +387,6 @@ impl WriterRequest {
             }
             WriterRequest::ReattachInsert { done, .. }
             | WriterRequest::PersistEstablished { done, .. }
-            | WriterRequest::PersistBackfill { done, .. }
             | WriterRequest::DiscardBackfillProgress { done, .. }
             | WriterRequest::ResetScope { done, .. }
             | WriterRequest::RecordBarrier { done, .. }
@@ -387,6 +413,14 @@ impl WriterRequest {
                 let _ = done.send(Err(error));
             }
             WriterRequest::GetLedger { done } => {
+                let _ = done.send(Err(error));
+            }
+            // Both need the ledger: a permit is issued only by a writer that can
+            // later judge completion against it.
+            WriterRequest::PersistBackfill { done, .. } => {
+                let _ = done.send(Err(error));
+            }
+            WriterRequest::IssueBackfillPermit { done, .. } => {
                 let _ = done.send(Err(error));
             }
             WriterRequest::GetBackfill { scope, done } => {

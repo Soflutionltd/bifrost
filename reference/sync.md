@@ -1042,16 +1042,40 @@ triggers has committed before the next item is popped.
 enforced by which internal engine type can reach its `Arc`, not by hiding the
 trait. `BackfillCheckpointWriter` is also published, but its `store` field is an
 account-owned `BackfillCheckpointTarget`, not a store `Arc`.
-`SyncEngine::backfill_checkpoint_writer` constructs it from the attached
-account's writer channel, and `persist` sends `WriterRequest::PersistBackfill`.
-The writer applies that checkpoint beside its authoritative in-memory ledger,
-so the helper cannot perform a read-modify-write outside writer ordering.
+`SyncEngine::backfill_checkpoint_writer(account, scope)` is async: in one
+writer turn (`WriterRequest::IssueBackfillPermit`) it issues a permit for ONE
+consumer backfill attempt on that scope and reads the scope's resume position,
+and returns the helper with that position. `persist` sends
+`WriterRequest::PersistBackfill` carrying the permit. The writer applies the
+checkpoint beside its authoritative in-memory ledger, so the helper cannot
+perform a read-modify-write outside writer ordering.
+
+The permit is what a reset revokes. The writer records, when it ADMITS each
+operation that deletes a scope's backfill rows (`reset_scope_for_deletion`, a
+lost-page discard that actually deletes, the account clear), that permits
+issued before it are stale, whatever the store then answers; a later `persist`
+on such a permit answers `Error::Superseded` and writes nothing. Fence readings
+cannot carry this: they are publication cutoffs, and a bounded discard's two
+passes can leave the backfill fence where it was across a real delete. A
+change-cursor restart deletes no backfill rows and revokes nothing. A helper
+built after a reset for work begun before it is indistinguishable from fresh
+work; the method's doc makes that ordering the caller's. A completion partition
+the ledger does not permit (`completion_permitted`) is answered
+`AckOutcome::Withheld(CompletionRefusal::OpenDebt)` with nothing written, on
+both routes: the marker is what makes the next attach skip the scope, and the
+debt it would hide is mail the user is owed. `WriterHandle::persist_backfill`
+is crate-private; the helper is the published door, built by
+`SyncEngine::backfill_checkpoint_writer` or, for a standalone writer, by
+`WriterHandle::backfill_checkpoint_writer`.
 
 The target is a shape change, not a removal: `BackfillCheckpointTarget::direct`
 takes exactly the `Arc<DynCheckpointStore>` the field used to be, so code that
 built the writer by hand still can, and `BackfillCheckpointWriter::new` gives it
 a constructor. That route performs the read-modify-write it always did and is
-documented as carrying the race; the attached route is the one without it.
+documented as carrying the race; the attached route is the one without it. The
+direct route is also the consumer-assertion route for resets: with no engine
+and no compare-and-swap on `CheckpointStore`, nothing can tell that a reset
+deleted the rows the caller's position came from, so a stale position lands.
 
 A `SyncEngine::reattach` call or an engine-initiated reopen queues behind `Pause` and runs after
 resume: pause is a quiescence boundary, not permission to open a
@@ -2108,16 +2132,12 @@ which a store failure or a supersession removes while the acknowledgement is
 still valid, and the writer's `completion_refusal` compares it against the
 scope's current reading. `WalkNotWhole` is evaluated before `OpenDebt`, since
 only the first is about the walk and its repair must not be masked. An
-acknowledgement carrying NO publication is `Unvouchable` too, and refused for
-the same reason it is refused everywhere else here: with no id there is no
-reading, no reset fence and no claim lookup, so every check between an
-acknowledgement and a durable completion is skipped and the marker would become
-durable on the caller's say-so. No engine path produces one - the live driver
-refuses a backfill checkpoint outright and the orchestrator always publishes an
-id - so this is a consumer that dropped the id, and a completion is the one
-outcome that cannot be walked back. A page acknowledged the same way still
-persists: a page row is a resume position, so an unvouchable one costs a re-read
-rather than a scope nobody walks again.
+acknowledgement without a publication cannot be expressed: the writer's
+`AckRequest` carries a required `AckToken`, and the only doors (`SyncEngine::ack`
+and `WriterHandle::ack`) take the token itself. A tokenless acknowledgement would
+skip the reading, every reset fence and the claim lookup at once, landing a
+change cursor or a backfill resume position past an account reset, so the type
+rules it out rather than a runtime refusal guarding a state no producer creates.
 
 A publication minted by a PRIOR attachment is recognised by the id's instance
 segment (`minted_here`). The arm that actually runs for one is the backfill
@@ -2276,8 +2296,7 @@ the discard fence, its confinement to the backfill lane, the marker retried
 after a store failure and after a loss, the marker replayed after reattach in
 both directions, the failed and the ceilinged discard leaving the request
 outstanding, the stale marker leaving the retry's pages alone and a later
-attempt's rows alone, a completion marker acknowledged with no publication
-being withheld where a page is not, and open debt not masking the discard; at
+attempt's rows alone, and open debt not masking the discard; at
 the scan by the departed incarnation's residue, the loss after the checks and
 the loss after a failed attempt; and at the ledger and gate by the watermark
 tests, a prior attachment's replay not being answered from this ledger's
@@ -2341,10 +2360,11 @@ only `add` writes - and eviction reclaims tombstone slots as they
 reach the front, so membership reconverges on `cap` with no scan.
 
 `BackfillCheckpointWriter` (in `backfill/checkpoint.rs`) is a
-typed handle onto the attached account's single writer. The runner no longer
-persists (the ack writer does), so the wrapper is unused on the hot path today;
-consumers obtain one through `SyncEngine::backfill_checkpoint_writer` when they
-need the published helper, or build one over a bare store with
+typed handle onto the attached account's single writer, bound to one consumer
+backfill attempt on one scope (see "Lifecycle" for the permit). The runner no
+longer persists (the ack writer does), so the wrapper is unused on the hot path
+today; consumers obtain one through `SyncEngine::backfill_checkpoint_writer`
+when they need the published helper, or build one over a bare store with
 `BackfillCheckpointTarget::direct`.
 
 `BackfillPartitionOutcome` carries counts and one `PartitionVerdict`:
@@ -3535,6 +3555,22 @@ barrier incidents into unresolved waived ledger entries and persisted before
 the writer authorizes the crossing. One unknown or unwaived key stops the whole
 report. A crossed barrier is accepted loss, never proof, and the scope may then
 reach its completion sentinel.
+
+**A replaced walk records and crosses nothing.** `RecordBarrier` and
+`CrossWaivedBarriers` ride no publication, so they carry the walk's own
+`WalkStamp` (its scope and the scope fence it snapshotted at entry), and the
+writer refuses either with `Error::Superseded`, ledger untouched, once a scope
+or account reset has moved that fence. Accepting a stale barrier would park the
+replacement walk at an incident about rows the reset deleted and ask an
+operator to rule on it; an Outlook user who reset an account expects the reset
+to stick. The backfill runner returns the `Superseded`, and fusion ends as
+`Invalidated`, the way a fence-refused publication ends each. A report whose
+domain names a different scope from the walk's is a producer contract breach
+and fails the walk with `Error::Other`. Two things this does not reach: an
+incident admitted before a reset stays in the ledger the reset keeps, exactly
+as debt does, since writer order cannot tell "just before the reset" from "long
+before it"; and a lost-page discard moves the backfill receipt fence, not the
+scope fence, so a barrier from the discarded attempt is still accepted.
 
 An `OperatorBlocked` barrier parks the scope's backfill BEFORE any wire work:
 the orchestrator asks the writer (`WriterRequest::ScopeBarrierBlocked`) once
@@ -5147,7 +5183,9 @@ carries `DiscardBackfillProgress`.
 single writer with `WriterHandle::spawn`; engine attachments own its worker
 and hand typed endpoints to their lanes. Standalone consumers acknowledge
 through `WriterHandle::ack`, inspect authoritative debt through `get_ledger`,
-and preserve debt on direct backfill writes through `persist_backfill`.
+and preserve debt on their own backfill writes through the helper
+`WriterHandle::backfill_checkpoint_writer` returns (the same permit-bound
+`BackfillCheckpointWriter` the engine hands out).
 The raw request protocol is
 crate-private, including acknowledgement and operator messages.
 

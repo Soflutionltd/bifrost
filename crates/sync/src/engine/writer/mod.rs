@@ -78,6 +78,7 @@ pub(crate) async fn ack_writer(
         ledger: None,
         pending_debt: Vec::new(),
         completed_backfills: HashSet::new(),
+        backfill_permits: BackfillPermits::default(),
     };
     while let Some(request) = rx.recv().await {
         writer.dispatch(request).await;
@@ -104,6 +105,75 @@ fn validate_backfill_selection(
     Ok(())
 }
 
+/// A writer-issued permit for one consumer backfill attempt on one scope.
+///
+/// Opaque to consumers; it lives inside the `BackfillCheckpointWriter` that
+/// `SyncEngine::backfill_checkpoint_writer` returns. It is bound to the writer
+/// that issued it through the channel the helper holds, so a detach ends it
+/// (`ShuttingDown`) and no permit outlives its attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackfillPermit {
+    /// The issuing writer's account. The helper takes its `account_id` from
+    /// here, so a standalone caller cannot label one account's writer with
+    /// another account's id.
+    pub(crate) account: AccountId,
+    scope: CursorScope,
+    issued: u64,
+}
+
+/// Which consumer backfill permits are still current.
+///
+/// A permit is revoked by any deletion of its scope's backfill rows admitted
+/// after it was issued: a provider-deletion reset, a lost-page discard that
+/// actually deletes, or an account clear. Fence readings cannot answer this.
+/// They are publication cutoffs, and a bounded discard's two passes can leave
+/// `fenced_backfill` where it was across a real delete. A scope restart deletes
+/// no backfill rows, so it revokes nothing: the rows the attempt extends
+/// still exist.
+///
+/// Revocation is recorded when the destructive operation is ADMITTED, before
+/// its first await, whatever the store then answers: a delete that failed
+/// halfway has still invalidated what the attempt read.
+#[derive(Debug, Default)]
+struct BackfillPermits {
+    issued: u64,
+    deleted: HashMap<CursorScope, u64>,
+    account_deleted: u64,
+}
+
+impl BackfillPermits {
+    fn issue(&mut self, account: AccountId, scope: CursorScope) -> BackfillPermit {
+        BackfillPermit {
+            account,
+            scope,
+            issued: self.issued,
+        }
+    }
+
+    fn revoke_scope(&mut self, scope: &CursorScope) {
+        self.issued += 1;
+        self.deleted.insert(scope.clone(), self.issued);
+    }
+
+    fn revoke_account(&mut self) {
+        self.issued += 1;
+        self.account_deleted = self.issued;
+        // Every scope's permit is now judged by the account stamp, which is
+        // newer than any entry here, so the map can be emptied.
+        self.deleted.clear();
+    }
+
+    fn is_current(&self, permit: &BackfillPermit) -> bool {
+        let last = self
+            .deleted
+            .get(&permit.scope)
+            .copied()
+            .unwrap_or(0)
+            .max(self.account_deleted);
+        last <= permit.issued
+    }
+}
+
 /// The sole custodian of an attachment's durable ledger and row ownership.
 struct Writer {
     account_id: AccountId,
@@ -116,6 +186,7 @@ struct Writer {
     // Positive evidence only, forgotten after rows are successfully deleted. Lets a
     // resume read detect a broken store ordering without another store read.
     completed_backfills: HashSet<CursorScope>,
+    backfill_permits: BackfillPermits,
     // Retain debt even if loading or writing the authoritative ledger fails.
     pending_debt: Vec<(
         bifrost_types::InventoryCoverageReport,
@@ -159,14 +230,22 @@ impl Writer {
                 cursor,
                 done,
             } => self.reattach_insert(attempt, cursor, done).await,
-            WriterRequest::RecordBarrier { incident, done } => {
-                self.record_barrier(incident, done).await;
+            WriterRequest::RecordBarrier {
+                incident,
+                stamp,
+                done,
+            } => {
+                self.record_barrier(incident, &stamp, done).await;
             }
             WriterRequest::CrossWaivedBarriers {
                 report,
                 generation,
+                stamp,
                 done,
-            } => self.cross_waived_barriers(report, generation, done).await,
+            } => {
+                self.cross_waived_barriers(report, generation, &stamp, done)
+                    .await;
+            }
             WriterRequest::ScopeBarrierBlocked { scope, done } => {
                 self.scope_barrier_blocked(scope, done).await;
             }
@@ -202,8 +281,15 @@ impl Writer {
             WriterRequest::PersistEstablished { cursor, done } => {
                 self.persist_established(cursor, done).await;
             }
-            WriterRequest::PersistBackfill { checkpoint, done } => {
-                self.persist_backfill(checkpoint, done).await;
+            WriterRequest::IssueBackfillPermit { scope, done } => {
+                self.issue_backfill_permit(scope, done).await;
+            }
+            WriterRequest::PersistBackfill {
+                permit,
+                checkpoint,
+                done,
+            } => {
+                self.persist_backfill(permit, checkpoint, done).await;
             }
             WriterRequest::DiscardBackfillProgress { request, done } => {
                 self.discard_backfill_progress(request, done).await;

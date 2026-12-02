@@ -36,7 +36,7 @@ impl WriterHandle {
             WriterRequest::Ack(AckRequest {
                 scope,
                 checkpoint,
-                publication: Some(token),
+                publication: token,
                 complete: Some(done),
             })
         })
@@ -74,19 +74,26 @@ impl WriterHandle {
     pub(crate) async fn record_barrier(
         &self,
         incident: crate::cursor::BarrierIncident,
+        stamp: crate::cursor::coverage::WalkStamp,
     ) -> Result<Result<(), Error>, Error> {
-        self.request(|done| WriterRequest::RecordBarrier { incident, done })
-            .await
+        self.request(|done| WriterRequest::RecordBarrier {
+            incident,
+            stamp,
+            done,
+        })
+        .await
     }
 
     pub(crate) async fn cross_waived_barriers(
         &self,
         report: bifrost_types::InventoryCoverageReport,
         generation: crate::cursor::WalkGeneration,
+        stamp: crate::cursor::coverage::WalkStamp,
     ) -> Result<Result<bool, Error>, Error> {
         self.request(|done| WriterRequest::CrossWaivedBarriers {
             report,
             generation,
+            stamp,
             done,
         })
         .await
@@ -145,10 +152,54 @@ impl WriterHandle {
             .map_err(|_| Error::ShuttingDown)
     }
 
-    /// Persist standalone backfill progress without making a coverage claim.
-    pub async fn persist_backfill(&self, checkpoint: BackfillCheckpoint) -> Result<(), Error> {
-        self.request(|done| WriterRequest::PersistBackfill { checkpoint, done })
+    /// Build the published backfill checkpoint helper for one consumer
+    /// backfill attempt on `scope`, with the scope's resume position read in
+    /// the same writer turn. The standalone counterpart of
+    /// `SyncEngine::backfill_checkpoint_writer`, whose doc states the contract.
+    /// The helper's `account_id` is this writer's account.
+    pub async fn backfill_checkpoint_writer(
+        &self,
+        scope: CursorScope,
+    ) -> Result<
+        (
+            crate::backfill::BackfillCheckpointWriter,
+            Option<BackfillCheckpoint>,
+        ),
+        Error,
+    > {
+        let (permit, resume) = self.issue_backfill_permit(scope).await?;
+        Ok((
+            crate::backfill::BackfillCheckpointWriter::new(
+                permit.account.clone(),
+                crate::backfill::BackfillCheckpointTarget::attached(self.clone(), permit),
+            ),
+            resume,
+        ))
+    }
+
+    /// Issue a permit for one consumer backfill attempt on `scope`, with the
+    /// resume position read in the same writer turn.
+    pub(crate) async fn issue_backfill_permit(
+        &self,
+        scope: CursorScope,
+    ) -> Result<(super::BackfillPermit, Option<BackfillCheckpoint>), Error> {
+        self.request(|done| WriterRequest::IssueBackfillPermit { scope, done })
             .await?
+    }
+
+    /// Persist consumer backfill progress under `permit`, without making a
+    /// coverage claim. The published door is `BackfillCheckpointWriter`.
+    pub(crate) async fn persist_backfill(
+        &self,
+        permit: super::BackfillPermit,
+        checkpoint: BackfillCheckpoint,
+    ) -> Result<crate::AckOutcome, Error> {
+        self.request(|done| WriterRequest::PersistBackfill {
+            permit,
+            checkpoint,
+            done,
+        })
+        .await?
     }
 
     pub(crate) async fn apply_repair(

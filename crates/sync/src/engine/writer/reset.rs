@@ -8,10 +8,17 @@ impl Writer {
         scope: CursorScope,
         done: oneshot::Sender<Result<Option<BackfillCheckpoint>, Error>>,
     ) {
+        let _ = done.send(self.read_backfill(scope).await);
+    }
+
+    async fn read_backfill(
+        &mut self,
+        scope: CursorScope,
+    ) -> Result<Option<BackfillCheckpoint>, Error> {
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
 
-        let result = store
+        store
             .get_backfill(&account_id, &scope)
             .await
             .and_then(|selected| {
@@ -24,20 +31,67 @@ impl Writer {
                     self.completed_backfills.insert(scope);
                 }
                 Ok(selected)
-            });
+            })
+    }
+
+    /// Issue the permit before the read, in the same writer turn: nothing can
+    /// be ordered between them, so the permit is never newer than the position
+    /// handed out with it.
+    pub(super) async fn issue_backfill_permit(
+        &mut self,
+        scope: CursorScope,
+        done: oneshot::Sender<Result<(BackfillPermit, Option<BackfillCheckpoint>), Error>>,
+    ) {
+        let permit = self
+            .backfill_permits
+            .issue(self.account_id.clone(), scope.clone());
+        let result = self
+            .read_backfill(scope)
+            .await
+            .map(|resume| (permit, resume));
         let _ = done.send(result);
     }
+
+    /// A consumer's own backfill progress. Carries no publication, so it is
+    /// judged by the permit (freshness) and by the ledger (completion), the two
+    /// checks an acknowledgement gets from its claim and from
+    /// `completion_refusal`. The walk-watermark half of that refusal has no
+    /// counterpart here: the engine published none of this attempt's pages.
     pub(super) async fn persist_backfill(
         &mut self,
+        permit: BackfillPermit,
         checkpoint: BackfillCheckpoint,
-        done: oneshot::Sender<Result<(), Error>>,
+        done: oneshot::Sender<Result<crate::AckOutcome, Error>>,
     ) {
+        if checkpoint.scope != permit.scope {
+            let _ = done.send(Err(Error::Other(format!(
+                "backfill checkpoint for {:?} offered on a permit for {:?}",
+                checkpoint.scope, permit.scope
+            ))));
+            return;
+        }
+        // Rows this attempt read were deleted after it started: a provider
+        // deletion, a lost-page discard or an account reset. Writing now would
+        // put a resume position past ground the replacement walk must re-read.
+        if !self.backfill_permits.is_current(&permit) {
+            let _ = done.send(Err(Error::Superseded));
+            return;
+        }
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
 
         let complete_scope =
             proves_backfill_completion(&checkpoint).then(|| checkpoint.scope.clone());
+        // A completion marker over open debt makes the next attach skip a scope
+        // that still owes objects. The ledger keeps the debt either way, but the
+        // marker is what suppresses the walk that would re-read it.
+        if crate::backfill::marker::BackfillKey::decode(&checkpoint.partition).is_completion()
+            && !ledger.completion_permitted(&checkpoint.scope)
+        {
+            let _ = done.send(Ok(crate::AckOutcome::Withheld(CompletionRefusal::OpenDebt)));
+            return;
+        }
         let result = store
             .apply_transition(
                 &account_id,
@@ -52,7 +106,7 @@ impl Writer {
         {
             self.completed_backfills.insert(scope);
         }
-        let _ = done.send(result);
+        let _ = done.send(result.map(|()| crate::AckOutcome::Durable));
     }
     pub(super) async fn discard_backfill_progress(
         &mut self,
@@ -101,6 +155,7 @@ impl Writer {
             &scope,
             None,
             &mut self.completed_backfills,
+            &mut self.backfill_permits,
         )
         .await;
         let _ = done.send(discarded);
@@ -114,6 +169,7 @@ impl Writer {
         let coverage = Arc::clone(&self.coverage);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let provisional = &mut self.provisional.rows;
+        self.backfill_permits.revoke_account();
 
         // The account-wide form of the `ResetScope` arm below, with the
         // same two-pass shape. Pass 1 retires every scoped publication,
@@ -185,6 +241,11 @@ impl Writer {
         let coverage = Arc::clone(&self.coverage);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let provisional = &mut self.provisional.rows;
+        // Before the first await: the ledger write below can fail before the
+        // delete is attempted, and the attempt must be revoked regardless.
+        if delete_backfill {
+            self.backfill_permits.revoke_scope(&scope);
+        }
 
         // Nothing here touches backfill capacity explicitly, and that is
         // the fix rather than an omission. `invalidate_scope` removes the
@@ -274,6 +335,10 @@ impl Writer {
 /// both cases every publication of that attempt is void, and leaving them
 /// acknowledgeable is what lets a late ack rebuild the resume position the
 /// discard just removed.
+// Free function rather than a `Writer` method because the ack path calls it
+// while holding a borrow of the writer's ledger; each argument is a distinct
+// piece of writer state it must update.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn discard_backfill(
     account_id: &AccountId,
     store: &Arc<DynCheckpointStore>,
@@ -282,6 +347,7 @@ pub(super) async fn discard_backfill(
     scope: &CursorScope,
     through: Option<&crate::cursor::AckToken>,
     completed_backfills: &mut HashSet<CursorScope>,
+    permits: &mut super::BackfillPermits,
 ) -> Result<(), Error> {
     // The BACKFILL half only. Fencing the whole scope refused a replacement
     // consumer's acknowledgement of live batches it had really received, with an
@@ -300,6 +366,12 @@ pub(super) async fn discard_backfill(
     // unbounded pre-retry discard - is what removes rows if they need removing.
     let rows_belong_to_a_newer_attempt =
         through.is_some_and(|ceiling| coverage.backfill_minted_after(scope, ceiling));
+    // Decided before the first await, so a consumer attempt that read the rows
+    // this discard deletes is revoked even if the delete then fails. The branch
+    // that protects a newer attempt deletes nothing and revokes nothing.
+    if !rows_belong_to_a_newer_attempt {
+        permits.revoke_scope(scope);
+    }
     let mut debt = coverage.invalidate_scope_backfill(scope, through);
     let now = jiff::Timestamp::now().as_second();
     for report in &debt.reports {

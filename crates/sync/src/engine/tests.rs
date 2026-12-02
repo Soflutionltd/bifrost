@@ -222,7 +222,7 @@ async fn a_discarded_backfill_attempt_cannot_be_rebuilt_by_a_late_ack() {
     tx.send(WriterRequest::Ack(crate::engine::writer::AckRequest {
         scope: scope.clone(),
         checkpoint,
-        publication: Some(publication),
+        publication,
         complete: Some(done),
     }))
     .await
@@ -292,7 +292,7 @@ async fn a_discard_fences_the_backfill_lane_and_leaves_live_acks_alone() {
     tx.send(WriterRequest::Ack(crate::engine::writer::AckRequest {
         scope: scope.clone(),
         checkpoint: live_checkpoint,
-        publication: Some(live_publication),
+        publication: live_publication,
         complete: Some(done),
     }))
     .await
@@ -316,7 +316,7 @@ async fn a_discard_fences_the_backfill_lane_and_leaves_live_acks_alone() {
     tx.send(WriterRequest::Ack(crate::engine::writer::AckRequest {
         scope: scope.clone(),
         checkpoint: page,
-        publication: Some(page_publication),
+        publication: page_publication,
         complete: Some(done),
     }))
     .await
@@ -366,7 +366,7 @@ async fn a_marker_ack_retried_after_a_store_failure_keeps_the_scopes_rows() {
         },
     );
     assert_eq!(
-        ack(&tx, page, Some(page_publication))
+        ack(&tx, page, page_publication)
             .await
             .expect("the page persists"),
         crate::AckOutcome::Durable,
@@ -383,13 +383,13 @@ async fn a_marker_ack_retried_after_a_store_failure_keeps_the_scopes_rows() {
     // The store fails once. The consumer is told so and retries.
     assert!(
         matches!(
-            ack(&tx, marker.clone(), Some(marker_publication.clone())).await,
+            ack(&tx, marker.clone(), marker_publication.clone()).await,
             Err(Error::AckStore(_))
         ),
         "the transient store failure reaches the consumer"
     );
     assert_eq!(
-        ack(&tx, marker, Some(marker_publication))
+        ack(&tx, marker, marker_publication)
             .await
             .expect("and the retry is honoured"),
         crate::AckOutcome::Durable,
@@ -445,7 +445,7 @@ async fn a_marker_ack_retried_after_a_loss_still_discards_the_walks_rows() {
         },
     );
     assert_eq!(
-        ack(&tx, page, Some(page_publication))
+        ack(&tx, page, page_publication)
             .await
             .expect("the page persists"),
         crate::AckOutcome::Durable,
@@ -468,7 +468,7 @@ async fn a_marker_ack_retried_after_a_loss_still_discards_the_walks_rows() {
 
     failures.store(1, std::sync::atomic::Ordering::SeqCst);
     assert!(
-        ack(&tx, marker.clone(), Some(marker_publication.clone()))
+        ack(&tx, marker.clone(), marker_publication.clone())
             .await
             .is_err(),
         "the transient store failure reaches the consumer"
@@ -479,7 +479,7 @@ async fn a_marker_ack_retried_after_a_loss_still_discards_the_walks_rows() {
     assert_eq!(coverage.release_undelivered(None), 1);
 
     assert_eq!(
-        ack(&tx, marker, Some(marker_publication))
+        ack(&tx, marker, marker_publication)
             .await
             .expect("the retry is honoured"),
         crate::AckOutcome::Withheld(crate::CompletionRefusal::WalkNotWhole),
@@ -542,9 +542,7 @@ async fn a_marker_ack_replayed_after_reattach_leaves_the_durable_marker() {
         "a prior attachment's id is not one this ledger can interpret"
     );
     assert_eq!(
-        ack(&tx, marker, Some(replayed))
-            .await
-            .expect("replay honoured"),
+        ack(&tx, marker, replayed).await.expect("replay honoured"),
         crate::AckOutcome::Withheld(crate::CompletionRefusal::Unvouchable),
     );
 
@@ -587,9 +585,7 @@ async fn a_replayed_marker_does_not_create_a_completion_the_new_attachment_never
     // A fresh attachment over an EMPTY store: nothing here has earned anything.
     let (account, store, _coverage, tx, writer) = writer_harness();
     assert_eq!(
-        ack(&tx, marker, Some(replayed))
-            .await
-            .expect("replay honoured"),
+        ack(&tx, marker, replayed).await.expect("replay honoured"),
         crate::AckOutcome::Withheld(crate::CompletionRefusal::Unvouchable),
     );
 
@@ -670,10 +666,17 @@ async fn a_ceilinged_discard_leaves_the_request_outstanding() {
     // W2 loses a page: the watermark moves and W2's request is outstanding.
     coverage.note_undelivered(&scope, 1);
 
+    // A consumer backfill attempt that read the rows before the discard.
+    let handle = WriterHandle::new(tx.clone());
+    let (permit, _) = handle
+        .issue_backfill_permit(scope.clone())
+        .await
+        .expect("permit");
+
     // The delayed W1 acknowledgement is refused and discards - ceilinged at W1's
     // marker.
     assert_eq!(
-        ack(&tx, marker, Some(marker_publication))
+        ack(&tx, marker, marker_publication)
             .await
             .expect("ack honoured"),
         crate::AckOutcome::Withheld(crate::CompletionRefusal::WalkNotWhole),
@@ -685,6 +688,19 @@ async fn a_ceilinged_discard_leaves_the_request_outstanding() {
          attempt only, so nothing has answered W2's loss, and clearing it here leaves \
          teardown with nothing to drain"
     );
+
+    // The ceilinged discard still DELETED the rows (no newer attempt had
+    // published), so the attempt that read them is revoked. Its backfill fence
+    // reading would not show it: both discard passes use the same ceiling.
+    let bifrost_types::Checkpoint::Backfill(stale_position) = lane_page(&scope, "page:0:10", 5)
+    else {
+        unreachable!("backfill fixture");
+    };
+    assert!(matches!(
+        handle.persist_backfill(permit, stale_position).await,
+        Err(Error::Superseded)
+    ));
+    drop(handle);
 
     drop(tx);
     let _ = writer.await;
@@ -720,7 +736,7 @@ async fn a_stale_marker_ack_leaves_a_later_attempts_rows_alone() {
     let retry_page = lane_page(&scope, "page:0:10", 5);
     let retry_publication = publish_a_page(&control, &coverage, &retry_page);
     assert_eq!(
-        ack(&tx, retry_page, Some(retry_publication))
+        ack(&tx, retry_page, retry_publication)
             .await
             .expect("the retry's page persists"),
         crate::AckOutcome::Durable,
@@ -736,7 +752,7 @@ async fn a_stale_marker_ack_leaves_a_later_attempts_rows_alone() {
 
     // Only now does W1's marker acknowledgement arrive.
     assert_eq!(
-        ack(&tx, stale, Some(stale_publication))
+        ack(&tx, stale, stale_publication)
             .await
             .expect("the consumer's acknowledgement is honoured"),
         crate::AckOutcome::Withheld(crate::CompletionRefusal::WalkNotWhole),
@@ -835,7 +851,7 @@ async fn a_stale_marker_ack_leaves_the_retrys_pages_alone() {
     tx.send(WriterRequest::Ack(crate::engine::writer::AckRequest {
         scope: scope.clone(),
         checkpoint: marker,
-        publication: Some(marker_publication),
+        publication: marker_publication,
         complete: Some(done),
     }))
     .await
@@ -863,7 +879,7 @@ async fn a_stale_marker_ack_leaves_the_retrys_pages_alone() {
     tx.send(WriterRequest::Ack(crate::engine::writer::AckRequest {
         scope,
         checkpoint: retry_page,
-        publication: Some(retry_publication),
+        publication: retry_publication,
         complete: Some(done),
     }))
     .await
@@ -871,59 +887,6 @@ async fn a_stale_marker_ack_leaves_the_retrys_pages_alone() {
     let _ = wait.await.expect("writer answers").expect(
         "a page the RETRY published is newer than the marker being refused and must \
                  stay acknowledgeable",
-    );
-
-    drop(tx);
-    let _ = writer.await;
-}
-
-/// A completion marker acknowledged with NO publication settles nothing.
-///
-/// Every check that stands between an acknowledgement and a durable completion -
-/// the walk's reading, the scope's reset fence, the claim lookup - is keyed by
-/// publication id, so an acknowledgement that carries none skips all of them and
-/// the marker becomes durable on the caller's say-so alone. That marker makes
-/// every later attach answer `Skip`, which is the one outcome that cannot be
-/// walked back. Nothing in the engine acknowledges a marker this way; a consumer
-/// that drops the id can, and it must not be able to retire a scope with it.
-///
-/// A page acknowledged the same way still persists, deliberately: a page row is a
-/// resume position, so the cost of an unvouchable one is a re-read rather than a
-/// scope nobody walks again.
-#[tokio::test]
-async fn a_completion_marker_acknowledged_without_a_publication_is_withheld() {
-    let (account, store, _coverage, tx, writer) = writer_harness();
-
-    let page = backfill_checkpoint(bifrost_types::Partition(b"page:0:10".to_vec()));
-    assert_eq!(
-        ack(&tx, page, None).await.expect("the page is honoured"),
-        crate::AckOutcome::Durable,
-    );
-    assert!(
-        store
-            .get_backfill(&account, &email_scope())
-            .await
-            .expect("store read")
-            .is_some(),
-        "a page acknowledged without a publication still records its position"
-    );
-
-    let marker = backfill_checkpoint_at(crate::backfill::partitioner::completion_partition(), 99);
-    assert_eq!(
-        ack(&tx, marker, None)
-            .await
-            .expect("acknowledgement honoured"),
-        crate::AckOutcome::Withheld(crate::CompletionRefusal::Unvouchable),
-    );
-
-    let stored = store
-        .get_backfill(&account, &email_scope())
-        .await
-        .expect("store read");
-    assert!(
-        !crate::backfill::plan::backfill_complete_recorded(stored.as_ref()),
-        "a completion nothing can vouch for must not become durable: it retires the \
-         scope for every later attach. got {stored:?}"
     );
 
     drop(tx);
@@ -956,7 +919,7 @@ async fn open_debt_does_not_mask_the_discard_a_lost_walk_needs() {
         ),
     );
     assert_eq!(
-        ack(&tx, page, Some(page_publication))
+        ack(&tx, page, page_publication)
             .await
             .expect("ack persisted"),
         crate::AckOutcome::Durable,
@@ -983,7 +946,7 @@ async fn open_debt_does_not_mask_the_discard_a_lost_walk_needs() {
     // Both conditions now hold. The consumer's acknowledgement is honoured; the
     // marker is withheld either way, and the rows must go.
     assert_eq!(
-        ack(&tx, marker, Some(marker_publication))
+        ack(&tx, marker, marker_publication)
             .await
             .expect("ack honoured"),
         crate::AckOutcome::Withheld(crate::CompletionRefusal::WalkNotWhole),
@@ -1156,7 +1119,7 @@ async fn a_rejected_acknowledgement_frees_no_capacity() {
     tx.send(WriterRequest::Ack(crate::engine::writer::AckRequest {
         scope: CursorScope::Account,
         checkpoint: x,
-        publication: Some(y_id),
+        publication: y_id,
         complete: Some(done),
     }))
     .await
@@ -1224,7 +1187,7 @@ async fn a_failed_store_write_still_frees_the_bound() {
     tx.send(WriterRequest::Ack(crate::engine::writer::AckRequest {
         scope: CursorScope::Account,
         checkpoint: first,
-        publication: Some(first_id),
+        publication: first_id,
         complete: Some(done),
     }))
     .await
@@ -1724,7 +1687,7 @@ fn backfill_checkpoint_at(
 async fn ack(
     tx: &mpsc::Sender<WriterRequest>,
     checkpoint: bifrost_types::Checkpoint,
-    publication: Option<crate::cursor::AckToken>,
+    publication: crate::cursor::AckToken,
 ) -> Result<crate::AckOutcome, Error> {
     use crate::engine::writer::AckRequest;
     let (done, wait) = oneshot::channel();
@@ -1777,7 +1740,7 @@ async fn an_acknowledged_degraded_page_persists_its_debt() {
         ),
     );
     assert_eq!(
-        ack(&tx, checkpoint, Some(publication))
+        ack(&tx, checkpoint, publication)
             .await
             .expect("ack persisted"),
         crate::AckOutcome::Durable,
@@ -2030,7 +1993,7 @@ async fn each_partition_acknowledges_its_own_coverage() {
     );
 
     assert_eq!(
-        ack(&tx, page_a, Some(first)).await.expect("ack persisted"),
+        ack(&tx, page_a, first).await.expect("ack persisted"),
         crate::AckOutcome::Durable,
     );
 
@@ -2069,7 +2032,7 @@ async fn the_completion_sentinel_is_withheld_over_open_debt() {
         ),
     );
     assert_eq!(
-        ack(&tx, page, Some(debt)).await.expect("ack persisted"),
+        ack(&tx, page, debt).await.expect("ack persisted"),
         crate::AckOutcome::Durable,
     );
 
@@ -2081,9 +2044,7 @@ async fn the_completion_sentinel_is_withheld_over_open_debt() {
         coverage.undelivered_watermark(&email_scope()),
     );
     assert_eq!(
-        ack(&tx, completion, Some(sentinel))
-            .await
-            .expect("ack honoured"),
+        ack(&tx, completion, sentinel).await.expect("ack honoured"),
         crate::AckOutcome::Withheld(crate::CompletionRefusal::OpenDebt),
     );
 
@@ -2160,7 +2121,7 @@ async fn a_withheld_completion_sentinel_is_not_announced_durable() {
         ),
     );
     assert_eq!(
-        ack(&tx, page.clone(), Some(debt)).await.expect("ack lands"),
+        ack(&tx, page.clone(), debt).await.expect("ack lands"),
         crate::AckOutcome::Durable,
     );
 
@@ -2175,7 +2136,7 @@ async fn a_withheld_completion_sentinel_is_not_announced_durable() {
         },
     );
     assert_eq!(
-        ack(&tx, completion.clone(), Some(sentinel))
+        ack(&tx, completion.clone(), sentinel)
             .await
             .expect("the acknowledgement itself still succeeds"),
         crate::AckOutcome::Withheld(crate::CompletionRefusal::Unvouchable),
@@ -2219,7 +2180,7 @@ async fn a_waiver_releases_the_sentinel_without_claiming_proof() {
         ),
     );
     assert_eq!(
-        ack(&tx, page, Some(debt)).await.expect("ack persisted"),
+        ack(&tx, page, debt).await.expect("ack persisted"),
         crate::AckOutcome::Durable,
     );
 
@@ -2268,10 +2229,8 @@ async fn an_unknown_publication_is_refused_rather_than_assumed_complete() {
     let result = ack(
         &tx,
         backfill_checkpoint(bifrost_types::Partition(b"page-0".to_vec())),
-        Some(
-            crate::cursor::PendingCoverage::new()
-                .publish_without_report(crate::cursor::WalkGeneration::for_test(0)),
-        ),
+        crate::cursor::PendingCoverage::new()
+            .publish_without_report(crate::cursor::WalkGeneration::for_test(0)),
     )
     .await;
     assert!(
@@ -2304,9 +2263,7 @@ async fn seed_debt(
         ),
     );
     assert_eq!(
-        ack(tx, page, Some(publication))
-            .await
-            .expect("ack persisted"),
+        ack(tx, page, publication).await.expect("ack persisted"),
         crate::AckOutcome::Durable,
     );
 }
@@ -2451,7 +2408,7 @@ async fn a_repair_acknowledgement_cannot_consume_a_checkpoint_publication() {
     );
 
     assert_eq!(
-        ack(&tx, checkpoint.clone(), Some(publication))
+        ack(&tx, checkpoint.clone(), publication)
             .await
             .expect("the real acknowledgement still persists"),
         crate::AckOutcome::Durable,
@@ -2641,11 +2598,12 @@ async fn an_aborted_reattach_spares_a_cursor_an_ack_has_claimed() {
     let (priority, _priority_view) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
     let (bandwidth, _bandwidth_view) = tokio::sync::watch::channel(None);
     let control = crate::control::SyncControl::new(account.clone(), boundary, priority, bandwidth);
+    let coverage = Arc::new(crate::cursor::PendingCoverage::new());
     let writer = tokio::spawn(ack_writer(
         account.clone(),
         Arc::clone(&store),
         control,
-        Arc::new(crate::cursor::PendingCoverage::new()),
+        Arc::clone(&coverage),
         rx,
     ));
 
@@ -2665,10 +2623,18 @@ async fn an_aborted_reattach_spares_a_cursor_an_ack_has_claimed() {
     // A consumer acknowledges one of them - exactly what a replacement
     // inventory pass makes possible before the cutover.
     let (done, wait) = oneshot::channel();
+    let publication = register(
+        &coverage,
+        &Checkpoint::Change(cursor("acked")),
+        crate::cursor::CoverageClaim {
+            reports: Vec::new(),
+            generation: crate::cursor::WalkGeneration::for_test(0),
+        },
+    );
     tx.send(WriterRequest::Ack(AckRequest {
         scope: cursor("acked").scope,
         checkpoint: Checkpoint::Change(cursor("acked")),
-        publication: None,
+        publication,
         complete: Some(done),
     }))
     .await
@@ -3775,7 +3741,7 @@ async fn mismatched_ack_scopes_preserve_provisional_ownership_and_checkpoint_row
         tx.send(WriterRequest::Ack(crate::engine::writer::AckRequest {
             scope: provisional_cursor.scope.clone(),
             checkpoint: checkpoint.clone(),
-            publication: Some(publication),
+            publication,
             complete: Some(done),
         }))
         .await
@@ -3936,7 +3902,7 @@ async fn an_already_persisted_change_ack_promotes_a_provisional_row() {
         },
     );
     assert_eq!(
-        ack(&tx, checkpoint.clone(), Some(publication.clone()))
+        ack(&tx, checkpoint.clone(), publication.clone())
             .await
             .expect("first ack"),
         crate::AckOutcome::Durable,
@@ -3950,7 +3916,7 @@ async fn an_already_persisted_change_ack_promotes_a_provisional_row() {
         .await
         .expect("insert");
     assert_eq!(
-        ack(&tx, checkpoint, Some(publication))
+        ack(&tx, checkpoint, publication)
             .await
             .expect("duplicate ack"),
         crate::AckOutcome::Durable,
@@ -4052,8 +4018,12 @@ async fn drained_discards_cannot_delete_post_reset_backfill() {
             else {
                 unreachable!("backfill fixture");
             };
-            writer
-                .persist_backfill(checkpoint.clone())
+            let (permit, _) = writer
+                .issue_backfill_permit(scope.clone())
+                .await
+                .expect("permit");
+            let _ = writer
+                .persist_backfill(permit, checkpoint.clone())
                 .await
                 .expect("replacement progress");
             for request in requests {
@@ -4137,8 +4107,12 @@ async fn drained_discard_from_an_old_attachment_cannot_delete_new_attachment_pro
     else {
         unreachable!("backfill fixture");
     };
-    writer
-        .persist_backfill(checkpoint.clone())
+    let (permit, _) = writer
+        .issue_backfill_permit(scope.clone())
+        .await
+        .expect("permit");
+    let _ = writer
+        .persist_backfill(permit, checkpoint.clone())
         .await
         .expect("new progress");
     writer
@@ -4222,7 +4196,7 @@ async fn orchestrator_discard_keeps_its_walk_fence_across_queue_admission() {
 
             let checkpoint = lane_page(&scope, "replacement", 11);
             let publication = publish_a_page(&control, &coverage, &checkpoint);
-            let _ = ack(&tx, checkpoint.clone(), Some(publication))
+            let _ = ack(&tx, checkpoint.clone(), publication)
                 .await
                 .expect("replacement ack");
             let pending_checkpoint = lane_page(&scope, "replacement-next", 12);
@@ -4252,7 +4226,7 @@ async fn orchestrator_discard_keeps_its_walk_fence_across_queue_admission() {
             );
             // The stale request must not invalidate the replacement publication.
             assert_eq!(
-                ack(&tx, pending_checkpoint, Some(pending_publication))
+                ack(&tx, pending_checkpoint, pending_publication)
                     .await
                     .expect("replacement remains acknowledgeable"),
                 crate::AckOutcome::Durable
@@ -4272,9 +4246,7 @@ async fn current_orchestrator_discard_survives_a_sibling_reset_and_settles_its_l
     let scope = email_scope();
     let checkpoint = lane_page(&scope, "current", 4);
     let publication = publish_a_page(&control, &coverage, &checkpoint);
-    let _ = ack(&tx, checkpoint, Some(publication))
-        .await
-        .expect("page ack");
+    let _ = ack(&tx, checkpoint, publication).await.expect("page ack");
     coverage.note_undelivered(&scope, 1);
     let request = coverage.backfill_discard_for_walk(&scope, coverage.scope_fence(&scope));
     writer

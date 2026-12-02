@@ -724,31 +724,31 @@ Narrow edge cases, audits with no known defect, and design work.
   syntax and parser overhead are outside the literal ceiling. Incremental
   delivery needs a chunk-aware parser and dispatch contract: design work,
   suggested for the technical-specification track.
-- **Account schema reset follow-ups.**
-  - `BackfillCheckpointWriter::persist` bypasses completion refusal and every
-    reset fence: the attached route accepts any consumer-supplied
-    `BackfillCheckpoint`, completion partition included, with no publication;
-    the direct route has no engine at all. The account reset excludes this
-    consumer assertion path.
-  - Ledger-only writer requests from pre-reset producers: `RecordBarrier` and
-    `CrossWaivedBarriers` sent by a walk that predates a scope or account
-    reset are accepted; a stale barrier fails closed (it blocks the
-    replacement walk and asks an operator) and needs its own policy.
-  - `ack_checkpoint` with no publication bypasses every fence: a change cursor
-    or backfill page acknowledged with `publication: None` skips the claim
-    lookup and every reset fence in `persist_ack_request`; after an account
-    reset such a backfill page becomes a resume position past windows the
-    replacement walk never re-mints. Nothing in the engine sends one. Two
-    answers to rule on: name it as a consumer assertion path, or refuse a
-    `None`-publication backfill acknowledgement (always, by the reasoning
-    `completion_refusal` already records, or once an account fence is raised).
-  **Recommendation for all three (not a ruling):** a pre-reset request must
-  never write into post-reset state. Fence `BackfillCheckpointWriter::persist`
-  like every other write; refuse ledger barriers from a walk older than the
-  reset instead of accepting and failing closed; refuse a `None`-publication
-  backfill acknowledgement once an account fence is raised (change-cursor
-  acks without a publication stay a consumer assertion path, documented as
-  such). A reset that old work can undo is a reset the user has to repeat.
+- **Ledger-held barrier incidents survive an account schema reset unchanged.**
+  The writer now refuses `RecordBarrier` / `CrossWaivedBarriers` from a walk a
+  reset replaced, but an incident admitted before the reset stays in the ledger
+  the reset keeps (`reset_account_for_schema_recovery` in
+  `crates/sync/src/engine/writer/reset.rs` clears rows, keeps the ledger). Its
+  key may name an id in the old encoding, its `resume_from` names a position
+  under rows the reset deleted, and an `OperatorBlocked` policy on it parks the
+  replacement backfill before any provider call. Needs a policy for what a
+  reset does to ledger-held incidents (keep the operator's decision, drop the
+  old domain and resume position?), distinct from the debt-survives rule.
+- **A failed provider-deletion purge leaves the old backfill rows readable.**
+  `reset_scope_for_deletion` can fail at its ledger write or its
+  `delete_backfill`; the supervisor (`crates/sync/src/engine/supervisor.rs`,
+  deletion arm) logs and continues. Consumer backfill permits issued before it
+  are revoked at admission, but every later reader - a fresh
+  `backfill_checkpoint_writer`, the orchestrator's `get_backfill` - sees the
+  old resume row, possibly a completion marker, for a folder recreated under
+  the same id. A counter cannot express "refuse until the purge succeeds";
+  that needs per-scope purge-owed state in the writer.
+- **A barrier from a walk a lost-page discard replaced is still accepted.**
+  The walk stamp is the scope fence; a discard moves only the backfill receipt
+  fence (`fenced_backfill`), so the runner's `RecordBarrier` queued behind a
+  discard passes. Stamping the runner with its backfill attempt's validity
+  (fusion stays on the scope fence) would close it. Low impact: the discarded
+  attempt's retry re-meets any real barrier.
 
 ## Coverage gaps from the October 2026 hunt
 
