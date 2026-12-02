@@ -203,7 +203,7 @@ pub(super) fn inventory_entry_from_parsed(
             bifrost_types::Protocol::Graph,
             bifrost_types::ObjectType::Contact,
         ),
-        super::scope::GraphScope::PublicFolder(_) => (
+        super::scope::GraphScope::PublicFolder { .. } => (
             bifrost_types::Protocol::Ews,
             bifrost_types::ObjectType::Email,
         ),

@@ -585,7 +585,15 @@ impl Account for GraphAccount {
     }
 
     fn describe_cursor(&self, cursor: &ChangeCursor) -> CursorDescriptor {
-        let decoded = cursor::decode_cursor(cursor).ok();
+        let decoded = cursor::decode_cursor(cursor)
+            .ok()
+            .filter(|payload| match payload {
+                cursor::GraphCursorPayload::PublicFolder(_) => {
+                    scope::GraphScope::parse(&cursor.scope)
+                        .is_ok_and(|parsed| parsed.matches_payload(payload))
+                }
+                _ => true,
+            });
         // A public folder is a client-maintained watermark poll, not a
         // server-issued delta token; report `Poll` so the descriptor is
         // honest about its strategy. Delta kinds stay `ServerCursor`.
@@ -636,7 +644,7 @@ impl Account for GraphAccount {
                     .with_scope(bifrost_types::ErrorScope::Cursor(scope.clone())),
                 )
             })?;
-            if let scope::GraphScope::PublicFolder(folder) = &parsed
+            if let scope::GraphScope::PublicFolder { native: folder, .. } = &parsed
                 && account
                     .public_folders
                     .public_folder_routing(folder)
@@ -657,7 +665,7 @@ impl Account for GraphAccount {
 
     fn inventory_stream(&self, scope: CursorScope) -> AccountStream<InventoryEvent> {
         let parsed = scope::GraphScope::parse(&scope);
-        if let Ok(scope::GraphScope::PublicFolder(folder)) = &parsed {
+        if let Ok(scope::GraphScope::PublicFolder { native: folder, .. }) = &parsed {
             let account = self.clone();
             let folder = folder.clone();
             return Box::pin(
@@ -1706,14 +1714,14 @@ mod tests {
             warned_classes: Vec::new(),
         };
         encode_cursor(
-            CursorScope::Folder(FolderId(folder.to_string())),
+            CursorScope::Folder(foreign::public_folder_id(folder)),
             GraphCursorPayload::public_folder(pf),
         )
         .unwrap()
     }
 
     #[tokio::test]
-    async fn bare_folder_in_routing_map_establishes_via_inventory() {
+    async fn tagged_folder_in_routing_map_establishes_via_inventory() {
         let account = account();
         let folder = FolderId("AAMkPF=".to_string());
         account
@@ -1723,17 +1731,16 @@ mod tests {
         // A Folder scope present in the routing map establishes via
         // inventory.
         let in_map = account
-            .establish_initial_cursor(CursorScope::Folder(folder))
+            .establish_initial_cursor(CursorScope::Folder(foreign::public_folder_id(&folder.0)))
             .await
             .expect("seeded public folder establishes");
         assert!(matches!(in_map, CursorEstablishment::EstablishViaInventory));
 
-        // A Folder scope absent from the map is rejected exactly as
-        // today (preserving initial_delta_url_rejects_bare_folder_scope).
+        // The old bare scope key must be retired even if the route is known.
         let absent = account
-            .establish_initial_cursor(CursorScope::Folder(FolderId("other".to_string())))
+            .establish_initial_cursor(CursorScope::Folder(folder))
             .await;
-        let err = absent.expect_err("bare non-public folder rejected");
+        let err = absent.expect_err("legacy bare public scope rejected");
         assert!(matches!(
             err.kind(),
             AccountErrorKind::Unsupported(AccountOperation::EstablishCursor)
@@ -1743,8 +1750,16 @@ mod tests {
     #[test]
     fn describe_cursor_reports_poll_for_public_folder() {
         let account = account();
-        let pf = account.describe_cursor(&public_folder_cursor("AAMkPF="));
-        assert_eq!(pf.strategy, SyncStrategy::Poll);
+        let mut cursor = public_folder_cursor("AAMkPF=");
+        assert_eq!(
+            account.describe_cursor(&cursor).strategy,
+            SyncStrategy::Poll
+        );
+        cursor.scope = CursorScope::Folder(FolderId("AAMkPF=".into()));
+        assert_eq!(
+            account.describe_cursor(&cursor).strategy,
+            SyncStrategy::None
+        );
 
         let messages_scope = CursorScope::FolderType {
             folder: FolderId("inbox".to_string()),
@@ -1768,7 +1783,7 @@ mod tests {
     #[tokio::test]
     async fn public_folder_push_subscribe_unsupported() {
         let account = account();
-        let scope = CursorScope::Folder(FolderId("AAMkPF=".to_string()));
+        let scope = CursorScope::Folder(foreign::public_folder_id("AAMkPF="));
         let err = account
             .push_subscribe(&[scope])
             .await

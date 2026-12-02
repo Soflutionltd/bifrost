@@ -18,14 +18,27 @@ pub(crate) enum GraphScope {
     Contacts {
         folder: FolderId,
     },
-    PublicFolder(FolderId),
+    PublicFolder {
+        folder: FolderId,
+        native: FolderId,
+    },
 }
 
 impl GraphScope {
     pub(crate) fn parse(scope: &CursorScope) -> Result<Self, CursorError> {
         match scope {
-            CursorScope::Folder(folder) => Ok(Self::PublicFolder(folder.clone())),
+            CursorScope::Folder(folder) => {
+                let native = foreign::valid_public_folder_native(&folder.0)
+                    .ok_or(CursorError::Unsupported)?;
+                Ok(Self::PublicFolder {
+                    folder: folder.clone(),
+                    native: FolderId(native.to_string()),
+                })
+            }
             CursorScope::FolderType { folder, ty } => {
+                if foreign::public_folder_native(&folder.0).is_some() {
+                    return Err(CursorError::Unsupported);
+                }
                 let route = foreign::parse_folder(folder);
                 match ty {
                     ObjectType::Email => Ok(Self::Mail {
@@ -51,9 +64,9 @@ impl GraphScope {
 
     pub(crate) fn folder(&self) -> &FolderId {
         match self {
-            Self::Mail { folder, .. } | Self::Contacts { folder } | Self::PublicFolder(folder) => {
-                folder
-            }
+            Self::Mail { folder, .. }
+            | Self::Contacts { folder }
+            | Self::PublicFolder { folder, .. } => folder,
             Self::Events { calendar } => calendar,
         }
     }
@@ -61,6 +74,7 @@ impl GraphScope {
     pub(crate) fn native_id(&self) -> &str {
         match self {
             Self::Mail { route, .. } => route.native_id(),
+            Self::PublicFolder { native, .. } => &native.0,
             _ => &self.folder().0,
         }
     }
@@ -91,14 +105,14 @@ impl GraphScope {
                 folder_id: folder.0.clone(),
             }),
             // A public cursor also needs the account's async routing-map lookup.
-            Self::PublicFolder(_) => Err(CursorError::Unsupported),
+            Self::PublicFolder { .. } => Err(CursorError::Unsupported),
         }
     }
 
     pub(crate) fn matches_payload(&self, payload: &super::cursor::GraphCursorPayload) -> bool {
         match (self, payload.kind()) {
-            (Self::PublicFolder(folder), GraphCursorKind::PublicFolder(public)) => {
-                folder.0 == public.folder_id
+            (Self::PublicFolder { native, .. }, GraphCursorKind::PublicFolder(public)) => {
+                native.0 == public.folder_id
             }
             _ => self.kind().is_ok_and(|kind| kind == payload.kind()),
         }
@@ -160,7 +174,7 @@ impl GraphScope {
                 ),
                 None,
             )),
-            GraphScope::PublicFolder(_) => Err(super::cursor::CursorError::Unsupported),
+            GraphScope::PublicFolder { .. } => Err(super::cursor::CursorError::Unsupported),
         }
     }
 
@@ -187,7 +201,7 @@ impl GraphScope {
             }
             Self::Events { .. } => Ok(Some(format!("{prefix}/events"))),
             Self::Contacts { .. } => Ok(Some(format!("{prefix}/contacts"))),
-            Self::PublicFolder(_) => Ok(None),
+            Self::PublicFolder { .. } => Ok(None),
         }
     }
 
@@ -198,7 +212,7 @@ impl GraphScope {
         // The default Contacts book's id is synthetic, which
         // translateExchangeIds cannot convert; that one scope is refused on
         // the EWS arm and stays on its poll cadence.
-        (!matches!(self, Self::PublicFolder(_))
+        (!matches!(self, Self::PublicFolder { .. })
             && self.owner().is_none()
             && !self.is_default_contacts())
         .then(|| self.native_id().to_string())
@@ -213,7 +227,7 @@ impl GraphScope {
             Self::Events { calendar } => ObjectId(super::calendar::join_event_id(&calendar.0, id)),
             Self::Mail { .. } => ObjectId(foreign::qualify_with_owner(self.owner(), id)),
             Self::Contacts { .. } => ObjectId(id.to_string()),
-            Self::PublicFolder(folder) => foreign::encode_public_item_id(folder, id),
+            Self::PublicFolder { native, .. } => foreign::encode_public_item_id(native, id),
         }
     }
 
@@ -230,7 +244,7 @@ impl GraphScope {
         // the scope IS the membership. Its `parentFolderId` would name the
         // default book by its real id, which never matches the synthetic
         // `contacts` id discovery emits for it.
-        if let Self::Contacts { folder } = self {
+        if let Self::Contacts { folder } | Self::PublicFolder { folder, .. } = self {
             return MembershipScope::Folder(folder.clone());
         }
         let native = native
@@ -390,9 +404,9 @@ mod tests {
     fn public_folder_is_a_poll_candidate_not_a_rest_or_push_collection() {
         let account =
             GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::GraphSubscriptions);
-        let scope =
-            GraphScope::parse(&CursorScope::Folder(FolderId("public".into()))).expect("candidate");
-        assert!(matches!(scope, GraphScope::PublicFolder(_)));
+        let scope = GraphScope::parse(&CursorScope::Folder(foreign::public_folder_id("public")))
+            .expect("candidate");
+        assert!(matches!(scope, GraphScope::PublicFolder { .. }));
         assert!(scope.kind().is_err());
         assert!(
             scope

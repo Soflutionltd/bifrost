@@ -135,6 +135,49 @@ because the two executors share nothing below the decision.
    - A tagged destination without routing needs a route lookup or an explicit
      routing failure.
 
+   Link 3 implementation: public containers (including parent links), folder
+   memberships and poll scope keys use `public-folder\u{1e}<native EWS id>`.
+   Wire requests, discovery maps and the poll payload retain the native id.
+   The existing item format keeps the native folder before its first RS,
+   which preserves stored message and attachment IDs. Typed contact and
+   calendar IDs keep their existing tags. Explicit public pins admit the old
+   native spelling as well as the new tagged one. The v6 payload layout
+   remains readable. Old bare poll scopes cannot resume and consumers must
+   retire those keys and seed the tagged scopes from discovery.
+
+   A tagged destination with no route fails locally as an unsent conflict.
+   Even a completed browse cannot establish absence. A routed tagged
+   destination still refuses the write until link 4. These checks run before
+   REST preflight or thread expansion, regardless of discovery.
+
+   **Ruling: ambiguous queued destinations get a positive REST proof.**
+   Sparred with codex (session 01a238c9-dcd5-7f31-a4f6-93215c6b8ad3).
+   A bare queued destination carries no namespace, and discovery cannot
+   prove it is not public. The proof therefore runs the other way. Every
+   destination that is not public-tagged and not a known bare public
+   folder is resolved with `GET mailFolders/{native}?$select=id` on its
+   owning mailbox before any move is sent (`admit_move_destination`).
+   Graph has no public-folder surface, so a legacy public id fails this
+   lookup, and the move then fails unsent, destination-scoped, and never
+   `Skipped`. The move sends the concrete returned id. Placement: once
+   per bulk `$batch` chunk, metered with that chunk, because a stream pulls
+   targets lazily and one proof per stream could go stale. On the typed
+   path the lookup runs once before thread expansion, so an empty
+   expansion cannot return Ok for a stale destination. A cross-mailbox
+   message target is still refused from its identity first. Two
+   alternatives were rejected. Tagging primary destinations changes the
+   dominant contract (well-known names, every container id and scope key)
+   to fix a legacy edge. A consumer cutover leaves the invariant outside
+   bifrost, with no way to verify it. Residual assumptions: Graph's
+   documented lack of public-folder access, with no live check of byte
+   collisions between id formats. A destination that disappears between
+   the proof and the move is a pre-existing gap for every folder and is
+   filed separately. `delete_thread` and `container_move` were left alone.
+   Trash is resolved by the server. A folder reparent to a legacy public
+   parent fails as a folder error and misreports no message. Link 4
+   builds on this: it must route public-tagged destinations to EWS before
+   this REST proof and must never fall back to it.
+
 4. **Moves.**
    - Resolve both routes, and require a mail container as destination.
    - Request `ReturnNewItemIds`, and qualify a returned id with the

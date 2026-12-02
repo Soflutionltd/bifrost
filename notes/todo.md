@@ -485,16 +485,31 @@ face.
   moves can change the id, which today reaches the consumer only through
   sync. A cross-provider trait change; needs its own ruling.
 
-- **Graph public-folder mail writes over EWS: links 3 to 5 of the chain.**
+- **Graph public-folder mail writes over EWS: links 4 and 5 of the chain.**
   Build it (yardstick: Outlook lets users flag, categorize, move and delete
   public-folder items where permissions allow). The chain, its link plan and
-  the spar findings live in `notes/public-folder-writes.md`. Links 1 and 2
-  built flag observation, unversioned bulk flags and bulk destroy. Public
-  moves, typed writes and versioned flag updates remain refused. The
-  undiscovered-destination case is folded into link 3 (public folder id
-  namespacing): discovery completeness cannot prove a bare id is not public,
-  and a REST refusal is no safe retry trigger because a move answered
-  `ErrorItemNotFound` is filed `Skipped` first.
+  the spar findings live in `notes/public-folder-writes.md`. Links 1 to 3
+  built flag observation, unversioned bulk flags, bulk destroy, tagged public
+  folder ids, and positive REST admission of bare move destinations. Public
+  moves, typed writes and versioned flag updates remain refused.
+
+- **A Graph move whose destination vanishes mid-flight is filed `Skipped`.**
+  Moves now prove the destination before sending, but a folder deleted
+  between that proof and the `$batch` move still answers `ErrorItemNotFound`,
+  which both the bulk classifier (`skips_absent_write`) and the typed path
+  read as subject absence, so the message is reported vanished while it sits
+  in its source folder. Predates the public-folder chain and affects every
+  folder. Candidate fix (sparred, not built): on an ambiguous move 404,
+  check the source directly; only a confirmed-absent source is `Skipped`,
+  otherwise keep `Failed`. Mind the typed progress ledger, which drops
+  skipped legs.
+
+- **Admit Graph rule destinations by mail-folder namespace.**
+  `account/filters.rs` copies `FilterAction::MoveTo` directly into the
+  Graph rule's `moveToFolder` field. A public container selected from
+  discovery would send an EWS folder ID in the Graph rule request. Check
+  both create and update and refuse public destinations before REST. This
+  is outside the public-folder mail mutation doors.
 
 - **Require source-correlated absence evidence from EWS mail hydration.**
   EWS single-item reads still use the shared error scan. It can classify an

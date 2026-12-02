@@ -247,7 +247,12 @@ fn ews_item_projects_to_message_keyed_by_the_qualified_id() {
     assert_eq!(message.to[0].address, "reader@contoso.com");
     assert_eq!(message.body_html.as_deref(), Some("<p>preview text</p>"));
     assert_eq!(message.body_text.as_deref(), Some("preview text"));
-    assert_eq!(message.memberships, vec![MembershipScope::Folder(folder)]);
+    assert_eq!(
+        message.memberships,
+        vec![MembershipScope::Folder(
+            crate::account::foreign::public_folder_id(&folder.0),
+        )]
+    );
     assert!(message.flags.contains("\\seen"));
     assert!(message.date.is_some());
 }

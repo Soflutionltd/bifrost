@@ -126,6 +126,9 @@ enum Reduced {
 fn reduce_for_owner(filter: &SearchFilter, owner: Option<&str>) -> Reduced {
     match filter {
         SearchFilter::In(container) => {
+            if crate::account::foreign::public_folder_native(&container.0).is_some() {
+                return Reduced::False;
+            }
             let parsed = crate::account::foreign::parse_folder(&bifrost_types::FolderId(
                 container.0.clone(),
             ));

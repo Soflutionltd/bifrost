@@ -59,10 +59,7 @@ impl PublicFolders {
     pub(crate) async fn item_classes(&self) -> HashMap<ObjectId, crate::ews::EwsItemShape> {
         self.public_item_classes.read().await.clone()
     }
-    /// Look up the public-folder routing for a native EWS folder id, or
-    /// `None` if the folder is not a public folder. Presence in the map
-    /// is the discriminator that routes a `CursorScope::Folder` onto the
-    /// public-folder sync path (vs the existing reject-on-delta path).
+    /// Look up discovered routing by native EWS folder id.
     pub(crate) async fn public_folder_routing(
         &self,
         folder: &bifrost_types::FolderId,
@@ -119,12 +116,7 @@ impl PublicFolders {
         }
     }
 
-    /// Whether `folder` is a public folder this account has discovered: in
-    /// the routing map (pinned for sync) or in the projection metadata
-    /// (visible in the hierarchy). A public folder id is a bare EWS
-    /// `FolderId`, so `foreign::parse_folder` reads it as primary; only
-    /// discovery can tell the two apart. An undiscovered bare id cannot be
-    /// classified here and is left to the server to refuse.
+    /// Identify a legacy bare destination when discovery has evidence of it.
     pub(crate) async fn is_known_public_folder(&self, folder: &bifrost_types::FolderId) -> bool {
         let discovery = self.discovery.read().await;
         discovery.routing.contains_key(folder) || discovery.metadata.contains_key(folder)

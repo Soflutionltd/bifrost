@@ -75,7 +75,9 @@ async fn an_all_poll_only_request_is_still_refused_outright() {
         GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::GraphSubscriptions);
     let error = push_subscribe(
         account,
-        vec![CursorScope::Folder(FolderId("public".to_string()))],
+        vec![CursorScope::Folder(
+            crate::account::foreign::public_folder_id("public"),
+        )],
     )
     .await
     .expect_err("a request of only poll-only scopes is refused");
@@ -101,7 +103,7 @@ async fn a_poll_only_public_folder_does_not_sink_its_valid_siblings() {
         webhook_url: "https://example.test/webhook".to_string(),
         client_state: "secret".to_string(),
     });
-    let public = CursorScope::Folder(FolderId("public".to_string()));
+    let public = CursorScope::Folder(crate::account::foreign::public_folder_id("public"));
     let inbox = CursorScope::FolderType {
         folder: FolderId("inbox".to_string()),
         ty: ObjectType::Email,
@@ -129,7 +131,9 @@ async fn a_public_folder_scope_is_rejected_in_both_push_modes() {
         let account = GraphAccount::new_for_tests(GraphClient::new("token"), mode);
         let err = push_subscribe(
             account.clone(),
-            vec![CursorScope::Folder(FolderId("AAMkPF=".to_string()))],
+            vec![CursorScope::Folder(
+                crate::account::foreign::public_folder_id("AAMkPF="),
+            )],
         )
         .await
         .expect_err("public-folder push is unsupported");

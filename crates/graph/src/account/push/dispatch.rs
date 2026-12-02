@@ -35,7 +35,12 @@ pub(crate) async fn push_subscribe(
     let mut eligible = Vec::with_capacity(scopes.len());
     for (item, scope) in expected.iter().copied().zip(scopes) {
         let parsed = match crate::account::scope::GraphScope::parse(&scope) {
-            Ok(parsed) if !matches!(parsed, crate::account::scope::GraphScope::PublicFolder(_)) => {
+            Ok(parsed)
+                if !matches!(
+                    parsed,
+                    crate::account::scope::GraphScope::PublicFolder { .. }
+                ) =>
+            {
                 parsed
             }
             _ => {

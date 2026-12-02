@@ -256,18 +256,34 @@ async fn submit_batch_with_version(
         })]);
     }
 
+    // One destination proof per chunk, metered with the chunk it admits.
+    let (metered, tally) = account.metered();
+    let account = &metered;
     // Public item identities cannot go to REST, whose 404 would look like
     // subject absence. Only the unversioned flag/destroy doors admit them.
-    let destination_is_public = match kind {
+    // The destination is admitted once per chunk: a stream pulls targets
+    // incrementally, so one proof for the whole stream could grow stale.
+    let mut admitted_kind = None;
+    let destination_error = match kind {
         MutationKind::Move(destination) => match folder_destination(destination.clone()) {
-            Some(folder) => public_write_destination(account, &folder).await,
-            None => false,
+            Some(folder) => {
+                match admit_move_destination(account, &folder, operation_for_kind(kind)).await {
+                    Ok(concrete) => {
+                        admitted_kind = Some(MutationKind::Move(MembershipScope::Folder(concrete)));
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
+            }
+            None => None,
         },
-        _ => false,
+        _ => None,
     };
+    let kind = admitted_kind.as_ref().unwrap_or(kind);
     let (supported, refused): (Vec<ObjectId>, Vec<ObjectId>) =
         ids.iter().cloned().partition(|id| {
-            !destination_is_public && refuse_message_write(id, operation_for_kind(kind)).is_ok()
+            destination_error.is_none()
+                && refuse_message_write(id, operation_for_kind(kind)).is_ok()
         });
     let ids = supported.as_slice();
 
@@ -275,8 +291,6 @@ async fn submit_batch_with_version(
     // etag preflight had to re-read. `refresh_missing_etags` issues one
     // GET per id whose etag was not cached, so leaving it out would
     // under-report a cold chunk by most of its traffic.
-    let (metered, tally) = account.metered();
-    let account = &metered;
     let mut etags = expected.cloned().unwrap_or_default();
     {
         let mut cache = account.etag_index.write().await;
@@ -307,10 +321,12 @@ async fn submit_batch_with_version(
         } else {
             preflight_outcomes.push(ItemOutcome::Failed(BatchFailure::new(
                 id.clone(),
-                super::graph_error::unsupported_item_error(
-                    operation_for_kind(kind),
-                    ErrorScope::Message { id: id.0.into() },
-                ),
+                destination_error.clone().unwrap_or_else(|| {
+                    super::graph_error::unsupported_item_error(
+                        operation_for_kind(kind),
+                        ErrorScope::Message { id: id.0.into() },
+                    )
+                }),
             )));
         }
     }
@@ -746,11 +762,107 @@ fn request_for_mutation(
     plan_message_write(account, id, effect, etags.get(&id.0))
 }
 
-pub(crate) async fn public_write_destination(
+/// Admit a caller-supplied move destination and return the concrete,
+/// owner-qualified folder id the move names on the wire.
+///
+/// A bare `FolderId` cannot say whether it is a primary Graph folder or a
+/// legacy (pre-tagging) public EWS folder id, and a queued move may still
+/// carry the latter. Discovery cannot prove a bare id is not public, so the
+/// proof runs the other way: the destination must resolve as a mail folder on
+/// its owning mailbox through Graph, which has no public-folder surface. An
+/// unresolvable destination fails every target before any move is sent. An
+/// Outlook user expects a move to an unavailable folder to fail and leave the
+/// message where it is, never to see it reported as vanished because Graph
+/// answered the move with an item-not-found. Sending the returned id rather
+/// than the caller's spelling makes the move target the folder just observed,
+/// well-known names included.
+pub(crate) async fn admit_move_destination(
     account: &GraphAccount,
     folder: &bifrost_types::FolderId,
-) -> bool {
-    account.public_folders.is_known_public_folder(folder).await
+    operation: AccountOperation,
+) -> Result<bifrost_types::FolderId, bifrost_types::AccountError> {
+    if let Some(error) = public_move_refusal(account, folder, operation).await {
+        return Err(error);
+    }
+    // A read preflight under a mutating operation: safe to repeat, and no
+    // move was dispatched whatever happened to it.
+    let context = GraphErrorContext::graph(operation)
+        .with_scope(ErrorScope::Mailbox {
+            id: folder.0.clone().into(),
+        })
+        .idempotent();
+    let parsed = super::foreign::parse_folder(folder);
+    let owner = parsed.foreign().map(|f| f.mailbox.as_str());
+    let client = account
+        .mailboxes
+        .client_for_owner(owner)
+        .map_err(|error| into_account_error(error, context.clone()))?;
+    let path = format!(
+        "{}/mailFolders/{}?$select=id",
+        client.api_path_prefix(),
+        bifrost_net::url::encode_path_component(parsed.native_id()),
+    );
+    let value: Value = client
+        .get_json(Resource::Outlook, &path)
+        .await
+        .map_err(|error| into_account_error(error, context.clone()))?;
+    let native = value
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && !id.contains(['\u{1e}', '\u{1f}']))
+        .ok_or_else(|| {
+            into_account_error(
+                crate::error::GraphError::ContractViolation {
+                    message: "Graph move destination lookup returned no usable folder id".into(),
+                },
+                context,
+            )
+        })?;
+    Ok(bifrost_types::FolderId(super::foreign::qualify_with_owner(
+        owner, native,
+    )))
+}
+
+async fn public_move_refusal(
+    account: &GraphAccount,
+    folder: &bifrost_types::FolderId,
+    operation: AccountOperation,
+) -> Option<bifrost_types::AccountError> {
+    if super::foreign::public_folder_native(&folder.0).is_some() {
+        let scope = ErrorScope::Mailbox {
+            id: folder.0.clone().into(),
+        };
+        let Some(native) = super::foreign::valid_public_folder_native(&folder.0) else {
+            return Some(super::graph_error::invalid_item_error(
+                operation,
+                scope,
+                "invalid public folder id",
+            ));
+        };
+        if account
+            .public_folders
+            .public_folder_routing(&bifrost_types::FolderId(native.into()))
+            .await
+            .is_none()
+        {
+            // An Outlook user expects an unavailable destination to fail the move
+            // without sending the message to a different mailbox. A browse
+            // cannot establish destination absence for a public folder.
+            return Some(super::graph_error::stale_local_state_error(
+                operation,
+                scope,
+                "public move destination has no EWS routing entry",
+            ));
+        }
+        return Some(super::graph_error::unsupported_item_error(operation, scope));
+    }
+
+    // Preserve the refusal for legacy public destination ids we can identify.
+    account
+        .public_folders
+        .is_known_public_folder(folder)
+        .await
+        .then(|| super::graph_error::unsupported_account_error(operation))
 }
 
 /// Admission is shared by both write doors before any preflight request.
@@ -819,6 +931,10 @@ pub(crate) enum MessageWrite {
 
 pub(crate) fn same_mailbox_destination(id: &ObjectId, folder: &bifrost_types::FolderId) -> bool {
     let source = super::foreign::parse_message_id(id);
+    if source.public_folder().is_some() || super::foreign::public_folder_native(&folder.0).is_some()
+    {
+        return false;
+    }
     let destination = super::foreign::parse_folder(folder);
     super::foreign::same_owner(
         destination.foreign().map(|f| f.mailbox.as_str()),
@@ -1305,6 +1421,111 @@ mod tests {
         assert_eq!(
             failure.error.kind(),
             &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::BulkMove)
+        );
+        assert!(account.mailboxes.primary().take_rest_requests().is_empty());
+    }
+
+    /// A legacy bare public destination that discovery never saw must not
+    /// reach the REST move, whose item-not-found would report the message
+    /// vanished. Graph cannot resolve it as a mailbox folder, so the move
+    /// fails unsent and only the destination proof touches the wire.
+    #[tokio::test]
+    async fn unresolvable_bare_move_destination_fails_before_the_move() {
+        let account = shared_account();
+        account
+            .mailboxes
+            .primary()
+            .script_rest([crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::NOT_FOUND,
+                json!({"error": {"code": "ErrorItemNotFound", "message": "gone"}}),
+            )]);
+        let events = bulk_move_stream(
+            account.clone(),
+            Box::pin(futures::stream::iter([ObjectId("m1".into())])),
+            MembershipScope::Folder(FolderId("AQEuLegacyPF=".to_string())),
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        let [ItemOutcome::Failed(failure)] = batch.items.as_slice() else {
+            panic!("{batch:?}");
+        };
+        assert_eq!(
+            failure.error.scope(),
+            Some(&ErrorScope::Mailbox {
+                id: "AQEuLegacyPF=".to_string().into()
+            })
+        );
+        let requests = account.mailboxes.primary().take_rest_requests();
+        let [probe] = requests.as_slice() else {
+            panic!("{requests:?}");
+        };
+        assert!(probe.url.contains("/mailFolders/"), "{}", probe.url);
+    }
+
+    /// The move names the folder the proof observed, not the caller spelling.
+    #[tokio::test]
+    async fn admitted_move_sends_the_resolved_destination_id() {
+        let account = shared_account();
+        account.mailboxes.primary().script_rest([
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"id": "AAMkArchive"}),
+            ),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"id": "m1", "@odata.etag": "v1"}),
+            ),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"responses": [{"id": "0", "status": 201, "body": {"id": "m2"}}]}),
+            ),
+        ]);
+        let events = bulk_move_stream(
+            account.clone(),
+            Box::pin(futures::stream::iter([ObjectId("m1".into())])),
+            MembershipScope::Folder(FolderId("archive".to_string())),
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let requests = account.mailboxes.primary().take_rest_requests();
+        let batch = requests.last().unwrap_or_else(|| panic!("{events:?}"));
+        let body = batch.body.as_ref().expect("batch body");
+        assert_eq!(
+            body["requests"][0]["body"]["destinationId"], "AAMkArchive",
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tagged_move_destination_without_routing_fails_before_rest() {
+        let account = shared_account();
+        account.mailboxes.primary().script_rest([]);
+        let folder = super::super::foreign::public_folder_id("AAMkPF=");
+        let events = bulk_move_stream(
+            account.clone(),
+            Box::pin(futures::stream::iter([ObjectId("m1".into())])),
+            MembershipScope::Folder(folder.clone()),
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        let [ItemOutcome::Failed(failure)] = batch.items.as_slice() else {
+            panic!("{batch:?}");
+        };
+        assert_eq!(
+            failure.error.kind(),
+            &bifrost_types::AccountErrorKind::ConcurrencyConflict
+        );
+        assert_eq!(
+            failure.error.scope(),
+            Some(&ErrorScope::Mailbox {
+                id: folder.0.into()
+            })
         );
         assert!(account.mailboxes.primary().take_rest_requests().is_empty());
     }
@@ -2917,12 +3138,13 @@ mod tests {
                 .await
                 .insert(id.0.clone(), GraphETag::from_odata_annotation("etag"));
         }
-        account
-            .mailboxes
-            .primary()
-            .script_rest([crate::client::ScriptedRestResponse::empty(
-                reqwest::StatusCode::BAD_REQUEST,
-            )]);
+        account.mailboxes.primary().script_rest([
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"id": "archive"}),
+            ),
+            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::BAD_REQUEST),
+        ]);
         let events = submit_batch(
             &account,
             &[foreign.clone(), local.clone()],
@@ -2943,8 +3165,9 @@ mod tests {
                 .all(|item| matches!(item, ItemOutcome::Failed(_)))
         );
         let requests = account.mailboxes.primary().take_rest_requests();
-        assert_eq!(requests.len(), 1);
-        let submitted = requests[0].body.as_ref().unwrap()["requests"]
+        // The destination proof, then the batch.
+        assert_eq!(requests.len(), 2);
+        let submitted = requests[1].body.as_ref().unwrap()["requests"]
             .as_array()
             .unwrap();
         assert_eq!(submitted.len(), 1);

@@ -37,22 +37,29 @@ pub(crate) async fn add_to_container(
     target: MutationTarget,
     container: ContainerId,
 ) -> Result<(), AccountError> {
-    // Refused before thread expansion, which is itself a Graph REST read.
-    if crate::account::mutate::public_write_destination(
-        &account,
-        &bifrost_types::FolderId(container.0.clone()),
-    )
-    .await
-    {
-        return Err(crate::account::graph_error::unsupported_account_error(
+    // Admitted before thread expansion, which is itself a Graph REST read, so
+    // an empty expansion cannot turn an unresolvable destination into Ok.
+    let destination = bifrost_types::FolderId(container.0);
+    // A message target is refused from its identity alone, before even the
+    // destination proof reaches the wire.
+    if let MutationTarget::Message(id) = &target {
+        refuse_cross_mailbox(
+            std::slice::from_ref(id),
+            &destination,
             AccountOperation::AddToContainer,
-        ));
+        )?;
     }
+    let destination = crate::account::mutate::admit_move_destination(
+        &account,
+        &destination,
+        AccountOperation::AddToContainer,
+    )
+    .await?;
     let ids = resolve_target_ids(&account, target, AccountOperation::AddToContainer).await?;
-    move_messages(
+    move_admitted(
         &account,
         &ids,
-        &container.0,
+        destination,
         AccountOperation::AddToContainer,
     )
     .await
@@ -537,33 +544,23 @@ pub(super) async fn patch_messages(
     )
 }
 
-pub(super) async fn move_messages(
-    account: &GraphAccount,
+/// Refuse from routing identities before an etag GET can contact the wrong
+/// mailbox. Both write doors use the planner's owner rule. A public-tagged
+/// destination is left to `admit_move_destination`, whose refusal is the
+/// truthful one.
+fn refuse_cross_mailbox(
     ids: &[ObjectId],
-    destination: &str,
+    dest_folder: &bifrost_types::FolderId,
     operation: AccountOperation,
 ) -> Result<(), AccountError> {
-    // The destination may itself be foreign-encoded (a shared-mailbox
-    // folder); the `move` body's `destinationId` must carry the native
-    // folder id, never a `\u{1f}`-bearing one. Decode once up front.
-    let dest_folder = bifrost_types::FolderId(destination.to_string());
-    // A discovered public folder is a bare EWS `FolderId`, which
-    // `parse_folder` reads as primary; Graph REST cannot move into it.
-    // Keep admission here too: this door is also called without thread
-    // expansion. The earlier check protects expansion reads, this one protects
-    // direct move callers; neither can replace the other.
-    if crate::account::mutate::public_write_destination(account, &dest_folder).await {
-        return Err(crate::account::graph_error::unsupported_account_error(
-            operation,
-        ));
-    }
     for id in ids {
         refuse_public_write(id, operation)?;
     }
-    // Refuse from routing identities before an etag GET can contact the
-    // wrong mailbox. Both write doors use the planner's owner rule.
+    if crate::account::foreign::public_folder_native(&dest_folder.0).is_some() {
+        return Ok(());
+    }
     for id in ids {
-        if !crate::account::mutate::same_mailbox_destination(id, &dest_folder) {
+        if !crate::account::mutate::same_mailbox_destination(id, dest_folder) {
             return Err(crate::account::graph_error::invalid_item_error(
                 operation,
                 ErrorScope::Message { id: id.clone() },
@@ -571,6 +568,17 @@ pub(super) async fn move_messages(
             ));
         }
     }
+    Ok(())
+}
+
+/// Move to a destination already resolved by `admit_move_destination`.
+pub(super) async fn move_admitted(
+    account: &GraphAccount,
+    ids: &[ObjectId],
+    dest_folder: bifrost_types::FolderId,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    refuse_cross_mailbox(ids, &dest_folder, operation)?;
     let mut requests = Vec::new();
     let mut targets = Vec::new();
     // Keep each routing id beside its observation when vanished subjects are
@@ -945,10 +953,10 @@ mod tests {
         );
         let destination = crate::account::foreign::encode_foreign("shared@contoso.com", "archive");
 
-        let error = move_messages(
+        let error = move_admitted(
             &account,
             &[ObjectId("AAMkprimary".to_string())],
-            &destination.0,
+            destination,
             AccountOperation::AddToContainer,
         )
         .await
@@ -1056,7 +1064,13 @@ mod replay_tests {
                     &[],
                 );
                 let result = if moving {
-                    move_messages(&account, &ids, "archive", AccountOperation::AddToContainer).await
+                    move_admitted(
+                        &account,
+                        &ids,
+                        bifrost_types::FolderId("archive".into()),
+                        AccountOperation::AddToContainer,
+                    )
+                    .await
                 } else {
                     patch_messages(
                         &account,

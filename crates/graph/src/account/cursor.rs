@@ -492,10 +492,9 @@ pub(crate) fn scope_for_kind(kind: &GraphCursorKind) -> CursorScope {
             folder: FolderId(folder_id.clone()),
             ty: ObjectType::Contact,
         },
-        // A public folder surfaces as a bare `CursorScope::Folder`
-        // carrying the native EWS folder id; all routing rides in the
-        // cursor payload, not the scope.
-        GraphCursorKind::PublicFolder(pf) => CursorScope::Folder(FolderId(pf.folder_id.clone())),
+        GraphCursorKind::PublicFolder(pf) => {
+            CursorScope::Folder(super::foreign::public_folder_id(&pf.folder_id))
+        }
     }
 }
 
@@ -777,7 +776,7 @@ mod tests {
     #[test]
     fn public_folder_cursor_round_trips() {
         let pf = public_folder_cursor();
-        let scope = CursorScope::Folder(FolderId(pf.folder_id.clone()));
+        let scope = CursorScope::Folder(super::super::foreign::public_folder_id(&pf.folder_id));
         let payload = GraphCursorPayload::public_folder(pf.clone());
 
         let cursor = encode_cursor(scope.clone(), payload).expect("encode");
@@ -793,7 +792,7 @@ mod tests {
             GraphCursorKind::PublicFolder(got) => assert_eq!(*got, pf),
             other => panic!("expected PublicFolder kind, got {other:?}"),
         }
-        // `scope_for_kind` round-trips the native folder id.
+        // `scope_for_kind` round-trips the tagged folder scope.
         let kind = GraphCursorKind::PublicFolder(Box::new(pf.clone()));
         assert_eq!(scope_for_kind(&kind), scope);
     }

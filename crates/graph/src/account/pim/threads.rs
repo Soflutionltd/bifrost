@@ -196,7 +196,15 @@ pub(crate) async fn delete_thread(
             .into_iter()
             .map(|member| member.routing_id)
             .collect::<Vec<_>>();
-        move_messages(&account, &ids, &trash.0, AccountOperation::BulkMove).await
+        // Trash was resolved on the owning mailbox, not supplied by a caller,
+        // so it needs no destination admission.
+        move_admitted(
+            &account,
+            &ids,
+            bifrost_types::FolderId(trash.0),
+            AccountOperation::BulkMove,
+        )
+        .await
     }
 }
 

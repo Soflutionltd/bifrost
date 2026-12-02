@@ -19,7 +19,7 @@ use bifrost_types::CursorScope;
 use bifrost_types::{FolderId, MembershipScope, ObjectId, PrincipalId, ThreadId};
 
 /// Reserved separator. A `FolderId` of the form `"<mailbox>\u{1f}<folder>"`
-/// is a foreign-mailbox folder; a plain id is the primary mailbox.
+/// is a foreign-mailbox folder; a plain REST id is the primary mailbox.
 /// `\u{1f}` (US, unit separator) cannot appear in a Graph folder id, an
 /// SMTP address, or a user id, so it is unambiguous as a delimiter.
 const FOREIGN_SEP: char = '\u{1f}';
@@ -33,6 +33,8 @@ const FOREIGN_SEP: char = '\u{1f}';
 /// record separator) cannot appear in an EWS folder or item id, so the two
 /// forms are mutually unambiguous.
 const PUBLIC_SEP: char = '\u{1e}';
+
+const PUBLIC_FOLDER_TAG: &str = "public-folder\u{1e}";
 
 /// The outer API type supplies the namespace: a bare thread and a bare
 /// message have identical bytes, so a context-free parser cannot distinguish
@@ -152,7 +154,7 @@ pub(crate) fn encode_foreign(mailbox: &str, folder: &str) -> FolderId {
 
 /// Parse a `FolderId` back into a `ParsedFolder`. Splits on the first
 /// `FOREIGN_SEP`; a folder id with no separator is a primary-mailbox
-/// folder.
+/// folder. Callers admit the REST namespace before calling this codec.
 pub(crate) fn parse_folder(folder: &FolderId) -> ParsedFolder {
     let (owner, native) = GraphId::parse_owned(&folder.0).owner_native();
     match owner {
@@ -365,6 +367,21 @@ pub(crate) fn parse_message_id(id: &ObjectId) -> ParsedMessageId {
         },
         None => ParsedMessageId::Primary(native.to_string()),
     }
+}
+
+/// Encode a native EWS folder at the Account boundary. Item ids retain the
+/// native folder component so stored message and attachment ids stay readable.
+pub(crate) fn public_folder_id(native: &str) -> FolderId {
+    FolderId(format!("{PUBLIC_FOLDER_TAG}{native}"))
+}
+
+pub(crate) fn public_folder_native(id: &str) -> Option<&str> {
+    id.strip_prefix(PUBLIC_FOLDER_TAG)
+}
+
+pub(crate) fn valid_public_folder_native(id: &str) -> Option<&str> {
+    public_folder_native(id)
+        .filter(|native| !native.is_empty() && !native.contains([PUBLIC_SEP, FOREIGN_SEP]))
 }
 
 /// Typed public contact collections and items carry a namespace tag even

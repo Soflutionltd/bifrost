@@ -73,15 +73,14 @@ arrived with cursor envelope v2, which forces a reseed.
 ## Sync scope admission
 
 `account/scope.rs` owns `GraphScope`: mail with a parsed primary/shared
-mailbox route, primary events, primary contacts, and a public-folder candidate.
+mailbox route, primary events, primary contacts, and a tagged public folder.
 The Account inventory and changes doors parse each incoming `CursorScope` once;
 inventory resume retains the parsed scope from cursor classification, and push
 parses once per submitted scope before dispatching either transport arm. Walks
 retain that interpretation for client selection, delta paths, cursor kinds,
 object and thread ids, memberships, page preferences and mail etag caching.
 `CalendarEvent` identifies calendar collections, and the scope remains on
-outcomes and checkpoints. Existing cursor envelope v6
-and durable id spellings are unchanged.
+outcomes and checkpoints. The cursor envelope remains v6.
 
 Primary mail, calendars and contacts support REST sync and both push arms.
 Shared mail supports REST sync and webhook push, preserving the configured
@@ -95,13 +94,12 @@ notification to cover a collection the same account can actually read, with
 no false coverage or reads sent to a different mailbox. Unsupported object
 types are refused before either push transport, including EWS.
 
-A bare folder is only a public-folder candidate. Establishment and inventory
-still require an entry in the account's routing map; a bare non-public folder
-remains unsupported. Public folders are poll-only and have no REST delta or
-push resource. A resumed public-folder changes cursor retains its embedded
-routing and must match the parsed scope's folder; it does not depend on a
-fresh discovery cache. The scope type does not turn every bare folder into a
-readable public folder.
+Public folder scopes use `CursorScope::Folder` with a tagged id.
+Establishment and inventory require routing for the decoded native id.
+Public folders are poll-only. A resumed changes cursor retains its embedded
+routing, and its native folder must match the tagged scope. Consumers must
+retire persisted bare public scope keys and re-establish the tagged scopes
+through discovery. Bare public cursors cannot resume under the old scope.
 
 ## Module layout
 
@@ -841,7 +839,8 @@ preserved rather than inventing Unicode equivalences for provider identifiers.
 `with_public_folders(scope)` opts in to
 public-folder discovery (default off) and says which folders may SYNC:
 `PublicFolderScope::hierarchy_only()` projects the hierarchy and syncs
-nothing, `PublicFolderScope::pinned(ids)` syncs exactly those folders. The
+nothing, `PublicFolderScope::pinned(ids)` syncs exactly those folders. Pins accept
+tagged public folder IDs and legacy native EWS IDs. The
 argument is required, not defaulted - an org can carry thousands of public
 folders holding millions of items, so "sync everything discovered" is a
 defect, not a convenience.
@@ -1347,7 +1346,7 @@ scope as a schema reset would.
 `cursor.scope`; readable scope mismatches terminate with `SyncState(CursorInvalid)`
 and restart only that scope through the shared `CursorDecodeFault` policy.
 `establish_initial_cursor` accepts delta-eligible `FolderType` scopes (email,
-event/calendar event, contact) plus any `CursorScope::Folder` in the
+event/calendar event, contact) plus a tagged `CursorScope::Folder` with an entry in the
 public-folder routing map; both mint the first cursor through inventory. A delta
 `describe_cursor` is cheap/`ServerCursor`/fresh; a public-folder cursor is
 cheap/`Poll`/fresh; invalid cursors reseed through inventory.
@@ -1395,9 +1394,8 @@ incremental poll: it surfaces only on the next complete scan, up to
 `FULL_SCAN_INTERVAL_SECS` late, and not at all while the folder is in the
 over-cap degraded mode (which empties both observation baselines along with `live_ids`).
 That is a limit of the poll model - closing it needs a different watermark
-field (`LastModifiedTime`) or a different model - not a regression. Dispatch: routing-map membership for `Folder` scopes
-(establish/inventory), cursor kind for changes; a bare non-public `Folder`
-keeps its reject-on-delta behavior. A `Folder` scope is refused
+field (`LastModifiedTime`) or a different model - not a regression. Dispatch uses the tagged scope at establishment and inventory and checks
+payload agreement for changes. A `Folder` scope is refused
 per scope as `Unsupported(PushSubscribe)` in `push_subscribe`'s failed lane
 (poll-only v1); its subscribable siblings still get a handle. Lost rights
 surface as EWS `ErrorAccessDenied` and quarantine just that scope via
@@ -1439,9 +1437,8 @@ Supported scopes:
   `parentFolderId` is its real id, never the synthetic one
   (`CONTACT_SYNC_SELECT`, the identity projection; typed contact reads use
   their own detail projection in `account/contacts.rs`).
-- `Folder(folder)` in the public-folder routing map -> the
-  `public_folder.rs` poll strategy (see "Public-folder cursor"); a
-  `Folder` absent from the map stays `Unsupported`.
+- A tagged `Folder(folder)` with discovered routing uses the
+  `public_folder.rs` poll strategy (see "Public-folder cursor").
 - Any other scope / type makes `initial_delta_url` return an error that
   `inventory_stream` projects into `Terminated(Unsupported(_))`;
   `establish_initial_cursor` gates scopes before that point.
@@ -2340,12 +2337,29 @@ evidence for target read-back. Missing source routing fails locally. In
 particular the synthetic, unsent message `NotFound` after discovery cannot
 establish that an uncertain destroy landed.
 
-Moves and typed PIM mail writes still refuse public items. A move to a
-discovered public destination refuses every source before REST, including
-`add_to_container` before thread expansion. A bare undiscovered destination
-cannot be classified from the routing map or projection metadata. Public
-`ContainerRights` continue to project EWS `EffectiveRights` for the
-principal.
+Moves and typed PIM mail writes still refuse public items. Bulk and typed
+moves reject tagged public destinations before any REST request, including
+`add_to_container` before thread expansion. A tagged destination without
+routing fails locally with an unsent routing conflict. A browse cannot prove
+the destination is absent, and Outlook users expect the source to stay in
+place while the destination is unavailable. A known bare public destination
+retains its legacy refusal. Every other destination must prove itself a REST
+folder before any move is sent: `admit_move_destination` GETs
+`mailFolders/{native}?$select=id` on the destination's owning mailbox, once
+per bulk chunk and once per typed call (before thread expansion), and the
+move names the concrete id that lookup returned, so well-known names resolve
+to the folder observed. A bare id cannot say whether it is a primary folder or
+a legacy pre-tagging public EWS folder held by a queued move, and discovery
+cannot prove it is not public; Graph has no public-folder surface, so a
+legacy public id fails this lookup. That failure (or any other) fails every
+target before the move is dispatched, with the destination as error scope and
+the lookup marked repeatable, never `Skipped`: an Outlook user moving to an
+unavailable folder expects the move to fail and the message to stay put, not
+to see it reported vanished because the move's item-not-found was read as
+subject absence. A cross-mailbox message target is still refused from its
+identity before the lookup. `delete_thread` moves to the server-resolved
+Trash and skips the lookup.
+Public `ContainerRights` continue to project EWS `EffectiveRights`.
 `bulk_move` requires `MembershipScope::Folder` (else fatal pre-request).
 No idempotency key reaches the account or the wire (`MutationReplaySafety::None`).
 
@@ -2666,8 +2680,9 @@ appends two namespaced legs:
 The skips ride out on `ContainerList::skipped_scopes` (and are also
 warn-logged), so a consumer can tell a degraded share from a deleted one.
 
-Create/rename/move/delete call `mailFolders`; root moves target
-`msgfolderroot`.
+Create/rename/move/delete call `mailFolders` for REST folders. Root moves
+target `msgfolderroot`. Tagged public containers and parents are refused
+locally by these operations.
 
 Settings are narrow: `identities_list` returns the primary `me` profile as
 the default identity (`identity_update` unsupported); vacation get/set maps
@@ -2716,8 +2731,9 @@ Unknown items use a class-neutral GetItem request; the folder class never
 substitutes for the item's domain. Public-folder hydration issues one GetItem
 per id because routing headers can differ by folder.
 
-`move_thread` calls Graph move directly (the destination is the container id
-the consumer already holds, which is owner-qualified for a shared folder).
+`move_thread` goes through `add_to_container` (the destination is the
+container id the consumer already holds, which is owner-qualified for a
+shared folder) and so through destination admission.
 `delete_thread` resolves and caches Trash via `deletedItems` IN THE THREAD'S
 OWN MAILBOX, and fails rather than guessing when that lookup does not resolve.
 If the caller says the thread is already in Trash, only members whose
@@ -3446,16 +3462,17 @@ collection routing key, rather than a mailbox owner. `Container` ownership
 fields describe the discovered namespace for consumers; its encoded identity
 still makes later id-only operations self-routing without discovery state.
 
-Existing persisted spellings remain unchanged: US separates an owner from a
-native id, RS separates public identity components, and `::` separates a
-calendar from an event. Owner spelling and first-split decoding remain stable;
+US separates an owner from a native id, RS separates public identity
+components, and `::` separates a calendar from an event. Public container IDs,
+parent links, folder memberships and scope keys use
+`public-folder\u{1e}<native EWS folder id>`. The container provenance and
+the EWS route, poll payload and wire requests carry the native folder id.
+Public mail item IDs retain `<native EWS folder id>\u{1e}<item id>`, so
+persisted messages and attachment locators still route over EWS. Owner spelling and first-split decoding remain stable;
 empty/stale owner tags must fail routing rather than become primary reads.
 Public contact/event parsing already rejects missing or extra components;
 calendar-event parsing now rejects an empty calendar or event. Public mail
-retains its existing first-split precedence over owner qualification. A universal
-new spelling would change durable identity without improving routing; an
-enterprise Outlook user expects previously stored objects and scheduled sends
-to remain reachable. Sync event ids already use the calendar encoder, and
+retains its existing first-split precedence over owner qualification. Previously stored objects and scheduled sends retain their existing spellings. Sync event ids already use the calendar encoder, and
 Trash recognition already parses the native folder and compares its owner.
 
 Inventory cursor classification uses the Account default predicate, which
@@ -3518,8 +3535,8 @@ reconstructs a mailbox budget string.
 bulk mutation and typed PIM PATCH/move writes. It constructs owner-routed
 message URLs, native move destinations and observed If-Match headers.
 `same_mailbox_destination` owns the cross-mailbox rule; `refuse_message_write`
-and `public_write_destination` own the REST-side public item/destination
-refusal. Unversioned bulk flags and destroy take the EWS arm before REST
+owns the REST-side public item refusal, and `admit_move_destination` owns
+destination admission: the public refusal, then the REST folder proof. Unversioned bulk flags and destroy take the EWS arm before REST
 preflight. Destination admission remains before
 thread expansion and at the direct move door: either entry point must refuse
 without contacting a public folder through REST.

@@ -112,6 +112,7 @@ use super::cursor::{
     FULL_SCAN_INTERVAL_SECS, GraphCursorPayload, PUBLIC_FOLDER_LIVE_IDS_CAP, PublicFolderCursor,
     PublicFolderRouting, cap_live_ids, decode_cursor, encode_cursor,
 };
+use super::foreign::public_folder_id;
 use super::graph_error::{
     GraphErrorContext, cursor_error_to_account_error, ews_shared_scope_error,
 };
@@ -146,8 +147,8 @@ pub enum PublicFolderScope {
     /// Browse and project the hierarchy, sync nothing. The consumer sees
     /// every readable public folder and can pin one later.
     HierarchyOnly,
-    /// Sync exactly these folders (by native EWS folder id). A folder not
-    /// in the list is still discovered and projected, but never synced.
+    /// Sync exactly these folders, named by tagged public folder id or native
+    /// EWS id. Other folders are discovered and projected without syncing.
     Pinned(Vec<bifrost_types::FolderId>),
 }
 
@@ -170,7 +171,10 @@ impl PublicFolderScope {
     fn syncs(&self, folder: &FolderId) -> bool {
         match self {
             Self::HierarchyOnly => false,
-            Self::Pinned(pinned) => pinned.contains(folder),
+            Self::Pinned(pinned) => pinned.iter().any(|id| {
+                // A pin is explicitly public, so old native pins can migrate safely.
+                super::foreign::public_folder_native(&id.0).unwrap_or(&id.0) == folder.0
+            }),
         }
     }
 }
@@ -581,7 +585,7 @@ pub(crate) fn item_to_inventory_entry(
     InventoryEntry {
         id: super::foreign::encode_public_item_id(folder, &item.item_id),
         memberships: vec![
-            MembershipScope::Folder(folder.clone()),
+            MembershipScope::Folder(public_folder_id(&folder.0)),
             MembershipScope::Owner(PrincipalId(content_mailbox.to_string())),
         ],
         blob_id: None,
@@ -706,7 +710,7 @@ fn emit_item_added(changes: &mut Vec<Change>, item_id: &str, folder: &FolderId) 
     }));
     changes.push(Change::ScopeChange(ScopeChange {
         id,
-        membership: MembershipScope::Folder(folder.clone()),
+        membership: MembershipScope::Folder(public_folder_id(&folder.0)),
         kind: ScopeChangeKind::Added,
     }));
 }
@@ -1069,7 +1073,7 @@ async fn seed_and_scope(
     (folder.folder_class.as_deref().is_some_and(|class| {
         crate::ews::EwsItemKind::from_folder_class(class) == crate::ews::EwsItemKind::Mail
     }) && scope_policy.syncs(&folder_id))
-    .then_some(CursorScope::Folder(folder_id))
+    .then(|| CursorScope::Folder(public_folder_id(&folder_id.0)))
 }
 
 /// Resolve a single public folder's content-mailbox routing: fetch its
@@ -1119,7 +1123,7 @@ fn public_folder_inventory_stream(
     account: GraphAccount,
     scope: CursorScope,
 ) -> AccountStream<bifrost_types::InventoryEvent> {
-    let super::scope::GraphScope::PublicFolder(folder) =
+    let super::scope::GraphScope::PublicFolder { native: folder, .. } =
         super::scope::GraphScope::parse(&scope).expect("public scope")
     else {
         panic!("public scope")
@@ -1514,8 +1518,8 @@ pub(crate) fn public_folder_changes_stream(
         // Guard that the cursor's scope names the folder the payload polls,
         // mirroring the delta `changes_stream` (changes.rs). Without it a
         // mismatched cursor would poll the payload's folder while
-        // checkpointing under the request's scope. The parsed public-folder
-        // candidate must name the same folder as the persisted poll route.
+        // checkpointing under the request's scope. The tagged public scope
+        // must name the same folder as the persisted poll route.
         if !parsed.is_ok_and(|parsed| parsed.matches_payload(&payload)) {
             let ctx = GraphErrorContext::graph(AccountOperation::SyncChanges)
                 .with_scope(ErrorScope::Cursor(scope.clone()));
@@ -1651,7 +1655,7 @@ mod tests {
     #[test]
     fn public_folder_change_memberships_are_covered_by_the_poll_cursor() {
         let folder = FolderId("AAMkPF=".to_string());
-        let scope = CursorScope::Folder(folder.clone());
+        let scope = CursorScope::Folder(public_folder_id(&folder.0));
         let unrelated = CursorScope::Folder(FolderId("other".to_string()));
         let rows = walk(vec![item("arrival", None, false)], &[], true);
         let empty = walk(Vec::new(), &[], true);
@@ -1670,7 +1674,10 @@ mod tests {
                 if let Change::ScopeChange(change) = change {
                     assert!(scope.covers(&change.membership));
                     assert!(!unrelated.covers(&change.membership));
-                    assert_eq!(change.membership, MembershipScope::Folder(folder.clone()));
+                    assert_eq!(
+                        change.membership,
+                        MembershipScope::Folder(public_folder_id(&folder.0))
+                    );
                     assert_eq!(change.id, emitted_id("arrival"));
                     assert_eq!(change.kind, ScopeChangeKind::Added);
                     memberships += 1;
@@ -1709,7 +1716,10 @@ mod tests {
             .public_folders
             .record_public_item_classes(&folder, &[cached])
             .await;
-        let mut stream = public_folder_inventory_stream(account, CursorScope::Folder(folder));
+        let mut stream = public_folder_inventory_stream(
+            account,
+            CursorScope::Folder(public_folder_id(&folder.0)),
+        );
         assert!(matches!(
             stream.next().await,
             Some(bifrost_types::InventoryEvent::Warning(_))
@@ -3202,7 +3212,7 @@ mod tests {
             (PublicFolderScope::hierarchy_only(), Vec::new()),
             (
                 PublicFolderScope::pinned([FolderId("AAMkPF2=".to_string())]),
-                vec![CursorScope::Folder(FolderId("AAMkPF2=".to_string()))],
+                vec![CursorScope::Folder(public_folder_id("AAMkPF2="))],
             ),
         ] {
             let account =
@@ -3263,7 +3273,7 @@ mod tests {
         assert!(
             entry
                 .memberships
-                .contains(&MembershipScope::Folder(folder.clone()))
+                .contains(&MembershipScope::Folder(public_folder_id(&folder.0)))
         );
         assert!(
             entry

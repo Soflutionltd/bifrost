@@ -134,7 +134,7 @@ impl MailboxRouter {
         scope: &CursorScope,
     ) -> Option<bifrost_types::ThrottleBudget> {
         let parsed = scope::GraphScope::parse(scope).ok()?;
-        if matches!(parsed, scope::GraphScope::PublicFolder(_)) {
+        if matches!(parsed, scope::GraphScope::PublicFolder { .. }) {
             return None;
         }
         self.client_for_owner(parsed.owner())

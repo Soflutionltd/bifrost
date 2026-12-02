@@ -1131,11 +1131,9 @@ mod tests {
             match &hydrated.kind {
                 HydratedObjectKind::Metadata(entry) => {
                     assert_eq!(entry.id, id);
-                    assert!(
-                        entry
-                            .memberships
-                            .contains(&MembershipScope::Folder(folder.clone()))
-                    );
+                    assert!(entry.memberships.contains(&MembershipScope::Folder(
+                        super::super::foreign::public_folder_id(&folder.0)
+                    )));
                     assert!(entry.memberships.contains(&MembershipScope::Owner(
                         bifrost_types::PrincipalId("content@contoso.com".to_string())
                     )));

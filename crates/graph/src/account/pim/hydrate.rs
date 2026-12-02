@@ -171,7 +171,9 @@ pub(super) fn message_from_ews_item(
         reply_to: Vec::new(),
         subject: item.subject.clone(),
         date: item.received_at.as_deref().and_then(parse_graph_datetime),
-        memberships: vec![MembershipScope::Folder(folder.clone())],
+        memberships: vec![MembershipScope::Folder(
+            super::super::foreign::public_folder_id(&folder.0),
+        )],
         flags,
         // No importance field is requested, so every public item is Normal.
         importance: Importance::Normal,

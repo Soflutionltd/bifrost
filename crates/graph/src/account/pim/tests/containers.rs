@@ -239,7 +239,12 @@ async fn public_folders_project_with_content_class_and_rights() {
     assert!(calendar.owner.is_none());
     assert!(calendar.owner_local_id.is_none());
     assert_eq!(calendar.name, "Team Calendar");
-    assert_eq!(calendar.parent, Some(ContainerId("AAMkPF=".to_string())));
+    assert_eq!(
+        calendar.parent,
+        Some(ContainerId(
+            crate::account::foreign::public_folder_id("AAMkPF=").0
+        ))
+    );
     assert_eq!(
         calendar.content_class,
         Some(ContainerContentClass::Calendar)

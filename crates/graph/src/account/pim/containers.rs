@@ -150,7 +150,7 @@ pub(super) async fn public_folder_containers(account: &GraphAccount) -> Vec<Cont
                 .map(|meta| meta.display_name.clone())
                 .unwrap_or_else(|| native.clone());
             Container::new(
-                ContainerId(native.clone()),
+                ContainerId(crate::account::foreign::public_folder_id(&native).0),
                 ContainerKind::Folder,
                 // A public folder plays no ratatoskr mailbox role: it is not
                 // anyone's Inbox / Sent / Trash.
@@ -161,8 +161,9 @@ pub(super) async fn public_folder_containers(account: &GraphAccount) -> Vec<Cont
                     native: native.clone(),
                 },
                 name,
-                meta.and_then(|meta| meta.parent.clone())
-                    .map(|parent| ContainerId(parent.0)),
+                meta.and_then(|meta| meta.parent.clone()).map(|parent| {
+                    ContainerId(crate::account::foreign::public_folder_id(&parent.0).0)
+                }),
             )
             .with_namespace(ContainerNamespace::Public)
             // A public folder is owned by the organization, not by a
@@ -229,6 +230,10 @@ pub(super) fn rights_from_effective_rights(
     }
 }
 
+fn is_public_container(container: &ContainerId) -> bool {
+    crate::account::foreign::public_folder_native(&container.0).is_some()
+}
+
 pub(crate) async fn container_create(
     account: GraphAccount,
     kind: ContainerKind,
@@ -239,7 +244,7 @@ pub(crate) async fn container_create(
     // with the colorable (Gmail) path and ignored.
     _style: Option<bifrost_types::ContainerStyle>,
 ) -> Result<bifrost_types::Created<ContainerId>, AccountError> {
-    if kind != ContainerKind::Folder {
+    if kind != ContainerKind::Folder || parent.as_ref().is_some_and(is_public_container) {
         return Err(unsupported_account_error(AccountOperation::ContainerCreate));
     }
     let prefix = account.mailboxes.primary().api_path_prefix();
@@ -281,6 +286,9 @@ pub(crate) async fn container_rename(
     // Graph has no mail-folder recolor; accepted for trait parity and ignored.
     _style: Option<bifrost_types::ContainerStyle>,
 ) -> Result<(), AccountError> {
+    if is_public_container(&container) {
+        return Err(unsupported_account_error(AccountOperation::ContainerRename));
+    }
     let path = format!(
         "{}/mailFolders/{}",
         account.mailboxes.primary().api_path_prefix(),
@@ -309,6 +317,9 @@ pub(crate) async fn container_move(
     container: ContainerId,
     new_parent: Option<ContainerId>,
 ) -> Result<(), AccountError> {
+    if is_public_container(&container) || new_parent.as_ref().is_some_and(is_public_container) {
+        return Err(unsupported_account_error(AccountOperation::ContainerMove));
+    }
     let destination_id = new_parent.map_or_else(|| MSG_FOLDER_ROOT.to_string(), |id| id.0);
     let path = format!(
         "{}/mailFolders/{}/move",
@@ -335,6 +346,9 @@ pub(crate) async fn container_delete(
     account: GraphAccount,
     container: ContainerId,
 ) -> Result<(), AccountError> {
+    if is_public_container(&container) {
+        return Err(unsupported_account_error(AccountOperation::ContainerDelete));
+    }
     let path = format!(
         "{}/mailFolders/{}",
         account.mailboxes.primary().api_path_prefix(),
@@ -531,6 +545,9 @@ pub(super) fn container_is_trash(
     trash: &ContainerId,
     owner: Option<&str>,
 ) -> bool {
+    if is_public_container(current) {
+        return false;
+    }
     if current.0 == trash.0 {
         return true;
     }
