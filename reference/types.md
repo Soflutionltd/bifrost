@@ -736,9 +736,9 @@ refusals do not poison siblings, and a terminal error stops further admission.
 and event RSVP. `VersionedDoors` is a private-bit set built from named constants
 with `union`, queried with `contains` and `is_empty`. `VersionedDoors::NONE` is
 the sole no-door value; there is no separate concurrency `None` variant.
-`StateBased` remains pending the owner decision on legacy provider-observed
-guards and does not advertise caller-version doors. An advertised door may
-still refuse a compound form that cannot preserve one native atomic guard.
+Providers may apply their own guards independently of the advertised
+caller-version doors. An advertised door may still refuse a compound form
+that cannot preserve one native atomic guard.
 Unsupported version kinds are refused; a stale supported version is a
 `ConcurrencyConflict`. No supplied version is refreshed and retried silently.
 

@@ -599,7 +599,7 @@ capable foreign account (see `reference/jmap.md`). Scoped-out follow-up: `c3-2`
 
 ### Group D - transport quirks, mostly ALREADY absorbed
 
-Graph `$batch <= 20` -> `BatchingPolicy`; `If-Match` -> `MutationConcurrency::StateBased`;
+Graph `$batch <= 20` -> `BatchingPolicy`; `If-Match` -> the advertised caller-version doors;
 webhook/EWS-stream/Autodiscover -> `PushCapability`; 429/Retry-After -> `QuotaSignal`
 (`graph-N3` HTTP-date polish); per-client `Semaphore` -> `graph-S1` (delete if a
 per-account limiter lands in net/sync); blob range per-handle -> `BlobRangeSupport`.

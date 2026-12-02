@@ -1,7 +1,3 @@
-// WebSocket request/response correlation surface is protocol surface the sync
-// engine does not read.
-#![allow(dead_code)]
-
 use crate::core::id::{PushState, SessionState as SessionStateToken};
 
 use std::pin::Pin;
@@ -217,7 +213,9 @@ pub(crate) enum WebSocketMessage {
         /// what lets a reader match a response frame to the request
         /// `send_ws` put on the wire; without it, two in-flight requests
         /// are indistinguishable.
+        #[allow(dead_code)] // Raw response correlation for protocol readers.
         request_id: Option<String>,
+        #[allow(dead_code)] // The Account push reader consumes notifications only.
         response: Response,
     },
     PushNotification(PushObject),
@@ -384,6 +382,7 @@ pub(crate) struct PendingResponse {
 }
 
 impl PendingResponse {
+    #[allow(dead_code)] // Lets protocol callers inspect the registered request id.
     pub(crate) fn request_id(&self) -> &str {
         &self.id
     }

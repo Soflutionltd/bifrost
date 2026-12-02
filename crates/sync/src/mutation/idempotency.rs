@@ -17,9 +17,8 @@ use uuid::Uuid;
 
 /// Engine-local identity for a bulk mutation cohort, frozen across retries.
 ///
-/// Distinct from `bifrost_types::MutationConcurrency::StateBased`: that is
-/// optimistic concurrency enforced on the wire. This key only correlates the
-/// engine's attempts at one cohort; it neither deduplicates server writes nor
+/// This key correlates the engine's attempts at one cohort. It neither
+/// deduplicates server writes nor
 /// authorizes replay. Accounts never receive it. Uncertain writes still require
 /// the engine's read-back guard and declared desired-state reassertion policy.
 #[derive(Debug, Clone)]

@@ -1389,7 +1389,9 @@ fn convert_transport(
                     InternalErrorKind::LimitExceeded
                 }
             };
-            let detail = DiagnosticText::support_only("local JMAP transport failure");
+            // Support needs the crate-authored reason to identify which guard
+            // tripped. Keep attached source errors out of exported diagnostics.
+            let detail = DiagnosticText::support_only(transport.message);
             build(
                 PrimaryCause::Internal(InternalCause::new(kind, Some(detail.clone()))),
                 &ctx,
@@ -2433,6 +2435,7 @@ mod tests {
                 std::io::Error::other("bad byte"),
             ),
         ] {
+            let reason = local.message.clone();
             let err = into_account_error(
                 crate::Error::from(local),
                 JmapErrorContext::new(AccountOperation::SyncChanges),
@@ -2445,6 +2448,8 @@ mod tests {
                 err.recovery(),
                 &bifrost_types::RecoveryClass::InternalFailure
             );
+            assert_eq!(err.support_consented().support_text, [reason]);
+            assert!(err.user_safe_text().next().is_none());
         }
     }
 
@@ -2472,6 +2477,11 @@ mod tests {
             &AccountErrorKind::Internal(InternalErrorKind::LimitExceeded)
         );
         assert_eq!(err.recovery(), &RecoveryClass::InternalFailure);
+        assert_eq!(
+            err.support_consented().support_text,
+            ["EventSource response is too long."]
+        );
+        assert!(err.user_safe_text().next().is_none());
         assert!(
             err.chain().iter().any(|cause| matches!(
                 cause,

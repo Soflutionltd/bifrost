@@ -1407,7 +1407,9 @@ mod tests {
     #[tokio::test]
     async fn caller_event_update_version_requires_advertised_guard() {
         for concurrency in [
-            bifrost_types::MutationConcurrency::StateBased,
+            bifrost_types::MutationConcurrency::ExpectedVersion(
+                bifrost_types::VersionedDoors::NONE,
+            ),
             bifrost_types::MutationConcurrency::ExpectedVersion(
                 bifrost_types::VersionedDoors::CONTACT_UPDATE,
             ),
@@ -1453,7 +1455,10 @@ mod tests {
         let client = crate::client::GraphClient::new("token");
         let mut account =
             GraphAccount::new_for_tests(client.clone(), super::super::PushMode::GraphSubscriptions);
-        account.capabilities.mutation.concurrency = bifrost_types::MutationConcurrency::StateBased;
+        account.capabilities.mutation.concurrency =
+            bifrost_types::MutationConcurrency::ExpectedVersion(
+                bifrost_types::VersionedDoors::NONE,
+            );
         client.script_rest([crate::client::ScriptedRestResponse::empty(
             reqwest::StatusCode::NO_CONTENT,
         )]);

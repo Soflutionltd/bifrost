@@ -269,17 +269,6 @@ face.
   the proxy refused is the wrong remedy and invites a lockout loop. Gains a
   distinct proxy-authentication kind (Transport-side, no reauthorization
   advice). Adding the kind is a types change, still build work.
-- **`MutationConcurrency::StateBased` has no producer left.** Keep or remove
-  is the owner's decision, to be made later. JMAP, CalDAV, CardDAV and Graph
-  moved off it, so no provider advertises it. The `IdempotencyKey` doc in
-  `crates/types/src/mutation.rs` still contrasts itself with `StateBased` as
-  "optimistic concurrency on the wire". The November 2026 design hunt (types
-  scope) confirmed it is constructed nowhere and folded the question into a
-  proposal to replace `ExpectedVersion`'s eight bools plus `None` with one
-  doors bitset (filed in the hunt's `structural.md`).
-  **Recommendation (owner-agreed, not a ruling):** remove; every provider left
-  it on purpose. Reword the `IdempotencyKey` doc to stand alone. The bitset
-  reshape is independent.
 - **Engine-internal requests on the published `ReopenRequest`.**
   `ScopeDeleted`, `ScopeCreated`, `EstablishIfAbsent` and `SchemaReset` are
   engine plumbing whose epochs and generations mean nothing to a consumer, on
@@ -525,13 +514,6 @@ Narrow edge cases, audits with no known defect, and design work.
   through release, plus an explicit timeout outcome. Rule on whether that is
   wanted.
 
-- **JMAP local transport failures lost their reason in diagnostics.**
-  `convert_transport` in `crates/jmap/src/sync/error.rs` exports a fixed
-  "local JMAP transport failure" for `InvariantViolated` and `LimitExceeded`,
-  though those messages are bifrost-authored, not foreign. Decide whether
-  support needs the local reason back.
-  **Recommendation (not a ruling):** yes, as `support_only` text. The messages are bifrost-authored,
-  so there is nothing foreign to leak, and support needs the reason.
 - **Lateral findings from the review of the primary-cause builder rewrite.**
   - Several producers mint a scope-directed state cause with a placeholder
     `CursorScope` and rely on a later `.scope(ErrorScope::Cursor(_))` to rebind
@@ -561,14 +543,13 @@ Narrow edge cases, audits with no known defect, and design work.
   outcome, not merely constructed). Probes must use supported request shapes
   and effective patches; add targeted capability omissions where family
   independence matters.
-- **Lateral findings from the JMAP laterals pass, unverified.**
-  - JMAP: reference/jmap.md says the client, transport and WebSocket code
-    keep the dead-code lint, but `client.rs` and `client_ws.rs` still carry
-    module-wide `#![allow(dead_code)]` (as does `sync/state_walk.rs`).
-    `transport_reqwest.rs` now keeps the lint. Measure and scope the others.
-  - JMAP: reference/jmap.md still names `Client<ReqwestTransport>` and calls
-    `ReqwestTransport` a default implementation, wording from before the
-    transport generic was deleted.
+- **JMAP transport error reference retains an obsolete fallback and cap inventory.**
+  The transport mapping in `reference/jmap.md` still describes a no-evidence
+  network fallback, but `convert_transport` exhaustively matches local and net
+  provenance. The TransportError entry also calls the EventSource block cap the
+  only local limit, although `crates/jmap/src/blob/download.rs` raises the same
+  local failure for the blob download ceiling. Reconcile both descriptions with
+  the constructors and conversion boundary.
 
 - **Lateral findings from the review of the design-hunt batch, unverified.**
   Each wants its own check and, where marked, a ruling.

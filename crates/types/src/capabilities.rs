@@ -67,9 +67,6 @@ pub enum PushCapability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MutationConcurrency {
-    /// Legacy provider-observed state guards, without a caller-version guarantee.
-    // Retained pending the owner decision on provider-observed state guards.
-    StateBased,
     /// Caller versions are enforced for the named doors. Other doors
     /// have no caller-version guarantee. DAV relocation with a version is
     /// refused because its multi-request fallback cannot preserve the guard.
@@ -148,12 +145,11 @@ impl MutationConcurrency {
         }
     }
 
-    /// Legacy state guards do not promise any caller-version door.
+    /// Return the doors that enforce caller-supplied versions.
     #[must_use]
     pub const fn versioned_doors(self) -> VersionedDoors {
         match self {
             Self::ExpectedVersion(doors) => doors,
-            Self::StateBased => VersionedDoors::NONE,
         }
     }
 }
@@ -855,20 +851,15 @@ mod gate_tests {
                 }
             }
         }
-        for concurrency in [
-            MutationConcurrency::StateBased,
-            MutationConcurrency::ExpectedVersion(VersionedDoors::NONE),
-        ] {
-            assert!(
-                concurrency
-                    .gate_version(
-                        AccountOperation::UpdateFlags,
-                        Some(&version),
-                        Protocol::Graph
-                    )
-                    .is_err()
-            );
-        }
+        assert!(
+            MutationConcurrency::ExpectedVersion(VersionedDoors::NONE)
+                .gate_version(
+                    AccountOperation::UpdateFlags,
+                    Some(&version),
+                    Protocol::Graph
+                )
+                .is_err()
+        );
         assert!(
             MutationConcurrency::ExpectedVersion(VersionedDoors::MAIL_SET_FLAGS)
                 .gate_version(AccountOperation::Send, Some(&version), Protocol::Graph)

@@ -399,7 +399,7 @@ and every `TransportError` carries its provenance by construction:
   whether an overflow is pending. That is far more machinery than surviving an
   over-1 MiB comment line is worth, and nothing suggests such comments are a
   normal interoperability requirement.
-- `ReqwestTransport` - default implementation with a pooled reqwest::Client.
+- `ReqwestTransport` uses the pooled HTTP client in `bifrost-net`.
   It owns the credential used by HTTP, SSE and WebSocket; HTTP and SSE share
   authorization preparation, and WebSocket reads the transport credential and
   retains its one-shot bearer refresh retry.
@@ -823,11 +823,11 @@ RFC 8620: `null` removes map keys, not `false`. Email `patch` field uses `HashMa
 - `#[serde(skip_serializing_if = "...")]` on optional fields.
 - `Field::is_omitted` for `skip_serializing_if` on `Field<T>` fields (with `#[serde(default)]`).
 - `SetObjectCreatable::new()` initializes optional fields to `None`/`Omitted`, not empty collections.
-- Dead-code allowances are module-scoped, not crate-wide. Each per-RFC protocol module (object modules, `core`, `blob`, `event_source`, the mailbox rights vocabulary) carries its own `#![allow(dead_code)]` with a one-line reason, because it holds method shapes and builders the Account layer uses only in part. The client, transport, WebSocket and `sync` code keep the lint, and `sync/error.rs` enables it explicitly so an unreachable translation path is reported. The crate root allows dead code only when `sync` is off: without it the crate has no public items, so every crate-private item is unreachable by construction.
+- Dead-code allowances are module-scoped, not crate-wide. Each per-RFC protocol module (object modules, `core`, `blob`, `event_source`, the mailbox rights vocabulary) carries its own `#![allow(dead_code)]` with a one-line reason, because it holds method shapes and builders the Account layer uses only in part. The client, transport, WebSocket and `sync` code keep the lint with individual allowances for retained internal protocol helpers and fields. `sync/error.rs` enables it explicitly so an unreachable translation path is reported. The crate root allows dead code only when `sync` is off: without it the crate has no public items, so every crate-private item is unreachable by construction.
 
 ## Account layer
 
-The `bifrost_types::Account` impl under `crates/jmap/src/sync/` (gated on `sync`) is engine-facing only: the sync tree depends on `bifrost-types`, not `bifrost-sync`. It wraps the JMAP client (`Client<ReqwestTransport>` + a `Mail`-capability `Account` handle) and maps each `Account` trait method onto one or more JMAP calls.
+The `bifrost_types::Account` impl under `crates/jmap/src/sync/` (gated on `sync`) is engine-facing only: the sync tree depends on `bifrost-types`, not `bifrost-sync`. It wraps the JMAP client (`Client` + a `Mail`-capability `Account` handle) and maps each `Account` trait method onto one or more JMAP calls.
 
 Cursors are protocol-tagged opaque bytes (hand-rolled length-prefixed format), scope-aware in establishment and change streams. Push uses the JMAP WebSocket subprotocol: one engine-driven `Connection` lane whose sessions each own one connection.
 
@@ -1672,7 +1672,9 @@ arrived) and, unless its primary cause already is one, the typed
   classification and transmission evidence stay bifrost-net's.
 - `Transport(_)` is decided in three steps, in order. A `LocalFailure`
   mark wins: `InvariantViolated` -> `Internal(InvariantViolated)`,
-  `LimitExceeded` -> `Internal(LimitExceeded)`, never retried. Otherwise
+  `LimitExceeded` -> `Internal(LimitExceeded)`, never retried. Consented
+  support diagnostics retain the local reason supplied by the crate, without
+  rendering the underlying error or making the reason user-visible. Otherwise
   bifrost-net evidence goes through
   `bifrost_net::into_account_error_with_throttle_scope` with JMAP's explicit
   account throttle scope, carrying `AttemptCause::transmission_state` from

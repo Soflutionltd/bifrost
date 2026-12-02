@@ -60,6 +60,8 @@ impl std::error::Error for TransportError {
 }
 
 impl TransportError {
+    // Account diagnostics export the reason with support consent. Supply a
+    // crate-authored reason and keep foreign error text in the source.
     fn local(
         failure: LocalFailure,
         message: impl Into<String>,

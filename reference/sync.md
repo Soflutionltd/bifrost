@@ -2936,8 +2936,7 @@ allocated cohort identities through `MutationCounters::cohort_keys`, including
 custom salt payloads, in allocation order. Retries and reassertions reuse a
 cohort identity; rerouting unsent targets may allocate a new one. These keys
 provide bookkeeping correlation, never wire deduplication or replay authority.
-`MutationConcurrency::StateBased` instead describes optimistic concurrency
-enforced by the provider on the wire. Uncertain writes still require read-back
+Uncertain writes still require read-back
 and the declared reassertion policy: an enterprise user expects reconciliation
 before another potentially duplicate write.
 
@@ -5043,9 +5042,7 @@ current account handle and forwards directly; the two paged reads announce
 page-lane loss like `contacts_list`. The account defaults of the version doors
 refuse a supplied version before I/O and delegate an absent version to the
 ordinary door.
-`StateBased` retains its legacy meaning of
-provider-observed guards; it is not a caller-version promise. Bulk mail
-mutations carry caller versions only through the campaigns below; the other
+Bulk mail mutations carry caller versions only through the campaigns below; the other
 delete methods do not yet carry them.
 
 ## Caller-version mutation campaigns

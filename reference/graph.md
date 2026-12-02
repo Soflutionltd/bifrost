@@ -3540,8 +3540,8 @@ through `MutationConcurrency::gate_version` before reads or writes. The advertis
 atomic door and the native If-Match guard must both hold; users expect a
 versioned write never to silently become an unconditional write.
 Update admission precedes contact validator reads and event recurrence-content
-reads. A StateBased declaration or an ExpectedVersion declaration omitting the
-specific update door refuses a caller version before I/O. Unversioned updates
+reads. A declaration omitting the specific update door refuses a caller
+version before I/O. Unversioned updates
 retain their existing immediate-read guards.
 
 ## Credential-safe provider error exports

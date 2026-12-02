@@ -1,7 +1,3 @@
-// Consumer-facing client and builder surface (follow_redirects, forwarded_for,
-// accessors, bearer) is unused by the sync engine but public to consumers.
-#![allow(dead_code)]
-
 use std::{
     collections::HashSet,
     net::IpAddr,
@@ -273,7 +269,9 @@ struct SessionCell {
     /// Session fetch and install are one serialized operation. Without this
     /// gate, an earlier GET that completes last can overwrite a newer
     /// session fetched by an overlapping refresh.
+    #[allow(dead_code)] // Used by explicit session refresh.
     refresh_gate: futures::lock::Mutex<()>,
+    #[allow(dead_code)] // Used by explicit session refresh and URL inspection.
     session_url: String,
     session_updated: AtomicBool,
     /// Wakes the account layer's scope-lifecycle poller when a response
@@ -475,6 +473,7 @@ impl ClientBuilder {
         self
     }
 
+    #[allow(dead_code)] // Internal builder option for trusted redirect hosts.
     pub(crate) fn follow_redirects(
         mut self,
         trusted_hosts: impl IntoIterator<Item = impl Into<String>>,
@@ -484,6 +483,7 @@ impl ClientBuilder {
         self
     }
 
+    #[allow(dead_code)] // Internal builder option for forwarded client addresses.
     pub(crate) fn forwarded_for(mut self, ip: IpAddr) -> Self {
         self.forwarded_for = Some(match ip {
             IpAddr::V4(addr) => format!("for={addr}"),
@@ -1441,11 +1441,8 @@ mod session_state_tests {
     }
 }
 
-/// Default client using reqwest. Use `Client::new()` / `ClientBuilder` to construct.
-pub(crate) type DefaultClient = Client;
-
 impl Client {
-    /// Create a new client builder (uses reqwest transport by default).
+    /// Create a builder for the JMAP client.
     #[allow(clippy::new_ret_no_self)]
     pub(crate) fn new() -> ClientBuilder {
         ClientBuilder::new()
@@ -1492,10 +1489,12 @@ impl Client {
         })
     }
 
+    #[allow(dead_code)] // Direct protocol request builder.
     pub(crate) fn build(&self) -> Request<'_> {
         Request::new(self)
     }
 
+    #[allow(dead_code)] // Direct client timeout accessor.
     pub(crate) fn timeout(&self) -> Duration {
         self.inner.timeout
     }
@@ -1517,6 +1516,7 @@ impl Client {
         Arc::clone(self.session_state().session())
     }
 
+    #[allow(dead_code)] // Direct client discovery URL accessor.
     pub(crate) fn session_url(&self) -> &str {
         &self.inner.session_cell.session_url
     }
@@ -1613,6 +1613,7 @@ impl Client {
     /// which wakes on a watch channel rather than polling. Kept and disclosed
     /// in `reference/jmap.md` rather than deleted - an audit finding it
     /// uncalled has found a recorded state, not dead code.
+    #[allow(dead_code)] // Explicit protocol session refresh.
     pub(crate) async fn refresh_session(&self) -> crate::Result<()> {
         let _refresh = self.inner.session_cell.refresh_gate.lock().await;
         let bytes = self
@@ -1710,6 +1711,7 @@ impl Credentials {
         Credentials::Basic(STANDARD.encode(format!("{username}:{password}")).into())
     }
 
+    #[allow(dead_code)] // Direct protocol constructor for a static bearer token.
     pub(crate) fn bearer(token: impl Into<String>) -> Self {
         Credentials::Bearer(Arc::new(StaticTokenSource::new(token, None)))
     }
