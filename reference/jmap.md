@@ -1686,9 +1686,11 @@ arrived) and, unless its primary cause already is one, the typed
   neither, the fallback is `Transport(Network)` with no attempt cause.
 - A handshake routed through a proxy CONNECT tunnel keeps net's typed
   `TunnelError` in the source chain, and it is classified before the generic
-  handshake mapping: a 407 -> `Authentication(ReauthorizationRequired)`
-  (`AuthLost`), with support detail naming the proxy as the credential owner,
-  because the shared taxonomy has no proxy-specific credential kind; TLS to the
+  handshake mapping: a 407 -> `Transport(ProxyAuthentication)`, which derives
+  the terminal `ProxyCredentialsRejected` with `CheckProxySettings`, never
+  `AuthLost`: the proxy refused, not the JMAP origin, so the user is asked to
+  fix the proxy credentials rather than reauthorize the mail account, and the
+  push lane parks rather than re-sending a rejected password; TLS to the
   proxy -> `Transport(Tls)`, retried as the same unsent request; any other
   CONNECT refusal -> `Server(Error { status })`, so recovery follows the status.
 - WebSocket errors split by handshake position: `WebSocketHandshake`

@@ -38,8 +38,8 @@ use bifrost_net::{
     NetErrorContext, into_account_error_with_throttle_scope as net_into_account_error,
 };
 use bifrost_types::{
-    AccessCause, AccountError, AccountErrorBuilder, AccountOperation, AttemptCause, AuthCause,
-    Cause, CursorScope, DiagnosticText, ErrorScope, InternalCause, InternalErrorKind, JmapMethod,
+    AccessCause, AccountError, AccountErrorBuilder, AccountOperation, AttemptCause, Cause,
+    CursorScope, DiagnosticText, ErrorScope, InternalCause, InternalErrorKind, JmapMethod,
     PartialCommitBuilder, PrimaryCause, Protocol, ProtocolErrorKind, RequestCause, ResourceKind,
     RetryHint, ServerCause, StateCause, SyncEvent, ThrottleScope, TransmissionState,
     TransportCause, TransportErrorKind, WireCause,
@@ -2186,12 +2186,17 @@ fn websocket_handshake_error(err: tokio_websockets::Error, ctx: JmapErrorContext
 
     let (primary, status, detail) = match tunnel_error {
         Some(bifrost_net::proxy::TunnelError::ProxyAuthenticationRequired) => {
-            // The shared taxonomy has no proxy-credential kind. This is the
-            // closest existing credential classification and gives the
-            // consumer an AuthLost/Reauthorize result. Keep the text explicit
-            // that these credentials belong to the proxy, not the JMAP origin.
+            // The proxy, not the JMAP origin, refused the credentials. Never
+            // AuthLost/Reauthorize: asking an Outlook user for the mail
+            // password when the proxy refused is the wrong remedy. The kind
+            // derives the terminal ProxyCredentialsRejected, so the push lane
+            // parks instead of re-sending a rejected (often directory)
+            // password on backoff.
             (
-                PrimaryCause::Auth(AuthCause::ReauthorizationRequired),
+                PrimaryCause::Transport(TransportCause::new(
+                    TransportErrorKind::ProxyAuthentication,
+                    Some(DiagnosticText::support_only(message.clone())),
+                )),
                 Some(407),
                 format!("proxy authentication failed for WebSocket CONNECT: {message}"),
             )
@@ -3399,13 +3404,14 @@ mod tests {
 
         assert_eq!(
             err.kind(),
-            &AccountErrorKind::Authentication(AuthErrorKind::ReauthorizationRequired)
+            &AccountErrorKind::Transport(TransportErrorKind::ProxyAuthentication)
         );
-        assert_eq!(err.recovery(), &RecoveryClass::AuthLost);
+        assert_eq!(err.recovery(), &RecoveryClass::ProxyCredentialsRejected);
+        assert!(err.recovery().is_terminal());
         assert_eq!(err.telemetry_fields().status, Some(407));
         assert_eq!(
             err.suggested_remediation(),
-            Some(&bifrost_types::RemediationAction::Reauthorize)
+            Some(&bifrost_types::RemediationAction::CheckProxySettings)
         );
         assert!(err.chain().iter().any(|cause| matches!(
             cause,

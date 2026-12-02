@@ -704,6 +704,7 @@ impl PartialCommit {
             matches!(
                 r,
                 RecoveryClass::AuthLost
+                    | RecoveryClass::ProxyCredentialsRejected
                     | RecoveryClass::NeedsAdminConsent { .. }
                     | RecoveryClass::NeedsPolicyChange
                     | RecoveryClass::NoPermission { .. }

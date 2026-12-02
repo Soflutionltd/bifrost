@@ -245,18 +245,35 @@ face.
   `Retained` / `PossiblyRetained` / `DestroyFailed`, so a sent message never
   sits sendable in Drafts unseen. The low-priority `.ok()` staging-Email entry
   would fold in as the same record on the failure path. Revisit with the owner.
-- **A proxy 407 maps to `AuthLost`, implying the wrong remedy.** JMAP
-  classifies net's typed `TunnelError` (407 ->
-  `Authentication(ReauthorizationRequired)` / `AuthLost`, proxy TLS ->
-  `Transport(Tls)`, other refusals by status). The error model has no
-  proxy-credential kind, so a 407 asks the consumer to reauthorize the mail
-  account when the proxy's credentials are wrong; only support detail says so.
-  Decide whether the taxonomy gains a proxy-credential kind or a different
-  existing kind fits better.
-  **Recommendation (yardstick, not a ruling):** not `AuthLost`. Asking for the mail password when
-  the proxy refused is the wrong remedy and invites a lockout loop. Gains a
-  distinct proxy-authentication kind (Transport-side, no reauthorization
-  advice). Adding the kind is a types change, still build work.
+- **A proxy 407 on the ordinary HTTP path is not classified.** Only the JMAP
+  WebSocket handshake (net's own `connect_tunnel`) produces
+  `Transport(ProxyAuthentication)` / terminal `ProxyCredentialsRejected`.
+  Every other request goes through reqwest's proxy support, and net has no
+  407 handling there (a grep for `407` in `crates/net` finds only
+  `proxy.rs`). Unexamined how reqwest surfaces a CONNECT 407 for an HTTPS
+  origin; if it is a connect error it likely lands as transient
+  `Transport(Network)`, so the polling lanes would re-send rejected proxy
+  credentials on backoff indefinitely - the directory-lockout loop the
+  WebSocket fix closed. Verify what reqwest returns and, if it is
+  recognisable, map it in net's error classification to the same kind.
+- **Terminal push parking can re-send rejected proxy credentials once per
+  topology wake.** `crates/sync/src/push/supervisor.rs`, the terminal arm of
+  the lane loop: a parked connection lane re-attempts on any push topology
+  change (a consumer `push_subscribe`, or the orphan-teardown worker's bump in
+  `crates/sync/src/engine/orphan_teardown.rs`). For
+  `ProxyCredentialsRejected` each wake is one CONNECT with the same snapshot
+  credentials. Bounded (no loop without a wake; JMAP's unsubscribe of a
+  failed WebSocket settles locally, so the teardown timer does not keep
+  firing), so not fixed with the 407 reclassification. A "park until the
+  transport is rebuilt with fresh proxy settings" rule would need a signal
+  the engine does not have (a reattach can reuse an injected `Net`).
+- **JMAP's handshake mapping flattens future `TunnelError` variants.**
+  `websocket_handshake_error` in `crates/jmap/src/sync/error.rs` ends in
+  `Some(_) | None => Transport(Network)`; `TunnelError` is
+  `#[non_exhaustive]`, so a variant net adds later silently becomes a
+  transient network error with no compiler prompt. Same-workspace crates
+  could match it exhaustively behind a test or a net-side classification
+  helper.
 - **Moves, copies and renames still derive DedupeByClientId on a
   PartialResponse.** The destroy family dropped it
   (`AccountOperation::reconcile_dedupes_by_client_id`); `BulkMove`,

@@ -11,7 +11,7 @@ use super::account_error::AccountError;
 use super::cause::{AccessCause, Cause, CauseChain, StateCause, TransmissionState};
 use super::kind::{
     AccessErrorKind, AccountErrorKind, AuthErrorKind, MailboxUnavailableKind, ProtocolErrorKind,
-    RequestErrorKind, ResourceKind, ServerErrorKind, SyncStateErrorKind,
+    RequestErrorKind, ResourceKind, ServerErrorKind, SyncStateErrorKind, TransportErrorKind,
 };
 use super::scope::{AccountOperation, ErrorScope, Protocol};
 
@@ -24,6 +24,14 @@ pub enum RecoveryClass {
     Reconcile(ReconcileAdvice),
     Engine(EngineDirective),
     AuthLost,
+    /// An HTTP proxy between the client and the provider rejected the
+    /// configured proxy credentials. Terminal until the consumer rebuilds the
+    /// transport with corrected proxy settings; the provider account's own
+    /// credentials are not in question, so this never asks for
+    /// reauthorization. An enterprise Outlook user whose proxy refuses them
+    /// expects a proxy-credential prompt, not a mail-password prompt and not
+    /// a silent retry loop that can lock their directory account.
+    ProxyCredentialsRejected,
     NeedsAdminConsent {
         needed: &'static str,
     },
@@ -60,13 +68,17 @@ impl RecoveryClass {
             | Self::Reconcile(_)
             | Self::Engine(_)
             | Self::AuthLost
+            | Self::ProxyCredentialsRejected
             | Self::NeedsAdminConsent { .. }
             | Self::NeedsPolicyChange
             | Self::NoPermission { .. } => false,
         }
     }
 
-    /// Dominance when combining failed legs, from retry through authentication loss.
+    /// Dominance when combining failed legs, from retry through authentication loss
+    /// and a rejected proxy credential. A proxy rejection outranks `AuthLost`: it
+    /// fails before the provider is reached, so the provider's verdict on the
+    /// account credentials is not trustworthy until the proxy is fixed.
     /// Cancellation wins: the owning operation has ended and must not be retried.
     #[must_use]
     pub fn severity(&self) -> u8 {
@@ -83,6 +95,7 @@ impl RecoveryClass {
             | Self::NeedsPolicyChange
             | Self::NoPermission { .. } => 3,
             Self::AuthLost => 4,
+            Self::ProxyCredentialsRejected => 5,
             Self::Cancelled => u8::MAX,
         }
     }
@@ -108,6 +121,7 @@ impl RecoveryClass {
             Self::Retry(_) | Self::Reconcile(_) | Self::Engine(_) => false,
             Self::Cancelled
             | Self::AuthLost
+            | Self::ProxyCredentialsRejected
             | Self::NeedsAdminConsent { .. }
             | Self::NeedsPolicyChange
             | Self::NoPermission { .. }
@@ -416,6 +430,9 @@ pub enum ThrottleWork<'a> {
 pub enum RemediationAction {
     RefreshToken,
     Reauthorize,
+    /// Correct the HTTP proxy credentials and rebuild the account transport
+    /// with them. The provider account's credentials are not in question.
+    CheckProxySettings,
     RequestAdminConsent {
         needed: &'static str,
     },
@@ -542,6 +559,11 @@ pub(crate) fn derive(
         AccountErrorKind::ControlWaitEnded | AccountErrorKind::AccountClosed => {
             RecoveryClass::Cancelled
         }
+        // The one transport kind that does not retry: see
+        // `TransportErrorKind::ProxyAuthentication`.
+        AccountErrorKind::Transport(TransportErrorKind::ProxyAuthentication) => {
+            RecoveryClass::ProxyCredentialsRejected
+        }
         AccountErrorKind::Transport(_) => {
             // try_build rejects acknowledged transport evidence in the
             // classification prefix. Direct internal callers still fail safe:
@@ -619,6 +641,12 @@ pub(crate) fn suggest(
     _scope: Option<&ErrorScope>,
     chain: &CauseChain,
 ) -> Option<RemediationAction> {
+    // Keyed on the recovery, not only the kind: a partial-commit projection
+    // can promote a secondary leg's proxy rejection to the headline, and the
+    // headline remediation must then name the proxy too.
+    if matches!(recovery, RecoveryClass::ProxyCredentialsRejected) {
+        return Some(RemediationAction::CheckProxySettings);
+    }
     match kind {
         AccountErrorKind::ControlWaitEnded | AccountErrorKind::AccountClosed => None,
         AccountErrorKind::Authentication(AuthErrorKind::Expired) => {
@@ -995,6 +1023,7 @@ mod tests {
             (RecoveryClass::NeedsPolicyChange, 3, false),
             (RecoveryClass::NoPermission { resource: None }, 3, false),
             (RecoveryClass::AuthLost, 4, false),
+            (RecoveryClass::ProxyCredentialsRejected, 5, false),
             (RecoveryClass::Cancelled, u8::MAX, false),
         ]
     }
@@ -1010,6 +1039,7 @@ mod tests {
                 | RecoveryClass::Reconcile(_)
                 | RecoveryClass::Engine(_)
                 | RecoveryClass::AuthLost
+                | RecoveryClass::ProxyCredentialsRejected
                 | RecoveryClass::NeedsAdminConsent { .. }
                 | RecoveryClass::NeedsPolicyChange
                 | RecoveryClass::NoPermission { .. }
@@ -1021,7 +1051,7 @@ mod tests {
                 | RecoveryClass::InternalFailure => {}
             }
         }
-        assert_eq!(class_table().len(), 14, "one row per variant");
+        assert_eq!(class_table().len(), 15, "one row per variant");
     }
 
     /// Exact ranks, not just pairwise order: swapping any two tiers, merging
@@ -1921,6 +1951,19 @@ mod tests {
                     InternalErrorKind::InvariantViolated,
                     None,
                 ))),
+            ),
+            (
+                // The one transport kind that does not retry, even with
+                // nothing sent: re-sending rejected proxy credentials risks
+                // a directory lockout.
+                "ProxyCredentialsRejected",
+                AccountErrorBuilder::new(crate::error::PrimaryCause::Transport(TransportCause {
+                    kind: TransportErrorKind::ProxyAuthentication,
+                    message: None,
+                }))
+                .push_cause(Cause::Attempt(AttemptCause::new(TransmissionState::Unsent)))
+                .try_build()
+                .expect("valid"),
             ),
         ];
         let non_terminal_cases: Vec<(&str, AccountError)> = vec![

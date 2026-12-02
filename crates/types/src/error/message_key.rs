@@ -9,6 +9,9 @@ pub(crate) fn derive(kind: &AccountErrorKind) -> &'static str {
         AccountErrorKind::Transport(TransportErrorKind::Network) => "transport.network",
         AccountErrorKind::Transport(TransportErrorKind::Timeout) => "transport.timeout",
         AccountErrorKind::Transport(TransportErrorKind::Tls) => "transport.tls",
+        AccountErrorKind::Transport(TransportErrorKind::ProxyAuthentication) => {
+            "transport.proxy-authentication"
+        }
         AccountErrorKind::Authentication(AuthErrorKind::Expired) => "auth.expired",
         AccountErrorKind::Authentication(AuthErrorKind::RefreshTransient) => {
             "auth.refresh-transient"
@@ -128,6 +131,10 @@ mod tests {
             (
                 AccountErrorKind::Transport(TransportErrorKind::Tls),
                 "transport.tls",
+            ),
+            (
+                AccountErrorKind::Transport(TransportErrorKind::ProxyAuthentication),
+                "transport.proxy-authentication",
             ),
             (
                 AccountErrorKind::Authentication(AuthErrorKind::Expired),

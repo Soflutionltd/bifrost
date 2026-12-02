@@ -172,7 +172,9 @@ uncertain writes reconciled rather than a crashed client.
 `kind.rs`. `AccountErrorKind` (`#[non_exhaustive]`) is the stable
 top-level taxonomy with per-family subkind enums:
 
-- `Transport(TransportErrorKind)` - `Network` / `Timeout` / `Tls`.
+- `Transport(TransportErrorKind)` - `Network` / `Timeout` / `Tls` /
+  `ProxyAuthentication` (an HTTP proxy refused the client's proxy credentials,
+  CONNECT 407; key `transport.proxy-authentication`).
 - `Authentication(AuthErrorKind)` - `Expired` / `RefreshTransient` /
   `Revoked` / `ReauthorizationRequired`.
 - `Authorization(AccessErrorKind)` - admin consent, conditional
@@ -263,7 +265,7 @@ it (proven by `recovery_helpers_are_mutually_exclusive_and_exhaustive`):
 - `requires_reconciliation()` -> `Reconcile(ReconcileAdvice)`.
 - `requires_engine_action()` -> `Engine(EngineDirective)`.
 - `is_terminal()` - an explicit match over the terminal variants (`AuthLost`,
-  `NeedsAdminConsent`, `NeedsPolicyChange`, `NoPermission`,
+  `ProxyCredentialsRejected`, `NeedsAdminConsent`, `NeedsPolicyChange`, `NoPermission`,
   `Unsupported`, `ClientBug`, `ProviderContractViolation`,
   `ProviderRefused`, `UnknownPermanent`, `InternalFailure`).
 
@@ -342,7 +344,11 @@ queue is the consumer's to build off the broadcast
 `SyncEvent::Terminated`.
 
 `RemediationAction` (operator-facing suggestion, derived by `suggest`):
-`RefreshToken`, `Reauthorize`, `RequestAdminConsent { needed }`,
+`RefreshToken`, `Reauthorize`, `CheckProxySettings` (correct the proxy
+credentials and rebuild the transport; derived from the
+`ProxyCredentialsRejected` recovery itself, so a partial-commit projection that
+promotes a secondary leg's proxy rejection still names the proxy),
+`RequestAdminConsent { needed }`,
 `UpdateTenantPolicy`, `CheckMailboxLicense`,
 `RetryLater { retry_hint }`, `FixClientRequest`,
 `ContactProviderSupport`, `ReportBug` (report to whoever ships the
@@ -366,7 +372,16 @@ outside the kind: `tx_state` = the first `Attempt` cause's
 operation is treated idempotent). The rules at altitude (read
 `derive_*` for exact rows):
 
-- **Transport** -> always transient. `transient_retry_or_reconcile`:
+- **Transport(ProxyAuthentication)** -> terminal `ProxyCredentialsRejected`,
+  the one transport kind that is not transient. Proxies commonly authenticate
+  against the user's directory account, and the transport keeps the proxy
+  settings it was built with, so a retry re-sends the rejected password and
+  risks a lockout; an enterprise Outlook user expects a proxy-credential
+  prompt instead. Never `AuthLost`: the provider's credentials are not in
+  question. Its severity ranks above `AuthLost`, because the failure precedes
+  the provider and makes any provider verdict on the account untrustworthy;
+  partial-commit projection treats it as a barrier like `AuthLost`.
+- **Transport** (every other kind) -> transient. `transient_retry_or_reconcile`:
   `Unsent`/`Acknowledged`, or `InFlight`+idempotent -> `Retry(SameRequest,
   Transport)`; `InFlight`+non-idempotent ->
   `Reconcile(TransportDropAfterSend, [CheckTarget])`. `Acknowledged` is

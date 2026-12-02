@@ -61,6 +61,15 @@ pub enum TransportErrorKind {
     Network,
     Timeout,
     Tls,
+    /// An HTTP proxy refused the client's proxy credentials (CONNECT 407).
+    /// The request never reached the origin, and the origin account's own
+    /// credentials are not in question. Derives the terminal
+    /// `RecoveryClass::ProxyCredentialsRejected` rather than the transient
+    /// retry every other transport kind gets: proxies commonly authenticate
+    /// against the user's directory account, so re-sending a rejected
+    /// password on backoff risks a lockout, and the snapshot the transport
+    /// was built with does not change until the consumer rebuilds it.
+    ProxyAuthentication,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

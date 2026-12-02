@@ -577,6 +577,7 @@ fn recovery_fields(recovery: &RecoveryClass) -> RecoveryFields<'_> {
         RecoveryClass::Cancelled
         | RecoveryClass::Engine(_)
         | RecoveryClass::AuthLost
+        | RecoveryClass::ProxyCredentialsRejected
         | RecoveryClass::NeedsAdminConsent { .. }
         | RecoveryClass::NeedsPolicyChange
         | RecoveryClass::NoPermission { .. }
@@ -596,6 +597,7 @@ pub(crate) fn recovery_discriminant(recovery: &RecoveryClass) -> &'static str {
         RecoveryClass::Reconcile(_) => "reconcile",
         RecoveryClass::Engine(_) => "engine",
         RecoveryClass::AuthLost => "auth_lost",
+        RecoveryClass::ProxyCredentialsRejected => "proxy_credentials_rejected",
         RecoveryClass::NeedsAdminConsent { .. } => "needs_admin_consent",
         RecoveryClass::NeedsPolicyChange => "needs_policy_change",
         RecoveryClass::NoPermission { .. } => "no_permission",

@@ -52,6 +52,23 @@ fn historical_error_kind_bytes_are_stable() {
 }
 
 #[test]
+fn proxy_authentication_transport_tag_is_versioned() {
+    let kind = AccountErrorKind::Transport(TransportErrorKind::ProxyAuthentication);
+    let mut encoded = Vec::new();
+    ledger::encode_error_kind(&mut encoded, &kind);
+    assert_eq!(encoded, vec![0, 3]);
+    let mut reader = Reader::new(&encoded, ledger::PROXY_AUTHENTICATION_VERSION);
+    assert_eq!(ledger::decode_error_kind(&mut reader).unwrap(), kind);
+    assert!(
+        ledger::decode_error_kind(&mut Reader::new(
+            &encoded,
+            ledger::PROXY_AUTHENTICATION_VERSION - 1
+        ))
+        .is_err()
+    );
+}
+
+#[test]
 fn historical_scope_bytes_and_schema_classification_are_stable() {
     let folder = CursorScope::FolderType {
         folder: crate::FolderId("a".into()),

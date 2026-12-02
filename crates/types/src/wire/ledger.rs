@@ -16,7 +16,11 @@ use crate::{
 
 /// Latest ledger version that introduced a shared vocabulary tag.
 /// Advance beyond the current sync ledger version when adding new tags.
-pub const VOCABULARY_VERSION: u32 = 17;
+pub const VOCABULARY_VERSION: u32 = 18;
+
+/// First ledger version that knows `TransportErrorKind::ProxyAuthentication`
+/// (transport subtag 3).
+pub const PROXY_AUTHENTICATION_VERSION: u32 = 18;
 
 /// First ledger version that knows `Protocol::ManageSieve` (tag 13).
 pub const MANAGE_SIEVE_PROTOCOL_VERSION: u32 = 16;
@@ -224,6 +228,7 @@ pub fn encode_error_kind(out: &mut Vec<u8>, kind: &AccountErrorKind) {
                 TransportErrorKind::Network => 0,
                 TransportErrorKind::Timeout => 1,
                 TransportErrorKind::Tls => 2,
+                TransportErrorKind::ProxyAuthentication => 3,
             });
         }
         AccountErrorKind::Authentication(kind) => {
@@ -328,6 +333,9 @@ pub fn decode_error_kind(reader: &mut Reader<'_>) -> Result<AccountErrorKind, Er
             0 => TransportErrorKind::Network,
             1 => TransportErrorKind::Timeout,
             2 => TransportErrorKind::Tls,
+            3 if reader.version >= PROXY_AUTHENTICATION_VERSION => {
+                TransportErrorKind::ProxyAuthentication
+            }
             other => return Err(unknown_tag("transport error kind", other)),
         }),
         1 => AccountErrorKind::Authentication(match reader.u8()? {
