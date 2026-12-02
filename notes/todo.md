@@ -82,6 +82,24 @@ Nothing hermetic can settle these.
   a deleted destination; if it fires, absence needs independent source
   evidence (a by-id read) before `Skipped`.
 
+- **Graph public-folder mail writes over EWS: live Exchange verification.**
+  The chain is built and hermetically pinned; these remain unverified and
+  need a live EWS-enabled server (behaviour is described in
+  `reference/graph.md`):
+  - Does `UpdateItem` with `AlwaysOverwrite` and no `ChangeKey` succeed for
+    `IsRead`, `Flag` and `Categories` on public-folder items?
+  - Does `NeverOverwrite` with the caller's `ChangeKey` enforce the guard for
+    these fields, per-user read state included? The versioned bulk flag door
+    and the versioned public move stay closed until it does.
+  - Does Exchange advance the `ChangeKey` on per-user read-state changes in
+    public folders? Poll convergence compares the flag hash alongside it.
+  - Cross-content-mailbox `MoveItem`: do source routing headers suffice, and
+    does the public-side header pair work in each of public to public, mailbox
+    to public and public to mailbox?
+  - Is a shared-mailbox key accepted for REST mail also accepted by
+    `/users/{key}/translateExchangeIds`?
+  - Concurrent category-edit conflict behaviour under `NeverOverwrite`.
+
 - **Google `events_in_range` combines `orderBy=startTime` with
   `showDeleted=true`.** `crates/google/src/account/calendar.rs`. Google's docs
   bless `showDeleted=true` with `singleEvents=true`, and `orderBy=startTime`
@@ -484,17 +502,6 @@ face.
 - **`contact_update` could return the moved contact's id.** Graph and CardDAV
   moves can change the id, which today reaches the consumer only through
   sync. A cross-provider trait change; needs its own ruling.
-
-- **Graph public-folder mail writes over EWS: links 4 and 5 of the chain.**
-  Build it (yardstick: Outlook lets users flag, categorize, move and delete
-  public-folder items where permissions allow). The chain, its link plan and
-  the spar findings live in `notes/public-folder-writes.md`. Links 1 to 3
-  built flag observation, unversioned bulk flags, bulk destroy, tagged public
-  folder ids, and positive REST admission of bare move destinations. Link 4
-  built unversioned bulk moves with a public folder on either side (public to
-  public, and mixed with primary or shared Graph mailboxes, ruled in the
-  design document). Link 5 (typed doors) remains; typed writes and versioned
-  flag updates and moves stay refused until then.
 
 - **Graph bulk mutation streams lose acknowledged per-item outcomes on drop.**
   `bulk_mutation_stream` yields a chunk's outcomes only after `submit_batch`

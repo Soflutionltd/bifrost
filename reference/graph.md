@@ -2329,7 +2329,12 @@ are refused before I/O. `DeleteItem` uses `HardDelete` only from the bulk
 destroy door. Both requests omit the ChangeKey. `UpdateItem` explicitly
 selects `AlwaysOverwrite`. A server that requires a key returns a per-item
 unsupported failure with acknowledged evidence. The versioned flag door
-refuses public ids before preflight.
+refuses public ids before preflight, and stays closed until it is shown that
+`NeverOverwrite` with the caller's `ChangeKey` enforces the guard for these
+fields, per-user read state included. Live Exchange acceptance of the
+public-folder field updates, of the keyless `AlwaysOverwrite` request, and of
+the complete-scan flag observations is unverified; the hermetic transport
+transcripts pin the request shape and the explicit key-required refusal only.
 
 The EWS flag and destroy verdict requires one response message for the
 submitted operation, a consistent class and response code, and a matching
@@ -2361,7 +2366,11 @@ repeated or contradictory answer is a contract violation, and a repeated
 input is converted once. A destination route lost between admission and a
 mailbox source's MoveItem fails that item as unsent stale state scoped to the
 destination, never as a missing source message.
-Cross-store routing has no live verification on Exchange.
+Cross-store routing has no live verification on Exchange, and neither does
+whether a shared-mailbox key accepted for REST mail is also accepted by
+`/users/{key}/translateExchangeIds` (a refusal there is an unsent item
+failure). Whether source routing headers suffice across public content
+mailboxes is likewise unverified.
 
 An acknowledged move reports `MutationSuccess::Moved` under the original
 batch key. A replacement is the returned EWS id qualified with a public
