@@ -58,15 +58,155 @@ pub(crate) struct EwsItem {
     pub(crate) received_at: Option<String>,
     pub(crate) body_preview: Option<String>,
     pub(crate) body_html: Option<String>,
-    pub(crate) is_read: bool,
-    pub(crate) flag_status: Option<String>,
-    pub(crate) categories: Vec<String>,
+    /// `IsRead`, kept as evidence rather than a bare `bool`: an absent or
+    /// unreadable read bit is not "unread". Each consumer decides what an
+    /// unusable value means (see `Observed`).
+    pub(crate) is_read: Observed<bool>,
+    /// `Flag/FlagStatus` as the wire spelled it. A present `Flag` without
+    /// exactly one non-empty `FlagStatus` is `Malformed`, never "unset".
+    pub(crate) flag_status: Observed<String>,
+    /// `Categories/String` texts, untrimmed so a category name is never
+    /// renamed by the parser. EWS omits an empty multi-valued property, so
+    /// `Absent` legitimately means "no categories".
+    pub(crate) categories: Observed<Vec<String>>,
     pub(crate) item_class: String,
     pub(crate) to_recipients: Vec<EwsRecipient>,
     pub(crate) cc_recipients: Vec<EwsRecipient>,
     /// Attachment METADATA only (`GetItem` returns descriptors, never
     /// bytes). The bytes come from a separate `GetAttachment` call.
     pub(crate) attachments: Vec<EwsAttachment>,
+}
+
+/// One flag-bearing item property as the wire carried it.
+///
+/// The parsers never fail a response over flag evidence: a public contact or
+/// calendar page shares the `FindItem` parser, and a message body read shares
+/// the `GetItem` parser, and neither may be broken by a read bit it does not
+/// need. Strictness lives at the projection that needs the value - the
+/// `FlagsOnly` hydration door refuses `Absent` / `Malformed` read state, the
+/// inventory fingerprint hashes it as unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum Observed<T> {
+    /// The property was not in the response.
+    #[default]
+    Absent,
+    /// Exactly one well-formed occurrence.
+    Value(T),
+    /// Present but unusable: unparseable text, a missing required child, or
+    /// a repeated occurrence (a later copy must not silently win).
+    Malformed,
+}
+
+impl<T> Observed<T> {
+    pub(crate) fn value(&self) -> Option<&T> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Absent | Self::Malformed => None,
+        }
+    }
+
+    /// Record one occurrence. `None` is an occurrence that did not parse.
+    /// Any second occurrence makes the whole observation `Malformed`.
+    fn record(&mut self, value: Option<T>) {
+        *self = match (std::mem::take(self), value) {
+            (Self::Absent, Some(value)) => Self::Value(value),
+            _ => Self::Malformed,
+        };
+    }
+}
+
+/// `xs:boolean` lexical space after whitespace collapse.
+fn parse_xs_boolean(text: &str) -> Option<bool> {
+    match text.trim() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Direct-child flag evidence of one item element, shared by the `FindItem`
+/// and `GetItem` parsers so both apply the same placement and cardinality
+/// rules. Depths are the element's own depth as the parsers count it (the
+/// item element sits at `item_depth`).
+#[derive(Default)]
+struct FlagEvidence {
+    is_read: Observed<bool>,
+    flag_status: Observed<String>,
+    categories: Observed<Vec<String>>,
+    /// `Some` while a direct-child `Flag` is open: the `FlagStatus` texts
+    /// seen inside it.
+    open_flag: Option<Vec<String>>,
+    /// `Some` while a direct-child `Categories` is open.
+    open_categories: Option<Vec<String>>,
+}
+
+impl FlagEvidence {
+    fn start(&mut self, local: &str, depth: i32, item_depth: i32) {
+        if depth != item_depth + 1 {
+            return;
+        }
+        match local {
+            "Flag" => self.open_flag = Some(Vec::new()),
+            "Categories" => self.open_categories = Some(Vec::new()),
+            _ => {}
+        }
+    }
+
+    /// A self-closing element.
+    fn empty(&mut self, local: &str, depth: i32, item_depth: i32) {
+        // An Empty element is a child of the element open at `depth`.
+        if depth == item_depth {
+            match local {
+                "IsRead" => self.is_read.record(None),
+                // `<Flag/>` carries no status: present, so not "unset".
+                "Flag" => self.flag_status.record(None),
+                "Categories" => self.categories.record(Some(Vec::new())),
+                _ => {}
+            }
+        } else if depth == item_depth + 1
+            && local == "FlagStatus"
+            && let Some(statuses) = self.open_flag.as_mut()
+        {
+            statuses.push(String::new());
+        } else if depth == item_depth + 1
+            && local == "String"
+            && let Some(categories) = self.open_categories.as_mut()
+        {
+            categories.push(String::new());
+        }
+    }
+
+    /// An element closing at its own `depth`, with its raw text.
+    fn end(&mut self, local: &str, depth: i32, item_depth: i32, raw: &str) {
+        if depth == item_depth + 1 {
+            match local {
+                "IsRead" => self.is_read.record(parse_xs_boolean(raw)),
+                "Flag" => {
+                    let statuses = self.open_flag.take().unwrap_or_default();
+                    let status = match statuses.as_slice() {
+                        [status] if !status.trim().is_empty() => Some(status.trim().to_string()),
+                        _ => None,
+                    };
+                    self.flag_status.record(status);
+                }
+                "Categories" => {
+                    let categories = self.open_categories.take().unwrap_or_default();
+                    self.categories.record(Some(categories));
+                }
+                _ => {}
+            }
+        } else if depth == item_depth + 2 {
+            if local == "FlagStatus"
+                && let Some(statuses) = self.open_flag.as_mut()
+            {
+                statuses.push(raw.to_string());
+            } else if local == "String"
+                && let Some(categories) = self.open_categories.as_mut()
+            {
+                categories.push(raw.to_string());
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -427,10 +567,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
     let mut sender_name: Option<String> = None;
     let mut received_at: Option<String> = None;
     let mut body_preview: Option<String> = None;
-    let mut is_read = false;
-    let mut flag_status: Option<String> = None;
-    let mut categories: Vec<String> = Vec::new();
-    let mut in_categories = false;
+    let mut flags = FlagEvidence::default();
     let mut item_class = String::new();
 
     loop {
@@ -468,16 +605,14 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                     sender_name = None;
                     received_at = None;
                     body_preview = None;
-                    is_read = false;
-                    flag_status = None;
-                    categories.clear();
+                    flags = FlagEvidence::default();
                     item_class.clear();
                 }
                 if in_item && local == "From" {
                     in_from = true;
                 }
-                if in_item && local == "Categories" {
-                    in_categories = true;
+                if in_item {
+                    flags.start(local, depth, item_depth);
                 }
                 if in_from && local == "Mailbox" {
                     in_mailbox = true;
@@ -508,6 +643,9 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                     item_id = attribute(e, "Id")?;
                     change_key = Some(attribute(e, "ChangeKey")?).filter(|s| !s.is_empty());
                 }
+                if in_item {
+                    flags.empty(local, depth, item_depth);
+                }
                 if local == "RootFolder" {
                     total_count = attribute(e, "TotalItemsInView")?.parse().unwrap_or(0);
                     includes_last = attribute(e, "IncludesLastItemInRange")? == "true";
@@ -536,19 +674,16 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                         "Subject" => subject = Some(trimmed.to_string()),
                         "DateTimeReceived" => received_at = Some(trimmed.to_string()),
                         "Preview" => body_preview = Some(trimmed.to_string()),
-                        "IsRead" => is_read = trimmed == "true",
-                        "FlagStatus" => flag_status = Some(trimmed.to_string()),
-                        "String" if in_categories => categories.push(trimmed.to_string()),
                         "ItemClass" => item_class = trimmed.to_string(),
                         _ => {}
                     }
                 }
+                if in_item && !(in_mailbox && in_from) {
+                    flags.end(local, depth, item_depth, &buf);
+                }
 
                 if local == "From" {
                     in_from = false;
-                }
-                if local == "Categories" {
-                    in_categories = false;
                 }
                 if is_item_tag(local) && in_item && depth == item_depth {
                     if !item_id.is_empty() {
@@ -562,9 +697,9 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                             received_at: received_at.clone(),
                             body_preview: body_preview.clone(),
                             body_html: None,
-                            is_read,
-                            flag_status: flag_status.clone(),
-                            categories: categories.clone(),
+                            is_read: flags.is_read.clone(),
+                            flag_status: flags.flag_status.clone(),
+                            categories: flags.categories.clone(),
                             item_class: default_item_class(&item_class),
                             to_recipients: Vec::new(),
                             cc_recipients: Vec::new(),
@@ -620,10 +755,17 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
     let mut sender_name: Option<String> = None;
     let mut received_at: Option<String> = None;
     let mut body_html: Option<String> = None;
-    let mut is_read = false;
-    let mut flag_status: Option<String> = None;
-    let mut categories: Vec<String> = Vec::new();
-    let mut in_categories = false;
+    let mut flags = FlagEvidence::default();
+    // `get_item` names one id, so the answer must carry exactly one
+    // top-level item with exactly one direct `ItemId`: a second item or id
+    // would let identity come from one element and flags from another.
+    let mut top_level_items = 0_u32;
+    let mut item_ids_seen = 0_u32;
+    // The result item is a direct child of the response's `<Items>`, and
+    // must have CLOSED: omitted `Flag` / `Categories` mean "unset" only on a
+    // complete item, never on a body that ended mid-item.
+    let mut items_depth: Option<i32> = None;
+    let mut item_closed = false;
     let mut item_class = String::new();
     let mut to_recipients: Vec<EwsRecipient> = Vec::new();
     let mut cc_recipients: Vec<EwsRecipient> = Vec::new();
@@ -652,13 +794,23 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                 let local = strip_ns(&name);
                 depth += 1;
 
-                if is_item_tag(local) && !in_item {
+                if !in_item && local == "Items" {
+                    items_depth = Some(depth);
+                }
+                if is_item_tag(local) && !in_item && items_depth == Some(depth - 1) {
+                    top_level_items += 1;
+                    if top_level_items > 1 {
+                        return Err(malformed("GetItem answered more than one item"));
+                    }
                     in_item = true;
                     item_depth = depth;
                     wire_kind = local.to_string();
                 }
                 if in_item && local == "Attachments" {
                     in_attachments = true;
+                }
+                if in_item && !in_attachments {
+                    flags.start(local, depth, item_depth);
                 }
                 if in_attachments && is_attachment_tag(local) && current_attachment.is_none() {
                     attachment_depth = depth;
@@ -676,7 +828,6 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                         "From" => in_from = true,
                         "ToRecipients" => in_to = true,
                         "CcRecipients" => in_cc = true,
-                        "Categories" => in_categories = true,
                         _ => {}
                     }
                 }
@@ -698,6 +849,7 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                 // Direct-child `ItemId` only (Start form: one level below),
                 // and never one nested inside an attachment.
                 if in_item && !in_attachments && local == "ItemId" && depth == item_depth + 1 {
+                    item_ids_seen += 1;
                     item_id = attribute(e, "Id")?;
                     change_key = Some(attribute(e, "ChangeKey")?).filter(|s| !s.is_empty());
                 }
@@ -716,8 +868,12 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                 // Direct-child `ItemId` only (Empty form: child of the
                 // currently-open element at `depth`).
                 if in_item && !in_attachments && local == "ItemId" && depth == item_depth {
+                    item_ids_seen += 1;
                     item_id = attribute(e, "Id")?;
                     change_key = Some(attribute(e, "ChangeKey")?).filter(|s| !s.is_empty());
+                }
+                if in_item && !in_attachments {
+                    flags.empty(local, depth, item_depth);
                 }
             }
             Ok(Event::Text(ref e)) => super::push_text(e, &mut buf)
@@ -779,19 +935,16 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                         "Subject" => subject = Some(trimmed.to_string()),
                         "DateTimeReceived" => received_at = Some(trimmed.to_string()),
                         "Body" => body_html = Some(trimmed.to_string()),
-                        "IsRead" => is_read = trimmed == "true",
-                        "FlagStatus" => flag_status = Some(trimmed.to_string()),
-                        "String" if in_categories => categories.push(trimmed.to_string()),
                         "ItemClass" => item_class = trimmed.to_string(),
                         _ => {}
                     }
+                    flags.end(local, depth, item_depth, &buf);
                 }
 
                 match local {
                     "From" => in_from = false,
                     "ToRecipients" => in_to = false,
                     "CcRecipients" => in_cc = false,
-                    "Categories" => in_categories = false,
                     "Attachments" => in_attachments = false,
                     _ => {}
                 }
@@ -805,6 +958,7 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                 // close, `in_item` stays true to EOF).
                 if is_item_tag(local) && in_item && !in_attachments && depth == item_depth {
                     in_item = false;
+                    item_closed = true;
                 }
 
                 buf.clear();
@@ -820,6 +974,12 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
     if item_id.is_empty() {
         return Err(malformed("No item found in GetItem response"));
     }
+    if item_ids_seen > 1 {
+        return Err(malformed("GetItem item carried more than one ItemId"));
+    }
+    if !item_closed {
+        return Err(malformed("GetItem response ended inside its item"));
+    }
 
     Ok(EwsItem {
         wire_kind,
@@ -831,9 +991,9 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
         received_at,
         body_preview: None,
         body_html,
-        is_read,
-        flag_status,
-        categories,
+        is_read: flags.is_read,
+        flag_status: flags.flag_status,
+        categories: flags.categories,
         item_class: default_item_class(&item_class),
         to_recipients,
         cc_recipients,
@@ -1248,9 +1408,9 @@ mod tests {
             Some("jane@contoso.com")
         );
         assert_eq!(result.items[0].sender_name.as_deref(), Some("Jane Doe"));
-        assert!(result.items[0].is_read);
+        assert_eq!(result.items[0].is_read, Observed::Value(true));
         assert_eq!(result.items[1].item_id, "AAMkItem2=");
-        assert!(!result.items[1].is_read);
+        assert_eq!(result.items[1].is_read, Observed::Value(false));
         assert_eq!(
             result.items[1].received_at.as_deref(),
             Some("2026-02-28T14:15:00Z")
@@ -1633,7 +1793,7 @@ mod tests {
         assert_eq!(item.change_key.as_deref(), Some("CK1"));
         assert_eq!(item.subject.as_deref(), Some("Company Policy"));
         assert_eq!(item.body_html.as_deref(), Some("<p>Read this</p>"));
-        assert!(item.is_read);
+        assert_eq!(item.is_read, Observed::Value(true));
         assert_eq!(item.sender_email.as_deref(), Some("hr@contoso.com"));
         assert_eq!(item.to_recipients.len(), 1);
         assert_eq!(item.to_recipients[0].email, "staff@contoso.com");
@@ -1765,7 +1925,7 @@ mod tests {
         assert_eq!(item.subject.as_deref(), Some("Quarterly Review"));
         assert_eq!(item.sender_email.as_deref(), Some("alice@contoso.com"));
         assert_eq!(item.sender_name.as_deref(), Some("Alice Smith"));
-        assert!(item.is_read);
+        assert_eq!(item.is_read, Observed::Value(true));
         assert_eq!(item.item_class, "IPM.Note");
         assert!(item.body_html.is_some());
         assert!(item.body_html.as_deref().unwrap_or("").contains("<html>"));
@@ -1775,6 +1935,184 @@ mod tests {
         assert_eq!(item.to_recipients[1].email, "carol@contoso.com");
         assert_eq!(item.cc_recipients.len(), 1);
         assert_eq!(item.cc_recipients[0].email, "dave@contoso.com");
+    }
+
+    fn get_item_xml(item_children: &str) -> String {
+        format!(
+            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+<m:GetItemResponse xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+  xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ResponseMessages>
+<m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+<m:Items>{item_children}</m:Items></m:GetItemResponseMessage></m:ResponseMessages>
+</m:GetItemResponse></s:Body></s:Envelope>"#
+        )
+    }
+
+    fn get_item_flags(children: &str) -> EwsItem {
+        parse_get_item_response(&get_item_xml(&format!(
+            r#"<t:Message><t:ItemId Id="I" ChangeKey="C"/>{children}</t:Message>"#
+        )))
+        .expect("flag evidence never fails the parse")
+    }
+
+    /// Flag evidence is recorded as evidence: valid values, absence, and
+    /// unusable occurrences stay distinct, and the parse itself never fails
+    /// over them (strictness belongs to the `FlagsOnly` projection).
+    #[test]
+    fn get_item_flag_evidence_keeps_absent_valid_and_malformed_apart() {
+        let item = get_item_flags(
+            r#"<t:IsRead>1</t:IsRead><t:Flag><t:FlagStatus>Flagged</t:FlagStatus></t:Flag>
+<t:Categories><t:String> Work </t:String><t:String>Home</t:String></t:Categories>"#,
+        );
+        assert_eq!(item.is_read, Observed::Value(true));
+        assert_eq!(item.flag_status, Observed::Value("Flagged".to_string()));
+        // Category text is kept verbatim, never renamed by trimming.
+        assert_eq!(
+            item.categories,
+            Observed::Value(vec![" Work ".to_string(), "Home".to_string()])
+        );
+
+        let none = get_item_flags("");
+        assert_eq!(none.is_read, Observed::Absent);
+        assert_eq!(none.flag_status, Observed::Absent);
+        assert_eq!(none.categories, Observed::Absent);
+
+        for (children, read, flag, categories) in [
+            ("<t:IsRead>yes</t:IsRead>", true, false, false),
+            ("<t:IsRead/>", true, false, false),
+            (
+                "<t:IsRead>true</t:IsRead><t:IsRead>false</t:IsRead>",
+                true,
+                false,
+                false,
+            ),
+            ("<t:Flag/>", false, true, false),
+            (
+                "<t:Flag><t:FlagStatus></t:FlagStatus></t:Flag>",
+                false,
+                true,
+                false,
+            ),
+            (
+                "<t:Flag><t:CompleteDate>x</t:CompleteDate></t:Flag>",
+                false,
+                true,
+                false,
+            ),
+            (
+                "<t:Flag><t:FlagStatus>Flagged</t:FlagStatus></t:Flag><t:Flag><t:FlagStatus>NotFlagged</t:FlagStatus></t:Flag>",
+                false,
+                true,
+                false,
+            ),
+            (
+                "<t:Categories><t:String>a</t:String></t:Categories><t:Categories/>",
+                false,
+                false,
+                true,
+            ),
+        ] {
+            let item = get_item_flags(children);
+            assert_eq!(item.is_read == Observed::Malformed, read, "{children}");
+            assert_eq!(item.flag_status == Observed::Malformed, flag, "{children}");
+            assert_eq!(
+                item.categories == Observed::Malformed,
+                categories,
+                "{children}"
+            );
+        }
+
+        // A read bit nested below the item (here inside an embedded item's
+        // attachment subtree, or a mailbox) is not the item's.
+        let nested = get_item_flags(
+            r#"<t:From><t:Mailbox><t:IsRead>true</t:IsRead></t:Mailbox></t:From>
+<t:Attachments><t:ItemAttachment><t:AttachmentId Id="A"/><t:Message>
+<t:IsRead>true</t:IsRead><t:Flag><t:FlagStatus>Flagged</t:FlagStatus></t:Flag>
+</t:Message></t:ItemAttachment></t:Attachments>"#,
+        );
+        assert_eq!(nested.is_read, Observed::Absent);
+        assert_eq!(nested.flag_status, Observed::Absent);
+
+        // An embedded message's own sender mailbox must not leave mailbox
+        // state open over the OUTER item's fields that follow it.
+        let after_embedded = get_item_flags(
+            r#"<t:Attachments><t:ItemAttachment><t:AttachmentId Id="A"/><t:Message>
+<t:From><t:Mailbox><t:EmailAddress>inner@x</t:EmailAddress></t:Mailbox></t:From>
+</t:Message></t:ItemAttachment></t:Attachments>
+<t:Subject>Outer</t:Subject><t:IsRead>true</t:IsRead>
+<t:Flag><t:FlagStatus>Flagged</t:FlagStatus></t:Flag>"#,
+        );
+        assert_eq!(after_embedded.is_read, Observed::Value(true));
+        assert_eq!(
+            after_embedded.flag_status,
+            Observed::Value("Flagged".to_string())
+        );
+        assert_eq!(after_embedded.subject.as_deref(), Some("Outer"));
+        assert_eq!(after_embedded.sender_email, None);
+    }
+
+    /// A body that ends inside its item cannot say whether `Flag` or
+    /// `Categories` were omitted, so it is malformed rather than an item
+    /// whose omitted properties read as unset.
+    #[test]
+    fn get_item_refuses_a_response_truncated_inside_the_item() {
+        let truncated = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+<m:GetItemResponse xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+  xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ResponseMessages>
+<m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+<m:Items><t:Message><t:ItemId Id="I" ChangeKey="C"/><t:IsRead>true</t:IsRead>"#;
+        assert!(matches!(
+            parse_get_item_response(truncated),
+            Err(EwsError::MalformedXml(_))
+        ));
+    }
+
+    /// One requested id, one answered item with one identity: a second
+    /// top-level item or a second direct `ItemId` would let identity and
+    /// flags come from different elements.
+    #[test]
+    fn get_item_refuses_a_second_item_or_identity() {
+        let two_items = get_item_xml(
+            r#"<t:Message><t:ItemId Id="I1"/></t:Message><t:Message><t:ItemId Id="I2"/></t:Message>"#,
+        );
+        assert!(matches!(
+            parse_get_item_response(&two_items),
+            Err(EwsError::MalformedXml(_))
+        ));
+        let two_ids =
+            get_item_xml(r#"<t:Message><t:ItemId Id="I1"/><t:ItemId Id="I2"/></t:Message>"#);
+        assert!(matches!(
+            parse_get_item_response(&two_ids),
+            Err(EwsError::MalformedXml(_))
+        ));
+    }
+
+    /// The `FindItem` parser is shared with the public contact and calendar
+    /// pages: unusable flag evidence on one item degrades that item's
+    /// evidence and never fails the page, and evidence never leaks between
+    /// items.
+    #[test]
+    fn find_items_flag_evidence_is_per_item_and_never_fails_the_page() {
+        let xml = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+<m:FindItemResponse xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+  xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ResponseMessages>
+<m:FindItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+<m:RootFolder TotalItemsInView="2" IncludesLastItemInRange="true"><t:Items>
+<t:Message><t:ItemId Id="I1"/><t:IsRead>maybe</t:IsRead><t:Flag/></t:Message>
+<t:Contact><t:ItemId Id="I2"/><t:Categories><t:String>VIP</t:String></t:Categories></t:Contact>
+</t:Items></m:RootFolder></m:FindItemResponseMessage></m:ResponseMessages>
+</m:FindItemResponse></s:Body></s:Envelope>"#;
+        let page = parse_find_items_response(xml).expect("the page still parses");
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].is_read, Observed::Malformed);
+        assert_eq!(page.items[0].flag_status, Observed::Malformed);
+        assert_eq!(page.items[0].categories, Observed::Absent);
+        assert_eq!(page.items[1].is_read, Observed::Absent);
+        assert_eq!(page.items[1].flag_status, Observed::Absent);
+        assert_eq!(
+            page.items[1].categories,
+            Observed::Value(vec!["VIP".to_string()])
+        );
     }
 
     #[test]

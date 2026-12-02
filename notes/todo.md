@@ -70,6 +70,18 @@ happen, plus one surface gap that matters if the consumer relies on it.
 
 Nothing hermetic can settle these.
 
+- **Graph REST move: does `ErrorItemNotFound` name the source only?**
+  `crates/graph/src/account/mutate.rs` `skips_absent_write` files a move
+  answered with native `ErrorItemNotFound` as `Skipped` (subject gone), on the
+  premise that only the source's absence produces that code and a missing
+  destination answers otherwise. If Graph answers `ErrorItemNotFound` for a
+  destination folder that does not exist (or is not addressable, such as a
+  public folder's bare EWS id sent to REST), a move into it reports a false
+  "already gone" and the message stays where it was. Surfaced by the
+  public-folder write spar. Needs a live probe of `/messages/{id}/move` against
+  a deleted destination; if it fires, absence needs independent source
+  evidence (a by-id read) before `Skipped`.
+
 - **Google `events_in_range` combines `orderBy=startTime` with
   `showDeleted=true`.** `crates/google/src/account/calendar.rs`. Google's docs
   bless `showDeleted=true` with `singleEvents=true`, and `orderBy=startTime`
@@ -473,27 +485,17 @@ face.
   moves can change the id, which today reaches the consumer only through
   sync. A cross-provider trait change; needs its own ruling.
 
-- **Graph public-folder mail writes over EWS.** `crates/graph/src/account/mutate.rs`,
-  `pim/messages.rs`. Flag writes, moves, destroys and the typed writers refuse
-  public-folder items as `Unsupported` before I/O, because Graph REST cannot
-  address them and the EWS client has no write operations. Building it means an
-  EWS arm (`UpdateItem` for `IsRead` / `Flag` / `Categories`, `MoveItem`,
-  `DeleteItem`) routed by the folder's `routing_map` headers, with change-key
-  preconditions, replacement ids after a move, etag-cache and ambiguous-
-  completion handling that meet the mutation contracts, and a capability
-  story for a namespace-specific write gap. Not built: nobody has ruled
-  public folders writable.
-  **Recommendation (yardstick, not a ruling):** build it. In an Exchange shop,
-  Outlook lets users flag, categorize, move and delete public-folder items
-  where their permissions allow; read-only public folders are a visible gap.
-  Large: its own wave.
-- **Undiscovered public-folder move destinations.** A public folder id is a
-  bare EWS `FolderId`; only discovery (`is_known_public_folder`) tells it
-  apart from a primary folder id, so a move into an undiscovered public
-  folder still goes to Graph REST and fails there.
-  **Recommendation (yardstick, not a ruling):** on a Graph REST refusal of an
-  id discovery did not know, run public-folder discovery once and retry the
-  route; part of the public-folder write wave above.
+- **Graph public-folder mail writes over EWS: links 2 to 5 of the chain.**
+  Build it (yardstick: Outlook lets users flag, categorize, move and delete
+  public-folder items where permissions allow). The chain, its link plan and
+  the spar findings live in `notes/public-folder-writes.md`; link 1 (truthful
+  EWS flag observation) has landed. Still refused locally as `Unsupported`:
+  every public-folder flag write, move, destroy and typed write
+  (`crates/graph/src/account/mutate.rs`, `pim/messages.rs`). The
+  undiscovered-destination case is folded into link 3 (public folder id
+  namespacing): discovery completeness cannot prove a bare id is not public,
+  and a REST refusal is no safe retry trigger because a move answered
+  `ErrorItemNotFound` is filed `Skipped` first.
 
 ## 5. Low priority
 

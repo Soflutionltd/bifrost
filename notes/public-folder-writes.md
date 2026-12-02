@@ -1,0 +1,134 @@
+# Public-folder mail writes over EWS: design and link plan
+
+Transient design for a chain. It replaces the two `notes/todo.md` entries
+"Graph public-folder mail writes over EWS" and "Undiscovered public-folder move
+destinations". Yardstick: in an Exchange shop, Outlook lets users flag,
+categorize, move and delete public-folder items where their permissions allow,
+so read-only public folders are a visible gap. That recommendation needs no
+owner ruling. Sparred with codex (session 01a2389c-034e-7cf2-991c-41892a3e9073).
+
+## Why a chain
+
+One change cannot land this correctly. The spar established, against the code:
+
+- No EWS write operation exists. The client issues single-id reads whose
+  error scan and the read-side error mapping (malformed XML is acknowledged
+  `ParseFailed`, terminal) are wrong for a write verdict.
+- A move changes the item's identity. `MutationSuccess::Applied` has nowhere to
+  carry a replacement id, and the sync move read-back hydrates the original id,
+  so an uncertain public move cannot be verified by the read-back that exists
+  today.
+- Discovery completeness cannot prove that a bare destination `FolderId` is not
+  public: the walk prunes on `EffectiveRights.Read`, folders appear after
+  attach, and `FindFolder` paging is not carried. This rules out the todo
+  entry's "rediscover after a REST refusal". The REST refusal is also no safe
+  trigger, because a move answered `ErrorItemNotFound` is filed `Skipped`
+  before any retry could run.
+- Until link 1, the EWS `FlagsOnly` observation carried only `\seen`, with an
+  absent `IsRead` read as unread. That was harmless only while public items
+  could never reach a write outcome.
+
+## Shape
+
+There are two executors under a shared admission decision. `mutate.rs` and the
+typed doors partition targets into REST ids and public ids instead of refusing
+the public ones. A `public_write` module owns the EWS side: `UpdateItem`,
+`MoveItem` and `DeleteItem` builders and per-operation verdict parsers, routing
+from the source folder's routing entry, and the mapping of each verdict onto
+the existing outcome lanes. The protocol-neutral parts sit above both
+executors: source and destination identity, caller preconditions, logical flag
+intent, what evidence proves absence, and per-submission accounting. A single
+planner emitting either a `$batch` subrequest or a SOAP body was rejected,
+because the two executors share nothing below the decision.
+
+## Links
+
+1. **Truthful EWS flag observation.** LANDED. The parsers record flag evidence
+   as `Observed` (absent, valid, malformed). `GetItem` asks for `item:Flag` and
+   `item:Categories`, plus `message:IsRead` on the known-Message shape.
+   `FlagsOnly` is strict through `ews_complete_flags`, and its refusals are
+   stamped `Protocol::Ews`. Typed `Message` shares the token projection
+   leniently, and inventory hashes raw evidence with unusable values as
+   unknown. `GetItem` must answer one completed item under `Items`, with one
+   identity equal to the requested id. The judge is unchanged. A native-id
+   mismatch currently classifies as `ParseFailed` rather than
+   `ContractViolation`; both fail the read, with no different recovery.
+   Open from link 1: whether the `Default` shape supplies `IsRead` for
+   `PostItem` and cache-miss reads is unverified against a live server. If it
+   does not, those `FlagsOnly` reads fail `MissingField`, and link 2 must find
+   another way to get a complete observation before it relies on flag
+   read-back for them.
+
+2. **EWS write verdict layer, bulk flag writes and bulk destroy.**
+   - One request per id.
+   - A strict verdict per operation: exactly one response message of the
+     expected operation, with consistent `ResponseClass` and `ResponseCode`,
+     and any returned identity validated.
+   - A dispatched request whose verdict is missing or unreadable goes to
+     `Uncertain` with write-specific transmission evidence. An explicit denial
+     is `Failed`. Only an `ErrorItemNotFound` proven to concern the source
+     takes the absence lane.
+   - `ReplayPolicy::Never` on every write. Sync's read-back decides
+     reassertion.
+   - `MessageDisposition` is `SaveOnly`. Read writes suppress read receipts.
+   - Flags: `IsRead`, `Flag` and `Categories` under the same expressibility
+     rules as REST. An incremental category op stays refused in bulk, and a
+     mixed op reports `FlagsPartiallyApplied`.
+   - Unversioned writes omit the `ChangeKey`. Verify the `AlwaysOverwrite`
+     path, and handle `ErrorChangeKeyRequiredForWriteOperations` explicitly.
+   - The versioned door keeps refusing public ids until it is pinned that
+     `NeverOverwrite` with the caller's `ChangeKey` enforces the guard for
+     these fields, per-user read state included. When it opens, it accepts
+     EWS-protocol Email validators only.
+   - `HardDelete` is for `bulk_destroy` only.
+   - Destroy read-back must not accept the synthetic missing-route
+     `NotFound(Message)` as proof of absence.
+   - A write denial must not reuse the read-side scope-revocation path and
+     evict a folder the user can still read.
+   - The flag judge widens here, to exactly the ops the writer admits.
+   - Prerequisite inside this link: poll convergence. The complete-scan
+     baseline compares observed flag state as well as the `ChangeKey`, because
+     Exchange keeps per-user read state in public folders and may not advance
+     the key. An old cursor with no flag baseline establishes one without
+     emitting spurious `Updated`.
+
+3. **Public folder id namespacing.** Public `FolderId`s become
+   self-identifying, as public item ids already are. Classification then no
+   longer depends on discovery completeness, and this dissolves the
+   undiscovered-destination entry.
+   - Specify the encodings of item ids, memberships and cursor scopes
+     together. The item-id codec splits on the first RS today, so a tagged
+     folder id inside it changes how existing ids parse.
+   - Decide the cutover for persisted bare ids, queued moves and scope keys.
+     Breaking them is acceptable pre-1.0. Silently reading an old public
+     destination as a Graph primary folder is not.
+   - A tagged destination without routing needs a route lookup or an explicit
+     routing failure.
+
+4. **Moves.**
+   - Resolve both routes, and require a mail container as destination.
+   - Request `ReturnNewItemIds`, and qualify a returned id with the
+     destination folder.
+   - Three outcomes carry different evidence: acknowledged with a replacement
+     id, acknowledged without one (still proof that the move landed), and no
+     reliable verdict (unresolved without destination-side correlation).
+   - Keep the original id as the batch correlation key and carry the
+     replacement separately. This changes the success payload and its
+     consumers.
+   - Decide moves into and out of public folders on EWS evidence, not by
+     analogy with the REST same-mailbox rule.
+   - Whether source routing headers suffice across content mailboxes is
+     unverified.
+
+5. **Typed doors.** `set_is_read`, `set_category` (read-modify-write under a
+   fresh `ChangeKey`, which is the Outlook "categorize" action), the starred
+   flag, `add_to_container` and `move_messages`, with typed partial-commit
+   accounting. `set_importance` and generic extended-property writes are not
+   part of the request, and stay refused pending their own ruling.
+
+## Standing constraints
+
+Exchange Online is retiring EWS, and Microsoft has announced no Graph
+replacement for generic public-folder item access. On-premises Exchange keeps
+EWS. The capability is therefore conditional on an EWS-enabled deployment, and
+`reference/graph.md` says so beside the public-folder text.

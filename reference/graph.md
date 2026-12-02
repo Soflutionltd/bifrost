@@ -1803,13 +1803,39 @@ inventory-entry projection) for the body-bearing projections, `FlagsOnly` for
 projections degrade to `Metadata` for the same reason the REST arm does -
 `RawMime` means assembled RFC822, and `GetItem` returns a parsed HTML body.
 
-The EWS `FlagsOnly` observation carries only `\seen`, and the EWS parser
-defaults `is_read` to `false` when `IsRead` is missing. That is a recorded
-exception to the `get_stream` contract that a `FlagsOnly` success is the
-object's whole flag state. It is harmless for reassertion: every mutation door
-refuses public-folder items locally as `Unsupported` (see the flag-write
-section), so they never reach a reassertable outcome, and the flag judge
-refuses any token other than `\seen` on them.
+An EWS `FlagsOnly` success is the item's whole modeled flag state, in the
+vocabulary the REST mapper writes: `\seen` from `IsRead`, `\flagged` only for
+`FlagStatus` `Flagged` (`Complete` is not flagged), one `category:` token per
+category. `GetItem` asks every shape for `item:Flag` and `item:Categories`,
+and the known-`Message` shape for `message:IsRead`; posts and cache misses
+rely on the `Default` shape for the read bit. The parsers record each flag
+property as evidence (`ews::Observed`: absent, one valid value, or malformed -
+unparseable text, a `Flag` without exactly one non-empty `FlagStatus`, or any
+repeated occurrence) and never fail a response over it, because the
+`FindItem` parser also serves the public contact and calendar pages and the
+`GetItem` parser also serves body reads. Strictness lives at the projection
+(`get::ews_complete_flags`), the EWS twin of the REST `FlagsOnly` rule: an
+absent read bit is `Protocol(MissingField)` and an unusable one, an unknown
+status or malformed categories `Protocol(ParseFailed)`, never "unread". The
+EWS wire omits a property that has no value, so an absent `Flag` means not
+flagged and absent `Categories` means none. The typed `Message` projection
+shares the token projection (`get::ews_flag_tokens`) but stays lenient,
+reading an unknown read bit as unread as the REST typed path does. The
+inventory fingerprint hashes the raw evidence instead (`Complete` and
+`NotFlagged` stay distinct statuses there), with unusable evidence hashed as
+unknown. `GetItem` must answer exactly one completed item, a direct child of
+the response's `Items`, with one direct `ItemId` equal to the requested
+native id, or the read is malformed: both doors wrap the answer in the id the
+caller asked for, so a read-back comparing ids could not catch a different
+item otherwise, and omitted properties mean "unset" only on an item that
+closed. The flag judge still refuses any token other than `\seen` on
+a public item, because no EWS flag writer exists (see the flag-write
+section).
+
+Every public-folder path, reads included, needs an EWS-enabled deployment.
+Microsoft is retiring EWS in Exchange Online and has announced no Graph
+replacement for generic public-folder item access; on-premises Exchange keeps
+EWS.
 
 Attachment bytes route through `open_blob`: the blob locator carries the
 folder-qualified message id, so `GraphBlobKind::Ews` fetches via SOAP
@@ -3213,8 +3239,9 @@ compare ASCII-case-insensitively while writes retain their display spelling.
 This matches shared `Flag` identity: an enterprise Outlook user expects
 equivalent flag spellings to edit the same state regardless of insertion order. Unmodeled tokens
 are Indeterminate, even beside modeled tokens. Completed flags observe as
-unflagged. Public EWS items can judge only seen (see "Public-folder
-hydration" for the EWS `IsRead` exception).
+unflagged. Public EWS items can judge only seen: their observation carries
+the whole vocabulary (see "Public-folder hydration"), but no EWS flag writer
+exists yet to establish anything else.
 
 ## Partial commitment of direct writes
 

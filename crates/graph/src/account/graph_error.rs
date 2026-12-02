@@ -1414,16 +1414,37 @@ pub(crate) fn protocol_violation(
     attempt: AttemptCause,
     detail: impl Into<String>,
 ) -> AccountError {
+    protocol_violation_on(
+        GraphErrorContext::graph(operation),
+        inner,
+        scope,
+        attempt,
+        detail,
+    )
+}
+
+/// `protocol_violation` for an answer from the protocol `ctx` names, so an
+/// EWS answer that broke its contract is stamped `Protocol::Ews` in both the
+/// context and the wire cause rather than as a Graph REST failure.
+#[must_use]
+pub(crate) fn protocol_violation_on(
+    ctx: GraphErrorContext,
+    inner: ProtocolErrorKind,
+    scope: Option<ErrorScope>,
+    attempt: AttemptCause,
+    detail: impl Into<String>,
+) -> AccountError {
+    let operation = ctx.operation;
     let detail = DiagnosticText::support_only(detail.into());
     let mut builder = AccountErrorBuilder::new(PrimaryCause::Protocol {
         kind: inner,
         wire: WireCause::MalformedResponse {
-            protocol: Protocol::Graph,
+            protocol: ctx.protocol,
             detail: Some(detail.clone()),
         },
     })
     .operation(operation)
-    .context(GraphErrorContext::graph(operation).identity())
+    .context(ctx.identity())
     .text(detail)
     .push_cause(Cause::Attempt(attempt));
     if let Some(scope) = scope {

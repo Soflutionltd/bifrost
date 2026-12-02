@@ -23,9 +23,9 @@ fn ews_item() -> crate::ews::EwsItem {
         received_at: Some("2026-01-02T03:04:05Z".to_string()),
         body_preview: Some("preview text".to_string()),
         body_html: Some("<p>preview text</p>".to_string()),
-        is_read: true,
-        flag_status: None,
-        categories: Vec::new(),
+        is_read: crate::ews::Observed::Value(true),
+        flag_status: crate::ews::Observed::Absent,
+        categories: crate::ews::Observed::Absent,
         item_class: "IPM.Note".to_string(),
         to_recipients: vec![crate::ews::EwsRecipient {
             email: "reader@contoso.com".to_string(),
@@ -144,6 +144,59 @@ async fn nc2a_single_id_hydration_refuses_returned_contact_after_mail_cache_hit(
     );
 }
 
+/// Both doors wrap a `GetItem` answer in the id the caller asked for, so an
+/// answer naming a different native item must be refused at the EWS read,
+/// not projected under the requested id.
+#[tokio::test]
+async fn get_item_answering_a_different_item_is_refused() {
+    use bifrost_net::test_support::{Canned, ScriptedDispatch, scripted_account};
+    use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource, TokenSource};
+    use std::sync::Arc;
+
+    let response = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+<m:GetItemResponse xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+  xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ResponseMessages>
+<m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+<m:Items><t:Message><t:ItemId Id="someone-else" ChangeKey="CK1"/>
+<t:ItemClass>IPM.Note</t:ItemClass><t:IsRead>true</t:IsRead></t:Message></m:Items>
+</m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#;
+    let script = ScriptedDispatch::new([Canned::Response {
+        status: reqwest::StatusCode::OK,
+        headers: reqwest::header::HeaderMap::new(),
+        body: Bytes::from(response),
+    }]);
+    let token_source: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
+    let net = scripted_account(
+        &script,
+        NetConfig::default(),
+        Vec::new(),
+        Arc::clone(&token_source),
+        RetryPolicy::disabled(),
+    );
+    let client =
+        GraphClient::with_account_net(net, "https://graph.contoso.test/v1.0", token_source);
+    let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
+    let folder = FolderId("AAMkPF=".to_string());
+    account
+        .seed_public_folder_for_tests(
+            folder.clone(),
+            crate::account::cursor::PublicFolderRouting {
+                anchor_mailbox: "content@contoso.com".to_string(),
+                public_folder_mailbox: Some("pf@contoso.com".to_string()),
+            },
+        )
+        .await;
+
+    let id = encode_public_item_id(&folder, "notice-1");
+    let error = message_hydrate(account, id, HydrationProjection::Headers)
+        .await
+        .expect_err("a different item is not the requested one");
+    assert!(
+        matches!(error.kind(), bifrost_types::AccountErrorKind::Protocol(_)),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn primary_and_foreign_ids_stay_on_the_rest_read_arm() {
     assert_eq!(ews_read_folder(&ObjectId("notice-1".to_string())), None);
@@ -197,6 +250,24 @@ fn ews_item_projects_to_message_keyed_by_the_qualified_id() {
     assert_eq!(message.memberships, vec![MembershipScope::Folder(folder)]);
     assert!(message.flags.contains("\\seen"));
     assert!(message.date.is_some());
+}
+
+// The typed projection carries the same flag vocabulary as the bulk
+// `FlagsOnly` door: it used to drop flag status and categories.
+#[test]
+fn ews_typed_message_carries_flagged_and_categories() {
+    let folder = FolderId("AAMkPF=".to_string());
+    let mut item = ews_item();
+    item.flag_status = crate::ews::Observed::Value("Flagged".to_string());
+    item.categories = crate::ews::Observed::Value(vec!["Work".to_string()]);
+    let message = message_from_ews_item(
+        encode_public_item_id(&folder, "notice-1"),
+        &item,
+        &folder,
+        HydrationProjection::Headers,
+    );
+    assert!(message.flags.contains("\\flagged"));
+    assert!(message.flags.contains("category:Work"));
 }
 
 #[test]

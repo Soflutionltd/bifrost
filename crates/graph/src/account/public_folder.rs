@@ -576,10 +576,16 @@ pub(crate) fn item_to_inventory_entry(
                 })
                 .unwrap_or(ServerVersion::Unavailable),
             size: None,
+            // Unusable evidence hashes as unknown (`None` / no status / no
+            // categories), never as "unread" or "unflagged".
             flags_hash: super::inventory::tracked_flags_hash(
-                Some(item.is_read),
-                item.flag_status.as_deref(),
-                item.categories.iter().map(String::as_str),
+                item.is_read.value().copied(),
+                item.flag_status.value().map(String::as_str),
+                item.categories
+                    .value()
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
             ),
         },
         thread_id: None,
@@ -1988,9 +1994,9 @@ mod tests {
             received_at: received.map(str::to_string),
             body_preview: None,
             body_html: None,
-            is_read,
-            flag_status: None,
-            categories: Vec::new(),
+            is_read: crate::ews::Observed::Value(is_read),
+            flag_status: crate::ews::Observed::Absent,
+            categories: crate::ews::Observed::Absent,
             item_class: "IPM.Note".to_string(),
             to_recipients: Vec::new(),
             cc_recipients: Vec::new(),
@@ -2113,11 +2119,20 @@ mod tests {
             .fingerprint
             .flags_hash;
         let mut changed = base.clone();
-        changed.flag_status = Some("Flagged".to_string());
-        changed.categories = vec!["Important".to_string()];
+        changed.flag_status = crate::ews::Observed::Value("Flagged".to_string());
+        changed.categories = crate::ews::Observed::Value(vec!["Important".to_string()]);
         assert_ne!(
             base_hash,
             item_to_inventory_entry(&changed, &folder, "owner")
+                .fingerprint
+                .flags_hash
+        );
+        // An unknown read bit is not "unread": it hashes apart from false.
+        let mut unknown = base.clone();
+        unknown.is_read = crate::ews::Observed::Absent;
+        assert_ne!(
+            base_hash,
+            item_to_inventory_entry(&unknown, &folder, "owner")
                 .fingerprint
                 .flags_hash
         );

@@ -189,16 +189,31 @@ async fn fetch_ews_outcomes(
                     },
                 ),
             ))),
-            Ok(item) => outcomes.push(ItemOutcome::Succeeded(BatchSuccess::new(
-                batch_id,
-                hydrated_from_ews_item(
+            Ok(item) => outcomes.push(
+                match hydrated_from_ews_item(
                     id.clone(),
                     &item,
                     folder,
                     &routing.anchor_mailbox,
                     projection,
-                ),
-            ))),
+                ) {
+                    Ok(hydrated) => ItemOutcome::Succeeded(BatchSuccess::new(batch_id, hydrated)),
+                    Err((kind, detail)) => ItemOutcome::Failed(BatchFailure::new(
+                        batch_id,
+                        super::graph_error::protocol_violation_on(
+                            GraphErrorContext::ews(AccountOperation::Hydrate),
+                            kind,
+                            Some(ErrorScope::Message {
+                                id: (id.0.clone()).into(),
+                            }),
+                            bifrost_types::AttemptCause::new(
+                                bifrost_types::TransmissionState::Acknowledged,
+                            ),
+                            format!("EWS FlagsOnly hydration for {}: {detail}", id.0),
+                        ),
+                    )),
+                },
+            ),
             Err(error) => outcomes.push(ItemOutcome::Failed(BatchFailure::new(
                 batch_id,
                 super::graph_error::ews_error_to_account_error(
@@ -228,16 +243,17 @@ async fn fetch_ews_outcomes(
 /// the consumer can pull the bytes through `open_blob`.
 ///
 /// Pure over the already-fetched item, so the projection is unit-pinnable
-/// without a live EWS server.
+/// without a live EWS server. Fails only for `FlagsOnly`, whose success
+/// must be the item's whole flag state (see `ews_complete_flags`).
 pub(crate) fn hydrated_from_ews_item(
     id: ObjectId,
     item: &crate::ews::EwsItem,
     folder: &FolderId,
     content_mailbox: &str,
     projection: Projection,
-) -> HydratedObject {
+) -> Result<HydratedObject, (bifrost_types::ProtocolErrorKind, &'static str)> {
     let kind = match projection {
-        Projection::FlagsOnly => HydratedObjectKind::FlagsOnly(ews_flags(item)),
+        Projection::FlagsOnly => HydratedObjectKind::FlagsOnly(ews_complete_flags(item)?),
         _ => HydratedObjectKind::Metadata(super::public_folder::item_to_inventory_entry(
             item,
             folder,
@@ -249,18 +265,70 @@ pub(crate) fn hydrated_from_ews_item(
         .iter()
         .map(|attachment| super::blob::blob_handle_from_ews_attachment(&id, attachment))
         .collect();
-    HydratedObject { id, kind, blobs }
+    Ok(HydratedObject { id, kind, blobs })
 }
 
-/// The canonical flag set an EWS item carries. EWS surfaces only the
-/// read/unread bit on this shape (no categories, no flag status), so
-/// `\seen` is the whole vocabulary.
-fn ews_flags(item: &crate::ews::EwsItem) -> FlagSet {
+/// The modeled flag tokens an EWS item's USABLE evidence carries, in the
+/// same vocabulary the REST mapper (`flags_from_value`) writes: `\seen`
+/// from a read bit, `\flagged` only for `FlagStatus` `Flagged` (`Complete`
+/// is not flagged, as on REST), one `category:` token per category.
+/// Lenient: unusable evidence contributes nothing. That matches the REST
+/// typed message projection, which reads a missing `isRead` as unread; only
+/// the `FlagsOnly` door is strict (`ews_complete_flags`).
+pub(crate) fn ews_flag_tokens(item: &crate::ews::EwsItem) -> FlagSet {
     let mut flags = FlagSet::new();
-    if item.is_read {
+    if item.is_read.value() == Some(&true) {
         flags.insert(crate::account::flags::GraphFlag::Read.token());
     }
+    if item
+        .flag_status
+        .value()
+        .is_some_and(|status| status.eq_ignore_ascii_case("flagged"))
+    {
+        flags.insert(crate::account::flags::GraphFlag::Flagged.token());
+    }
+    if let Some(categories) = item.categories.value() {
+        flags.extend(
+            categories
+                .iter()
+                .map(|category| crate::account::flags::GraphFlag::Category(category).token()),
+        );
+    }
     flags
+}
+
+/// The whole flag state of an EWS item, or why the answer cannot state it.
+///
+/// The EWS twin of the REST `FlagsOnly` rule (`decode_complete_flags`): a
+/// read bit that is absent or unreadable is `MissingField` / `ParseFailed`,
+/// never "unread"; a `Flag` that is present must carry one known status.
+/// Adapted to the EWS wire, which omits a property that has no value rather
+/// than sending an empty one: an absent `Flag` is "not flagged" and absent
+/// `Categories` is "no categories". A repeated container is `ParseFailed`.
+pub(crate) fn ews_complete_flags(
+    item: &crate::ews::EwsItem,
+) -> Result<FlagSet, (bifrost_types::ProtocolErrorKind, &'static str)> {
+    use crate::ews::Observed;
+    use bifrost_types::ProtocolErrorKind::{MissingField, ParseFailed};
+    match item.is_read {
+        Observed::Value(_) => {}
+        Observed::Absent => return Err((MissingField, "missing IsRead")),
+        Observed::Malformed => return Err((ParseFailed, "invalid IsRead")),
+    }
+    match &item.flag_status {
+        Observed::Absent => {}
+        Observed::Value(status)
+            if ["Flagged", "NotFlagged", "Complete"]
+                .iter()
+                .any(|known| status.eq_ignore_ascii_case(known)) => {}
+        Observed::Value(_) | Observed::Malformed => {
+            return Err((ParseFailed, "invalid Flag/FlagStatus"));
+        }
+    }
+    if item.categories == Observed::Malformed {
+        return Err((ParseFailed, "invalid Categories"));
+    }
+    Ok(ews_flag_tokens(item))
 }
 
 /// Project a hydration chunk into `ItemOutcome` envelopes.
@@ -1007,9 +1075,9 @@ mod tests {
             received_at: Some("2026-03-01T10:30:00Z".to_string()),
             body_preview: None,
             body_html: Some("<p>Read this</p>".to_string()),
-            is_read: true,
-            flag_status: None,
-            categories: Vec::new(),
+            is_read: crate::ews::Observed::Value(true),
+            flag_status: crate::ews::Observed::Absent,
+            categories: crate::ews::Observed::Absent,
             item_class: "IPM.Note".to_string(),
             to_recipients: Vec::new(),
             cc_recipients: Vec::new(),
@@ -1051,7 +1119,8 @@ mod tests {
                 &folder,
                 "content@contoso.com",
                 projection,
-            );
+            )
+            .unwrap();
             // The hydrated id is the folder-qualified id the caller asked
             // for, identical to the inventory entry's.
             assert_eq!(hydrated.id, id);
@@ -1092,13 +1161,82 @@ mod tests {
             &folder,
             "content@contoso.com",
             Projection::FlagsOnly,
-        );
+        )
+        .unwrap();
         match flags.kind {
             HydratedObjectKind::FlagsOnly(flags) => {
                 assert!(flags.contains("\\seen"));
                 assert_eq!(flags.len(), 1);
             }
             other => panic!("expected FlagsOnly, got {other:?}"),
+        }
+    }
+
+    /// An EWS `FlagsOnly` success is the item's WHOLE modeled flag state, in
+    /// the vocabulary the REST mapper writes: flagged and categories ride
+    /// with the read bit, and `Complete` is not flagged.
+    #[test]
+    fn ews_flags_only_carries_flagged_and_categories() {
+        use crate::ews::Observed;
+        let folder = FolderId("AAMkPF=".to_string());
+        let id = super::super::foreign::encode_public_item_id(&folder, "AAMkItem=");
+        let mut item = ews_item();
+        item.is_read = Observed::Value(false);
+        item.flag_status = Observed::Value("Flagged".to_string());
+        item.categories = Observed::Value(vec!["Work".to_string(), " Spaced ".to_string()]);
+        let hydrated =
+            hydrated_from_ews_item(id.clone(), &item, &folder, "c@x", Projection::FlagsOnly)
+                .unwrap();
+        let HydratedObjectKind::FlagsOnly(flags) = hydrated.kind else {
+            panic!("expected FlagsOnly");
+        };
+        let expected: FlagSet = ["\\flagged", "category:Work", "category: Spaced "]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(flags, expected);
+
+        item.flag_status = Observed::Value("Complete".to_string());
+        assert!(!ews_complete_flags(&item).unwrap().contains("\\flagged"));
+    }
+
+    /// The EWS twin of `rest_flags_only_requires_every_modeled_field`: a
+    /// `FlagsOnly` success must never report an unknown read bit as unread or
+    /// a status-less flag as unset. Absent `Flag` / `Categories` are EWS's
+    /// spelling of "none" and stay legal.
+    #[test]
+    fn ews_flags_only_requires_usable_flag_evidence() {
+        use crate::ews::Observed;
+        use bifrost_types::ProtocolErrorKind::{MissingField, ParseFailed};
+        let base = ews_item();
+        assert!(
+            ews_complete_flags(&base).is_ok(),
+            "absent Flag/Categories is none"
+        );
+        let mutate = |case: usize, item: &mut crate::ews::EwsItem| match case {
+            0 => item.is_read = Observed::Absent,
+            1 => item.is_read = Observed::Malformed,
+            2 => item.flag_status = Observed::Malformed,
+            3 => item.flag_status = Observed::Value("Bogus".into()),
+            _ => item.categories = Observed::Malformed,
+        };
+        let kinds = [
+            MissingField,
+            ParseFailed,
+            ParseFailed,
+            ParseFailed,
+            ParseFailed,
+        ];
+        for (case, kind) in kinds.into_iter().enumerate() {
+            let mut item = base.clone();
+            mutate(case, &mut item);
+            assert_eq!(ews_complete_flags(&item).map_err(|(k, _)| k), Err(kind));
+            // The body-bearing projections never fail over flag evidence.
+            let folder = FolderId("AAMkPF=".to_string());
+            let id = super::super::foreign::encode_public_item_id(&folder, "AAMkItem=");
+            assert!(
+                hydrated_from_ews_item(id, &item, &folder, "c@x", Projection::Metadata).is_ok()
+            );
         }
     }
 
@@ -1393,6 +1531,7 @@ mod tests {
             <t:{element}>
               <t:ItemId Id="AAMkItem=" ChangeKey="CK1"/>
               <t:ItemClass>{item_class}</t:ItemClass>
+              <t:IsRead>false</t:IsRead>
             </t:{element}>
           </m:Items>
         </m:GetItemResponseMessage>
@@ -1401,6 +1540,63 @@ mod tests {
   </s:Body>
 </s:Envelope>"#
         )
+    }
+
+    /// Through the real batch door: a `FlagsOnly` answer with no read bit is
+    /// one per-item `MissingField` failure stamped as the EWS answer it was,
+    /// while a `Metadata` read of the same answer still succeeds.
+    #[tokio::test]
+    async fn ews_flags_only_without_a_read_bit_fails_per_item_as_ews() {
+        use bifrost_net::test_support::{Canned, ScriptedDispatch, scripted_account};
+        use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource, TokenSource};
+        use std::sync::Arc;
+
+        let mut answer = get_item_soap("Message", "IPM.Note");
+        answer = answer.replace("<t:IsRead>false</t:IsRead>", "");
+        let script = ScriptedDispatch::new((0..2).map(|_| Canned::Response {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from(answer.clone()),
+        }));
+        let token_source: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
+        let net = scripted_account(
+            &script,
+            NetConfig::default(),
+            Vec::new(),
+            Arc::clone(&token_source),
+            RetryPolicy::disabled(),
+        );
+        let client =
+            GraphClient::with_account_net(net, "https://graph.contoso.test/v1.0", token_source);
+        let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
+        let folder = FolderId("AAMkPF=".to_string());
+        account
+            .seed_public_folder_for_tests(
+                folder.clone(),
+                crate::account::cursor::PublicFolderRouting {
+                    anchor_mailbox: "content@contoso.com".to_string(),
+                    public_folder_mailbox: None,
+                },
+            )
+            .await;
+        let id = super::super::foreign::encode_public_item_id(&folder, "AAMkItem=");
+        let target = [(id.clone(), folder.clone())];
+
+        let flags = fetch_ews_outcomes(&account, &target, Projection::FlagsOnly).await;
+        let [ItemOutcome::Failed(failure)] = flags.as_slice() else {
+            panic!("one per-item failure: {flags:?}");
+        };
+        assert_eq!(failure.item, id);
+        assert_eq!(
+            failure.error.kind(),
+            &bifrost_types::AccountErrorKind::Protocol(
+                bifrost_types::ProtocolErrorKind::MissingField
+            )
+        );
+        assert_eq!(failure.error.protocol(), Some(bifrost_types::Protocol::Ews));
+
+        let metadata = fetch_ews_outcomes(&account, &target, Projection::Metadata).await;
+        assert!(matches!(metadata.as_slice(), [ItemOutcome::Succeeded(_)]));
     }
 
     fn ews_item_of_class(item_id: &str, item_class: &str) -> crate::ews::EwsItem {

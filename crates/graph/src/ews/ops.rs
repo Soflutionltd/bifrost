@@ -88,7 +88,18 @@ impl EwsClient {
         let xml = self
             .execute(&body, headers, bifrost_net::ReplayPolicy::Idempotent)
             .await?;
-        parse_get_item_response(&xml)
+        let item = parse_get_item_response(&xml)?;
+        // The caller wraps the answer in the id it ASKED for, so a read-back
+        // that checks the wrapper cannot notice a different item coming
+        // back. The native identity is checked here, once, for every door.
+        if item.item_id != item_id {
+            return Err(EwsError::MalformedXml(
+                bifrost_types::DiagnosticText::support_only(
+                    "GetItem answered a different item than the one requested".to_string(),
+                ),
+            ));
+        }
+        Ok(item)
     }
 
     /// Fetch one attachment's bytes. EWS has no byte-stream attachment
@@ -200,13 +211,20 @@ fn find_items_body(folder_id: &str, since: Option<&str>, offset: u32, max_entrie
 
 // Class-conditional: the `message:` field URIs are only valid against a
 // `<t:Message>`, so a contact or calendar item gets the class-agnostic
-// subset. See the `get_item` doc comment. The `Message` arm is byte-identical
-// to the historical unconditional body.
+// subset. See the `get_item` doc comment.
+//
+// `item:Flag` and `item:Categories` are item-level and asked of every shape,
+// so a `FlagsOnly` hydration observes the whole modeled flag vocabulary
+// (read, flagged, categories). `message:IsRead` is asked only where the item
+// is known to be a `Message`; posts and cache misses rely on the `Default`
+// shape for the read bit, and the `FlagsOnly` door refuses an item whose
+// answer carries none rather than calling it unread.
 fn get_item_body(item_id: &str, shape: super::EwsItemShape) -> String {
     let escaped_id = xml_escape(item_id);
     let message_properties = match shape {
         super::EwsItemShape::Message => {
-            "\n      <t:FieldURI FieldURI=\"message:ToRecipients\"/>\
+            "\n      <t:FieldURI FieldURI=\"message:IsRead\"/>\
+             \n      <t:FieldURI FieldURI=\"message:ToRecipients\"/>\
              \n      <t:FieldURI FieldURI=\"message:CcRecipients\"/>"
         }
         super::EwsItemShape::NonMessage => "",
@@ -218,7 +236,9 @@ fn get_item_body(item_id: &str, shape: super::EwsItemShape) -> String {
     <t:AdditionalProperties>
       <t:FieldURI FieldURI="item:ItemClass"/>
       <t:FieldURI FieldURI="item:Body"/>
-      <t:FieldURI FieldURI="item:Attachments"/>{message_properties}
+      <t:FieldURI FieldURI="item:Attachments"/>
+      <t:FieldURI FieldURI="item:Flag"/>
+      <t:FieldURI FieldURI="item:Categories"/>{message_properties}
     </t:AdditionalProperties>
     <t:BodyType>HTML</t:BodyType>
   </m:ItemShape>
@@ -326,11 +346,11 @@ mod tests {
         assert!(body.contains("<t:BodyType>HTML</t:BodyType>"));
     }
 
-    /// The message arm must stay BYTE-identical to the historical
-    /// unconditional body: the whole point of the class-conditional shape is
-    /// that mail hydration is untouched by it.
+    /// The message arm, pinned verbatim: the historical body plus the flag
+    /// vocabulary (`item:Flag`, `item:Categories`, `message:IsRead`) a
+    /// `FlagsOnly` observation must carry whole.
     #[test]
-    fn the_message_shape_is_the_historical_body_verbatim() {
+    fn the_message_shape_is_pinned_verbatim() {
         let expected = r#"<m:GetItem>
   <m:ItemShape>
     <t:BaseShape>Default</t:BaseShape>
@@ -338,6 +358,9 @@ mod tests {
       <t:FieldURI FieldURI="item:ItemClass"/>
       <t:FieldURI FieldURI="item:Body"/>
       <t:FieldURI FieldURI="item:Attachments"/>
+      <t:FieldURI FieldURI="item:Flag"/>
+      <t:FieldURI FieldURI="item:Categories"/>
+      <t:FieldURI FieldURI="message:IsRead"/>
       <t:FieldURI FieldURI="message:ToRecipients"/>
       <t:FieldURI FieldURI="message:CcRecipients"/>
     </t:AdditionalProperties>
@@ -368,7 +391,9 @@ mod tests {
             !body.contains("message:"),
             "leaked a message property: {body}"
         );
-        // Still the properties both projections actually read.
+        // Still the properties both projections actually read, flags included.
+        assert!(body.contains(r#"FieldURI="item:Flag""#));
+        assert!(body.contains(r#"FieldURI="item:Categories""#));
         assert!(body.contains(r#"FieldURI="item:Body""#));
         assert!(body.contains(r#"FieldURI="item:Attachments""#));
         assert!(body.contains("<t:BodyType>HTML</t:BodyType>"));

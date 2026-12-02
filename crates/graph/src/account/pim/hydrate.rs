@@ -149,10 +149,9 @@ pub(super) fn message_from_ews_item(
     } else {
         Vec::new()
     };
-    let mut flags = FlagSet::new();
-    if item.is_read {
-        flags.insert(crate::account::flags::GraphFlag::Read.token());
-    }
+    // The same token projection the bulk `FlagsOnly` door uses, lenient as
+    // the REST typed projection is: an unknown read bit reads as unread.
+    let flags = crate::account::get::ews_flag_tokens(item);
     Message {
         id,
         // EWS `GetItem` on the message shape returns no conversation id,
@@ -174,8 +173,7 @@ pub(super) fn message_from_ews_item(
         date: item.received_at.as_deref().and_then(parse_graph_datetime),
         memberships: vec![MembershipScope::Folder(folder.clone())],
         flags,
-        // EWS surfaces only the read bit on this shape; no importance field
-        // is requested, so every public item is Normal.
+        // No importance field is requested, so every public item is Normal.
         importance: Importance::Normal,
         body_text,
         body_html,

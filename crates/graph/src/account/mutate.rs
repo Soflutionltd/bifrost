@@ -1060,9 +1060,12 @@ fn flag_op_requires_category_rmw(op: &FlagOp) -> bool {
 /// canonicalized the way `patch_for_flags` writes it (`graph_flag_field`
 /// aliases; a case-SENSITIVE `category:` prefix, exactly like
 /// `categories_from_flags`), and any token the write does not model makes the
-/// op `Indeterminate`, even beside modeled ones. Public-folder items are
-/// observed through EWS, which carries only `\seen`, so any other token on
-/// such an item is `Indeterminate` too. `flagStatus == complete` observes as
+/// op `Indeterminate`, even beside modeled ones. On a public-folder item any
+/// token but `\seen` is `Indeterminate` too. The EWS observation does carry
+/// the whole modeled vocabulary, but no EWS flag writer exists yet, and the
+/// judge states what `bulk_set_flags` would establish; widening it belongs
+/// with that writer, which decides which ops it can express.
+/// `flagStatus == complete` observes as
 /// "not `\flagged`" by vocabulary, so `Remove(\Flagged)` is satisfied by it.
 pub(crate) fn graph_flag_target(
     target: &ObjectId,
