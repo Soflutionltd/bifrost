@@ -338,15 +338,6 @@ face.
 
 ### Engine behaviour
 
-- **Push terminal event semantics.** A terminal push unit failure broadcasts
-  account-scoped `SyncEvent::Terminated` while polling continues; its error
-  carries the failing unit's attribution. Decide whether this needs a distinct
-  structured notification; a folder-scoped termination could incorrectly imply
-  that folder polling died. Matters if a consumer UI reads it as "account
-  dead".
-  **Recommendation (yardstick, not a ruling):** a push-unit failure while polling continues must not
-  read as "account dead". It becomes a degraded-push notification (a warning
-  that live updates fell back to polling), not `Terminated`. Build work.
 - **Push and lifecycle pause policy.** Lifecycle streams continue polling
   while the account boundary is paused; the multiplexer owns their pacing but
   does not consult the boundary. Push sessions gate only directive submission;
@@ -473,6 +464,15 @@ face.
 
 Narrow edge cases, audits with no known defect, and design work.
 
+- **`PushDisconnected` can misstate a partial registration failure.** A
+  Registration lane whose maintenance pass ends `Incomplete` (Graph renewal
+  retiring one row while siblings stay live) goes `Down` through the generic
+  arm of `drive_lane` in `crates/sync/src/push/supervisor.rs`, and the first
+  down edge broadcasts "push transport disconnected" although the transport
+  and the other registrations are fine. The edge fires only on the aggregate
+  first-down transition, so consumers cannot pair it with a preceding
+  `PushDegraded`. A truthful wording, or a distinct notice for "maintenance
+  backing off", would fix it.
 - **JMAP `Projection::FlagsOnly` drops the Email state its flags came from.**
   `crates/jmap/src/sync/hydrate.rs` mints `fingerprint.server_version` from the
   `Email/get` state on `Projection::Metadata`, but the flags-only result

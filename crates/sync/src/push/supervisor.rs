@@ -179,6 +179,8 @@ impl PushSupervisor {
         error: AccountError,
         generation: crate::types::AccountGeneration,
         pending: &mut VecDeque<ReopenRequest>,
+        index: usize,
+        park: bool,
     ) -> LaneDisposition {
         // Name the same hintless floor as other recovery owners. The lane
         // takes the maximum with reconnect backoff, so this is not an extra
@@ -213,7 +215,32 @@ impl PushSupervisor {
                 }
             }
             RecoveryPlan::Terminal(f) => {
-                broadcast(&self.target(), SyncEvent::Terminated(f.into_inner()));
+                // A degraded-push warning, not `Terminated`: polling continues,
+                // so an account-scoped termination would read as "account
+                // dead". Retained health moves first, so a reader woken by the
+                // warning sees the parked state it announces.
+                let error = f.into_inner();
+                if park {
+                    self.state(
+                        index,
+                        PushLaneState::Parked {
+                            error: error.clone(),
+                        },
+                    );
+                }
+                let lane = self.health.borrow().lanes[index].lane;
+                broadcast(
+                    &self.target(),
+                    SyncEvent::Warning(
+                        Warning::user_safe(
+                            WarningKind::Engine(bifrost_types::EngineNotice::PushDegraded {
+                                lane: Some(lane),
+                            }),
+                            "push failed; polling continues",
+                        )
+                        .with_error(error),
+                    ),
+                );
                 LaneDisposition {
                     delay: Duration::ZERO,
                     action: LaneAction::Terminal,
@@ -370,7 +397,7 @@ impl PushSupervisor {
                         Some(PushSessionEvent::Warning(w)) => broadcast(&self.target(), SyncEvent::Warning(w)),
                         Some(PushSessionEvent::UnitFailed(e)) => {
                             last_error = Some(e.clone());
-                            max_hint = max_hint.max(self.failure(e, generation, &mut pending).delay);
+                            max_hint = max_hint.max(self.failure(e, generation, &mut pending, index, false).delay);
                         }
                         Some(e @ (PushSessionEvent::Failed(_) | PushSessionEvent::Ended(_))) => break e,
                         None => {
@@ -410,12 +437,12 @@ impl PushSupervisor {
                     let LaneDisposition {
                         delay: hint,
                         action,
-                    } = self.failure(e.clone(), generation, &mut pending);
+                    } = self.failure(e, generation, &mut pending, index, connection);
                     if connection {
                         owe = true;
                     }
+                    // `failure` already set Parked for a terminal connection.
                     if action == LaneAction::Terminal && connection {
-                        self.state(index, PushLaneState::Parked { error: e });
                         if *topology.borrow_and_update() == topo_seen {
                             tokio::select! {
                                 () = stop.cancelled() => return backoff.failures(),

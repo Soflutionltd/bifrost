@@ -2,8 +2,8 @@
 mod common;
 use bifrost_sync::{PushLaneState, SyncEngine};
 use bifrost_types::{
-    AccountId, BackoffPolicy, PushCapability, PushLane, PushLaneKind, PushLaneSpec,
-    PushSessionEnd as End, PushSessionEvent as E,
+    AccountId, BackoffPolicy, EngineNotice, PushCapability, PushLane, PushLaneKind, PushLaneSpec,
+    PushSessionEnd as End, PushSessionEvent as E, WarningKind,
 };
 use common::{SessionStep as S, StubAccount, StubFactory};
 use std::{
@@ -138,17 +138,40 @@ async fn reattach_does_not_carry_subscriptions_to_an_account_without_effective_p
 
 #[tokio::test(start_paused = true)]
 async fn a_terminal_session_failure_is_broadcast_once_and_parks_the_lane() {
+    // Polling continues while a lane is parked, so the broadcast is a
+    // degraded-push warning, never an account-scoped `Terminated` a consumer
+    // UI would read as "account dead". Health is parked before it is sent.
+    let go = Arc::new(tokio::sync::Notify::new());
     let stub = stub(
         PushLaneKind::Connection,
-        vec![vec![S::Emit(E::Failed(terminal()))]],
+        vec![vec![
+            S::Park(Arc::clone(&go)),
+            S::Emit(E::Failed(terminal())),
+        ]],
     );
     let (engine, id) = attach(&stub).await;
+    let mut events = engine.account_changes_stream(&id).unwrap();
+    go.notify_one();
+    settle().await;
+    let health = engine.push_health(&id).unwrap();
+    let event = events.recv().await.unwrap();
+    let bifrost_types::SyncEvent::Warning(warning) = event.event.as_ref() else {
+        panic!("expected a warning, got {:?}", event.event);
+    };
+    assert_eq!(
+        warning.kind,
+        WarningKind::Engine(EngineNotice::PushDegraded {
+            lane: Some(PushLane(0))
+        })
+    );
+    assert!(warning.error.as_ref().unwrap().recovery().is_terminal());
     assert!(matches!(
-        engine.push_health(&id).unwrap().borrow().lanes[0].state,
+        health.borrow().lanes[0].state,
         PushLaneState::Parked { .. }
     ));
     tokio::time::advance(Duration::from_secs(60)).await;
     settle().await;
+    assert!(events.try_recv().is_err(), "broadcast exactly once");
     assert_eq!(stub.push_session_log.lock().unwrap().len(), 1);
     engine.shutdown().await.unwrap();
 }

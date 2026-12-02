@@ -189,6 +189,18 @@ pub enum EngineNotice {
         lane: Option<crate::PushLane>,
     },
     PushRetrying,
+    /// A push unit, session or injected watch failed with a terminal
+    /// classification. Advisory only: polling stays in place for every scope,
+    /// so this is "live updates fell back to polling", never "account dead" -
+    /// an enterprise user whose push registration is refused still expects
+    /// mail to arrive. The attached error carries the failing unit's scope and
+    /// cause. It does not promise the unit is never retried: a registration
+    /// lane backs off and reruns, a parked connection restarts on a topology
+    /// or generation change, and an injected watch (`lane: None`) is retried
+    /// by its owner. Current lane disposition is `push_health`'s to report.
+    PushDegraded {
+        lane: Option<crate::PushLane>,
+    },
     DedupeByClientId,
     IncompletePage {
         skipped_scopes: usize,

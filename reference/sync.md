@@ -2364,9 +2364,13 @@ Unregister closes the ingress and wakes its reader.
 `InvalidationSink::push` returns `SinkPush`: `Accepted`, `Refused(event)` or
 `NotAttached`. It acts on controls synchronously: reconnect requests a full
 reconcile, disconnect and warnings broadcast account-scoped warnings, retry
-and reconcile failures record shared throttles and warn, terminal failures
-broadcast account-scoped `SyncEvent::Terminated`. A push termination parks no
-poll; its error retains its original scope attribution. Engine directives
+and reconcile failures record shared throttles and warn
+(`EngineNotice::PushRetrying`), terminal failures broadcast an account-scoped
+`EngineNotice::PushDegraded { lane: None }` warning carrying the error. A push
+failure parks no poll, so it is never a `SyncEvent::Terminated`: an
+enterprise user whose push watch is refused still receives mail by polling,
+and an account-scoped termination would read as "account dead". The
+warning's error and scope keep the failing unit's attribution. Engine directives
 are submitted to the bounded recovery queue only while the boundary reads
 `Run`; a full queue or a paused/checkpointing boundary returns the original
 event for resubmission. A refusal may persist through a consumer pause.
@@ -2405,13 +2409,19 @@ holds, routes every unit/session failure, and resets failure counts only on
 `Healthy`. Counts
 cross replacement generations. Connection coverage losses owe a full reconcile
 at the next establishment; Registration cutover debt is reconciled at lane
-start. Terminal Connection failures broadcast once and park until topology or
-generation changes. Blind reconfiguration is paced from the fourth attempt.
+start. Every terminal unit or session failure broadcasts
+`EngineNotice::PushDegraded { lane: Some(..) }` with the error; it promises only
+that push failed while polling stays in place, not that the unit is never
+retried. Terminal Connection failures park (health reads `Parked` before the
+warning is sent) and broadcast once until topology or generation changes;
+other lanes back off and rerun. Blind reconfiguration is paced from the fourth attempt.
 A session failing `Engine(RestartAccount)` waits, once its stamped request is
 submitted, up to 30 seconds for the generation it asked for before its own
 backoff. A lane going `Down` while no lane of its generation is `Down` or
-`Parked` broadcasts the "push transport disconnected" warning (a parking lane
-broadcasts its `Terminated` instead); recovery broadcasts nothing (the owed
+`Parked` broadcasts the "push transport disconnected" warning
+(`EngineNotice::PushDisconnected`; a parking lane broadcasts only its
+`PushDegraded`, while a backing-off lane whose failure was terminal may send
+both, since each states a distinct fact); recovery broadcasts nothing (the owed
 reconcile is the signal).
 
 Lane directives are `Recovery { scope, error, stamp: Stamp::Incarnation(generation) }` and
@@ -4460,7 +4470,8 @@ that enforces "the engine has nothing left to try"; both the terminal arms
 (multiplexer and engine) emit a structured `TelemetryView` `warn!` rather
 than writing to any built-in queue or dashboard. Any operator-notification
 queue is the consumer's to build off the broadcast
-`SyncEvent::Terminated`.
+`SyncEvent::Terminated`, plus the `EngineNotice::PushDegraded` warning for
+push failures, which never terminate anything.
 
 ### Producer-emitted inventory warnings are forwarded, not absorbed
 

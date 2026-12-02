@@ -193,7 +193,20 @@ pub(crate) fn route_watch_event(
                 );
             }
             RecoveryPlan::Terminal(fatal) => {
-                broadcast(target, SyncEvent::Terminated(fatal.into_inner()));
+                // Not `Terminated`: polling continues, so an account-scoped
+                // termination would read as "account dead" to a consumer UI.
+                broadcast(
+                    target,
+                    SyncEvent::Warning(
+                        Warning::user_safe(
+                            WarningKind::Engine(bifrost_types::EngineNotice::PushDegraded {
+                                lane: None,
+                            }),
+                            "push watch failed; polling continues",
+                        )
+                        .with_error(fatal.into_inner()),
+                    ),
+                );
             }
         },
     }
@@ -331,11 +344,11 @@ mod tests {
         assert!(reopen.try_recv().is_ok());
     }
     /// A terminal failure is acted on inside `push` itself: the broadcast
-    /// carries `SyncEvent::Terminated` with the pushed error before `push`
-    /// returns, and nothing is stored for later - no ingress obligation, no
-    /// reopen request.
+    /// carries a `PushDegraded` warning with the pushed error before `push`
+    /// returns, never `Terminated` (polling continues), and nothing is stored
+    /// for later - no ingress obligation, no reopen request.
     #[test]
-    fn sink_terminal_is_broadcast_as_terminated_at_push_time() {
+    fn sink_terminal_is_broadcast_as_push_degraded_at_push_time() {
         let (sink, account, target, _, mut reopen, mut rx) = setup();
         let error = crate::test_common::unsupported(bifrost_types::AccountOperation::PushStream);
         assert!(error.recovery().is_terminal());
@@ -344,9 +357,14 @@ mod tests {
             SinkPush::Accepted
         ));
         let event = rx.try_recv().expect("broadcast before push returned");
-        let SyncEvent::Terminated(broadcast) = event.event.as_ref() else {
-            panic!("expected Terminated, got {:?}", event.event);
+        let SyncEvent::Warning(warning) = event.event.as_ref() else {
+            panic!("expected Warning, got {:?}", event.event);
         };
+        assert_eq!(
+            warning.kind,
+            WarningKind::Engine(bifrost_types::EngineNotice::PushDegraded { lane: None })
+        );
+        let broadcast = warning.error.as_ref().expect("fatal error attached");
         assert_eq!(broadcast.message_key(), error.message_key());
         assert!(broadcast.recovery().is_terminal());
         assert!(rx.try_recv().is_err(), "exactly one broadcast");
@@ -357,7 +375,7 @@ mod tests {
         assert!(reopen.try_recv().is_err());
     }
     #[test]
-    fn sink_terminal_is_broadcast_account_scoped() {
+    fn sink_terminal_is_broadcast_account_scoped_keeping_its_attribution() {
         let (sink, account, _, _, _, mut rx) = setup();
         let error = crate::test_common::unsupported(bifrost_types::AccountOperation::PushStream)
             .into_builder()
@@ -372,7 +390,15 @@ mod tests {
         ));
         let event = rx.try_recv().expect("immediate broadcast");
         assert_eq!(event.scope, EventScope::Account);
-        assert!(matches!(event.event.as_ref(), SyncEvent::Terminated(_)));
+        let SyncEvent::Warning(warning) = event.event.as_ref() else {
+            panic!("expected Warning, got {:?}", event.event);
+        };
+        assert_eq!(
+            warning.scope,
+            Some(bifrost_types::ErrorScope::Cursor(CursorScope::Folder(
+                bifrost_types::FolderId("folder".into()),
+            )))
+        );
     }
     #[test]
     fn sink_warning_and_disconnect_are_broadcast_without_queueing() {
