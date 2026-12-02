@@ -40,12 +40,10 @@ pub use readback::{
 /// it did, and the counts are a summary of the same rows rather than a
 /// second record that could disagree with them.
 ///
-/// `dedupe_by_client_id` records how many items the reconcile guidance
-/// asked the consumer to dedupe by client id (see
-/// [`ReconcileAction::DedupeByClientId`]). The engine cannot perform
-/// that dedupe itself (the client-id space lives at the consumer);
-/// surfacing the count plus a `Warning::OperatorAttentionNeeded` is
-/// the contract.
+/// `dedupe_by_client_id` counts per-item answers and stream terminations
+/// with [`ReconcileAction::DedupeByClientId`] guidance. The consumer owns
+/// dedupe because it owns the client IDs. A stream termination with this
+/// guidance also emits `WarningKind::Engine(EngineNotice::DedupeByClientId)`.
 #[derive(Debug, Default, Clone)]
 pub struct MutationReport {
     /// One row per distinct selected target, in first-occurrence selection

@@ -476,7 +476,7 @@ async fn retire_stranded(stranded: Stranded) {
 /// consumer-acknowledged checkpoint. Deleting only rows this reattach itself
 /// created cannot destroy preexisting data - the worst outcome of a failed
 /// delete is a leaked cursor for a topology that was never installed.
-/// Compensate an aborted reattach by deleting the cursor rows it inserted.
+///
 ///
 /// The set of rows is NOT passed in. The account's writer tracks which scopes
 /// are still provisional - inserted by this reattach and not since claimed by a

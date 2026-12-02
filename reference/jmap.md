@@ -625,7 +625,7 @@ object's vocabulary; the two JSON-backed objects retain extension round-trip tes
 - `Id<T>` - phantom-typed string ID: `AccountId`, `BlobId`, `State`. Available for incremental adoption.
 - `Account<C>` - internal capability-scoped account view of `Client`. Use `account.build()` for scoped requests inside the crate.
 - `Capability` trait - typed URIs with associated `Config` type.
-- `TransportError` - crate-owned, `#[non_exhaustive]`, carries response body (`Bytes`) for ProblemDetails parsing. Its `TransportCause` is either `Net` (the bifrost-net error, classified through the shared net mapping) or `Local` (a `LocalFailure`, set only by the dedicated constructors, classified `Internal(_)`). There is no third, evidence-free state, so the shared transport vocabulary never needs an unknown-provenance kind and classification never parses a message. A passed-through 3xx from either default transport door carries net `Status` evidence and is classified as a terminal HTTP failure (see HTTP redirect handling below). Two marks exist. `LocalFailure::InvariantViolated` (`TransportError::invariant` / `invariant_with_source`) is a state impossible by construction, raised before anything was sent, and classifies `Internal(InvariantViolated)`. `LocalFailure::LimitExceeded` (`TransportError::limit_exceeded`) is a bound this crate imposes on a response the protocol leaves unbounded - today only the EventSource over-long block cap - and classifies `Internal(LimitExceeded)`. The central mapping never retries an `Internal` kind. Without the mark, impossible-by-construction states (an unsupported method, an invalid default header, missing credentials) were retried as network faults forever, and a tripped EventSource cap classified as a retryable network fault too.
+- `TransportError` - crate-owned, `#[non_exhaustive]`, carries response body (`Bytes`) for ProblemDetails parsing. Its `TransportCause` is either `Net` (the bifrost-net error, classified through the shared net mapping) or `Local` (a `LocalFailure`, set only by the dedicated constructors, classified `Internal(_)`). There is no third, evidence-free state, so the shared transport vocabulary never needs an unknown-provenance kind and classification never parses a message. A passed-through 3xx from either default transport door carries net `Status` evidence and is classified as a terminal HTTP failure (see HTTP redirect handling below). Two marks exist. `LocalFailure::InvariantViolated` (`TransportError::invariant` / `invariant_with_source`) is a state impossible by construction, raised before anything was sent, and classifies `Internal(InvariantViolated)`. `LocalFailure::LimitExceeded` (`TransportError::limit_exceeded`) is a bound this crate imposes on a response the protocol leaves unbounded - the EventSource block cap or the blob download byte ceiling - and classifies `Internal(LimitExceeded)`. The central mapping never retries an `Internal` kind. Without the mark, impossible-by-construction states (an unsupported method, an invalid default header, missing credentials) were retried as network faults forever, and a tripped EventSource cap classified as a retryable network fault too.
 
 ## Capabilities
 
@@ -1673,17 +1673,15 @@ arrived) and, unless its primary cause already is one, the typed
   parsed field, the recorded history, *and* the response's own
   `Retry-After` header. `AuthLost` is the deliberate exception: its 401
   classification and transmission evidence stay bifrost-net's.
-- `Transport(_)` is decided in three steps, in order. A `LocalFailure`
-  mark wins: `InvariantViolated` -> `Internal(InvariantViolated)`,
-  `LimitExceeded` -> `Internal(LimitExceeded)`, never retried. Consented
-  support diagnostics retain the local reason supplied by the crate, without
-  rendering the underlying error or making the reason user-visible. Otherwise
-  bifrost-net evidence goes through
+- `Transport(_)` always carries either local or bifrost-net provenance.
+  The local branch maps `InvariantViolated` to `Internal(InvariantViolated)`
+  and `LimitExceeded` to `Internal(LimitExceeded)`. Both are non-retryable.
+  Consented support diagnostics retain the crate-supplied reason and omit
+  the underlying error. The net branch uses
   `bifrost_net::into_account_error_with_throttle_scope` with JMAP's explicit
-  account throttle scope, carrying `AttemptCause::transmission_state` from
-  where the wire failed, so the central mapping picks `Retry::SameRequest`
-  for idempotent ops and `Reconcile` for non-idempotent ops caught mid-flight. With
-  neither, the fallback is `Transport(Network)` with no attempt cause.
+  account throttle scope. It preserves `AttemptCause::transmission_state`
+  so the central mapping can distinguish safe retries from writes that
+  require reconciliation.
 - A handshake routed through a proxy CONNECT tunnel keeps net's typed
   `TunnelError` in the source chain, and it is classified before the generic
   handshake mapping: a 407 -> `Transport(ProxyAuthentication)`, which derives

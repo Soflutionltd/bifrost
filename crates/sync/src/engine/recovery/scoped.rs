@@ -216,11 +216,9 @@ pub(in crate::engine) async fn restart_scope_admitted(
 /// self-terminates on its next iteration when `cursors.snapshot(scope)`
 /// returns `None` (the self-drain check in the multiplexer). Unlike
 /// `restart_scope`, there is NO re-establishment, NO pause, and NO
-/// account-wide escalation: a revoked shared folder stays gone until
-/// something establishes it again - the next full account reopen re-running
-/// discovery (where MYRIGHTS filters it out if still revoked, or it
-/// re-appears if access was restored), or an establish-if-absent raised by a
-/// provider lifecycle event. It is also withdrawn from push coverage until
+/// account-wide escalation. The scope stays disabled until discovery on a
+/// full account reopen or an establish-if-absent from a provider lifecycle
+/// event establishes it again. It is also withdrawn from push coverage until
 /// then. Siblings are untouched.
 pub(in crate::engine) async fn disable_scope(
     ctx: &RecoveryContext<'_>,
@@ -246,12 +244,15 @@ pub(in crate::engine) async fn disable_scope(
             "DisableScope: durable scope reset failed"
         );
     }
+    // Report the quarantine itself. Providers can disable a scope when its
+    // owner disappears from discovery, so the user should not be told an
+    // administrator revoked access. The attached error carries the cause.
     broadcast_warning(
         &ctx.delivery,
         Some(scope.clone()),
         bifrost_types::Warning::user_safe(
             bifrost_types::WarningKind::Engine(bifrost_types::EngineNotice::ScopeDisabled),
-            format!("shared folder access revoked; scope disabled: {scope:?}"),
+            "Sync disabled for this scope",
         )
         .with_scope(ErrorScope::Cursor(scope.clone()))
         .with_error(error)

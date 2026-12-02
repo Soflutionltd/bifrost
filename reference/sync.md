@@ -2924,10 +2924,11 @@ Unknown future success variants remain protected in the read-back lane.
   gate the read. Observing first is what a user who must not see a
   duplicate expects; the server may already hold the write the stream
   could not account for.
-- `Reconcile { DedupeByClientId }` increments
-  `dedupe_by_client_id` and broadcasts a
-  `Warning::OperatorAttentionNeeded` (the dedupe lives at the
-  consumer because the client-id space is theirs).
+- A per-item `Reconcile { DedupeByClientId }` increments
+  `dedupe_by_client_id`. A stream termination with this guidance increments
+  the counter once and broadcasts
+  `WarningKind::Engine(EngineNotice::DedupeByClientId)`. The consumer owns
+  dedupe because it owns the client IDs.
 - `Engine(_)` -> `BlockedByEngine` AND the directive is
   forwarded through `ReopenRequest::Recovery` so the engine's
   recovery dispatch performs the restart / downgrade / schema
@@ -4518,13 +4519,14 @@ text remains diagnostic evidence, never a new dispatch input.
 `Engine(EngineDirective::*)` directives drive
 `restart-scope` / `restart-account` / `downgrade-strategy` /
 `downgrade-capability` / `schema-clear` / `operator-override` /
-`disable-scope` flows. `DisableScope` quarantines a single cursor scope
-(an admin revoked one shared/other-user IMAP folder mid-sync): the engine
+`disable-scope` flows. `DisableScope` quarantines a single cursor scope,
+for example after a shared IMAP folder becomes inaccessible. The engine
 deletes the scope's in-memory and durable cursor, drops it from the
 membership index, calls `Account::push_withdraw_scope` on the current
 instance, and broadcasts a scoped `WarningKind::Engine(EngineNotice::ScopeDisabled)`
-warning; the poll loop self-drains on the next iteration, siblings keep
-syncing, and the account is neither paused nor treated as auth-lost. Push
+warning with neutral text and the original error attached. The poll loop
+self-drains on the next iteration and siblings keep syncing without an
+account pause or an auth-lost state. Push
 withdrawal is the enterprise expectation that a revoked folder stops being
 watched and resumes when access returns: the subscription registry row is
 left alone (it records consumer desire, which reattach recreation reads), and
@@ -5158,8 +5160,7 @@ current account handle and forwards directly; the two paged reads announce
 page-lane loss like `contacts_list`. The account defaults of the version doors
 refuse a supplied version before I/O and delegate an absent version to the
 ordinary door.
-Bulk mail mutations carry caller versions only through the campaigns below; the other
-delete methods do not yet carry them.
+Bulk mail mutations carry caller versions only through the campaigns below.
 
 ## Caller-version mutation campaigns
 

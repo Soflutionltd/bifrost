@@ -25,10 +25,10 @@ impl SyncEngine {
     /// - `Retry { SameRequest | AfterAuthRefresh }` -> retry queue.
     /// - `Retry { AfterStateRefresh }` and `Reconcile { CheckTarget }`
     ///   -> read-back queue.
-    /// - `Reconcile { DedupeByClientId }` -> dedupe counter increments
-    ///   plus a `Warning::OperatorAttentionNeeded` (the dedupe itself
-    ///   lives at the consumer because the client-id space is theirs).
-    ///   (sync-D4)
+    /// - `Reconcile { DedupeByClientId }` -> dedupe counter increments.
+    ///   The consumer owns dedupe because it owns the client IDs.
+    ///   Stream termination with this guidance also emits
+    ///   `WarningKind::Engine(EngineNotice::DedupeByClientId)`.
     /// - `Engine(_)` -> blocked-by-engine counter increments AND the
     ///   directive is forwarded through `ReopenRequest::Recovery` so
     ///   the engine's recovery dispatch handles the restart / downgrade

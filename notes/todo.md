@@ -141,17 +141,6 @@ face.
   be a cross-provider `SendReceipt` change; unbuilt unless the consumer wants
   that UI state.
 
-- **Gmail and Graph ignore `save_to_sent = false`.** Both file the Sent copy
-  server-side unconditionally (`_save_to_sent` is unused in
-  `crates/google/src/account/pim.rs` and `crates/graph/src/account/pim/send.rs`),
-  and their `SendReceipt` says `ProviderManaged`. Decide whether a declined Sent
-  copy should be refused as `Unsupported`, honoured by a post-send delete, or
-  documented as a provider limit on `SendRequest::save_to_sent`.
-  **Recommendation (yardstick, not a ruling):** document it as a provider limit on
-  `SendRequest::save_to_sent` and keep `ProviderManaged` on the receipt. An
-  Outlook user on Exchange or Gmail always gets a Sent copy; refusing the send
-  would block mail, and a post-send delete is a destructive compensation that
-  can race the server's own filing.
 - **JMAP send ids are bare when the Submission account is not the primary Mail
   account.** All three sends (and `draft_*`) run on the session's primary
   Submission account, but hand back bare native ids: `SendReceipt::id`
@@ -431,11 +420,6 @@ face.
   `notify_failure(e, &folder, ..)` and excludes the SELECTed folder, whichever
   listed mailbox the server actually objected to. Check whether the response
   identifies the mailbox, and attribute to it when it does.
-- **`disable_scope` always says "shared folder access revoked".**
-  `crates/sync/src/engine/recovery/scoped.rs` hard-codes that user-safe text
-  while `DisableScope` also derives from Graph inventory and changes and from
-  JMAP error mapping, whose cause may not be a shared-folder revocation. Word
-  it from the error's own cause, or neutrally.
 - **A campaign whose forwarded directive pauses the account parks before
   read-back.** In `run_bulk_pipeline` (`crates/sync/src/engine/bulk.rs`) the
   loop checks `aborting()` and awaits `wait_until_running` before reaching
@@ -446,14 +430,6 @@ face.
   possibly-landed write still needs observation. Decide whether an
   engine-blocked campaign returns partial counters when a pause prevents
   observation.
-- **Docs promise a dedupe warning kind the code does not emit.**
-  `bulk_set_flags` docs (`crates/sync/src/engine/bulk.rs`), the
-  `dedupe_by_client_id` counter docs (`crates/sync/src/mutation/mod.rs`) and
-  `reference/sync.md` say a `Reconcile { DedupeByClientId }` broadcasts
-  `Warning::OperatorAttentionNeeded`. A per-item answer only increments the
-  counter; only a stream termination warns, and with
-  `WarningKind::Engine(EngineNotice::DedupeByClientId)`. Decide which is
-  right and make the other match.
 
 ### New capability
 
@@ -549,21 +525,6 @@ Narrow edge cases, audits with no known defect, and design work.
   the transport resolves a non-empty batch to zero lanes; not shown reachable.
   If it is, it should be an `Err` (an invariant violation from the transport).
 
-- **`rollback_reattach_inserts` carries two stacked doc blocks.**
-  `crates/sync/src/engine/reattach/guard.rs`: the doc comment opens with
-  "Delete the durable cursor rows an aborted reattach created..." and then,
-  without a break, starts again with "Compensate an aborted reattach by
-  deleting the cursor rows it inserted.", so rustdoc renders two summaries
-  under one item. Merge them into one doc.
-- **reference/sync.md says "the other delete methods do not yet carry" caller
-  versions, two sentences after naming the delete methods that do.** In the
-  section ending just before "Caller-version mutation campaigns", the text
-  states that `contact_delete_if_version` and `event_delete_if_version` forward
-  the caller version, then closes with "Bulk mail mutations carry caller
-  versions only through the campaigns below; the other delete methods do not
-  yet carry them." Which delete methods are meant is not stated, so the
-  sentence reads as contradicting the one above it. Name the methods without a
-  caller-version door, or drop the clause.
 - **`DebtLedger::record_proof` is still O(open entries x proofs) in its
   discharge pass** (medium, performance). The proof-retention sweep is now
   indexed by scope (`retain_contributing_proofs`), but the loop above it calls
@@ -636,13 +597,15 @@ Narrow edge cases, audits with no known defect, and design work.
   outcome, not merely constructed). Probes must use supported request shapes
   and effective patches; add targeted capability omissions where family
   independence matters.
-- **JMAP transport error reference retains an obsolete fallback and cap inventory.**
-  The transport mapping in `reference/jmap.md` still describes a no-evidence
-  network fallback, but `convert_transport` exhaustively matches local and net
-  provenance. The TransportError entry also calls the EventSource block cap the
-  only local limit, although `crates/jmap/src/blob/download.rs` raises the same
-  local failure for the blob download ceiling. Reconcile both descriptions with
-  the constructors and conversion boundary.
+
+- **Sync reference names retired warning kinds for incomplete pages and
+  operator overrides.** `reference/sync.md` describes both as
+  `OperatorAttentionNeeded`. In `crates/sync/src/engine/passthrough.rs`,
+  `announce_page_loss` emits `WarningKind::Engine(EngineNotice::IncompletePage)`
+  with both lane counts. In `crates/sync/src/engine/recovery/dispatch.rs`,
+  `operator_override_warning` emits
+  `WarningKind::Engine(EngineNotice::OperatorOverrideRequired(reason))` with
+  support-only detail. Update the reference and check related API docs.
 
 - **Lateral findings from the review of the design-hunt batch, unverified.**
   Each wants its own check and, where marked, a ruling.

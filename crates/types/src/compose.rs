@@ -243,10 +243,13 @@ pub struct SendRequest {
     pub references: Vec<String>,
     /// Whether the server should append the sent message to the
     /// Sent folder. `None` leaves the choice to the protocol's
-    /// default. Honored by JMAP via `EmailSubmission/set`'s
-    /// `onSuccessUpdateEmail`; Gmail and Graph append on send by
-    /// default and ignore this when `Some(false)`; IMAP uses the
-    /// configured `bifrost-smtp` transport plus an APPEND.
+    /// default. JMAP uses the on-success update or destroy on
+    /// `EmailSubmission/set`. IMAP uses the configured `bifrost-smtp`
+    /// transport plus an APPEND when filing a copy.
+    ///
+    /// Provider limit: Gmail and Graph file the copy on the server even when
+    /// this is `Some(false)`. A successful send reports
+    /// [`SentCopy::ProviderManaged`] so callers can expect the copy in Sent.
     pub save_to_sent: Option<bool>,
     /// Requested server-side send time. `None` sends immediately.
     /// `Some(t)` requests delayed delivery where the provider supports

@@ -908,6 +908,12 @@ header submission resolver use this rule before submitting. The header
 resolver (`HeaderMap::submission_envelope`) and Message-ID minting live in
 `bifrost-mime`; see `reference/mime.md`.
 
+Gmail and Graph file a Sent copy even when `SendRequest::save_to_sent`
+is `Some(false)`. This is a provider limit of the send paths used here.
+The send proceeds and the receipt reports `SentCopy::ProviderManaged`.
+This preserves the user's ability to send and avoids a post-send delete
+that could race server-side filing.
+
 ## Read-minted mutation versions
 
 `ContactCard.version` and `CalendarEvent.version` are optional `ServerVersion`
