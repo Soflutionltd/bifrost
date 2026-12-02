@@ -6,7 +6,7 @@ use super::{
 };
 use crate::cursor::store::CheckpointStore;
 use crate::mutation::campaign::{
-    MutationBucket, classify_item_outcome, counters_from_outcomes, queue_unresolved_for_retry,
+    MutationBucket, classify_item_outcome, queue_unresolved_for_retry,
     should_forward_engine_recovery, unresolved_readback_ids,
 };
 
@@ -3122,9 +3122,6 @@ fn a_downgraded_mutation_keeps_its_bucket_and_is_not_retried_or_read_back() {
         unresolved_readback_ids(&outcomes).is_empty(),
         "the read-back guard only handles unresolved outcomes"
     );
-    let counters = counters_from_outcomes(&outcomes);
-    assert_eq!(counters.downgraded, 1);
-    assert_eq!(counters.pending_retry, 0);
 }
 
 #[test]

@@ -367,14 +367,21 @@ face.
   have queued the message. A consumer that resumes on that evidence can
   submit twice. The question is cross-provider: should a submission leg read
   `Uncertain` unless the answer proves refusal (a 4xx naming the request)?
-- **Mutation outcomes carry no per-id detail.**
-  `MutationCounters::pending_retry` is a single count that lumps unsent work,
-  exhausted retries, read-back mismatches and inconclusive read-backs, with no
-  object ids. A consumer that wants to replay or report precisely can only
-  re-run the whole campaign.
-  **Recommendation (yardstick, not a ruling):** the outcome lists the affected
-  ids grouped by reason (unsent, retries exhausted, unconfirmed), counts kept
-  as a summary, as `BatchOutcome` already does per batch.
+- **A campaign target's failure carries no error of its own.**
+  `MutationReport::targets` names each target's outcome, but a
+  `FailedTerminal` or `BlockedByEngine` row has no `AccountError`: the
+  campaign keeps only the first error (`MutationReport::error`) and the
+  partial-commit records. A client that wants to say why one message of forty
+  failed (permission denied versus unsupported) cannot. The fix would retain
+  the latest classified error per target in the row; the cost is one
+  `AccountError` per failed target.
+- **The public read-back guards still report counts only.**
+  `run_readback_guard`, `run_move_readback_guard` and
+  `run_destroy_readback_guard` (`crates/sync/src/mutation/readback.rs`)
+  return `ReadbackOutcome { skipped, still_failed, uncertain }` as bare
+  counts, while the campaign that uses the same observations now reports
+  per target. A consumer driving the guards directly cannot tell which ids
+  were reconciled.
 
 ### Engine behaviour
 

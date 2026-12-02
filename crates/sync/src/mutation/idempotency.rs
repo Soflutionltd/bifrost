@@ -4,7 +4,7 @@
 //! persistence across process restarts; `IdempotencyVendor`
 //! then mints `IdempotencyKey`s with monotonically increasing
 //! `sequence` numbers. Keys stay inside the engine and are returned in
-//! `MutationCounters::cohort_keys` for consumer bookkeeping.
+//! `MutationReport::cohort_keys` for consumer bookkeeping.
 //!
 //! Accounts never receive the key or carry `ProtocolSalt` onto the wire. Consumer
 //! factories may attach bookkeeping payloads; the engine preserves the salt

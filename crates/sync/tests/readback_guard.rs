@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bifrost_sync::Control;
-use bifrost_sync::{Error, IdempotencyVendor, SyncEngine, run_readback_guard};
+use bifrost_sync::{Error, IdempotencyVendor, SyncEngine, TargetOutcome, run_readback_guard};
 use bifrost_types::{
     Account, AccountCapabilities, AccountError, AccountErrorBuilder, AccountErrorKind,
     AccountFactory, AccountFuture, AccountId, AccountStream, Application, AttachmentHandle, Batch,
@@ -1257,8 +1257,8 @@ async fn paused_campaign_resumes_once_without_losing_retry_accounting() {
 
     control.resume();
     let counters = campaign.await.expect("campaign task").expect("campaign");
-    assert_eq!(counters.applied, 1);
-    assert_eq!(counters.pending_retry, 0);
+    assert_eq!(counters.applied(), 1);
+    assert_eq!(counters.pending(), 0);
     assert_eq!(state.submissions.load(Ordering::SeqCst), 2);
     assert_eq!(counters.cohort_keys.len(), 1);
     engine.detach(&account_id).await.expect("detach");
@@ -1322,12 +1322,12 @@ async fn retry_queue_cap_bounds_a_resubmission_without_losing_the_excess() {
     // guard's business; what this pins is that all five are still accounted
     // for. Truncating the resubmission WITHOUT marking the excess drops them
     // from every lane and this total falls to two.
-    assert_eq!(counters.applied, 2);
-    let accounted = counters.applied
-        + counters.skipped
-        + counters.failed_terminal
-        + counters.blocked_by_engine
-        + counters.pending_retry;
+    assert_eq!(counters.applied(), 2);
+    let accounted = counters.applied()
+        + counters.skipped()
+        + counters.failed_terminal()
+        + counters.blocked_by_engine()
+        + counters.pending();
     assert_eq!(
         accounted, 5,
         "every submitted target must land in exactly one lane: {counters:?}"
@@ -1364,7 +1364,17 @@ async fn per_item_engine_block_accounts_for_unseen_campaign_ids() {
         .await
         .expect("campaign");
 
-    assert_eq!(counters.blocked_by_engine, 3);
+    // Only the explicitly refused target is engine-blocked. Its unanswered
+    // siblings were handed to the provider and may have landed, so the report
+    // must not offer them as safely unsent.
+    assert_eq!(
+        counters.targets,
+        vec![
+            (ObjectId("one".into()), TargetOutcome::BlockedByEngine),
+            (ObjectId("two".into()), TargetOutcome::Unconfirmed),
+            (ObjectId("three".into()), TargetOutcome::Unconfirmed),
+        ]
+    );
     engine.detach(&account_id).await.expect("detach");
 }
 
@@ -1435,7 +1445,7 @@ async fn a_pause_completes_while_campaign_directives_back_up_the_reopen_channel(
         .expect("the campaign delivers its directives once resumed")
         .expect("campaign task")
         .expect("campaign");
-    assert_eq!(counters.blocked_by_engine, TARGETS as u64);
+    assert_eq!(counters.blocked_by_engine(), TARGETS as u64);
     // The account restart was delivered, not dropped: the listener resumed it
     // and opened a replacement.
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
@@ -1507,7 +1517,7 @@ async fn a_campaigns_scope_directives_are_declined_after_its_account_restart() {
 
     state.release_first_campaign.notify_one();
     let first = campaign(TARGETS).await.expect("first campaign");
-    assert_eq!(first.blocked_by_engine, TARGETS as u64);
+    assert_eq!(first.blocked_by_engine(), TARGETS as u64);
     wait_for_opens(2).await;
     // Let the replacement land before the second campaign loads the account.
     // Were it to load the old incarnation, its restart would be declined and
@@ -1567,11 +1577,13 @@ async fn an_engine_directive_leaves_a_sibling_read_back_alone() {
         .expect("campaign");
 
     assert_eq!(
-        counters.blocked_by_engine, 1,
+        counters.blocked_by_engine(),
+        1,
         "only the id that actually raised the directive is engine-blocked: {counters:?}"
     );
     assert_eq!(
-        counters.skipped, 1,
+        counters.skipped(),
+        1,
         "the uncertain sibling must still be read back and reconciled - observed state \
          already carries the flag, which the guard downgrades to skipped: {counters:?}"
     );
@@ -1881,7 +1893,7 @@ async fn detach_abandons_a_parked_campaign() {
     control.pause().await.expect("pause");
     engine.detach(&account_id).await.expect("detach");
     let counters = campaign.await.expect("campaign task").expect("accounting");
-    assert_eq!(counters.pending_retry, 1);
+    assert_eq!(counters.pending(), 1);
     assert!(matches!(
         counters.error.as_deref(),
         Some(Error::ShuttingDown)
@@ -1927,7 +1939,7 @@ async fn cohort_run(
     engine: &SyncEngine,
     account: &AccountId,
     ids: &[&str],
-) -> Result<bifrost_sync::MutationCounters, Error> {
+) -> Result<bifrost_sync::MutationReport, Error> {
     engine
         .bulk_set_flags(
             account,
@@ -2019,7 +2031,7 @@ async fn cohort_deduplicates_targets_into_one_submission() {
         .flat_map(|(ids, _)| ids.clone())
         .collect();
     assert_eq!(submitted, vec![ObjectId("a".into()), ObjectId("b".into())]);
-    assert_eq!(counters.applied, 2);
+    assert_eq!(counters.applied(), 2);
     engine.detach(&account).await.expect("detach");
 }
 
@@ -2083,8 +2095,8 @@ async fn cohort_equal_declarations_share_submission_and_retry() {
         assert_eq!(calls[1].0, targets, "both targets retry in the same cohort");
     }
     assert_eq!(counters.cohort_keys.len(), 1);
-    assert_eq!(counters.applied, 2);
-    assert_eq!(counters.pending_retry, 0);
+    assert_eq!(counters.applied(), 2);
+    assert_eq!(counters.pending(), 0);
     engine.detach(&account).await.expect("detach");
 }
 
@@ -2104,9 +2116,9 @@ async fn cohort_retry_allowance_is_shared_campaign_wide() {
         );
         assert!(calls.iter().all(|(ids, _)| ids.len() == 1));
     }
-    assert_eq!(counters.applied, 1);
-    assert_eq!(counters.failed_terminal, 0);
-    assert_eq!(counters.pending_retry, 2);
+    assert_eq!(counters.applied(), 1);
+    assert_eq!(counters.failed_terminal(), 0);
+    assert_eq!(counters.pending(), 2);
     engine.detach(&account).await.expect("detach");
 }
 
@@ -2142,15 +2154,16 @@ async fn cohort_counters_derive_from_per_object_observations() {
         .await
         .expect("campaign");
     assert_eq!(
-        counters.pending_retry, 3,
+        counters.pending(),
+        3,
         "duplicate observations cannot inflate accounting: {counters:?}"
     );
     assert_eq!(
-        counters.failed_terminal
-            + counters.applied
-            + counters.skipped
-            + counters.blocked_by_engine
-            + counters.downgraded,
+        counters.failed_terminal()
+            + counters.applied()
+            + counters.skipped()
+            + counters.blocked_by_engine()
+            + counters.downgraded(),
         0
     );
     engine.detach(&account).await.expect("detach");
@@ -3019,7 +3032,7 @@ async fn an_eligible_mismatch_resubmits_the_same_targets() {
             .map(|target| (&target.id, &target.expected_version))
             .collect::<Vec<_>>(),
     );
-    assert_eq!(counters.applied, 1);
+    assert_eq!(counters.applied(), 1);
     assert_eq!(state.reads.lock().unwrap().len(), 1);
 }
 #[tokio::test(start_paused = true)]
@@ -3035,7 +3048,7 @@ async fn a_case_folded_observation_is_satisfied_not_reasserted() {
         .insert(ObjectId("a".into()), Observation::Flags(set(&["\\seen"])));
     let (engine, id) = reassert_engine(&state, 2, 10, true, None).await;
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
-    assert_eq!(counters.skipped, 1);
+    assert_eq!(counters.skipped(), 1);
     assert_eq!(state.doors.lock().unwrap().len(), 1);
 }
 #[tokio::test(start_paused = true)]
@@ -3049,7 +3062,7 @@ async fn reassertion_shares_the_cohort_attempt_budget() {
     );
     let (engine, id) = reassert_engine(&state, 1, 10, true, None).await;
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
-    assert_eq!(counters.pending_retry, 1);
+    assert_eq!(counters.pending(), 1);
     assert_eq!(state.doors.lock().unwrap().len(), 2);
 }
 #[tokio::test(start_paused = true)]
@@ -3060,7 +3073,7 @@ async fn reassertion_with_no_budget_stays_pending() {
     );
     let (engine, id) = reassert_engine(&state, 0, 10, true, None).await;
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
-    assert_eq!(counters.pending_retry, 1);
+    assert_eq!(counters.pending(), 1);
     assert_eq!(state.doors.lock().unwrap().len(), 1);
 }
 #[tokio::test(start_paused = true)]
@@ -3077,8 +3090,8 @@ async fn reassertion_shares_the_retry_queue_cap() {
     let doors = state.doors.lock().unwrap();
     assert_eq!(doors.len(), 2);
     assert_eq!(call_ids(&doors[1]), vec!["a"]);
-    assert_eq!(counters.applied, 1);
-    assert_eq!(counters.pending_retry, 1);
+    assert_eq!(counters.applied(), 1);
+    assert_eq!(counters.pending(), 1);
 }
 #[tokio::test(start_paused = true)]
 async fn an_undeclared_account_never_reasserts() {
@@ -3088,7 +3101,7 @@ async fn an_undeclared_account_never_reasserts() {
     );
     let (engine, id) = reassert_engine(&state, 2, 10, false, None).await;
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
-    assert_eq!(counters.pending_retry, 1);
+    assert_eq!(counters.pending(), 1);
     assert_eq!(state.doors.lock().unwrap().len(), 1);
 }
 fn guarded_targets() -> Vec<bifrost_types::MailMutationTarget> {
@@ -3100,7 +3113,7 @@ fn guarded_targets() -> Vec<bifrost_types::MailMutationTarget> {
         ObjectId("u".into()).into(),
     ]
 }
-async fn guarded_run(engine: &SyncEngine, id: &AccountId) -> bifrost_sync::MutationCounters {
+async fn guarded_run(engine: &SyncEngine, id: &AccountId) -> bifrost_sync::MutationReport {
     engine
         .bulk_set_flags_if_version(
             id,
@@ -3135,8 +3148,8 @@ async fn a_guarded_target_is_never_observed_or_reasserted() {
         *state.reads.lock().unwrap(),
         vec![vec![ObjectId("u".into())]]
     );
-    assert_eq!(counters.applied, 1);
-    assert_eq!(counters.pending_retry, 1);
+    assert_eq!(counters.applied(), 1);
+    assert_eq!(counters.pending(), 1);
 }
 #[tokio::test(start_paused = true)]
 async fn dedupe_guidance_is_observed_but_never_reasserted() {
@@ -3177,7 +3190,7 @@ async fn dedupe_guidance_is_observed_but_never_reasserted() {
         .await
         .unwrap();
     assert_eq!(state.doors.lock().unwrap().len(), 3);
-    assert_eq!(counters.pending_retry, 6);
+    assert_eq!(counters.pending(), 6);
     let reads = state.reads.lock().unwrap();
     for target in ["a", "b", "c1", "c2", "c3", "c4"] {
         assert_eq!(
@@ -3199,8 +3212,8 @@ async fn an_uncertain_terminal_outcome_is_observed_never_reasserted() {
     let counters = cohort_run(&engine, &id, &["b"]).await.unwrap();
     assert_eq!(state.doors.lock().unwrap().len(), 1);
     assert_eq!(state.reads.lock().unwrap().len(), 1);
-    assert_eq!(counters.pending_retry, 1);
-    assert_eq!(counters.blocked_by_engine, 0);
+    assert_eq!(counters.pending(), 1);
+    assert_eq!(counters.blocked_by_engine(), 0);
     assert!(counters.error.is_none());
 }
 #[tokio::test(start_paused = true)]
@@ -3226,7 +3239,7 @@ async fn an_uncertain_engine_outcome_forwards_its_directive_and_is_still_observe
     assert_eq!(state.doors.lock().unwrap().len(), 1);
     let reads = state.reads.lock().unwrap();
     assert_eq!(reads.iter().flatten().filter(|id| id.0 == "a").count(), 1);
-    assert_eq!(counters.pending_retry + counters.blocked_by_engine, 2);
+    assert_eq!(counters.pending() + counters.blocked_by_engine(), 2);
     assert!(counters.error.is_none());
 }
 #[tokio::test(start_paused = true)]
@@ -3251,7 +3264,7 @@ async fn a_protected_termination_keeps_an_overridden_retry_hint_on_the_read() {
     let counters = task.await.unwrap();
     assert_eq!(state.reads.lock().unwrap().len(), 1);
     assert_eq!(state.doors.lock().unwrap().len(), 1);
-    assert_eq!(counters.pending_retry, 1);
+    assert_eq!(counters.pending(), 1);
 }
 #[tokio::test(start_paused = true)]
 async fn moves_never_reassert() {
@@ -3276,7 +3289,7 @@ async fn moves_never_reassert() {
         )
         .await
         .unwrap();
-    assert_eq!(counters.pending_retry, 1);
+    assert_eq!(counters.pending(), 1);
     assert_eq!(state.doors.lock().unwrap().len(), 1);
     assert_eq!(state.reads.lock().unwrap().len(), 1);
 }
@@ -3296,7 +3309,7 @@ async fn a_reasserted_omission_is_read_back_again() {
     );
     let (engine, id) = reassert_engine(&state, 3, 10, true, None).await;
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
-    assert_eq!(counters.applied, 1);
+    assert_eq!(counters.applied(), 1);
     assert_eq!(state.doors.lock().unwrap().len(), 3);
     assert_eq!(state.reads.lock().unwrap().len(), 2);
 }
@@ -3314,7 +3327,7 @@ async fn a_dedupe_termination_after_reassertion_protects_the_round() {
     );
     let (engine, id) = reassert_engine(&state, 3, 10, true, None).await;
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
-    assert_eq!(counters.pending_retry, 1);
+    assert_eq!(counters.pending(), 1);
     assert_eq!(state.doors.lock().unwrap().len(), 2);
     assert_eq!(state.reads.lock().unwrap().len(), 2);
 }
@@ -3357,7 +3370,7 @@ fn spawn_campaign(
     engine: &Arc<SyncEngine>,
     id: &AccountId,
     ids: &[&str],
-) -> tokio::task::JoinHandle<bifrost_sync::MutationCounters> {
+) -> tokio::task::JoinHandle<bifrost_sync::MutationReport> {
     let engine = Arc::clone(engine);
     let id = id.clone();
     let ids = ids.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
@@ -3383,7 +3396,7 @@ async fn a_held_reassertion_finalizes_on_abort_without_reobservation() {
         let calls = doors.iter().map(call_ids).collect::<Vec<_>>();
         assert_eq!(calls, vec![vec!["a", "a2"], vec!["b"], vec!["b"]]);
     }
-    assert_eq!(counters.pending_retry, 3);
+    assert_eq!(counters.pending(), 3);
     assert!(matches!(
         counters.error.as_deref(),
         Some(Error::Account(error)) if matches!(error.kind(), AccountErrorKind::Unsupported(_))
@@ -3408,7 +3421,7 @@ async fn capability_loss_on_reopen_cancels_a_ready_reassertion() {
     let counters = task.await.unwrap();
     assert_eq!(state.doors.lock().unwrap().len(), 1);
     assert_eq!(state.reads.lock().unwrap().len(), 1);
-    assert_eq!(counters.pending_retry, 2);
+    assert_eq!(counters.pending(), 2);
 }
 #[tokio::test(start_paused = true)]
 async fn a_read_back_engine_failure_blocks_reassertion_and_forwards_once() {
@@ -3442,7 +3455,7 @@ async fn a_read_back_engine_failure_blocks_reassertion_and_forwards_once() {
     engine.resume_account(&id).unwrap();
     let counters = task.await.unwrap();
     assert_eq!(state.doors.lock().unwrap().len(), 1);
-    assert_eq!(counters.pending_retry, 3);
+    assert_eq!(counters.pending(), 3);
 }
 #[tokio::test(start_paused = true)]
 async fn a_stream_state_refresh_termination_routes_to_read_back() {
@@ -3460,7 +3473,7 @@ async fn a_stream_state_refresh_termination_routes_to_read_back() {
     );
     let (engine, id) = reassert_engine(&state, 3, 10, true, None).await;
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
-    assert_eq!(counters.applied, 1);
+    assert_eq!(counters.applied(), 1);
     // A blind retry would have reached the Applied round with no read-back.
     assert_eq!(state.reads.lock().unwrap().len(), 1);
     assert_eq!(state.doors.lock().unwrap().len(), 2);
@@ -3489,8 +3502,8 @@ async fn destroy_reasserts_only_a_present_object() {
         )
         .await
         .unwrap();
-    assert_eq!(counters.skipped, 1);
-    assert_eq!(counters.applied, 1);
+    assert_eq!(counters.skipped(), 1);
+    assert_eq!(counters.applied(), 1);
     let doors = state.doors.lock().unwrap();
     assert_eq!(doors.len(), 2);
     assert_eq!(call_ids(&doors[1]), vec!["a"]);
@@ -3524,8 +3537,8 @@ async fn an_unanswered_destroy_is_reasserted() {
         )
         .await
         .unwrap();
-    assert_eq!(counters.skipped, 1);
-    assert_eq!(counters.applied, 1);
+    assert_eq!(counters.skipped(), 1);
+    assert_eq!(counters.applied(), 1);
     assert_eq!(counters.dedupe_by_client_id, 0);
     let doors = state.doors.lock().unwrap();
     assert_eq!(doors.len(), 2);
@@ -3544,7 +3557,7 @@ async fn a_concurrent_change_between_rounds_is_judged_on_the_new_state() {
     );
     let (engine, id) = reassert_engine(&state, 3, 10, true, None).await;
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
-    assert_eq!(counters.skipped, 1);
+    assert_eq!(counters.skipped(), 1);
     assert_eq!(state.doors.lock().unwrap().len(), 2);
     assert_eq!(state.reads.lock().unwrap().len(), 2);
 }
@@ -3578,7 +3591,7 @@ async fn pause_parks_a_ready_reassertion_without_spending_an_attempt() {
         .collect();
     assert_eq!(first_a.len(), 1);
     assert_eq!(first_a, second);
-    assert_eq!(counters.applied, 1);
+    assert_eq!(counters.applied(), 1);
 }
 #[tokio::test(start_paused = true)]
 async fn shutdown_during_a_reassertion_round_leaves_the_target_unresolved() {
@@ -3603,7 +3616,7 @@ async fn shutdown_during_a_reassertion_round_leaves_the_target_unresolved() {
     }
     engine.detach(&id).await.unwrap();
     let counters = task.await.unwrap();
-    assert_eq!(counters.pending_retry, 1);
+    assert_eq!(counters.pending(), 1);
     assert!(matches!(
         counters.error.as_deref(),
         Some(Error::ShuttingDown)
@@ -3618,10 +3631,10 @@ async fn repeated_reassertions_consume_the_attempt_budget() {
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
     assert_eq!(state.doors.lock().unwrap().len(), 3);
     assert_eq!(state.reads.lock().unwrap().len(), 3);
-    assert_eq!(counters.pending_retry, 1);
+    assert_eq!(counters.pending(), 1);
 }
 #[tokio::test(start_paused = true)]
-async fn an_engine_block_turns_a_ready_reassertion_into_blocked_by_engine() {
+async fn an_engine_block_keeps_a_ready_reassertion_observed_unsatisfied() {
     let state = held_state(Some(engine_error()));
     let (engine, id) = reassert_engine(&state, 3, 10, true, None).await;
     let counters = cohort_run(&engine, &id, &["a", "a2", "b"]).await.unwrap();
@@ -3641,8 +3654,17 @@ async fn an_engine_block_turns_a_ready_reassertion_into_blocked_by_engine() {
             .count(),
         1
     );
-    assert_eq!(counters.blocked_by_engine, 2);
-    assert_eq!(counters.pending_retry, 1);
+    // The block stops the reassertion of `a` but does not erase the
+    // observation that it is unsatisfied. `b` was resubmitted into the round
+    // the engine termination cut off unanswered, so it may have landed.
+    assert_eq!(
+        counters.targets,
+        vec![
+            (ObjectId("a".into()), TargetOutcome::ObservedUnsatisfied),
+            (ObjectId("a2".into()), TargetOutcome::Unconfirmed),
+            (ObjectId("b".into()), TargetOutcome::Unconfirmed),
+        ]
+    );
     // The campaign awaited its `reopen_tx` sends before returning, so every
     // request it forwarded is already queued. Sleeping (not yielding) lets
     // paused time auto-advance through any repair backoff, so a second
@@ -3724,7 +3746,7 @@ async fn a_campaigns_termination_directive_is_declined_after_its_account_restart
     let state = reassert_state(&["a", "c"], vec![first, second]);
     let (engine, id) = reassert_engine(&state, 3, 10, true, None).await;
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
-    assert_eq!(counters.blocked_by_engine, 1);
+    assert_eq!(counters.blocked_by_engine(), 1);
     second_campaign_establishes_account(&engine, &id, &state).await;
 }
 /// A campaign stamps the directives its READ-BACK raises with the incarnation
@@ -3791,7 +3813,7 @@ async fn a_guarded_stream_state_refresh_termination_still_retries_with_frozen_ve
         *state.reads.lock().unwrap(),
         vec![vec![ObjectId("u".into())]]
     );
-    assert_eq!(counters.applied, 2);
+    assert_eq!(counters.applied(), 2);
 }
 #[tokio::test(start_paused = true)]
 async fn a_read_back_termination_finalizes_observed_mismatches() {
@@ -3808,7 +3830,7 @@ async fn a_read_back_termination_finalizes_observed_mismatches() {
     let counters = cohort_run(&engine, &id, &["a", "b"]).await.unwrap();
     assert_eq!(state.doors.lock().unwrap().len(), 1);
     assert_eq!(state.reads.lock().unwrap().len(), 1);
-    assert_eq!(counters.pending_retry, 2);
+    assert_eq!(counters.pending(), 2);
     assert!(matches!(
         counters.error.as_deref(),
         Some(Error::Account(error)) if matches!(error.kind(), AccountErrorKind::Unsupported(_))
@@ -3841,7 +3863,7 @@ async fn an_uncertain_operation_local_retry_hint_delays_the_read_back() {
     let counters = task.await.unwrap();
     assert_eq!(state.reads.lock().unwrap().len(), 1);
     assert_eq!(state.doors.lock().unwrap().len(), 2);
-    assert_eq!(counters.applied, 1);
+    assert_eq!(counters.applied(), 1);
 }
 
 fn partial_error(leaf: AccountError, replay: bifrost_types::StepReplay) -> AccountError {
@@ -3870,7 +3892,7 @@ async fn a_blocking_partial_commit_is_read_back_not_resubmitted() {
     assert_eq!(state.reads.lock().unwrap().len(), 1);
     assert_eq!(counters.dedupe_by_client_id, 0);
     assert_eq!(counters.partial_commit_observations.len(), 1);
-    assert_eq!(counters.pending_retry, 1);
+    assert_eq!(counters.pending(), 1);
 }
 #[tokio::test(start_paused = true)]
 async fn a_repeatable_partial_commit_keeps_the_retry_queue() {
@@ -3887,7 +3909,7 @@ async fn a_repeatable_partial_commit_keeps_the_retry_queue() {
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
     assert_eq!(state.doors.lock().unwrap().len(), 2);
     assert!(state.reads.lock().unwrap().is_empty());
-    assert_eq!(counters.applied, 1);
+    assert_eq!(counters.applied(), 1);
     assert_eq!(counters.partial_commit_observations.len(), 1);
     assert_eq!(counters.dedupe_by_client_id, 0);
 }
@@ -3906,7 +3928,7 @@ async fn partial_commit_observations_survive_a_later_plain_failure() {
     );
     let (engine, id) = reassert_engine(&state, 2, 10, true, None).await;
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
-    assert_eq!(counters.failed_terminal, 1);
+    assert_eq!(counters.failed_terminal(), 1);
     assert_eq!(counters.partial_commit_observations.len(), 1);
     assert_eq!(
         counters.partial_commit_observations[0].target,
@@ -3922,7 +3944,7 @@ async fn a_terminal_partial_commit_keeps_its_observation() {
     let state = reassert_state(&["a"], vec![round(&["a"], ItemScript::Failed(error))]);
     let (engine, id) = reassert_engine(&state, 2, 10, true, None).await;
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
-    assert_eq!(counters.failed_terminal, 1);
+    assert_eq!(counters.failed_terminal(), 1);
     assert_eq!(counters.partial_commit_observations.len(), 1);
     assert_eq!(state.doors.lock().unwrap().len(), 1);
 }
@@ -3974,7 +3996,7 @@ async fn a_compensation_throttle_is_held_under_its_own_scope() {
     let start = tokio::time::Instant::now();
     let counters = cohort_run(&engine, &account, &["a"]).await.unwrap();
     assert!(start.elapsed() >= std::time::Duration::from_secs(37));
-    assert_eq!(counters.applied, 1);
+    assert_eq!(counters.applied(), 1);
     assert_eq!(counters.partial_commit_observations.len(), 1);
 }
 
@@ -4006,6 +4028,6 @@ async fn partial_commit_observations_are_not_deduplicated_across_attempts() {
     );
     let (engine, id) = reassert_engine(&state, 2, 10, true, None).await;
     let counters = cohort_run(&engine, &id, &["a"]).await.unwrap();
-    assert_eq!(counters.applied, 1);
+    assert_eq!(counters.applied(), 1);
     assert_eq!(counters.partial_commit_observations.len(), 2);
 }

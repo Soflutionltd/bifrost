@@ -2781,8 +2781,36 @@ streams, readiness waits, DriveStart admission, activity lifetimes and directive
 delivery after those resources are released. The existing `CohortPhase` enum
 and shared admission primitive remain in use.
 
-`MutationCounters` is a result record with public fields; aggregation writes
-those fields directly. The redundant `record_*` mutators are removed.
+Every bulk entry point returns `MutationReport`. Its `targets` field holds one
+`(ObjectId, TargetOutcome)` row per distinct selected target, in
+first-occurrence selection order, and the counts (`applied()`, `downgraded()`,
+`skipped()`, `failed_terminal()`, `blocked_by_engine()`, `pending()`) are
+methods derived from those rows, so a count can never disagree with the ids
+behind it. A user who moved forty messages and saw three fail expects to be
+told which three, and a client offering "retry the failed ones" needs their
+ids; that settled the per-target shape.
+
+`TargetOutcome` reports evidence, not scheduling state. The internal
+`MutationBucket` map is converted once in `Campaign::finalize`:
+
+- `Applied`, `Skipped` and `FailedTerminal` map directly; `Downgraded`
+  carries the provider-reported `MutationEffect` (`effects()` iterates them).
+- `Mismatched` and a never-resubmitted `ReadyReassert` -> `ObservedUnsatisfied`.
+- `Unresolved` -> `Unconfirmed`.
+- Never-submitted targets: `BlockedByEngine` stays `BlockedByEngine`; a
+  `PendingRetry` or absent bucket is `Unsent`.
+- A submitted target in `BlockedByEngine` is reported `BlockedByEngine` only
+  when its latest answer was an explicit `ItemOutcome::Failed` and no
+  submission round ever ended with it unanswered. The `Failed` lane is the
+  provider contract for a refused primary, so the engine stopped work on a
+  refused target; an unanswered target swept into the block may have landed,
+  so it is `Unconfirmed`. Any other surviving bucket on a submitted target is
+  a finalize defect (debug assertion) reported `Unconfirmed`.
+
+`pending()` is `Unsent + ObservedUnsatisfied + Unconfirmed`: a reporting
+subtotal, not permission to replay. Retry exhaustion is a stop reason, not a
+final outcome: an exhausted retry candidate is read back and ends `Skipped`,
+`ObservedUnsatisfied` or `Unconfirmed`.
 `BulkPipelineOp` selects `SetFlags`, `Move`, or `Destroy`, which determines the
 wire method and final read-back guard. Campaign flow:
 
@@ -2834,7 +2862,8 @@ wire method and final read-back guard. Campaign flow:
    Reserve the retry slot in original target order. `ReadyReassert` consumes
    its observation and is never read back before resubmission. Revalidate the
    declaration on the account loaded after admission. Ineligible mismatches
-   become final `Mismatched`, counted as pending rather than terminal failure.
+   become final `Mismatched`, reported `ObservedUnsatisfied` (pending) rather
+   than as a terminal failure.
 
    Each submission writes `InFlight` over its targets before calling the
    account, so a fresh omission cannot retain a previous round's final state.
@@ -2845,7 +2874,7 @@ wire method and final read-back guard. Campaign flow:
    not provider-internal chunks, state probes, or multi-command sequences.
    Partial observations survive termination, but the termination is recorded
    before eligibility is judged and prevents further reassertion.
-   Final counters derive from the per-object map.
+   The final report derives from the per-object map.
 
 5. Preserve the first error and stop further mutation submissions.
    Submitted cohorts with unresolved work receive at most one read-back
@@ -2853,34 +2882,36 @@ wire method and final read-back guard. Campaign flow:
    detach, pause, or observation failure leaves submitted work explicitly
    unresolved without an observation retry loop. Never-submitted targets
    become known-unsent `PendingRetry` and are excluded from read-back.
-   Return counters after cleanup, with the first error in
-   `MutationCounters::error`. Only preflight failures, such as an unattached
+   Return the report after cleanup, with the first error in
+   `MutationReport::error`. Only preflight failures, such as an unattached
    account, return `Err`; once a campaign starts, partial accounting survives
-   every exit. The error is shared through `Arc<Error>`, so the counters remain
+   every exit. The error is shared through `Arc<Error>`, so the report remains
    cloneable.
 
 An engine directive also stops further submissions. Remaining retry work
 becomes `BlockedByEngine`, while `PendingReadback` remains protected:
 uncertain writes are observed rather than replayed or guessed at. A scheduled
-`ReadyReassert` is finalized before another round can start, without being
-observed twice: `Mismatched` when the campaign aborts, `BlockedByEngine`
-under an engine block.
+`ReadyReassert` is finalized as `Mismatched` before another round can start,
+without being observed twice, whether the campaign aborts or an engine block
+stops it: the block prevents the reassertion, it does not erase the
+observation.
 Forwarded directives are deduplicated across the campaign by directive
 variant and target scope.
 
 `ItemOutcome::Succeeded` buckets by its `MutationSuccess` payload:
 `Applied` -> `applied`, `Skipped` -> `skipped`, and `Downgraded { actual }`
--> `downgraded`. Each downgraded object's identity and reported effect are
-retained in `MutationCounters::effects`. Like an applied success, the weaker
+-> `downgraded`. Each downgraded object's reported effect is retained in its
+`TargetOutcome::Downgraded`. Like an applied success, the weaker
 successful effect is taken from the provider report. It does not assert that
 the original request was satisfied. Downgrades are neither replayed nor
 hydrated against the original request: trash membership cannot satisfy object
 absence, and unsupported flags cannot satisfy the original flag operation.
 Unknown future success variants remain protected in the read-back lane.
 
-`Campaign` buckets `ItemOutcome::Failed` outcomes for `MutationCounters` via
+`Campaign` buckets `ItemOutcome::Failed` outcomes via
 `crate::recovery::plan_recovery`:
-- `Retry { SameRequest | AfterAuthRefresh }` -> `pending_retry`.
+- `Retry { SameRequest | AfterAuthRefresh }` -> the retry queue; a target
+  left there when retries end is read back.
 - `Retry { AfterStateRefresh }` and `Reconcile { CheckTarget }` enter
   read-back with reassertable origin. A valid unsatisfied target can be
   reasserted under the declaration and shared bounds above. Any reconcile
@@ -2897,10 +2928,10 @@ Unknown future success variants remain protected in the read-back lane.
   `dedupe_by_client_id` and broadcasts a
   `Warning::OperatorAttentionNeeded` (the dedupe lives at the
   consumer because the client-id space is theirs).
-- `Engine(_)` -> `blocked_by_engine` AND the directive is
+- `Engine(_)` -> `BlockedByEngine` AND the directive is
   forwarded through `ReopenRequest::Recovery` so the engine's
   recovery dispatch performs the restart / downgrade / schema
-  clear. `blocked_by_engine` is distinct from `failed_terminal`:
+  clear. `BlockedByEngine` is distinct from `FailedTerminal`:
   the campaign was halted by the engine, not by per-item
   terminal classification. Forwarding is deduped per campaign by
   directive identity - the variant plus its target scope - not by the
@@ -2996,7 +3027,7 @@ there is no conversion from the non-exhaustive `ProtocolKind`, so a new cursor
 protocol cannot fall through to another protocol's salt. `ProtocolSalt` lives
 beside the key under `mutation::idempotency`; both are re-exported by
 `mutation`. No Account bulk method receives a key. Consumers retain access to
-allocated cohort identities through `MutationCounters::cohort_keys`, including
+allocated cohort identities through `MutationReport::cohort_keys`, including
 custom salt payloads, in allocation order. Retries and reassertions reuse a
 cohort identity; rerouting unsent targets may allocate a new one. These keys
 provide bookkeeping correlation, never wire deduplication or replay authority.
@@ -3012,7 +3043,7 @@ finishes under its activity guard. During error cleanup, a pause leaves
 remaining submitted work unresolved instead of parking cleanup.
 Detach cancellation interrupts admission, readiness waits, mutation
 streams, and read-back and records `Error::ShuttingDown` in
-`MutationCounters::error` unless an earlier error is already being preserved.
+`MutationReport::error` unless an earlier error is already being preserved.
 
 Consumers must still bound campaign input when retaining every target and
 outcome is too costly. `retry_queue_cap` bounds the campaign-wide retry
@@ -5010,7 +5041,7 @@ crates/sync/src/
     subscription.rs       // SubscriptionRegistry (per-attachment vector)
     teardown.rs           // Shared push deletion, throttle observation and settlement
   mutation/
-    mod.rs                // MutationCounters,
+    mod.rs                // MutationReport,
                           // fanout::partition_by_account
     campaign.rs           // Campaign state and synchronous transitions; round accounting
     idempotency.rs        // IdempotencyKey vending
@@ -5142,7 +5173,7 @@ the existing bulk path; a guarded cohort forwards each target's version to the
 Account versioned door.
 
 An explicit per-target `ConcurrencyConflict` for a caller-guarded target is
-counted as failed, retained in `MutationCounters::error`, and never replayed or
+counted as failed, retained in `MutationReport::error`, and never replayed or
 converted to read-back success. Observing the requested state does not prove
 that the rejected caller precondition held. Other targets remain independent;
 a recorded caller conflict does not abort their admission. Ordinary campaigns
@@ -5161,7 +5192,7 @@ conflicts on unversioned targets may refresh through read-back and reassert.
 
 ObserveOnly reconcile guidance protects read-back from reassertion, even when
 the requested state is unsatisfied. Campaigns retain every item error carrying
-a partial-commit record in `MutationCounters::partial_commit_observations`,
+a partial-commit record in `MutationReport::partial_commit_observations`,
 with its target id; stream terminations carry no target. These are append-only
 observations, not unique effects. Requested-state satisfaction never discharges
 residual side effects, and a later plain failure never removes earlier records.

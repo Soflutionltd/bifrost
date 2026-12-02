@@ -64,9 +64,9 @@ pub enum MutationSuccess {
     /// in that state is still `Downgraded`. An operation a provider could not
     /// perform AT ALL is not a downgrade and must not be reported here. A protocol crate that finds nothing it can
     /// express owes the caller a failure lane, not the weakest available
-    /// success. `bifrost-sync` counts `Downgraded` in its own
-    /// `MutationCounters::downgraded` bucket, retains the reported effect in
-    /// `MutationCounters::effects`, and excludes the target from read-back.
+    /// success. `bifrost-sync` reports the target as its own
+    /// `TargetOutcome::Downgraded` lane carrying the reported effect, and
+    /// excludes it from read-back.
     /// A no-op reported here would be miscounted as a successful weaker
     /// mutation and bypass observation that could expose the non-landing.
     ///
@@ -76,8 +76,8 @@ pub enum MutationSuccess {
     /// messages move, they do not cease to exist. Reported as `Applied`, they
     /// came back on the next inventory pass and were destroyed again forever.
     ///
-    /// `bifrost-sync` retains this reported effect in
-    /// `MutationCounters::effects` and counts the target as downgraded. It
+    /// `bifrost-sync` retains this reported effect in the target's
+    /// `TargetOutcome::Downgraded` and counts it as downgraded. It
     /// does not retry the target or read it back against the original request.
     Downgraded { actual: MutationEffect },
 }

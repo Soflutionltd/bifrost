@@ -8,9 +8,10 @@ impl SyncEngine {
     /// account, observing uncertain writes and reasserting eligible unsatisfied
     /// targets within the shared retry budget.
     ///
-    /// Returns the per-batch counters aggregated across the run. Once a
-    /// campaign starts, failures are retained in `MutationCounters::error`
-    /// alongside partial accounting. Preflight failures return `Err`.
+    /// Returns a `MutationReport`: one final outcome per distinct target, in
+    /// selection order. Once a campaign starts, failures are retained in
+    /// `MutationReport::error` alongside the per-target outcomes. Preflight
+    /// failures return `Err`.
     ///
     /// `protocol` selects the consumer's idempotency salt namespace. It is
     /// explicit because custom salt factories are consumer policy and a
@@ -48,7 +49,7 @@ impl SyncEngine {
         op: bifrost_types::FlagOp,
         vendor: &crate::mutation::IdempotencyVendor,
         protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationCounters, Error> {
+    ) -> Result<crate::mutation::MutationReport, Error> {
         self.run_bulk_pipeline(
             account_id,
             targets,
@@ -76,7 +77,7 @@ impl SyncEngine {
         destination: MembershipScope,
         vendor: &crate::mutation::IdempotencyVendor,
         protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationCounters, Error> {
+    ) -> Result<crate::mutation::MutationReport, Error> {
         self.bulk_move_from(account_id, targets, destination, None, vendor, protocol)
             .await
     }
@@ -101,7 +102,7 @@ impl SyncEngine {
         source: Option<MembershipScope>,
         vendor: &crate::mutation::IdempotencyVendor,
         protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationCounters, Error> {
+    ) -> Result<crate::mutation::MutationReport, Error> {
         self.run_bulk_pipeline(
             account_id,
             targets,
@@ -130,7 +131,7 @@ impl SyncEngine {
         targets: Vec<bifrost_types::ObjectId>,
         vendor: &crate::mutation::IdempotencyVendor,
         protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationCounters, Error> {
+    ) -> Result<crate::mutation::MutationReport, Error> {
         self.run_bulk_pipeline(
             account_id,
             targets,
@@ -150,7 +151,7 @@ impl SyncEngine {
         op: bifrost_types::FlagOp,
         vendor: &crate::mutation::IdempotencyVendor,
         protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationCounters, Error> {
+    ) -> Result<crate::mutation::MutationReport, Error> {
         self.run_bulk_pipeline(
             account_id,
             BulkTargets::versioned(targets)?,
@@ -170,7 +171,7 @@ impl SyncEngine {
         destination: MembershipScope,
         vendor: &crate::mutation::IdempotencyVendor,
         protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationCounters, Error> {
+    ) -> Result<crate::mutation::MutationReport, Error> {
         self.run_bulk_pipeline(
             account_id,
             BulkTargets::versioned(targets)?,
@@ -194,7 +195,7 @@ impl SyncEngine {
         source: Option<MembershipScope>,
         vendor: &crate::mutation::IdempotencyVendor,
         protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationCounters, Error> {
+    ) -> Result<crate::mutation::MutationReport, Error> {
         self.run_bulk_pipeline(
             account_id,
             BulkTargets::versioned(targets)?,
@@ -216,7 +217,7 @@ impl SyncEngine {
         targets: Vec<bifrost_types::MailMutationTarget>,
         vendor: &crate::mutation::IdempotencyVendor,
         protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationCounters, Error> {
+    ) -> Result<crate::mutation::MutationReport, Error> {
         self.run_bulk_pipeline(
             account_id,
             BulkTargets::versioned(targets)?,
@@ -240,7 +241,7 @@ impl SyncEngine {
         op: BulkPipelineOp,
         vendor: &crate::mutation::IdempotencyVendor,
         protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationCounters, Error> {
+    ) -> Result<crate::mutation::MutationReport, Error> {
         let slot = self
             .accounts
             .get(account_id)
@@ -565,7 +566,19 @@ mod tests {
             )
             .await
             .expect("campaign accounting");
-        assert_eq!(outcome.pending_retry, 2);
+        assert_eq!(
+            outcome.targets,
+            vec![
+                (
+                    ObjectId("one".into()),
+                    crate::mutation::TargetOutcome::Unsent
+                ),
+                (
+                    ObjectId("two".into()),
+                    crate::mutation::TargetOutcome::Unsent
+                ),
+            ]
+        );
         assert!(matches!(
             outcome.error.as_deref(),
             Some(Error::ShuttingDown)

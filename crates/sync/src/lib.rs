@@ -100,8 +100,8 @@ pub use cancel::{Boundary, BoundaryRequest, BoundaryView};
 
 // Mutation pipeline entry points.
 pub use mutation::{
-    IdempotencyVendor, MutationCampaignId, MutationCounters, PartialCommitObservation,
-    ReadbackOutcome, run_readback_guard,
+    IdempotencyVendor, MutationCampaignId, MutationReport, PartialCommitObservation,
+    ReadbackOutcome, TargetOutcome, run_readback_guard,
 };
 
 // Consumer output types for the per-account change broadcast.

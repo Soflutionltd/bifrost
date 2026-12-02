@@ -17,6 +17,8 @@ use bifrost_types::{
 /// here prevents a cleanup exit from silently dropping a user's selected target.
 pub(crate) struct Campaign {
     op: BulkPipelineOp,
+    /// Distinct selected targets in first-occurrence order; the report's order.
+    order: Vec<bifrost_types::ObjectId>,
     expected_versions: HashMap<bifrost_types::ObjectId, bifrost_types::ServerVersion>,
     retry_slots: usize,
     retry_owners: HashSet<bifrost_types::ObjectId>,
@@ -24,6 +26,10 @@ pub(crate) struct Campaign {
     cohorts: Vec<MutationCohort>,
     outcomes: HashMap<bifrost_types::ObjectId, MutationBucket>,
     effects: HashMap<bifrost_types::ObjectId, bifrost_types::MutationEffect>,
+    /// Targets whose latest provider answer was an explicit `Failed`.
+    refused: HashSet<bifrost_types::ObjectId>,
+    /// Targets some submission round ended without answering.
+    ever_unanswered: HashSet<bifrost_types::ObjectId>,
     partial_commit_observations: Vec<super::PartialCommitObservation>,
     dedupe_count: u64,
     forwarded_directives: HashSet<bifrost_types::EngineDirectiveIdentity>,
@@ -90,12 +96,14 @@ impl Campaign {
         let mut identities = HashMap::new();
         let mut cohorts = Vec::new();
         let mut seen = HashSet::new();
+        let mut order = Vec::new();
         // Ruling (wave 7): a user who selected one message twice expects it
         // changed once, not an error. Duplicates are dropped here, first
         // occurrence wins, so each distinct ObjectId is submitted and answered
         // once per round; that is what lets the per-round answer check below
         // treat a repeated answer as a provider contract violation.
         for id in targets.into_iter().filter(|id| seen.insert(id.clone())) {
+            order.push(id.clone());
             route_target(
                 &mut cohorts,
                 &mut identities,
@@ -109,6 +117,7 @@ impl Campaign {
         }
         Self {
             op,
+            order,
             expected_versions,
             retry_slots: config.mutation.retry_queue_cap,
             retry_owners,
@@ -116,6 +125,8 @@ impl Campaign {
             cohorts,
             outcomes: HashMap::new(),
             effects: HashMap::new(),
+            refused: HashSet::new(),
+            ever_unanswered: HashSet::new(),
             partial_commit_observations: Vec::new(),
             dedupe_count: 0,
             forwarded_directives: HashSet::new(),
@@ -254,14 +265,9 @@ impl Campaign {
                     || self.blocked_by_engine
                     || !reassertion_declared(&self.op, reassertion))
             {
-                self.outcomes.insert(
-                    id.clone(),
-                    if self.blocked_by_engine && self.first_error.is_none() {
-                        MutationBucket::BlockedByEngine
-                    } else {
-                        MutationBucket::Mismatched
-                    },
-                );
+                // The observation stands whatever stopped the reassertion: a
+                // block does not turn an observed mismatch into unsent work.
+                self.outcomes.insert(id.clone(), MutationBucket::Mismatched);
                 false
             } else {
                 true
@@ -341,14 +347,8 @@ impl Campaign {
             }
             for id in &cohort.targets {
                 if matches!(self.outcomes.get(id), Some(MutationBucket::ReadyReassert)) {
-                    self.outcomes.insert(
-                        id.clone(),
-                        if self.first_error.is_some() {
-                            MutationBucket::Mismatched
-                        } else {
-                            MutationBucket::BlockedByEngine
-                        },
-                    );
+                    // Keep the observation; see `begin_submission`.
+                    self.outcomes.insert(id.clone(), MutationBucket::Mismatched);
                 }
             }
             if self.blocked_by_engine && self.first_error.is_none() {
@@ -506,6 +506,13 @@ impl Campaign {
             self.first_error
                 .get_or_insert(Error::Account(mutation_outcome_contract_failure()));
             return false;
+        }
+        // The provider contract makes `Failed` an explicit refusal of the
+        // requested change; only the latest answer counts.
+        if matches!(item, ItemOutcome::Failed(_)) {
+            self.refused.insert(id.clone());
+        } else {
+            self.refused.remove(id);
         }
         let observed = match &item {
             ItemOutcome::Failed(f) => Some((&f.item, &f.error)),
@@ -785,6 +792,15 @@ impl Campaign {
         submission: Submission,
         shutting_down: bool,
     ) -> Vec<(Option<CursorScope>, AccountError)> {
+        // A target a round left unanswered may have landed; no later answer
+        // settles that earlier attempt.
+        self.ever_unanswered.extend(
+            submission
+                .targets
+                .iter()
+                .filter(|id| !submission.answered.contains(*id))
+                .cloned(),
+        );
         if !submission.terminated && submission.answered.len() != submission.submitted.len() {
             self.first_error
                 .get_or_insert(Error::Account(mutation_outcome_contract_failure()));
@@ -858,13 +874,15 @@ impl Campaign {
         }
     }
 
-    pub(crate) fn finalize(mut self) -> super::MutationCounters {
+    pub(crate) fn finalize(mut self) -> super::MutationReport {
         // Never-submitted targets are known unsent and never observed. A
         // cancelled, paused, detached or failed observation leaves submitted
         // unresolved targets explicit rather than implying a terminal failure.
+        let mut never_submitted = HashSet::new();
         for cohort in &self.cohorts {
             for id in &cohort.targets {
                 if !cohort.submitted() {
+                    never_submitted.insert(id.clone());
                     self.outcomes
                         .entry(id.clone())
                         .or_insert(MutationBucket::PendingRetry);
@@ -886,13 +904,32 @@ impl Campaign {
                 }
             }
         }
-        let mut totals = counters_from_outcomes(&self.outcomes);
-        totals.error = self.first_error.or(self.caller_conflict).map(Arc::new);
-        totals.effects = self.effects.into_iter().collect();
-        totals.partial_commit_observations = self.partial_commit_observations;
-        totals.dedupe_by_client_id = self.dedupe_count;
-        totals.cohort_keys = self.cohorts.into_iter().map(|cohort| cohort.key).collect();
-        totals
+        let targets = self
+            .order
+            .into_iter()
+            .map(|id| {
+                let handoff = if never_submitted.contains(&id) {
+                    Handoff::Never
+                } else if self.refused.contains(&id) && !self.ever_unanswered.contains(&id) {
+                    Handoff::Refused
+                } else {
+                    Handoff::Submitted
+                };
+                let outcome = target_outcome(
+                    self.outcomes.get(&id).copied(),
+                    handoff,
+                    self.effects.remove(&id),
+                );
+                (id, outcome)
+            })
+            .collect();
+        super::MutationReport {
+            targets,
+            error: self.first_error.or(self.caller_conflict).map(Arc::new),
+            partial_commit_observations: self.partial_commit_observations,
+            dedupe_by_client_id: self.dedupe_count,
+            cohort_keys: self.cohorts.into_iter().map(|cohort| cohort.key).collect(),
+        }
     }
 }
 
@@ -1425,41 +1462,70 @@ pub(crate) fn should_forward_engine_recovery(
     forwarded.insert(directive.identity())
 }
 
-pub(crate) fn counters_from_outcomes(
-    outcomes: &HashMap<bifrost_types::ObjectId, MutationBucket>,
-) -> crate::mutation::MutationCounters {
-    let mut counters = crate::mutation::MutationCounters::default();
-    for bucket in outcomes.values() {
-        match bucket {
-            MutationBucket::InFlight => {
-                debug_assert!(false, "submission round left an in-flight target");
-                counters.pending_retry = counters.pending_retry.saturating_add(1);
+/// What the campaign knows about a target's handoff to the provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Handoff {
+    /// Its cohort never submitted.
+    Never,
+    /// Submitted; the latest answer was an explicit `Failed` and no round left
+    /// it unanswered.
+    Refused,
+    /// Submitted, with no refusal evidence that settles it.
+    Submitted,
+}
+
+/// Map a finalized bucket to the public outcome.
+///
+/// The internal buckets carry scheduling meaning; the public outcome carries
+/// evidence. `PendingRetry` and `BlockedByEngine` say what the campaign may do
+/// next, not what happened to the write. An engine block is reported as
+/// `BlockedByEngine` only when the engine stopped work before the target's
+/// first handoff or right after the provider explicitly refused it (the
+/// `Failed` lane is the provider's contract for a refused primary, whatever
+/// earlier legs committed). An unanswered sibling swept into the block may have
+/// landed, so it is `Unconfirmed`, as is any submitted target left awaiting a
+/// retry.
+pub(crate) fn target_outcome(
+    bucket: Option<MutationBucket>,
+    handoff: Handoff,
+    effect: Option<bifrost_types::MutationEffect>,
+) -> crate::mutation::TargetOutcome {
+    use crate::mutation::TargetOutcome;
+    match bucket {
+        Some(MutationBucket::Applied) => TargetOutcome::Applied,
+        Some(MutationBucket::Downgraded) => match effect {
+            Some(effect) => TargetOutcome::Downgraded(effect),
+            None => {
+                debug_assert!(false, "a downgraded target retained no effect");
+                TargetOutcome::Unconfirmed
             }
-            MutationBucket::Applied => {
-                counters.applied = counters.applied.saturating_add(1);
-            }
-            MutationBucket::Downgraded => {
-                counters.downgraded = counters.downgraded.saturating_add(1);
-            }
-            MutationBucket::Skipped => {
-                counters.skipped = counters.skipped.saturating_add(1);
-            }
-            MutationBucket::FailedTerminal => {
-                counters.failed_terminal = counters.failed_terminal.saturating_add(1);
-            }
-            MutationBucket::BlockedByEngine => {
-                counters.blocked_by_engine = counters.blocked_by_engine.saturating_add(1);
-            }
+        },
+        Some(MutationBucket::Skipped) => TargetOutcome::Skipped,
+        Some(MutationBucket::FailedTerminal) => TargetOutcome::FailedTerminal,
+        Some(MutationBucket::Mismatched | MutationBucket::ReadyReassert) => {
+            TargetOutcome::ObservedUnsatisfied
+        }
+        Some(MutationBucket::Unresolved) => TargetOutcome::Unconfirmed,
+        Some(MutationBucket::BlockedByEngine) if handoff != Handoff::Submitted => {
+            TargetOutcome::BlockedByEngine
+        }
+        Some(MutationBucket::PendingRetry) | None if handoff == Handoff::Never => {
+            TargetOutcome::Unsent
+        }
+        Some(MutationBucket::BlockedByEngine) => TargetOutcome::Unconfirmed,
+        Some(
             MutationBucket::PendingRetry
             | MutationBucket::PendingReadback(_)
-            | MutationBucket::ReadyReassert
-            | MutationBucket::Mismatched
-            | MutationBucket::Unresolved => {
-                counters.pending_retry = counters.pending_retry.saturating_add(1);
-            }
+            | MutationBucket::InFlight,
+        )
+        | None => {
+            debug_assert!(
+                false,
+                "finalize left a submitted target unsettled: {bucket:?}"
+            );
+            TargetOutcome::Unconfirmed
         }
     }
-    counters
 }
 
 // `attempts` includes the initial write; the configured budget counts only
@@ -1763,8 +1829,8 @@ mod campaign_tests {
                     bifrost_types::InternalErrorKind::AccountContract
                 )))
             );
-            assert_eq!(counters.applied, applied);
-            assert_eq!(counters.pending_retry, 1 - applied);
+            assert_eq!(counters.applied(), applied);
+            assert_eq!(counters.pending(), 1 - applied);
             engine.detach(&id).await.expect("detach");
         }
     }
@@ -1811,7 +1877,13 @@ mod campaign_tests {
             .await
             .expect("campaign");
         assert!(counters.error.is_none(), "{:?}", counters.error);
-        assert_eq!(counters.applied, 1);
+        assert_eq!(
+            counters.targets,
+            vec![(
+                ObjectId("twice".into()),
+                crate::mutation::TargetOutcome::Applied
+            )]
+        );
         engine.detach(&id).await.expect("detach");
     }
 
@@ -1971,25 +2043,70 @@ mod campaign_tests {
         assert_eq!(outcomes.get(&id), Some(&MutationBucket::Downgraded));
         assert!(retries.is_empty());
         assert!(unresolved_readback_ids(&outcomes).is_empty());
-        let counters = counters_from_outcomes(&outcomes);
-        assert_eq!(counters.downgraded, 1);
-        assert_eq!(counters.failed_terminal, 0);
+        let effect = MutationEffect::MovedToContainer(bifrost_types::ContainerId("trash".into()));
+        assert_eq!(
+            target_outcome(
+                outcomes.get(&id).copied(),
+                Handoff::Submitted,
+                Some(effect.clone())
+            ),
+            crate::mutation::TargetOutcome::Downgraded(effect)
+        );
     }
 
     #[test]
     fn non_landing_observation_is_pending_not_terminal() {
-        let outcomes = [
-            MutationBucket::Mismatched,
-            MutationBucket::ReadyReassert,
-            MutationBucket::Unresolved,
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(i, b)| (bifrost_types::ObjectId(i.to_string()), b))
-        .collect();
-        let counters = counters_from_outcomes(&outcomes);
-        assert_eq!(counters.pending_retry, 3);
-        assert_eq!(counters.failed_terminal, 0);
+        use crate::mutation::TargetOutcome;
+        for (bucket, expected) in [
+            (
+                MutationBucket::Mismatched,
+                TargetOutcome::ObservedUnsatisfied,
+            ),
+            (
+                MutationBucket::ReadyReassert,
+                TargetOutcome::ObservedUnsatisfied,
+            ),
+            (MutationBucket::Unresolved, TargetOutcome::Unconfirmed),
+        ] {
+            let outcome = target_outcome(Some(bucket), Handoff::Submitted, None);
+            assert!(outcome.is_pending());
+            assert_eq!(outcome, expected);
+        }
+    }
+
+    // Unsent is only for never-submitted targets; a submitted target is
+    // engine-blocked only after an explicit refusal, otherwise unconfirmed.
+    #[test]
+    fn only_never_submitted_targets_are_unsent_or_blocked() {
+        use crate::mutation::TargetOutcome;
+        assert_eq!(
+            target_outcome(Some(MutationBucket::BlockedByEngine), Handoff::Never, None),
+            TargetOutcome::BlockedByEngine
+        );
+        assert_eq!(
+            target_outcome(
+                Some(MutationBucket::BlockedByEngine),
+                Handoff::Refused,
+                None
+            ),
+            TargetOutcome::BlockedByEngine
+        );
+        assert_eq!(
+            target_outcome(Some(MutationBucket::PendingRetry), Handoff::Never, None),
+            TargetOutcome::Unsent
+        );
+        assert_eq!(
+            target_outcome(None, Handoff::Never, None),
+            TargetOutcome::Unsent
+        );
+        assert_eq!(
+            target_outcome(
+                Some(MutationBucket::BlockedByEngine),
+                Handoff::Submitted,
+                None
+            ),
+            TargetOutcome::Unconfirmed
+        );
     }
 
     #[tokio::test]
@@ -2033,9 +2150,13 @@ mod campaign_tests {
             )
             .await
             .expect("campaign accounting");
-        assert_eq!(counters.failed_terminal, 1);
-        assert_eq!(counters.pending_retry, 0);
-        assert_eq!(counters.skipped, 0);
+        assert_eq!(
+            counters.targets,
+            vec![(
+                ObjectId("one".into()),
+                crate::mutation::TargetOutcome::FailedTerminal
+            )]
+        );
         assert!(
             matches!(counters.error.as_deref(), Some(Error::Account(error))
             if matches!(error.kind(), bifrost_types::AccountErrorKind::ConcurrencyConflict))

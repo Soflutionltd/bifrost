@@ -18,7 +18,7 @@ Engine-local `bifrost_sync::mutation::ProtocolSalt` is the campaign's
 `ProtocolKind` plus a consumer payload, not a parallel per-protocol enum, so
 no mapping from the non-exhaustive `ProtocolKind` (and no catch-all salt)
 exists. The key and salt do not cross the Account boundary; custom salt
-payloads remain available in the engine's `MutationCounters::cohort_keys`.
+payloads remain available in the engine's `MutationReport::cohort_keys`.
 
 `Provider` names a vendor or vendor API, including the expression language of
 `FilterCondition::ProviderExpression`. A vendor expression is not cursor

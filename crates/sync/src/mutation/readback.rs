@@ -134,8 +134,8 @@ pub(crate) async fn run_move_readback_guard_observed(
 ///   stands.
 ///
 /// An id the protocol simply omits from the hydrated stream (rather than
-/// emitting `Failed` for) counts as `uncertain` here and `pending_retry` in
-/// the campaign. A destroy is only
+/// emitting `Failed` for) counts as `uncertain` here and is reported
+/// `TargetOutcome::Unconfirmed` by the campaign. A destroy is only
 /// reclassified as `Skipped` on an explicit message not-found signal.
 pub async fn run_destroy_readback_guard(
     account: &dyn Account,
