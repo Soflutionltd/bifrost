@@ -1516,6 +1516,7 @@ async fn detach_records_teardown_holds_then_fences_the_retained_slot() {
     let teardown = DetachingAccount {
         slot: Arc::clone(&fixture.slot),
         teardown_writer: None,
+        ack_writer: None,
         timeout: fixture.engine.config.detach_timeout,
         teardown_push: false,
     };

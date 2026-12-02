@@ -37,33 +37,29 @@ not verified against the code. Verification happens when an item is worked.
 Items that leak something or report success for something that did not
 happen, plus one surface gap that matters if the consumer relies on it.
 
-- **`unsubscribe_push` is not cancellation-safe.**
-  `crates/sync/src/engine/mod.rs`. It `take`s the whole registry and then
-  awaits provider deletes; a caller that drops the future mid-loop loses every
-  record not yet deleted, with nothing left able to retry them. A refusal is
-  restored through `retain_orphans`, which after a detach's seal is refused and
-  only logged. Needs the batch owned by something that survives the drop (a
-  spawned task, or records leaving the registry only after their delete
-  answers, as the reattach guard does).
-- **A refused `subscribe_push` registration's compensating delete is
-  unreported.** `crates/sync/src/engine/mod.rs`, `subscribe_push`. When the
-  seal refuses the record, the handle is deleted on a spawned task whose result
-  is discarded; a failed delete leaves a live provider subscription the caller
-  was told did not exist (`AccountNotAttached`), and a caller cancelled while
-  awaiting it releases the reopen lock with the delete still running. A
-  `detach_with_teardown` now counts a failed one through the registry's
-  stranded tally, but plain detach and the caller learn nothing.
-- **Reattach cutover can drop replacement handles on a provider panic.**
-  `crates/sync/src/engine/reattach/transaction.rs`. `guard.disarm()` moves the
-  new handles into a local before `next.capabilities()` and
-  `subscriptions.replace()`; a panic in that provider accessor after the swap
-  drops them with neither the guard nor the registry owning them.
-- **A timed-out detach worker abort does not observe the task's exit.**
-  `crates/sync/src/engine/teardown.rs`, `await_worker_until` and
-  `await_ack_writer_until`. They abort and move on, so an old writer still in a
-  poll can complete a store write (`put_ledger`) after the id is released and a
-  successor attach has written its own state. Needs a join after abort, or a
-  fence checked where the store write takes effect.
+- **A dropped reattach's cleanup can land its stranded tally after
+  `detach_with_teardown` read it.** `crates/sync/src/engine/reattach/guard.rs`,
+  `retire_stranded`. The guard's `Drop` task deletes the replacement's handles
+  WITHOUT the reopen lock (deliberately, so a reattach never waits on its
+  network calls) and takes the lock only afterwards, to retain the refusals. A
+  `detach_with_teardown` can take the lock in between, read
+  `subscriptions.stranded()`, and answer `Ok` while the cleanup's failed
+  delete is about to be counted. Since cutover panics now also reach this path
+  (the guard keeps the replacement handles until the registry accepted
+  clones), it is more reachable than before. A fix would register the
+  outstanding debt (a pending count) before the dropped reattach's own reopen
+  guard is released, and have detach wait on or report it.
+- **An aborted ack writer's store work can outlive its future.**
+  `crates/sync/src/engine/teardown.rs`, `crates/sync/src/cursor/store.rs`.
+  Detach and failed attach now join an aborted writer before releasing the id,
+  so an engine-owned store call is dropped before a successor attaches. A
+  `CheckpointStore` that hands its write to work it does not await
+  (`spawn_blocking`, a background queue) can still land it afterwards, into the
+  successor's state. Closing that needs a fence the store checks where the
+  write takes effect (an attachment epoch passed with each write), which is a
+  `CheckpointStore` contract change. Also unhermetic to test: the detach-side
+  join has no bite test, because its window only opens for a poll that blocks
+  synchronously on another thread.
 - **`remove_account` could offer push teardown.** `crates/sync/src/engine/mod.rs`.
   It leaves push alone and tells the consumer to call `unsubscribe_push`
   first, a choice made while `detach_with_teardown` still composed two
@@ -597,9 +593,6 @@ Narrow edge cases, audits with no known defect, and design work.
   (`WatchEvent` or `SinkPush` side) while keeping the unattributed door;
   sampling the current generation at push time was rejected, since it labels
   an old event with the new identity.
-- **`unsubscribe_push` cancelled after taking the registry discards in-flight
-  and unattempted handles.** Marking orphans in place instead risks the
-  retrier racing the delete to `NotFound`; needs a design.
 - **IMAP literals are not emitted incrementally.** FETCH body and binary
   literals are `Bytes` slices of the framed response, but a FETCH response is
   fully framed and parsed before delivery. Standalone parsers without an owned

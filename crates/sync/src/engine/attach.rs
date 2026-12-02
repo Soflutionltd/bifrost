@@ -19,17 +19,34 @@ struct AttachingWriter {
 }
 
 impl AttachingWriter {
-    fn launch_cleanup(&mut self) -> tokio::task::JoinHandle<()> {
+    /// Spawn the cleanup owner and return the signal that its BOUNDED phase is
+    /// over: the writer drain (or its abort) and the account close. That is
+    /// what `attach` waits for, so a failed attach answers within its budgets.
+    ///
+    /// The lifecycle reservation outlives the signal only while an aborted
+    /// writer has not yet exited. Abort takes effect at the task's next yield,
+    /// so a writer still inside a poll - a store call that has not returned -
+    /// could otherwise land a write after the id became reusable, into the
+    /// state a successor attach has just established. Until the join answers,
+    /// a same-id attach gets `AccountAlreadyAttached`, which is true: the old
+    /// writer is still draining. When the writer has exited by the end of the
+    /// bounded phase the reservation is released BEFORE the signal, so a successful attach never
+    /// returns while its id is still reserved (an immediate detach would
+    /// otherwise answer `AccountNotAttached`) and an immediate retry of a
+    /// failed one never sees a spurious refusal.
+    fn launch_cleanup(&mut self) -> tokio::sync::oneshot::Receiver<()> {
         let lifecycle = self.lifecycle.take();
         let account = self.account.take();
         let writer = self.writer.take();
         let close_timeout = self.close_timeout;
         let bandwidth_budget = self.bandwidth_budget.take();
+        let (bounded_done, bounded_done_rx) = tokio::sync::oneshot::channel();
         self.runtime.spawn(async move {
             // Workers or consumer-owned checkpoint handles can retain senders
             // after setup fails. As on detach, bound the drain so a retained
             // handle cannot reserve this account forever. A timed-out writer
             // forfeits unpersisted acknowledgements, allowing redelivery.
+            let mut aborted_writer = None;
             if let Some(mut writer) = writer
                 && tokio::time::timeout(close_timeout, &mut writer)
                     .await
@@ -42,6 +59,7 @@ impl AttachingWriter {
                     "ack writer did not drain while unwinding attach; aborted with \
                      potentially unpersisted checkpoints"
                 );
+                aborted_writer = Some(writer);
             }
             if let Some(account) = account {
                 match close_within(account.as_ref(), close_timeout).await {
@@ -63,18 +81,35 @@ impl AttachingWriter {
                 }
             }
             drop(bandwidth_budget);
-            if let Some((inflight, account_id)) = lifecycle {
-                inflight.lock().await.remove(&account_id);
+            // Decided now, after the close, not at the abort: a writer that
+            // finished meanwhile needs no join, and must not cost an immediate
+            // retry a spurious refusal.
+            if let Some(writer) = aborted_writer.filter(|writer| !writer.is_finished()) {
+                let _ = bounded_done.send(());
+                // Observe the aborted writer's exit before the id is reusable.
+                // Its outcome is already known to be a forfeit; only the exit
+                // matters here.
+                let _ = writer.await;
+                if let Some((inflight, account_id)) = lifecycle {
+                    inflight.lock().await.remove(&account_id);
+                }
+            } else {
+                if let Some((inflight, account_id)) = lifecycle {
+                    inflight.lock().await.remove(&account_id);
+                }
+                let _ = bounded_done.send(());
             }
-        })
+        });
+        bounded_done_rx
     }
 }
 
 impl Drop for AttachingWriter {
     fn drop(&mut self) {
         if self.lifecycle.is_some() {
-            // Dropping the join handle detaches cleanup, rather than cancelling
-            // it along with the attach future. Ownership moved before spawning.
+            // Dropping the completion signal detaches cleanup, rather than
+            // cancelling it along with the attach future. Ownership moved
+            // before spawning.
             drop(self.launch_cleanup());
         }
     }
@@ -1073,21 +1108,89 @@ mod tests {
             runtime: tokio::runtime::Handle::current(),
             bandwidth_budget: None,
         };
-        let task = cleanup.launch_cleanup();
-        tokio::time::timeout(Duration::from_secs(2), task)
+        let bounded = cleanup.launch_cleanup();
+        tokio::time::timeout(Duration::from_secs(2), bounded)
             .await
             .expect("retained sender must not block cleanup")
             .expect("cleanup task");
-        assert!(!lifecycle.lock().await.contains(&id));
-        // Join cancellation is asynchronous; yield until the writer observes it.
+        // The reservation is released once the aborted writer has exited.
         tokio::time::timeout(Duration::from_secs(1), async {
-            while !abort.is_finished() {
+            while lifecycle.lock().await.contains(&id) {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("writer aborted");
+        .expect("reservation released after the writer exits");
+        assert!(abort.is_finished(), "writer exited before the release");
         drop(sender);
+    }
+
+    /// Records, when dropped, whether the account id was still reserved.
+    struct ReservedAtDrop {
+        lifecycle: Arc<AsyncMutex<std::collections::HashSet<AccountId>>>,
+        id: AccountId,
+        reserved: Arc<std::sync::Mutex<Option<bool>>>,
+    }
+
+    impl Drop for ReservedAtDrop {
+        fn drop(&mut self) {
+            let reserved = self
+                .lifecycle
+                .try_lock()
+                .map(|held| held.contains(&self.id))
+                .ok();
+            *self
+                .reserved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = reserved;
+        }
+    }
+
+    /// An aborted writer's future is dropped - and with it any store call it
+    /// was parked in - while the id is still reserved, so a successor attach
+    /// cannot start before the old writer is gone. Bites: releasing the
+    /// reservation right after `abort()` without awaiting the join lets the
+    /// cleanup task release first on the current-thread runtime, and the probe
+    /// then records `Some(false)`.
+    #[tokio::test(start_paused = true)]
+    async fn failed_attach_holds_the_id_until_an_aborted_writer_has_exited() {
+        let id = AccountId("failed-attach-aborted-writer-exit".into());
+        let lifecycle = Arc::new(AsyncMutex::new(std::collections::HashSet::from([
+            id.clone()
+        ])));
+        let reserved = Arc::new(std::sync::Mutex::new(None));
+        let probe = ReservedAtDrop {
+            lifecycle: Arc::clone(&lifecycle),
+            id: id.clone(),
+            reserved: Arc::clone(&reserved),
+        };
+        let writer = tokio::spawn(async move {
+            let _probe = probe;
+            std::future::pending::<()>().await;
+        });
+        let mut cleanup = AttachingWriter {
+            lifecycle: Some((Arc::clone(&lifecycle), id.clone())),
+            account: None,
+            writer: Some(writer),
+            close_timeout: Duration::from_secs(1),
+            runtime: tokio::runtime::Handle::current(),
+            bandwidth_budget: None,
+        };
+        let _ = cleanup.launch_cleanup().await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while lifecycle.lock().await.contains(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reservation released");
+        assert_eq!(
+            *reserved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some(true),
+            "the aborted writer was dropped while the id was still reserved"
+        );
     }
 
     #[tokio::test]

@@ -82,7 +82,61 @@ pub(super) async fn await_worker_until(
     }
 }
 
+/// How the ack writer's task ended, published by its exit witness.
+pub(super) enum WriterEnd {
+    Finished,
+    Panicked(String),
+    Cancelled,
+}
+
+/// The ack writer as the detach owner holds it across `run`'s panic boundary.
+///
+/// The writer's `JoinHandle` belongs to a witness task spawned by the owner
+/// BEFORE `run` starts, not to `run`: a handle held by `run` dies with it if
+/// it unwinds, and an aborted writer whose exit nobody can observe may still
+/// be inside a store call when the id is released. The witness awaits the
+/// join and only then publishes the end on `exited`, so `Some` on that watch
+/// is proof the writer's future has been dropped.
+#[derive(Clone)]
+pub(super) struct WriterWitness {
+    pub(super) abort: tokio::task::AbortHandle,
+    pub(super) exited: tokio::sync::watch::Receiver<Option<WriterEnd>>,
+}
+
+impl WriterWitness {
+    /// Hand the writer's join to a witness task. The returned handle
+    /// completes after the writer's exit has been published.
+    pub(super) fn spawn(worker: WorkerTask) -> (Self, tokio::task::JoinHandle<()>) {
+        let (published, exited) = tokio::sync::watch::channel(None);
+        let join = worker.join;
+        let witness = tokio::spawn(async move {
+            let end = match join.await {
+                Ok(()) => WriterEnd::Finished,
+                Err(join) if join.is_cancelled() => WriterEnd::Cancelled,
+                Err(join) => WriterEnd::Panicked(join.to_string()),
+            };
+            published.send_replace(Some(end));
+        });
+        (
+            Self {
+                abort: worker.abort,
+                exited,
+            },
+            witness,
+        )
+    }
+
+    /// Whether the writer's exit has been observed.
+    pub(super) fn has_exited(&self) -> bool {
+        self.exited.borrow().is_some()
+    }
+}
+
 /// Await the ack writer's final drain on the writer phase's own deadline.
+///
+/// This waits for and, on timeout, aborts the writer; it does NOT observe the
+/// abort taking effect. The detach owner does that through the witness before
+/// it releases the id.
 ///
 /// Split from [`await_worker_until`] for the log line, not the mechanics. A
 /// stream worker that misses its deadline was asked to stop and would not; a
@@ -99,33 +153,32 @@ pub(super) async fn await_worker_until(
 /// the consequence is redelivery, not loss.
 pub(super) async fn await_ack_writer_until(
     deadline: tokio::time::Instant,
-    worker: WorkerTask,
+    writer: &WriterWitness,
     account_id: &AccountId,
 ) {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let timed_out = if remaining.is_zero() {
-        true
-    } else {
-        match tokio::time::timeout(remaining, worker.join).await {
-            Ok(Ok(())) => false,
-            Ok(Err(join)) => {
-                if !join.is_cancelled() {
-                    tracing::warn!(
-                        target: "bifrost.sync.changes",
-                        account = ?account_id,
-                        error = ?join,
-                        "the ack writer panicked during detach; checkpoints it had \
-                         accepted but not yet persisted are forfeited and the account \
-                         resumes from an older checkpoint on the next attach"
-                    );
-                }
-                false
+    let mut exited = writer.exited.clone();
+    let timed_out = match tokio::time::timeout_at(deadline, exited.wait_for(Option::is_some)).await
+    {
+        Ok(Ok(end)) => {
+            if let Some(WriterEnd::Panicked(error)) = &*end {
+                tracing::warn!(
+                    target: "bifrost.sync.changes",
+                    account = ?account_id,
+                    error = %error,
+                    "the ack writer panicked during detach; checkpoints it had \
+                     accepted but not yet persisted are forfeited and the account \
+                     resumes from an older checkpoint on the next attach"
+                );
             }
-            Err(_) => true,
+            false
         }
+        // The witness is owned by the detach owner and only ends after
+        // publishing, so a closed channel cannot happen; abort to be safe, the
+        // owner's join still observes the exit.
+        Ok(Err(_)) | Err(_) => true,
     };
     if timed_out {
-        worker.abort.abort();
+        writer.abort.abort();
         tracing::warn!(
             target: "bifrost.sync.changes",
             account = ?account_id,

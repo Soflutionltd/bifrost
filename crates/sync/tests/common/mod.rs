@@ -519,6 +519,9 @@ pub struct StubAccount {
     /// Parks the NEXT `push_unsubscribe` call on the `Notify`, then disarms.
     /// The call is logged (and, on a strict provider, remembered) on entry.
     pub push_unsubscribe_park: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// While set, `capabilities()` panics, standing in for a provider
+    /// accessor that panics. Default unset.
+    pub capabilities_panic: std::sync::atomic::AtomicBool,
     /// How many upcoming `establish_initial_cursor` calls on THIS account fail
     /// with [`push_teardown_refused`] (a classified, retryable transport
     /// error) before it starts succeeding. Default 0. The call is still
@@ -702,6 +705,7 @@ impl StubAccount {
             push_deleted: Mutex::new(Vec::new()),
             push_subscribe_park: Mutex::new(None),
             push_unsubscribe_park: Mutex::new(None),
+            capabilities_panic: std::sync::atomic::AtomicBool::new(false),
             establish_failures: std::sync::atomic::AtomicUsize::new(0),
             establish_failed: Arc::new(tokio::sync::Notify::new()),
         }
@@ -770,6 +774,12 @@ impl Account for StubAccount {
     }
 
     fn capabilities(&self) -> &AccountCapabilities {
+        assert!(
+            !self
+                .capabilities_panic
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "provider capabilities accessor panicked"
+        );
         &self.caps
     }
 

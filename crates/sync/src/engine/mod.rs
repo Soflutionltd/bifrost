@@ -152,7 +152,7 @@ use backfill::{BackfillWiring, run_backfill_orchestrator};
 use backfill_bound::BackfillBound;
 use context::{AccountSlot, SlotContext, WorkerTask};
 use reattach::{ReplacementOpen, accepted_push_scopes, open_replacement, reattach_account};
-use teardown::{await_ack_writer_until, await_worker_until, take_ack_writer};
+use teardown::{WriterWitness, await_ack_writer_until, await_worker_until, take_ack_writer};
 use writer::{WriterHandle, WriterRequest, ack_writer};
 
 use recovery::{
@@ -402,6 +402,9 @@ fn forget(factory: &dyn AccountFactory, account_id: &AccountId) -> Result<(), Er
 struct DetachingAccount {
     slot: Arc<AccountSlot>,
     teardown_writer: Option<WriterHandle>,
+    /// The ack writer's task, taken out of `slot.workers` by the owner before
+    /// `run` was spawned; see `WriterWitness`.
+    ack_writer: Option<WriterWitness>,
     timeout: Duration,
     /// Delete the server-side push subscriptions before closing.
     teardown_push: bool,
@@ -448,7 +451,7 @@ impl DetachingAccount {
         // stored worker owns both its join and abort handles so a
         // timeout cannot detach a task and let it run forever.
         let timeout = self.timeout;
-        let mut drained: Vec<WorkerTask> = {
+        let drained: Vec<WorkerTask> = {
             let mut workers = slot
                 .workers
                 .lock()
@@ -456,13 +459,20 @@ impl DetachingAccount {
             workers.drain(..).collect()
         };
         // Held to the end of `run`, covering the worker being awaited and
-        // the ack writer extracted below as well as the untried tail.
-        let _abort_on_unwind = AbortOnDrop(drained.iter().map(|w| w.abort.clone()).collect());
+        // the ack writer as well as the untried tail. The writer was taken out
+        // of the list by the owner (by role, not spawn order), which observes
+        // its exit after an abort.
+        let _abort_on_unwind = AbortOnDrop(
+            drained
+                .iter()
+                .map(|w| w.abort.clone())
+                .chain(self.ack_writer.iter().map(|w| w.abort.clone()))
+                .collect(),
+        );
         // Wait for stream workers before the writer so final worker-held ack
         // sender clones can close naturally and the writer can drain
-        // everything it received. Identify the writer structurally: spawn
-        // order is not part of the teardown contract.
-        let ack_worker = take_ack_writer(&mut drained);
+        // everything it received.
+        let ack_worker = self.ack_writer.as_ref();
         let deadline = tokio::time::Instant::now() + timeout;
         for worker in drained {
             await_worker_until(deadline, worker, account_id).await;
@@ -579,8 +589,8 @@ impl DetachingAccount {
         // operator seeing this line needs to know the account resumes from an
         // older checkpoint on the next attach. Redelivery, not loss - a
         // consumer's acknowledgement is durable only once the writer says so.
-        if let Some(worker) = ack_worker {
-            await_ack_writer_until(writer_deadline, worker, account_id).await;
+        if let Some(writer) = ack_worker {
+            await_ack_writer_until(writer_deadline, writer, account_id).await;
         }
 
         // Serialize against a consumer-driven `reattach`. It is not a worker,
@@ -731,6 +741,51 @@ impl DetachingAccount {
     }
 }
 
+/// Wait for the witness to observe the aborted writer's exit. The witness
+/// only awaits the writer's join and publishes, so it can end without
+/// observing the exit only when the runtime itself is shutting down, which
+/// drops the writer's task too; there is then no successor to protect.
+async fn await_writer_exit(witness: tokio::task::JoinHandle<()>) {
+    if let Err(join) = witness.await {
+        tracing::warn!(
+            target: "bifrost.sync.changes",
+            error = %join,
+            "the ack writer's exit witness ended without observing the exit"
+        );
+    }
+}
+
+/// Answer a departure's caller and release its id, in the order the writer's
+/// state allows. With the writer's exit already observed, the id is released
+/// BEFORE answering, so a caller retrying at once does not race this tail.
+/// With an aborted writer still to exit, the caller is answered first (the
+/// detach bound is about the answer) and the id is released only after the
+/// witness has seen the writer's future dropped; a same-id attach in between
+/// gets `AccountAlreadyAttached`, which is true while the old writer drains.
+///
+/// The writer's state is read HERE, at the release, not when it was aborted:
+/// a writer that exited during the forget or the lock wait in between needs
+/// no join and must not cost an immediate retry a spurious refusal.
+async fn answer_and_release(
+    reply: tokio::sync::oneshot::Sender<Result<(), Error>>,
+    result: Result<(), Error>,
+    writer_pending: Option<(WriterWitness, tokio::task::JoinHandle<()>)>,
+    lifecycle: &AsyncMutex<std::collections::HashSet<AccountId>>,
+    account_id: &AccountId,
+) {
+    match writer_pending.filter(|(writer, _)| !writer.has_exited()) {
+        None => {
+            lifecycle.lock().await.remove(account_id);
+            let _ = reply.send(result);
+        }
+        Some((_, witness)) => {
+            let _ = reply.send(result);
+            await_writer_exit(witness).await;
+            lifecycle.lock().await.remove(account_id);
+        }
+    }
+}
+
 /// What the teardown owner still does when `run` panicked, before releasing
 /// the id: the steps `run` ends with, all synchronous and all idempotent, so
 /// repeating one `run` already reached is harmless. Workers `run` had drained
@@ -868,6 +923,91 @@ async fn teardown_push_subscriptions(
         }),
         None => Ok(()),
     }
+}
+
+/// What a batch of consumer-path push deletes settled to.
+#[derive(Default)]
+struct PushDeletes {
+    /// The first provider refusal.
+    first_refusal: Option<AccountError>,
+    /// Deletes that timed out, panicked, or were never attempted before the
+    /// deadline.
+    unconfirmed: usize,
+}
+
+/// Delete push subscriptions taken out of the registry, on a task that owns
+/// them AND the reopen guard their caller took, so the caller dropping its
+/// future cannot lose a record mid-loop or release the lock while a delete
+/// is still running.
+///
+/// Records leave the registry before their delete instead of being marked in
+/// place, because the orphan retrier (which does not take the reopen lock)
+/// and detach's own take would otherwise see, and race, records whose delete
+/// is in flight. Ownership by the task is what replaces the registry's.
+///
+/// Every record is settled before the task ends: a confirmed delete retires
+/// it; a refusal, a timeout, a panic, or a record the deadline left
+/// unattempted is retained as an orphan, which the retrier retries, or - if a
+/// detach has sealed the registry meanwhile - counted in its stranded tally,
+/// which a `detach_with_teardown` reports. Holding the reopen lock is what
+/// makes that tally complete before detach reads it.
+///
+/// `deadline` is absolute and computed by the caller before spawning, from
+/// `close_wait` (which is `detach_timeout`): it bounds how long the task holds
+/// the reopen lock, so a wedged provider delete does not hold off a reattach,
+/// a subscribe, or a detach waiting on the lock, beyond one budget. The
+/// provider may still complete a delete the engine stopped waiting for; the
+/// retrier's redundant retry is the accepted cost.
+fn spawn_push_deletes(
+    slot: &AccountSlot,
+    reopen_guard: tokio::sync::OwnedMutexGuard<()>,
+    account: Arc<crate::types::Incarnation>,
+    records: Vec<RegisteredSubscription>,
+    deadline: tokio::time::Instant,
+) -> tokio::task::JoinHandle<PushDeletes> {
+    let subscriptions = Arc::clone(&slot.subscriptions);
+    let throttles = Arc::clone(&slot.throttles);
+    let account_id = slot.account_id.clone();
+    let topology = slot.push_topology_tx.clone();
+    tokio::spawn(async move {
+        let _reopen_guard = reopen_guard;
+        let teardown = subscriptions.teardown(&account_id, &throttles);
+        let mut settled = PushDeletes::default();
+        for record in records {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                settled.unconfirmed += 1;
+                teardown.retain_orphans(vec![record]);
+                continue;
+            }
+            let _topology = TopologyBump(&topology);
+            let deleted = within_caught(remaining, || {
+                teardown.delete(account.as_ref().as_ref(), &record.handle)
+            })
+            .await;
+            match deleted {
+                Caught::Answered(Ok(())) => subscriptions.remove_orphan(&record.handle),
+                Caught::Answered(Err(refusal)) => {
+                    settled.first_refusal.get_or_insert(refusal.error);
+                    teardown.retain_orphans(vec![record]);
+                }
+                Caught::TimedOut => {
+                    settled.unconfirmed += 1;
+                    teardown.retain_orphans(vec![record]);
+                }
+                Caught::Panicked => {
+                    tracing::error!(
+                        target: "bifrost.sync.push",
+                        account = ?account_id,
+                        "push unsubscribe panicked; retaining the handle for retry"
+                    );
+                    settled.unconfirmed += 1;
+                    teardown.retain_orphans(vec![record]);
+                }
+            }
+        }
+        settled
+    })
 }
 
 impl SyncEngine {
@@ -1300,8 +1440,16 @@ impl SyncEngine {
         let factory = Arc::clone(&slot.factory);
         let reopen_lock = Arc::clone(&slot.reopen_lock);
         let salvage_slot = Arc::clone(&slot);
+        let owned_writer = take_ack_writer(
+            &mut slot
+                .workers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .map(WriterWitness::spawn);
         let teardown = DetachingAccount {
             teardown_writer: slot.take_writer(),
+            ack_writer: owned_writer.as_ref().map(|(writer, _)| writer.clone()),
             slot,
             timeout,
             teardown_push: departure == Departure::DetachWithTeardown,
@@ -1347,6 +1495,15 @@ impl SyncEngine {
                 reopen_guard: guard,
                 push,
             } = departed;
+            // An ack writer whose exit has not been observed - aborted on its
+            // budget, or still running because `run` unwound before its phase -
+            // is aborted here (a no-op for one that already finished) and its
+            // exit awaited before the id is released; `answer_and_release`
+            // reads whether that is still owed at the release itself. The
+            // caller is answered first on that path, so the detach bound holds;
+            // the id stays reserved until the old writer's future, and any
+            // store call it was parked in, has been dropped.
+            let writer_pending = owned_writer.inspect(|(writer, _)| writer.abort.abort());
             if departure == Departure::Remove {
                 // `push` is `Ok` unless the run panicked; that error wins
                 // over the forget's own result, on both branches below.
@@ -1379,21 +1536,20 @@ impl SyncEngine {
                             );
                         }
                         drop(guard);
+                        if let Some((_, witness)) = writer_pending {
+                            await_writer_exit(witness).await;
+                        }
                         lifecycle.lock().await.remove(&account_id);
                         return;
                     }
                 };
                 let result = push.and(forget(&*factory, &account_id));
                 drop(guard);
-                lifecycle.lock().await.remove(&account_id);
-                let _ = reply.send(result);
+                answer_and_release(reply, result, writer_pending, &lifecycle, &account_id).await;
                 return;
             }
             drop(guard);
-            // Released before answering, so a caller retrying at once does not
-            // race this tail.
-            lifecycle.lock().await.remove(&account_id);
-            let _ = reply.send(push);
+            answer_and_release(reply, push, writer_pending, &lifecycle, &account_id).await;
         });
         answer
             .await
@@ -1636,6 +1792,18 @@ impl SyncEngine {
     }
 
     /// Server-side subscription teardown.
+    ///
+    /// Cancellation-safe: the deletes run on a task that owns the taken
+    /// records and the reopen lock, so dropping this future leaves them
+    /// running and every record is either deleted or retained for retry.
+    /// The deletes are bounded by one `detach_timeout`; the wait for the
+    /// reopen lock before them is not, as it queues behind an in-flight
+    /// reattach or subscribe. The first provider refusal is `Error::Account`;
+    /// otherwise a delete that timed out, panicked or was not reached in the
+    /// budget is `Error::PushTeardownUnconfirmed`. Either way the unconfirmed
+    /// handles are retained and a later call (or the orphan retrier) tries
+    /// again - unless a detach sealed the registry meanwhile, in which case
+    /// they join the stranded tally a `detach_with_teardown` reports.
     pub async fn unsubscribe_push(&self, account_id: &AccountId) -> Result<(), Error> {
         let slot = self
             .accounts
@@ -1646,7 +1814,7 @@ impl SyncEngine {
         // registry, tears old handles down, and installs a replacement set;
         // a take/restore interleaved with that window would either resurrect
         // records the consumer just tore down or race the handle swap.
-        let _reopen_guard = slot.reopen_lock.lock().await;
+        let reopen_guard = Arc::clone(&slot.reopen_lock).lock_owned().await;
         // A detach that won while this call queued on the lock owns the
         // registry now; taking it here would hand a `detach_with_teardown`
         // an empty registry and a false `Ok`.
@@ -1654,21 +1822,26 @@ impl SyncEngine {
             return Err(Error::AccountNotAttached(account_id.clone()));
         }
         let records = slot.subscriptions.take();
-        let account = slot.current.load_full();
-        let teardown = slot.subscriptions.teardown(account_id, &slot.throttles);
-        let mut first_error = None;
-        for record in records {
-            let _topology = TopologyBump(&slot.push_topology_tx);
-            if let Err(refusal) = teardown
-                .delete_or_orphan(account.as_ref().as_ref(), &record)
-                .await
-            {
-                first_error.get_or_insert(refusal.error);
-            }
+        if records.is_empty() {
+            return Ok(());
         }
-        match first_error {
-            Some(error) => Err(Error::Account(error)),
-            None => Ok(()),
+        let deadline = tokio::time::Instant::now() + slot.close_wait;
+        let account = slot.current.load_full();
+        let settled = spawn_push_deletes(&slot, reopen_guard, account, records, deadline)
+            .await
+            .map_err(|join| Error::Other(format!("push unsubscribe task failed: {join}")))?;
+        match settled {
+            PushDeletes {
+                first_refusal: Some(error),
+                ..
+            } => Err(Error::Account(error)),
+            PushDeletes { unconfirmed, .. } if unconfirmed > 0 => {
+                Err(Error::PushTeardownUnconfirmed {
+                    account: account_id.clone(),
+                    known: unconfirmed,
+                })
+            }
+            PushDeletes { .. } => Ok(()),
         }
     }
 
@@ -1690,7 +1863,7 @@ impl SyncEngine {
         // between that snapshot and the swap would be silently erased while
         // its server-side subscription - created on a handle about to be
         // closed - kept delivering with nothing left able to tear it down.
-        let _reopen_guard = slot.reopen_lock.lock().await;
+        let reopen_guard = Arc::clone(&slot.reopen_lock).lock_owned().await;
         // A detach that won while this call queued on the lock: creating a
         // subscription now would only have to be torn down again below.
         if slot.shutdown.is_cancelled() {
@@ -1730,28 +1903,50 @@ impl SyncEngine {
             // not the queue-for-later pattern plain `detach` preserves - that is
             // a consumer's deliberate keep of a subscription it knowingly made.
             //
-            // Detached onto its own task and then awaited, so a caller that drops
-            // this future while the delete is parked cannot strand the handle.
-            let handle = handle.clone();
-            let subscriptions = Arc::clone(&slot.subscriptions);
-            let throttles = Arc::clone(&slot.throttles);
-            let cleanup_account_id = account_id.clone();
-            let topology = slot.push_topology_tx.clone();
-            let cleanup = tokio::spawn(async move {
-                let _topology = TopologyBump(&topology);
-                let teardown = subscriptions.teardown(&cleanup_account_id, &throttles);
-                let record = RegisteredSubscription {
-                    handle,
-                    scopes: covered,
-                    state: crate::push::subscription::SubscriptionState::Orphan,
-                };
-                let _ = teardown
-                    .delete_or_orphan(account.as_ref().as_ref(), &record)
-                    .await;
-            });
-            let _ = cleanup.await;
-            return Err(Error::AccountNotAttached(account_id.clone()));
+            // Detached onto its own task, which takes this call's reopen guard
+            // with it, and then awaited: a caller that drops this future while
+            // the delete is parked can neither strand the handle nor release
+            // the lock early, so a `detach_with_teardown` waiting on the lock
+            // reads the stranded tally only after this delete has settled.
+            //
+            // A delete that did not confirm is reported as
+            // `PushTeardownUnconfirmed`, not as the provider's error: the
+            // provider accepted the subscribe, the engine could not register
+            // it, and the caller - who never received the handle - needs to
+            // know a subscription may still be delivering, not that the last
+            // call in the sequence failed. The refusal itself was recorded as
+            // throttle evidence and is logged here.
+            let record = RegisteredSubscription {
+                handle: handle.clone(),
+                scopes: covered,
+                state: crate::push::subscription::SubscriptionState::Orphan,
+            };
+            let deadline = tokio::time::Instant::now() + slot.close_wait;
+            let settled = spawn_push_deletes(&slot, reopen_guard, account, vec![record], deadline)
+                .await
+                .ok();
+            return match settled {
+                Some(PushDeletes {
+                    first_refusal: None,
+                    unconfirmed: 0,
+                }) => Err(Error::AccountNotAttached(account_id.clone())),
+                settled => {
+                    let refusal = settled.and_then(|settled| settled.first_refusal);
+                    tracing::warn!(
+                        target: "bifrost.sync.push",
+                        account = ?account_id,
+                        error = ?refusal,
+                        "a subscription created as the account detached could not be \
+                         deleted; the provider may deliver to it until it expires"
+                    );
+                    Err(Error::PushTeardownUnconfirmed {
+                        account: account_id.clone(),
+                        known: 1,
+                    })
+                }
+            };
         }
+        drop(reopen_guard);
         Ok(result)
     }
 

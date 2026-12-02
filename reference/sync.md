@@ -157,9 +157,15 @@ engine.shutdown().await?; // explicit cleanup; preferred over Drop
    early checkpoint writer. Cancellation transfers them to an asynchronous
    cleanup task. The writer gets `detach_timeout` to drain and is aborted if
    it exceeds that bound, including when a retained sender keeps its channel
-   open. Account close then gets a fresh `detach_timeout` before the reservation
-   is released. As on detach, abort can forfeit unpersisted acknowledgements
-   and cause redelivery. Cleanup uses the runtime handle captured by attach,
+   open. Account close then gets a fresh `detach_timeout`. As on detach, abort
+   can forfeit unpersisted acknowledgements and cause redelivery. `attach`
+   answers once that bounded phase is over. The reservation is released before
+   that answer when the writer has exited by then; an ABORTED writer still
+   running is joined first and the reservation released only after its future has been dropped,
+   so a write it was parked in cannot land after a successor attach (which
+   gets `AccountAlreadyAttached` meanwhile). Pinned by
+   `failed_attach_holds_the_id_until_an_aborted_writer_has_exited`.
+   Cleanup uses the runtime handle captured by attach,
    so dropping the attach future outside an entered runtime does not panic.
    The captured Tokio runtime must remain alive to execute cleanup.
    A failed `attach_inner` does not strand the slot. `detach` holds the same
@@ -293,6 +299,27 @@ exists to persist. The consequence is redelivery, not loss: an acknowledgement i
 durable only once the writer says so, so the account resumes from an older
 checkpoint on the next attach.
 
+An abort takes effect at the task's next yield, so a writer inside a poll - a
+store call that has not returned - outlives the `abort()` call. The id is
+therefore not released until the aborted writer's exit has been OBSERVED. The
+owner takes the writer out of `slot.workers` before spawning `run` and hands its
+`JoinHandle` to a witness task (`WriterWitness`), which publishes the exit only
+after the join answers; `run` waits on and aborts the writer through it, and a
+handle held by `run` would die with it on a panic. When the writer has not
+exited by the end of `run`, the owner aborts it (idempotent), answers the
+caller, then awaits the witness and only then releases the reservation. The
+detach bound above is about the answer, and holds; the id's reuse waits for the
+old writer, and a same-id attach meanwhile gets `AccountAlreadyAttached`. With
+the writer's exit already observed the id is released before the answer, as
+before, so an immediate retry never sees a spurious refusal. Stream workers keep
+abort-and-move-on: they reach the store only through the writer, whose drain
+ends only once their senders are gone, and joining them could deadlock detach
+against a consumer holding a `push_health` watch borrow while the push
+supervisor blocks in `send_replace`. Residue: a `CheckpointStore` that detaches
+its own work (`spawn_blocking`) can still land it after the future is dropped,
+which only a fence in the store could stop; and a writer whose poll never
+returns keeps the id reserved for as long as it does not.
+
 `Account::close()` is clamped too, and every await in the teardown now is. Its
 budget is a FRESH `detach_timeout` rather than the remainder of the worker
 deadline: detach has always been "worker awaits
@@ -368,10 +395,12 @@ held reopen lock answers first and releases once the forget runs, as it does
 without a panic). `begin`, which runs before either boundary exists, still
 reaches the poisoned-lock `expect`s in `SyncControl::stop`; nothing on a
 provider path poisons those locks. Workers `run` had already drained are
-aborted by a drop guard, so an unwind cannot leave them running. What salvage
-cannot reach is an old writer whose store call was already in flight, the same
-residue a timed-out writer abort leaves; stranding the id was judged the worse
-outcome. Pinned by `a_panicking_provider_close_still_releases_the_id`.
+aborted by a drop guard, so an unwind cannot leave them running. The ack writer
+is not among what salvage has to reach: its witness belongs to the owner, which
+joins it before releasing the id exactly as on the ordinary path. Stream
+workers aborted by the guard are not joined, as on the ordinary path; stranding
+the id was judged the worse outcome. Pinned by
+`a_panicking_provider_close_still_releases_the_id`.
 
 `shutdown(self)` cancels the engine-root token FIRST, then enumerates attached
 accounts and calls `detach` for each (logging but not failing on per-account
@@ -671,8 +700,16 @@ tracks four debts, each cleared by the step that settles it and only after that
 step's await has answered:
 
 - Push handles the replacement created (`live`). Each handle
-  `push_subscribe` returns goes straight into the guard. The cutover `disarm`s
-  them into the registry with no await between the two; an ordinary abort
+  `push_subscribe` returns goes straight into the guard. The cutover hands the
+  registry CLONES while the guard keeps the originals, and `disarm`s only once
+  `replace` has accepted them, so neither an await nor a panic anywhere in the
+  cutover leaves a handle owned by nothing; a refused `replace` leaves the
+  guard as it was. The replacement's capabilities, the one provider call the
+  cutover used to make, are read once BEFORE the old handles are retired, so a
+  panicking accessor aborts the reattach with the old account and its push
+  intact (pinned by
+  `a_replacement_capabilities_panic_aborts_before_retiring_old_push`). An
+  ordinary abort
   empties them through `unwind_replacement_subscriptions` (which removes a
   record only after its delete answered, restoring a refusal as an orphan in
   the same synchronous step).
@@ -762,14 +799,20 @@ A refused `record` or `replace` names subscriptions that are LIVE on the
 provider, so refusal is followed by teardown, not a drop. Detach's "leave
 subscriptions alive" policy is a consumer's deliberate keep of what it knowingly
 subscribed; neither of these is that. `subscribe_push` deletes the handle it just
-created (on its own spawned task, awaited, so a caller dropping the future while
-the delete is parked cannot strand it) and returns
-`Error::AccountNotAttached`, since the consumer is told the call failed and will
-never hold the handle; it also checks the token after taking the reopen lock, so
-a detach that won the queue creates nothing. A refused reattach install hands its
-records back: the replacement's `desired` handles go into the `ReattachGuard`
-synchronously, and are deleted after every step that publishes the cutover, so a
-drop anywhere still deletes them. The carried orphans, which name the previous
+created, on a spawned task that takes the call's reopen guard with it and is
+then awaited, so a caller dropping the future while the delete is parked can
+neither strand the handle nor release the lock early (a `detach_with_teardown`
+waiting on that lock reads the stranded tally only after the delete settled).
+It returns `Error::AccountNotAttached` when the delete is confirmed, since the
+consumer is told the call failed and will never hold the handle, and
+`Error::PushTeardownUnconfirmed { known: 1 }` when it is not (refused, timed
+out after `detach_timeout`, or panicked): the subscription may still be
+delivering and the caller has no handle, which matters more than the provider's
+last error. It also checks the token after taking the reopen lock, so a detach
+that won the queue creates nothing. A refused reattach install leaves the
+replacement's `desired` handles in the `ReattachGuard`, which still owns them
+because the registry was only offered clones; they are deleted after every
+step that publishes the cutover, so a drop anywhere still deletes them. The carried orphans, which name the previous
 connection's handles, are dropped as detach drops stranded records. The
 reattach still returns `Ok`: the swap committed, and reporting failure would send
 the caller's retry budget after a change that cannot be undone. Pinned by
@@ -2086,8 +2129,8 @@ reset moves the fence and so turns every earlier request stale instead. A stale
 success reply therefore cannot remove a replacement walk's newly recorded loss
 request.
 A current request still deletes resume rows; a sibling scope reset leaves it
-current. The lifecycle reservation keeps the old writer's drain or abort ahead
-of a same-account attach, and the instance check independently rejects foreign
+current. The lifecycle reservation keeps the old writer's drain, or its abort
+and observed exit, ahead of a same-account attach, and the instance check independently rejects foreign
 requests. A user refreshing or reattaching a mailbox expects its newly earned
 progress to survive an earlier walk's delayed loss cleanup.
 
@@ -2418,7 +2461,16 @@ The consumer can later call
 through `Account::push_unsubscribe`. A failed teardown is returned to
 the caller and its registry record is retained, while successful records
 are retired; a later call retries only the failed handles. This composes
-with Graph's retained server ids after a failed DELETE.
+with Graph's retained server ids after a failed DELETE. The first provider
+refusal is `Error::Account`; a delete that timed out, panicked or was not
+reached is `Error::PushTeardownUnconfirmed`, and is retained the same way.
+The call is cancellation-safe: the records leave the registry before their
+deletes (so neither the orphan retrier nor detach races an in-flight one) and
+are owned meanwhile by a spawned task that also holds the reopen guard, so a
+caller dropping the future loses nothing and releases no lock early. One
+`detach_timeout` bounds the batch, which is what bounds how long a wedged
+provider delete holds off a reattach, a subscribe or a detach waiting on the
+lock. Pinned by `a_dropped_unsubscribe_still_deletes_every_taken_subscription`.
 `SyncEngine::subscribe_push` is the engine-side entry that returns the
 per-scope result and records its handle only when at least one scope succeeded.
 Before calling the provider, it refuses an account with no effective push lanes
@@ -2618,7 +2670,8 @@ Two races with detach DO tear down, because what they would otherwise leave is
 a live subscription no handle anywhere names (ruled 2026-10-04):
 
 - A `subscribe_push` whose registration lands after detach took the registry
-  deletes the subscription it just created and returns `AccountNotAttached`.
+  deletes the subscription it just created and returns `AccountNotAttached`,
+  or `PushTeardownUnconfirmed { known: 1 }` when that delete does not confirm.
   The caller is told the call failed and never holds the handle, so this is
   not the queue-for-later pattern, which is a consumer's deliberate keep of a
   subscription it knowingly made.
@@ -5399,8 +5452,10 @@ to subscribe with its own ledger.
 
 `engine::close_within` owns the timeout mapping for attach cleanup and detach.
 Its internal `CloseOutcome` distinguishes completion, provider refusal (with the
-original `AccountError`), and timeout. Each caller retains its log target and
-continues its own cleanup after refusal or timeout. The helper neither spawns
+original `AccountError`), timeout, and panic: the close runs under
+`within_caught`, which contains a panic raised building, polling or dropping
+the provider future. Each caller retains its log target and continues its own
+cleanup after any of them. The helper neither spawns
 cleanup nor releases lifecycle reservations; the existing owned cleanup tasks
 retain those responsibilities through writer drain and registry cleanup.
 

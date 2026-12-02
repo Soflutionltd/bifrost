@@ -128,6 +128,59 @@ async fn a_subscription_registered_after_detachs_take_is_torn_down_not_inherited
     engine.detach(&id).await.expect("detach");
 }
 
+/// The same race, with the compensating delete refused by the provider.
+///
+/// The subscription is then live with no handle anywhere the consumer can
+/// reach, so the caller must be told the teardown is unconfirmed rather than
+/// only that the account is gone.
+///
+/// Ablation: discarding the cleanup's result (as before) answers
+/// `AccountNotAttached` here too.
+#[tokio::test(start_paused = true)]
+async fn a_refused_compensating_delete_is_reported_as_unconfirmed() {
+    let id = AccountId("detach-record-race-refused".into());
+    let log = Arc::new(PushLog::default());
+    let mut caps = common::caps();
+    caps.push = PushCapability::Webhook;
+    let first = Arc::new(StubAccount {
+        caps,
+        push_lane_specs: StubAccount::registration_lanes(),
+        push_label: "first".to_owned(),
+        push_log: Arc::clone(&log),
+        push_unsubscribe_refused: vec!["first".to_owned()],
+        ..StubAccount::new(inbox())
+    });
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *first.push_subscribe_park.lock().expect("park lock") = Some((0, Arc::clone(&gate)));
+
+    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&first)]));
+    engine.attach(id.clone(), factory).await.expect("attach");
+
+    let subscribing = {
+        let engine = Arc::clone(&engine);
+        let id = id.clone();
+        tokio::spawn(async move { engine.subscribe_push(&id, &inbox()).await })
+    };
+    settle(|| !log.subscribed().is_empty()).await;
+    engine.detach(&id).await.expect("detach");
+    gate.notify_one();
+
+    let outcome = subscribing.await.expect("subscribe task");
+    assert!(
+        matches!(
+            outcome,
+            Err(Error::PushTeardownUnconfirmed { known: 1, .. })
+        ),
+        "a subscription that is still live and unreachable is reported: {outcome:?}"
+    );
+    assert_eq!(
+        unsubscribed_on(&log, "first"),
+        1,
+        "the delete was attempted"
+    );
+}
+
 /// A reattach commit whose registry install lands after detach's take.
 ///
 /// The reattach is held inside the replacement's own `push_subscribe`, so detach

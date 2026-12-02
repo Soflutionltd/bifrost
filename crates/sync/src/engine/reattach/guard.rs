@@ -158,7 +158,10 @@ impl ReattachGuard {
         self.live.push(record);
     }
 
-    /// The commit exit: the caller registers what this returns, synchronously.
+    /// The commit exit, called only AFTER the registry has accepted clones of
+    /// `live`: ownership passes by the registry taking copies first and the
+    /// guard letting go second, so no panic or drop between can leave a
+    /// replacement handle owned by nothing.
     pub(super) fn disarm(&mut self) -> Vec<RegisteredSubscription> {
         std::mem::take(&mut self.live)
     }
@@ -365,12 +368,15 @@ async fn retire_stranded(stranded: Stranded) {
     let teardown = subscriptions.teardown(&account_id, &throttles);
     let mut refused = Vec::new();
     for record in live {
-        let deleted = tokio::time::timeout(
-            delete_wait,
-            teardown.delete(account.as_ref(), &record.handle),
-        )
+        // Panic-contained like every engine-owned provider teardown: a delete
+        // that panics is retained as an orphan like a refused one, rather
+        // than ending this task and losing the tail, the refusals already
+        // collected and the owed close.
+        let deleted = crate::engine::within_caught(delete_wait, || {
+            teardown.delete(account.as_ref(), &record.handle)
+        })
         .await;
-        if !matches!(deleted, Ok(Ok(_))) {
+        if !matches!(deleted, crate::engine::Caught::Answered(Ok(()))) {
             refused.push(record);
         }
     }

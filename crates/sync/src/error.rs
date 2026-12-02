@@ -99,27 +99,37 @@ pub enum Error {
     /// other `AccountError`.
     #[error("account operation failed")]
     Account(#[from] AccountError),
-    /// `SyncEngine::detach_with_teardown` detached the account, but the
-    /// deletion of some of its server-side push subscriptions was not
-    /// confirmed and no provider refusal explains why: the teardown budget ran
-    /// out, a reattach held the reopen lock past it, a provider call panicked,
-    /// or a racing reattach or subscribe could not hand a handle back to the
-    /// sealed registry. The provider may keep delivering to those
-    /// subscriptions until it expires them. The account is detached either way.
+    /// The deletion of some server-side push subscriptions was not confirmed,
+    /// and the provider may keep delivering to them until it expires them.
+    /// Three calls return it:
+    ///
+    /// - `SyncEngine::detach_with_teardown`: no provider refusal explains it;
+    ///   the teardown budget ran out, a reattach held the reopen lock past it,
+    ///   a provider call panicked, or a racing reattach or subscribe could not
+    ///   hand a handle back to the sealed registry. The account is detached
+    ///   either way.
+    /// - `SyncEngine::unsubscribe_push`: a delete timed out, panicked, or was
+    ///   not reached within the call's budget, with no provider refusal. The
+    ///   handles are retained for retry, unless a detach sealed the registry
+    ///   meanwhile, in which case a `detach_with_teardown` counts them.
+    /// - `SyncEngine::subscribe_push`: the account detached while the
+    ///   subscription was being created, so it could not be registered, and
+    ///   the engine's compensating delete did not confirm (whether refused,
+    ///   timed out or panicked). The caller never received the handle.
     ///
     /// `known` counts the handles known to be affected and is a lower bound:
     /// when a reattach or subscribe held the reopen lock past the budget, a
     /// subscription it was still creating has no handle yet, so `known` may
     /// be zero.
-    #[error(
-        "account {account:?} detached with push subscription teardown unconfirmed ({known} known)"
-    )]
+    #[error("push subscription teardown for account {account:?} unconfirmed ({known} known)")]
     PushTeardownUnconfirmed { account: AccountId, known: usize },
     /// The owned teardown task of a detach panicked. The engine salvaged
     /// what it could reach and the account is detached. The id is released
     /// before this is returned, except for a `remove_account` whose forget is
     /// deferred behind a held reopen lock, where it is released once the
-    /// forget runs. The panic message is in the log.
+    /// forget runs, and except while the account's aborted checkpoint writer
+    /// has not yet exited, where it is released once it has. The panic
+    /// message is in the log.
     #[error("teardown of account {0:?} panicked; the account is detached")]
     TeardownPanicked(AccountId),
     /// Catch-all for engine-internal errors that have no account

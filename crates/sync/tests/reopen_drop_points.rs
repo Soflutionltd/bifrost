@@ -140,6 +140,83 @@ async fn a_reattach_dropped_before_any_replacement_subscription_closes_the_repla
     engine.detach(&id).await.expect("detach");
 }
 
+/// A replacement whose capabilities accessor panics, once its subscription has
+/// been recreated. The panic must abort the reattach cleanly: the old account
+/// stays installed with its push subscription intact, and the replacement's
+/// subscription, which nothing will ever register, is deleted by the guard.
+///
+/// Ablation: reading `next.capabilities()` at cutover, after the old handles
+/// were retired and the guard disarmed (as before), deletes `old` and drops
+/// the replacement's handle with nothing owning it, so it is never deleted.
+#[tokio::test]
+async fn a_replacement_capabilities_panic_aborts_before_retiring_old_push() {
+    let id = AccountId("capabilities-panic".into());
+    let log = Arc::new(PushLog::default());
+    let old = Arc::new(StubAccount {
+        caps: push_caps(),
+        push_lane_specs: StubAccount::registration_lanes(),
+        push_label: "old".to_owned(),
+        push_log: Arc::clone(&log),
+        ..StubAccount::new(vec![inbox()])
+    });
+    let replacement = Arc::new(StubAccount {
+        caps: push_caps(),
+        push_lane_specs: StubAccount::registration_lanes(),
+        push_label: "replacement".to_owned(),
+        push_log: Arc::clone(&log),
+        ..StubAccount::new(vec![inbox()])
+    });
+    let subscribed = Arc::new(tokio::sync::Notify::new());
+    *replacement.push_subscribe_park.lock().expect("park lock") =
+        Some((0, Arc::clone(&subscribed)));
+    let store = Arc::new(InMemoryCheckpointStore::default());
+    let engine = Arc::new(engine_over(&store).await);
+    let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![
+        Arc::clone(&old),
+        Arc::clone(&replacement),
+    ]));
+    engine.attach(id.clone(), factory).await.expect("attach");
+    engine
+        .subscribe_push(&id, &[inbox()])
+        .await
+        .expect("consumer subscribes");
+
+    let reattach = {
+        let engine = Arc::clone(&engine);
+        let id = id.clone();
+        tokio::spawn(async move { engine.reattach(&id).await })
+    };
+    // The replacement's subscription is minted and logged, then parks; from
+    // here every capabilities read on the replacement panics.
+    settle(|| log.subscribed().len() == 2).await;
+    replacement.capabilities_panic.store(true, Ordering::SeqCst);
+    subscribed.notify_one();
+    assert!(
+        reattach
+            .await
+            .expect_err("the reattach panicked")
+            .is_panic(),
+        "the provider panic unwinds the reattach"
+    );
+
+    settle(|| {
+        log.unsubscribed()
+            .iter()
+            .any(|(account, _)| account == "replacement")
+    })
+    .await;
+    assert!(
+        !log.unsubscribed()
+            .iter()
+            .any(|(account, _)| account == "old"),
+        "the old account stays installed, so its subscription must not be retired: {:?}",
+        log.unsubscribed()
+    );
+    replacement
+        .capabilities_panic
+        .store(false, Ordering::SeqCst);
+}
+
 /// A dropped reattach owes the compensation for the cursor rows it persisted
 /// provisionally. Without it they stay provisional until some later reattach
 /// aborts (deleting them) or commits (promoting a topology that was never

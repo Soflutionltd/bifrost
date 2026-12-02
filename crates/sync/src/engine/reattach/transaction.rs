@@ -358,6 +358,15 @@ pub(in crate::engine) async fn reattach_account_paced(
             return Err(error);
         }
 
+        // The replacement's capabilities, read ONCE and here: the accessor is
+        // provider code, and every provider call that can panic must run while
+        // an unwind still aborts cleanly. Here the old account and its push
+        // subscriptions are intact and the guard owns the replacement's
+        // handles; read after the old handles are retired, a panic would leave
+        // the old account installed with its push torn down, and read after
+        // the swap it would leave a half-published cutover.
+        let next_capabilities = next.capabilities().clone();
+
         // Accounts such as Graph retain server-side subscription ids after a
         // failed delete so the same handle can retry. Tear old handles down
         // before swapping and closing their account: otherwise a vanished
@@ -456,12 +465,6 @@ pub(in crate::engine) async fn reattach_account_paced(
             rollback_reattach_inserts(ctx, &mut guard).await;
             return Err(Error::Account(error));
         }
-        // Commit exit of the replacement-subscription guard. Nothing between
-        // here and `subscriptions.replace` awaits, so no drop can land after the
-        // guard lets go and before the registry holds the handles.
-        let mut installed_subscriptions = guard.disarm();
-        installed_subscriptions.extend(carried_unconfirmed);
-
         // Take the final old-handle snapshot immediately before cutover.
         // replace_from advances the registry generation atomically with the
         // topology swap, so an old stream that finishes later cannot write a
@@ -485,23 +488,28 @@ pub(in crate::engine) async fn reattach_account_paced(
             };
             // A mail user expects account affordances to follow renegotiation.
             // Only committed cutover has both authoritative snapshots.
-            let delta = bifrost_types::CapabilityDelta::between(&capabilities, next.capabilities());
-            *capabilities = next.capabilities().clone();
+            let delta = bifrost_types::CapabilityDelta::between(&capabilities, &next_capabilities);
+            *capabilities = next_capabilities;
             if !delta.is_empty() {
                 ctx.control
                     .publish_control(AccountControl::CapabilitiesChanged(delta));
             }
         }
+        // The commit exit of the replacement-subscription guard. The registry
+        // is handed CLONES while the guard keeps the originals, and the guard
+        // lets go only once `replace` has accepted them, so at no instant -
+        // across an await, a drop, or a panic anywhere in the cutover above -
+        // is a replacement handle held by neither.
+        //
         // Sealed against detach like every registry write (see
         // `SubscriptionRegistry::replace`). A refusal means detach cancelled the
         // slot after this reattach's last shutdown check and has taken, or will
         // take, the registry: the replacement's handles are live on the account
-        // that just became current and nothing will ever hold them. They go
-        // straight back into the guard, in the same synchronous step, so a drop
-        // from here on still deletes them; the unwind that settles them runs at
-        // the end, after every step that publishes the cutover. The carried
-        // orphans name the PREVIOUS connection's handles and are dropped as detach
-        // drops stranded records, which its own take logs.
+        // that just became current and nothing will ever hold them. The guard
+        // still owns them, so a drop from here on still deletes them; the unwind
+        // that settles them runs at the end, after every step that publishes the
+        // cutover. The carried orphans name the PREVIOUS connection's handles and
+        // are dropped as detach drops stranded records, which its own take logs.
         //
         // Accepted inconsistency (ruled 2026-10-04): plain detach deliberately
         // leaves server-side subscriptions alive for queue-for-later delivery,
@@ -511,19 +519,26 @@ pub(in crate::engine) async fn reattach_account_paced(
         // the alternative is live subscriptions no handle anywhere names: the
         // old handles were already torn down above. The reattach still returns
         // `Ok`, since the swap committed before detach ended the account.
-        let mut refused_install = 0_usize;
-        if let Err(refused) = ctx.subscriptions.replace(installed_subscriptions) {
-            for record in refused {
-                if record.desired() {
-                    guard.push(record);
-                } else {
-                    refused_install += 1;
-                }
+        let installed_subscriptions: Vec<RegisteredSubscription> = guard
+            .live
+            .iter()
+            .cloned()
+            .chain(carried_unconfirmed)
+            .collect();
+        let refused_install = match ctx.subscriptions.replace(installed_subscriptions) {
+            Ok(()) => {
+                drop(guard.disarm());
+                0
             }
-            // Not counted in the registry's stranded tally: each carried
-            // orphan is a clone of a row the refused `replace` left in place,
-            // so a `detach_with_teardown` takes and retries the original.
-        }
+            Err(refused) => {
+                // Every desired record is a clone of one the guard still owns.
+                // The carried orphans are not counted in the registry's
+                // stranded tally: each is a clone of a row the refused
+                // `replace` left in place, so a `detach_with_teardown` takes
+                // and retries the original.
+                refused.iter().filter(|record| !record.desired()).count()
+            }
+        };
         // The replacement open's skip lane supersedes the previous
         // one: a healed namespace disappears from it, a still-degraded
         // one reappears with a fresh classification.
