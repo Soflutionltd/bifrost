@@ -73,6 +73,7 @@ pub(crate) fn bulk_set_flags_if_version_stream(
             let mut rejected = Vec::new();
             for target in chunk {
                 let version = op.validate_for_account(bifrost_types::Protocol::Graph).and_then(|()| {
+                    refuse_message_write(&target.id, AccountOperation::UpdateFlags)?;
                     account.capabilities.mutation.concurrency.gate_version(
                         AccountOperation::UpdateFlags,
                         target.expected_version.as_ref(),
@@ -255,14 +256,8 @@ async fn submit_batch_with_version(
         })]);
     }
 
-    // A public-folder item is a raw EWS `ItemId` (or the destination is a
-    // discovered public folder), and no Graph REST route can address it:
-    // `/me/messages/{itemId}` answers `ErrorItemNotFound`, which mail
-    // writes would report as `Skipped`,
-    // a false claim that the item is gone. This crate has no EWS write
-    // arm, so each such id is refused locally, per item, before the etag
-    // cache or a caller version can authorize the wrong endpoint. Siblings
-    // of the chunk still go to `$batch`.
+    // Public item identities cannot go to REST, whose 404 would look like
+    // subject absence. Only the unversioned flag/destroy doors admit them.
     let destination_is_public = match kind {
         MutationKind::Move(destination) => match folder_destination(destination.clone()) {
             Some(folder) => public_write_destination(account, &folder).await,
@@ -274,18 +269,6 @@ async fn submit_batch_with_version(
         ids.iter().cloned().partition(|id| {
             !destination_is_public && refuse_message_write(id, operation_for_kind(kind)).is_ok()
         });
-    let refused_outcomes: Vec<ItemOutcome<MutationSuccess>> = refused
-        .into_iter()
-        .map(|id| {
-            ItemOutcome::Failed(BatchFailure::new(
-                id.clone(),
-                super::graph_error::unsupported_item_error(
-                    operation_for_kind(kind),
-                    ErrorScope::Message { id: id.0.into() },
-                ),
-            ))
-        })
-        .collect();
     let ids = supported.as_slice();
 
     // One mutation chunk is the `$batch` submission plus whatever the
@@ -307,7 +290,30 @@ async fn submit_batch_with_version(
             }
         }
     }
-    let mut preflight_outcomes = refused_outcomes;
+    let mut preflight_outcomes = Vec::new();
+    let public_write = match (kind, expected) {
+        (MutationKind::SetFlags(op), None) => {
+            Some(super::public_write::Write::Flags(FlagPatch::from_op(op)))
+        }
+        (MutationKind::Destroy, None) => Some(super::public_write::Write::Destroy),
+        _ => None,
+    };
+    for id in refused {
+        let parsed = super::foreign::parse_message_id(&id);
+        if let (Some(write), Some(folder)) = (&public_write, parsed.public_folder()) {
+            preflight_outcomes.push(
+                super::public_write::submit(account, &id, folder, parsed.native_id(), write).await,
+            );
+        } else {
+            preflight_outcomes.push(ItemOutcome::Failed(BatchFailure::new(
+                id.clone(),
+                super::graph_error::unsupported_item_error(
+                    operation_for_kind(kind),
+                    ErrorScope::Message { id: id.0.into() },
+                ),
+            )));
+        }
+    }
     preflight_outcomes.extend(refresh_missing_etags(account, ids, kind, &mut etags).await);
     let mut requests = Vec::new();
     let mut request_ids = Vec::new();
@@ -872,76 +878,64 @@ pub(crate) fn assign_batch_ids(requests: &mut [BatchRequestItem]) {
     }
 }
 
+#[derive(Default)]
+pub(super) struct FlagPatch {
+    pub(super) read: Option<bool>,
+    pub(super) flagged: Option<bool>,
+    pub(super) categories: Option<Vec<String>>,
+}
+
+impl FlagPatch {
+    fn from_op(op: &FlagOp) -> Self {
+        let mut patch = Self::default();
+        match op {
+            FlagOp::Add(flags) => patch.apply(flags, true),
+            FlagOp::Remove(flags) => patch.apply(flags, false),
+            FlagOp::Set(flags) => {
+                // Set replaces every field we own, including absent tokens.
+                patch.read = Some(false);
+                patch.flagged = Some(false);
+                patch.categories = Some(categories_from_flags(flags));
+                patch.apply(flags, true);
+            }
+            FlagOp::Patch { add, remove } => {
+                patch.apply(add, true);
+                patch.apply(remove, false);
+            }
+            _ => {}
+        }
+        patch
+    }
+
+    fn apply(&mut self, flags: &FlagSet, value: bool) {
+        for flag in flags {
+            match graph_flag_field(flag) {
+                Some(GraphFlagField::Read) => self.read = Some(value),
+                Some(GraphFlagField::Flagged) => self.flagged = Some(value),
+                None => {}
+            }
+        }
+    }
+}
+
 fn patch_for_flags(op: &FlagOp) -> Value {
+    let patch = FlagPatch::from_op(op);
     let mut body = serde_json::Map::new();
-    match op {
-        FlagOp::Add(flags) => apply_flag_adds(&mut body, flags),
-        FlagOp::Remove(flags) => apply_flag_removes(&mut body, flags),
-        FlagOp::Set(flags) => {
-            // `Set` is full-replace across the flags Graph owns: any flag
-            // absent from the set must be cleared, not left untouched.
-            // `apply_flag_adds` alone only ever writes `isRead:true` /
-            // `flag:flagged` for present flags, so `Set({})` or
-            // `Set({category:x})` would leave a previously-read/flagged
-            // message read/flagged. Emit the authoritative value for each
-            // owned field.
-            body.insert(
-                "isRead".to_string(),
-                json!(
-                    flags
-                        .iter()
-                        .any(|flag| graph_flag_field(flag) == Some(GraphFlagField::Read))
-                ),
-            );
-            let flagged = flags
-                .iter()
-                .any(|flag| graph_flag_field(flag) == Some(GraphFlagField::Flagged));
-            body.insert(
-                "flag".to_string(),
-                json!({ "flagStatus": if flagged { "flagged" } else { "notFlagged" } }),
-            );
-            body.insert(
-                "categories".to_string(),
-                json!(categories_from_flags(flags)),
-            );
-        }
-        FlagOp::Patch { add, remove } => {
-            apply_flag_adds(&mut body, add);
-            apply_flag_removes(&mut body, remove);
-        }
-        _ => {}
+    if let Some(read) = patch.read {
+        body.insert("isRead".to_string(), json!(read));
+    }
+    if let Some(flagged) = patch.flagged {
+        body.insert(
+            "flag".to_string(),
+            json!({
+                "flagStatus": if flagged { "flagged" } else { "notFlagged" }
+            }),
+        );
+    }
+    if let Some(categories) = patch.categories {
+        body.insert("categories".to_string(), json!(categories));
     }
     Value::Object(body)
-}
-
-fn apply_flag_adds(body: &mut serde_json::Map<String, Value>, flags: &FlagSet) {
-    if flags
-        .iter()
-        .any(|flag| graph_flag_field(flag) == Some(GraphFlagField::Read))
-    {
-        body.insert("isRead".to_string(), json!(true));
-    }
-    if flags
-        .iter()
-        .any(|flag| graph_flag_field(flag) == Some(GraphFlagField::Flagged))
-    {
-        body.insert("flag".to_string(), json!({ "flagStatus": "flagged" }));
-    }
-}
-
-fn apply_flag_removes(body: &mut serde_json::Map<String, Value>, flags: &FlagSet) {
-    if flags
-        .iter()
-        .any(|flag| graph_flag_field(flag) == Some(GraphFlagField::Read))
-    {
-        body.insert("isRead".to_string(), json!(false));
-    }
-    if flags
-        .iter()
-        .any(|flag| graph_flag_field(flag) == Some(GraphFlagField::Flagged))
-    {
-        body.insert("flag".to_string(), json!({ "flagStatus": "notFlagged" }));
-    }
 }
 
 fn categories_from_flags(flags: &FlagSet) -> Vec<String> {
@@ -1056,23 +1050,16 @@ fn flag_op_requires_category_rmw(op: &FlagOp) -> bool {
     }
 }
 
-/// The Graph flag judge behind `GraphAccount::flag_target`. Every op token is
-/// canonicalized the way `patch_for_flags` writes it (`graph_flag_field`
-/// aliases; a case-SENSITIVE `category:` prefix, exactly like
-/// `categories_from_flags`), and any token the write does not model makes the
-/// op `Indeterminate`, even beside modeled ones. On a public-folder item any
-/// token but `\seen` is `Indeterminate` too. The EWS observation does carry
-/// the whole modeled vocabulary, but no EWS flag writer exists yet, and the
-/// judge states what `bulk_set_flags` would establish; widening it belongs
-/// with that writer, which decides which ops it can express.
-/// `flagStatus == complete` observes as
-/// "not `\flagged`" by vocabulary, so `Remove(\Flagged)` is satisfied by it.
+/// Decide the same logical target the REST and EWS bulk writers express.
 pub(crate) fn graph_flag_target(
     target: &ObjectId,
     observed: &FlagSet,
     op: &FlagOp,
 ) -> bifrost_types::FlagTargetState {
     use bifrost_types::FlagTargetState;
+    if super::pim::ews_read_folder(target).is_some() && flag_op_requires_category_rmw(op) {
+        return FlagTargetState::Indeterminate;
+    }
     let canonicalize = |flags: &FlagSet| -> Option<FlagSet> {
         flags
             .iter()
@@ -1089,10 +1076,6 @@ pub(crate) fn graph_flag_target(
                     }
                     None => return None,
                 };
-                if super::pim::ews_read_folder(target).is_some() && canonical != super::flags::READ
-                {
-                    return None;
-                }
                 Some(canonical)
             })
             .collect()
@@ -1181,7 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn graph_flag_target_restricts_ews_public_items_to_seen() {
+    fn graph_flag_target_matches_public_bulk_flag_admission() {
         let id = super::super::foreign::encode_public_item_id(&FolderId("folder".into()), "item");
         assert_eq!(
             graph_flag_target(
@@ -1197,12 +1180,20 @@ mod tests {
                 &target_set(&[]),
                 &FlagOp::Remove(target_set(&["flagged"]))
             ),
+            bifrost_types::FlagTargetState::Satisfied
+        );
+        assert_eq!(
+            graph_flag_target(
+                &id,
+                &target_set(&["category:Work"]),
+                &FlagOp::Add(target_set(&["category:Work"]))
+            ),
             bifrost_types::FlagTargetState::Indeterminate
         );
     }
 
     #[tokio::test]
-    async fn public_folder_flag_write_is_refused_locally_even_with_a_cached_etag() {
+    async fn public_folder_flag_write_requires_routing_even_with_a_cached_etag() {
         let account = shared_account();
         let public = crate::account::foreign::encode_public_item_id(
             &FolderId("AAMkPF=".to_string()),
@@ -1246,7 +1237,7 @@ mod tests {
         assert_eq!(failure.item.0, public.0);
         assert_eq!(
             failure.error.kind(),
-            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::UpdateFlags)
+            &bifrost_types::AccountErrorKind::ConcurrencyConflict
         );
         assert_eq!(success.item.0, "m2");
         let requests = account.mailboxes.primary().take_rest_requests();
@@ -1259,7 +1250,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_folder_destroy_is_unsupported_not_skipped() {
+    async fn public_folder_destroy_without_routing_fails() {
         let account = shared_account();
         let public = crate::account::foreign::encode_public_item_id(
             &FolderId("AAMkPF=".to_string()),
@@ -1280,7 +1271,7 @@ mod tests {
         };
         assert_eq!(
             failure.error.kind(),
-            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::BulkDestroy)
+            &bifrost_types::AccountErrorKind::ConcurrencyConflict
         );
         assert!(account.mailboxes.primary().take_rest_requests().is_empty());
     }

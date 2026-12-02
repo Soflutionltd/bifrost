@@ -53,11 +53,10 @@ because the two executors share nothing below the decision.
    identity equal to the requested id. The judge is unchanged. A native-id
    mismatch currently classifies as `ParseFailed` rather than
    `ContractViolation`; both fail the read, with no different recovery.
-   Open from link 1: whether the `Default` shape supplies `IsRead` for
-   `PostItem` and cache-miss reads is unverified against a live server. If it
-   does not, those `FlagsOnly` reads fail `MissingField`, and link 2 must find
-   another way to get a complete observation before it relies on flag
-   read-back for them.
+   Link 2 removed the dependency on the Default shape for flag read-back.
+   PostItem shares EmailMessage's IsRead property in Microsoft's EWS SDK.
+   The dedicated FlagsOnly GetItem requests it explicitly for posts and
+   cache misses, and retains the strict missing-property refusal.
 
 2. **EWS write verdict layer, bulk flag writes and bulk destroy.**
    - One request per id.
@@ -91,6 +90,37 @@ because the two executors share nothing below the decision.
      Exchange keeps per-user read state in public folders and may not advance
      the key. An old cursor with no flag baseline establishes one without
      emitting spurious `Updated`.
+
+   Link 2 implementation: unversioned bulk flag updates and HardDelete route
+   through the source folder's EWS route before REST preflight. Each submits
+   one non-replayable write per id. Strict verdicts keep qualified ids as
+   outcome keys. Destroy read-back treats an explicit Unsent NotFound as
+   unresolved. Complete polls compare the existing inventory flag hash
+   alongside ChangeKey. The mixed-class FindItem keeps its common property
+   shape and hashes the read state when the server supplies it. Legacy cursors seed the extra baseline silently and
+   the existing cap clears it with the other baselines.
+
+   Decisions: a ChangeKey-required response is an acknowledged Unsupported
+   failure, including the predecessor ErrorChangeKeyRequired. Repeating
+   the same request cannot satisfy it, and a fetched key cannot substitute
+   for a caller precondition. Empty category replacement uses
+   DeleteItemField, because the desired state has no category property.
+   Unrecognized or server-level SOAP faults give no per-item verdict and
+   reconcile. A clear envelope-level refusal may fail but never skips.
+   A reply over the response buffer ceiling also has no usable verdict.
+
+   Verification boundary: Microsoft's ItemId documentation requires a key
+   for AutoResolve, and the schema makes ItemId.ChangeKey optional. The
+   AlwaysOverwrite request without a key and its explicit key-required
+   refusal are pinned by the hermetic transport transcript. Live Exchange
+   acceptance for the public-folder field updates and complete-scan read
+   observations remains unverified. The versioned door stays closed pending
+   evidence that NeverOverwrite enforces the supplied key for these fields,
+   including per-user read state. The open EWS GetItem failure-correlation
+   finding is tracked separately in the todo ledger.
+
+   - [Microsoft ItemId contract](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/itemid)
+   - [Microsoft PostItem schema](https://github.com/OfficeDev/ews-managed-api/blob/master/Core/ServiceObjects/Schemas/PostItemSchema.cs)
 
 3. **Public folder id namespacing.** Public `FolderId`s become
    self-identifying, as public item ids already are. Classification then no

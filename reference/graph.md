@@ -114,6 +114,8 @@ readable public folder.
 - `public_folders.rs` - `PublicFolders`: discovery policy, routing and metadata,
   discovery completeness, missing-route classification and bounded item shapes.
   Routing and metadata publish together under one discovery write lock.
+- `public_write.rs` - unversioned public mail flag updates and permanent
+  deletion over EWS, with one operation verdict per submitted item.
 - `etag_index.rs` - the bounded `EtagIndex` and its observation transitions.
 - `capabilities.rs` - `build_capabilities` per `PushConfig`.
 - `cursor.rs` - `GraphCursorKind`, `GraphCursorPayload`,
@@ -1359,18 +1361,23 @@ would not isolate recovery. The shared version deliberately reseeds all
 Graph scopes. The payload IS the sync state:
 `folder_id`, `PublicFolderRouting` (the cold-resumable `X-AnchorMailbox` /
 `X-PublicFolderMailbox` pair), a `DateTimeReceived` `watermark`, the
-`last_full_scan_at` throttle clock, a `live_ids` deletion baseline, and a
-`live_versions` change-key baseline.
+`last_full_scan_at` throttle clock, a `live_ids` deletion baseline, a
+`live_versions` change-key baseline and a `live_flags` observation baseline.
+Older cursors seed the flag baseline on their next complete scan without
+emitting an update solely because the previous observation was missing.
 `public_folder_changes_stream`: incremental `find_items` since the
 watermark (emit `Updated` plus a `Folder` `Added` scope change), then a deletion
 reconcile throttled to `FULL_SCAN_INTERVAL_SECS` (3600). Every complete full scan reconciles the admitted mail projection: a retained
-id with a changed key emits `Updated`; a previously admitted item now absent
+id with a changed key or flag observation emits `Updated`; a previously admitted item now absent
 or non-mail emits `Destroyed`; a newly admitted mail item emits the object
 and its folder membership even below the watermark. An excluded item disappearing
-emits nothing. Incomplete walks cannot advance or reconcile this baseline. The EWS item shape carries read state, flag status,
-and categories through the same canonical token hash used by REST inventory.
-Incremental admissions, timestamped or not, join the capped id and version
-baseline before checkpointing, so a later scan does not re-emit them.
+emits nothing. Incomplete walks cannot advance or reconcile this baseline.
+`FindItem` requests flag status and categories and observes read state when
+the default shape supplies it. EWS inventory and polling use the same
+provider-state hash as REST inventory. Incremental
+admissions join all three capped baselines before checkpointing, so a later
+scan does not re-emit them. Only emitted arrivals replace those observations during an incremental
+poll, preserving pending in-place changes for the next complete scan.
 Public-folder change memberships name only the polled folder, covered by its
 `CursorScope::Folder`. Inventory and membership discovery retain the content
 mailbox's `Owner` annotation; it describes ownership rather than a container.
@@ -1386,7 +1393,7 @@ scoped `Warning`. `DateTimeReceived` is not a modification signal, so an
 in-place edit that does not move an item's received time is invisible to the
 incremental poll: it surfaces only on the next complete scan, up to
 `FULL_SCAN_INTERVAL_SECS` late, and not at all while the folder is in the
-over-cap degraded mode (which empties `live_versions` along with `live_ids`).
+over-cap degraded mode (which empties both observation baselines along with `live_ids`).
 That is a limit of the poll model - closing it needs a different watermark
 field (`LastModifiedTime`) or a different model - not a regression. Dispatch: routing-map membership for `Folder` scopes
 (establish/inventory), cursor kind for changes; a bare non-public `Folder`
@@ -1807,8 +1814,10 @@ An EWS `FlagsOnly` success is the item's whole modeled flag state, in the
 vocabulary the REST mapper writes: `\seen` from `IsRead`, `\flagged` only for
 `FlagStatus` `Flagged` (`Complete` is not flagged), one `category:` token per
 category. `GetItem` asks every shape for `item:Flag` and `item:Categories`,
-and the known-`Message` shape for `message:IsRead`; posts and cache misses
-rely on the `Default` shape for the read bit. The parsers record each flag
+and explicitly asks for `message:IsRead` in the `FlagsOnly` shape, including
+posts and cache misses. That shape uses `IdOnly` with mail flag properties and
+`ItemClass`, independent of the recipient properties in the body shape.
+The parsers record each flag
 property as evidence (`ews::Observed`: absent, one valid value, or malformed -
 unparseable text, a `Flag` without exactly one non-empty `FlagStatus`, or any
 repeated occurrence) and never fail a response over it, because the
@@ -1828,9 +1837,10 @@ the response's `Items`, with one direct `ItemId` equal to the requested
 native id, or the read is malformed: both doors wrap the answer in the id the
 caller asked for, so a read-back comparing ids could not catch a different
 item otherwise, and omitted properties mean "unset" only on an item that
-closed. The flag judge still refuses any token other than `\seen` on
-a public item, because no EWS flag writer exists (see the flag-write
-section).
+closed. The public flag judge covers read, flagged and category
+replacement. Incremental categories and requests containing unmodeled
+tokens are indeterminate, since bulk read-back cannot establish the entire
+requested effect.
 
 Every public-folder path, reads included, needs an EWS-enabled deployment.
 Microsoft is retiring EWS in Exchange Online and has announced no Graph
@@ -2304,29 +2314,38 @@ tokens sorted, never `Applied`, and the chunk's events open with one
 unchanged, and the etag cache still consumes the acknowledged response. This
 matches Gmail's partial-flag lane.
 
-Public-folder items are write-refused. Their ids wrap a raw EWS `ItemId` no
-Graph REST route can address, and this crate has no EWS write arm (the EWS
-client is read-only). Sent down the primary `/me/messages/{itemId}` path, as
-it used to be, the etag GET answered `ErrorItemNotFound` (SetFlags and Move
-reported `NotFound(Message)`, a false "the item is gone"), and Destroy's
-`permanentDelete` 404 was filed `Succeeded(Skipped)`, a false "already
-deleted". So `submit_batch_with_version` partitions every public-folder id
-(`ews_read_folder` is `Some`) out of the chunk before the etag cache or a
-caller version is consulted, files each one
-`Failed(Unsupported(operation))` scoped to the message, and sends the
-siblings normally. A `Move` whose destination is a discovered public folder
-(`is_known_public_folder`: present in `routing_map` or `public_folder_meta`;
-a public folder id is a bare EWS `FolderId` that `parse_folder` reads as
-primary) refuses every id of the chunk the same way. An undiscovered bare
-destination id cannot be classified locally and is left to the server. The
-typed pim writers apply the same rule through `refuse_public_write`, called
-from `resolve_target_ids`, `resolve_target_values`, `move_messages` and the
-REST URL builder `message_batch_url`, so the tolerated-404 extended-property
-clear cannot report success on one either; `add_to_container` and
-`move_messages` refuse a discovered public destination, the former before
-thread expansion. `ContainerRights` on a public
-folder still project the server's EWS `EffectiveRights`: they state what the
-principal is permitted, not what this client implements.
+Unversioned `bulk_set_flags` and `bulk_destroy` partition public ids
+before Graph's etag lookup and submit them through the source folder's EWS
+routing headers. REST siblings still use `/$batch`. Each EWS request
+addresses one native item id and uses `ReplayPolicy::Never`. Outlook users
+expect an ambiguous write to be read back before any reassertion and expect
+a denied edit to leave readable public mail visible.
+
+The flag writer shares REST's projection of read, flagged and absolute
+categories. `UpdateItem` uses `SaveOnly` with read receipts suppressed.
+Empty category replacement clears the property, mixed supported and
+unmodeled flags report `FlagsPartiallyApplied`, and incremental categories
+are refused before I/O. `DeleteItem` uses `HardDelete` only from the bulk
+destroy door. Both requests omit the ChangeKey. `UpdateItem` explicitly
+selects `AlwaysOverwrite`. A server that requires a key returns a per-item
+unsupported failure with acknowledged evidence. The versioned flag door
+refuses public ids before preflight.
+
+The EWS verdict requires one response message for the submitted operation,
+a consistent class and response code, and a matching native id when the
+server returns one. A correlated `ErrorItemNotFound` skips the single source.
+An explicit refusal fails the item and leaves folder routing intact. Missing,
+contradictory or unreadable verdicts carry non-replayable `PartialResponse`
+evidence for target read-back. Missing source routing fails locally. In
+particular the synthetic, unsent message `NotFound` after discovery cannot
+establish that an uncertain destroy landed.
+
+Moves and typed PIM mail writes still refuse public items. A move to a
+discovered public destination refuses every source before REST, including
+`add_to_container` before thread expansion. A bare undiscovered destination
+cannot be classified from the routing map or projection metadata. Public
+`ContainerRights` continue to project EWS `EffectiveRights` for the
+principal.
 `bulk_move` requires `MembershipScope::Folder` (else fatal pre-request).
 No idempotency key reaches the account or the wire (`MutationReplaySafety::None`).
 
@@ -3499,8 +3518,9 @@ reconstructs a mailbox budget string.
 bulk mutation and typed PIM PATCH/move writes. It constructs owner-routed
 message URLs, native move destinations and observed If-Match headers.
 `same_mailbox_destination` owns the cross-mailbox rule; `refuse_message_write`
-and `public_write_destination` own public item/destination admission. Callers
-admit public targets before preflight. Destination admission remains before
+and `public_write_destination` own the REST-side public item/destination
+refusal. Unversioned bulk flags and destroy take the EWS arm before REST
+preflight. Destination admission remains before
 thread expansion and at the direct move door: either entry point must refuse
 without contacting a public folder through REST.
 

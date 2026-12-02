@@ -129,7 +129,7 @@ pub(crate) enum GraphCursorKind {
     },
     /// Public folder: no delta token. Used for scope projection; persisted
     /// poll state lives in its own payload variant.
-    PublicFolder(PublicFolderCursor),
+    PublicFolder(Box<PublicFolderCursor>),
 }
 
 /// The maximum live-id snapshot a public-folder cursor carries. The
@@ -187,6 +187,9 @@ pub(crate) struct PublicFolderCursor {
     /// move when flags, categories, or read state change.
     #[serde(default)]
     pub(crate) live_versions: Vec<(String, String)>,
+    /// Per-user flag observations, which can change without a new ChangeKey.
+    #[serde(default)]
+    pub(crate) live_flags: Vec<(String, u64)>,
     /// Ids whose `received_at` equals the current `watermark`, captured
     /// on the last incremental poll. The incremental `FindItem`
     /// restriction is `>=` (so items sharing the boundary second are not
@@ -288,7 +291,7 @@ pub(crate) enum GraphCursorPayload {
         collection: GraphDeltaCollection,
         marker: GraphPageMarker,
     },
-    PublicFolder(PublicFolderCursor),
+    PublicFolder(Box<PublicFolderCursor>),
 }
 
 /// Re-admit a persisted resume link (a delta link or a page marker's next
@@ -323,7 +326,7 @@ impl GraphCursorPayload {
     ) -> Self {
         let collection = match Self::collection_for_kind(kind) {
             Ok(collection) => collection,
-            Err(pf) => return Self::PublicFolder(*pf),
+            Err(pf) => return Self::PublicFolder(pf),
         };
         Self::Delta {
             collection,
@@ -357,7 +360,7 @@ impl GraphCursorPayload {
                 window_end: None,
             },
             GraphCursorKind::Contacts { folder_id } => GraphDeltaCollection::Contacts { folder_id },
-            GraphCursorKind::PublicFolder(pf) => return Err(Box::new(pf)),
+            GraphCursorKind::PublicFolder(pf) => return Err(pf),
         })
     }
 
@@ -368,14 +371,14 @@ impl GraphCursorPayload {
     ) -> Self {
         let collection = match Self::collection_for_kind(kind) {
             Ok(collection) => collection,
-            Err(pf) => return Self::PublicFolder(*pf),
+            Err(pf) => return Self::PublicFolder(pf),
         };
         Self::InventoryPage { collection, marker }
             .with_calendar_window_end_option(calendar_window_end)
     }
 
     pub(crate) fn public_folder(cursor: PublicFolderCursor) -> Self {
-        Self::PublicFolder(cursor)
+        Self::PublicFolder(Box::new(cursor))
     }
 
     pub(crate) fn kind(&self) -> GraphCursorKind {
@@ -764,6 +767,7 @@ mod tests {
             last_full_scan_at: Some(1_700_000_000),
             live_ids: vec!["a".to_string(), "b".to_string()],
             live_versions: Vec::new(),
+            live_flags: Vec::new(),
             boundary_ids: vec!["b".to_string()],
             degraded: false,
             warned_classes: vec!["Task".to_string()],
@@ -786,11 +790,11 @@ mod tests {
 
         let decoded = decode_cursor(&cursor).expect("decode");
         match decoded.kind() {
-            GraphCursorKind::PublicFolder(got) => assert_eq!(got, pf),
+            GraphCursorKind::PublicFolder(got) => assert_eq!(*got, pf),
             other => panic!("expected PublicFolder kind, got {other:?}"),
         }
         // `scope_for_kind` round-trips the native folder id.
-        let kind = GraphCursorKind::PublicFolder(pf.clone());
+        let kind = GraphCursorKind::PublicFolder(Box::new(pf.clone()));
         assert_eq!(scope_for_kind(&kind), scope);
     }
 

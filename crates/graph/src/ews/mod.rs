@@ -61,6 +61,8 @@ impl EwsHeaders {
 pub(crate) enum EwsItemShape {
     /// Known mail: explicitly include recipients.
     Message,
+    /// Mail flag read-back, including posts and class-cache misses.
+    FlagsOnly,
     /// Unknown or non-mail: common properties only.
     #[default]
     NonMessage,

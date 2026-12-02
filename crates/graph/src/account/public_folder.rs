@@ -484,16 +484,12 @@ pub(crate) fn extend_live_ids(mut live: Vec<String>, added: &[String]) -> Vec<St
 /// reassignment and the incremental admission fold so both honor the
 /// cap and the one-warning-on-transition rule identically.
 ///
-/// The whole persisted baseline is produced here - ids, the `(id, change
-/// key)` version map the full scan diffs against, and the `degraded` flag -
-/// because the cap is only a cap if EVERY per-item vector it bounds is
-/// emptied together. Returning the three separately let a caller clear the
-/// ids off the new `degraded` value while sizing the versions off the old
-/// one, so the first over-cap scan degraded the id set and persisted an
-/// unbounded version map beside it.
+/// Cap the ids, change keys and flag observations together. Clearing ids
+/// separately can leave an unbounded observation map beside a degraded cursor.
 fn capped_baseline(
     candidate: Vec<String>,
     versions: Vec<(String, String)>,
+    flags: Vec<(String, u64)>,
     was_degraded: bool,
 ) -> Baseline {
     match cap_live_ids(candidate, PUBLIC_FOLDER_LIVE_IDS_CAP) {
@@ -503,9 +499,14 @@ fn capped_baseline(
                 .into_iter()
                 .filter(|(id, _)| live.contains(id.as_str()))
                 .collect();
+            let live_flags = flags
+                .into_iter()
+                .filter(|(id, _)| live.contains(id.as_str()))
+                .collect();
             Baseline {
                 live_ids: set,
                 live_versions,
+                live_flags,
                 degraded: false,
                 degrade_transition: false,
             }
@@ -513,6 +514,7 @@ fn capped_baseline(
         None => Baseline {
             live_ids: Vec::new(),
             live_versions: Vec::new(),
+            live_flags: Vec::new(),
             degraded: true,
             degrade_transition: !was_degraded,
         },
@@ -523,6 +525,7 @@ fn capped_baseline(
 pub(crate) struct Baseline {
     pub(crate) live_ids: Vec<String>,
     pub(crate) live_versions: Vec<(String, String)>,
+    pub(crate) live_flags: Vec<(String, u64)>,
     pub(crate) degraded: bool,
     /// True when THIS call transitioned the folder into degraded mode, so
     /// the caller warns exactly once.
@@ -540,6 +543,25 @@ fn item_versions(items: &[EwsItem]) -> Vec<(String, String)> {
                 .clone()
                 .map(|key| (item.item_id.clone(), key))
         })
+        .collect()
+}
+
+fn item_flags_hash(item: &EwsItem) -> u64 {
+    super::inventory::tracked_flags_hash(
+        item.is_read.value().copied(),
+        item.flag_status.value().map(String::as_str),
+        item.categories
+            .value()
+            .into_iter()
+            .flatten()
+            .map(String::as_str),
+    )
+}
+
+fn item_flags(items: &[EwsItem]) -> Vec<(String, u64)> {
+    items
+        .iter()
+        .map(|item| (item.item_id.clone(), item_flags_hash(item)))
         .collect()
 }
 
@@ -578,15 +600,7 @@ pub(crate) fn item_to_inventory_entry(
             size: None,
             // Unusable evidence hashes as unknown (`None` / no status / no
             // categories), never as "unread" or "unflagged".
-            flags_hash: super::inventory::tracked_flags_hash(
-                item.is_read.value().copied(),
-                item.flag_status.value().map(String::as_str),
-                item.categories
-                    .value()
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str),
-            ),
+            flags_hash: item_flags_hash(item),
         },
         thread_id: None,
         message_id: None,
@@ -1191,7 +1205,7 @@ pub(crate) fn public_folder_inventory_stream_admitted(
         // additions-only - emit the same one-warning-on-degrade the
         // changes path emits, rather than silently entering the degraded
         // mode (the documented one-warning-on-degrade contract).
-        let baseline = capped_baseline(scan_set, item_versions(&items), false);
+        let baseline = capped_baseline(scan_set, item_versions(&items), item_flags(&items), false);
         let degraded = baseline.degraded;
         if degraded {
             yield bifrost_types::InventoryEvent::Warning(Warning::support_only(
@@ -1214,6 +1228,7 @@ pub(crate) fn public_folder_inventory_stream_admitted(
             last_full_scan_at: None,
             live_ids: baseline.live_ids,
             live_versions: baseline.live_versions,
+            live_flags: baseline.live_flags,
             boundary_ids,
             degraded,
             warned_classes: unhandled.clone(),
@@ -1339,17 +1354,26 @@ fn reduce_public_folder_poll(
             .iter()
             .map(|(id, version)| (id.as_str(), version.as_str()))
             .collect();
+        let prior_flags: std::collections::HashMap<&str, u64> = pf
+            .live_flags
+            .iter()
+            .map(|(id, hash)| (id.as_str(), *hash))
+            .collect();
         for item in &scan.items {
             if emitted.contains(&item.item_id) {
                 continue;
             }
-            let Some(change_key) = item.change_key.as_deref() else {
-                continue;
-            };
-            if prior_versions
+            let key_changed = item
+                .change_key
+                .as_deref()
+                .zip(prior_versions.get(item.item_id.as_str()))
+                .is_some_and(|(key, prior)| *prior != key);
+            // Before this baseline existed, the first scan had no previous
+            // flag observation. Seed it silently so old cursors converge.
+            let flags_changed = prior_flags
                 .get(item.item_id.as_str())
-                .is_some_and(|prior| *prior != change_key)
-            {
+                .is_some_and(|prior| *prior != item_flags_hash(item));
+            if key_changed || flags_changed {
                 changes.push(Change::ObjectChange(ObjectChange {
                     id: super::foreign::encode_public_item_id(&folder, &item.item_id),
                     kind: ObjectChangeKind::Updated,
@@ -1385,9 +1409,15 @@ fn reduce_public_folder_poll(
         // The full scan is authoritative for the baseline (it already
         // includes this cycle's incremental emissions), so reassign from the
         // scan set and cap/degrade uniformly.
-        let baseline = capped_baseline(scan_set, item_versions(&scan.items), pf.degraded);
+        let baseline = capped_baseline(
+            scan_set,
+            item_versions(&scan.items),
+            item_flags(&scan.items),
+            pf.degraded,
+        );
         pf.live_ids = baseline.live_ids;
         pf.live_versions = baseline.live_versions;
+        pf.live_flags = baseline.live_flags;
         pf.degraded = baseline.degraded;
         degrade_transition = baseline.degrade_transition;
         pf.last_full_scan_at = Some(now);
@@ -1397,13 +1427,25 @@ fn reduce_public_folder_poll(
         // Only a complete scan can recover a degraded baseline.
         let candidate = extend_live_ids(std::mem::take(&mut pf.live_ids), &incremental_ids);
         let mut versions = std::mem::take(&mut pf.live_versions);
-        for (id, version) in item_versions(&poll.items) {
-            versions.retain(|(prior, _)| prior != &id);
-            versions.push((id, version));
+        let mut flags = std::mem::take(&mut pf.live_flags);
+        // Updating unreported items here would absorb their change before
+        // the full scan has a chance to emit it.
+        versions.retain(|(id, _)| !emitted.contains(id));
+        flags.retain(|(id, _)| !emitted.contains(id));
+        for item in poll
+            .items
+            .iter()
+            .filter(|item| emitted.contains(&item.item_id))
+        {
+            if let Some(key) = &item.change_key {
+                versions.push((item.item_id.clone(), key.clone()));
+            }
+            flags.push((item.item_id.clone(), item_flags_hash(item)));
         }
-        let baseline = capped_baseline(candidate, versions, pf.degraded);
+        let baseline = capped_baseline(candidate, versions, flags, pf.degraded);
         pf.live_ids = baseline.live_ids;
         pf.live_versions = baseline.live_versions;
+        pf.live_flags = baseline.live_flags;
         pf.degraded = baseline.degraded;
         degrade_transition = baseline.degrade_transition;
     }
@@ -1553,7 +1595,7 @@ pub(crate) fn public_folder_changes_stream(
             account.public_folders.record_public_item_classes(&folder, &scan.items).await;
         }
 
-        match reduce_public_folder_poll(pf, &poll, scan.as_ref(), now) {
+        match reduce_public_folder_poll(*pf, &poll, scan.as_ref(), now) {
             PollOutcome::Retry => {
                 // An incomplete walk: no batch, no checkpoint. Retry next
                 // cycle (the folder id is stable across the moved cursor).
@@ -2027,6 +2069,7 @@ mod tests {
             last_full_scan_at: last_scan,
             live_ids: live.iter().map(|s| (*s).to_string()).collect(),
             live_versions: Vec::new(),
+            live_flags: Vec::new(),
             boundary_ids: Vec::new(),
             degraded: false,
             warned_classes: Vec::new(),
@@ -2136,6 +2179,25 @@ mod tests {
                 .fingerprint
                 .flags_hash
         );
+    }
+
+    #[test]
+    fn full_scan_converges_on_same_key_read_changes_after_legacy_seed() {
+        let mut prior = cursor(None, Some(0), &["same"]);
+        prior.live_versions = vec![("same".into(), "ck-same".into())];
+        let empty = walk(Vec::new(), &[], true);
+        let unread = walk(vec![item("same", None, false)], &[], true);
+        let (changes, _, seeded) =
+            unbox_apply(reduce_public_folder_poll(prior, &empty, Some(&unread), 1));
+        assert!(changes.is_empty(), "{changes:?}");
+
+        let read = walk(vec![item("same", None, true)], &[], true);
+        let (changes, _, updated) =
+            unbox_apply(reduce_public_folder_poll(seeded, &empty, Some(&read), 2));
+        assert_eq!(count_object_change(&changes, "same", false), 1);
+        let (changes, _, _) =
+            unbox_apply(reduce_public_folder_poll(updated, &empty, Some(&read), 3));
+        assert!(changes.is_empty(), "{changes:?}");
     }
 
     #[test]
@@ -2713,6 +2775,7 @@ mod tests {
             last_full_scan_at: Some(2_000_000),
             live_ids: full,
             live_versions: Vec::new(),
+            live_flags: Vec::new(),
             boundary_ids: Vec::new(),
             degraded: false,
             warned_classes: Vec::new(),
@@ -2752,6 +2815,7 @@ mod tests {
             last_full_scan_at: Some(0),
             live_ids: vec!["id0".to_string()],
             live_versions: vec![("id0".to_string(), "ck-id0".to_string())],
+            live_flags: Vec::new(),
             boundary_ids: Vec::new(),
             degraded: false,
             warned_classes: Vec::new(),
@@ -2939,6 +3003,7 @@ mod tests {
             last_full_scan_at: Some(2_000_000),
             live_ids: vec!["old".to_string()],
             live_versions: Vec::new(),
+            live_flags: Vec::new(),
             boundary_ids: vec!["edge".to_string()],
             degraded: false,
             warned_classes: Vec::new(),

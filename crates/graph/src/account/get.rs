@@ -178,7 +178,11 @@ async fn fetch_ews_outcomes(
         // Class-conditional property shape: a contact / calendar item in a
         // mixed public folder answers a message-shaped GetItem with
         // `ErrorInvalidPropertyRequest`.
-        let shape = account.public_folders.public_item_shape(id, folder).await;
+        let shape = if projection == Projection::FlagsOnly {
+            crate::ews::EwsItemShape::FlagsOnly
+        } else {
+            account.public_folders.public_item_shape(id, folder).await
+        };
         match ews.get_item(&native, shape, &routing.headers()).await {
             Ok(item) if !item.is_mail() => outcomes.push(ItemOutcome::Failed(BatchFailure::new(
                 batch_id,
@@ -1685,6 +1689,10 @@ mod tests {
 
         let requests = script.requests();
         assert_eq!(requests.len(), 2, "one GetItem per item and projection");
+        let flags_body =
+            std::str::from_utf8(requests[1].body.as_deref().expect("SOAP body")).expect("UTF-8");
+        assert!(flags_body.contains(r#"FieldURI="message:IsRead""#));
+        assert!(!flags_body.contains("message:ToRecipients"));
         let body = requests[0].body.clone().expect("GetItem carries a body");
         (
             String::from_utf8(body.to_vec()).expect("utf8 SOAP"),

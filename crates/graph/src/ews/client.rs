@@ -110,8 +110,10 @@ impl EwsClient {
         let xml = self
             .execute_envelope(build_soap_envelope(body_xml), headers, replay)
             .await?;
+        let xml = String::from_utf8_lossy(&xml);
+        check_soap_fault(&xml)?;
         check_response_error(&xml)?;
-        Ok(xml)
+        Ok(xml.into_owned())
     }
 
     /// One response message per submitted id. SOAP/HTTP/transport failures are
@@ -129,6 +131,8 @@ impl EwsClient {
                 bifrost_net::ReplayPolicy::Idempotent,
             )
             .await?;
+        let xml = String::from_utf8_lossy(&xml);
+        check_soap_fault(&xml)?;
         super::calendar::parse_get_items(&xml, ids.len())
     }
 
@@ -137,7 +141,7 @@ impl EwsClient {
         envelope: String,
         headers: &EwsHeaders,
         replay: bifrost_net::ReplayPolicy,
-    ) -> Result<String, EwsError> {
+    ) -> Result<bytes::Bytes, EwsError> {
         let mut req = self
             .net
             .post(self.endpoint()?)
@@ -172,14 +176,27 @@ impl EwsClient {
             });
         }
 
-        let xml = String::from_utf8_lossy(resp.body.as_ref()).into_owned();
-        // Two distinct error shapes ride inside a 200 OK: a SOAP
-        // `<Fault>` (transport/envelope failure) and the canonical EWS
-        // application error `ResponseClass="Error"` / `<m:ResponseCode>`.
-        // SOAP faults are request-level on both funnels. Application errors
-        // are scanned by execute for single-result callers, or separately
-        // per response message by get_calendar_items.
-        check_soap_fault(&xml)?;
-        Ok(xml)
+        Ok(resp.body)
+    }
+
+    pub(crate) async fn execute_write(
+        &self,
+        body: &str,
+        headers: &EwsHeaders,
+    ) -> Result<String, EwsError> {
+        // Only the operation-specific parser may attribute an application
+        // verdict to this write. The read scanner accepts unrelated errors.
+        let response = self
+            .execute_envelope(
+                build_soap_envelope(body),
+                headers,
+                bifrost_net::ReplayPolicy::Never,
+            )
+            .await?;
+        String::from_utf8(response.to_vec()).map_err(|_| {
+            EwsError::MalformedXml(bifrost_types::DiagnosticText::support_only(
+                "invalid EWS response encoding",
+            ))
+        })
     }
 }

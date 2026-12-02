@@ -485,17 +485,26 @@ face.
   moves can change the id, which today reaches the consumer only through
   sync. A cross-provider trait change; needs its own ruling.
 
-- **Graph public-folder mail writes over EWS: links 2 to 5 of the chain.**
+- **Graph public-folder mail writes over EWS: links 3 to 5 of the chain.**
   Build it (yardstick: Outlook lets users flag, categorize, move and delete
   public-folder items where permissions allow). The chain, its link plan and
-  the spar findings live in `notes/public-folder-writes.md`; link 1 (truthful
-  EWS flag observation) has landed. Still refused locally as `Unsupported`:
-  every public-folder flag write, move, destroy and typed write
-  (`crates/graph/src/account/mutate.rs`, `pim/messages.rs`). The
+  the spar findings live in `notes/public-folder-writes.md`. Links 1 and 2
+  built flag observation, unversioned bulk flags and bulk destroy. Public
+  moves, typed writes and versioned flag updates remain refused. The
   undiscovered-destination case is folded into link 3 (public folder id
   namespacing): discovery completeness cannot prove a bare id is not public,
   and a REST refusal is no safe retry trigger because a move answered
   `ErrorItemNotFound` is filed `Skipped` first.
+
+- **Require source-correlated absence evidence from EWS mail hydration.**
+  EWS single-item reads still use the shared error scan. It can classify an
+  ErrorItemNotFound from a different response message as the requested
+  item's NotFound. A bare EWS endpoint HTTP 404 also inherits the message
+  resource from the request scope through net's status fallback. Both
+  currently look like acknowledged message absence to destroy read-back.
+  Tighten GetItem failure correlation and keep endpoint 404 separate from
+  item absence. The Link 2 write verdict already requires a source-bound
+  response before it skips a write.
 
 ## 5. Low priority
 

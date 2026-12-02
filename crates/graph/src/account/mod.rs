@@ -29,6 +29,7 @@ mod mutate;
 mod pim;
 mod public_folder;
 mod public_folders;
+mod public_write;
 mod push;
 mod push_stream;
 mod push_tasks;
@@ -1699,6 +1700,7 @@ mod tests {
             last_full_scan_at: None,
             live_ids: Vec::new(),
             live_versions: Vec::new(),
+            live_flags: Vec::new(),
             boundary_ids: Vec::new(),
             degraded: false,
             warned_classes: Vec::new(),

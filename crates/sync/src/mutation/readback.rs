@@ -292,17 +292,40 @@ pub(crate) async fn run_object_readback(
 
 fn destroy_readback_saw_absence(error: &bifrost_types::AccountError) -> bool {
     // Bulk destroy targets mail messages. A missing containing mailbox or
-    // account does not establish that the message itself is absent.
+    // account does not establish that the message itself is absent. A
+    // local missing-route refusal likewise establishes no server absence.
     matches!(
         error.kind(),
         AccountErrorKind::NotFound(bifrost_types::ResourceKind::Message)
-    )
+    ) && !error.chain().iter().any(|cause| {
+        matches!(
+            cause,
+            bifrost_types::Cause::Attempt(attempt)
+                if attempt.transmission_state == bifrost_types::TransmissionState::Unsent
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bifrost_types::{AccountErrorBuilder, PrimaryCause, ResourceKind, ServerCause};
+
+    #[test]
+    fn destroy_readback_refuses_unsent_message_absence() {
+        let missing_route = AccountErrorBuilder::new(PrimaryCause::Request(
+            bifrost_types::RequestCause::NotFound {
+                what: ResourceKind::Message,
+                id: None,
+            },
+        ))
+        .push_cause(bifrost_types::Cause::Attempt(
+            bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+        ))
+        .try_build()
+        .expect("valid local routing failure");
+        assert!(!destroy_readback_saw_absence(&missing_route));
+    }
 
     #[test]
     fn destroy_readback_only_accepts_not_found_as_absence() {
