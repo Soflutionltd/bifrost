@@ -134,24 +134,12 @@ face.
 
 ### Error model and published surface
 
-- **An IMAP send with no acknowledged recipient but an uncertain one is `Err`.**
-  `send_rfc5322` (`crates/imap/src/account/submission.rs`) returns the uncertain
-  lane's error (InFlight evidence, `Application::Uncertain`) when nothing landed
-  in the succeeded lane, and the call skips the Sent APPEND and, for
-  `draft_send`, the draft discard, although the message may have been accepted.
-  A consumer dispatching on `error.recovery()` alone can also get terminal
-  advice: a malformed final reply in that lane is `ProviderContractViolation`.
-  The other recipients' failures are dropped from that `Err`. Decide whether
-  "acceptance uncertain, none acknowledged" becomes a receipt state, and if so
-  what Sent filing and draft cleanup do for a maybe-sent message.
-  **Recommendation (owner-agreed, not a ruling):** no IMAP-only receipt state;
-  every provider returns `Err` for a send of unknown acceptance. Bring IMAP to
-  Graph's shape (`send_progress_error` in `graph/src/account/pim/send.rs`): a
-  partial-commit record with `ReplaySafety::AfterObservation`, every
-  recipient's outcome including the failures, never terminal advice for an
-  uncertain final reply, draft discard still skipped. Whether "maybe sent"
-  becomes an `Ok` receipt state for all providers is a separate cross-provider
-  question, unbuilt unless the consumer wants that UI state.
+- **Whether "maybe sent" becomes an `Ok` receipt state for all providers.**
+  Today every provider returns `Err` for a send of unknown acceptance (IMAP's
+  SMTP facade with a per-recipient target-local partial-commit record, Graph
+  through `send_progress_error`). An `Ok` "acceptance uncertain" receipt would
+  be a cross-provider `SendReceipt` change; unbuilt unless the consumer wants
+  that UI state.
 
 - **Gmail and Graph ignore `save_to_sent = false`.** Both file the Sent copy
   server-side unconditionally (`_save_to_sent` is unused in
@@ -458,6 +446,14 @@ face.
 ## 5. Low priority
 
 Narrow edge cases, audits with no known defect, and design work.
+
+- **SMTP submission `SubmissionStatus::Empty` returns `Ok` with nothing
+  accepted.** `Submission::submit` (`crates/smtp/src/submission.rs`) maps a
+  batch whose lanes are all empty to `Ok(SubmissionReceipt)` carrying only the
+  locally failed recipients, so a send that reached no recipient would read as
+  sent. It needs a non-empty wire recipient list, so it is reachable only if
+  the transport resolves a non-empty batch to zero lanes; not shown reachable.
+  If it is, it should be an `Err` (an invariant violation from the transport).
 
 - **`rollback_reattach_inserts` carries two stacked doc blocks.**
   `crates/sync/src/engine/reattach/guard.rs`: the doc comment opens with

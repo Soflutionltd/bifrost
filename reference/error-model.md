@@ -142,8 +142,9 @@ that these cause payloads cannot encode. Remaining build errors are:
 - `TransportAcknowledged`: transport failure combined with an acknowledged
   attempt in the classification prefix.
 - `PartialCommitAlreadyAttached`, `PartialCommitEmpty`,
-  `PartialCommitApplication`, `PartialCommitCompensation` and
-  `PartialCommitNested`: contradictory or invalid operation-effect evidence.
+  `PartialCommitApplication`, `PartialCommitCompensation`,
+  `PartialCommitNested` and `PartialCommitTargetLocalUngated`: contradictory or
+  invalid operation-effect evidence.
 
 Kind/cause agreement and cursor applicability checks are unnecessary:
 the primary cause determines the kind and carries the applicable typed data.
@@ -960,6 +961,25 @@ non-application before replay. Incomplete committed Blocking identities also
 gate. Uncertain Repeatable effects are residual, unless their leaf reconciles.
 Unconfirmed cleanup gates Blocking effects and retains Repeatable residuals.
 InternalFailureAfterSend contributes a terminal InternalFailure barrier.
+
+A leg may be target-local (`PrimaryLeg::target_local`,
+`PartialCommitBuilder::target_local_outcome`): its error is a disposition of
+its own targets, not advice for the operation. The producer is SMTP
+submission with no acknowledged recipient: one recipient refused with
+`550 5.7.1` must not headline `NoPermission` over another that may hold the
+message, and an uncertain recipient's malformed final reply must not read as
+terminal. A target-local leg contributes nothing to the plan through its
+recovery class (no directive, prerequisite, barrier, reconcile reason, leg
+action, retry hint or throttle scope; a projection gated only by target-local
+legs reads `PartialCompletionSignal`); it contributes only through its
+application, so an uncertain
+Blocking effect still gates. Its own error and `leg_recovery()` stay on the
+leg for the caller to decide per target. A record holding any target-local leg
+must keep an unresolved gate, else it fails `PartialCommitTargetLocalUngated`:
+without a gate the scalar projection's fallback would advise a whole-operation
+retry from per-target evidence. The resulting `AfterObservation` governs the
+operation's duplicate risk only; it does not authorize resending to a target
+whose own leg refused.
 
 Scalar projection first preserves auth/permission remediation barriers, since
 observation cannot replace user action and terminal advice authorizes no replay.

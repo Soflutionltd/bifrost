@@ -126,7 +126,8 @@ use bifrost_types::{ObligationKey, wire::Reader};
 /// vocabulary an older decoder would refuse.
 // Version 15 retains optional unsupported reasons on durable refusals.
 // Version 16 adds the ManageSieve protocol tag (13).
-pub const LEDGER_ENVELOPE_VERSION: u32 = 16;
+// Version 17 adds the Recipient error-scope tag (16).
+pub const LEDGER_ENVELOPE_VERSION: u32 = 17;
 const _: () = assert!(LEDGER_ENVELOPE_VERSION >= bifrost_types::wire::ledger::VOCABULARY_VERSION);
 
 /// Lowest ledger envelope version still readable by this engine.

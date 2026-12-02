@@ -129,13 +129,20 @@ impl Submission {
         match submission_status(&outcome) {
             SubmissionStatus::Committed => {}
             // Nothing acknowledged acceptance, but a recipient may still
-            // have the message. Its error (InFlight evidence, so
-            // `Application::from_leaf` reads Uncertain) is returned rather
-            // than a failed recipient's, whose recovery could advise
-            // resending the whole call and duplicate the uncertain one.
-            // A send with no acknowledged recipient remains an error carrying
-            // uncertainty: enterprise users need reconciliation before retrying.
-            SubmissionStatus::AcceptanceUncertain(error) | SubmissionStatus::Rejected(error) => {
+            // have the message. A send of unknown acceptance remains an
+            // error carrying uncertainty, as on every provider: an
+            // enterprise user needs reconciliation before retrying, and a
+            // "maybe sent" success would read as sent. The error names
+            // every recipient's outcome (see `uncertain_submission_error`).
+            SubmissionStatus::AcceptanceUncertain(_) => {
+                return Err(uncertain_submission_error(&outcome, locally_failed));
+            }
+            // Every reported recipient definitively failed. The first
+            // failure is returned unchanged: with nothing applied there is
+            // no duplicate risk to plan, and no record shape summarises
+            // mixed refusals without letting recipient order pick the
+            // operation's advice.
+            SubmissionStatus::Rejected(error) => {
                 return Err(error.clone());
             }
             SubmissionStatus::Empty => {
@@ -188,6 +195,92 @@ fn not_accepted_recipients<T>(
         )
     });
     failed.chain(uncertain).collect()
+}
+
+/// The error for a submission no recipient acknowledged while at least one may
+/// have received it.
+///
+/// The outer leaf is the first uncertain recipient's own error. Its
+/// partial-commit record holds one target-local leg per recipient: every
+/// uncertain lane (`Submitted`, `Blocking`, `Uncertain`), every refused lane
+/// (`NotApplied`) and every address refused before the transaction
+/// (effectless). Target-local means a recipient's recovery is that
+/// recipient's disposition, not advice for the send: a `550 5.7.1` refusal
+/// of B must not headline `NoPermission` over A, which may hold the message,
+/// and a malformed final reply on A must not read as terminal. The plan is
+/// therefore `AfterObservation`, never terminal: observation must establish
+/// that the uncertain recipients did not receive the message, and even then
+/// each refused recipient keeps its own disposition. An enterprise user
+/// expects "may have been sent to A; B was refused", not "send failed".
+fn uncertain_submission_error<T>(
+    outcome: &bifrost_types::BatchOutcome<T, BatchItem<bifrost_types::Address>>,
+    locally_failed: Vec<RecipientNotAccepted>,
+) -> AccountError {
+    use bifrost_types::{
+        Application, ErrorScope, PartialCommitBuilder, PrimaryLeg, StepEffect, StepReplay,
+        StepTargets, TargetRef, TargetRole,
+    };
+    let target = |address: &bifrost_types::Address| {
+        StepTargets::complete(vec![TargetRef::new(
+            TargetRole::Subject,
+            ErrorScope::Recipient {
+                address: address.address.clone(),
+            },
+        )])
+    };
+    let mut uncertain = outcome.uncertain().iter();
+    let first = uncertain
+        .next()
+        .expect("AcceptanceUncertain has an uncertain lane");
+    let mut record = PartialCommitBuilder::new(PrimaryLeg::target_local(
+        Some(StepEffect::Submitted),
+        target(&first.item.input),
+        StepReplay::Blocking,
+        Application::Uncertain,
+    ));
+    for lane in uncertain {
+        record.target_local_outcome(
+            Some(StepEffect::Submitted),
+            target(&lane.item.input),
+            StepReplay::Blocking,
+            Application::Uncertain,
+            lane.error.clone(),
+        );
+    }
+    for lane in outcome.failed() {
+        record.target_local_outcome(
+            Some(StepEffect::Submitted),
+            target(&lane.item.input),
+            StepReplay::Blocking,
+            Application::NotApplied,
+            lane.error.clone(),
+        );
+    }
+    for failure in locally_failed {
+        record.target_local_outcome(
+            None,
+            target(&failure.address),
+            StepReplay::Repeatable,
+            Application::NotApplicable,
+            failure.error,
+        );
+    }
+    match first
+        .error
+        .clone()
+        .into_builder()
+        .partial_commit(record)
+        .try_build()
+    {
+        Ok(error) => error,
+        // A lane whose evidence contradicts its lane (a refused lane with
+        // in-flight evidence) is a transport bug; still report the
+        // uncertain recipient rather than panic on server-shaped input.
+        Err(invalid) => {
+            debug_assert!(false, "invalid SMTP submission record: {invalid}");
+            first.error.clone()
+        }
+    }
 }
 
 /// Build the SMTP `SendOptions` for a submission. When `hold` is

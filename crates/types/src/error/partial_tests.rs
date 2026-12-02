@@ -120,6 +120,120 @@ fn partial_commit_uncertain_blocking_leg_allows_send_after_observation() {
         ]
     );
 }
+fn in_flight_send() -> AccountError {
+    AccountErrorBuilder::new(PrimaryCause::Transport(TransportCause {
+        kind: TransportErrorKind::Network,
+        message: None,
+    }))
+    .operation(AccountOperation::Send)
+    .push_cause(Cause::Attempt(AttemptCause::new(
+        TransmissionState::InFlight,
+    )))
+    .try_build()
+    .unwrap()
+}
+fn permission_refusal() -> AccountError {
+    AccountErrorBuilder::new(PrimaryCause::Access(AccessCause::PermissionDenied {
+        resource: None,
+    }))
+    .operation(AccountOperation::Send)
+    .try_build()
+    .unwrap()
+}
+#[test]
+fn target_local_refusal_neither_heads_nor_blocks_an_uncertain_send() {
+    let refusal = permission_refusal();
+    assert!(matches!(
+        refusal.recovery(),
+        RecoveryClass::NoPermission { .. }
+    ));
+    let build = |target_local: bool| {
+        let leaf = in_flight_send();
+        let primary = if target_local {
+            PrimaryLeg::target_local(
+                Some(StepEffect::Submitted),
+                StepTargets::unknown(),
+                StepReplay::Blocking,
+                Application::Uncertain,
+            )
+        } else {
+            PrimaryLeg::new(
+                StepEffect::Submitted,
+                StepTargets::unknown(),
+                StepReplay::Blocking,
+                Application::Uncertain,
+            )
+        };
+        let mut record = PartialCommitBuilder::new(primary);
+        if target_local {
+            record.target_local_outcome(
+                Some(StepEffect::Submitted),
+                StepTargets::unknown(),
+                StepReplay::Blocking,
+                Application::NotApplied,
+                refusal.clone(),
+            );
+        } else {
+            record.failed_sibling(
+                Some(StepEffect::Submitted),
+                StepTargets::unknown(),
+                StepReplay::Blocking,
+                Application::NotApplied,
+                refusal.clone(),
+            );
+        }
+        leaf.into_builder()
+            .partial_commit(record)
+            .try_build()
+            .unwrap()
+    };
+    // Operation-wide, the sibling's permission refusal heads the error and
+    // hides the uncertain submission.
+    let wide = build(false);
+    assert!(matches!(
+        wide.recovery(),
+        RecoveryClass::NoPermission { .. }
+    ));
+    let local = build(true);
+    assert_eq!(
+        local.partial_commit().unwrap().plan().replay,
+        ReplaySafety::AfterObservation
+    );
+    assert_eq!(
+        actions(&local),
+        [
+            ReconcileAction::CheckTarget,
+            ReconcileAction::DedupeByClientId
+        ]
+    );
+    assert!(local.partial_commit().unwrap().steps()[0].target_local());
+}
+#[test]
+fn target_local_record_without_a_gate_is_refused() {
+    // Only refusals: no gate would leave the no-gate fallback to advise a
+    // whole-operation retry from per-target evidence.
+    let mut record = PartialCommitBuilder::new(PrimaryLeg::target_local(
+        Some(StepEffect::Submitted),
+        StepTargets::unknown(),
+        StepReplay::Blocking,
+        Application::NotApplied,
+    ));
+    record.target_local_outcome(
+        Some(StepEffect::Submitted),
+        StepTargets::unknown(),
+        StepReplay::Blocking,
+        Application::NotApplied,
+        permission_refusal(),
+    );
+    assert_eq!(
+        permission_refusal()
+            .into_builder()
+            .partial_commit(record)
+            .try_build()
+            .unwrap_err(),
+        AccountErrorBuildError::PartialCommitTargetLocalUngated
+    );
+}
 #[test]
 fn partial_commit_survives_into_builder_and_refuses_a_second_record() {
     let error = attach(throttle(), StepReplay::Blocking, StepEffect::Moved);

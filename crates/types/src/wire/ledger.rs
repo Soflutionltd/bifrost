@@ -16,10 +16,13 @@ use crate::{
 
 /// Latest ledger version that introduced a shared vocabulary tag.
 /// Advance beyond the current sync ledger version when adding new tags.
-pub const VOCABULARY_VERSION: u32 = 16;
+pub const VOCABULARY_VERSION: u32 = 17;
 
 /// First ledger version that knows `Protocol::ManageSieve` (tag 13).
 pub const MANAGE_SIEVE_PROTOCOL_VERSION: u32 = 16;
+
+/// First ledger version that knows `ErrorScope::Recipient` (tag 16).
+pub const RECIPIENT_SCOPE_VERSION: u32 = 17;
 
 /// Append a coverage domain, including its scope and snapshot identity.
 pub fn encode_domain(out: &mut Vec<u8>, domain: &CoverageDomain) {
@@ -460,6 +463,10 @@ pub fn encode_error_scope(out: &mut Vec<u8>, scope: &ErrorScope) {
             out.push(9);
             write_string(out, &id.0);
         }
+        ErrorScope::Recipient { address } => {
+            out.push(16);
+            write_string(out, address);
+        }
     }
 }
 
@@ -503,6 +510,9 @@ pub fn decode_error_scope(reader: &mut Reader<'_>) -> Result<ErrorScope, Error> 
         },
         15 if reader.version >= 13 => ErrorScope::Owner {
             id: crate::PrincipalId(reader.string()?),
+        },
+        16 if reader.version >= RECIPIENT_SCOPE_VERSION => ErrorScope::Recipient {
+            address: reader.string()?,
         },
         other => return Err(unknown_tag("error scope", other)),
     })

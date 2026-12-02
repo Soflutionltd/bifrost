@@ -123,6 +123,9 @@ pub struct PrimaryLeg {
     pub targets: StepTargets,
     pub replay: StepReplay,
     pub application: Application,
+    /// The leg's error speaks for its own targets only. See
+    /// [`PrimaryLeg::target_local`].
+    pub target_local: bool,
 }
 impl PrimaryLeg {
     pub fn new(
@@ -136,6 +139,28 @@ impl PrimaryLeg {
             targets,
             replay,
             application,
+            target_local: false,
+        }
+    }
+    /// A primary leg whose recovery is a disposition of its own targets, not
+    /// advice for the operation: one recipient of a multi-recipient SMTP
+    /// submission. Its recovery class feeds no directive, prerequisite,
+    /// barrier or reconcile action into the plan; the leg contributes only
+    /// its application (an uncertain effect still gates replay). A caller
+    /// reads each target-local leg's own error to decide per target. A
+    /// record holding any target-local leg must keep an unresolved gate.
+    pub fn target_local(
+        effect: Option<StepEffect>,
+        targets: StepTargets,
+        replay: StepReplay,
+        application: Application,
+    ) -> Self {
+        Self {
+            effect,
+            targets,
+            replay,
+            application,
+            target_local: true,
         }
     }
     pub fn effectless(targets: StepTargets) -> Self {
@@ -144,6 +169,7 @@ impl PrimaryLeg {
             targets,
             replay: StepReplay::Repeatable,
             application: Application::NotApplicable,
+            target_local: false,
         }
     }
 }
@@ -155,8 +181,14 @@ pub struct Step {
     targets: StepTargets,
     replay: StepReplay,
     outcome: StepOutcome,
+    target_local: bool,
 }
 impl Step {
+    /// Whether this failed leg's error speaks for its own targets only; see
+    /// [`PrimaryLeg::target_local`].
+    pub fn target_local(&self) -> bool {
+        self.target_local
+    }
     pub fn id(&self) -> StepId {
         self.id
     }
@@ -335,7 +367,22 @@ impl PartialCommitBuilder {
             targets,
             replay,
             outcome: StepOutcome::Committed,
+            target_local: false,
         });
+        id
+    }
+    /// A failed leg whose recovery is a disposition of its own targets; see
+    /// [`PrimaryLeg::target_local`].
+    pub fn target_local_outcome(
+        &mut self,
+        effect: Option<StepEffect>,
+        targets: StepTargets,
+        replay: StepReplay,
+        application: Application,
+        error: AccountError,
+    ) -> StepId {
+        let id = self.failed_sibling(effect, targets, replay, application, error);
+        self.steps.last_mut().expect("just pushed").target_local = true;
         id
     }
     pub fn failed_sibling(
@@ -353,6 +400,7 @@ impl PartialCommitBuilder {
             targets,
             replay,
             outcome: StepOutcome::Failed { application, error },
+            target_local: false,
         });
         id
     }
@@ -469,6 +517,11 @@ impl PartialCommitBuilder {
             },
         };
         record.derive_plan(recovery);
+        let has_target_local =
+            record.primary.target_local || record.steps.iter().any(|s| s.target_local);
+        if has_target_local && record.plan.gating.is_empty() {
+            return Err(E::PartialCommitTargetLocalUngated);
+        }
         let projected = record.project(recovery, kind);
         Ok((record, projected))
     }
@@ -529,14 +582,26 @@ impl PartialCommit {
             self.primary.replay,
             self.primary.application,
             primary_recovery,
+            self.primary.target_local,
         )];
         for s in &self.steps {
             if let StepOutcome::Failed { application, error } = &s.outcome {
-                legs.push((s.id, s.effect, s.replay, *application, error.recovery()));
+                legs.push((
+                    s.id,
+                    s.effect,
+                    s.replay,
+                    *application,
+                    error.recovery(),
+                    s.target_local,
+                ));
             }
         }
-        for (id, effect, replay, app, r) in legs {
+        for (id, effect, replay, app, r, target_local) in legs {
+            // A target-local leg's recovery is its target's disposition (one
+            // SMTP recipient refused for policy), not advice for the
+            // operation. Only its application below reaches the plan.
             match r {
+                _ if target_local => {}
                 RecoveryClass::Engine(d) => {
                     if let Some(entry) = p.directives.iter_mut().find(|entry| entry.directive == *d)
                     {
@@ -663,7 +728,10 @@ impl PartialCommit {
         {
             return RecoveryClass::Engine(d.directive.clone());
         }
+        // A target-local leg's advice speaks for its target, so neither its
+        // timing nor its reconcile reason heads the operation.
         let (retry_hint, throttle_scope) = match leaf {
+            _ if self.primary.target_local => (None, None),
             RecoveryClass::Retry(a) => (a.retry_hint, a.throttle_scope),
             RecoveryClass::Reconcile(a) => (a.retry_hint, a.throttle_scope),
             _ => (None, None),
@@ -676,10 +744,12 @@ impl PartialCommit {
                     .iter()
                     .find_map(|id| {
                         let r = if *id == StepId(0) {
-                            Some(leaf)
+                            (!self.primary.target_local).then_some(leaf)
                         } else {
                             self.step(*id).and_then(|s| match &s.outcome {
-                                StepOutcome::Failed { error, .. } => Some(error.recovery()),
+                                StepOutcome::Failed { error, .. } if !s.target_local => {
+                                    Some(error.recovery())
+                                }
                                 _ => None,
                             })
                         };
@@ -766,6 +836,8 @@ pub struct StepExport<'a> {
     /// exists. `NotApplicable` is reserved for effectless failed legs.
     pub application: Option<Application>,
     pub outcome: &'static str,
+    /// The leg's error speaks for its own targets only.
+    pub target_local: bool,
 }
 #[non_exhaustive]
 #[derive(Clone, Debug, Serialize)]
@@ -826,6 +898,7 @@ impl PartialCommit {
                 replay: self.primary.replay,
                 application: Some(self.primary.application),
                 outcome: "failed",
+                target_local: self.primary.target_local,
             },
             steps: self
                 .steps
@@ -843,6 +916,7 @@ impl PartialCommit {
                         StepOutcome::Committed => "committed",
                         StepOutcome::Failed { .. } => "failed",
                     },
+                    target_local: s.target_local,
                 })
                 .collect(),
             compensations: self

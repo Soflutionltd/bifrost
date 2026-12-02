@@ -621,28 +621,114 @@ mod tests {
         assert_eq!(not_accepted[0].outcome, RecipientOutcome::Failed);
     }
 
+    /// The recipient address each leg of a submission record targets.
+    fn leg_recipient(targets: &bifrost_types::StepTargets) -> &str {
+        match &targets.refs[..] {
+            [
+                bifrost_types::TargetRef {
+                    scope: bifrost_types::ErrorScope::Recipient { address },
+                    ..
+                },
+            ] => address,
+            other => panic!("expected one recipient target, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
-    async fn with_no_acceptance_an_uncertain_recipient_outranks_a_refused_one() {
-        // B refused at RCPT, A accepted, the body sent and the peer gone
-        // before the final reply: A may have the message, so the returned
-        // error must say so rather than speak with B's refusal.
-        let (submission, envelope) = two_recipient_submission(|script| {
+    async fn with_no_acceptance_every_recipient_outcome_rides_the_uncertain_error() {
+        use bifrost_types::{
+            AccountOperation, Application, RecoveryClass, ReplaySafety, StepOutcome,
+        };
+        // B refused at RCPT for policy, A accepted, the body sent and the
+        // peer gone before the final reply, and C refused locally before the
+        // transaction. A may have the message: the error must say so, never
+        // speak with B's permission refusal, and still name B and C.
+        let (submission, mut envelope) = two_recipient_submission(|script| {
             script
                 .expect("RCPT TO:<a@example.com>\r\n", "250 recipient\r\n")
-                .expect("RCPT TO:<b@example.com>\r\n", "450 try later\r\n")
+                .expect("RCPT TO:<b@example.com>\r\n", "550 5.7.1 not permitted\r\n")
                 .expect("DATA\r\n", "354 send\r\n")
                 .expect("Subject: test\r\n\r\nbody\r\n", "")
                 .expect(".\r\n", "")
         });
+        envelope
+            .recipients
+            .push(bifrost_types::Address::bare("c@b.example> NOTIFY=SUCCESS"));
         let err = submission
             .send_rfc5322(&envelope, b"Subject: test\r\n\r\nbody\r\n", None)
             .await
             .expect_err("no recipient acknowledged acceptance");
-        assert_eq!(
-            bifrost_types::error::Application::from_leaf(&err),
-            bifrost_types::error::Application::Uncertain,
-            "{err}"
+        for operation in [
+            None,
+            Some(AccountOperation::Send),
+            Some(AccountOperation::DraftSend),
+        ] {
+            let err = match operation {
+                Some(op) => crate::account::error::restamp(err.clone(), op),
+                None => err.clone(),
+            };
+            assert!(
+                matches!(err.recovery(), RecoveryClass::Reconcile(_)),
+                "{operation:?}: {:?}",
+                err.recovery()
+            );
+            let record = err.partial_commit().expect("recipient record");
+            assert_eq!(record.plan().replay, ReplaySafety::AfterObservation);
+            assert_eq!(record.primary().application, Application::Uncertain);
+            assert_eq!(leg_recipient(&record.primary().targets), "a@example.com");
+            let steps = record.steps();
+            assert_eq!(steps.len(), 2, "{steps:?}");
+            assert_eq!(leg_recipient(steps[0].targets()), "b@example.com");
+            match steps[0].outcome() {
+                StepOutcome::Failed { application, error } => {
+                    assert_eq!(*application, Application::NotApplied);
+                    assert!(
+                        matches!(error.recovery(), RecoveryClass::NoPermission { .. }),
+                        "B keeps its own disposition: {:?}",
+                        error.recovery()
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(
+                leg_recipient(steps[1].targets()),
+                envelope.recipients[2].address
+            );
+            assert!(matches!(
+                steps[1].outcome(),
+                StepOutcome::Failed {
+                    application: Application::NotApplicable,
+                    ..
+                }
+            ));
+            assert!(steps.iter().all(bifrost_types::Step::target_local));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_final_reply_with_no_acceptance_is_never_terminal_advice() {
+        use bifrost_types::{Application, RecoveryClass, ReplaySafety};
+        let (submission, mut envelope) = two_recipient_submission(|script| {
+            script
+                .expect("RCPT TO:<a@example.com>\r\n", "250 recipient\r\n")
+                .expect("DATA\r\n", "354 send\r\n")
+                .expect("Subject: test\r\n\r\nbody\r\n", "")
+                .expect(".\r\n", "garbage\r\n")
+        });
+        envelope.recipients.truncate(1);
+        let err = submission
+            .send_rfc5322(&envelope, b"Subject: test\r\n\r\nbody\r\n", None)
+            .await
+            .expect_err("no recipient acknowledged acceptance");
+        assert!(
+            matches!(err.recovery(), RecoveryClass::Reconcile(_)),
+            "{:?} / leg {:?}",
+            err.recovery(),
+            err.leg_recovery()
         );
+        let record = err.partial_commit().expect("recipient record");
+        assert_eq!(record.primary().application, Application::Uncertain);
+        assert_eq!(record.plan().replay, ReplaySafety::AfterObservation);
     }
 
     #[tokio::test]

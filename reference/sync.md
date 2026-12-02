@@ -4184,7 +4184,9 @@ unknown. Versions 3 through 14 still decode with unknown reasons and preserve
 their existing migration checks; that window was 3 through 15.
 Version 16 appends protocol tag 13, `Protocol::ManageSieve`
 (`wire::ledger::MANAGE_SIEVE_PROTOCOL_VERSION`); older versions reject it, and
-the current readable window is 3 through 16. Unknown tags, duplicate reason records, missing referenced records and reasons
+that window was 3 through 16. Version 17 appends error scope tag 16,
+`ErrorScope::Recipient` (`wire::ledger::RECIPIENT_SCOPE_VERSION`); older
+versions reject it, and the current readable window is 3 through 17. Unknown tags, duplicate reason records, missing referenced records and reasons
 attached to non-Unsupported kinds are rejected. Live telemetry and every support
 export tier also carry the optional structured reason.
 

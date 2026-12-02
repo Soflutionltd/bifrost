@@ -61,6 +61,10 @@ pub enum AccountErrorBuildError {
     PartialCommitCompensation { compensation: StepId },
     /// A sibling or compensation already carries an operation-level record.
     PartialCommitNested { step: StepId },
+    /// A record with target-local legs has no unresolved observation gate.
+    /// Without one, the planner's no-gate fallback would advise replaying the
+    /// whole operation from evidence that only speaks for single targets.
+    PartialCommitTargetLocalUngated,
     /// The chain was empty. Every `AccountError` must carry at least
     /// one `Cause` (the primary). Unreachable through the current
     /// builder - `new` demands a primary and `try_build` always pushes
@@ -87,7 +91,10 @@ impl fmt::Display for AccountErrorBuildError {
             | Self::PartialCommitEmpty
             | Self::PartialCommitApplication { .. }
             | Self::PartialCommitCompensation { .. }
-            | Self::PartialCommitNested { .. } => write!(f, "invalid partial commitment: {self:?}"),
+            | Self::PartialCommitNested { .. }
+            | Self::PartialCommitTargetLocalUngated => {
+                write!(f, "invalid partial commitment: {self:?}")
+            }
             Self::ThrottleNotApplicable { kind } => {
                 write!(f, "throttle refinement is not applicable to {kind:?}")
             }

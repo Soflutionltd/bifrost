@@ -1533,11 +1533,22 @@ message would duplicate delivery. With none acknowledged,
 `AcceptanceUncertain(&AccountError)` preserves the first uncertain error,
 `Rejected(&AccountError)` preserves the first failed error only when there is no
 uncertainty, and `Empty` identifies a batch without outcomes. The helper leaves
-the `Result` projection to its caller. The account submission facade returns
-`Err` with a clone of the first uncertain error when no recipient acknowledged
-acceptance, preserving uncertainty so the caller can reconcile before retrying.
-It does not return an uncertain receipt in that case. Other direct batch callers
-retain their own UI and retry policy.
+the `Result` projection to its caller. When no recipient acknowledged acceptance
+and one is uncertain, the account submission facade returns `Err` whose leaf is
+the first uncertain recipient's error and whose partial-commit record holds one
+target-local leg per recipient, each targeting `ErrorScope::Recipient`: every
+uncertain lane (`Submitted`, `Blocking`, `Uncertain`), every refused lane
+(`NotApplied`) and every address refused locally before the transaction
+(effectless). The headline recovery is therefore `Reconcile` with an
+`AfterObservation` plan, never a refused recipient's permission or auth
+advice and never terminal for a malformed final reply; each recipient keeps
+its own error on its leg. It does not return an uncertain receipt: a send of
+unknown acceptance is `Err` on every provider, because an enterprise user must
+reconcile before retrying and a "maybe sent" success would read as sent. With
+every recipient refused, the facade returns the first refusal unchanged: no
+effect is in doubt, and no record shape summarises mixed refusals without
+letting recipient order choose the operation's advice. Other direct batch
+callers retain their own UI and retry policy.
 
 The direct APIs retain their distinct contracts. Direct SMTP's single
 `Response` cannot retain recipient refusals alongside partial delivery, so it
@@ -1571,7 +1582,9 @@ selects submission ports and TLS; its public `transport` builder retains every
 SMTP option, including credentials, pool, timeout, meter, shared bandwidth budget
 and scripted connector. `SubmissionCredentials` preserves rotating token sources.
 `submit` returns `SubmissionReceipt::recipients_not_accepted` after any recipient
-commits; when none commits, uncertainty takes precedence over rejection. This
+commits; when none commits, uncertainty takes precedence over rejection, and an
+error for an uncertain recipient carries every recipient's outcome (see
+`submission_status` above). This
 prevents an enterprise send queue from duplicating mail to accepted recipients.
 IMAP keeps credential inheritance, default From and Sent-folder policy.
 

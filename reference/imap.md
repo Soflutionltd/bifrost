@@ -1313,7 +1313,13 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   returned only when no recipient acknowledged acceptance; then an uncertain
   recipient's error (InFlight evidence) outranks a failed one's, because a
   refusal's recovery could advise resending the whole call and duplicate the
-  recipient that may have the message.
+  recipient that may have the message. That error carries a partial-commit
+  record with one target-local leg per recipient (`ErrorScope::Recipient`),
+  refusals included, and projects `Reconcile` / `AfterObservation` (see
+  `reference/smtp.md`, `submission_status`); restamping to `Send` or
+  `DraftSend` preserves it. The Sent APPEND and, for `draft_send`, the draft
+  discard are skipped on that `Err`: the message may not have gone, and
+  discarding the draft would destroy the user's only copy to resend from.
 - Scheduled send is one-shot SMTP FUTURERELEASE: `SendRequest::scheduled`
   threads `hold: Option<SystemTime>` into `send_rfc5322` ->
   `SendOptions::hold_until(rfc3339(t))` (absolute-time, never races `now()`).

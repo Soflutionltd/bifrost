@@ -50,6 +50,11 @@ pub enum ErrorScope {
     DirectoryGateway {
         url: String,
     },
+    /// One envelope recipient of a submission, by mailbox address as the
+    /// caller supplied it. Names a delivery target, not an account object.
+    Recipient {
+        address: String,
+    },
 }
 
 impl ErrorScope {
@@ -76,7 +81,8 @@ impl ErrorScope {
             | Self::Account
             | Self::Namespace { .. }
             | Self::Cursor(_)
-            | Self::DirectoryGateway { .. } => None,
+            | Self::DirectoryGateway { .. }
+            | Self::Recipient { .. } => None,
         }
     }
 
@@ -101,7 +107,8 @@ impl ErrorScope {
             | Self::Cursor(_)
             | Self::CalendarCollection
             | Self::ContactCollection
-            | Self::DirectoryGateway { .. } => None,
+            | Self::DirectoryGateway { .. }
+            | Self::Recipient { .. } => None,
         }
     }
 }
@@ -163,6 +170,9 @@ fn scope_fields(scope: &ErrorScope) -> ScopeFields<'_> {
         ErrorScope::ContactCollection => fields.push("kind", "contact_collection"),
         ErrorScope::DirectoryGateway { url } => {
             fields.push("kind", "directory_gateway").push("url", url)
+        }
+        ErrorScope::Recipient { address } => {
+            fields.push("kind", "recipient").push("address", address)
         }
     }
 }
@@ -789,6 +799,13 @@ mod tests {
                 None,
                 None,
             ),
+            (
+                ErrorScope::Recipient {
+                    address: "a@example.test".into(),
+                },
+                None,
+                None,
+            ),
         ];
         for (scope, resource, id) in cases {
             assert_eq!(scope.resource(), resource, "{scope:?}");
@@ -827,6 +844,12 @@ mod tests {
                     ("kind", "directory_gateway"),
                     ("url", "https://dav.example.test/gal/"),
                 ],
+            ),
+            (
+                ErrorScope::Recipient {
+                    address: "a@example.test".into(),
+                },
+                vec![("kind", "recipient"), ("address", "a@example.test")],
             ),
             (
                 ErrorScope::CalendarCollection,
