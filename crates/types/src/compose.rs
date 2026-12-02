@@ -304,9 +304,73 @@ pub struct SendRequest {
     /// recipient honors the request is out of the sender's control on every
     /// provider.
     pub request_read_receipt: bool,
+    /// The message's origination date (RFC 5322 section 3.6.1): the instant
+    /// the user committed the send. `None` stamps the moment of submission.
+    ///
+    /// An offline outbox captures this when the user presses Send, persists
+    /// it across the delay and every retry, and passes it here, so a message
+    /// that leaves hours later still carries the time it was sent from the
+    /// user's point of view - what Outlook does for a message queued
+    /// offline. It is independent of `scheduled`: a delayed send keeps the
+    /// commit time as its `Date`, and the delivery time is the schedule's.
+    ///
+    /// Written into the `Date` header where
+    /// `capabilities().pim_methods.origination_date` is `true` (IMAP and
+    /// Gmail through the shared renderer, JMAP as `Email.sentAt`). Graph's
+    /// structured send has no writable date: Exchange stamps the submit
+    /// time, the field is ignored there, and the flag is `false`. A send is
+    /// never refused over it, since the message goes out either way.
+    ///
+    /// Rendered in UTC, floored to whole seconds. An instant whose UTC year
+    /// lies outside `1900..=9999`, or that the date library cannot
+    /// represent, is refused `Request(InvalidArgument)` naming
+    /// `origination_date` before any provider I/O; see
+    /// [`SendRequest::resolve_origination_date`].
+    pub origination_date: Option<std::time::SystemTime>,
 }
 
 impl SendRequest {
+    /// The `Date` instant a send path that honors
+    /// [`SendRequest::origination_date`] writes: the requested instant
+    /// floored to its UTC second, or the current second when `None`.
+    ///
+    /// Run before any side effect, so a bad instant leaves nothing behind.
+    ///
+    /// # Errors
+    ///
+    /// `Request(InvalidArgument)` with `field: Some("origination_date")`
+    /// when the instant is not representable or its UTC year lies outside
+    /// the RFC 5322 range `1900..=9999`.
+    pub fn resolve_origination_date(
+        &self,
+        protocol: crate::Protocol,
+    ) -> Result<jiff::Timestamp, crate::AccountError> {
+        let Some(at) = self.origination_date else {
+            return Ok(floor_to_second(jiff::Timestamp::now()));
+        };
+        let reject = || {
+            crate::AccountErrorBuilder::new(crate::PrimaryCause::Request(
+                crate::RequestCause::InvalidArgument {
+                    field: Some("origination_date"),
+                    message: Some(crate::DiagnosticText::user_safe(
+                        "origination date must fall in the years 1900 to 9999",
+                    )),
+                },
+            ))
+            .operation(crate::AccountOperation::Send)
+            .protocol(protocol)
+            .try_build()
+            .expect("valid origination-date rejection")
+        };
+        let at = jiff::Timestamp::try_from(at).map_err(|_| reject())?;
+        let at = floor_to_second(at);
+        let year = at.to_zoned_datetime(jiff::tz::TimeZone::UTC).year();
+        if !(1900..=9999).contains(&year) {
+            return Err(reject());
+        }
+        Ok(at)
+    }
+
     /// Reject a send with no To, Cc or Bcc recipients before provider I/O,
     /// retaining the calling protocol on the local refusal.
     pub fn validate_recipients(
@@ -315,6 +379,16 @@ impl SendRequest {
     ) -> Result<(), crate::AccountError> {
         validate_send_recipients(&self.to, &self.cc, &self.bcc, protocol)
     }
+}
+
+/// Floor to the containing whole second. `as_second` truncates toward the
+/// epoch, which would move a pre-epoch instant forward a second.
+fn floor_to_second(at: jiff::Timestamp) -> jiff::Timestamp {
+    let mut seconds = at.as_second();
+    if at.subsec_nanosecond() < 0 {
+        seconds -= 1;
+    }
+    jiff::Timestamp::from_second(seconds).expect("a floored in-range second stays in range")
 }
 
 /// Validate resolved recipient lists. Draft patches must first be applied to

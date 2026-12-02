@@ -3725,6 +3725,67 @@ async fn scheduled_send_uses_the_selected_identity_when_from_is_absent() {
 }
 
 #[tokio::test]
+async fn send_writes_the_origination_date_as_sent_at_and_leaves_it_to_the_server_otherwise() {
+    for (origination, expected) in [
+        (
+            Some(
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::from_secs(1_000_000_000)
+                    + std::time::Duration::from_millis(750),
+            ),
+            Some("2001-09-09T01:46:40Z"),
+        ),
+        (None, None),
+    ] {
+        let transport = SendTransport::new(false, false, false, false);
+        let mut request = basic_send_request();
+        request.origination_date = origination;
+        send_message(
+            (crate::sync::registry::Slot::from_test(
+                send_account(transport.clone()),
+                send_state_map(),
+            ))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+            3600,
+            None,
+            request,
+        )
+        .await
+        .expect("send");
+        let emails = transport.calls("Email/set");
+        let email_create = emails[0]["create"]
+            .as_object()
+            .and_then(|creates| creates.values().next())
+            .expect("Email/create entry");
+        assert_eq!(email_create["sentAt"].as_str(), expected);
+    }
+}
+
+#[tokio::test]
+async fn send_refuses_an_out_of_range_origination_date_before_any_wire_contact() {
+    let transport = SendTransport::new(false, false, false, false);
+    let mut request = basic_send_request();
+    request.origination_date =
+        Some(std::time::UNIX_EPOCH - std::time::Duration::from_secs(3_000_000_000));
+    let error = send_message(
+        (crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map()))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        3600,
+        None,
+        request,
+    )
+    .await
+    .expect_err("an 1874 origination date is out of RFC 5322 range");
+    assert!(matches!(
+        error.kind(),
+        bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+    ));
+    assert!(transport.method_sequence().is_empty());
+}
+
+#[tokio::test]
 async fn scheduled_send_does_not_guess_an_identity_when_none_is_selected() {
     let transport = SendTransport::new(false, false, false, false);
     let mut request = basic_send_request();

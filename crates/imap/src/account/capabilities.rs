@@ -133,6 +133,8 @@ pub(crate) fn build_capabilities_for_registry(
             // authorization. A `send_as` request is rejected at the
             // boundary.
             send_as: false,
+            // The shared renderer writes it as the `Date` header.
+            origination_date: true,
             search: has_thread_references,
             search_messages: true,
             containers_list: true,

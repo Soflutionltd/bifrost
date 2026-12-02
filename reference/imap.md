@@ -1337,7 +1337,10 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   `multipart/mixed` wrapper for inline attachments, RFC 2047 display names, a
   controlled-domain `Message-ID` (sender domain, never `hostname::get()`), and a
   UTC `Date:` (`+0000`, whole seconds) as the first header. `send_message` stamps
-  one instant into both the SMTP body and the Sent copy; a saved draft carries
+  one instant into both the SMTP body and the Sent copy: the caller's
+  `SendRequest::origination_date` (the moment the user pressed Send, so an
+  offline outbox's message keeps it, as Outlook does) or the submission
+  second; a saved draft carries
   its save time as a provisional `Date`.
 - Draft submission reads its header block through `HeaderMap::parse`, with
   shared address-list parsing (quoted-pairs and RFC 2047 display names) and

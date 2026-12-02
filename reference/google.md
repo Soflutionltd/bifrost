@@ -609,7 +609,9 @@ base64url message through Gmail. `MailDocument` keeps Gmail
 orchestration (draft-patch apply, hydration) and emits `Bcc:` so Gmail
 learns blind recipients:
 
-- `Date:` is stamped (UTC) on `send_message` only. Draft MIME carries no
+- `Date:` is stamped (UTC) on `send_message` only, with
+  `SendRequest::origination_date` when given (resolved before any request)
+  or the send second. Draft MIME carries no
   `Date`, so `draft_send` hands Gmail exactly what it received before
   bifrost emitted one; whether Gmail refreshes a supplied `Date` at
   drafts.send is unverified, and a save-time stamp could go out stale.

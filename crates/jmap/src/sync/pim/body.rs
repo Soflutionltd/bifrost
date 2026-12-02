@@ -25,6 +25,16 @@ pub(super) async fn build_email_create_from_send(
         .request_read_receipt
         .then(|| request.from.clone())
         .flatten();
+    // The caller's origination date becomes `Email.sentAt`, which the
+    // server writes as the `Date` header (RFC 8621 section 4.1.3). Resolved
+    // before the body build uploads attachments, so an out-of-range instant
+    // leaves nothing behind. `None` leaves `sentAt` to the server, which
+    // stamps the creation time, as before.
+    let sent_at = request
+        .origination_date
+        .is_some()
+        .then(|| request.resolve_origination_date(bifrost_types::Protocol::Jmap))
+        .transpose()?;
     let mut patch = bifrost_types::DraftPatch::default();
     patch.identity = request.identity;
     patch.from = Some(request.from);
@@ -41,6 +51,9 @@ pub(super) async fn build_email_create_from_send(
     patch.references = Some(request.references);
     let mut create =
         build_email_create_from_draft(mail, patch, mailbox, AccountOperation::Send).await?;
+    if let Some(sent_at) = sent_at {
+        create.sent_at(sent_at);
+    }
     if let Some(addr) = read_receipt_to {
         create.header(
             crate::email::Header {

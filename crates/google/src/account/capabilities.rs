@@ -81,6 +81,7 @@ pub(crate) fn gmail_capabilities() -> AccountCapabilities {
             draft_send: true,
             scheduled_send: false,
             send_as: false,
+            origination_date: true,
             search: true,
             search_messages: true,
             containers_list: true,

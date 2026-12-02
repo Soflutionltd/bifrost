@@ -92,6 +92,11 @@ pub(crate) fn build_capabilities(
             // /users/{id} draft-create-and-send and stamps from/sender,
             // so the feature exists exactly when such a mailbox is held.
             send_as: has_shared_mailboxes,
+            // The structured draft-create-and-send path has no writable
+            // date: Exchange stamps the submit time, so a requested
+            // origination date is ignored rather than refused - the user's
+            // message still goes out.
+            origination_date: false,
             search: true,
             search_messages: true,
             containers_list: true,

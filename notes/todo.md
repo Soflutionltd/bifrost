@@ -410,14 +410,24 @@ face.
 
 ### New capability
 
-- **Caller-supplied composition `Date` on `SendRequest`.** The shared
-  renderer stamps `Date:` with the submission instant. An offline outbox that
-  submits later would want the moment the user pressed Send instead; a
-  `SendRequest` field (defaulting to now) would carry it. Surfaced by the
-  codex spar on bz#1; not built because it is a new consumer-facing knob.
-  **Recommendation (yardstick, not a ruling):** build it, optional, defaulting
-  to now. Outlook stamps a message queued offline with when the user pressed
-  Send.
+- **`draft_send` carries no origination date.** `send_message` now honors
+  `SendRequest::origination_date`, but an outbox that queues a `DraftHandle`
+  has no door for it: IMAP `draft_send` restamps `Date` with the replay time
+  (and keeps a DKIM-signed draft's `Date` verbatim), JMAP submits the stored
+  Email whose immutable `sentAt` was fixed at draft creation (honoring it
+  would mean creating a replacement Email), and Gmail sends the stored draft
+  as-is. Decide whether `draft_send` gains a per-call origination instant.
+  **Recommendation (yardstick, not a ruling):** build it alongside the
+  per-call `save_to_sent`; Outlook keeps the press-Send time whichever way the
+  message was queued.
+- **Gmail Sent view may show the server's clock, not the `Date`.** Gmail
+  hydration maps `Message::date` from `internalDate`
+  (`crates/google/src/account/pim/hydrate.rs`), while IMAP reads the `Date`
+  header and JMAP prefers `sentAt`. A Gmail send stamped with an earlier
+  `origination_date` therefore carries it on the wire but may list at the
+  submission time in the user's own Sent folder. Needs a live check of what
+  `internalDate` holds for a `messages.send` with a supplied `Date`, then a
+  decision on which clock `Message::date` means across providers.
 - **Gmail `draft_send` and `Date`.** Google drafts are rendered without a
   `Date` and handed to drafts.send as stored. If a live probe shows Gmail
   keeps a missing `Date` missing in the sent copy, `draft_send` could fetch

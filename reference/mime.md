@@ -87,7 +87,9 @@ composed messages and raw IMAP submissions missing a structural Message-ID.
 
 `send_request_to_rfc5322` (send) and `render_rfc5322` over a borrowed
 `ComposedMessage` (drafts, Google's `MailDocument`) emit a UTC `Date` first
-header, RFC 2047 display names and Subject, text/html/`multipart/alternative`
+header (on a send, `SendRequest::origination_date` resolved through
+`SendRequest::resolve_origination_date`: floored to the UTC second, years
+`1900..=9999`, else the current second), RFC 2047 display names and Subject, text/html/`multipart/alternative`
 bodies with a `multipart/mixed` wrapper for inline attachments, and a
 sender-domain `Message-ID` (never a machine hostname). Text parts are
 canonicalized to CRLF line endings and a nonempty text ends in CRLF, both

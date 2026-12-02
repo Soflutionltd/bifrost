@@ -101,9 +101,10 @@ pub(crate) async fn send_raw_message(
     raw: bytes::Bytes,
     _save_to_sent: Option<bool>,
 ) -> Result<SubmissionRef, AccountError> {
-    // Graph has no raw-MIME sendMail. It imports raw MIME by POSTing the
-    // base64 of the octets to `/messages` with `Content-Type: text/plain`,
-    // which creates a draft; we then send that draft. Graph always files
+    // Graph also accepts base64 MIME directly on `sendMail`; this path
+    // instead imports it by POSTing the base64 of the octets to `/messages`
+    // with `Content-Type: text/plain`, which creates a draft, then sends
+    // that draft, so the created message has an id to report. Graph always files
     // the sent copy in Sent, so `save_to_sent` has no Graph-side toggle.
     let client = account.mailboxes.primary();
     let base64_mime = base64::engine::general_purpose::STANDARD.encode(&raw);

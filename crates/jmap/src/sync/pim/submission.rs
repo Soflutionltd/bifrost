@@ -408,6 +408,9 @@ pub(crate) fn send_message(
             }
         };
         request.validate_recipients(bifrost_types::Protocol::Jmap)?;
+        // Refuse an out-of-range origination date before any wire contact;
+        // the body build resolves the same instant into `sentAt`.
+        request.resolve_origination_date(bifrost_types::Protocol::Jmap)?;
         let personal_identity = request.identity.clone();
         let identity = if let Some(foreign) = foreign.as_ref() {
             let selected = foreign_sending_identity(&mail, request.identity.as_ref()).await?;

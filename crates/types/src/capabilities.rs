@@ -391,6 +391,14 @@ pub struct PimMethodSupport {
     /// Independent of `send_message`, which covers only the ordinary path:
     /// this flag can be `true` while that one is `false`.
     pub send_as: bool => [],
+    /// `send_message` writes `SendRequest::origination_date` into the
+    /// message's `Date` header (IMAP and Gmail through the shared renderer,
+    /// JMAP as `Email.sentAt`). `false` -> the field is ignored and the
+    /// server stamps the submit time (Graph's structured send has no
+    /// writable date); the send is never refused over it. Describes how the
+    /// send path treats the field, so it holds whether or not a submission
+    /// route is configured.
+    pub origination_date: bool => [],
     // Search primitives.
     pub search: bool => [Search],
     pub search_messages: bool => [SearchMessages],

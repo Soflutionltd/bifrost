@@ -602,7 +602,10 @@ Every JMAP object type under `crates/jmap/src/<type>/`:
 Date setters on `EmailCreate` (`sent_at`, `received_at`) and `EmailImport`
 (`received_at`), Email and EmailSubmission date filters, VacationResponse dates
 and PushSubscription expiry take `jiff::Timestamp`. There is no epoch-substituting
-integer conversion. The sync boundary validates search and vacation `SystemTime`
+integer conversion. `send_message` sets `sentAt` from
+`SendRequest::origination_date` (refused before any request when out of range,
+see `SendRequest::resolve_origination_date`) and leaves it to the server when
+`None`. The sync boundary validates search and vacation `SystemTime`
 values before sending, refusing unrepresentable instants as Request(Malformed).
 An Outlook user expects the requested date to be saved or refused, never changed
 silently to 1970.

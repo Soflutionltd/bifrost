@@ -100,6 +100,9 @@ pub struct RenderedMessage {
 /// - `Unsupported(AttachmentUpload)` when `attachments_uploaded` is
 ///   non-empty.
 /// - `Request(Malformed)` when `to`, `cc`, and `bcc` are all empty.
+/// - `Request(InvalidArgument)` naming `origination_date` when the
+///   requested `Date` instant is out of range (see
+///   [`SendRequest::resolve_origination_date`]).
 pub fn send_request_to_rfc5322(
     request: &SendRequest,
     default_from: &Address,
@@ -108,12 +111,13 @@ pub fn send_request_to_rfc5322(
         return Err(unsupported(AccountOperation::AttachmentUpload));
     }
     request.validate_recipients(bifrost_types::Protocol::Unknown)?;
+    // The caller's origination date (when the user pressed Send) or now.
+    // One instant for both bodies, so the transmitted message and the Sent
+    // copy carry the identical `Date:`.
+    let date = request.resolve_origination_date(bifrost_types::Protocol::Unknown)?;
 
     let from = request.from.clone().unwrap_or_else(|| default_from.clone());
     let message_id = generate_message_id(&from);
-    // One instant for both bodies, so the transmitted message and the Sent
-    // copy carry the identical `Date:`.
-    let date = jiff::Timestamp::now();
 
     let mut composed = ComposedMessage {
         date: Some(date),
@@ -170,8 +174,10 @@ pub fn send_request_to_rfc5322(
 /// of these to share the body-building path.
 pub struct ComposedMessage<'a> {
     /// `Date` header (RFC 5322 section 3.6.1), emitted first and rendered
-    /// in UTC to whole seconds. Every message bifrost transmits must carry
-    /// one: the send path always sets it. `None` is for provider-managed
+    /// in UTC to whole seconds. Every message this renderer serializes for
+    /// transmission carries one: the send path always sets it, to
+    /// `SendRequest::origination_date` when given. JMAP and Graph do not
+    /// render through here; their servers write the header. `None` is for provider-managed
     /// draft serialization only (the Google draft path), which preserves
     /// what that provider received before this field existed.
     pub date: Option<jiff::Timestamp>,
@@ -864,6 +870,38 @@ mod tests {
         assert!(wire.starts_with("Date: "), "Date is the first header");
         assert!(wire_date.ends_with(" +0000"), "{wire_date}");
         assert_eq!(date_line(&sent), Some(wire_date));
+    }
+
+    #[test]
+    fn send_request_stamps_the_origination_date_floored_on_both_bodies() {
+        // 1969-12-31T23:59:59.500Z: flooring keeps it in 1969; truncating
+        // toward the epoch would print 1970.
+        let request = send_request(|r| {
+            r.to = vec![addr(None, "a@example.com")];
+            r.bcc = vec![addr(None, "c@example.com")];
+            r.origination_date =
+                Some(std::time::UNIX_EPOCH - std::time::Duration::from_millis(500));
+        });
+        let rendered =
+            send_request_to_rfc5322(&request, &addr(None, "me@sender.test")).expect("renders");
+        let expected = b"Date: Wed, 31 Dec 1969 23:59:59 +0000\r\n";
+        assert!(rendered.raw.starts_with(expected));
+        assert!(rendered.sent_copy.expect("bcc").starts_with(expected));
+    }
+
+    #[test]
+    fn send_request_refuses_an_origination_date_before_1900() {
+        let request = send_request(|r| {
+            r.to = vec![addr(None, "a@example.com")];
+            r.origination_date =
+                Some(std::time::UNIX_EPOCH - std::time::Duration::from_secs(3_000_000_000));
+        });
+        let err = send_request_to_rfc5322(&request, &addr(None, "me@sender.test"))
+            .expect_err("1874 is outside RFC 5322");
+        assert_eq!(
+            err.kind(),
+            &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+        );
     }
 
     #[test]

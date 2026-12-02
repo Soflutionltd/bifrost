@@ -34,8 +34,9 @@ pub(crate) fn send_message(
         if let Some(err) = send_as_guard(&request) {
             return Err(err);
         }
+        let date = request.resolve_origination_date(bifrost_types::Protocol::Gmail)?;
         let doc = MailDocument::from_send(request, &default_address);
-        let raw = render_message(&doc, &default_address, true)?;
+        let raw = render_message(&doc, &default_address, Some(date))?;
         let message = client
             .send_message(&raw, doc.thread_id.as_deref())
             .await
@@ -83,7 +84,7 @@ pub(crate) fn draft_create(
 ) -> AccountFuture<Result<bifrost_types::Created<DraftHandle>, AccountError>> {
     Box::pin(async move {
         let doc = MailDocument::from_draft_patch(patch, &default_address);
-        let raw = render_message(&doc, &default_address, false)?;
+        let raw = render_message(&doc, &default_address, None)?;
         let draft = client
             .create_draft(&raw, doc.thread_id.as_deref())
             .await
@@ -117,7 +118,7 @@ pub(crate) fn draft_update(
             .map_err(|e| account_error_for(e, ctx.clone()))?;
         let mut doc = document_from_message(&client, &existing.message, true).await?;
         doc.apply_patch(patch);
-        let raw = render_message(&doc, &default_address, false)?;
+        let raw = render_message(&doc, &default_address, None)?;
         client
             .update_draft(&draft.0, &raw, doc.thread_id.as_deref())
             .await
@@ -452,9 +453,12 @@ impl MailDocument {
 fn render_message(
     doc: &MailDocument,
     default_address: &str,
-    require_recipient: bool,
+    // `Some(date)` renders a send stamped `date` (the caller's origination
+    // date or now, resolved before any I/O) and requires a recipient;
+    // `None` renders a draft.
+    send_date: Option<jiff::Timestamp>,
 ) -> Result<String, AccountError> {
-    if require_recipient {
+    if send_date.is_some() {
         bifrost_types::compose::validate_send_recipients(
             &doc.to,
             &doc.cc,
@@ -476,13 +480,13 @@ fn render_message(
     // the Bcc header itself before delivery), so the Google path emits it.
     // Gmail mints its own Message-ID, so none is requested here.
     //
-    // A send stamps a fresh `Date`. A draft carries none: Gmail's
+    // A send stamps `send_date`. A draft carries none: Gmail's
     // drafts.send transmits the stored draft, and whether Gmail refreshes a
     // supplied `Date` at that point is unverified, so a save-time stamp
     // could go out stale. Leaving it absent keeps what Gmail received
     // before.
     let composed = bifrost_mime::ComposedMessage {
-        date: require_recipient.then(jiff::Timestamp::now),
+        date: send_date,
         from: Some(&from),
         to: &doc.to,
         cc: &doc.cc,
@@ -602,6 +606,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_stamps_the_origination_date_and_refuses_one_out_of_range() {
+        let (client, script) =
+            scripted_client(vec![ok_json(br#"{"id":"sent","threadId":"thread"}"#)]);
+        let mut request = SendRequest::default();
+        request.to = vec![Address::bare("to@example.test")];
+        // 2001-09-09T01:46:40.750Z: the fraction is floored away.
+        request.origination_date = Some(
+            std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000) + Duration::from_millis(750),
+        );
+        send_message(client, "me@example.test".into(), request)
+            .await
+            .expect("send");
+        let requests = script.requests();
+        let body: serde_json::Value =
+            serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
+        let raw = URL_SAFE_NO_PAD
+            .decode(body["raw"].as_str().unwrap())
+            .unwrap();
+        assert!(
+            raw.starts_with(b"Date: Sun, 9 Sep 2001 01:46:40 +0000\r\n"),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+
+        let (client, script) = scripted_client(Vec::new());
+        let mut request = SendRequest::default();
+        request.to = vec![Address::bare("to@example.test")];
+        request.origination_date = Some(std::time::UNIX_EPOCH - Duration::from_secs(3_000_000_000));
+        let error = send_message(client, "me@example.test".into(), request)
+            .await
+            .expect_err("a 1874 origination date is out of RFC 5322 range");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed,)
+        );
+        assert!(script.requests().is_empty());
+    }
+
+    #[tokio::test]
     async fn stored_draft_send_rejects_empty_or_lossy_recipients_before_post() {
         for body in [
             br#"{"id":"draft","message":{"id":"message","threadId":"thread","payload":{"mimeType":"text/plain","headers":[]}}}"#.as_slice(),
@@ -669,7 +712,8 @@ mod tests {
         assert_eq!(doc.to[0].name.as_deref(), Some("a\", b"));
         assert_eq!(doc.to[0].address, "x@y");
         assert_eq!(doc.to[1].name.as_deref(), Some("Doe, Jane"));
-        let encoded = render_message(&doc, "sender@test", true).expect("rendered draft");
+        let encoded = render_message(&doc, "sender@test", Some(jiff::Timestamp::UNIX_EPOCH))
+            .expect("rendered draft");
         let raw = URL_SAFE_NO_PAD.decode(encoded).expect("base64url draft");
         let parsed = bifrost_mime::parse_message(&raw).headers.addresses("To");
         assert_eq!(parsed.len(), 2);
