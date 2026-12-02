@@ -442,6 +442,26 @@ face.
 
 Narrow edge cases, audits with no known defect, and design work.
 
+- **`DebtLedger::record_proof` is still O(open entries x proofs) in its
+  discharge pass** (medium, performance). The proof-retention sweep is now
+  indexed by scope (`retain_contributing_proofs`), but the loop above it calls
+  `proof_union_covers(&self.proved, ..)` once per open entry and once per
+  barrier, and each call walks every retained proof (and, for the union path,
+  collects and sorts the joinable ones). Same accepted-checkpoint hot path.
+  Grouping proofs by scope and coordinate kind once per call, mirroring the
+  target index, would bound it the same way. Also note the indexed sweep's
+  `PageRange` / `ProviderRegion` arms still scan their own scope's targets;
+  fine while those coordinates are rare, revisit if a provider makes them the
+  common case.
+- **Retained proofs can outlive every target they bore on.** Pruning runs
+  only in `record_proof`; `discharge_repaired` and `replace_obligation`'s
+  parent discharge can close a proof's last open target without pruning, so
+  `proved` carries dead proofs until the next accepted complete report. Not a
+  correctness defect (`is_empty` now counts them, and a dead proof can only bear
+  on debt later raised at a generation no newer than itself, such as an
+  acknowledgement replay), but it is durable bytes. Rule on whether those
+  mutators should prune too.
+
 - **SMTP builder: a single-part root whose payload ends in CRLF gains a blank
   line** (small). `Message` with a `SinglePart` body, `SinglePart::formatted`
   and `MultiPart::formatted` append one CRLF after the root entity

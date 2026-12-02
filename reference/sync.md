@@ -3243,6 +3243,19 @@ checkpoint accepted before the barrier. The
 backfill front end therefore never mints or publishes a positional checkpoint
 for a refused page.
 
+**A barrier's identity is its key; everything else is the latest observation.**
+`DebtLedger::record_barrier` is idempotent per `ObligationKey`: a re-hit wall
+never adds a second incident and never touches `policy`, the operator's decision
+about that key. Every other field - `generation`, `domain`, `failure_label`,
+`evidence`, `resume_from` - is refreshed together from the newest incident,
+because readers pair them. `record_proof` clears a barrier when a proof at least
+as new as its `generation` covers its `domain`, and `completion_permitted` /
+`scope_has_blocked_barrier` gate on `domain.scope`; an earlier revision refreshed
+the generation but kept the first domain and label, so a proof over the old
+ground at the new generation could clear a wall that had moved, and an operator
+saw one observation's label beside another's evidence. Pinned by
+`re_recording_a_barrier_refreshes_domain_and_label_with_generation`.
+
 **A barrier stops the SCOPE walk, not only the partition that hit it.** Every
 later partition or page window would carry a checkpoint certifying a prefix that
 crosses the blocked region, so stopping the partition alone reproduces the loss
@@ -3753,7 +3766,23 @@ is what happened before the root could fold at all. The entry was proved covered
 was folded, so a re-raise after proof is a fresh gap rather than a continuing
 one. `DebtLedger::is_empty` counts the audit table for the same reason: a caller
 that skips writing an "empty" ledger must not erase the only surviving record
-that those obligations existed.
+that those obligations existed. Its contract is "every durable part is empty" -
+entries, barriers, audit table, retained proofs and lineage rows - so an empty
+ledger encodes the same as `DebtLedger::default()`, which is what
+`get_ledger` returns for an absent row, and a backend may treat the two
+interchangeably. Retained proofs count because proof pruning happens only in
+`record_proof`: `discharge_repaired` and the parent discharge in
+`replace_obligation` can close a proof's last open target without pruning it,
+an acknowledgement token's per-report evidence ledger holds a proof and nothing
+else by design, and proofs feed `latest_generation`, which seeds proof ordering
+on restart. Pinned by `a_ledger_holding_only_a_proof_is_not_empty`.
+
+The proof-retention sweep that runs on every accepted checkpoint indexes the
+open targets by scope once per sweep rather than scanning every target per
+proof: `Full`, `TimeRange` and `UidRange` proofs reduce to "the oldest joinable
+target in this scope is old enough", and `PageRange` / `ProviderRegion` proofs
+scan only their own scope's targets. Pinned against the original scan by
+`indexed_proof_retention_matches_the_scan_on_a_mixed_workload`.
 
 ## Cursor envelope
 

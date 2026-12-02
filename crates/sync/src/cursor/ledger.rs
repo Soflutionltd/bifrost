@@ -809,9 +809,25 @@ impl DebtLedger {
     /// away still carries the only surviving record that they existed, and a
     /// caller that skips writing an "empty" ledger would erase exactly the
     /// history compaction was supposed to preserve.
+    ///
+    /// The contract is "every durable part is empty", so `true` means the
+    /// ledger encodes the same as `DebtLedger::default()` and a backend may
+    /// treat an empty ledger and an absent row (which `get_ledger` reads back
+    /// as the default) interchangeably. Retained proofs count: they are not
+    /// only pruned in `record_proof` - `discharge_repaired` and the parent
+    /// discharge at the end of `replace_obligation` can close the last target a proof bore on without pruning it,
+    /// and an acknowledgement token's evidence ledger holds a proof and nothing
+    /// else by design - and they feed `latest_generation`, which seeds proof
+    /// ordering after restart. The lineage table is implied empty by an empty
+    /// entry map (`validate_lineages`) but is checked anyway, so the answer
+    /// does not lean on that invariant.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.barriers.is_empty() && self.compacted.is_empty()
+        self.entries.is_empty()
+            && self.barriers.is_empty()
+            && self.compacted.is_empty()
+            && self.proved.is_empty()
+            && self.lineages.is_empty()
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {
@@ -1270,18 +1286,92 @@ impl DebtLedger {
         self.barriers.retain(|_, barrier| {
             !proof_union_covers(&self.proved, barrier.generation, &barrier.domain)
         });
-        // A proof older than newly-raised debt cannot discharge it, so proofs
-        // are load-bearing only while they contribute to an obligation or
-        // barrier that is currently open. Drop everything else instead of
-        // rewriting an ever-growing history on every acknowledgement.
+        self.retain_contributing_proofs();
+    }
+
+    /// Drop every retained proof that cannot contribute to an open entry or a
+    /// barrier.
+    ///
+    /// A proof older than newly-raised debt cannot discharge it, so proofs are
+    /// load-bearing only while they contribute to an obligation or barrier
+    /// that is currently open. Everything else is dropped instead of rewriting
+    /// an ever-growing history on every acknowledgement.
+    ///
+    /// The rule is "some open target has `generation <= proof generation` and
+    /// `domains_may_join(proof, target)`". This runs on every accepted
+    /// checkpoint, so it indexes the targets once instead of scanning every
+    /// target per proof: `domains_may_join` is false across scopes, so targets
+    /// are grouped by scope, and within a scope the coordinate kinds whose join
+    /// test is an equivalence (any target for `Full`, any `TimeRange` for a
+    /// `TimeRange`, equal UIDVALIDITY for a `UidRange`) reduce to "the oldest
+    /// such target is old enough". `PageRange` (snapshot identity, which is not
+    /// an equivalence for unstable snapshots) and `ProviderRegion` (`covers`)
+    /// fall back to a scan of their own scope's targets, which is exact by
+    /// construction because it calls `domains_may_join` itself.
+    fn retain_contributing_proofs(&mut self) {
+        use std::collections::HashMap;
+
+        type Generation = crate::cursor::WalkGeneration;
+
+        #[derive(Default)]
+        struct ScopeTargets<'a> {
+            oldest_any: Option<Generation>,
+            oldest_time: Option<Generation>,
+            oldest_uid: Vec<(u32, Generation)>,
+            all: Vec<(Generation, &'a CoverageDomain)>,
+        }
+
+        fn lower(slot: &mut Option<Generation>, generation: Generation) {
+            *slot = Some(slot.map_or(generation, |current| current.min(generation)));
+        }
+
+        let targets = self
+            .entries
+            .values()
+            .filter(|entry| entry.is_open())
+            .map(|entry| (entry.generation, &entry.domain))
+            .chain(
+                self.barriers
+                    .values()
+                    .map(|barrier| (barrier.generation, &barrier.domain)),
+            );
+        let mut index: HashMap<&CursorScope, ScopeTargets<'_>> = HashMap::new();
+        for (generation, domain) in targets {
+            let slot = index.entry(&domain.scope).or_default();
+            lower(&mut slot.oldest_any, generation);
+            match &domain.coordinate {
+                CoverageCoordinate::TimeRange(_) => lower(&mut slot.oldest_time, generation),
+                CoverageCoordinate::UidRange(window) => {
+                    let validity = window.uid_validity();
+                    match slot.oldest_uid.iter_mut().find(|(v, _)| *v == validity) {
+                        Some((_, oldest)) => *oldest = (*oldest).min(generation),
+                        None => slot.oldest_uid.push((validity, generation)),
+                    }
+                }
+                _ => {}
+            }
+            slot.all.push((generation, domain));
+        }
+
         self.proved.retain(|(proof_generation, proof)| {
-            self.entries.values().any(|entry| {
-                entry.is_open()
-                    && *proof_generation >= entry.generation
-                    && domains_may_join(proof, &entry.domain)
-            }) || self.barriers.values().any(|barrier| {
-                *proof_generation >= barrier.generation && domains_may_join(proof, &barrier.domain)
-            })
+            let Some(slot) = index.get(&proof.scope) else {
+                return false;
+            };
+            let old_enough =
+                |oldest: Option<Generation>| oldest.is_some_and(|g| g <= *proof_generation);
+            match &proof.coordinate {
+                CoverageCoordinate::Full => old_enough(slot.oldest_any),
+                CoverageCoordinate::TimeRange(_) => old_enough(slot.oldest_time),
+                CoverageCoordinate::UidRange(window) => old_enough(
+                    slot.oldest_uid
+                        .iter()
+                        .find(|(v, _)| *v == window.uid_validity())
+                        .map(|(_, g)| *g),
+                ),
+                _ => slot.all.iter().any(|(generation, target)| {
+                    *generation <= *proof_generation && domains_may_join(proof, target)
+                }),
+            }
         });
     }
 
@@ -1311,7 +1401,22 @@ impl DebtLedger {
         }
         match self.barriers.get_mut(&incident.key) {
             Some(existing) => {
+                // A barrier's identity is its KEY; its policy is the operator's
+                // decision about that key and is never overwritten here. Every
+                // other field describes the latest OBSERVATION of the wall and
+                // is refreshed together, because readers pair them: `record_proof`
+                // clears a barrier when a proof at least as new as `generation`
+                // covers `domain`, and `completion_permitted` /
+                // `scope_has_blocked_barrier` read `domain.scope`. Refreshing
+                // the generation while keeping an older domain let a proof over
+                // the OLD ground at the new generation clear a wall that now
+                // sits elsewhere, and left the scope gate reading a region the
+                // walk no longer stops at. `failure_label` is the class name of
+                // the same failure `evidence` digests, so an operator must not
+                // see one observation's label beside another's evidence.
                 existing.generation = existing.generation.max(incident.generation);
+                existing.domain = incident.domain;
+                existing.failure_label = incident.failure_label;
                 existing.evidence = incident.evidence;
                 existing.resume_from = incident.resume_from;
             }
@@ -3453,6 +3558,197 @@ mod tests {
         assert!(
             ledger.barrier_waived(&ObligationKey(b"page-7".to_vec())),
             "re-hitting the wall must not silently revoke the waiver"
+        );
+    }
+
+    /// A re-hit wall refreshes the WHOLE observation, not just its generation.
+    /// Keeping the old domain beside the new generation let a proof over the
+    /// old ground clear a wall that had moved, and left the scope gate on the
+    /// wrong scope.
+    #[test]
+    fn re_recording_a_barrier_refreshes_domain_and_label_with_generation() {
+        let mut ledger = DebtLedger::new();
+        let key = ObligationKey(b"page-7".to_vec());
+        let calendar = CursorScope::Type(ObjectType::CalendarEvent);
+        ledger.record_barrier(BarrierIncident {
+            key: key.clone(),
+            domain: CoverageDomain::full(scope()),
+            generation: crate::cursor::WalkGeneration::for_test(1),
+            failure_label: "unidentifiable-value".into(),
+            evidence: error().into(),
+            policy: BarrierPolicy::Undecided,
+            resume_from: None,
+        });
+        ledger.block(&key);
+        ledger.record_barrier(BarrierIncident {
+            key: key.clone(),
+            domain: CoverageDomain::full(calendar.clone()),
+            generation: crate::cursor::WalkGeneration::for_test(2),
+            failure_label: "truncated".into(),
+            evidence: error().into(),
+            policy: BarrierPolicy::Undecided,
+            resume_from: None,
+        });
+        // A proof over the OLD ground, newer than both observations.
+        ledger.ingest(
+            &InventoryCoverageReport::complete(CoverageDomain::full(scope())),
+            crate::cursor::WalkGeneration::for_test(3),
+            100,
+        );
+
+        let barrier = ledger
+            .barriers()
+            .next()
+            .expect("a proof over ground the wall left must not clear it");
+        assert_eq!(barrier.domain.scope, calendar);
+        assert_eq!(barrier.failure_label, "truncated");
+        assert_eq!(barrier.policy, BarrierPolicy::OperatorBlocked);
+        assert!(ledger.completion_permitted(&scope()));
+        assert!(!ledger.completion_permitted(&calendar));
+        assert!(ledger.scope_has_blocked_barrier(&calendar));
+    }
+
+    /// A ledger holding only a retained proof is not empty: the proof is
+    /// durable state and feeds `latest_generation`.
+    #[test]
+    fn a_ledger_holding_only_a_proof_is_not_empty() {
+        let mut ledger = DebtLedger::new();
+        assert!(ledger.is_empty());
+        ledger.ingest_report_evidence(
+            &InventoryCoverageReport::complete(CoverageDomain::full(scope())),
+            crate::cursor::WalkGeneration::for_test(7),
+            100,
+        );
+        assert_eq!(ledger.entries().count(), 0);
+        assert_eq!(ledger.barriers().count(), 0);
+        assert!(ledger.compacted().is_empty());
+        assert_eq!(ledger.proved().len(), 1);
+        assert!(!ledger.is_empty());
+    }
+
+    /// The proof-retention rule as it was written before the sweep was
+    /// indexed: every proof scans every target.
+    fn retain_contributing_proofs_by_scan(ledger: &mut DebtLedger) {
+        let entries = &ledger.entries;
+        let barriers = &ledger.barriers;
+        ledger.proved.retain(|(proof_generation, proof)| {
+            entries.values().any(|entry| {
+                entry.is_open()
+                    && *proof_generation >= entry.generation
+                    && super::domains_may_join(proof, &entry.domain)
+            }) || barriers.values().any(|barrier| {
+                *proof_generation >= barrier.generation
+                    && super::domains_may_join(proof, &barrier.domain)
+            })
+        });
+    }
+
+    #[test]
+    fn indexed_proof_retention_matches_the_scan_on_a_mixed_workload() {
+        use bifrost_types::{PageWindow, UidWindow};
+
+        let generation = crate::cursor::WalkGeneration::for_test;
+        let calendar = CursorScope::Type(ObjectType::CalendarEvent);
+        let uid = |scope: CursorScope, validity: u32| CoverageDomain {
+            scope,
+            coordinate: CoverageCoordinate::UidRange(
+                UidWindow::new(validity, 10, 20).expect("window"),
+            ),
+            snapshot: SnapshotIdentity::unstable(),
+        };
+        let page = |scope: CursorScope, snapshot: Option<&[u8]>| CoverageDomain {
+            scope,
+            coordinate: CoverageCoordinate::PageRange(PageWindow::new(0, 5).expect("window")),
+            snapshot: SnapshotIdentity(snapshot.map(<[u8]>::to_vec)),
+        };
+        let time = |scope: CursorScope| CoverageDomain {
+            scope,
+            coordinate: CoverageCoordinate::TimeRange(
+                bifrost_types::TimeWindow::new(Some(0), Some(10)).expect("window"),
+            ),
+            snapshot: SnapshotIdentity::unstable(),
+        };
+        let domains = vec![
+            CoverageDomain::full(scope()),
+            CoverageDomain::full(calendar.clone()),
+            time(scope()),
+            time(calendar.clone()),
+            uid(scope(), 1),
+            uid(scope(), 2),
+            uid(calendar.clone(), 1),
+            page(scope(), Some(b"snap-a")),
+            page(scope(), Some(b"snap-b")),
+            page(scope(), None),
+            page(calendar.clone(), Some(b"snap-a")),
+        ];
+
+        let mut ledger = DebtLedger::new();
+        for (index, domain) in domains.iter().enumerate() {
+            let at = u64::try_from(index).expect("small") * 3 + 2;
+            let open = format!("open-{index}");
+            let closed = format!("closed-{index}");
+            ledger.ingest_debt_only(
+                &InventoryCoverageReport::degraded(
+                    domain.clone(),
+                    vec![object(&open), object(&closed)],
+                ),
+                generation(at),
+                100,
+            );
+            // A discharged entry is not a target: its domain must not keep a
+            // proof alive.
+            assert!(ledger.discharge_repaired(
+                &ObligationKey(closed.into_bytes()),
+                generation(at),
+                DischargeEvidence::ProvedIrrelevant {
+                    detail: String::new(),
+                },
+            ));
+            if index % 3 == 0 {
+                ledger.block(&ObligationKey(open.clone().into_bytes()));
+            }
+            if index % 2 == 0 {
+                ledger.discharge_repaired(
+                    &ObligationKey(open.into_bytes()),
+                    generation(at),
+                    DischargeEvidence::ProvedIrrelevant {
+                        detail: String::new(),
+                    },
+                );
+            }
+            if index % 4 == 1 {
+                ledger.record_barrier(BarrierIncident {
+                    key: ObligationKey(format!("wall-{index}").into_bytes()),
+                    domain: domain.clone(),
+                    generation: generation(at + 1),
+                    failure_label: "truncated".into(),
+                    evidence: error().into(),
+                    policy: BarrierPolicy::Undecided,
+                    resume_from: None,
+                });
+            }
+        }
+        for proof_generation in [1, 4, 9, 16, 25, 40] {
+            for domain in &domains {
+                ledger
+                    .proved
+                    .push((generation(proof_generation), domain.clone()));
+            }
+        }
+
+        let mut scanned = ledger.clone();
+        retain_contributing_proofs_by_scan(&mut scanned);
+        ledger.retain_contributing_proofs();
+
+        assert_eq!(
+            format!("{:?}", ledger.proved),
+            format!("{:?}", scanned.proved)
+        );
+        let total = 6 * domains.len();
+        assert!(
+            !ledger.proved.is_empty() && ledger.proved.len() < total,
+            "the workload must exercise both outcomes, kept {} of {total}",
+            ledger.proved.len()
         );
     }
 }
