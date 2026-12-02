@@ -953,6 +953,10 @@ unconfirmed cleanup preserves its own error. Unattempted targets are omitted.
 `StepReplay::Blocking` means replay duplicates the intended effect, changes
 identity or violates a precondition already made false. Repeatable includes
 orphan drafts and unlinked files, accepted by-products bounded by retry budgets.
+Where a record names such a draft by a handle the provider accepts back (Graph
+`send_message`), the retry resumes that draft through `draft_send` instead of
+replaying the operation, so failed attempts leave one draft rather than one per
+attempt; the per-crate reference states the resume rule.
 The derived `OperationPlan` retains all distinct engine directives and origins,
 auth and state prerequisites, terminal barriers, gating and residual effects.
 Unresolved committed Blocking effects or barriers force Never. Uncertain

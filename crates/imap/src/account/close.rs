@@ -226,7 +226,7 @@ mod tests {
                 .await
                 .unwrap_err(),
             account
-                .draft_send(DraftHandle("invalid".into()), None)
+                .draft_send(DraftHandle("invalid".into()), None, None)
                 .await
                 .unwrap_err(),
         ] {

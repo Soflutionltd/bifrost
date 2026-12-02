@@ -88,6 +88,9 @@ pub(crate) fn build_capabilities(
             // Mailbox-backed Graph accounts always support deferred
             // send via the PidTagDeferredSendTime extended property.
             scheduled_send: true,
+            // The same property is stamped on an existing draft before its
+            // `/send`, which is how a failed send is retried on its own draft.
+            scheduled_draft_send: true,
             // Graph routes a shared-mailbox send through the mailbox's
             // /users/{id} draft-create-and-send and stamps from/sender,
             // so the feature exists exactly when such a mailbox is held.

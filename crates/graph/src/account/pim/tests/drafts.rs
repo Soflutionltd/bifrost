@@ -125,7 +125,9 @@ async fn direct_draft_writes_evict_only_after_success() {
                     .await
                 }
                 AccountOperation::DraftDiscard => draft_discard(account.clone(), draft).await,
-                AccountOperation::Send => draft_send(account.clone(), draft).await.map(|_| ()),
+                AccountOperation::Send => {
+                    draft_send(account.clone(), draft, None).await.map(|_| ())
+                }
                 _ => unreachable!("only direct draft writes are listed"),
             };
             assert_eq!(result.is_ok(), succeeds, "{operation:?}");

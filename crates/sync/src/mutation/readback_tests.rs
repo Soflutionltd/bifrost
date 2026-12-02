@@ -246,6 +246,7 @@ impl Account for ScriptAccount {
         &self,
         _draft: DraftHandle,
         _save_to_sent: Option<bool>,
+        _scheduled: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
         unreachable!("unexpected account door")
     }

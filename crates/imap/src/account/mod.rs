@@ -891,7 +891,17 @@ impl Account for ImapAccount {
         &self,
         draft: DraftHandle,
         save_to_sent: Option<bool>,
+        scheduled: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
+        // `scheduled_draft_send` is false: no relay deferral is modeled here.
+        if scheduled.is_some() {
+            return Box::pin(async {
+                Err(AccountError::unsupported(
+                    AccountOperation::DraftSend,
+                    bifrost_types::Protocol::Imap,
+                ))
+            });
+        }
         compose::draft_send(self.clone(), draft, save_to_sent)
     }
 

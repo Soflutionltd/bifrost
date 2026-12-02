@@ -11,7 +11,8 @@ pub(crate) use labels_single::{
 mod compose;
 pub(crate) use compose::{
     attachment_upload, cancel_scheduled_send_unsupported, draft_create, draft_discard, draft_send,
-    draft_update, reschedule_send_unsupported, send_message, send_raw_message,
+    draft_update, reschedule_send_unsupported, scheduled_draft_send_unsupported, send_message,
+    send_raw_message,
 };
 mod search;
 pub(crate) use search::{search, search_messages};

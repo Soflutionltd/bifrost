@@ -963,12 +963,13 @@ impl Account for GraphAccount {
         &self,
         draft: DraftHandle,
         _save_to_sent: Option<bool>,
+        scheduled: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
         let account = self.clone();
         // Graph files the Sent copy server-side and has no toggle for it,
         // exactly as `send_message` documents for `SendRequest::save_to_sent`.
         Box::pin(async move {
-            pim::draft_send(account, draft)
+            pim::draft_send(account, draft, scheduled)
                 .await
                 .map(SendReceipt::provider_managed)
         })

@@ -530,6 +530,17 @@ fn scheduled_send_guard(request: &SendRequest) -> Option<AccountError> {
     })
 }
 
+/// A scheduled `draft_send`: Gmail has no scheduled-send model at all.
+pub(crate) fn scheduled_draft_send_unsupported()
+-> AccountFuture<Result<bifrost_types::SendReceipt, AccountError>> {
+    Box::pin(async {
+        Err(refusal(
+            bifrost_types::AccountOperation::DraftSend,
+            bifrost_types::UnsupportedReason::ScheduledSendUnavailable,
+        ))
+    })
+}
+
 pub(crate) fn cancel_scheduled_send_unsupported() -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async {
         Err(refusal(

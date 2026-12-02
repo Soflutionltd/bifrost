@@ -1,4 +1,5 @@
 use crate::account::pim::common::graph_iso8601_utc;
+use crate::account::pim::drafts::{draft_discard, draft_send};
 use crate::account::pim::send::{
     DEFERRED_SEND_TIME_PROPERTY_ID, apply_send_as, cancel_scheduled_send,
     decode_scheduled_send_handle, deferred_send_time_body, encode_scheduled_send_handle,
@@ -474,6 +475,151 @@ async fn scheduled_send_returns_a_scheduled_send_handle() {
     let requests = client.take_rest_requests();
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[1].method, "PATCH");
+}
+
+/// The subject target a refused send names, as the consumer reads it.
+fn failed_send_subject(error: &bifrost_types::AccountError) -> String {
+    let record = error
+        .partial_commit()
+        .expect("the created draft is recorded");
+    match &record.primary().targets.refs[0].scope {
+        bifrost_types::ErrorScope::Message { id } => id.0.clone(),
+        other => panic!("unexpected subject {other:?}"),
+    }
+}
+
+/// A refused send-as send names its draft by an owner-qualified handle, and
+/// retrying through `draft_send` re-sends that same draft through the shared
+/// mailbox: no second `POST /messages`, so failures never pile up drafts.
+#[tokio::test]
+async fn a_refused_send_is_retried_on_its_own_draft() {
+    let client = GraphClient::new("token");
+    client.script_rest([
+        ScriptedRestResponse::json(reqwest::StatusCode::CREATED, json!({"id": "draft"})),
+        ScriptedRestResponse::empty(reqwest::StatusCode::FORBIDDEN),
+        ScriptedRestResponse::empty(reqwest::StatusCode::FORBIDDEN),
+        ScriptedRestResponse::empty(reqwest::StatusCode::ACCEPTED),
+    ]);
+    let account = GraphAccount::new_for_tests_with_shared(
+        client.clone(),
+        PushMode::GraphSubscriptions,
+        &["shared@contoso.com".into()],
+    );
+    let mut request = bifrost_types::SendRequest::default();
+    request.send_as = Some(SendAs::As(PrincipalId("shared@contoso.com".to_string())));
+    let error = send_message(account.clone(), request)
+        .await
+        .expect_err("send refused");
+    let handle = failed_send_subject(&error);
+    assert_eq!(
+        handle,
+        encode_scheduled_send_handle(Some("shared@contoso.com"), "draft")
+    );
+    // A retry that is itself refused changed nothing, so it is the bare leaf.
+    let retry = draft_send(
+        account.clone(),
+        bifrost_types::DraftHandle(handle.clone()),
+        None,
+    )
+    .await
+    .expect_err("retry refused");
+    assert!(retry.partial_commit().is_none());
+    assert_eq!(retry.operation(), Some(AccountOperation::DraftSend));
+    let sent = draft_send(account.clone(), bifrost_types::DraftHandle(handle), None)
+        .await
+        .expect("retry sent");
+    assert_eq!(
+        sent,
+        bifrost_types::SubmissionRef::Correlation(bifrost_types::CorrelationToken(
+            "draft".to_owned()
+        ))
+    );
+    let requests = client.take_rest_requests();
+    let shared = account
+        .mailboxes
+        .client_for_owner(Some("shared@contoso.com"))
+        .unwrap()
+        .api_path_prefix()
+        .clone();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[0].url.ends_with(&format!("{shared}/messages")));
+    for request in &requests[1..] {
+        assert_eq!(request.method, "POST");
+        assert!(
+            request
+                .url
+                .ends_with(&format!("{shared}/messages/draft/send"))
+        );
+    }
+}
+
+/// A scheduled `draft_send` stamps the deferred-send time before `/send`
+/// and returns the cancel handle; a `/send` refused after the stamp records
+/// that stamp and no create.
+#[tokio::test]
+async fn scheduled_draft_send_stamps_before_sending() {
+    let at = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    let client = GraphClient::new("token");
+    client.script_rest([
+        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({"id": "draft"})),
+        ScriptedRestResponse::empty(reqwest::StatusCode::ACCEPTED),
+        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({"id": "draft"})),
+        ScriptedRestResponse::empty(reqwest::StatusCode::FORBIDDEN),
+    ]);
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    let sent = draft_send(
+        account.clone(),
+        bifrost_types::DraftHandle("draft".into()),
+        Some(at),
+    )
+    .await
+    .expect("scheduled");
+    assert_eq!(
+        sent,
+        bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle("draft".into()))
+    );
+    let error = draft_send(
+        account,
+        bifrost_types::DraftHandle("draft".into()),
+        Some(at),
+    )
+    .await
+    .expect_err("send refused after the stamp");
+    let record = error.partial_commit().expect("the stamp is recorded");
+    assert_eq!(record.steps().len(), 1);
+    assert_eq!(
+        record.steps()[0].effect(),
+        Some(bifrost_types::StepEffect::Updated)
+    );
+    assert_eq!(
+        record.primary().effect,
+        Some(bifrost_types::StepEffect::Submitted)
+    );
+    let methods: Vec<_> = client
+        .take_rest_requests()
+        .into_iter()
+        .map(|r| r.method)
+        .collect();
+    assert_eq!(methods, ["PATCH", "POST", "PATCH", "POST"]);
+}
+
+/// A handle naming a shared mailbox the account no longer holds is refused
+/// before any request, never routed to the primary mailbox.
+#[tokio::test]
+async fn draft_doors_refuse_an_unconfigured_owner() {
+    let client = GraphClient::new("token");
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    let handle = bifrost_types::DraftHandle(encode_scheduled_send_handle(
+        Some("gone@contoso.com"),
+        "draft",
+    ));
+    assert!(
+        draft_send(account.clone(), handle.clone(), None)
+            .await
+            .is_err()
+    );
+    assert!(draft_discard(account, handle).await.is_err());
+    assert!(client.take_rest_requests().is_empty());
 }
 
 #[tokio::test]

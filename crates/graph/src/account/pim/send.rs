@@ -64,16 +64,19 @@ pub(crate) async fn send_message(
         .send_as
         .as_ref()
         .map(|send_as| send_as.mailbox().0.as_str());
+    // The handle a failure names: a retry passes it to `draft_send`, which
+    // routes a send-as draft back to the shared mailbox that owns it.
+    let retry_handle = DraftHandle(encode_scheduled_send_handle(owner, &draft.0));
     if let Some(body) = &deferred {
         // Stamp PidTagDeferredSendTime on the draft before send so
         // Graph queues it for deferred delivery.
         stamp_deferred_send_time(&account, owner, &draft, body, AccountOperation::Send)
             .await
-            .map_err(|e| send_progress_error(e, &draft, false, false))?;
+            .map_err(|e| send_progress_error(e, &retry_handle, true, false, false))?;
     }
-    send_draft_message(client, &draft)
+    send_draft_message(client, &draft, AccountOperation::Send)
         .await
-        .map_err(|e| send_progress_error(e, &draft, scheduled.is_some(), true))?;
+        .map_err(|e| send_progress_error(e, &retry_handle, true, scheduled.is_some(), true))?;
     evict_draft_etag(&account, owner, &draft).await;
     // For a scheduled send-as, the draft lives in the shared mailbox, not
     // `/me`; the cancel/reschedule handle must carry the owning mailbox so
@@ -119,9 +122,9 @@ pub(crate) async fn send_raw_message(
         .await
         .map_err(|e| into_account_error(e, GraphErrorContext::graph(AccountOperation::Send)))?;
     let draft = send_created_draft(&created, "Graph MIME import did not return an id")?;
-    send_draft_message(client, &draft)
+    send_draft_message(client, &draft, AccountOperation::Send)
         .await
-        .map_err(|e| send_progress_error(e, &draft, false, true))?;
+        .map_err(|e| send_progress_error(e, &draft, true, false, true))?;
     evict_draft_etag(&account, None, &draft).await;
     Ok(sent_draft_correlation(&draft))
 }
@@ -362,12 +365,32 @@ fn send_created_draft(created: &Value, detail: &'static str) -> Result<DraftHand
     );
     Err(finish_partial(error, record))
 }
-fn send_progress_error(
+/// The partial-commit record of a send that failed after its draft existed.
+///
+/// `draft` is the retry handle: owner-qualified for a shared-mailbox draft,
+/// so the subject target a consumer reads is exactly what it passes back to
+/// `draft_send`. A retry of a failed send re-sends that draft instead of
+/// calling `send_message` again, so failures leave one draft, not one per
+/// attempt. How to resume follows the failed leg: after a failed `/send`
+/// (primary `Submitted`) any requested stamp is already committed, so the
+/// retry passes no new schedule and issues only `/send` - re-stamping would
+/// be a reschedule of a submission that may have been queued; after a failed
+/// stamp (primary `Updated`, `/send` never attempted) it passes the time
+/// again. Either way the leaf recovery still decides whether to retry at all.
+///
+/// `created` marks the draft as created in this call (`send_message`);
+/// `draft_send` created nothing, so a definite failure with nothing committed
+/// in that call is the bare leaf - the draft is untouched.
+pub(super) fn send_progress_error(
     error: AccountError,
     draft: &DraftHandle,
+    created: bool,
     stamped: bool,
     submission: bool,
 ) -> AccountError {
+    if !created && !stamped && Application::from_leaf(&error) != Application::Uncertain {
+        return error;
+    }
     let targets = StepTargets::complete(vec![TargetRef::new(
         TargetRole::Subject,
         ErrorScope::Message {
@@ -388,7 +411,9 @@ fn send_progress_error(
         },
         Application::from_leaf(&error),
     ));
-    record.committed(StepEffect::Created, targets.clone(), StepReplay::Repeatable);
+    if created {
+        record.committed(StepEffect::Created, targets.clone(), StepReplay::Repeatable);
+    }
     if stamped {
         record.committed(StepEffect::Updated, targets, StepReplay::Repeatable);
     }
@@ -402,7 +427,13 @@ mod partial_commit_tests {
     fn partial_commit_send_refusal_reports_the_orphan_draft() {
         let leaf =
             AccountError::unsupported(AccountOperation::Send, bifrost_types::Protocol::Graph);
-        let error = send_progress_error(leaf.clone(), &DraftHandle("draft".into()), false, true);
+        let error = send_progress_error(
+            leaf.clone(),
+            &DraftHandle("draft".into()),
+            true,
+            false,
+            true,
+        );
         assert_eq!(error.recovery(), leaf.recovery());
         assert_eq!(
             error.partial_commit().unwrap().steps()[0].effect(),
@@ -419,11 +450,22 @@ mod partial_commit_tests {
             }),
             GraphErrorContext::graph(AccountOperation::Send),
         );
-        let error = send_progress_error(leaf, &DraftHandle("draft".into()), false, true);
-        assert_eq!(
-            error.partial_commit().unwrap().plan().replay,
-            bifrost_types::ReplaySafety::AfterObservation
-        );
+        // Created in this call (`send_message`) or not (`draft_send`), an
+        // uncertain `/send` is always recorded and gates replay on a look.
+        for created in [true, false] {
+            let error = send_progress_error(
+                leaf.clone(),
+                &DraftHandle("draft".into()),
+                created,
+                false,
+                true,
+            );
+            assert_eq!(
+                error.partial_commit().unwrap().plan().replay,
+                bifrost_types::ReplaySafety::AfterObservation
+            );
+        }
+        let error = send_progress_error(leaf, &DraftHandle("draft".into()), true, false, true);
         assert!(
             matches!(error.recovery(), bifrost_types::RecoveryClass::Reconcile(a) if a.guidance.actions == [bifrost_types::ReconcileAction::CheckTarget,bifrost_types::ReconcileAction::DedupeByClientId])
         );

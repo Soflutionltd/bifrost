@@ -274,8 +274,9 @@ impl Account for CalendarAccount {
         &self,
         _draft: DraftHandle,
         _save_to_sent: Option<bool>,
+        _scheduled: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
-        self.inner.draft_send(_draft, _save_to_sent)
+        self.inner.draft_send(_draft, _save_to_sent, _scheduled)
     }
     fn cancel_scheduled_send(
         &self,

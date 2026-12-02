@@ -1049,11 +1049,27 @@ pub trait Account: Send + Sync {
     /// provider default. IMAP honours it; Gmail, Graph and JMAP file the Sent
     /// copy regardless (JMAP because declining would destroy the caller's own
     /// draft Email), and [`SendReceipt::sent_copy`] reports what happened.
+    ///
+    /// `scheduled` asks for deferred delivery of this draft, validated
+    /// exactly as [`SendRequest::scheduled`] is, and the receipt then carries a
+    /// [`crate::SubmissionRef::Scheduled`] handle. It is gated by
+    /// `capabilities().pim_methods.scheduled_draft_send`; where that flag is
+    /// `false`, `Some(..)` returns `Unsupported(DraftSend)` and nothing is sent.
+    /// `None` sends the draft as it stands: it does not clear a deferred-send
+    /// time the draft already carries, so such a draft can still be deferred
+    /// by the server, and the receipt then holds no cancel handle.
+    ///
+    /// This is also the retry door for a `send_message` whose draft leg
+    /// committed and whose later leg failed (Graph): the failure's
+    /// partial-commit record names the created draft as its subject target,
+    /// and re-sending that draft here, rather than calling `send_message`
+    /// again, leaves exactly one draft however many attempts fail.
     #[admission(DraftSend)]
     fn draft_send(
         &self,
         draft: DraftHandle,
         save_to_sent: Option<bool>,
+        scheduled: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>>;
 
     /// Cancel a previously scheduled (not yet delivered) send. `handle`

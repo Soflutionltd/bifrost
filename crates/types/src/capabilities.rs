@@ -368,6 +368,14 @@ pub struct PimMethodSupport {
     /// `reschedule_send`. `false` -> a scheduled request is rejected
     /// `Unsupported(Send)` and the two primitives return `Unsupported`.
     pub scheduled_send: bool => [CancelScheduledSend, RescheduleSend],
+    /// `draft_send` honours its `scheduled` argument (Graph, by stamping
+    /// `PidTagDeferredSendTime` on the existing draft). `false` -> a
+    /// `Some(..)` schedule on `draft_send` returns `Unsupported(DraftSend)`
+    /// and nothing is sent; a `None` draft send is unaffected. Separate from
+    /// `scheduled_send`, which covers `SendRequest::scheduled` and the
+    /// cancel/reschedule doors: JMAP schedules a structured send but not an
+    /// existing draft.
+    pub scheduled_draft_send: bool => [],
     /// Native send-as / send-on-behalf-of routing for a shared or
     /// delegate mailbox (Microsoft Graph: route the draft-create-and-send
     /// through the shared mailbox's `/users/{id}` client and stamp the

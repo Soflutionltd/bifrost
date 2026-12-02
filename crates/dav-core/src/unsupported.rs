@@ -189,6 +189,7 @@ macro_rules! dav_unsupported_account_methods {
         &self,
         _draft: DraftHandle,
         _save_to_sent: Option<bool>,
+        _scheduled: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
         $crate::collection_account::DavCollectionAccount::<$dialect>::unsupported_future(AccountOperation::DraftSend)
     }

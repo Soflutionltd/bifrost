@@ -37,14 +37,14 @@ pub(crate) async fn draft_update(
         return Err(unsupported_account_error(AccountOperation::DraftUpdate));
     }
     let message = message_from_draft_patch(&patch, false)?;
+    let (owner, native) = split_draft_handle(&draft);
+    let client = draft_client(&account, owner, AccountOperation::DraftUpdate)?;
     let path = format!(
         "{}/messages/{}",
-        account.mailboxes.primary().api_path_prefix(),
-        bifrost_net::url::encode_path_component(&draft.0)
+        client.api_path_prefix(),
+        bifrost_net::url::encode_path_component(&native.0)
     );
-    account
-        .mailboxes
-        .primary()
+    client
         .patch(
             Resource::Outlook,
             &path,
@@ -55,7 +55,7 @@ pub(crate) async fn draft_update(
         .map_err(|e| {
             into_account_error(e, GraphErrorContext::graph(AccountOperation::DraftUpdate))
         })?;
-    evict_draft_etag(&account, None, &draft).await;
+    evict_draft_etag(&account, owner, &native).await;
     Ok(())
 }
 
@@ -63,30 +63,89 @@ pub(crate) async fn draft_discard(
     account: GraphAccount,
     draft: DraftHandle,
 ) -> Result<(), AccountError> {
+    let (owner, native) = split_draft_handle(&draft);
+    let client = draft_client(&account, owner, AccountOperation::DraftDiscard)?;
     let path = format!(
         "{}/messages/{}",
-        account.mailboxes.primary().api_path_prefix(),
-        bifrost_net::url::encode_path_component(&draft.0)
+        client.api_path_prefix(),
+        bifrost_net::url::encode_path_component(&native.0)
     );
-    account
-        .mailboxes
-        .primary()
+    client
         .delete(Resource::Outlook, &path, bifrost_net::ReplayPolicy::Never)
         .await
         .map_err(|e| {
             into_account_error(e, GraphErrorContext::graph(AccountOperation::DraftDiscard))
         })?;
-    evict_draft_etag(&account, None, &draft).await;
+    evict_draft_etag(&account, owner, &native).await;
     Ok(())
 }
 
+/// Send an existing draft, optionally stamping a deferred-send time first.
+///
+/// This is also how a failed `send_message` is retried without piling up
+/// drafts: its failure record names the draft it created by this handle
+/// shape, and re-sending that draft here leaves exactly one draft however
+/// many attempts fail - which is what an Outlook user retrying from the
+/// Outbox sees. Failure records follow `send_message`'s, minus the create:
+/// a definite failure with nothing committed in this call is the bare leaf
+/// (the draft is untouched, the same call is the retry); a stamp committed
+/// before a failed `/send` records that stamp; an uncertain leg records an
+/// uncertain primary.
 pub(crate) async fn draft_send(
     account: GraphAccount,
     draft: DraftHandle,
+    scheduled: Option<std::time::SystemTime>,
 ) -> Result<bifrost_types::SubmissionRef, AccountError> {
-    send_draft_message(account.mailboxes.primary(), &draft).await?;
-    evict_draft_etag(&account, None, &draft).await;
-    Ok(super::send::sent_draft_correlation(&draft))
+    let operation = AccountOperation::DraftSend;
+    if let Some(at) = scheduled {
+        bifrost_types::validate_scheduled(at, None)?;
+    }
+    let deferred = scheduled
+        .map(|at| super::send::deferred_send_time_body(at, operation))
+        .transpose()?;
+    let (owner, native) = split_draft_handle(&draft);
+    let client = draft_client(&account, owner, operation)?;
+    if let Some(body) = &deferred {
+        super::send::stamp_deferred_send_time(&account, owner, &native, body, operation)
+            .await
+            .map_err(|e| super::send::send_progress_error(e, &draft, false, false, false))?;
+    }
+    send_draft_message(client, &native, operation)
+        .await
+        .map_err(|e| {
+            super::send::send_progress_error(e, &draft, false, deferred.is_some(), true)
+        })?;
+    evict_draft_etag(&account, owner, &native).await;
+    if deferred.is_some() {
+        return Ok(bifrost_types::SubmissionRef::Scheduled(
+            bifrost_types::ScheduledSendHandle(draft.0),
+        ));
+    }
+    Ok(super::send::sent_draft_correlation(&native))
+}
+
+/// Split a draft handle into its owning mailbox and native Graph id. A draft
+/// created for a send-as lives in the shared mailbox, so the handle a send
+/// failure names for it is owner-qualified (the same codec as a scheduled-send
+/// handle); a bare id is a draft in the primary mailbox, which is every handle
+/// `draft_create` returns.
+pub(super) fn split_draft_handle(draft: &DraftHandle) -> (Option<&str>, DraftHandle) {
+    let (owner, native) = super::send::decode_scheduled_send_handle(&draft.0);
+    (owner, DraftHandle(native.to_owned()))
+}
+
+/// The client that owns a draft. An owner no longer configured on the
+/// account (a share removed since the handle was minted) is refused before
+/// any request, never routed to the primary mailbox.
+pub(super) fn draft_client<'a>(
+    account: &'a GraphAccount,
+    owner: Option<&str>,
+    operation: AccountOperation,
+) -> Result<&'a GraphClient, AccountError> {
+    account
+        .mailboxes
+        .client_for_owner(owner)
+        .map_err(|e| into_account_error(e, GraphErrorContext::graph(operation)))
 }
 
 /// A confirmed draft write invalidates the observed message validator. The
@@ -336,6 +395,7 @@ pub(super) async fn post_draft_message(
 pub(super) async fn send_draft_message(
     client: &GraphClient,
     draft: &DraftHandle,
+    operation: AccountOperation,
 ) -> Result<(), AccountError> {
     let path = format!(
         "{}/messages/{}/send",
@@ -345,5 +405,5 @@ pub(super) async fn send_draft_message(
     client
         .post_empty(Resource::Outlook, &path, bifrost_net::ReplayPolicy::Never)
         .await
-        .map_err(|e| into_account_error(e, GraphErrorContext::graph(AccountOperation::Send)))
+        .map_err(|e| into_account_error(e, GraphErrorContext::graph(operation)))
 }

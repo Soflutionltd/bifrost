@@ -899,7 +899,14 @@ impl Account for GoogleAccount {
         &self,
         draft: DraftHandle,
         _save_to_sent: Option<bool>,
+        scheduled: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
+        if scheduled.is_some() {
+            return self.shutdown_future(
+                AccountOperation::DraftSend,
+                pim::scheduled_draft_send_unsupported(),
+            );
+        }
         // Gmail files the Sent copy itself and has no toggle for it, as
         // `send_message` documents for `SendRequest::save_to_sent`.
         self.shutdown_future(

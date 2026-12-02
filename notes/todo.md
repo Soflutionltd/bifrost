@@ -326,14 +326,30 @@ face.
   successful personal re-LIST retains every shared entry it did not list
   (`FolderRegistry::replace_personal`), so the old shared row survives until
   reopen. The container doors do not restrict operands to personal folders.
-- **Graph send_message leaves an orphan draft after a refused send;** each
-  automatic retry can create another. Accepted Repeatable clutter, bounded by
-  retry budgets. Orphan cleanup would be a new compensation; none exists in
-  `pim/send.rs`.
-  **Recommendation (owner: "obviously"; not a ruling):** a retry re-sends the
-  draft it already created instead of creating another; on final failure
-  exactly one draft remains, so the user keeps the message and nothing piles
-  up.
+- **A Graph send whose draft create lost its id still has no resume handle.**
+  A refused Graph send now names its draft by a handle `draft_send` takes
+  back, so retries leave one draft (reference/graph.md, "Partial commitment
+  of direct writes"). A create answered without a usable id, or whose answer
+  was lost, leaves a draft nothing names, and a consumer that answers that
+  state with another `send_message` adds one draft per attempt. Closing it
+  needs a recoverable per-send marker on the created message (for example a
+  single-value extended property carrying a client token) that a retry can
+  look up before creating again; `send_raw_message`'s MIME import path would
+  need its own check.
+- **JMAP `draft_send` refuses a schedule.** `pim_methods.scheduled_draft_send`
+  is false on JMAP although `scheduled_send` is true: a held
+  `EmailSubmission` needs an explicit envelope from the identity, which
+  `send_message` builds and `draft_send` does not. Building that envelope
+  from the draft's own headers would let JMAP resume a scheduled send on its
+  draft the way Graph does.
+- **Submission legs read `NotApplied` on a decoded failure that does not prove
+  refusal.** `Application::from_leaf` classifies anything without InFlight,
+  unreadable-success or Reconcile evidence as `NotApplied`, so a decoded 5xx
+  answer to Graph `/send` (and the equivalent leg on every provider) records
+  a `Submitted` primary as definitely not applied, although the server may
+  have queued the message. A consumer that resumes on that evidence can
+  submit twice. The question is cross-provider: should a submission leg read
+  `Uncertain` unless the answer proves refusal (a 4xx naming the request)?
 - **Mutation outcomes carry no per-id detail.**
   `MutationCounters::pending_retry` is a single count that lumps unsent work,
   exhausted retries, read-back mismatches and inconclusive read-backs, with no

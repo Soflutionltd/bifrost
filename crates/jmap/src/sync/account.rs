@@ -964,7 +964,21 @@ impl Account for JmapAccount {
         &self,
         draft: DraftHandle,
         save_to_sent: Option<bool>,
+        scheduled: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
+        // `scheduled_draft_send` is false here: a held JMAP submission needs
+        // an explicit envelope built from the sending identity, which this
+        // door does not assemble. Refused before anything is submitted, so a
+        // caller never gets an immediate send it asked to defer.
+        if scheduled.is_some() {
+            let err = super::error::unsupported_error(
+                AccountOperation::DraftSend,
+                None,
+                bifrost_types::UnsupportedReason::ScheduledSendUnavailable,
+                "JMAP draft_send does not schedule an existing draft",
+            );
+            return Box::pin(async move { Err(err) });
+        }
         let Some(submission) = self
             .registry
             .family(&self.registry.families.submission)

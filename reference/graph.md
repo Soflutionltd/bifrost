@@ -3224,9 +3224,37 @@ Created orphan with an effectless protocol primary. A stamp failure records the
 Repeatable created draft; a send failure adds any completed stamp and a Blocking
 Submitted primary. Uncertain sends gate observation with CheckTarget and
 DedupeByClientId, without ObserveOnly unless a separate barrier forbids replay.
-A refused send preserves its own recovery and reports the orphan draft. Replay
-can create another orphan, accepted clutter bounded by the retry budget; no new
-cleanup is introduced.
+A refused send preserves its own recovery and names the draft it created as the
+subject target, by its retry handle: the native id for a primary-mailbox draft,
+owner-qualified (the scheduled-send handle codec) for a send-as draft in a shared
+mailbox. The draft is kept, not compensated: an Outlook user whose send failed
+expects the message to still be there, once. A retry of that send is
+`draft_send(handle, save_to_sent, scheduled)`, never `send_message` again, so
+however many attempts fail exactly one draft remains. How to resume follows the
+failed leg. After a failed `/send` (primary `Submitted`) any requested stamp is
+already committed, so the retry passes `scheduled = None` and issues only
+`/send`; re-stamping would be a PATCH of the same property `reschedule_send`
+writes, on a submission that may have been queued. After a failed stamp
+(primary `Updated`, `/send` never attempted in that call) it passes the time
+again. The leg choice says how to resume, never whether: the leaf recovery
+still gates that, and a later refusal does not clear an earlier uncertain
+submission. Not covered: a draft create that returned no usable id, or whose
+answer was lost, leaves a draft no handle names, so a consumer that answers
+that state with another `send_message` can still add one draft per such
+attempt. `send_raw_message` names its imported draft the same way.
+
+`draft_send` routes by the handle's owner, as `draft_update` and `draft_discard`
+do; an owner no longer configured is refused before any request. With
+`scheduled = Some(at)` it validates the instant, stamps
+`PidTagDeferredSendTime` (stamp failures are `DraftSend`), sends, and returns a
+`SubmissionRef::Scheduled` handle (`pim_methods.scheduled_draft_send`).
+`None` sends the draft as it stands: an existing stamp is not cleared, so
+delivery may still be deferred, and the `Correlation` receipt carries no cancel
+handle. Its failure records mirror `send_message`'s without the create: a
+definite failure with nothing committed in the call is the bare leaf, since the
+draft is untouched and the same call is the retry; a stamp committed before a
+failed `/send` is a committed `Updated` step; an uncertain leg is an uncertain
+primary.
 
 The batch write transport drains every response and the missing-id sweep into
 BatchProgress. Public write owners choose Updated Repeatable, Deleted Repeatable

@@ -131,6 +131,7 @@ pub(crate) fn build_capabilities_for_registry(
             // is `false`; an unsupporting relay surfaces a runtime
             // `Unsupported(Send)` from the smtp boundary.
             scheduled_send: false,
+            scheduled_draft_send: false,
             // Graph-style shared-mailbox send routing is not modeled over
             // SMTP; a shared-mailbox send is `request.from` + relay
             // authorization. A `send_as` request is rejected at the
