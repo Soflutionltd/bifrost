@@ -217,21 +217,8 @@ pub(crate) async fn update(
             AccountOperation::ContactUpdate,
         ));
     }
-    // This update path does not issue a folder-aware move. Refuse the target
-    // instead of reporting success for a PATCH that only changes contact
-    // fields, which would also leave a caller-supplied version guarding no
-    // folder change at all.
-    if patch.address_book_id.is_some() {
-        return Err(
-            graph_error::unsupported_account_error(AccountOperation::ContactUpdate)
-                .into_builder()
-                .text(bifrost_types::DiagnosticText::support_only(
-                    "Graph contact updates cannot move a contact between address books".to_string(),
-                ))
-                .try_build()
-                .expect("valid account error classification"),
-        );
-    }
+    // Every local refusal of the field leg runs before any I/O, so a move is
+    // never committed for an edit that was always going to be refused.
     if patch.photo.is_some() {
         return Err(
             graph_error::unsupported_account_error(AccountOperation::ContactUpdate)
@@ -250,7 +237,7 @@ pub(crate) async fn update(
         patch.expected_version.as_ref(),
         bifrost_types::Protocol::Graph,
     )?;
-    let etag = if let Some(version) = &patch.expected_version {
+    let caller_etag = if let Some(version) = &patch.expected_version {
         Some(
             version
                 .expected_etag(
@@ -261,16 +248,390 @@ pub(crate) async fn update(
                 .to_string(),
         )
     } else {
-        get(account.clone(), contact.clone())
-            .await?
-            .version
-            .and_then(|version| version.entity_tag().map(|tag| tag.as_str().to_owned()))
+        None
     };
+    if let Some(destination) = patch.address_book_id.clone() {
+        return move_contact(account, contact, patch, caller_etag, destination).await;
+    }
+    let etag = match caller_etag {
+        Some(etag) => Some(etag),
+        None => read_etag(get(account.clone(), contact.clone()).await?),
+    };
+    patch_fields(&account, &contact, &patch, etag.as_deref()).await
+}
+
+fn read_etag(card: ContactCard) -> Option<String> {
+    card.version
+        .and_then(|version| version.entity_tag().map(|tag| tag.as_str().to_owned()))
+}
+
+/// Whether the field leg would send anything: the encoded field PATCH body is
+/// non-empty. Reading the encoder rather than the patch keeps the two in step,
+/// so a patch field the encoder does not write never earns an empty second
+/// PATCH after a move.
+fn patch_changes_content(patch: &ContactPatch) -> bool {
+    serde_json::to_value(graph_contact_from_patch(patch))
+        .ok()
+        .is_some_and(|body| body.as_object().is_some_and(|fields| !fields.is_empty()))
+}
+
+/// The answer to a move PATCH, decoded loosely so a wrong-typed id or etag
+/// cannot fail the decode and erase the evidence of where the contact now
+/// lives.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphMovedContact {
+    id: Option<Value>,
+    #[serde(rename = "@odata.etag")]
+    etag: Option<Value>,
+    parent_folder_id: Option<Value>,
+}
+
+/// A server-answered etag usable as `If-Match`: one entity tag, through the
+/// same validation a caller version gets, so a wildcard or a tag list can
+/// never stand in for the version the server just reported.
+fn single_etag(tag: Option<String>) -> Option<String> {
+    let tag = tag?;
+    bifrost_types::ServerVersion::etag(
+        bifrost_types::Protocol::Graph,
+        bifrost_types::ObjectType::Contact,
+        tag,
+    )
+    .expected_etag(
+        bifrost_types::error::Protocol::Graph,
+        AccountOperation::ContactUpdate,
+        false,
+    )
+    .ok()
+    .map(str::to_string)
+}
+
+/// A non-empty string, or nothing.
+fn usable_string(value: Option<Value>) -> Option<String> {
+    match value {
+        Some(Value::String(text)) if !text.is_empty() => Some(text),
+        _ => None,
+    }
+}
+
+/// The source read of a move, attributed to the update it is part of.
+async fn read_for_move(
+    account: &GraphAccount,
+    contact: &ContactId,
+) -> Result<GraphContact, AccountError> {
+    let prefix = account.mailboxes.primary().api_path_prefix();
+    let encoded = bifrost_net::url::encode_path_component(&contact.0);
+    let path = format!("{prefix}/contacts/{encoded}?$select=id,parentFolderId");
+    account
+        .mailboxes
+        .primary()
+        .get_json::<GraphContact>(Resource::Outlook, &path)
+        .await
+        .map_err(|error| into_error(error, AccountOperation::ContactUpdate))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphParentOnly {
+    parent_folder_id: Option<String>,
+}
+
+/// Move a primary-mailbox contact to another contact folder, then apply the
+/// patch's field edits.
+///
+/// Graph has no contact `move` action; its contact update lists
+/// `parentFolderId` as writable, so the move is a PATCH of that property
+/// alone. An Outlook user who moves a contact expects it moved, and never a
+/// false "moved", so the shape is:
+///
+/// - The source is read first: its `parentFolderId` decides a same-folder
+///   request (no move is sent; field edits go under the caller's version or
+///   that SAME read's etag, never a fresh one) and tells an ignored move from
+///   a landed one.
+/// - The move PATCH carries only `parentFolderId`, under the caller's version
+///   or the read's etag, with `ReplayPolicy::Never`: the move can change the
+///   contact id, so a blind replay could address a different item.
+/// - The answer must report the destination as the parent. The source parent
+///   back is `Protocol(ContractViolation)` (the contact did not move); any
+///   other or missing parent may hide a landed move, so it is
+///   `Protocol(PartialResponse)` (reconcile, not terminal) with an uncertain
+///   `Moved` leg. Any move failure whose evidence says the write may have
+///   landed carries the same uncertain leg.
+/// - Field edits follow as a second PATCH on the returned id under the
+///   returned etag, so an edit made between the two writes is a 412, not
+///   overwritten. Its failure carries a partial-commit record of the
+///   committed move, like a CardDAV MOVE followed by a failed PUT. The edit
+///   leg is `Blocking`: it may have consumed the etag it was guarded by.
+///
+/// `contact_update` returns `()`: the moved contact's id, which Graph may
+/// change, reaches the consumer through sync, as CardDAV moves do.
+async fn move_contact(
+    account: GraphAccount,
+    contact: ContactId,
+    patch: ContactPatch,
+    caller_etag: Option<String>,
+    destination: AddressBookId,
+) -> Result<(), AccountError> {
+    let operation = AccountOperation::ContactUpdate;
+    let scope = || bifrost_types::ErrorScope::Contact {
+        id: contact.clone(),
+    };
+    let source = read_for_move(&account, &contact).await?;
+    let Some(source_parent) = source.parent_folder_id.filter(|id| !id.is_empty()) else {
+        return Err(graph_error::protocol_violation(
+            bifrost_types::ProtocolErrorKind::MissingField,
+            operation,
+            Some(scope()),
+            bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+            "Graph contact read carried no parentFolderId to move from",
+        ));
+    };
+    let destination_id = if destination.0 == DEFAULT_CONTACTS_ID {
+        resolve_default_folder_id(&account).await?
+    } else {
+        destination.0
+    };
+    let read_etag = single_etag(source.etag);
+    if source_parent == destination_id {
+        // Already there: an Outlook user sees the contact where they asked.
+        if patch_changes_content(&patch) {
+            // The edit must be guarded by the version that showed the
+            // contact in the requested folder; unguarded, it could land on a
+            // contact moved away in between and still answer "done".
+            let Some(etag) = caller_etag.or(read_etag) else {
+                return Err(graph_error::protocol_violation(
+                    bifrost_types::ProtocolErrorKind::MissingField,
+                    operation,
+                    Some(scope()),
+                    bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+                    "Graph contact read carried no usable etag to guard a same-folder edit",
+                ));
+            };
+            return patch_fields(&account, &contact, &patch, Some(&etag)).await;
+        }
+        // Nothing to write. Without a caller version that is done; with
+        // one, the version must still reach a native precondition, so the
+        // same-folder PATCH below is sent under it and a stale version is a
+        // 412 rather than a "done" it never guarded.
+        if caller_etag.is_none() {
+            return Ok(());
+        }
+    }
+    let etag = caller_etag.or(read_etag);
+
     let prefix = account.mailboxes.primary().api_path_prefix();
     let encoded = bifrost_net::url::encode_path_component(&contact.0);
     let path = format!("{prefix}/contacts/{encoded}");
-    let body = graph_contact_from_patch(&patch);
-    let result = if let Some(etag) = etag.as_deref() {
+    let body = json!({ "parentFolderId": destination_id });
+    let client = account.mailboxes.primary();
+    let answer: Result<GraphMovedContact, _> = match etag.as_deref() {
+        Some(etag) => {
+            client
+                .patch_json_if_match(
+                    Resource::Outlook,
+                    &path,
+                    &GraphETag::from_odata_annotation(etag),
+                    &body,
+                    bifrost_net::ReplayPolicy::Never,
+                )
+                .await
+        }
+        None => {
+            client
+                .patch_json(
+                    Resource::Outlook,
+                    &path,
+                    &body,
+                    bifrost_net::ReplayPolicy::Never,
+                )
+                .await
+        }
+    };
+    // A move leg that may have landed is recorded as an uncertain `Moved`,
+    // so replay waits on observing where the contact is.
+    // Where the contact landed is unproven, so the destination identity is
+    // at best the answered id and the target list is never complete.
+    let uncertain_move = |error: AccountError, answered: Option<ContactId>| {
+        let error = error
+            .into_builder()
+            .scope(scope())
+            .try_build()
+            .expect("valid account error classification");
+        let application = bifrost_types::Application::from_leaf(&error);
+        if application != bifrost_types::Application::Uncertain {
+            return error;
+        }
+        let refs = std::iter::once(bifrost_types::TargetRef::new(
+            bifrost_types::TargetRole::Source,
+            scope(),
+        ))
+        .chain(answered.map(|id| {
+            bifrost_types::TargetRef::new(
+                bifrost_types::TargetRole::Destination,
+                bifrost_types::ErrorScope::Contact { id },
+            )
+        }))
+        .collect();
+        let record = bifrost_types::PartialCommitBuilder::new(bifrost_types::PrimaryLeg::new(
+            bifrost_types::StepEffect::Moved,
+            bifrost_types::StepTargets::at_least(refs),
+            bifrost_types::StepReplay::Blocking,
+            application,
+        ));
+        error
+            .into_builder()
+            .partial_commit(record)
+            .try_build()
+            .expect("valid contact move record")
+    };
+    let moved = answer.map_err(|error| uncertain_move(into_error(error, operation), None))?;
+    let new_id = usable_string(moved.id).map(ContactId);
+    match usable_string(moved.parent_folder_id).as_deref() {
+        Some(parent) if parent == destination_id => {}
+        // Proof the contact stayed put only when the answer is about the same
+        // contact; an answer naming another id leaves the original unresolved.
+        Some(parent)
+            if parent == source_parent && new_id.as_ref().is_none_or(|id| *id == contact) =>
+        {
+            return Err(graph_error::protocol_violation(
+                bifrost_types::ProtocolErrorKind::ContractViolation,
+                operation,
+                Some(scope()),
+                bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Acknowledged),
+                "Graph acknowledged the contact move but the contact did not move",
+            ));
+        }
+        _ => {
+            return Err(uncertain_move(
+                graph_error::protocol_violation(
+                    bifrost_types::ProtocolErrorKind::PartialResponse,
+                    operation,
+                    Some(scope()),
+                    bifrost_types::AttemptCause::unreadable_success(),
+                    "Graph contact move answer does not place the contact in the destination",
+                ),
+                new_id,
+            ));
+        }
+    }
+    if !patch_changes_content(&patch) {
+        return Ok(());
+    }
+    let moved_targets = |new: Option<&ContactId>| {
+        let refs: Vec<_> = std::iter::once(bifrost_types::TargetRef::new(
+            bifrost_types::TargetRole::Source,
+            scope(),
+        ))
+        .chain(new.map(|id| {
+            bifrost_types::TargetRef::new(
+                bifrost_types::TargetRole::Destination,
+                bifrost_types::ErrorScope::Contact { id: id.clone() },
+            )
+        }))
+        .collect();
+        if new.is_some() {
+            bifrost_types::StepTargets::complete(refs)
+        } else {
+            bifrost_types::StepTargets::at_least(refs)
+        }
+    };
+    let new_etag = single_etag(usable_string(moved.etag));
+    let (Some(new_id), Some(new_etag)) = (new_id.clone(), new_etag) else {
+        let error = graph_error::protocol_violation(
+            bifrost_types::ProtocolErrorKind::MissingField,
+            operation,
+            Some(scope()),
+            bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+            "Graph contact move answer lacks the id or etag the field edits need",
+        );
+        let mut record = bifrost_types::PartialCommitBuilder::new(
+            bifrost_types::PrimaryLeg::effectless(bifrost_types::StepTargets::unknown()),
+        );
+        record.committed(
+            bifrost_types::StepEffect::Moved,
+            moved_targets(new_id.as_ref()),
+            bifrost_types::StepReplay::Blocking,
+        );
+        return Err(error
+            .into_builder()
+            .partial_commit(record)
+            .try_build()
+            .expect("valid contact move record"));
+    };
+    patch_fields(&account, &new_id, &patch, Some(&new_etag))
+        .await
+        .map_err(|error| {
+            let mut record =
+                bifrost_types::PartialCommitBuilder::new(bifrost_types::PrimaryLeg::new(
+                    bifrost_types::StepEffect::Updated,
+                    bifrost_types::StepTargets::complete(vec![bifrost_types::TargetRef::new(
+                        bifrost_types::TargetRole::Subject,
+                        bifrost_types::ErrorScope::Contact { id: new_id.clone() },
+                    )]),
+                    bifrost_types::StepReplay::Blocking,
+                    bifrost_types::Application::from_leaf(&error),
+                ));
+            record.committed(
+                bifrost_types::StepEffect::Moved,
+                moved_targets(Some(&new_id)),
+                bifrost_types::StepReplay::Blocking,
+            );
+            error
+                .into_builder()
+                .partial_commit(record)
+                .try_build()
+                .expect("valid contact move record")
+        })
+}
+
+/// The real id of the default Contacts folder, which address books name by
+/// the synthetic `contacts` id. A top-level contact folder's parent is the
+/// default folder, and so is a default-collection contact's parent. With
+/// neither to read, the move is refused before writing rather than guessed:
+/// contact folders can also live outside Contacts, so "no folders" does not
+/// prove the source is already in the default book.
+async fn resolve_default_folder_id(account: &GraphAccount) -> Result<String, AccountError> {
+    let operation = AccountOperation::ContactUpdate;
+    let prefix = account.mailboxes.primary().api_path_prefix();
+    for path in [
+        format!("{prefix}/contactFolders?$select=parentFolderId&$top=1"),
+        format!("{prefix}/contacts?$select=parentFolderId&$top=1"),
+    ] {
+        let page = account
+            .mailboxes
+            .primary()
+            .get_json::<ODataCollection<GraphParentOnly>>(Resource::Outlook, &path)
+            .await
+            .map_err(|error| into_error(error, operation))?;
+        if let Some(parent) = page
+            .value
+            .into_iter()
+            .find_map(|item| item.parent_folder_id.filter(|id| !id.is_empty()))
+        {
+            return Ok(parent);
+        }
+    }
+    Err(graph_error::unsupported_account_error(operation)
+        .into_builder()
+        .text(bifrost_types::DiagnosticText::support_only(
+            "the default Contacts folder id could not be resolved for a move".to_string(),
+        ))
+        .try_build()
+        .expect("valid account error classification"))
+}
+
+/// The ordinary field PATCH, under `etag` when one is known.
+async fn patch_fields(
+    account: &GraphAccount,
+    contact: &ContactId,
+    patch: &ContactPatch,
+    etag: Option<&str>,
+) -> Result<(), AccountError> {
+    let prefix = account.mailboxes.primary().api_path_prefix();
+    let encoded = bifrost_net::url::encode_path_component(&contact.0);
+    let path = format!("{prefix}/contacts/{encoded}");
+    let body = graph_contact_from_patch(patch);
+    let result = if let Some(etag) = etag {
         account
             .mailboxes
             .primary()
@@ -1718,39 +2079,369 @@ mod tests {
         }
     }
 
+    fn source_read(parent: &str) -> crate::client::ScriptedRestResponse {
+        crate::client::ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            json!({"id": "contact-1", "@odata.etag": "W/\"read\"", "parentFolderId": parent}),
+        )
+    }
+
+    fn move_answer(parent: &str) -> crate::client::ScriptedRestResponse {
+        crate::client::ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            json!({"id": "contact-2", "@odata.etag": "W/\"moved\"", "parentFolderId": parent}),
+        )
+    }
+
+    fn move_patch(display_name: Option<&str>) -> ContactPatch {
+        ContactPatch {
+            address_book_id: Some(AddressBookId("folder-2".into())),
+            display_name: display_name.map(|name| Some(name.to_string())),
+            ..Default::default()
+        }
+    }
+
+    /// A move-only patch sends one PATCH carrying only `parentFolderId`,
+    /// under the source read's etag, and accepts the answer's parent.
     #[tokio::test]
-    async fn contact_update_refuses_address_book_changes_before_io() {
-        for expected_version in [
-            None,
-            Some(bifrost_types::ServerVersion::etag(
+    async fn contact_move_patches_only_the_parent_folder() {
+        let (client, account) = test_account();
+        client.script_rest([source_read("folder-1"), move_answer("folder-2")]);
+
+        update(account, ContactId("contact-1".into()), move_patch(None))
+            .await
+            .expect("verified move");
+
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[1].method, "PATCH");
+        assert_eq!(requests[1].if_match.as_deref(), Some("W/\"read\""));
+        assert_eq!(
+            requests[1].body,
+            Some(json!({"parentFolderId": "folder-2"}))
+        );
+    }
+
+    /// Field edits follow the move on the returned id under the returned
+    /// etag; the caller's version guards the move itself.
+    #[tokio::test]
+    async fn contact_move_with_edits_chains_the_move_answer_etag() {
+        let (client, account) = test_account();
+        client.script_rest([
+            source_read("folder-1"),
+            move_answer("folder-2"),
+            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+        ]);
+        let patch = ContactPatch {
+            expected_version: Some(bifrost_types::ServerVersion::etag(
                 bifrost_types::Protocol::Graph,
                 bifrost_types::ObjectType::Contact,
-                "W/\"caller-version\"",
+                "W/\"caller\"",
             )),
-        ] {
-            let (client, account) = test_account();
-            client.script_rest([]);
+            ..move_patch(Some("Ada"))
+        };
 
-            let error = update(
-                account,
-                ContactId("contact-1".into()),
-                ContactPatch {
-                    expected_version,
-                    address_book_id: Some(AddressBookId("folder-2".into())),
-                    display_name: Some(Some("Ada".into())),
-                    ..Default::default()
-                },
-            )
+        update(account, ContactId("contact-1".into()), patch)
             .await
-            .expect_err("Graph must not acknowledge an unimplemented folder move");
+            .expect("moved and saved");
 
-            assert!(matches!(
-                error.kind(),
-                bifrost_types::AccountErrorKind::Unsupported(AccountOperation::ContactUpdate)
-            ));
-            assert_eq!(error.operation(), Some(AccountOperation::ContactUpdate));
-            assert_eq!(client.wire_attempts(), 0, "nothing may be sent");
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].if_match.as_deref(), Some("W/\"caller\""));
+        assert_eq!(requests[2].method, "PATCH");
+        assert!(requests[2].url.contains("/contacts/contact-2"));
+        assert_eq!(requests[2].if_match.as_deref(), Some("W/\"moved\""));
+        let body = requests[2].body.as_ref().unwrap();
+        assert_eq!(body["displayName"], "Ada");
+        assert!(body.get("parentFolderId").is_none());
+    }
+
+    /// An answer that still names the source folder is an honest "did not
+    /// move", and the field edits are never sent.
+    #[tokio::test]
+    async fn contact_move_ignored_by_the_server_is_not_reported_moved() {
+        let (client, account) = test_account();
+        client.script_rest([
+            source_read("folder-1"),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"id": "contact-1", "@odata.etag": "W/\"same\"", "parentFolderId": "folder-1"}),
+            ),
+        ]);
+
+        let error = update(
+            account,
+            ContactId("contact-1".into()),
+            move_patch(Some("Ada")),
+        )
+        .await
+        .expect_err("an ignored move is not success");
+
+        assert!(matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::Protocol(
+                bifrost_types::ProtocolErrorKind::ContractViolation
+            )
+        ));
+        assert!(error.partial_commit().is_none());
+        assert_eq!(client.wire_attempts(), 2);
+    }
+
+    /// An answer naming neither folder may hide a landed move, so the leg
+    /// reads as uncertain rather than not applied.
+    #[tokio::test]
+    async fn contact_move_answer_with_an_unexpected_parent_is_uncertain() {
+        let (client, account) = test_account();
+        client.script_rest([source_read("folder-1"), move_answer("folder-9")]);
+
+        let error = update(account, ContactId("contact-1".into()), move_patch(None))
+            .await
+            .expect_err("unverified move");
+
+        assert!(matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::Protocol(
+                bifrost_types::ProtocolErrorKind::PartialResponse
+            )
+        ));
+        assert!(
+            !matches!(
+                error.leg_recovery(),
+                bifrost_types::RecoveryClass::ProviderContractViolation
+            ),
+            "an unverified move is not a terminal contract violation"
+        );
+        let record = error.partial_commit().expect("the move may have landed");
+        assert_eq!(
+            record.primary().application,
+            bifrost_types::Application::Uncertain
+        );
+        let targets = &record.primary().targets;
+        assert!(!targets.complete, "the landing place is unproven");
+        assert_eq!(targets.refs.len(), 2, "source and the answered id");
+    }
+
+    /// The move PATCH is never replayed: a retryable status is not retried.
+    #[tokio::test]
+    async fn contact_move_is_not_replayed() {
+        let (client, account) = test_account();
+        client.script_rest_with_retries([
+            source_read("folder-1"),
+            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+            move_answer("folder-2"),
+        ]);
+
+        update(account, ContactId("contact-1".into()), move_patch(None))
+            .await
+            .expect_err("the 503 is reported, not replayed");
+
+        assert_eq!(client.wire_attempts(), 2);
+    }
+
+    /// A same-folder request with nothing to write still sends the caller's
+    /// version as a native precondition, so a stale one is a conflict.
+    #[tokio::test]
+    async fn contact_move_to_its_own_folder_checks_a_caller_version() {
+        for (caller, conflict) in [("W/\"read\"", false), ("W/\"old\"", true)] {
+            let (client, account) = test_account();
+            client.script_rest([
+                source_read("folder-2"),
+                if conflict {
+                    crate::client::ScriptedRestResponse::empty(
+                        reqwest::StatusCode::PRECONDITION_FAILED,
+                    )
+                } else {
+                    move_answer("folder-2")
+                },
+            ]);
+            let patch = ContactPatch {
+                expected_version: Some(bifrost_types::ServerVersion::etag(
+                    bifrost_types::Protocol::Graph,
+                    bifrost_types::ObjectType::Contact,
+                    caller,
+                )),
+                ..move_patch(None)
+            };
+
+            let result = update(account, ContactId("contact-1".into()), patch).await;
+
+            if conflict {
+                assert_eq!(
+                    *result.unwrap_err().kind(),
+                    bifrost_types::AccountErrorKind::ConcurrencyConflict
+                );
+            } else {
+                result.expect("unchanged and already there");
+            }
+            let requests = client.take_rest_requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].if_match.as_deref(), Some(caller));
         }
+    }
+
+    /// A verified move whose answer has no usable id still reports the move
+    /// as committed rather than failing the decode.
+    #[tokio::test]
+    async fn contact_move_answer_without_a_usable_id_records_the_move() {
+        let (client, account) = test_account();
+        client.script_rest([
+            source_read("folder-1"),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"id": 7, "@odata.etag": "W/\"moved\"", "parentFolderId": "folder-2"}),
+            ),
+        ]);
+
+        let error = update(
+            account,
+            ContactId("contact-1".into()),
+            move_patch(Some("Ada")),
+        )
+        .await
+        .expect_err("the field leg cannot be addressed");
+
+        let record = error.partial_commit().expect("the move committed");
+        assert_eq!(
+            record.steps()[0].effect(),
+            Some(bifrost_types::StepEffect::Moved)
+        );
+        assert_eq!(client.wire_attempts(), 2, "no field PATCH");
+    }
+
+    /// A field leg rejected after a committed move reports the move.
+    #[tokio::test]
+    async fn contact_move_then_failed_edit_records_the_committed_move() {
+        let (client, account) = test_account();
+        client.script_rest([
+            source_read("folder-1"),
+            move_answer("folder-2"),
+            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::PRECONDITION_FAILED),
+        ]);
+
+        let error = update(
+            account,
+            ContactId("contact-1".into()),
+            move_patch(Some("Ada")),
+        )
+        .await
+        .expect_err("field leg failed");
+
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::ConcurrencyConflict
+        );
+        let record = error.partial_commit().expect("the move committed");
+        assert_eq!(record.steps().len(), 1);
+        assert_eq!(
+            record.steps()[0].effect(),
+            Some(bifrost_types::StepEffect::Moved)
+        );
+    }
+
+    /// A request for the folder the contact is already in sends no move;
+    /// its edits go under the same read's etag.
+    #[tokio::test]
+    async fn contact_move_to_its_own_folder_only_edits() {
+        let (client, account) = test_account();
+        client.script_rest([
+            source_read("folder-2"),
+            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+        ]);
+
+        update(
+            account,
+            ContactId("contact-1".into()),
+            move_patch(Some("Ada")),
+        )
+        .await
+        .expect("same-folder edit");
+
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].if_match.as_deref(), Some("W/\"read\""));
+        assert!(requests[1].url.contains("/contacts/contact-1"));
+        assert!(
+            requests[1]
+                .body
+                .as_ref()
+                .unwrap()
+                .get("parentFolderId")
+                .is_none()
+        );
+    }
+
+    /// The synthetic default book resolves to the real folder id through a
+    /// top-level folder's parent before the move is sent.
+    #[tokio::test]
+    async fn contact_move_into_the_default_book_resolves_its_real_id() {
+        let (client, account) = test_account();
+        client.script_rest([
+            source_read("folder-2"),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"value": [{"parentFolderId": "default-real"}]}),
+            ),
+            move_answer("default-real"),
+        ]);
+
+        update(
+            account,
+            ContactId("contact-1".into()),
+            ContactPatch {
+                address_book_id: Some(AddressBookId(DEFAULT_CONTACTS_ID.into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("moved home");
+
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[2].body,
+            Some(json!({"parentFolderId": "default-real"}))
+        );
+    }
+
+    /// With no folder and no default contact to name the default book, the
+    /// move is refused before any write.
+    #[tokio::test]
+    async fn contact_move_into_an_unresolvable_default_book_is_refused() {
+        let (client, account) = test_account();
+        client.script_rest([
+            source_read("folder-2"),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"value": []}),
+            ),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"value": []}),
+            ),
+        ]);
+
+        let error = update(
+            account,
+            ContactId("contact-1".into()),
+            ContactPatch {
+                address_book_id: Some(AddressBookId(DEFAULT_CONTACTS_ID.into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("unresolvable destination");
+
+        assert!(matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::Unsupported(AccountOperation::ContactUpdate)
+        ));
+        assert!(
+            client
+                .take_rest_requests()
+                .iter()
+                .all(|request| request.method == "GET")
+        );
     }
 
     /// Without a caller version, preserve both immediate-read guards.

@@ -199,6 +199,10 @@ pub struct ContactPatch {
     /// refuse with `Unsupported`; they must never silently discard it.
     /// `None` retains the provider's ordinary update behavior.
     pub expected_version: Option<crate::mutation::ServerVersion>,
+    /// The address book the contact should live in: a move when it differs
+    /// from the current one. A provider that cannot perform the move must
+    /// refuse it with `Unsupported`, never acknowledge it. A move may change the contact's id, which reaches the
+    /// consumer through sync rather than the update call.
     pub address_book_id: Option<AddressBookId>,
     pub display_name: Option<Option<String>>,
     pub emails: Option<Vec<ContactEmail>>,

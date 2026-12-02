@@ -932,6 +932,30 @@ impl GraphClient {
         check_response_status(response)
     }
 
+    /// `patch_if_match` that decodes the success body, for writes whose
+    /// answer is evidence the caller must check (a contact move's new parent).
+    pub(crate) async fn patch_json_if_match<T: DeserializeOwned, B: Serialize>(
+        &self,
+        resource: Resource,
+        path: &str,
+        etag: &GraphETag,
+        body: &B,
+        replay: bifrost_net::ReplayPolicy,
+    ) -> Result<T, GraphError> {
+        let url = self.api_url(path)?;
+        let response = self
+            .execute_if_match(
+                resource,
+                &url,
+                reqwest::Method::PATCH,
+                etag,
+                Some(body),
+                replay,
+            )
+            .await?;
+        parse_json_response(response)
+    }
+
     pub(crate) async fn patch_json<T: DeserializeOwned, B: Serialize>(
         &self,
         resource: Resource,

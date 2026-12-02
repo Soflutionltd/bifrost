@@ -106,3 +106,32 @@ top-level conjunct against `bodyStructure` names. Verification is only exact
 in that position, and `hasAttachment` is not a proven candidate superset of
 named parts, so neither path is a drop-in.
 
+## BUG-201 - Google contact update acknowledges an address-book change it never applies
+
+**Reported by:** the Graph contact-move work (spar, lateral).
+
+`crates/google/src/account/contacts.rs` `update` runs
+`validate_address_book(patch.address_book_id)`, which admits `google:contacts`
+and any `contactGroups/*`, and then never reads the field again: no group
+membership is added or removed. A patch asking to put a contact into
+`contactGroups/friends` returns `Ok(())` with nothing changed, a false
+"moved" - the shape Graph had before it first refused and now performs moves.
+The `ContactPatch::address_book_id` doc now states the contract (perform the
+move or refuse `Unsupported`). Fix: either refuse a target other than the
+contact's current book, or perform it as a membership change
+(`contactGroups/{id}/members:modify`), which also needs a ruling on whether a
+Google "move" between groups removes the old membership or only adds one.
+
+## BUG-202 - Graph contact update acknowledges a `photo_url` change it never writes
+
+**Reported by:** the Graph contact-move work (spar, lateral).
+
+`crates/graph/src/account/contacts.rs` refuses a raw `photo` patch as
+`Unsupported`, but `graph_contact_from_patch` never reads
+`ContactPatch::photo_url`, so a patch setting or clearing only `photo_url`
+sends an empty PATCH and returns `Ok(())`. The move path's field-leg check
+reads the encoded body, so a move never sends that empty second PATCH, but the
+plain update still reports a change it did not make. Fix: refuse a
+`photo_url` change as `Unsupported(ContactUpdate)` before I/O, like `photo`,
+unless Graph contact photos are built.
+

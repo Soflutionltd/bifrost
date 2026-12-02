@@ -437,13 +437,18 @@ face.
   stays missing, do it; a sent message without a Date shows wrong or blank in
   recipients' clients. Still blocked on the probe.
 
-- **Graph contact moves.** `crates/graph/src/account/contacts.rs`. A folder
-  change is refused as `Unsupported(ContactUpdate)` before I/O. Supporting it
-  means folder-aware move routing (Graph lists `parentFolderId` as an update
-  field).
-  **Recommendation (yardstick, not a ruling):** build it. Moving a contact
-  between folders is ordinary Outlook behaviour, and the other providers that
-  have folders support it.
+- **Graph contact moves are unprobed against Exchange.** `contact_update`
+  moves a contact by PATCHing `parentFolderId` alone (Graph has no contact
+  `move` action) and verifies the answered parent, so an ignored move is an
+  error, never a false success. A live probe should confirm that Exchange
+  honours the PATCH, keeps properties bifrost does not project, rejects a
+  stale `If-Match` on the move, and whether the id changes. Also unprobed: the
+  move and field legs address the contact as `{prefix}/contacts/{id}` in any
+  folder, as every Graph contact read and write already does, where Graph
+  documents folder-qualified routes for non-default folders.
+- **`contact_update` could return the moved contact's id.** Graph and CardDAV
+  moves can change the id, which today reaches the consumer only through
+  sync. A cross-provider trait change; needs its own ruling.
 
 - **Graph public-folder mail writes over EWS.** `crates/graph/src/account/mutate.rs`,
   `pim/messages.rs`. Flag writes, moves, destroys and the typed writers refuse

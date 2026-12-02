@@ -566,10 +566,32 @@ Contact and calendar patches accept `expected_version: Option<ServerVersion>`.
 A read-minted Graph ETag of the matching object type is sent verbatim as
 `If-Match`; a 412 is `ConcurrencyConflict`. Wrong-protocol and wrong-type
 versions are refused locally as Unsupported before I/O.
-A versioned contact update no longer fetches a validator. Contact updates
-refuse an `address_book_id` change as `Unsupported(ContactUpdate)` before I/O:
-this Graph path does not issue a folder-aware move, so it does not acknowledge
-a request to move a contact. Calendar update still reads series content for
+A versioned contact update no longer fetches a validator, except to move: a
+patch with `address_book_id` moves the contact (`move_contact` in
+`account/contacts.rs`). Graph has no contact `move` action, so the move is a
+PATCH of `parentFolderId` alone. The source is read first (failures attributed
+to `ContactUpdate`), and its parent decides a same-folder request: no move is
+sent, and any field edits go under the caller's version or that read's etag
+(with neither, the edit is refused unsent rather than sent unguarded).
+With nothing to write and no caller version it is done; with a caller version,
+the same-folder PATCH is still sent under it, so the version reaches a native
+precondition. Server-answered etags pass the caller-version validation before
+use, so a wildcard or tag list never becomes `If-Match`. The synthetic `contacts` destination
+resolves to the real default-folder id through a top-level folder's
+`parentFolderId`, else a default-collection contact's; with neither, the move
+is `Unsupported` before any write. The move PATCH is sent under the caller's
+version or the read's etag with `ReplayPolicy::Never`, since a move can change
+the contact id. Its answer must name the destination as parent: the source
+parent back, for the same id, is `Protocol(ContractViolation)` (the contact
+did not move), and any other answer is `Protocol(PartialResponse)` with
+unreadable-success evidence. That error, and any move failure whose evidence
+says the write may have landed, carries an uncertain `Moved` primary leg
+(`Blocking`). An Outlook user must never see a false "moved". Field edits
+follow as a second PATCH on the answered id under the answered etag; a failure there, or an answer without a usable id or etag for that leg,
+carries a partial-commit record of the committed `Moved` step (`Blocking`),
+and the edit leg is itself `Blocking`, since it may have consumed its etag.
+`contact_update` returns `()`, so a moved contact's new id reaches the
+consumer through sync, as with CardDAV moves. Calendar update still reads series content for
 recurrence serialization, but never substitutes that read's change key for the
 caller token. Its preflight read failure is attributed to `EventUpdate`, since
 the read is part of the update operation. An absent version retains the existing
