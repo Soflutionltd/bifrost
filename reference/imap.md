@@ -1834,7 +1834,7 @@ A `Transport(_)` kind must never carry an `Acknowledged` attempt - `try_build` r
 Partial writes attach typed records at their public owner rather than adding
 side-effect diagnostic text. Destroy records MarkedDeleted Repeatable before
 failed EXPUNGE. Two-sided patches record the add half: cache-guarded Flags are
-Repeatable because the cache is cleared; caller ConditionalFlags are Blocking
+Repeatable because the cache is cleared; caller-guarded groups are Blocking
 because their unchanged-since precondition was made false. The remove primary
 is Repeatable and retains its leaf. Item lanes read the recorded primary's
 application, never the historical successful command's evidence.
@@ -2133,6 +2133,20 @@ sending it unguarded would lose the atomic guarantee. MOVE and destroy likewise
 refuse caller versions because their complete operation has no atomic MODSEQ
 precondition. No-version operations retain the cached guards and existing
 compound behavior.
+
+Guarded and unguarded targets of one call share one mutation worker and its
+batch window, so a window opens each folder once. Within a folder, targets
+whose caller MODSEQ is equal share one `UID STORE (UNCHANGEDSINCE m)`; each
+distinct value gets its own STORE, in order of first appearance, after the
+cache-guarded groups. One command carries one guard value, and no value is
+ever widened to cover a group: the largest would admit a member that changed
+after the caller read it, the smallest would conflict members that did not.
+Caller and cache guards never share a group. A guarded occurrence of a message
+never shares a window with another occurrence of the same message (same
+folder, UIDVALIDITY and UID, under any id spelling): it closes the window
+first, so repeated writes run in submission order and are never coalesced.
+Gate, version-kind and two-sided-patch refusals are per item; an invalid
+`FlagOp` terminates the call before any target, as the unversioned door does.
 
 ## Flag observation and reassertion capability
 

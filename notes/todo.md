@@ -257,18 +257,6 @@ face.
   the proxy refused is the wrong remedy and invites a lockout loop. Gains a
   distinct proxy-authentication kind (Transport-side, no reauthorization
   advice). Adding the kind is a types change, still build work.
-- **Caller-version residue.** Ruled (2026-10-21) and largely landed. Still
-  open: JMAP PIM reads expose no caller type-state field, so a consumer has
-  nothing to hand back, although JMAP capabilities already advertise
-  `ExpectedVersion` on those doors (advertising an unusable guarantee is a
-  product question); IMAP versioned flag writes are still submitted per
-  target; other mutation families have no caller-version surface.
-  **Recommendation (owner-agreed, not a ruling):** JMAP reads return the
-  version its update doors enforce, so the advertised `ExpectedVersion` is
-  usable; where no per-object version exists, that door stops advertising it
-  (check how the doors enforce today first). IMAP per-target versioned writes
-  are performance only: batch later by `UNCHANGEDSINCE`. Other families wait
-  for a consumer; nothing is advertised there.
 - **Moves, copies and renames still derive DedupeByClientId on a
   PartialResponse.** The destroy family dropped it
   (`AccountOperation::reconcile_dedupes_by_client_id`); `BulkMove`,
@@ -446,6 +434,15 @@ face.
 ## 5. Low priority
 
 Narrow edge cases, audits with no known defect, and design work.
+
+- **JMAP `Projection::FlagsOnly` drops the Email state its flags came from.**
+  `crates/jmap/src/sync/hydrate.rs` mints `fingerprint.server_version` from the
+  `Email/get` state on `Projection::Metadata`, but the flags-only result
+  discards it, so a consumer that refreshes flags before a caller-versioned
+  flag write must use `Metadata` to get a token from the same response. Every
+  advertised JMAP door does have a usable read-side version; this is a
+  projection gap, not an unusable door. Decide whether `FlagsOnly` carries the
+  state too.
 
 - **SMTP submission `SubmissionStatus::Empty` returns `Ok` with nothing
   accepted.** `Submission::submit` (`crates/smtp/src/submission.rs`) maps a

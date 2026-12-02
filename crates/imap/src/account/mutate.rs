@@ -61,46 +61,50 @@ pub(crate) fn bulk_set_flags_if_version(
     targets: AccountStream<bifrost_types::MailMutationTarget>,
     op: FlagOp,
 ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-    bifrost_types::mutation::versioned_mail_stream(targets, move |target| {
-        if let Err(error) = account.capabilities.mutation.concurrency.gate_version(
+    // The flag operation is one per call, so an invalid one is a fault of the
+    // whole request, terminated before any target exactly as the unversioned
+    // door does; only the per-target version admission below is per item.
+    if let Err(error) = op.validate_for_account(Protocol::Imap) {
+        return Box::pin(futures::stream::once(async move {
+            SyncEvent::Terminated(error)
+        }));
+    }
+    let single_store = single_store_flag_op(&op);
+    let concurrency = account.capabilities.mutation.concurrency;
+    // Every target, guarded or not, feeds one worker, so a window opens each
+    // folder once and sends one `UID STORE (UNCHANGEDSINCE m)` per distinct
+    // caller MODSEQ `m`. A guard is never widened to cover several values:
+    // one command carries one value, and the max of a group would admit a
+    // member that moved after the caller read it, while the min would
+    // conflict members that did not. Each submission keeps its own value.
+    let submissions = targets.map(move |target| {
+        if let Err(error) = concurrency.gate_version(
             AccountOperation::UpdateFlags,
             target.expected_version.as_ref(),
             Protocol::Imap,
         ) {
-            return bifrost_types::mutation::refused_mail_target(target.id, error);
+            return Err(BatchFailure::new(target.id, error));
         }
         let Some(version) = target.expected_version else {
-            return bulk_set_flags(
-                account.clone(),
-                Box::pin(futures::stream::iter([target.id])),
-                op.clone(),
-            );
+            return Ok((target.id, None));
         };
-        let kind = match version {
-            bifrost_types::ServerVersion::ModSeq(modseq)
-                if crate::types::ModSeq::new(modseq).is_some() && single_store_flag_op(&op) =>
-            {
-                MutationKind::ConditionalFlags(
-                    op.clone(),
-                    crate::types::ModSeq::new(modseq).expect("positive version within wire bounds"),
-                )
+        match version {
+            bifrost_types::ServerVersion::ModSeq(modseq) if single_store => {
+                match crate::types::ModSeq::new(modseq) {
+                    Some(modseq) => Ok((target.id, Some(modseq))),
+                    None => Err(BatchFailure::new(
+                        target.id,
+                        AccountError::unsupported(AccountOperation::UpdateFlags, Protocol::Imap),
+                    )),
+                }
             }
-            _ => {
-                return bifrost_types::mutation::refused_mail_target(
-                    target.id,
-                    AccountError::unsupported(AccountOperation::UpdateFlags, Protocol::Imap),
-                );
-            }
-        };
-        if let Err(error) = op.validate_for_account(Protocol::Imap) {
-            return bifrost_types::mutation::refused_mail_target(target.id, error);
+            _ => Err(BatchFailure::new(
+                target.id,
+                AccountError::unsupported(AccountOperation::UpdateFlags, Protocol::Imap),
+            )),
         }
-        mutation_stream(
-            account.clone(),
-            Box::pin(futures::stream::iter([target.id])),
-            kind,
-        )
-    })
+    });
+    submission_stream(account, Box::pin(submissions), MutationKind::Flags(op))
 }
 
 // Two-sided PATCH needs two STOREs; the second cannot reuse the caller's
@@ -113,9 +117,19 @@ fn single_store_flag_op(op: &FlagOp) -> bool {
     }
 }
 
+/// One target as the mutation worker receives it: the submitted id with the
+/// caller's own MODSEQ guard when it carried one, or the local refusal its
+/// admission already decided. Only a flag write ever carries a guard.
+pub(super) type Submission = Result<
+    (bifrost_types::ObjectId, Option<crate::types::ModSeq>),
+    BatchFailure<bifrost_types::ObjectId>,
+>;
+
+/// A decoded target paired with its caller guard, as a folder group holds it.
+type DecodedSubmission = (DecodedObjectId, Option<crate::types::ModSeq>);
+
 pub(super) enum MutationKind {
     Flags(FlagOp),
-    ConditionalFlags(FlagOp, crate::types::ModSeq),
     Move(MembershipScope),
     Destroy,
     Copy(MailboxName),
@@ -143,9 +157,7 @@ fn stream_terminating(err: &AccountError) -> bool {
 
 fn mutation_operation(kind: &MutationKind) -> AccountOperation {
     match kind {
-        MutationKind::Flags(_) | MutationKind::ConditionalFlags(_, _) => {
-            AccountOperation::UpdateFlags
-        }
+        MutationKind::Flags(_) => AccountOperation::UpdateFlags,
         MutationKind::Move(_) => AccountOperation::BulkMove,
         MutationKind::Destroy => AccountOperation::BulkDestroy,
         MutationKind::Copy(_) => AccountOperation::AddToContainer,
@@ -154,7 +166,15 @@ fn mutation_operation(kind: &MutationKind) -> AccountOperation {
 
 pub(super) fn mutation_stream(
     account: ImapAccount,
-    mut targets: AccountStream<bifrost_types::ObjectId>,
+    targets: AccountStream<bifrost_types::ObjectId>,
+    kind: MutationKind,
+) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    submission_stream(account, Box::pin(targets.map(|id| Ok((id, None)))), kind)
+}
+
+pub(super) fn submission_stream(
+    account: ImapAccount,
+    mut targets: AccountStream<Submission>,
     kind: MutationKind,
 ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
     let (tx, rx) = tokio::sync::mpsc::channel(super::STREAM_CAPACITY);
@@ -168,9 +188,11 @@ pub(super) fn mutation_stream(
                 // one batch per id: a bad destination against a large target
                 // set otherwise costs one channel send per target.
                 let mut rejected = Vec::new();
-                while let Some(id) = targets.next().await {
-                    let item = id;
-                    rejected.push(ItemOutcome::Failed(BatchFailure::new(item, error.clone())));
+                while let Some(submission) = targets.next().await {
+                    rejected.push(ItemOutcome::Failed(match submission {
+                        Ok((id, _)) => BatchFailure::new(id, error.clone()),
+                        Err(refused) => refused,
+                    }));
                     if rejected.len() >= account.config.mutation_batch_size.max(1)
                         && flush_items(&mut rejected, &tx).await.is_err()
                     {
@@ -184,30 +206,69 @@ pub(super) fn mutation_stream(
                 return;
             }
         };
-        let mut grouped: HashMap<String, (MailboxName, Vec<DecodedObjectId>)> = HashMap::new();
-        // Ids that fail to decode never reach a folder group, but they are
-        // buffered against the same window as the ones that do: they ride one
-        // batch per flush instead of one batch each, and they count toward
-        // `buffered` so the undecodable half cannot grow without bound while
-        // no folder group ever reaches the flush threshold.
+        let mut grouped: HashMap<String, (MailboxName, Vec<DecodedSubmission>)> = HashMap::new();
+        // Ids that fail to decode or were refused at admission never reach a
+        // folder group, but they are buffered against the same window as the
+        // ones that do: they ride one batch per flush instead of one batch
+        // each, and they count toward `buffered` so the refused half cannot
+        // grow without bound while no folder group reaches the threshold.
         let mut undecodable = Vec::new();
         let mut buffered = 0usize;
-        while let Some(id) = targets.next().await {
-            match decode_object_id(&id, mutation_operation(&kind)) {
-                Ok(decoded) => {
-                    grouped
-                        .entry(decoded.folder.account_id())
-                        .or_insert_with(|| (decoded.folder.clone(), Vec::new()))
-                        .1
-                        .push(decoded);
+        // Messages buffered in this window, and whether any occurrence carried
+        // a caller guard. A guarded occurrence never shares a window with
+        // another occurrence of the same message: grouping by guard value
+        // could otherwise reorder two writes to one message, or coalesce
+        // them into one STORE, and the caller's second guard must be tested
+        // against the first write's result, as submitted.
+        let mut seen = HashMap::new();
+        while let Some(submission) = targets.next().await {
+            let admitted = match submission {
+                Ok(admitted) => Some(admitted),
+                Err(refused) => {
+                    undecodable.push(ItemOutcome::Failed(refused));
+                    None
                 }
-                Err(err) => {
-                    let item_id = id.clone();
-                    undecodable.push(ItemOutcome::Failed(BatchFailure::new(item_id, err)));
+            };
+            if let Some((id, guard)) = admitted {
+                match decode_object_id(&id, mutation_operation(&kind)) {
+                    Ok(decoded) => {
+                        let repeat = seen
+                            .get(&decoded.message)
+                            .is_some_and(|guarded| *guarded || guard.is_some());
+                        if repeat {
+                            if flush_items(&mut undecodable, &tx).await.is_err() {
+                                return;
+                            }
+                            if flush_mutation_groups(
+                                &account,
+                                &mut grouped,
+                                &kind,
+                                move_destination.as_ref(),
+                                &tx,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                            buffered = 0;
+                            seen.clear();
+                        }
+                        *seen.entry(decoded.message.clone()).or_insert(false) |= guard.is_some();
+                        grouped
+                            .entry(decoded.folder.account_id())
+                            .or_insert_with(|| (decoded.folder.clone(), Vec::new()))
+                            .1
+                            .push((decoded, guard));
+                    }
+                    Err(err) => {
+                        undecodable.push(ItemOutcome::Failed(BatchFailure::new(id, err)));
+                    }
                 }
             }
             buffered += 1;
             if buffered >= account.config.mutation_batch_size.max(1) {
+                seen.clear();
                 if flush_items(&mut undecodable, &tx).await.is_err() {
                     return;
                 }
@@ -269,7 +330,7 @@ async fn flush_items(
 
 async fn flush_mutation_groups(
     account: &ImapAccount,
-    grouped: &mut HashMap<String, (MailboxName, Vec<DecodedObjectId>)>,
+    grouped: &mut HashMap<String, (MailboxName, Vec<DecodedSubmission>)>,
     kind: &MutationKind,
     move_destination: Option<&MailboxName>,
     tx: &tokio::sync::mpsc::Sender<SyncEvent<ItemOutcome<MutationSuccess>>>,
@@ -339,14 +400,14 @@ async fn flush_mutation_groups(
 }
 
 fn sorted_mutation_groups(
-    grouped: HashMap<String, (MailboxName, Vec<DecodedObjectId>)>,
-) -> Vec<(MailboxName, Vec<DecodedObjectId>)> {
+    grouped: HashMap<String, (MailboxName, Vec<DecodedSubmission>)>,
+) -> Vec<(MailboxName, Vec<DecodedSubmission>)> {
     sort_mutation_group_entries(grouped.into_values().collect())
 }
 
-fn sort_mutation_group_entries(
-    mut grouped: Vec<(MailboxName, Vec<DecodedObjectId>)>,
-) -> Vec<(MailboxName, Vec<DecodedObjectId>)> {
+fn sort_mutation_group_entries<T>(
+    mut grouped: Vec<(MailboxName, Vec<T>)>,
+) -> Vec<(MailboxName, Vec<T>)> {
     grouped.sort_by(|(left, _), (right, _)| left.cmp_account_order(right));
     grouped
 }
@@ -429,7 +490,7 @@ async fn open_folder_for_mutation(
 async fn run_folder_mutation(
     account: &ImapAccount,
     folder: &MailboxName,
-    ids: Vec<DecodedObjectId>,
+    ids: Vec<DecodedSubmission>,
     kind: &MutationKind,
     move_destination: Option<&MailboxName>,
 ) -> Result<(Vec<ItemOutcome<MutationSuccess>>, u64), FolderMutationFailure> {
@@ -450,7 +511,7 @@ async fn run_folder_mutation(
 async fn run_folder_mutation_with(
     account: &ImapAccount,
     folder: &MailboxName,
-    ids: Vec<DecodedObjectId>,
+    submissions: Vec<DecodedSubmission>,
     kind: &MutationKind,
     move_destination: Option<&MailboxName>,
     operation: AccountOperation,
@@ -474,43 +535,59 @@ async fn run_folder_mutation_with(
                                 .with_folder_scope(folder),
                         ),
                     ),
-                    unaccounted: ids,
+                    unaccounted: submissions.into_iter().map(|(id, _)| id).collect(),
                     bytes_in,
                 });
             }
         };
-    let (valid, stale) = split_by_uidvalidity(ids, uidvalidity);
-    let stale_results = failed_all(stale, uidvalidity_changed_error(operation, folder));
-    if matches!(kind, MutationKind::ConditionalFlags(_, _)) && !has_modseq {
+    let (valid, stale): (Vec<_>, Vec<_>) = submissions
+        .into_iter()
+        .partition(|(id, _)| id.uidvalidity == uidvalidity);
+    let stale_results = failed_all(
+        stale.into_iter().map(|(id, _)| id).collect(),
+        uidvalidity_changed_error(operation, folder),
+    );
+    if let MutationKind::Flags(op) = kind {
         let mut results = stale_results;
+        let mut unguarded = Vec::new();
+        let mut caller_groups: Vec<(crate::types::ModSeq, Vec<DecodedObjectId>)> = Vec::new();
+        let mut refused = Vec::new();
+        for (id, guard) in valid {
+            match guard {
+                None => unguarded.push(id),
+                // A NOMODSEQ mailbox cannot test a caller's MODSEQ at all.
+                Some(_) if !has_modseq => refused.push(id),
+                Some(modseq) => {
+                    match caller_groups.iter_mut().find(|(value, _)| *value == modseq) {
+                        Some((_, ids)) => ids.push(id),
+                        None => caller_groups.push((modseq, vec![id])),
+                    }
+                }
+            }
+        }
         results.extend(failed_all(
-            valid,
+            refused,
             AccountError::unsupported(AccountOperation::UpdateFlags, Protocol::Imap),
         ));
-        return Ok((
-            results,
-            conn.connection()
-                .bytes_in()
-                .saturating_sub(previous_bytes_in),
-        ));
-    }
-    if let MutationKind::Flags(op) | MutationKind::ConditionalFlags(op, _) = kind {
-        let expected = match kind {
-            MutationKind::ConditionalFlags(_, modseq) => Some(*modseq),
-            _ => None,
-        };
-        let mut results = stale_results;
+        // Cache guards and caller guards never share a group: a caller guard
+        // must never be advanced from a push, SELECT or read cache, and the
+        // cache's opportunistic guard is not the caller's guarantee.
+        let mut groups: Vec<FlagGroup> = partition_by_modseq(&walk, uidvalidity, unguarded)
+            .into_iter()
+            .map(|(guard, ids)| FlagGroup {
+                unchanged_since: guard,
+                caller_guard: false,
+                ids,
+            })
+            .collect();
+        groups.extend(caller_groups.into_iter().map(|(modseq, ids)| FlagGroup {
+            unchanged_since: Some(modseq),
+            caller_guard: true,
+            ids,
+        }));
         results.extend(
-            run_flag_mutation_groups(
-                account,
-                &conn,
-                &walk,
-                uidvalidity,
-                valid,
-                op,
-                (expected, operation),
-            )
-            .await,
+            run_flag_mutation_groups(account, &conn, &walk, uidvalidity, groups, op, operation)
+                .await,
         );
         let bytes_in = conn
             .connection()
@@ -518,6 +595,15 @@ async fn run_folder_mutation_with(
             .saturating_sub(previous_bytes_in);
         return Ok((results, bytes_in));
     }
+    // Only a flag write admits a caller guard; every other kind is fed from
+    // `mutation_stream`, which never attaches one.
+    let valid: Vec<DecodedObjectId> = valid
+        .into_iter()
+        .map(|(id, guard)| {
+            debug_assert!(guard.is_none(), "caller guard on a non-flag mutation");
+            id
+        })
+        .collect();
     if matches!(kind, MutationKind::Destroy) {
         let mut results = stale_results;
         results.extend(
@@ -548,9 +634,7 @@ async fn run_folder_mutation_with(
     let outcome = match wire_set {
         None => None,
         Some(uid_set) => Some(match kind {
-            MutationKind::Flags(_) | MutationKind::ConditionalFlags(_, _) => {
-                unreachable!("flags handled above")
-            }
+            MutationKind::Flags(_) => unreachable!("flags handled above"),
             MutationKind::Copy(destination) => conn
                 .connection()
                 .uid_copy(
@@ -765,24 +849,34 @@ async fn run_destroy_mutation_groups(
     results
 }
 
+/// One flag STORE's worth of targets: the single `UNCHANGEDSINCE` value the
+/// command carries and where it came from. `caller_guard` is provenance, not
+/// a reading of `unchanged_since`: both a caller version and the MODSEQ cache
+/// produce a value, and only the caller's makes a half-applied two-sided
+/// patch a blocking partial commit.
+struct FlagGroup {
+    unchanged_since: Option<crate::types::ModSeq>,
+    caller_guard: bool,
+    ids: Vec<DecodedObjectId>,
+}
+
 async fn run_flag_mutation_groups(
     account: &ImapAccount,
     conn: &super::PooledConn,
     walk: &super::FolderWalk,
     uidvalidity: crate::types::UidValidity,
-    ids: Vec<DecodedObjectId>,
+    groups: Vec<FlagGroup>,
     op: &FlagOp,
-    policy: (Option<crate::types::ModSeq>, AccountOperation),
+    operation: AccountOperation,
 ) -> Vec<ItemOutcome<MutationSuccess>> {
     let folder = &walk.name;
-    let (expected, operation) = policy;
     let mut results = Vec::new();
-    // A caller guard must never be advanced from a push, SELECT or read cache.
-    let groups = match expected {
-        Some(modseq) => vec![(Some(modseq), ids)],
-        None => partition_by_modseq(walk, uidvalidity, ids),
-    };
-    for (unchanged_since, ids) in groups {
+    for FlagGroup {
+        unchanged_since,
+        caller_guard,
+        ids,
+    } in groups
+    {
         let target_batch = TargetBatch::new(ids);
         let uids: Vec<u32> = target_batch.uids().to_vec();
         let Some(uid_set) = target_batch.uid_set().cloned() else {
@@ -810,7 +904,7 @@ async fn run_flag_mutation_groups(
                         add,
                         remove,
                         unchanged_since,
-                        caller_guard: expected.is_some(),
+                        caller_guard,
                     },
                 )
                 .await,
@@ -1320,7 +1414,7 @@ pub(super) async fn result_folder_mutation(
     match run_folder_mutation_with(
         account,
         folder,
-        ids,
+        ids.into_iter().map(|id| (id, None)).collect(),
         kind,
         None,
         operation,
@@ -1529,7 +1623,7 @@ mod tests {
         let noncanonical = MailboxName::from_wire("a".into(), b"&AGE-", false);
         let groups = || {
             vec![
-                (canonical.clone(), Vec::new()),
+                (canonical.clone(), Vec::<DecodedSubmission>::new()),
                 (noncanonical.clone(), Vec::new()),
             ]
         };

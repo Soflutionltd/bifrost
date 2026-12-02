@@ -653,6 +653,87 @@ async fn caller_modseq_rejects_stale_flags_while_absent_keeps_cached_guard() {
     }
 }
 
+/// Caller-versioned flag targets share one folder open and one guarded STORE
+/// per distinct caller MODSEQ, while a repeated message with a guard runs in a
+/// later window, after the earlier write, never coalesced or reordered.
+#[tokio::test]
+async fn caller_modseq_targets_batch_by_value_and_repeats_keep_submission_order() {
+    use bifrost_types::{Account, FlagOp, MailMutationTarget, ServerVersion, SyncEvent};
+    use futures::StreamExt;
+
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let script = tokio::spawn(async move {
+        let mut commands = Vec::new();
+        let mut stores = 0;
+        while stores < 3 {
+            let line = read_line(&mut server).await;
+            let reply = if line.contains("SELECT ") {
+                format!(
+                    "{SELECT_PREAMBLE}* 3 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 5] ok\r\n* OK [HIGHESTMODSEQ 900] ok\r\n{} OK [READ-WRITE] selected\r\n",
+                    tag_of(&line)
+                )
+            } else {
+                if line.contains("UID STORE") {
+                    stores += 1;
+                }
+                format!("{} OK done\r\n", tag_of(&line))
+            };
+            commands.push(line);
+            respond(&mut server, &reply).await;
+        }
+        commands
+    });
+    let target = |uid: u32, modseq: u64| MailMutationTarget {
+        id: crate::account::encode_object_id(
+            &inbox(),
+            crate::types::UidValidity::new(5).expect("nonzero epoch"),
+            crate::types::Uid::new(uid).expect("valid protocol test value"),
+        ),
+        expected_version: Some(ServerVersion::ModSeq(modseq)),
+    };
+    let events = Arc::new(account)
+        .bulk_set_flags_if_version(
+            Box::pin(futures::stream::iter([
+                target(4, 200),
+                target(2, 100),
+                target(3, 100),
+                target(4, 50),
+            ])),
+            FlagOp::Add(bifrost_types::FlagSet::from(["$flagged".into()])),
+        )
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        matches!(events.last(), Some(SyncEvent::Done(None))),
+        "{events:?}"
+    );
+    let commands = script.await.unwrap();
+    let stores: Vec<&String> = commands
+        .iter()
+        .filter(|line| line.contains("UID STORE"))
+        .collect();
+    assert_eq!(stores.len(), 3, "{commands:?}");
+    assert!(
+        stores[0].contains("UID STORE 4 (UNCHANGEDSINCE 200)"),
+        "{stores:?}"
+    );
+    assert!(
+        stores[1].contains("UID STORE 2:3 (UNCHANGEDSINCE 100)"),
+        "{stores:?}"
+    );
+    assert!(
+        stores[2].contains("UID STORE 4 (UNCHANGEDSINCE 50)"),
+        "{stores:?}"
+    );
+    // One folder open serves both guard values of the first window.
+    assert!(commands[0].contains("SELECT "), "{commands:?}");
+    assert!(commands[1].contains("UNCHANGEDSINCE 200"), "{commands:?}");
+    assert!(commands[2].contains("UNCHANGEDSINCE 100"), "{commands:?}");
+    // The guarded repeat of UID 4 closed that window and opened its own.
+    assert!(commands[3].contains("SELECT "), "{commands:?}");
+}
+
 /// Without CONDSTORE the caller-version door is unadvertised, so a ModSeq
 /// target is refused locally before any command, not after a SELECT.
 #[tokio::test]
@@ -669,7 +750,12 @@ async fn caller_modseq_without_condstore_is_refused_before_the_wire() {
     let saw_command = Arc::new(AtomicBool::new(false));
     let seen = Arc::clone(&saw_command);
     let script = tokio::spawn(async move {
+        // The account can log out once the worker that owns it finishes, so
+        // only a SELECT counts as reaching the wire.
         let select = read_line(&mut server).await;
+        if !select.contains("SELECT ") {
+            return server;
+        }
         seen.store(true, Ordering::SeqCst);
         respond(&mut server, &format!(
             "{SELECT_PREAMBLE}* 1 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 3] ok\r\n{} OK [READ-WRITE] selected\r\n",
