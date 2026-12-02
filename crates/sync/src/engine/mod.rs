@@ -356,9 +356,20 @@ enum Departure {
     /// End the attachment and delete its server-side push subscriptions,
     /// inside the same slot-owned teardown (`detach_with_teardown`).
     DetachWithTeardown,
-    /// End the attachment and tell the factory to forget what it retains for
-    /// the id (`remove_account`).
+    /// End the attachment, delete its server-side push subscriptions exactly
+    /// as `DetachWithTeardown` does, and tell the factory to forget what it
+    /// retains for the id (`remove_account`). A user deleting an account
+    /// expects nothing of it to keep running against the server, so removal
+    /// has no push-preserving variant.
     Remove,
+}
+
+impl Departure {
+    /// Whether the slot-owned teardown deletes server-side push
+    /// subscriptions before closing.
+    fn tears_down_push(self) -> bool {
+        matches!(self, Self::DetachWithTeardown | Self::Remove)
+    }
 }
 
 /// Aborts every drained worker if teardown unwinds before awaiting them, so
@@ -381,8 +392,9 @@ struct Departed {
     /// The reopen guard the close phase took, or `None` when a reattach held
     /// it past the budget. `remove_account` keeps it through its forget.
     reopen_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-    /// The push teardown's outcome; always `Ok` unless push teardown was
-    /// requested.
+    /// The teardown's own outcome: after a normal `run`, the push phase's
+    /// result (always `Ok` for a departure that does not tear push down);
+    /// after a panicked `run`, `TeardownPanicked` for every departure.
     push: Result<(), Error>,
 }
 
@@ -706,22 +718,32 @@ impl DetachingAccount {
         // a later attach creates an independent registry. Drop unreachable
         // connection-local handles rather than retaining dead resources.
         //
-        // This does NOT delete the server-side subscriptions: per
-        // `reference/types.md` that stays the consumer's job via
-        // `SyncEngine::unsubscribe_push` BEFORE detach. Records still
-        // present here mean that call never happened, so the provider will
-        // hold live subscriptions until it expires them on its own
-        // schedule (24h for Graph). That is a consumer bug the contract
-        // cannot prevent, so it is reported rather than silently absorbed.
+        // This does NOT delete the server-side subscriptions. On a plain
+        // `detach` that is the ruled contract (push may be left to queue for
+        // a later start); a consumer that wants them gone says so with
+        // `detach_with_teardown` or `remove_account`, which delete them in the
+        // push phase above, or with `unsubscribe_push` before detaching.
+        // Records still present after a plain detach mean none of those ran,
+        // so the provider may hold live subscriptions until it expires them
+        // on its own schedule (a provider's close can release some itself,
+        // Graph's webhook rows among them, so "may"). It is reported rather
+        // than silently absorbed, because it may be a consumer bug.
+        //
+        // On a departure that tears push down, the push phase took every
+        // record it could act on, so anything here was left by a skipped
+        // phase (a reattach held the reopen lock past the budget), which has
+        // already warned and answered `PushTeardownUnconfirmed`; the
+        // consumer-bug advice would be false there.
         let stranded = slot.subscriptions.take();
-        if !stranded.is_empty() {
+        if !stranded.is_empty() && !self.teardown_push {
             tracing::warn!(
                 target: "bifrost.sync.push",
                 account = ?account_id,
                 count = stranded.len(),
-                "detached with live push subscriptions still registered; call \
-                 SyncEngine::unsubscribe_push before detach or the provider \
-                 keeps delivering until they expire",
+                "detached with live push subscriptions still registered; the \
+                 provider may keep delivering until they expire. Use \
+                 SyncEngine::detach_with_teardown or remove_account, or call \
+                 unsubscribe_push before detach, to delete them",
             );
         }
         // Workers were stopped at begin(), but provider teardown can still
@@ -817,7 +839,7 @@ fn salvage_after_panic(slot: &AccountSlot) {
     );
 }
 
-/// The push phase of `detach_with_teardown`, run inside the slot-owned
+/// The push phase of `detach_with_teardown` and `remove_account`, run inside the slot-owned
 /// teardown after `begin` sealed the registry and the close phase took the
 /// reopen lock, and before the account is closed.
 ///
@@ -1366,7 +1388,8 @@ impl SyncEngine {
     /// checkpoint store, a reattach and the provider's close all hang. It does not wait for a
     /// consumer-acked safe boundary and does not destroy server-side
     /// push subscriptions; call [`Self::unsubscribe_push`] first for that,
-    /// or [`Self::detach_with_teardown`] to do both in one step.
+    /// or [`Self::detach_with_teardown`] to do both in one step
+    /// ([`Self::remove_account`] does too, for an account deleted for good).
     ///
     /// Cancellation leaves teardown running in an owned task, retaining the
     /// lifecycle reservation until registry cleanup completes. This requires
@@ -1395,8 +1418,18 @@ impl SyncEngine {
     /// server, and a user who removes the account expects nothing of it to
     /// survive into a later account under the same id.
     ///
-    /// Like `detach`, this leaves server-side push subscriptions alone; call
-    /// [`Self::unsubscribe_push`] first to delete them.
+    /// Unlike `detach`, removal deletes the account's server-side push
+    /// subscriptions, in the same slot-owned push phase as
+    /// [`Self::detach_with_teardown`] (under the reopen lock, before the
+    /// close), and with the same outcomes: the first provider refusal is
+    /// `Error::Account`, an unconfirmed teardown is
+    /// `Error::PushTeardownUnconfirmed`. The account is removed, and the
+    /// factory forgets it, whatever the push phase answered; a push error
+    /// wins over a forget failure, which is then logged. A reattach holding
+    /// the reopen lock past the close phase's budget skips the deletes and
+    /// always reports `PushTeardownUnconfirmed`: the further lock wait below
+    /// serves only the forget, since the account is closed by then. The path
+    /// is bounded like `detach_with_teardown`, plus that further wait.
     ///
     /// The forget runs inside the owned teardown task, before the id's
     /// lifecycle reservation is released, holding the reopen lock the close
@@ -1452,7 +1485,7 @@ impl SyncEngine {
             ack_writer: owned_writer.as_ref().map(|(writer, _)| writer.clone()),
             slot,
             timeout,
-            teardown_push: departure == Departure::DetachWithTeardown,
+            teardown_push: departure.tears_down_push(),
         };
         teardown.begin();
         let lifecycle = Arc::clone(&self.lifecycle_inflight);
@@ -1505,8 +1538,9 @@ impl SyncEngine {
             // store call it was parked in, has been dropped.
             let writer_pending = owned_writer.inspect(|(writer, _)| writer.abort.abort());
             if departure == Departure::Remove {
-                // `push` is `Ok` unless the run panicked; that error wins
-                // over the forget's own result, on both branches below.
+                // `push` carries the push phase's outcome (or the run's
+                // panic); it wins over the forget's own result on both
+                // branches below, and the forget runs regardless.
                 let guard = match guard {
                     Some(guard) => Some(guard),
                     // The close phase timed out on the lock. Give it one more
@@ -1543,7 +1577,18 @@ impl SyncEngine {
                         return;
                     }
                 };
-                let result = push.and(forget(&*factory, &account_id));
+                let forgotten = forget(&*factory, &account_id);
+                if push.is_err()
+                    && let Err(error) = &forgotten
+                {
+                    tracing::warn!(
+                        target: "bifrost.sync.changes",
+                        account = ?account_id,
+                        error = %error,
+                        "factory forget failed after a push teardown error; reporting the push error"
+                    );
+                }
+                let result = push.and(forgotten);
                 drop(guard);
                 answer_and_release(reply, result, writer_pending, &lifecycle, &account_id).await;
                 return;

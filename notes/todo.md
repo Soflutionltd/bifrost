@@ -42,7 +42,8 @@ happen, plus one surface gap that matters if the consumer relies on it.
   `retire_stranded`. The guard's `Drop` task deletes the replacement's handles
   WITHOUT the reopen lock (deliberately, so a reattach never waits on its
   network calls) and takes the lock only afterwards, to retain the refusals. A
-  `detach_with_teardown` can take the lock in between, read
+  `detach_with_teardown` (or `remove_account`, which now runs the same push
+  phase) can take the lock in between, read
   `subscriptions.stranded()`, and answer `Ok` while the cleanup's failed
   delete is about to be counted. Since cutover panics now also reach this path
   (the guard keeps the replacement handles until the registry accepted
@@ -60,18 +61,12 @@ happen, plus one surface gap that matters if the consumer relies on it.
   `CheckpointStore` contract change. Also unhermetic to test: the detach-side
   join has no bite test, because its window only opens for a poll that blocks
   synchronously on another thread.
-- **`remove_account` could offer push teardown.** `crates/sync/src/engine/mod.rs`.
-  It leaves push alone and tells the consumer to call `unsubscribe_push`
-  first, a choice made while `detach_with_teardown` still composed two
-  lookups. That composition is now one slot-owned transition
-  (`Departure::DetachWithTeardown`), so a removal that also deletes push
-  subscriptions is a small step; whether removal should do it by default, or
-  through a second door, is a product ruling.
-- **Graph push expiry is stated two ways.** `crates/sync/src/engine/mod.rs`
-  (the stranded-records comment in `DetachingAccount::run` says 24h for Graph)
-  and `reference/sync.md` (push section: up to seven days for Graph basic
-  notifications). One is wrong; check Graph's current subscription lifetime
-  limits and reword both so the figure is not hard-coded in two places.
+- **Graph push expiry figure is unverified.** `reference/sync.md` (push
+  section: up to seven days for Graph basic notifications) and
+  `notes/bugs.md` BUG-190 ("seven-day expiry we request"). The engine comment
+  that said 24h no longer states a figure. Check Graph's current subscription
+  lifetime limits against what `crates/graph` actually requests, and reword
+  the reference so the figure is not hard-coded where it can drift.
 
 ## 2. Blocked on a live probe
 

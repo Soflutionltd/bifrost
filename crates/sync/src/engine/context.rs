@@ -357,10 +357,16 @@ mod tests {
         let held = Arc::clone(&engine.slot(&account_id).expect("slot").reopen_lock)
             .lock_owned()
             .await;
-        engine
-            .remove_account(&account_id)
-            .await
-            .expect("removal answers once the lock budgets are spent");
+        // Removal tears push down, and a reopen lock held past the close
+        // phase's budget skips the deletes and always reports them
+        // unconfirmed, even with nothing registered.
+        assert!(
+            matches!(
+                engine.remove_account(&account_id).await,
+                Err(Error::PushTeardownUnconfirmed { known: 0, .. })
+            ),
+            "removal answers once the lock budgets are spent, with push unconfirmed"
+        );
         assert!(
             factory.forgotten.lock().unwrap().is_empty(),
             "a forget while an open may still run would be repopulated by it"

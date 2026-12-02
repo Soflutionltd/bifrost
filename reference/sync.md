@@ -342,8 +342,10 @@ acquisition. The slot leaves `engine.accounts` at the top while the
 registry cleanup (invalidation sink, budget gate, backfill registry,
 bandwidth meter) happens at the very bottom,
 after up to four `detach_timeout` budgets of worker awaits, writer drain, the
-reopen-lock wait and `Account::close()` (five for `detach_with_teardown`, whose
-push deletes get a budget of their own).
+reopen-lock wait and `Account::close()` (five for `detach_with_teardown` and
+`remove_account`, whose push deletes get a budget of their own; a removal whose
+close phase could not take the reopen lock waits one more `detach_timeout` for
+it before answering, so its factory forget cannot race an in-flight open).
 Without the guard an attach landing in that window saw no slot, no
 in-flight entry, succeeded, and then had its brand-new registrations
 unregistered by the detach's tail - leaving an account that reported
@@ -2607,10 +2609,13 @@ possible, and plain `detach` deliberately does NOT perform it - the contract
 leaves that with the consumer, because push delivers to a consumer-owned
 endpoint and an application that shuts down wanting events to queue for
 its next start is a legitimate pattern that unconditional teardown would
-break silently. A detach with records still registered means
-`unsubscribe_push` was never called, so the provider holds live
-subscriptions until it expires them itself (up to seven days for Graph basic
-notifications); that case is logged on `bifrost.sync.push` rather than absorbed.
+break silently. A plain detach with records still registered means neither
+`unsubscribe_push` nor one of the tearing-down doors below was used, so the
+provider may hold live subscriptions until it expires them itself (up to seven
+days for Graph basic notifications); that case is logged on
+`bifrost.sync.push`, naming those doors, rather than absorbed. The tearing-down
+doors do not emit it: records left there come from a skipped push phase, which
+already answered `PushTeardownUnconfirmed`.
 
 The other intent has its own door: `SyncEngine::detach_with_teardown`, so a
 consumer that is done with the account states it once rather than remembering
@@ -2654,17 +2659,26 @@ Permanent removal has a third door: `SyncEngine::remove_account` detaches
 and then calls the slot factory's `AccountFactory::forget_account`, so state a
 factory keeps across opens (JMAP's method refusal history) does not survive
 into a later account under the same id, while plain `detach` and `reattach`
-keep it. It does not tear push down; call `unsubscribe_push` first. The forget
+keep it. It also deletes the account's push subscriptions, in the same push
+phase and with the same outcomes as `detach_with_teardown` (ruled 2026-12-02:
+a user deleting an account expects nothing of it to keep running against the
+server, so removal has no push-preserving variant). The account is removed and
+forgotten whatever the push phase answered; a push error wins over a forget
+failure, which is logged. A reopen lock held past the close phase's budget
+skips the deletes and answers `PushTeardownUnconfirmed`; the further lock wait
+below serves only the forget, since the account is closed by then. The forget
 runs inside the owned teardown task, holding the reopen lock the close phase
 took and before the lifecycle reservation is released, so neither a stale
 reattach still inside `factory.open` nor a same-id attach can see or
 repopulate the forgotten state, and dropping the caller's future cannot lose
 it. If a reopen still holds the lock after a further `detach_timeout`, the
-call answers with the detach result and the forget runs when the lock yields,
+call answers with the push phase's result and the forget runs when the lock yields,
 the id staying reserved until then. A panicking hook is reported as an error
 rather than stranding the reservation. `AccountNotAttached` forgets nothing.
-Pinned by `detach_keeps_factory_state_and_removal_forgets_it_once` and
-`removal_forgets_only_after_a_held_reopen_lock_yields`.
+Pinned by `detach_keeps_factory_state_and_removal_forgets_it_once`,
+`removal_forgets_only_after_a_held_reopen_lock_yields`,
+`removal_deletes_push_subscriptions_before_close_and_forget` and
+`a_refused_delete_is_reported_and_the_account_is_still_forgotten`.
 
 Two races with detach DO tear down, because what they would otherwise leave is
 a live subscription no handle anywhere names (ruled 2026-10-04):

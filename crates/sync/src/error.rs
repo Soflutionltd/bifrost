@@ -101,17 +101,19 @@ pub enum Error {
     Account(#[from] AccountError),
     /// The deletion of some server-side push subscriptions was not confirmed,
     /// and the provider may keep delivering to them until it expires them.
-    /// Three calls return it:
+    /// Returned by:
     ///
-    /// - `SyncEngine::detach_with_teardown`: no provider refusal explains it;
+    /// - `SyncEngine::detach_with_teardown` and `SyncEngine::remove_account`:
+    ///   no provider refusal explains it;
     ///   the teardown budget ran out, a reattach held the reopen lock past it,
     ///   a provider call panicked, or a racing reattach or subscribe could not
     ///   hand a handle back to the sealed registry. The account is detached
-    ///   either way.
+    ///   either way, and a removal still forgets it.
     /// - `SyncEngine::unsubscribe_push`: a delete timed out, panicked, or was
     ///   not reached within the call's budget, with no provider refusal. The
     ///   handles are retained for retry, unless a detach sealed the registry
-    ///   meanwhile, in which case a `detach_with_teardown` counts them.
+    ///   meanwhile, in which case a `detach_with_teardown` or
+    ///   `remove_account` counts them.
     /// - `SyncEngine::subscribe_push`: the account detached while the
     ///   subscription was being created, so it could not be registered, and
     ///   the engine's compensating delete did not confirm (whether refused,

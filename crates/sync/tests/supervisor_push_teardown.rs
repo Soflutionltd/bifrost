@@ -22,8 +22,9 @@ use std::sync::{Arc, Mutex};
 ///
 /// Observed through `unsubscribed`: after a detach and a fresh attach, a
 /// teardown must find nothing to tear down. Nothing here asserts that the
-/// SERVER-side subscription was deleted - it deliberately is not, since
-/// that stays the consumer's job via `unsubscribe_push` BEFORE detach.
+/// SERVER-side subscription was deleted - plain `detach` deliberately leaves
+/// it; `detach_with_teardown`, `remove_account` or an `unsubscribe_push`
+/// before detach are the doors that delete it.
 #[tokio::test]
 async fn detach_drops_push_records_so_a_reattach_cannot_reuse_dead_handles() {
     let account_id = AccountId("detach-clears-registry".to_owned());
