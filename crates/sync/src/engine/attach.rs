@@ -56,6 +56,10 @@ impl AttachingWriter {
                         timeout = ?close_timeout,
                         "account close timed out while unwinding attach"
                     ),
+                    CloseOutcome::Panicked => tracing::error!(
+                        target: "bifrost.sync.attach",
+                        "account close panicked while unwinding attach"
+                    ),
                 }
             }
             drop(bandwidth_budget);

@@ -37,25 +37,45 @@ not verified against the code. Verification happens when an item is worked.
 Items that leak something or report success for something that did not
 happen, plus one surface gap that matters if the consumer relies on it.
 
-- **`detach_with_teardown` resolves the account id twice.**
-  `crates/sync/src/engine/mod.rs`. It runs `unsubscribe_push(id)` and then
-  `detach(id)` as two separate lookups. A plain `detach` racing it can retire
-  slot S while `unsubscribe_push` is parked on S's reopen lock or a provider
-  delete, and a same-id `attach` can then install S2, which the trailing
-  `detach` removes: teardown hit one attachment, detach another. Even without a
-  successor, `unsubscribe_push` releases the reopen lock before `detach` claims
-  the slot, so a `subscribe_push` or recovery can install coverage in between.
-  The fix is one slot-owned transition: claim the slot first, seal
-  subscription admission, then settle push against the claimed slot before
-  closing its handle. Found while designing `remove_account`, which
-  deliberately does not compose `unsubscribe_push` for this reason.
-- **A panic in the detach teardown task strands the id's lifecycle
-  reservation.** `crates/sync/src/engine/mod.rs`, `detach_as`. The owned task
-  releases `lifecycle_inflight` only after `DetachingAccount::run` returns, so
-  a panic inside it (a provider `close` that panics, a poisoned lock
-  `expect`) leaves the id reserved for the engine's lifetime: every later
-  `attach` of that id fails. The factory forget hook is already caught; the
-  release itself is not unwind-safe.
+- **`unsubscribe_push` is not cancellation-safe.**
+  `crates/sync/src/engine/mod.rs`. It `take`s the whole registry and then
+  awaits provider deletes; a caller that drops the future mid-loop loses every
+  record not yet deleted, with nothing left able to retry them. A refusal is
+  restored through `retain_orphans`, which after a detach's seal is refused and
+  only logged. Needs the batch owned by something that survives the drop (a
+  spawned task, or records leaving the registry only after their delete
+  answers, as the reattach guard does).
+- **A refused `subscribe_push` registration's compensating delete is
+  unreported.** `crates/sync/src/engine/mod.rs`, `subscribe_push`. When the
+  seal refuses the record, the handle is deleted on a spawned task whose result
+  is discarded; a failed delete leaves a live provider subscription the caller
+  was told did not exist (`AccountNotAttached`), and a caller cancelled while
+  awaiting it releases the reopen lock with the delete still running. A
+  `detach_with_teardown` now counts a failed one through the registry's
+  stranded tally, but plain detach and the caller learn nothing.
+- **Reattach cutover can drop replacement handles on a provider panic.**
+  `crates/sync/src/engine/reattach/transaction.rs`. `guard.disarm()` moves the
+  new handles into a local before `next.capabilities()` and
+  `subscriptions.replace()`; a panic in that provider accessor after the swap
+  drops them with neither the guard nor the registry owning them.
+- **A timed-out detach worker abort does not observe the task's exit.**
+  `crates/sync/src/engine/teardown.rs`, `await_worker_until` and
+  `await_ack_writer_until`. They abort and move on, so an old writer still in a
+  poll can complete a store write (`put_ledger`) after the id is released and a
+  successor attach has written its own state. Needs a join after abort, or a
+  fence checked where the store write takes effect.
+- **`remove_account` could offer push teardown.** `crates/sync/src/engine/mod.rs`.
+  It leaves push alone and tells the consumer to call `unsubscribe_push`
+  first, a choice made while `detach_with_teardown` still composed two
+  lookups. That composition is now one slot-owned transition
+  (`Departure::DetachWithTeardown`), so a removal that also deletes push
+  subscriptions is a small step; whether removal should do it by default, or
+  through a second door, is a product ruling.
+- **Graph push expiry is stated two ways.** `crates/sync/src/engine/mod.rs`
+  (the stranded-records comment in `DetachingAccount::run` says 24h for Graph)
+  and `reference/sync.md` (push section: up to seven days for Graph basic
+  notifications). One is wrong; check Graph's current subscription lifetime
+  limits and reword both so the figure is not hard-coded in two places.
 
 ## 2. Blocked on a live probe
 

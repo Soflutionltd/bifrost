@@ -315,7 +315,8 @@ acquisition. The slot leaves `engine.accounts` at the top while the
 registry cleanup (invalidation sink, budget gate, backfill registry,
 bandwidth meter) happens at the very bottom,
 after up to four `detach_timeout` budgets of worker awaits, writer drain, the
-reopen-lock wait and `Account::close()`.
+reopen-lock wait and `Account::close()` (five for `detach_with_teardown`, whose
+push deletes get a budget of their own).
 Without the guard an attach landing in that window saw no slot, no
 in-flight entry, succeeded, and then had its brand-new registrations
 unregistered by the detach's tail - leaving an account that reported
@@ -348,6 +349,29 @@ writer sender and registry handles, and releases the reservation only after
 registry cleanup finishes. Merely releasing the reservation on cancellation
 would let a replacement race old workers and old registry cleanup. Cleanup
 requires the Tokio runtime to remain alive.
+
+A panic in that teardown must not keep the id reserved for the engine's
+lifetime, which is what it used to do: the task unwound before reaching the
+release, and every later attach of the id was refused until the app restarted.
+An enterprise user removing and re-adding an account expects that to work, so
+the release is made unwind-proof in two layers. Provider calls are contained
+where they are made: a panicking `close` (raised building its future, polling
+it, or dropping it at the timeout) is handled like a refused one, a panicking
+push delete like an unconfirmed one, and the factory's forget hook was already
+caught; `run` and `take_writer` no longer `expect` on poisoned locks. Behind
+that, `run` executes on its own spawned task, and when it panics anyway (an
+engine bug) the owner salvages the slot - aborts any workers still listed,
+drops the subscription registry with the stranded warn, retires throttles,
+drops registrations - then releases the id and answers
+`Error::TeardownPanicked` (a `remove_account` whose forget is deferred behind a
+held reopen lock answers first and releases once the forget runs, as it does
+without a panic). `begin`, which runs before either boundary exists, still
+reaches the poisoned-lock `expect`s in `SyncControl::stop`; nothing on a
+provider path poisons those locks. Workers `run` had already drained are
+aborted by a drop guard, so an unwind cannot leave them running. What salvage
+cannot reach is an old writer whose store call was already in flight, the same
+residue a timed-out writer abort leaves; stranding the id was judged the worse
+outcome. Pinned by `a_panicking_provider_close_still_releases_the_id`.
 
 `shutdown(self)` cancels the engine-root token FIRST, then enumerates attached
 accounts and calls `detach` for each (logging but not failing on per-account
@@ -2536,17 +2560,41 @@ break silently. A detach with records still registered means
 subscriptions until it expires them itself (up to seven days for Graph basic
 notifications); that case is logged on `bifrost.sync.push` rather than absorbed.
 
-The other intent has its own door: `SyncEngine::detach_with_teardown` runs
-`unsubscribe_push` and then `detach`, so a consumer that is done with the
-account states it once rather than remembering a call inside a window that
-closes silently (xc-2, ruled 2026-09-07: an explicit opt-in, leaving plain
-`detach` unchanged; unconditional teardown was rejected for breaking the
-queue-for-later pattern silently, and a warning alone still left the consumer
-with nothing to act on). The detach runs whether or not the teardown succeeded
-- a subscription the provider refused to delete is retained
-as an orphan (`teardown_unconfirmed`, not `desired`) and then dropped as stranded, with the same log line -
-and the teardown error is returned unless the detach itself failed. Pinned by
-`detach_with_teardown_tears_push_subscriptions_down_before_detaching`, beside
+The other intent has its own door: `SyncEngine::detach_with_teardown`, so a
+consumer that is done with the account states it once rather than remembering
+a call inside a window that closes silently (xc-2, ruled 2026-09-07: an
+explicit opt-in, leaving plain `detach` unchanged; unconditional teardown was
+rejected for breaking the queue-for-later pattern silently, and a warning alone
+still left the consumer with nothing to act on).
+
+It is one slot-owned transition, not `unsubscribe_push` followed by `detach`.
+Composed that way it looked the id up twice: a plain detach could retire the
+slot while the unsubscribe was parked in a provider delete, a same-id attach
+could install a successor, and the trailing detach removed the successor; and
+the unsubscribe released the reopen lock before detach claimed the slot, so a
+subscribe or reattach could install coverage that detach then stranded. Now
+the slot is claimed and `begin` seals the registry first, and the deletes run
+inside the owned teardown, after the writer phase, holding the reopen lock the
+close phase takes, and before the close. `subscribe_push` and
+`unsubscribe_push` both refuse once they see the cancelled shutdown under that
+lock, so the registry the teardown takes is everything the attachment still
+owns. A racing reattach or subscribe that had to compensate for the seal and
+could not confirm its own delete counts that handle in the registry's stranded
+tally, and the teardown reports the tally rather than answering `Ok`. If a
+reattach held the reopen lock past its budget, no delete is attempted, because
+the registry and `current` may straddle its swap and a handle paired with the
+wrong connection is a silent no-op on IMAP and JMAP; the caller is always told
+the teardown is unconfirmed, even with an empty registry, since the lock holder
+may be a `subscribe_push` whose handle has no row yet. The error's `known`
+count is a lower bound for that reason. The deletes share one fresh `detach_timeout`, a fifth
+budget on this path only, and a refusal does not stop the loop.
+
+The account is detached whatever the teardown's outcome. The first provider
+refusal is returned as `Error::Account`; otherwise a delete that timed out,
+panicked or never started, a skipped teardown, or a stranded tally is
+`Error::PushTeardownUnconfirmed`. Pinned by
+`detach_with_teardown_tears_push_subscriptions_down_before_detaching` and
+`a_detach_racing_a_parked_teardown_finds_the_slot_already_claimed`, beside
 `detach_drops_push_records_so_a_reattach_cannot_reuse_dead_handles`, which
 pins that plain `detach` still does not tear down.
 

@@ -51,6 +51,7 @@ impl RegisteredSubscription {
 pub struct SubscriptionRegistry {
     inner: Mutex<Vec<RegisteredSubscription>>,
     shutdown: CancellationToken,
+    stranded: std::sync::atomic::AtomicUsize,
 }
 
 impl SubscriptionRegistry {
@@ -59,6 +60,7 @@ impl SubscriptionRegistry {
         Self {
             inner: Mutex::new(Vec::new()),
             shutdown,
+            stranded: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -103,10 +105,26 @@ impl SubscriptionRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.shutdown.is_cancelled() {
+            self.note_stranded(restored.len());
             return false;
         }
         records.extend(restored);
         true
+    }
+
+    /// Count handles whose provider-side teardown is unconfirmed and that
+    /// could not be retained because detach had already sealed the registry.
+    /// Nothing will retry them, so the departure that asked for push teardown
+    /// reads the count and reports it rather than answering a false `Ok`.
+    pub(crate) fn note_stranded(&self, count: usize) {
+        self.stranded
+            .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Unconfirmed handles stranded against the sealed registry so far.
+    #[must_use]
+    pub(crate) fn stranded(&self) -> usize {
+        self.stranded.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn mark_unconfirmed(&self, handle: &SubscriptionHandle) {

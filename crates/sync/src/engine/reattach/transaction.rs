@@ -520,6 +520,9 @@ pub(in crate::engine) async fn reattach_account_paced(
                     refused_install += 1;
                 }
             }
+            // Not counted in the registry's stranded tally: each carried
+            // orphan is a clone of a row the refused `replace` left in place,
+            // so a `detach_with_teardown` takes and retries the original.
         }
         // The replacement open's skip lane supersedes the previous
         // one: a healed namespace disappears from it, a still-degraded

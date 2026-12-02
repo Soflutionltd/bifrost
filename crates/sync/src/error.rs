@@ -99,6 +99,29 @@ pub enum Error {
     /// other `AccountError`.
     #[error("account operation failed")]
     Account(#[from] AccountError),
+    /// `SyncEngine::detach_with_teardown` detached the account, but the
+    /// deletion of some of its server-side push subscriptions was not
+    /// confirmed and no provider refusal explains why: the teardown budget ran
+    /// out, a reattach held the reopen lock past it, a provider call panicked,
+    /// or a racing reattach or subscribe could not hand a handle back to the
+    /// sealed registry. The provider may keep delivering to those
+    /// subscriptions until it expires them. The account is detached either way.
+    ///
+    /// `known` counts the handles known to be affected and is a lower bound:
+    /// when a reattach or subscribe held the reopen lock past the budget, a
+    /// subscription it was still creating has no handle yet, so `known` may
+    /// be zero.
+    #[error(
+        "account {account:?} detached with push subscription teardown unconfirmed ({known} known)"
+    )]
+    PushTeardownUnconfirmed { account: AccountId, known: usize },
+    /// The owned teardown task of a detach panicked. The engine salvaged
+    /// what it could reach and the account is detached. The id is released
+    /// before this is returned, except for a `remove_account` whose forget is
+    /// deferred behind a held reopen lock, where it is released once the
+    /// forget runs. The panic message is in the log.
+    #[error("teardown of account {0:?} panicked; the account is detached")]
+    TeardownPanicked(AccountId),
     /// Catch-all for engine-internal errors that have no account
     /// counterpart (config validation, malformed checkpoint type, etc.).
     #[error("{0}")]

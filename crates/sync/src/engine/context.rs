@@ -236,7 +236,10 @@ impl AccountSlot {
     pub(super) fn take_writer(&self) -> Option<WriterHandle> {
         self.writer
             .lock()
-            .expect("slot writer lock poisoned")
+            // Runs in `detach_as` after the id is reserved and before the
+            // teardown task that releases it exists; a panic here would
+            // strand the reservation.
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
 
