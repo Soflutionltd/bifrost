@@ -590,7 +590,8 @@ classification the producer made.
 **three-lane** result of a `Vec<BatchItem<_>>` operation:
 `succeeded: [BatchSuccess<T, K>]`, `failed: [BatchFailure<K>]`,
 `uncertain: [BatchUncertain<K>]`, plus an `order` index so `iter()`
-replays builder push order. The lanes are closed by design - a fourth
+replays stable builder push order. Consumers correlate by each outcome's
+`item` key because iterator position carries no submission meaning. The lanes are closed by design - a fourth
 lane is a deliberate breaking change, never a wildcard-absorbed
 extension. `BatchFailure` and `BatchUncertain` each carry an
 `AccountError`; the uncertain lane is the batch analogue of an

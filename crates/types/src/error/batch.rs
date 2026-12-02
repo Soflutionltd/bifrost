@@ -78,7 +78,10 @@ impl<T, K> BatchOutcome<T, K> {
         }
     }
 
-    /// Iterate over per-item outcomes in builder push order.
+    /// Iterate over per-item outcomes in stable builder push order.
+    ///
+    /// Correlate results with submissions by each entry's `item` key.
+    /// The iterator position carries no submission meaning.
     pub fn iter(&self) -> impl Iterator<Item = BatchItemOutcome<'_, T, K>> {
         self.order.iter().map(|lane| match lane {
             BatchLane::Succeeded(index) => BatchItemOutcome::Succeeded(

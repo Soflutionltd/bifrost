@@ -5426,6 +5426,10 @@ tag, preserving the entry or barrier with absent reason detail, as historical
 ledgers do. A diagnostic vocabulary addition must not panic checkpoint writing
 or discard the underlying recovery obligation.
 
+Historical reason tag 8 represented a label-kind refusal. Label operations
+now declare their shape, so the decoder retains the associated entry or barrier
+with absent reason detail. The retired tag stays reserved.
+
 The v15 ledger reason table is canonical only when nonempty. Writers omit it
 when no encodable reason is present; decoders refuse an explicit zero count.
 Versions 3 through 14 had no reason table, so this restriction does not reject

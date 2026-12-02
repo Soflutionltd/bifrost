@@ -464,7 +464,9 @@ pub(super) fn role_from_well_known_name(name: &str) -> Option<FolderRole> {
 /// concrete folder id `container_is_trash` compares against, so a thread
 /// already sitting in Trash would be "moved" there a second time and report
 /// success instead of being destroyed. Only a resolved id is cached, for
-/// the same reason: one transient failure must not outlive itself.
+/// the same reason: a failed or empty answer must not outlive itself. An
+/// Outlook user expects a delete to fail before sending a move when its
+/// Trash destination cannot be resolved.
 pub(super) async fn trash_container_id(
     account: &GraphAccount,
     owner: Option<&str>,
@@ -497,6 +499,7 @@ pub(super) async fn trash_container_id(
     let native = folder
         .get("id")
         .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
         .ok_or_else(|| {
             pim_protocol_error(
                 AccountOperation::BulkMove,

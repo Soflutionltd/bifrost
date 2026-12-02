@@ -1324,6 +1324,38 @@ fn wire_error_access_denied_quarantines_public_folder_scope() {
     );
 }
 
+#[test]
+fn wire_subscription_access_denied_is_terminal_permission_denied() {
+    for (message, operation) in [
+        (
+            "GetStreamingEventsResponseMessage",
+            AccountOperation::PushStream,
+        ),
+        (
+            "UnsubscribeResponseMessage",
+            AccountOperation::PushUnsubscribe,
+        ),
+    ] {
+        let xml = format!(
+            r#"<m:{message} ResponseClass="Error">
+                 <m:ResponseCode>ErrorSubscriptionAccessDenied</m:ResponseCode>
+               </m:{message}>"#
+        );
+        let parsed = crate::ews::check_response_error(&xml).expect_err("subscription denied");
+        let error = ews_error_to_account_error(parsed, GraphErrorContext::ews(operation));
+        assert!(matches!(
+            error.kind(),
+            AccountErrorKind::Authorization(AccessErrorKind::PermissionDenied)
+        ));
+        assert_eq!(
+            error.recovery(),
+            &RecoveryClass::NoPermission {
+                resource: Some(ResourceKind::PushSubscription),
+            }
+        );
+    }
+}
+
 // End-to-end through the wire parse: `ErrorServerBusy` in a 200-OK
 // body must reach `Server(RateLimited)` with an `Account` throttle
 // scope so the engine holds the EWS lane's next session.

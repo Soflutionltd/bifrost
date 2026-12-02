@@ -1103,7 +1103,8 @@ those transitions therefore live on the registry holding the relevant lock.
   opened account (primary key empty, shared key its routing key); a reopen
   creates a fresh cache. This avoids re-listing all well-known folders for
   every `delete_thread` while retaining owner-correct routing. ONLY a
-  resolved folder id is cached, and a failed lookup propagates instead of
+  resolved, nonempty folder id is cached. Missing and empty ids are lookup
+  contract violations with the move still unsent. A failed lookup propagates instead of
   degrading to the well-known name `deletedItems`: that literal is a valid
   move destination but not the id `container_is_trash` compares against, so
   answering with it turns "destroy a thread already in Trash" into a
@@ -1208,7 +1209,11 @@ failure - awaits the release of the subscription it created before yielding its
 terminal item. Leaking on a terminal exit would be worse than leaking on a
 reconnect: no later session of a parked lane comes back for it. A session
 dropped before it could release leaves the entry `Orphaned` for the next
-session's start or `close()`.
+session's start or `close()`. EWS `ErrorSubscriptionAccessDenied` is a typed
+ownership refusal. Account error translation yields terminal
+`Authorization(PermissionDenied)` with `NoPermission` for
+`PushSubscription`. Restoring push requires a subscription under the
+correct account.
 
 ## Capabilities
 

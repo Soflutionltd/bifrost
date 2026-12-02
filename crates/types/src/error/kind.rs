@@ -88,7 +88,6 @@ pub enum UnsupportedReason {
     ForeignScheduledSend,
     ForeignSubmissionUnavailable,
     ContainerKind,
-    LabelKind,
     FlagOperation,
     CursorScope,
     Projection,

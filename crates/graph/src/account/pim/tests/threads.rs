@@ -242,7 +242,9 @@ async fn a_failed_trash_lookup_neither_answers_nor_caches() {
         ScriptedRestResponse::empty(reqwest::StatusCode::SERVICE_UNAVAILABLE),
         // 2. a 200 that carries no folder id
         ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({})),
-        // 3. the real answer, which is the only one worth keeping
+        // 3. a 200 that carries an empty folder id
+        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({ "id": "" })),
+        // 4. the real answer, which is the only one worth keeping
         ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({ "id": "PrimaryTrash" })),
     ]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
@@ -260,6 +262,15 @@ async fn a_failed_trash_lookup_neither_answers_nor_caches() {
     ));
     assert_eq!(no_id.scope(), Some(&ErrorScope::Account));
 
+    let empty_id = trash_container_id(&account, None, ErrorScope::Account)
+        .await
+        .expect_err("a 200 with an empty id is a contract violation");
+    assert!(matches!(
+        empty_id.kind(),
+        AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation)
+    ));
+    assert_eq!(empty_id.scope(), Some(&ErrorScope::Account));
+
     let resolved = trash_container_id(&account, None, ErrorScope::Account)
         .await
         .expect("the lookup resolves once Graph answers");
@@ -268,8 +279,8 @@ async fn a_failed_trash_lookup_neither_answers_nor_caches() {
         .await
         .expect("the resolved id is cached");
     assert_eq!(cached, resolved);
-    // Three lookups, not four: only the resolved one was retained.
-    assert_eq!(client.take_rest_requests().len(), 3);
+    // Only the fourth response entered the cache.
+    assert_eq!(client.take_rest_requests().len(), 4);
 }
 
 #[test]

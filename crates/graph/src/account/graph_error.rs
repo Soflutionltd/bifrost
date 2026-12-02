@@ -419,6 +419,13 @@ fn soap_fault_to_account_error(
         SoapFaultCode::ErrorAccessDenied => {
             PrimaryCause::Access(AccessCause::PermissionDenied { resource })
         }
+        // A subscription belongs to the account that created it. An Outlook
+        // user needs a subscription under the right account to restore push.
+        SoapFaultCode::ErrorSubscriptionAccessDenied => {
+            PrimaryCause::Access(AccessCause::PermissionDenied {
+                resource: Some(ResourceKind::PushSubscription),
+            })
+        }
         SoapFaultCode::ErrorImpersonateUserDenied => {
             PrimaryCause::Access(AccessCause::ConditionalAccessBlocked)
         }

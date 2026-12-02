@@ -530,7 +530,8 @@ scopes have distinct positional keys. Only caller-minted Vec batches use
 appears exactly once, counting repeated ids as repeated
 submissions. A whole-operation `Err` means
 nothing was transmitted. `Ok(BatchOutcome)` means every item is
-accounted for. `ItemOutcome::Uncertain` means the write may have landed
+accounted for. `BatchOutcome::iter()` follows stable builder push order.
+Consumers correlate by the outcome's `item` key. `ItemOutcome::Uncertain` means the write may have landed
 and must be read back rather than replayed blindly.
 
 `AccountOperation::is_idempotent` is the default retry input for the error
@@ -1100,6 +1101,7 @@ matching `RequestCause` variants retain support diagnostics. Both derive termina
 builder and read through `AccountError::unsupported_reason`; decoration preserves
 it and `try_build` rejects it on other kinds. It lets an enterprise client explain
 which feature or request shape is unavailable without parsing support prose.
+Consumers use the declared `LabelShape` to select label primitives.
 Ledger vocabulary version 14 appends request subkind tags 2 and 3. Historical
 rows keep their existing bytes and reject those tags before version 14.
 

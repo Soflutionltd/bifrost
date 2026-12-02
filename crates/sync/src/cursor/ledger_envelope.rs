@@ -355,7 +355,7 @@ pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
                     "ledger envelope: reason on supported error".into(),
                 ));
             }
-            digest.unsupported_reason = Some(reason);
+            digest.unsupported_reason = reason;
         }
     }
     if !reader.is_finished() {
@@ -741,7 +741,6 @@ fn encode_unsupported_reason(reason: bifrost_types::UnsupportedReason) -> Option
         bifrost_types::UnsupportedReason::ForeignScheduledSend => 5,
         bifrost_types::UnsupportedReason::ForeignSubmissionUnavailable => 6,
         bifrost_types::UnsupportedReason::ContainerKind => 7,
-        bifrost_types::UnsupportedReason::LabelKind => 8,
         bifrost_types::UnsupportedReason::FlagOperation => 9,
         bifrost_types::UnsupportedReason::CursorScope => 10,
         bifrost_types::UnsupportedReason::Projection => 11,
@@ -759,29 +758,33 @@ fn encode_unsupported_reason(reason: bifrost_types::UnsupportedReason) -> Option
     })
 }
 
-fn decode_unsupported_reason(tag: u8) -> Result<bifrost_types::UnsupportedReason, Error> {
-    match tag {
-        0 => Ok(bifrost_types::UnsupportedReason::OperationUnavailable),
-        1 => Ok(bifrost_types::UnsupportedReason::CapabilityUnavailable),
-        2 => Ok(bifrost_types::UnsupportedReason::SubmissionUnavailable),
-        3 => Ok(bifrost_types::UnsupportedReason::ScheduledSendUnavailable),
-        4 => Ok(bifrost_types::UnsupportedReason::SendAsUnavailable),
-        5 => Ok(bifrost_types::UnsupportedReason::ForeignScheduledSend),
-        6 => Ok(bifrost_types::UnsupportedReason::ForeignSubmissionUnavailable),
-        7 => Ok(bifrost_types::UnsupportedReason::ContainerKind),
-        8 => Ok(bifrost_types::UnsupportedReason::LabelKind),
-        9 => Ok(bifrost_types::UnsupportedReason::FlagOperation),
-        10 => Ok(bifrost_types::UnsupportedReason::CursorScope),
-        11 => Ok(bifrost_types::UnsupportedReason::Projection),
-        12 => Ok(bifrost_types::UnsupportedReason::RangeTransport),
-        13 => Ok(bifrost_types::UnsupportedReason::RequestShape),
-        14 => Ok(bifrost_types::UnsupportedReason::DataRepresentation),
-        15 => Ok(bifrost_types::UnsupportedReason::MissingMailboxRole),
-        16 => Ok(bifrost_types::UnsupportedReason::IdentitySelection),
-        17 => Ok(bifrost_types::UnsupportedReason::ConfigurationUnavailable),
-        18 => Ok(bifrost_types::UnsupportedReason::ConditionalRelocation),
-        other => Err(unknown_tag("unsupported reason", other)),
-    }
+fn decode_unsupported_reason(tag: u8) -> Result<Option<bifrost_types::UnsupportedReason>, Error> {
+    use bifrost_types::UnsupportedReason;
+
+    Ok(Some(match tag {
+        0 => UnsupportedReason::OperationUnavailable,
+        1 => UnsupportedReason::CapabilityUnavailable,
+        2 => UnsupportedReason::SubmissionUnavailable,
+        3 => UnsupportedReason::ScheduledSendUnavailable,
+        4 => UnsupportedReason::SendAsUnavailable,
+        5 => UnsupportedReason::ForeignScheduledSend,
+        6 => UnsupportedReason::ForeignSubmissionUnavailable,
+        7 => UnsupportedReason::ContainerKind,
+        9 => UnsupportedReason::FlagOperation,
+        10 => UnsupportedReason::CursorScope,
+        11 => UnsupportedReason::Projection,
+        12 => UnsupportedReason::RangeTransport,
+        13 => UnsupportedReason::RequestShape,
+        14 => UnsupportedReason::DataRepresentation,
+        15 => UnsupportedReason::MissingMailboxRole,
+        16 => UnsupportedReason::IdentitySelection,
+        17 => UnsupportedReason::ConfigurationUnavailable,
+        18 => UnsupportedReason::ConditionalRelocation,
+        // Label primitives now declare their shape. Read historical ledgers
+        // with this retired diagnostic tag without losing their recovery debt.
+        8 => return Ok(None),
+        other => return Err(unknown_tag("unsupported reason", other)),
+    }))
 }
 
 fn unknown_tag(what: &str, tag: u8) -> Error {
@@ -872,11 +875,24 @@ mod tests {
     #[test]
     fn every_unsupported_reason_tag_round_trips() {
         // Pin existing tags independently of the fallback for future reasons.
-        for tag in 0..=18 {
-            let reason = super::decode_unsupported_reason(tag).expect("mapped tag");
+        for tag in (0..8).chain(9..=18) {
+            let reason = super::decode_unsupported_reason(tag)
+                .expect("valid tag")
+                .expect("mapped reason");
             assert_eq!(super::encode_unsupported_reason(reason), Some(tag));
         }
         assert!(super::decode_unsupported_reason(19).is_err());
+    }
+
+    #[test]
+    fn retired_label_reason_preserves_ledger_records() {
+        let ledger = refusal_ledger(Some(bifrost_types::UnsupportedReason::OperationUnavailable));
+        let historical = super::encode_ledger_with_reasons(&ledger, |_| Some(8));
+        let restored = decode_ledger(&historical).expect("historical tag remains readable");
+        assert_eq!(
+            encode_ledger(&restored),
+            encode_ledger(&refusal_ledger(None))
+        );
     }
 
     #[test]

@@ -37,13 +37,6 @@ not verified against the code. Verification happens when an item is worked.
 Items that leak something or report success for something that did not
 happen, plus one surface gap that matters if the consumer relies on it.
 
-- **`BatchOutcome::iter()` yields builder push order, not submission order.**
-  The docs now say so; whether consumers need submission order is open.
-  **Recommendation (owner-agreed, not a ruling):** no change. Every entry
-  carries its `item` key and the builder enforces each submitted id appears
-  exactly once, so consumers pair by key, never by position. Close-out owes
-  the `iter()` doc a sentence saying so (order is stable but carries no
-  meaning).
 - **`AccountFactory` has no permanent-removal notification.** JMAP's
   per-factory method refusal history (which keeps a server that refuses an
   advertised method from looping account restarts) is pruned only through
@@ -56,12 +49,6 @@ happen, plus one surface gap that matters if the consumer relies on it.
   and a `SyncEngine` permanent-removal door beside `detach` that detaches and
   then calls it. Plain `detach` and reattach keep the history: removing an
   account forgets it, a reconnect keeps what was learned.
-- **`UnsupportedReason::LabelKind` has no producer.** Its only producers were
-  JMAP's label overrides, replaced by declared `LabelShape`s. Keep or remove is
-  the owner's call (published variant).
-  **Recommendation (owner-agreed, not a ruling):** remove. Its role moved on
-  purpose to declared `LabelShape`s; a variant nothing produces offers
-  consumers nothing. Reintroduce with a producer if one appears.
 
 ## 2. Blocked on a live probe
 
@@ -295,10 +282,12 @@ face.
 
 ### Write outcomes and compensation
 
-- **Graph BulkMove caches an empty Deleted Items folder id.** The
-  `deletedItems` lookup in `pim/containers.rs` refuses an answer without an
-  `id`, but accepts and caches `{"id":""}`, so later thread deletes route to a
-  folder id that names nothing instead of failing at the lookup.
+- **EWS release treats a subscription ownership denial as retryable cleanup.**
+  In `crates/graph/src/account/ews_stream.rs`, a buffered Unsubscribe that
+  returns `ErrorSubscriptionAccessDenied` leaves the release entry Orphaned
+  just like a transient failure. The next session and account close can
+  retry that same ID under the same account. Decide how release should retire
+  a permanently denied ID while preserving transient cleanup retries.
 - **IMAP draft_create still requires UIDPLUS.** The gate
   (`capabilities.rs`, `draft_create: has_drafts && can_identify_append`)
   existed because the door needed APPENDUID; an APPEND without one is now an

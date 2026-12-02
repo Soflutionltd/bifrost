@@ -209,6 +209,8 @@ pub(crate) enum SoapFaultCode {
     /// Microsoft EWS: caller lacks the rights to perform the operation.
     /// Routes to `Authorization(PermissionDenied)`.
     ErrorAccessDenied,
+    /// Microsoft EWS: the caller does not own the streaming subscription.
+    ErrorSubscriptionAccessDenied,
     /// Microsoft EWS: caller cannot impersonate the target user. Routes
     /// to `Authorization(ConditionalAccessBlocked)` or
     /// `PermissionDenied` depending on context (we use
@@ -250,6 +252,7 @@ impl SoapFaultCode {
             "Client" => Self::Client,
             "Server" => Self::Server,
             "ErrorAccessDenied" => Self::ErrorAccessDenied,
+            "ErrorSubscriptionAccessDenied" => Self::ErrorSubscriptionAccessDenied,
             "ErrorImpersonateUserDenied" => Self::ErrorImpersonateUserDenied,
             "ErrorServerBusy" => Self::ErrorServerBusy,
             "ErrorMailboxStoreUnavailable" => Self::ErrorMailboxStoreUnavailable,
