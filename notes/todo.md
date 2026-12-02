@@ -297,21 +297,14 @@ face.
   (check how the doors enforce today first). IMAP per-target versioned writes
   are performance only: batch later by `UNCHANGEDSINCE`. Other families wait
   for a consumer; nothing is advertised there.
-- **BulkDestroy PartialResponse derives DedupeByClientId** even though destroy
-  has no client-id deduplication. This protects Graph/JMAP's usual ambiguous
-  destroy answers from reassertion. An operation-aware derivation requires an
-  error-model ruling. The same derivation now reaches the JMAP single-id
-  doors that read an unanswered set id as `PartialResponse`: an unanswered
-  `CancelScheduledSend`, the `RescheduleSend` cancel leg (no replacement
-  create was attempted), `ContainerDelete`, `FilterDelete` and `DraftDiscard`
-  all carry `DedupeByClientId`. A reschedule-only partial-commit record with a
-  `Cancelled` Uncertain primary would drop it there, but was not built ahead
-  of the general ruling.
-  **Recommendation (owner-agreed, not a ruling):** make the central derivation
-  operation-aware. An unanswered destroy-shaped operation means "re-issue the
-  destroy; already gone counts as done" (the absent-target rule), not
-  `DedupeByClientId`. One ruling for the whole destroy family. Give the
-  `RescheduleSend` cancel leg its own partial-commit record.
+- **Moves, copies and renames still derive DedupeByClientId on a
+  PartialResponse.** The destroy family dropped it
+  (`AccountOperation::reconcile_dedupes_by_client_id`); `BulkMove`,
+  `MoveThread`, `AddToContainer`, `RemoveFromContainer`, `ContainerRename` and
+  `ContainerMove` kept it, so an ambiguous move is still never reasserted.
+  Some of these can duplicate (IMAP's COPY-based move fallback), others
+  cannot (label add/remove, rename by id). Decide per operation; the
+  predicate is the one place to change.
 - **A dedupe-bearing stream termination leaves same-round per-item
   SameRequest/AfterAuthRefresh blind retry candidates eligible.** Whether
   whole-submission dedupe should suppress these retries needs a ruling.
@@ -321,6 +314,17 @@ face.
   hygiene, not urgency.
 
 ### Write outcomes and compensation
+
+- **JMAP reschedule leg classifier misjudges two error shapes.**
+  `reschedule_leg_error` in `crates/jmap/src/sync/pim/submission.rs`, shared
+  by the cancel and replacement-create legs, raises every
+  `Error::Transport` without a local failure to `Uncertain`, so a plain HTTP
+  429 (acknowledged, explicitly throttled, nothing committed) becomes an
+  uncertain cancel or create that gates on CheckTarget. Conversely
+  `Error::UnexpectedMethodResponse` (a matching call id answered by the wrong
+  method, so no usable answer) is not in the raisable list and falls to
+  `Application::from_leaf`, reading as `NotApplied` although the write may
+  have landed. Both predate the cancel leg's record; found in its spar.
 
 - **EWS release treats a subscription ownership denial as retryable cleanup.**
   In `crates/graph/src/account/ews_stream.rs`, a buffered Unsubscribe that
@@ -471,6 +475,12 @@ face.
 
 Narrow edge cases, audits with no known defect, and design work.
 
+- **`rollback_reattach_inserts` carries two stacked doc blocks.**
+  `crates/sync/src/engine/reattach/guard.rs`: the doc comment opens with
+  "Delete the durable cursor rows an aborted reattach created..." and then,
+  without a break, starts again with "Compensate an aborted reattach by
+  deleting the cursor rows it inserted.", so rustdoc renders two summaries
+  under one item. Merge them into one doc.
 - **`DebtLedger::record_proof` is still O(open entries x proofs) in its
   discharge pass** (medium, performance). The proof-retention sweep is now
   indexed by scope (`retain_contributing_proofs`), but the loop above it calls

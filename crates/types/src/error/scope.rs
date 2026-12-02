@@ -397,6 +397,116 @@ impl AccountOperation {
         }
     }
 
+    /// Whether a `Protocol(PartialResponse)` on this operation adds
+    /// `ReconcileAction::DedupeByClientId` to its reconcile advice. Scoped to
+    /// that one derivation; an override never changes it.
+    ///
+    /// The destroy family (destroys, discards, cancellations, expunges) is
+    /// `false`: removing an object creates nothing a client id could find
+    /// twice. An enterprise user whose delete got no answer expects the
+    /// client to check whether the item is still there and delete it again,
+    /// not to be told to hunt for duplicates - and the engine protects any
+    /// target carrying dedupe advice from reassertion, which left Graph's
+    /// and JMAP's usual ambiguous destroy answer never re-issued. The
+    /// remaining `CheckTarget` means verify the ORIGINAL target: its ids,
+    /// validator or epoch. A same-named replacement (IMAP mailbox, Sieve
+    /// script, DAV URL) or a re-resolved thread membership is not that
+    /// target, and an absent scheduled-send handle is not proof the send was
+    /// cancelled (it may have gone out).
+    ///
+    /// Every other non-idempotent operation keeps dedupe advice: creates,
+    /// sends, uploads and subscriptions can duplicate, and moves, copies and
+    /// renames keep protected read-back routing until that is ruled on
+    /// separately. Idempotent operations never reach this question.
+    #[must_use]
+    pub const fn reconcile_dedupes_by_client_id(self) -> bool {
+        match self {
+            Self::BulkDestroy
+            | Self::DeleteThread
+            | Self::DraftDiscard
+            | Self::CancelScheduledSend
+            | Self::ContainerDelete
+            | Self::FilterDelete
+            | Self::ContactDelete
+            | Self::EventDelete
+            | Self::Expunge => false,
+            Self::PushSubscribe
+            | Self::Send
+            | Self::BulkMove
+            | Self::MoveThread
+            | Self::AddToContainer
+            | Self::RemoveFromContainer
+            | Self::AttachmentUpload
+            | Self::HostAttachment
+            | Self::DraftCreate
+            | Self::DraftSend
+            | Self::RescheduleSend
+            | Self::ContainerCreate
+            | Self::ContainerRename
+            | Self::ContainerMove
+            | Self::FilterCreate
+            | Self::FilterUpdate
+            | Self::ContactCreate
+            | Self::EventCreate
+            | Self::EventRsvp => true,
+            Self::UpdateFlags
+            | Self::SetStarred
+            | Self::MarkReplied
+            | Self::MarkForwarded
+            | Self::MarkMdnSent
+            | Self::SetKeyword
+            | Self::SetLabelMembership
+            | Self::SetCategory
+            | Self::SetExtendedProperty
+            | Self::SetImportance
+            | Self::SetIsRead
+            | Self::CategoryDefinitionsList
+            | Self::MessageReactionsRead
+            | Self::Discover
+            | Self::EstablishCursor
+            | Self::DiscoverCursorScopes
+            | Self::DiscoverMemberships
+            | Self::ScopeLifecycle
+            | Self::SyncInventory
+            | Self::SyncChanges
+            | Self::Hydrate
+            | Self::HydrateThread
+            | Self::HydrateMessage
+            | Self::OpenBlob
+            | Self::OpenBlobRange
+            | Self::OpenRawRfc822
+            | Self::PushUnsubscribe
+            | Self::PushStream
+            | Self::DraftUpdate
+            | Self::Search
+            | Self::SearchMessages
+            | Self::ContainersList
+            | Self::IdentitiesList
+            | Self::IdentityUpdate
+            | Self::VacationGet
+            | Self::VacationSet
+            | Self::QuotaGet
+            | Self::FiltersList
+            | Self::FilterValidate
+            | Self::AddressBooksList
+            | Self::ContactsList
+            | Self::ContactGet
+            | Self::ContactUpdate
+            | Self::ContactSearch
+            | Self::ContactAutocomplete
+            | Self::DirectorySearch
+            | Self::DirectoryGroupsList
+            | Self::DirectoryGroupExpand
+            | Self::CalendarsList
+            | Self::EventsInRange
+            | Self::EventGet
+            | Self::EventUpdate
+            | Self::EventSearch
+            | Self::EventAutocomplete
+            | Self::Close => false,
+        }
+    }
+
     #[must_use]
     pub fn is_idempotent(self) -> bool {
         // The non-idempotent set is every operation whose blind same-request

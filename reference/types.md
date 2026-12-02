@@ -550,8 +550,9 @@ destroys, uploads, and other side-effecting writers are not. A producer
 can narrow it per request with `idempotency_override(false)`: bifrost-net
 does so when a request whose replay policy forbids replay may have
 committed. The operation table alone, never the override, decides whether
-`PartialResponse` also carries `DedupeByClientId`
-(`reference/error-model.md`).
+`PartialResponse` also carries `DedupeByClientId`: it must be non-idempotent
+and `AccountOperation::reconcile_dedupes_by_client_id`, which is false for the
+destroy family (`reference/error-model.md`).
 
 ## Paginated results
 

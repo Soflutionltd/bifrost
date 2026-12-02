@@ -44,6 +44,7 @@ fn a_missing_conditional_subresponse_reconciles() {
         (AccountOperation::SetCategory, false),
         (AccountOperation::SetCategory, true),
         (AccountOperation::BulkDestroy, false),
+        (AccountOperation::BulkMove, false),
     ] {
         let error = batch_response_missing(op, None, "omitted", safe);
         if safe {
@@ -56,7 +57,9 @@ fn a_missing_conditional_subresponse_reconciles() {
                 panic!("{error:?}")
             };
             let mut expected = vec![bifrost_types::ReconcileAction::CheckTarget];
-            if op == AccountOperation::BulkDestroy {
+            // A move can duplicate; a missing permanentDelete creates
+            // nothing to deduplicate and is check-only.
+            if op == AccountOperation::BulkMove {
                 expected.push(bifrost_types::ReconcileAction::DedupeByClientId);
             }
             assert_eq!(a.guidance.actions, expected);

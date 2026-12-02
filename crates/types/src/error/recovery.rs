@@ -585,7 +585,7 @@ pub(crate) fn derive(
         AccountErrorKind::Protocol(kind) => derive_protocol(
             *kind,
             idempotent,
-            operation.is_some_and(|op| !op.is_idempotent()),
+            operation.is_some_and(|op| !op.is_idempotent() && op.reconcile_dedupes_by_client_id()),
         ),
         AccountErrorKind::Internal(_) => derive_internal(tx_state, idempotent),
     }
@@ -848,8 +848,8 @@ fn derive_protocol(
         }),
         // Partial-response signal on a non-idempotent op: the server
         // told us it committed something we cannot prove. Reconcile
-        // by probing the target and deduping by client id; do not
-        // blindly retry.
+        // by probing the target (and deduping by client id where the
+        // operation could create a duplicate); do not blindly retry.
         ProtocolErrorKind::PartialResponse => RecoveryClass::Reconcile(ReconcileAdvice {
             reason: ReconcileReason::PartialCompletionSignal,
             guidance: ReconcileGuidance {
@@ -1563,8 +1563,8 @@ mod tests {
             None,
             None,
         );
-        // Arm 2: partial-response signal, non-idempotent op. The only arm
-        // that also asks for dedupe-by-client-id.
+        // Arm 2: partial-response signal, non-idempotent op that can
+        // duplicate. The only arm that also asks for dedupe-by-client-id.
         let partial = derive(
             &AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse),
             None,
@@ -2068,12 +2068,67 @@ mod tests {
                 ],
             ),
             (
-                Some(AccountOperation::BulkDestroy),
+                Some(AccountOperation::BulkMove),
                 None,
                 vec![
                     ReconcileAction::CheckTarget,
                     ReconcileAction::DedupeByClientId,
                 ],
+            ),
+            (
+                Some(AccountOperation::RescheduleSend),
+                None,
+                vec![
+                    ReconcileAction::CheckTarget,
+                    ReconcileAction::DedupeByClientId,
+                ],
+            ),
+            // The destroy family removes objects and creates nothing a client
+            // id could find twice, so an unanswered destroy is check-only.
+            (
+                Some(AccountOperation::BulkDestroy),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::DeleteThread),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::DraftDiscard),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::CancelScheduledSend),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::ContainerDelete),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::FilterDelete),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::ContactDelete),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::EventDelete),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::Expunge),
+                None,
+                vec![ReconcileAction::CheckTarget],
             ),
             (None, Some(false), vec![ReconcileAction::CheckTarget]),
         ] {

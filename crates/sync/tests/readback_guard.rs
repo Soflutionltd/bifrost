@@ -2479,7 +2479,13 @@ fn conflict_error() -> AccountError {
     .try_build()
     .unwrap()
 }
+/// A partial response on an operation that can duplicate (a move), which is
+/// what derives `DedupeByClientId`. A destroy never does: see
+/// `partial_response_error`.
 fn dedupe_error() -> AccountError {
+    partial_response_error(bifrost_types::AccountOperation::BulkMove)
+}
+fn partial_response_error(operation: bifrost_types::AccountOperation) -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::Protocol {
         kind: bifrost_types::ProtocolErrorKind::PartialResponse,
         wire: bifrost_types::WireCause::MalformedResponse {
@@ -2487,7 +2493,7 @@ fn dedupe_error() -> AccountError {
             detail: None,
         },
     })
-    .operation(bifrost_types::AccountOperation::BulkDestroy)
+    .operation(operation)
     .try_build()
     .unwrap()
 }
@@ -3435,6 +3441,42 @@ async fn destroy_reasserts_only_a_present_object() {
         .unwrap();
     assert_eq!(counters.skipped, 1);
     assert_eq!(counters.applied, 1);
+    let doors = state.doors.lock().unwrap();
+    assert_eq!(doors.len(), 2);
+    assert_eq!(call_ids(&doors[1]), vec!["a"]);
+}
+/// Graph's missing `permanentDelete` subresponse and JMAP's unanswered
+/// destroy id are a destroy `PartialResponse`. A destroy creates nothing to
+/// deduplicate, so the advice is check-only and the target is reasserted:
+/// a present object is deleted again, an absent one is done.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_destroy_is_reasserted() {
+    let omitted = || {
+        ItemScript::Uncertain(partial_response_error(
+            bifrost_types::AccountOperation::BulkDestroy,
+        ))
+    };
+    let mut first = round(&["a"], omitted());
+    first.items.insert(ObjectId("b".into()), omitted());
+    let state = reassert_state(&["a", "b"], vec![first, round(&["a"], ItemScript::Applied)]);
+    state
+        .observations
+        .lock()
+        .unwrap()
+        .insert(ObjectId("b".into()), Observation::NotFound);
+    let (engine, id) = reassert_engine(&state, 3, 10, true, None).await;
+    let counters = engine
+        .bulk_destroy(
+            &id,
+            vec![ObjectId("a".into()), ObjectId("b".into())],
+            &vendor(),
+            ProtocolKind::Imap,
+        )
+        .await
+        .unwrap();
+    assert_eq!(counters.skipped, 1);
+    assert_eq!(counters.applied, 1);
+    assert_eq!(counters.dedupe_by_client_id, 0);
     let doors = state.doors.lock().unwrap();
     assert_eq!(doors.len(), 2);
     assert_eq!(call_ids(&doors[1]), vec!["a"]);

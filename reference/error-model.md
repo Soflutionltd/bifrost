@@ -423,7 +423,8 @@ operation is treated idempotent). The rules at altitude (read
 - **Protocol** -> parse / missing-field / contract-violation ->
   `ProviderContractViolation`; `PartialResponse` -> `Retry(SameRequest)`
   if idempotent else `Reconcile(PartialCompletionSignal, [CheckTarget])`,
-  plus `DedupeByClientId` only for a table-non-idempotent operation;
+  plus `DedupeByClientId` only for a table-non-idempotent operation outside
+  the destroy family;
   `Unknown` -> `UnknownPermanent`.
 - **Internal** -> never retried: an implementation failure is deterministic
   or has left its resource dead, and retrying one in a loop is worse than
@@ -449,9 +450,19 @@ JMAP converter treats unhandled state expiry without a cursor scope as an
 
 For a non-idempotent PartialResponse input, reconciliation always includes
 CheckTarget. DedupeByClientId is added only when the operation table itself
-calls the operation non-idempotent, independent of an override. Creates and
-sends need duplicate detection; moves and destroys retain protected read-back
-routing. Narrowed absolute writes and an absent operation get CheckTarget only.
+calls the operation non-idempotent and
+`AccountOperation::reconcile_dedupes_by_client_id` holds, independent of an
+override. Creates and sends need duplicate detection; moves, copies and renames
+retain protected read-back routing. The destroy family (destroys, thread
+deletes, draft discards, scheduled-send cancels, container, filter, contact
+and event deletes, expunges) gets CheckTarget only: removing an object
+creates nothing a client id could find twice, and an Outlook user whose
+delete got no answer expects the client to check whether the item is still
+there and delete it again. That CheckTarget means the ORIGINAL target - its
+ids, validator or epoch - never a same-named replacement or a re-resolved
+thread membership, and an absent scheduled-send handle does not prove the
+cancel landed (the send may have gone out). Narrowed absolute writes and an
+absent operation get CheckTarget only.
 
 ### Local refusals
 

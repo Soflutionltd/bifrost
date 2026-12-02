@@ -1790,9 +1790,25 @@ mod campaign_tests {
                 detail: None,
             },
         })
+        .operation(AccountOperation::BulkMove)
+        .try_build()
+        .unwrap();
+        // A destroy's partial response creates nothing to deduplicate, so it
+        // is check-only and reassertable.
+        let destroy_partial = AccountErrorBuilder::new(PrimaryCause::Protocol {
+            kind: ProtocolErrorKind::PartialResponse,
+            wire: WireCause::MalformedResponse {
+                protocol: Protocol::Graph,
+                detail: None,
+            },
+        })
         .operation(AccountOperation::BulkDestroy)
         .try_build()
         .unwrap();
+        assert_eq!(
+            uncertain_origin(&destroy_partial),
+            ReadbackOrigin::Reassertable
+        );
         let engine = origin_error(PrimaryCause::State(StateCause::CursorInvalid {
             scope: CursorScope::Account,
         }));

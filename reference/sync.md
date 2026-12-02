@@ -2894,12 +2894,17 @@ reachability depends on the original recovery evidence:
 
 | Destroy outcome | Read-back origin |
 |---|---|
-| Graph missing permanentDelete subresponse or JMAP unanswered destroy id, Protocol PartialResponse | Protected: CheckTarget plus DedupeByClientId |
+| Graph missing permanentDelete subresponse or JMAP unanswered destroy id, Protocol PartialResponse | Reassertable: CheckTarget only |
 | In-flight transport drop, throttle, quota, unavailable, or internal failure with CheckTarget-only advice | Reassertable |
 | Bare omission without a termination | Reassertable |
+| Engine, terminal or unknown recovery | Protected |
 
-Thus Graph and JMAP's usual partial-response destroy ambiguity remains
-observation-only. Replay-token semantics and error derivation are unchanged.
+A destroy creates nothing a client id could find twice, so the error model
+derives no `DedupeByClientId` for the destroy family
+(`AccountOperation::reconcile_dedupes_by_client_id`). Graph and JMAP's usual
+ambiguous destroy answer is therefore read back and, where the object is
+still present, deleted again; an absent object is `Skipped`. That is what an
+enterprise user who deleted a message expects: it leaves the view.
 
 `SyncEngine::bulk_move` and `SyncEngine::bulk_move_from` use the move
 arm, which submits through

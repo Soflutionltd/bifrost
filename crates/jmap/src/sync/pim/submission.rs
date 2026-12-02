@@ -60,6 +60,36 @@ fn submission_targets(id: Option<&str>) -> StepTargets {
         )])
     })
 }
+/// A reschedule write's leaf and its application, shared by the cancel and
+/// the replacement-create legs: `from_leaf` (a refusal is `NotApplied`; a
+/// transport drop or `serverPartialFail` is already `Uncertain`), raised to
+/// `Uncertain` only for an undecodable or missing result, or a wire transport
+/// failure, and never over explicit `Unsent` evidence: a refused connection
+/// must not be declared uncertain.
+fn reschedule_leg_error(error: crate::Error) -> (AccountError, Application) {
+    let raisable = matches!(
+        &error,
+        crate::Error::EnvelopeDecode(_)
+            | crate::Error::ResultDecode { .. }
+            | crate::Error::IdUnanswered { .. }
+            | crate::Error::IdContradicted { .. }
+            | crate::Error::CallNotFound(_)
+    ) || matches!(&error, crate::Error::Transport(transport) if transport.local_failure().is_none());
+    let error = answer_error(AccountOperation::RescheduleSend)(error);
+    let unsent = error.chain().iter().any(|cause| {
+        matches!(
+            cause,
+            bifrost_types::Cause::Attempt(attempt)
+                if attempt.transmission_state == bifrost_types::TransmissionState::Unsent
+        )
+    });
+    let application = if raisable && !unsent {
+        Application::Uncertain
+    } else {
+        Application::from_leaf(&error)
+    };
+    (error, application)
+}
 fn submission_create_error(
     error: crate::Error,
     operation: AccountOperation,
@@ -1047,17 +1077,34 @@ pub(crate) fn reschedule_send(
         cancel
             .update(submission_id.clone())
             .undo_status(UndoStatus::Canceled);
+        // The cancel leg carries its own record: a lone `Cancelled` primary on
+        // the original submission, `Blocking`, nothing committed and no
+        // replacement attempted. The record's projection adds dedupe only for
+        // Created or Submitted effects, so an unanswered cancel reconciles as
+        // check-the-submission, not as the operation's dedupe advice: an
+        // enterprise user whose reschedule lost its answer expects the client
+        // to look at the scheduled send, and there is no duplicate to find.
+        let cancel_error = |error: crate::Error| {
+            let (error, application) = reschedule_leg_error(error);
+            // A cancel that certainly did not land leaves nothing to record.
+            if application != Application::Uncertain {
+                return error;
+            }
+            let record = PartialCommitBuilder::new(PrimaryLeg::new(
+                StepEffect::Cancelled,
+                submission_targets(Some(submission_id.as_str())),
+                StepReplay::Blocking,
+                application,
+            ));
+            finish_partial(error, record)
+        };
         let mut cancel_response = submission_account
             .call(cancel)
             .await
-            .map_err(to_acct_err(AccountOperation::RescheduleSend))?;
-        // An unanswered cancel may have landed and nothing follows it, so it
-        // is a plain reconcilable PartialResponse leaf with no record.
+            .map_err(cancel_error)?;
         cancel_response
             .updated(&submission_id)
-            .map_err(crate::sync::error::answer_error(
-                AccountOperation::RescheduleSend,
-            ))?;
+            .map_err(cancel_error)?;
 
         let mut set = EmailSubmissionSet::new();
         {
@@ -1067,34 +1114,11 @@ pub(crate) fn reschedule_send(
                 .with_parameter("holduntil", Some(hold_until));
             submit.envelope(mail_from, rcpt_to.into_iter().map(SubmissionAddress::new));
         }
-        // The replacement create's application: `from_leaf` (a `notCreated`
-        // refusal is `NotApplied`; a transport drop or `serverPartialFail`
-        // is already `Uncertain`), raised to `Uncertain` only for an
-        // undecodable or missing result, or a wire transport failure, and
-        // never over explicit `Unsent` evidence: a refused
-        // connection on the create must not be declared uncertain.
+        // The replacement create's application follows `reschedule_leg_error`
+        // (a `notCreated` refusal is `NotApplied`); the confirmed cancel is
+        // a committed `Cancelled` step.
         let replacement_error = |error: crate::Error| {
-            let raisable = matches!(
-                &error,
-                crate::Error::EnvelopeDecode(_)
-                    | crate::Error::ResultDecode { .. }
-                    | crate::Error::IdUnanswered { .. }
-                    | crate::Error::IdContradicted { .. }
-                    | crate::Error::CallNotFound(_)
-            ) || matches!(&error, crate::Error::Transport(transport) if transport.local_failure().is_none());
-            let error = answer_error(AccountOperation::RescheduleSend)(error);
-            let unsent = error.chain().iter().any(|cause| {
-                matches!(
-                    cause,
-                    bifrost_types::Cause::Attempt(attempt)
-                        if attempt.transmission_state == bifrost_types::TransmissionState::Unsent
-                )
-            });
-            let application = if raisable && !unsent {
-                Application::Uncertain
-            } else {
-                Application::from_leaf(&error)
-            };
+            let (error, application) = reschedule_leg_error(error);
             let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
                 StepEffect::Submitted,
                 submission_targets(None),

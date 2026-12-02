@@ -2311,6 +2311,8 @@ struct SendTransport {
     cleanup_reply: Option<&'static str>,
     fail_submission: bool,
     fail_cancel: bool,
+    /// Answer a submission update with neither `updated` nor `notUpdated`.
+    omit_cancel: bool,
     fail_probe_after_submission: bool,
     missing_email: bool,
     implicit_email_state: Option<&'static str>,
@@ -2336,6 +2338,7 @@ impl SendTransport {
             cleanup_reply: None,
             fail_submission,
             fail_cancel,
+            omit_cancel: false,
             fail_probe_after_submission,
             missing_email,
             implicit_email_state: None,
@@ -2585,7 +2588,9 @@ impl crate::test_wire::ServerDouble for SendTransport {
                         "oldState": "submission-state-before",
                         "newState": "submission-state-after"
                     });
-                    if let Some(update) = args["update"].as_object() {
+                    if let Some(update) = args["update"].as_object()
+                        && !self.omit_cancel
+                    {
                         let id = update.keys().next().expect("submission update id");
                         if self.fail_cancel {
                             result["notUpdated"] = Self::keyed(
@@ -4310,6 +4315,40 @@ async fn partial_commit_reschedule_refused_replacement_reports_cancellation() {
         Some(StepEffect::Cancelled)
     );
     assert!(error.recovery().is_terminal());
+}
+/// An unanswered reschedule cancel may have landed, and no replacement was
+/// attempted. It carries its own record - a lone uncertain `Cancelled`
+/// primary on the original submission - which reconciles by checking the
+/// submission, never with the operation's dedupe-by-client-id advice.
+#[tokio::test]
+async fn partial_commit_reschedule_unanswered_cancel_checks_the_submission() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.omit_cancel = true;
+    let error = reschedule_send(
+        (send_account(transport.clone()))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        3600,
+        bifrost_types::ScheduledSendHandle("old-submission".into()),
+        SystemTime::now() + std::time::Duration::from_secs(60),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        transport.calls("EmailSubmission/set").len(),
+        1,
+        "no replacement after an unanswered cancel"
+    );
+    let record = error.partial_commit().expect("cancel leg record");
+    assert_eq!(record.primary().effect, Some(StepEffect::Cancelled));
+    assert_eq!(record.primary().application, Application::Uncertain);
+    assert!(record.steps().is_empty());
+    assert!(matches!(
+        error.recovery(),
+        bifrost_types::RecoveryClass::Reconcile(a)
+            if a.reason == bifrost_types::ReconcileReason::PartialCompletionSignal
+                && a.guidance.actions == [bifrost_types::ReconcileAction::CheckTarget]
+    ));
 }
 /// A replacement create whose connection was refused carries explicit
 /// `Unsent` evidence. It must build (never panic) and must not be raised
