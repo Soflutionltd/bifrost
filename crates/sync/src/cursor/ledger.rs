@@ -94,9 +94,10 @@ fn lineage_id(entry: &LedgerEntry) -> &ObligationKey {
 ///
 /// A threshold rather than a per-discharge sweep, so the common ingest does no
 /// extra work and a test-sized ledger keeps every entry verbatim. Compaction
-/// itself is one linear pass, which is the cost `record_proof` already pays on
-/// every accepted report, so crossing the threshold does not change the shape
-/// of an ingest.
+/// scans the entries once and folds each discharged one into its scope's
+/// audit, and `record_proof` already passes over every entry on each accepted
+/// complete report, so crossing the threshold does not change the shape of an
+/// ingest.
 const COMPACTION_THRESHOLD: usize = 512;
 
 /// What survives a compacted `Discharged` entry.
@@ -813,12 +814,12 @@ impl DebtLedger {
     /// The contract is "every durable part is empty", so `true` means the
     /// ledger encodes the same as `DebtLedger::default()` and a backend may
     /// treat an empty ledger and an absent row (which `get_ledger` reads back
-    /// as the default) interchangeably. Retained proofs count: they are not
-    /// only pruned in `record_proof` - `discharge_repaired` and the parent
-    /// discharge at the end of `replace_obligation` can close the last target a proof bore on without pruning it,
-    /// and an acknowledgement token's evidence ledger holds a proof and nothing
-    /// else by design - and they feed `latest_generation`, which seeds proof
-    /// ordering after restart. The lineage table is implied empty by an empty
+    /// as the default) interchangeably. Retained proofs count, for three
+    /// reasons: proofs are pruned only in `record_proof`, so one whose last
+    /// target `discharge_repaired` or `replace_obligation` closed survives
+    /// until the next accepted proof; an acknowledgement token's evidence
+    /// ledger holds a proof and nothing else by design; and proofs feed
+    /// `latest_generation`, which seeds proof ordering after restart. The lineage table is implied empty by an empty
     /// entry map (`validate_lineages`) but is checked anyway, so the answer
     /// does not lean on that invariant.
     #[must_use]
@@ -1265,8 +1266,28 @@ impl DebtLedger {
     }
 
     /// Record a domain proved complete, and discharge whatever it covers.
+    ///
+    /// Every open target is tested against the whole retained set, not only
+    /// against the new proof: `upsert`, `record_barrier` and
+    /// `cross_waived_barriers` raise targets without consulting retained
+    /// proofs, so a target the retained union already covers is discharged
+    /// here, on the next accepted proof. The proofs are indexed once per call
+    /// ([`ProofIndex`]) so each target reads only the proofs that can bear on
+    /// it.
+    ///
+    /// The prune at the end is the ONLY prune point, deliberately. A proof
+    /// whose last target is closed by `discharge_repaired`, by the parent
+    /// discharge in `replace_obligation`, or made ineligible by a rediscovery
+    /// at a newer generation, stays retained until the next call here
+    /// reconsiders it (it may have become eligible again by then). Pruning in
+    /// those mutators too was weighed and refused: the dead proof costs only
+    /// durable bytes until then, while an extra prune can remove the sole
+    /// holder of the `latest_generation` maximum, which seeds proof ordering
+    /// after restart; and in `replace_obligation` a prune moved after the
+    /// swap would count the residual children as targets.
     fn record_proof(&mut self, domain: CoverageDomain, generation: crate::cursor::WalkGeneration) {
         self.proved.push((generation, domain));
+        let index = ProofIndex::new(&self.proved);
         for entry in self.entries.values_mut() {
             if !entry.is_open() {
                 continue;
@@ -1275,7 +1296,7 @@ impl DebtLedger {
             // report overwriting fresh state, but recency alone proves nothing
             // - a newer PARTIAL walk is still partial. The domain has to
             // actually contain the ground the gap was on.
-            if proof_union_covers(&self.proved, entry.generation, &entry.domain) {
+            if index.covers(entry.generation, &entry.domain) {
                 entry.proof = ProofStatus::Discharged {
                     evidence: DischargeEvidence::CoveringWalk {
                         domain: entry.domain.clone(),
@@ -1283,9 +1304,8 @@ impl DebtLedger {
                 };
             }
         }
-        self.barriers.retain(|_, barrier| {
-            !proof_union_covers(&self.proved, barrier.generation, &barrier.domain)
-        });
+        self.barriers
+            .retain(|_, barrier| !index.covers(barrier.generation, &barrier.domain));
         self.retain_contributing_proofs();
     }
 
@@ -1537,6 +1557,9 @@ impl DebtLedger {
             return false;
         }
         entry.proof = ProofStatus::Discharged { evidence };
+        // No proof prune here, by ruling: a proof this close leaves without a
+        // target is reconsidered by the next `record_proof`. See there for
+        // why that is the only prune point.
         self.settle_lineages();
         true
     }
@@ -1610,6 +1633,13 @@ impl DebtLedger {
 
         let progress = self.classify_progress(&parent, proved, children);
 
+        // The proofs are recorded, and pruned, BEFORE the children exist. The
+        // children take the parent's domain, so a prune moved after the swap
+        // would count them as targets and could keep this split's own proofs
+        // alive to discharge the residue the split just reported as owed. The
+        // parent discharge below is therefore not followed by a prune either.
+        // (Another open target in the scope can still keep them alive; that
+        // residue is a known, separate gap.)
         for domain in proved {
             self.record_proof(domain.clone(), generation);
         }
@@ -1749,72 +1779,151 @@ fn domains_may_join(proof: &CoverageDomain, target: &CoverageDomain) -> bool {
     }
 }
 
-fn proof_union_covers(
-    proofs: &[(crate::cursor::WalkGeneration, CoverageDomain)],
-    minimum_generation: crate::cursor::WalkGeneration,
-    target: &CoverageDomain,
-) -> bool {
-    if proofs
-        .iter()
-        .any(|(generation, proof)| *generation >= minimum_generation && proof.covers(target))
-    {
-        return true;
+type ProofInterval<'a> = (
+    crate::cursor::WalkGeneration,
+    &'a CoverageDomain,
+    (u64, u64),
+);
+
+/// The retained proofs of one call to `record_proof`, grouped so that a target
+/// reads only the proofs that can bear on it.
+///
+/// Exact, not an approximation, because of three facts about
+/// [`CoverageDomain::covers`] and [`domains_may_join`]: neither relates
+/// domains in different scopes; `covers` implies `domains_may_join` for every
+/// coordinate pairing; and across coordinate kinds the only relation is a
+/// `Full` proof covering anything in its scope. So a target's verdict is
+/// decided by the newest `Full` proof of its scope plus the proofs of its own
+/// coordinate kind (and, for `UidRange`, its own UIDVALIDITY). Within a bucket
+/// the single-proof `covers` test and the union frontier scan are the same
+/// tests the unindexed scan ran; interval buckets are pre-sorted by the
+/// normalized key the frontier scan reads, so no target sorts anything.
+///
+/// What remains is a scan of the target's own bucket: O(targets x same-kind
+/// proofs of that scope), the same bound the retention sweep's index leaves
+/// for its `PageRange` / `ProviderRegion` arms.
+struct ProofIndex<'a> {
+    scopes: std::collections::HashMap<&'a CursorScope, ScopeProofs<'a>>,
+}
+
+#[derive(Default)]
+struct ScopeProofs<'a> {
+    newest_full: Option<crate::cursor::WalkGeneration>,
+    time: Vec<ProofInterval<'a>>,
+    uid: std::collections::HashMap<u32, Vec<ProofInterval<'a>>>,
+    page: Vec<ProofInterval<'a>>,
+    /// `ProviderRegion` proofs, and any coordinate kind added upstream later.
+    /// A target of an unknown kind is tested against this bucket (and the
+    /// newest `Full`) with `covers` alone. Exact while `covers` relates no new
+    /// kind to an existing one; a kind that does needs this index revisited.
+    other: Vec<(crate::cursor::WalkGeneration, &'a CoverageDomain)>,
+}
+
+impl<'a> ProofIndex<'a> {
+    fn new(proofs: &'a [(crate::cursor::WalkGeneration, CoverageDomain)]) -> Self {
+        let mut scopes: std::collections::HashMap<&'a CursorScope, ScopeProofs<'a>> =
+            std::collections::HashMap::new();
+        for (generation, proof) in proofs {
+            let slot = scopes.entry(&proof.scope).or_default();
+            let generation = *generation;
+            match &proof.coordinate {
+                CoverageCoordinate::Full => {
+                    slot.newest_full = Some(
+                        slot.newest_full
+                            .map_or(generation, |newest| newest.max(generation)),
+                    );
+                }
+                CoverageCoordinate::TimeRange(window) => {
+                    slot.time
+                        .push((generation, proof, time_key(window.from(), window.to())));
+                }
+                CoverageCoordinate::UidRange(window) => {
+                    slot.uid.entry(window.uid_validity()).or_default().push((
+                        generation,
+                        proof,
+                        (window.from(), window.to()),
+                    ));
+                }
+                CoverageCoordinate::PageRange(window) => slot.page.push((
+                    generation,
+                    proof,
+                    (u64::from(window.from()), u64::from(window.to())),
+                )),
+                _ => slot.other.push((generation, proof)),
+            }
+        }
+        for slot in scopes.values_mut() {
+            slot.time.sort_unstable_by_key(|(_, _, key)| *key);
+            slot.page.sort_unstable_by_key(|(_, _, key)| *key);
+            for bucket in slot.uid.values_mut() {
+                bucket.sort_unstable_by_key(|(_, _, key)| *key);
+            }
+        }
+        Self { scopes }
     }
 
-    match &target.coordinate {
-        CoverageCoordinate::TimeRange(window) => interval_union_covers(
-            proofs.iter().filter_map(|(generation, proof)| {
-                if *generation < minimum_generation || !domains_may_join(proof, target) {
-                    return None;
-                }
-                match proof.coordinate {
-                    CoverageCoordinate::TimeRange(window) => Some((window.from(), window.to())),
-                    _ => None,
-                }
+    /// Whether a proof at least as new as `minimum_generation`, or a union of
+    /// such joinable proofs, covers `target`.
+    fn covers(
+        &self,
+        minimum_generation: crate::cursor::WalkGeneration,
+        target: &CoverageDomain,
+    ) -> bool {
+        let Some(slot) = self.scopes.get(&target.scope) else {
+            return false;
+        };
+        if slot
+            .newest_full
+            .is_some_and(|newest| newest >= minimum_generation)
+        {
+            return true;
+        }
+        let bucket_covers = |bucket: &[ProofInterval<'_>], target_key: (u64, u64)| {
+            let eligible = || {
+                bucket.iter().filter(|(generation, proof, _)| {
+                    *generation >= minimum_generation && domains_may_join(proof, target)
+                })
+            };
+            eligible().any(|(_, proof, _)| proof.covers(target))
+                || sorted_union_covers(eligible().map(|(_, _, key)| *key), target_key)
+        };
+        match &target.coordinate {
+            // Only a `Full` proof covers a `Full` target, and the newest one
+            // was checked above.
+            CoverageCoordinate::Full => false,
+            CoverageCoordinate::TimeRange(window) => {
+                bucket_covers(&slot.time, time_key(window.from(), window.to()))
+            }
+            CoverageCoordinate::UidRange(window) => slot
+                .uid
+                .get(&window.uid_validity())
+                .is_some_and(|bucket| bucket_covers(bucket, (window.from(), window.to()))),
+            CoverageCoordinate::PageRange(window) => bucket_covers(
+                &slot.page,
+                (u64::from(window.from()), u64::from(window.to())),
+            ),
+            _ => slot.other.iter().any(|(generation, proof)| {
+                *generation >= minimum_generation && proof.covers(target)
             }),
-            window.from(),
-            window.to(),
-        ),
-        CoverageCoordinate::UidRange(window) => finite_union_covers(
-            proofs.iter().filter_map(|(generation, proof)| {
-                if *generation < minimum_generation || !domains_may_join(proof, target) {
-                    return None;
-                }
-                match proof.coordinate {
-                    CoverageCoordinate::UidRange(window) => Some((window.from(), window.to())),
-                    _ => None,
-                }
-            }),
-            window.from(),
-            window.to(),
-        ),
-        CoverageCoordinate::PageRange(window) => finite_union_covers(
-            proofs.iter().filter_map(|(generation, proof)| {
-                if *generation < minimum_generation || !domains_may_join(proof, target) {
-                    return None;
-                }
-                match proof.coordinate {
-                    CoverageCoordinate::PageRange(window) => {
-                        Some((u64::from(window.from()), u64::from(window.to())))
-                    }
-                    _ => None,
-                }
-            }),
-            u64::from(window.from()),
-            u64::from(window.to()),
-        ),
-        CoverageCoordinate::Full | CoverageCoordinate::ProviderRegion { .. } => false,
-        _ => false,
+        }
     }
 }
 
-fn finite_union_covers(
-    intervals: impl Iterator<Item = (u64, u64)>,
-    target_from: u64,
-    target_to: u64,
-) -> bool {
-    let mut intervals: Vec<_> = intervals.collect();
-    intervals.sort_unstable();
+/// A time window as the ordered `u64` pair the frontier scan reads: an
+/// unbounded end maps to the extreme `i64`, and the sign bit is flipped so
+/// unsigned order matches signed order.
+fn time_key(from: Option<i64>, to: Option<i64>) -> (u64, u64) {
+    let encode = |value: i64| u64::from_be_bytes(value.to_be_bytes()) ^ (1_u64 << 63);
+    (
+        encode(from.unwrap_or(i64::MIN)),
+        encode(to.unwrap_or(i64::MAX)),
+    )
+}
+
+/// Whether intervals, already sorted ascending, reach from `target.0` to
+/// `target.1` without a gap.
+fn sorted_union_covers(intervals: impl Iterator<Item = (u64, u64)>, target: (u64, u64)) -> bool {
+    let (target_from, target_to) = target;
     let mut reached = target_from;
     for (from, to) in intervals {
         if to <= reached || from > reached {
@@ -1826,23 +1935,6 @@ fn finite_union_covers(
         }
     }
     false
-}
-
-fn interval_union_covers(
-    intervals: impl Iterator<Item = (Option<i64>, Option<i64>)>,
-    target_from: Option<i64>,
-    target_to: Option<i64>,
-) -> bool {
-    let encode_lower = |value: Option<i64>| value.unwrap_or(i64::MIN);
-    let encode_upper = |value: Option<i64>| value.unwrap_or(i64::MAX);
-    let intervals = intervals.map(|(from, to)| {
-        let from = u64::from_be_bytes(encode_lower(from).to_be_bytes()) ^ (1_u64 << 63);
-        let to = u64::from_be_bytes(encode_upper(to).to_be_bytes()) ^ (1_u64 << 63);
-        (from, to)
-    });
-    let from = u64::from_be_bytes(encode_lower(target_from).to_be_bytes()) ^ (1_u64 << 63);
-    let to = u64::from_be_bytes(encode_upper(target_to).to_be_bytes()) ^ (1_u64 << 63);
-    finite_union_covers(intervals, from, to)
 }
 
 #[cfg(test)]
@@ -3749,6 +3841,183 @@ mod tests {
             !ledger.proved.is_empty() && ledger.proved.len() < total,
             "the workload must exercise both outcomes, kept {} of {total}",
             ledger.proved.len()
+        );
+    }
+
+    /// The discharge test as it was written before it was indexed: every
+    /// target scans every retained proof, then collects and sorts the
+    /// joinable ones for the union.
+    fn proof_union_covers_by_scan(
+        proofs: &[(crate::cursor::WalkGeneration, CoverageDomain)],
+        minimum_generation: crate::cursor::WalkGeneration,
+        target: &CoverageDomain,
+    ) -> bool {
+        fn union(intervals: impl Iterator<Item = (u64, u64)>, target: (u64, u64)) -> bool {
+            let mut intervals: Vec<_> = intervals.collect();
+            intervals.sort_unstable();
+            super::sorted_union_covers(intervals.into_iter(), target)
+        }
+        // The original encoding, kept here rather than calling `time_key`, so
+        // a regression in the production normalization cannot pass both sides.
+        fn time_key(from: Option<i64>, to: Option<i64>) -> (u64, u64) {
+            let from = u64::from_be_bytes(from.unwrap_or(i64::MIN).to_be_bytes()) ^ (1_u64 << 63);
+            let to = u64::from_be_bytes(to.unwrap_or(i64::MAX).to_be_bytes()) ^ (1_u64 << 63);
+            (from, to)
+        }
+        if proofs
+            .iter()
+            .any(|(generation, proof)| *generation >= minimum_generation && proof.covers(target))
+        {
+            return true;
+        }
+        let joinable = || {
+            proofs.iter().filter(|(generation, proof)| {
+                *generation >= minimum_generation && super::domains_may_join(proof, target)
+            })
+        };
+        match &target.coordinate {
+            CoverageCoordinate::TimeRange(window) => union(
+                joinable().filter_map(|(_, proof)| match proof.coordinate {
+                    CoverageCoordinate::TimeRange(w) => Some(time_key(w.from(), w.to())),
+                    _ => None,
+                }),
+                time_key(window.from(), window.to()),
+            ),
+            CoverageCoordinate::UidRange(window) => union(
+                joinable().filter_map(|(_, proof)| match proof.coordinate {
+                    CoverageCoordinate::UidRange(w) => Some((w.from(), w.to())),
+                    _ => None,
+                }),
+                (window.from(), window.to()),
+            ),
+            CoverageCoordinate::PageRange(window) => union(
+                joinable().filter_map(|(_, proof)| match proof.coordinate {
+                    CoverageCoordinate::PageRange(w) => {
+                        Some((u64::from(w.from()), u64::from(w.to())))
+                    }
+                    _ => None,
+                }),
+                (u64::from(window.from()), u64::from(window.to())),
+            ),
+            _ => false,
+        }
+    }
+
+    /// The indexed discharge test agrees with the full scan on every pairing
+    /// the index splits on: scope, coordinate kind, UIDVALIDITY, named versus
+    /// unnamed page snapshots, provider regions, a newer `Full` in ANOTHER
+    /// scope beside an older one in the target's, empty intervals (which pass
+    /// `covers` but not the frontier scan), finite `i64` extremes beside
+    /// unbounded time ends, and generation cutoffs on both sides of every
+    /// proof.
+    #[test]
+    fn indexed_discharge_matches_the_scan_on_a_mixed_workload() {
+        use bifrost_types::{PageWindow, TimeWindow, UidWindow};
+
+        let generation = crate::cursor::WalkGeneration::for_test;
+        let calendar = CursorScope::Type(ObjectType::CalendarEvent);
+        let unstable = SnapshotIdentity::unstable;
+        let domain = |scope: CursorScope, coordinate, snapshot| CoverageDomain {
+            scope,
+            coordinate,
+            snapshot,
+        };
+        let time = |scope: CursorScope, from, to| {
+            domain(
+                scope,
+                CoverageCoordinate::TimeRange(TimeWindow::new(from, to).expect("window")),
+                unstable(),
+            )
+        };
+        let uid = |scope: CursorScope, validity, from, to| {
+            domain(
+                scope,
+                CoverageCoordinate::UidRange(UidWindow::new(validity, from, to).expect("window")),
+                unstable(),
+            )
+        };
+        let page = |scope: CursorScope, snapshot: Option<&[u8]>, from, to| {
+            domain(
+                scope,
+                CoverageCoordinate::PageRange(PageWindow::new(from, to).expect("window")),
+                SnapshotIdentity(snapshot.map(<[u8]>::to_vec)),
+            )
+        };
+        let region = |scope: CursorScope, name: &[u8]| {
+            domain(
+                scope,
+                CoverageCoordinate::ProviderRegion {
+                    namespace: "ns".into(),
+                    region: name.to_vec(),
+                },
+                unstable(),
+            )
+        };
+
+        let proofs = vec![
+            (generation(3), CoverageDomain::full(scope())),
+            (generation(9), CoverageDomain::full(calendar.clone())),
+            (generation(4), time(scope(), Some(0), Some(5))),
+            (generation(6), time(scope(), Some(5), Some(10))),
+            (generation(8), time(scope(), Some(7), Some(7))),
+            (generation(5), time(scope(), Some(i64::MIN), Some(0))),
+            (generation(7), time(scope(), Some(10), None)),
+            (generation(6), time(scope(), Some(-5), Some(i64::MAX))),
+            (generation(5), time(calendar.clone(), None, Some(3))),
+            (generation(4), uid(scope(), 1, 10, 20)),
+            (generation(6), uid(scope(), 1, 20, 30)),
+            (generation(6), uid(scope(), 2, 20, 30)),
+            (generation(8), uid(scope(), 1, 15, 15)),
+            (generation(4), page(scope(), Some(b"a"), 0, 5)),
+            (generation(6), page(scope(), Some(b"a"), 5, 9)),
+            (generation(6), page(scope(), Some(b"b"), 0, 9)),
+            (generation(7), page(scope(), None, 0, 9)),
+            (generation(8), page(scope(), Some(b"a"), 3, 3)),
+            (generation(5), region(scope(), b"r1")),
+            (generation(5), region(calendar.clone(), b"r2")),
+        ];
+        let targets = vec![
+            CoverageDomain::full(scope()),
+            CoverageDomain::full(calendar.clone()),
+            time(scope(), Some(0), Some(10)),
+            time(scope(), Some(2), Some(8)),
+            time(scope(), Some(7), Some(7)),
+            time(scope(), None, Some(0)),
+            time(scope(), Some(i64::MIN), Some(0)),
+            time(scope(), Some(12), None),
+            time(scope(), Some(-3), Some(i64::MAX)),
+            time(scope(), Some(-3), None),
+            time(scope(), None, None),
+            time(calendar.clone(), Some(0), Some(2)),
+            uid(scope(), 1, 10, 30),
+            uid(scope(), 1, 15, 15),
+            uid(scope(), 2, 10, 30),
+            uid(scope(), 3, 20, 30),
+            page(scope(), Some(b"a"), 0, 9),
+            page(scope(), Some(b"a"), 3, 3),
+            page(scope(), Some(b"b"), 1, 8),
+            page(scope(), None, 0, 9),
+            region(scope(), b"r1"),
+            region(scope(), b"r2"),
+            region(calendar.clone(), b"r2"),
+        ];
+
+        let index = super::ProofIndex::new(&proofs);
+        let mut outcomes = [0_usize; 2];
+        for target in &targets {
+            for cutoff in 0..=10 {
+                let expected = proof_union_covers_by_scan(&proofs, generation(cutoff), target);
+                assert_eq!(
+                    index.covers(generation(cutoff), target),
+                    expected,
+                    "target {target:?} at cutoff {cutoff}"
+                );
+                outcomes[usize::from(expected)] += 1;
+            }
+        }
+        assert!(
+            outcomes.iter().all(|count| *count > 0),
+            "the workload must exercise both outcomes: {outcomes:?}"
         );
     }
 }

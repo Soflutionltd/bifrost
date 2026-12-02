@@ -3445,9 +3445,13 @@ Discharge needs BOTH a generation not older than the debt's AND a covering
 domain or union of domains. Generation alone stops a stale report overwriting
 newer state; it proves nothing on its own, because a newer partial walk is still
 partial. The ledger retains only proofs that can still contribute to an open
-obligation or barrier. Proofs older than newly-raised debt cannot discharge it,
-and proofs whose load-bearing debt has closed are discarded, bounding the
-durable hot-path history without forgetting a partial union still in progress.
+obligation or barrier, as judged each time `record_proof` runs: it reconsiders
+every retained proof and drops those with no eligible open target. Proofs
+older than newly-raised debt cannot discharge it, and proofs whose
+load-bearing debt has closed are dropped by that pass, bounding the durable
+hot-path history without forgetting a partial union still in progress.
+Between passes a dead proof can stay retained; see Ledger compaction for why
+repair does not prune.
 
 ### Proof and policy are separate axes
 
@@ -3973,7 +3977,7 @@ lineage splitting are exercised by tests rather than by a live provider.
 `entries` used to grow monotonically - discharged entries were retained forever
 for audit - while its two neighbours were already bounded: `proved` drops any
 proof that can no longer contribute to an open obligation or barrier, and
-`record_proof` retains barriers on the same test. Repair churns entries faster
+`record_proof` removes every barrier a retained proof or union now covers. Repair churns entries faster
 than that retention rule was written for, so the entry map is now bounded too.
 
 **Only `Discharged` entries compact, into a per-scope count plus an audit root.
@@ -4064,12 +4068,31 @@ an acknowledgement token's per-report evidence ledger holds a proof and nothing
 else by design, and proofs feed `latest_generation`, which seeds proof ordering
 on restart. Pinned by `a_ledger_holding_only_a_proof_is_not_empty`.
 
-The proof-retention sweep that runs on every accepted checkpoint indexes the
+Pruning stays in `record_proof` alone by decision, not oversight. A dead proof
+left by repair, or by a rediscovery at a newer generation, costs durable bytes
+until the next `record_proof` reconsiders it. Pruning in those mutators as
+well can remove the sole holder of the `latest_generation` maximum, which
+seeds restart ordering, and in `replace_obligation` a prune moved after the
+swap would count the residual children (which take the parent's domain) as
+targets and could keep the split's own proofs alive to discharge the residue
+it just reported. `record_proof`, called before the swap, is the prune point.
+
+The proof-retention sweep that ends every `record_proof` indexes the
 open targets by scope once per sweep rather than scanning every target per
 proof: `Full`, `TimeRange` and `UidRange` proofs reduce to "the oldest joinable
 target in this scope is old enough", and `PageRange` / `ProviderRegion` proofs
 scan only their own scope's targets. Pinned against the original scan by
 `indexed_proof_retention_matches_the_scan_on_a_mixed_workload`.
+
+The discharge pass above that sweep is indexed the same way, over proofs
+rather than targets (`ProofIndex`, built once per `record_proof`): per scope,
+the newest `Full` proof plus one bucket per coordinate kind (`UidRange` per
+UIDVALIDITY), interval buckets pre-sorted for the union frontier scan. A target
+reads only its own scope's newest `Full` and its own bucket, which is exact
+because `covers` implies `domains_may_join` and neither relates scopes or mixed
+kinds other than through a `Full` proof. What remains is at most a scan of
+that bucket per target. Pinned against the original scan by
+`indexed_discharge_matches_the_scan_on_a_mixed_workload`.
 
 ## Cursor envelope
 

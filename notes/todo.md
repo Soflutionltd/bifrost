@@ -584,25 +584,39 @@ Narrow edge cases, audits with no known defect, and design work.
   the transport resolves a non-empty batch to zero lanes; not shown reachable.
   If it is, it should be an `Err` (an invariant violation from the transport).
 
-- **`DebtLedger::record_proof` is still O(open entries x proofs) in its
-  discharge pass** (medium, performance). The proof-retention sweep is now
-  indexed by scope (`retain_contributing_proofs`), but the loop above it calls
-  `proof_union_covers(&self.proved, ..)` once per open entry and once per
-  barrier, and each call walks every retained proof (and, for the union path,
-  collects and sorts the joinable ones). Same accepted-checkpoint hot path.
-  Grouping proofs by scope and coordinate kind once per call, mirroring the
-  target index, would bound it the same way. Also note the indexed sweep's
-  `PageRange` / `ProviderRegion` arms still scan their own scope's targets;
-  fine while those coordinates are rare, revisit if a provider makes them the
-  common case.
-- **Retained proofs can outlive every target they bore on.** Pruning runs
-  only in `record_proof`; `discharge_repaired` and `replace_obligation`'s
-  parent discharge can close a proof's last open target without pruning, so
-  `proved` carries dead proofs until the next accepted complete report. Not a
-  correctness defect (`is_empty` now counts them, and a dead proof can only bear
-  on debt later raised at a generation no newer than itself, such as an
-  acknowledgement replay), but it is durable bytes. Rule on whether those
-  mutators should prune too.
+- **`record_proof` still scans within one bucket** (low, performance). Both
+  halves are indexed now (`ProofIndex` for discharge, the target index for
+  retention), but a target can still scan its whole bucket (same scope, same
+  coordinate kind, same UIDVALIDITY for UIDs), and
+  the retention sweep's `PageRange` / `ProviderRegion` arms scan their scope's
+  targets. Fine while one scope holds few same-kind proofs; revisit if a
+  provider makes one bucket large.
+- **Restart can reissue a generation an outstanding receipt already carries**
+  (medium, latent). `PendingCoverage::from_durable_ledger` seeds the next
+  generation from `DebtLedger::latest_generation`, the max over durable rows.
+  `record_proof` drops a proof with no open target, which can be the only
+  holder of the highest generation, and generations minted but never
+  acknowledged are in no row at all. After restart a fresh walk can be issued a
+  generation at or below one a saved acknowledgement token carries; replaying
+  that token (a replayable change receipt carrying a covering proof) uses its
+  original generation, so its proof can outrank, and discharge, debt raised by
+  the newer walk. Persisting a maximum only when the
+  ledger is written does not close it: every generation a receipt carries must
+  be covered by a durable high-water mark before the receipt can escape, or
+  generations must be ordered by a durable attachment epoch. Found while ruling
+  that repair mutators do not prune proofs (which would widen this).
+- **A residual child can be discharged by a retained union containing the
+  split's own proofs** (medium, latent; no bundled provider emits
+  `Partitioned`). `replace_obligation` records the split's `proved` domains,
+  then inserts children with the PARENT's domain and the split's generation.
+  If another open target in the scope keeps those proofs (plus an earlier
+  proof that fills the split's gap) alive, the next unrelated `record_proof`
+  discharges the child by that union, though the split reported it owed.
+  Neither `classify_progress` nor the swap relates proved domains to residual
+  children spatially. Reproduction: parent `[0,10)` and another target
+  `[0,20)` open; accept `[0,5)` at a generation at least the split's captured
+  one; split the parent proving `[5,10)` with an object child observed in
+  `[0,5)`; record an unrelated proof.
 
 - **SMTP builder: a single-part root whose payload ends in CRLF gains a blank
   line** (small). `Message` with a `SinglePart` body, `SinglePart::formatted`
