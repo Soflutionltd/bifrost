@@ -3,7 +3,7 @@ use super::{
     PushIngress, SinkTarget, broadcast,
     health::{PushHealth, PushLaneHealth, PushLaneState},
 };
-use crate::engine::supervisor::ReopenRequest;
+use crate::engine::supervisor::{ReopenRequest, ReopenSender, Stamp, SupervisorRequest};
 use crate::{
     backoff::{ReconnectBackoff, jitter_seed},
     cancel::{BoundaryRequest, BoundaryView},
@@ -32,7 +32,7 @@ pub(crate) struct PushSupervisor {
     pub topology: watch::Receiver<crate::engine::PushTopologyGeneration>,
     pub ingress: Arc<PushIngress>,
     pub delivery: Arc<ChangeDelivery>,
-    pub reopen_tx: mpsc::Sender<ReopenRequest>,
+    pub reopen_tx: mpsc::Sender<SupervisorRequest>,
     pub throttles: Arc<ThrottleBucket>,
     pub boundary: BoundaryView,
     pub shutdown: CancellationToken,
@@ -120,7 +120,7 @@ impl PushSupervisor {
         SinkTarget {
             ingress: Arc::clone(&self.ingress),
             delivery: Arc::clone(&self.delivery),
-            reopen_tx: self.reopen_tx.clone(),
+            reopen_tx: ReopenSender::supervisor(self.reopen_tx.clone()),
             throttles: Arc::clone(&self.throttles),
             boundary: self.boundary.clone(),
         }
@@ -198,10 +198,10 @@ impl PushSupervisor {
             },
             RecoveryPlan::Engine(d) => {
                 let restart = matches!(d, EngineDirective::RestartAccount);
-                pending.push_back(ReopenRequest::PushRecovery {
+                pending.push_back(ReopenRequest::Recovery {
                     scope: d.target_scope(),
                     error,
-                    generation,
+                    stamp: Stamp::Incarnation(generation),
                 });
                 LaneDisposition {
                     delay: Duration::ZERO,
@@ -236,7 +236,7 @@ impl PushSupervisor {
                 () = stop.cancelled() => return false,
                 permit = self.reopen_tx.reserve(), if !pending.is_empty() && boundary.peek() == BoundaryRequest::Run => {
                     let Ok(permit) = permit else { return false; };
-                    permit.send(pending.pop_front().expect("pending directive"));
+                    permit.send(pending.pop_front().expect("pending directive").into());
                 }
                 _ = boundary.changed(), if !pending.is_empty() => {},
                 () = &mut deadline, if pending.is_empty() => return true,
@@ -347,7 +347,7 @@ impl PushSupervisor {
                     }
                     permit = self.reopen_tx.reserve(), if !pending.is_empty() && boundary.peek() == BoundaryRequest::Run => {
                         let Ok(permit) = permit else { return backoff.failures(); };
-                        permit.send(pending.pop_front().expect("pending directive"));
+                        permit.send(pending.pop_front().expect("pending directive").into());
                     }
                     _ = boundary.changed(), if !pending.is_empty() => {},
                     next = session.next() => match next {

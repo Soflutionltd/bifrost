@@ -49,7 +49,7 @@ SyncEngine
     Ack writer task         -> AckRequest -> CheckpointStore
     Control applier task    -> priority / bandwidth-cap watchers
     Bandwidth feed (optional) -> BandwidthMeter -> control atomic
-    Reopen listener         -> ReopenRequest -> handle_recovery
+    Reopen listener         -> SupervisorRequest -> recovery / lifecycle / parked arms
     Mutation campaigns      -> bulk_set_flags retry loop
   Shared:
     Scheduler (four-lane: Foreground / Normal / Background / Bulk)
@@ -548,24 +548,25 @@ request is judged against the installed incarnation, never against the watch,
 since a read of the watch and the account could straddle the cutover.
 
 Recovery requests are stamped with the generation of the incarnation whose
-operation failed: `PushRecovery { generation, .. }` from push lanes and
-`Recovery { generation: Some(g), .. }` from poll drives, the lifecycle reader's
-stream terminations, push reconciler drives and mutation campaigns (every
-read-back, item and stream directive), and the deferred inventory worker's
-in-task dispatch. Every engine-directive arm declines a stamped request under
+operation failed: `Recovery { stamp: Stamp::Incarnation(g), .. }` from push
+lanes, poll drives, the lifecycle reader's stream terminations, push reconciler
+drives, direct-call restart advice and mutation campaigns (every read-back,
+item and stream directive), and the deferred inventory worker's in-task
+dispatch. A push lane's stamp can lag its account across a cutover, never
+lead it (see the push lane section); a lagging stamp is only declined and
+raised again. Every engine-directive arm declines a stamped request under
 the reopen lock, before any effect, once a different incarnation is installed:
 two drives failing on one connection both raise `RestartAccount`, and only the
 first may replace it; a stale `SchemaIncompatible` or `DisableScope` must not
 reset or disable the replacement. Declining is safe because the replacement's
 own workers re-drive the preserved cursors and streams and raise the directive
 again if the fault persists, and a cursorless deferred scope is established by
-reattach's own discovery. The only unstamped producer is a consumer-injected
-`InvalidationSink::push` termination, which by policy acts on whichever
+reattach's own discovery. The only `Stamp::Unattributed` producer is a
+consumer-injected `InvalidationSink::push` termination, which by policy acts on whichever
 incarnation is current: the consumer's watch is not one of the engine's
 connections, and sampling the current generation at push time would label an
 event that may predate a reattach with the replacement's identity. The decline
-is pinned by `a_stale_push_recovery_is_declined_after_its_account_was_replaced`
-and `a_stale_stamped_recovery_is_declined_after_its_account_was_replaced`; the
+is pinned by `a_stale_stamped_recovery_is_declined_after_its_account_was_replaced`; the
 producers' stamps by `a_lifecycle_termination_is_stamped_with_its_streams_incarnation`,
 `a_deferred_walk_recovery_is_stamped_with_the_incarnation_it_walked`, and the
 campaign's three directive lanes by
@@ -1361,12 +1362,12 @@ and the accompanying warning is what tells the consumer to reconcile.
   schema reset, capability downgrade, operator override) is handled
   without swapping the account, so the reader reconnects on its own
   backoff instead of parking for a signal that is never coming.
-- **Reopen requests** on a `mpsc::Sender<ReopenRequest>` channel:
-  `RestartScope` deletes the in-memory and durable cursor before
-  re-establishing; `RestartAccount` routes up to the engine's reopen
-  path. Capability shifts arrive as `RestartAccount` since the
-  `EngineDirective::CapabilityChanged` variant was removed in Phase
-  5A.
+- **Reopen requests** go out through a `ReopenSender`: engine directives as
+  `ReopenRequest::Recovery`, lifecycle facts as `ScopeCreated` /
+  `ScopeDeleted`. Of the directives, `RestartScope` deletes the in-memory
+  and durable cursor before re-establishing and `RestartAccount` routes up
+  to the engine's reopen path; capability shifts arrive as
+  `RestartAccount`.
 
 Per-scope cancellation tokens live in
 `Multiplexer::scope_tokens` so a `ScopeLifecycle::Deleted` stops
@@ -2413,7 +2414,7 @@ backoff. A lane going `Down` while no lane of its generation is `Down` or
 broadcasts its `Terminated` instead); recovery broadcasts nothing (the owed
 reconcile is the signal).
 
-Lane directives are stamped `PushRecovery { generation, scope, error }` and
+Lane directives are `Recovery { scope, error, stamp: Stamp::Incarnation(generation) }` and
 validated under the reopen lock before effects, like every stamped recovery
 request (see the reattach section). A lane reads its generation from the
 watch before loading the incarnation, so its stamp is never newer than the
@@ -4791,9 +4792,19 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
 
 Recovery has two ownership layers. `recovery/plan.rs` projects provider advice
 and records stream-failure effects; `engine/recovery/` applies the resulting
-engine directives. `engine/supervisor.rs` owns `ReopenRequest` and the serial
-listener, including parked repair and provider lifecycle requests. The
-multiplexer and push lanes only produce these requests. Shared engine-authored
+engine directives. `engine/supervisor.rs` owns the serial listener and its
+queue. The queue item is the crate-private `SupervisorRequest`: a public
+worker's `ReopenRequest` (`Recovery` with its `Stamp`, `ScopeCreated`,
+`ScopeDeleted`), or one of the engine's parked obligations
+(`EstablishIfAbsent` at a recorded lifecycle epoch, a parked `SchemaReset`),
+which no public worker raises and whose epochs and reset counts mean nothing
+outside the engine. All of them share one channel so the listener drives them
+in a single FIFO. Public workers (multiplexer, push reconciler, push sink
+target) hold a `ReopenSender`: built from a plain `mpsc::Sender<ReopenRequest>`
+by a consumer assembling a worker outside the engine, or wrapping the engine
+queue inside an attached account, where it reserves capacity before wrapping
+so `Full` and `Closed` hand the original request back. The multiplexer and
+push lanes only produce these requests. Shared engine-authored
 account errors live in `engine_errors.rs`, including the control wait error;
 throttle deadlines and declarations live in `throttle.rs`.
 
@@ -4853,7 +4864,7 @@ crates/sync/src/
       tests.rs            // existing writer contract tests
     teardown.rs           // take_ack_writer / await_worker_until / await_ack_writer_until
                           // (detach's writer-last ordering)
-    supervisor.rs         // ReopenRequest + the serial account listener;
+    supervisor.rs         // ReopenRequest, ReopenSender, the private queue item + the serial account listener;
                           // lifecycle and parked-repair request dispatch
     recovery/
       mod.rs              // RecoveryContext, RecoveryFollowUp, recovery notices

@@ -137,8 +137,8 @@ mod teardown;
 pub mod writer;
 pub use reattach::ReattachAttempt;
 pub(crate) use recovery::DeferredSchemaReset;
-pub use recovery::ResetCount;
-use supervisor::ReopenRequest;
+pub(crate) use recovery::ResetCount;
+use supervisor::{ReopenRequest, ReopenSender, Stamp, SupervisorRequest};
 #[cfg(test)]
 mod parking_tests;
 #[cfg(test)]

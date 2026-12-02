@@ -8,7 +8,7 @@ pub(super) struct LifecycleWorker {
     pub cursors: Arc<CursorRegistry>,
     pub control: SyncControl,
     pub tokens: ScopeTokens,
-    pub reopen: mpsc::Sender<ReopenRequest>,
+    pub reopen: ReopenSender,
     pub changes: Arc<ChangeDelivery>,
     pub generation: watch::Receiver<crate::types::AccountGeneration>,
     pub throttles: Arc<crate::throttle::ThrottleBucket>,
@@ -106,7 +106,7 @@ impl LifecycleWorker {
                                                 // this is: a request queued past
                                                 // a reattach must not restart
                                                 // the replacement.
-                                                generation: Some(acc.generation()),
+                                                stamp: Stamp::Incarnation(acc.generation()),
                                             })
                                             .await
                                             .is_err()
@@ -281,14 +281,14 @@ pub(super) async fn apply_lifecycle_transition(
     cursors: &CursorRegistry,
     control: &SyncControl,
     tokens: &ScopeTokens,
-    reopen_tx: &mpsc::Sender<ReopenRequest>,
+    reopen_tx: &ReopenSender,
     lifecycle: ScopeLifecycle,
 ) {
     async fn delete_scopes(
         cursors: &CursorRegistry,
         control: &SyncControl,
         tokens: &ScopeTokens,
-        reopen_tx: &mpsc::Sender<ReopenRequest>,
+        reopen_tx: &ReopenSender,
         membership: &bifrost_types::MembershipScope,
     ) {
         // Every scope a `Created` for this membership could have asked the
@@ -328,7 +328,7 @@ pub(super) async fn apply_lifecycle_transition(
         }
     }
 
-    async fn establish_scopes(reopen_tx: &mpsc::Sender<ReopenRequest>, scopes: Vec<CursorScope>) {
+    async fn establish_scopes(reopen_tx: &ReopenSender, scopes: Vec<CursorScope>) {
         for scope in scopes {
             // The cursor registry has no entry yet; the poll task would
             // see snapshot=None and exit cleanly unless the engine

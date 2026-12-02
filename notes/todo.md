@@ -269,22 +269,6 @@ face.
   the proxy refused is the wrong remedy and invites a lockout loop. Gains a
   distinct proxy-authentication kind (Transport-side, no reauthorization
   advice). Adding the kind is a types change, still build work.
-- **Engine-internal requests on the published `ReopenRequest`.**
-  `ScopeDeleted`, `ScopeCreated`, `EstablishIfAbsent` and `SchemaReset` are
-  engine plumbing whose epochs and generations mean nothing to a consumer, on
-  a `pub` enum re-exported from `lib.rs`. Moving them to a crate-private
-  request enum removes published variants. Same ruling: `PushRecovery` is now
-  identical in meaning to `Recovery { generation: Some(_) }` (both are
-  stamped with the producing incarnation's generation and declined the same
-  way), so merging it into `Recovery` also removes a published variant.
-  The November 2026 design hunt (sync-engine scope) proposed one variant
-  carrying a stamp type, `Stamp::{Incarnation(AccountGeneration), Injected}`,
-  so the type says only the sink is unstamped, and argued `ReopenRequest`
-  belongs to the per-account supervisor rather than to `multiplexer`.
-  **Recommendation (owner tentatively agreed, less sure; not a ruling):** move
-  the four plumbing variants to a crate-private request enum; merge
-  `PushRecovery` into `Recovery` with `Stamp::{Incarnation(AccountGeneration),
-  Injected}`; move `ReopenRequest` to the per-account supervisor.
 - **Caller-version residue.** Ruled (2026-10-21) and largely landed. Still
   open: JMAP PIM reads expose no caller type-state field, so a consumer has
   nothing to hand back, although JMAP capabilities already advertise

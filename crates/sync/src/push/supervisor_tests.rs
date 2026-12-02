@@ -1,7 +1,7 @@
 //! Deterministic lane-level recovery and coverage obligations.
 use super::supervisor::PushSupervisor;
 use super::*;
-use crate::engine::supervisor::ReopenRequest;
+use crate::engine::supervisor::{ReopenRequest, Stamp, SupervisorRequest};
 use crate::{
     cancel::{Boundary, BoundaryRequest},
     delivery::ChangeDelivery,
@@ -27,7 +27,7 @@ struct Fixture {
     topology: watch::Sender<crate::engine::PushTopologyGeneration>,
     boundary: watch::Sender<BoundaryRequest>,
     health: watch::Receiver<health::PushHealth>,
-    recovery: mpsc::Receiver<ReopenRequest>,
+    recovery: mpsc::Receiver<SupervisorRequest>,
     events: tokio::sync::broadcast::Receiver<crate::delivery::MultiplexerEvent>,
     throttles: Arc<ThrottleBucket>,
     shutdown: CancellationToken,
@@ -83,11 +83,14 @@ impl Fixture {
         let (reopen_tx, recovery) = mpsc::channel(1);
         if full {
             reopen_tx
-                .try_send(ReopenRequest::PushRecovery {
-                    scope: None,
-                    error: restart(),
-                    generation: generation_value,
-                })
+                .try_send(
+                    ReopenRequest::Recovery {
+                        scope: None,
+                        error: restart(),
+                        stamp: Stamp::Incarnation(generation_value),
+                    }
+                    .into(),
+                )
                 .unwrap();
         }
         let ingress = Arc::new(PushIngress::new(4));
@@ -180,7 +183,7 @@ async fn a_lane_failing_restart_account_through_a_long_pause_submits_one_request
     settle().await;
     assert!(matches!(
         f.recovery.try_recv(),
-        Ok(ReopenRequest::PushRecovery { generation, .. }) if generation == crate::types::Incarnation::initial_generation()
+        Ok(SupervisorRequest::Worker(ReopenRequest::Recovery { stamp: Stamp::Incarnation(generation), .. })) if generation == crate::types::Incarnation::initial_generation()
     ));
     assert!(f.recovery.try_recv().is_err());
     f.finish().await;
@@ -588,7 +591,7 @@ async fn a_scope_repair_failed_during_a_pause_is_submitted_after_resume() {
     f.boundary.send_replace(BoundaryRequest::Run);
     settle().await;
     assert!(
-        matches!(f.recovery.try_recv(), Ok(ReopenRequest::PushRecovery { scope: Some(s), .. }) if s == scope)
+        matches!(f.recovery.try_recv(), Ok(SupervisorRequest::Worker(ReopenRequest::Recovery { scope: Some(s), .. })) if s == scope)
     );
     f.finish().await;
 }

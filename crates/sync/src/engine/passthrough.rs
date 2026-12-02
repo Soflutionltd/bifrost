@@ -1129,7 +1129,7 @@ impl SyncEngine {
 }
 
 fn dispatch_direct_error(
-    requests: &mpsc::Sender<ReopenRequest>,
+    requests: &mpsc::Sender<SupervisorRequest>,
     shutdown: &CancellationToken,
     generation: crate::types::AccountGeneration,
     error: &AccountError,
@@ -1138,13 +1138,13 @@ fn dispatch_direct_error(
         let request = ReopenRequest::Recovery {
             scope: Some(scope.clone()),
             error: error.clone(),
-            generation: Some(generation),
+            stamp: Stamp::Incarnation(generation),
         };
         if !shutdown.is_cancelled() {
             // Opening mail must return its error even when recovery is busy.
             // Advice is best-effort: the sync lane observes the same stale
             // scope and requests recovery if this bounded channel is full.
-            let _ = requests.try_send(request);
+            let _ = requests.try_send(request.into());
         }
     }
 }
@@ -1168,16 +1168,16 @@ mod tests {
         let shutdown = CancellationToken::new();
         dispatch_direct_error(&tx, &shutdown, generation, &error);
         let request = rx.try_recv().expect("immediate scope recovery");
-        let ReopenRequest::Recovery {
+        let SupervisorRequest::Worker(ReopenRequest::Recovery {
             scope: found,
-            generation: found_generation,
+            stamp,
             error: found_error,
-        } = request
+        }) = request
         else {
             panic!("scope recovery request");
         };
         assert_eq!(found, Some(scope));
-        assert_eq!(found_generation, Some(generation));
+        assert_eq!(stamp, Stamp::Incarnation(generation));
         assert_eq!(found_error.recovery(), error.recovery());
         shutdown.cancel();
         dispatch_direct_error(&tx, &shutdown, generation, &error);
@@ -1196,13 +1196,15 @@ mod tests {
         .expect("cursor invalid error");
         let generation = crate::types::Incarnation::initial_generation();
         let (tx, mut rx) = mpsc::channel(1);
-        tx.try_send(ReopenRequest::ScopeCreated { scope })
+        tx.try_send(ReopenRequest::ScopeCreated { scope }.into())
             .expect("fill channel");
         let shutdown = CancellationToken::new();
         dispatch_direct_error(&tx, &shutdown, generation, &error);
         assert!(matches!(
             rx.try_recv(),
-            Ok(ReopenRequest::ScopeCreated { .. })
+            Ok(SupervisorRequest::Worker(
+                ReopenRequest::ScopeCreated { .. }
+            ))
         ));
         assert!(rx.try_recv().is_err());
     }

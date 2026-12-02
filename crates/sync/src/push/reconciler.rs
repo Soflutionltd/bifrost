@@ -6,12 +6,11 @@
 //! broadcast so consumers see a single unified `Change` stream.
 
 use super::InvalidationIntent;
-use crate::engine::supervisor::ReopenRequest;
+use crate::engine::supervisor::{ReopenRequest, ReopenSender, Stamp};
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use bifrost_types::{Account, AccountId, CursorScope, HintPayload};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use arc_swap::ArcSwap;
@@ -34,7 +33,7 @@ pub struct Reconciler {
     pub boundary: BoundaryView,
     pub shutdown: CancellationToken,
     pub control: SyncControl,
-    pub reopen_tx: mpsc::Sender<ReopenRequest>,
+    pub reopen_tx: ReopenSender,
     /// Engine-wide throttle bucket. The reconciler honors account-wide
     /// deadlines before driving a hinted scope and records deadlines
     /// its own Retry outcomes carry.
@@ -442,7 +441,7 @@ impl Reconciler {
                             let request = ReopenRequest::Recovery {
                                 scope: directive_scope,
                                 error: original,
-                                generation: Some(incarnation),
+                                stamp: Stamp::Incarnation(incarnation),
                             };
                             tokio::select! {
                                 biased;
@@ -560,7 +559,7 @@ mod tests {
             let control =
                 SyncControl::new(account_id.clone(), boundary.clone(), priority, bandwidth);
             let (tx, _) = tokio::sync::broadcast::channel(8);
-            let (reopen_tx, _) = mpsc::channel(8);
+            let (reopen_tx, _) = tokio::sync::mpsc::channel::<ReopenRequest>(8);
             let gate =
                 crate::scheduler::BudgetGate::new(crate::scheduler::ConcurrencyBudget::default());
             gate.register(account_id.clone());
@@ -587,7 +586,7 @@ mod tests {
                 boundary: view,
                 shutdown: shutdown.clone(),
                 control,
-                reopen_tx,
+                reopen_tx: reopen_tx.into(),
                 throttles: Arc::new(crate::throttle::ThrottleBucket::new()),
                 scheduler,
                 account_generation: tokio::sync::watch::channel(

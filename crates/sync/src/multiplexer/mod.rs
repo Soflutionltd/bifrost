@@ -34,7 +34,7 @@ use bifrost_types::{
 use futures::stream::StreamExt;
 #[cfg(test)]
 use tokio::sync::broadcast;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::cancel::BoundaryView;
@@ -57,7 +57,7 @@ pub struct MultiplexerHandle {
     pub cancel: CancellationToken,
 }
 
-use crate::engine::supervisor::ReopenRequest;
+use crate::engine::supervisor::{ReopenRequest, ReopenSender, Stamp};
 
 /// Ownership stamp for a spawned poll task; only the token owner mints it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +123,7 @@ pub struct Multiplexer {
     pub delivery: Arc<ChangeDelivery>,
     pub control: SyncControl,
     pub shutdown: CancellationToken,
-    pub reopen_tx: mpsc::Sender<ReopenRequest>,
+    pub reopen_tx: ReopenSender,
     /// Per-scope cancellation tokens keyed by membership-id so
     /// `ScopeLifecycle::Deleted` can stop the matching poll task.
     pub scope_tokens: ScopeTokens,
@@ -316,7 +316,7 @@ fn spawn_and_track_scope_poll(
     delivery: Arc<ChangeDelivery>,
     control: SyncControl,
     shutdown: CancellationToken,
-    reopen_tx: mpsc::Sender<ReopenRequest>,
+    reopen_tx: ReopenSender,
     scope_tokens: ScopeTokens,
     throttles: Arc<crate::throttle::ThrottleBucket>,
     scheduler: crate::scheduler::Scheduler,
@@ -410,7 +410,7 @@ fn spawn_missing_scope_polls(
     delivery: Arc<ChangeDelivery>,
     control: SyncControl,
     shutdown: CancellationToken,
-    reopen_tx: mpsc::Sender<ReopenRequest>,
+    reopen_tx: ReopenSender,
     scope_tokens: ScopeTokens,
     throttles: Arc<crate::throttle::ThrottleBucket>,
     scheduler: crate::scheduler::Scheduler,
@@ -466,7 +466,7 @@ async fn spawn_scope_poll_inner(
     control: SyncControl,
     shutdown: CancellationToken,
     scope_cancel: CancellationToken,
-    reopen_tx: mpsc::Sender<ReopenRequest>,
+    reopen_tx: ReopenSender,
     throttles: Arc<crate::throttle::ThrottleBucket>,
     scheduler: crate::scheduler::Scheduler,
     scope: CursorScope,
@@ -709,7 +709,7 @@ async fn handle_drive_outcome(
     // The generation of the incarnation the drive ran against, stamped on any
     // engine directive so the listener declines it once that account is gone.
     generation: crate::types::AccountGeneration,
-    reopen_tx: &mpsc::Sender<ReopenRequest>,
+    reopen_tx: &ReopenSender,
     account_id: &AccountId,
     throttles: &crate::throttle::ThrottleBucket,
     // Detach and scope deletion must interrupt a recovery delay, not wait it
@@ -802,7 +802,7 @@ async fn handle_drive_outcome(
                     let request = ReopenRequest::Recovery {
                         scope: directive_scope,
                         error: original,
-                        generation: Some(generation),
+                        stamp: Stamp::Incarnation(generation),
                     };
                     // Nothing is held here: admission, lease and activity
                     // ended inside the caller's lease-protected drive. Per-scope poll tasks are not detach workers -

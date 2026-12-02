@@ -1071,7 +1071,7 @@ async fn a_scope_created_request_leaves_a_registered_cursor_alone() {
     .await;
     let cursors = &fixture.slot.cursors;
     cursors.put(common::cursor_for(&SCOPE, b"registered-before-created"));
-    let created = |scope| ReopenRequest::ScopeCreated { scope };
+    let created = |scope| SupervisorRequest::from(ReopenRequest::ScopeCreated { scope });
     let reopen = &fixture.slot.reopen_tx;
     reopen.send(created(SCOPE)).await.expect("send");
     reopen.send(created(SENTINEL)).await.expect("send");
@@ -1392,34 +1392,18 @@ async fn completed_reset_establishments_park_as_scope_repairs_on_a_second_pause(
     fixture.engine.detach(&fixture.id).await.expect("detach");
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_stale_push_recovery_is_declined_after_its_account_was_replaced() {
-    stale_requests_are_declined_after_their_account_was_replaced(|error| {
-        ReopenRequest::PushRecovery {
-            scope: None,
-            error,
-            generation: crate::types::Incarnation::initial_generation(),
-        }
-    })
-    .await;
-}
-
-/// The same fence for the non-push producers: two drives, a lifecycle stream
-/// or a mutation campaign failing on the same connection each raise
-/// `RestartAccount`, and only the first may replace the account.
+/// Two push lanes, drives, a lifecycle stream or a mutation campaign failing
+/// on the same connection each raise `RestartAccount` stamped with that
+/// incarnation, and only the first may replace the account.
 #[tokio::test(start_paused = true)]
 async fn a_stale_stamped_recovery_is_declined_after_its_account_was_replaced() {
-    stale_requests_are_declined_after_their_account_was_replaced(|error| ReopenRequest::Recovery {
-        scope: None,
-        error,
-        generation: Some(crate::types::Incarnation::initial_generation()),
-    })
-    .await;
-}
-
-async fn stale_requests_are_declined_after_their_account_was_replaced(
-    request: impl Fn(bifrost_types::AccountError) -> ReopenRequest,
-) {
+    let request = |error| {
+        SupervisorRequest::from(ReopenRequest::Recovery {
+            scope: None,
+            error,
+            stamp: Stamp::Incarnation(crate::types::Incarnation::initial_generation()),
+        })
+    };
     let initial = Arc::new(common::StubAccount::new(vec![]));
     let replacement = Arc::new(common::StubAccount::new(vec![]));
     let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
@@ -1785,7 +1769,7 @@ async fn provider_deletion_waits_for_the_topology_transaction_before_retiring() 
     let fence = fixture.slot.coverage.scope_fence(&SCOPE);
     let mut deletion = Box::pin(super::supervisor::dispatch(
         &fixture.slot,
-        ReopenRequest::ScopeDeleted { scope: SCOPE },
+        ReopenRequest::ScopeDeleted { scope: SCOPE }.into(),
         fixture.slot.deferred_schema_reset.completed(),
     ));
     // A held reattach transaction must exclude both retirement and deletion.

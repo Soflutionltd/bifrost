@@ -14,7 +14,7 @@ use crate::engine::*;
 ///
 /// One instance per slot, owned by the reopen listener. Each parked scope is one
 /// small task that waits for the boundary to read `Run` and then sends
-/// [`ReopenRequest::EstablishIfAbsent`] back through the listener's own channel,
+/// [`SupervisorRequest::EstablishIfAbsent`] back through the listener's own channel,
 /// so the repair runs under the reopen lock with the decline-under-pause check
 /// again, and re-checks absence THERE: a check made here, outside the lock,
 /// could restart a healthy replacement established between it and the dispatch.
@@ -63,7 +63,7 @@ impl DeferredScopeRepairs {
     }
 
     /// Park `scope` under `epoch` until the account runs, then re-offer it as
-    /// [`ReopenRequest::EstablishIfAbsent`]. A no-op if exactly this obligation
+    /// [`SupervisorRequest::EstablishIfAbsent`]. A no-op if exactly this obligation
     /// is already parked; a different epoch overwrites the entry and spawns the
     /// task that owns it.
     pub(crate) fn park(
@@ -72,7 +72,7 @@ impl DeferredScopeRepairs {
         epoch: crate::cursor::LifecycleEpoch,
         control: SyncControl,
         shutdown: CancellationToken,
-        reopen_tx: mpsc::Sender<ReopenRequest>,
+        reopen_tx: mpsc::Sender<SupervisorRequest>,
     ) {
         {
             let mut parked = self.guard();
@@ -90,7 +90,7 @@ impl DeferredScopeRepairs {
             }
             tokio::select! {
                 () = shutdown.cancelled() => {},
-                _ = reopen_tx.send(ReopenRequest::EstablishIfAbsent { scope, epoch }) => {},
+                _ = reopen_tx.send(SupervisorRequest::EstablishIfAbsent { scope, epoch }) => {},
             }
         });
     }
@@ -110,7 +110,7 @@ impl DeferredScopeRepairs {
 /// again: a deferred inventory trigger has none, and the reset already removed
 /// the registered ones from the registry before an exhausted clear. The owed
 /// scopes are kept here instead, merged across declines (per scope, the greater
-/// epoch), and one task re-raises them as [`ReopenRequest::SchemaReset`] once
+/// epoch), and one task re-raises them as [`SupervisorRequest::SchemaReset`] once
 /// the account runs.
 ///
 /// The generation: on a paused decline the still-registered failing cursors
@@ -128,7 +128,7 @@ pub(crate) struct DeferredSchemaReset {
 
 /// Completed schema clears, owned by the deferred reset state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ResetCount(u64);
+pub(crate) struct ResetCount(u64);
 
 impl ResetCount {
     #[cfg(test)]
@@ -205,7 +205,7 @@ impl DeferredSchemaReset {
         scopes: HashMap<CursorScope, crate::cursor::LifecycleEpoch>,
         control: SyncControl,
         shutdown: CancellationToken,
-        reopen_tx: mpsc::Sender<ReopenRequest>,
+        reopen_tx: mpsc::Sender<SupervisorRequest>,
     ) {
         {
             let mut state = self.guard();
@@ -227,7 +227,7 @@ impl DeferredSchemaReset {
             if runs && let Some(reestablish) = owed {
                 tokio::select! {
                     () = shutdown.cancelled() => {},
-                    _ = reopen_tx.send(ReopenRequest::SchemaReset { reestablish, parked_at }) => {},
+                    _ = reopen_tx.send(SupervisorRequest::SchemaReset { reestablish, parked_at }) => {},
                 }
             }
         });

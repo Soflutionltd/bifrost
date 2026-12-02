@@ -75,7 +75,7 @@ async fn sweep(parked: bool) -> Vec<CursorScope> {
     let account_id = AccountId("reconcile-sweep".into());
     let control = SyncControl::new(account_id.clone(), boundary, priority, bandwidth);
     let (changes_tx, _changes_rx) = broadcast::channel(64);
-    let (reopen_tx, _reopen_rx) = mpsc::channel(8);
+    let (reopen_tx, _reopen_rx) = mpsc::channel::<bifrost_sync::ReopenRequest>(8);
     let gate = BudgetGate::new(ConcurrencyBudget::default());
     gate.register(account_id.clone());
     let scheduler = Scheduler::new(SchedulerConfig::default(), gate);
@@ -91,7 +91,7 @@ async fn sweep(parked: bool) -> Vec<CursorScope> {
         boundary: boundary_view,
         shutdown: CancellationToken::new(),
         control,
-        reopen_tx,
+        reopen_tx: reopen_tx.into(),
         throttles: Arc::new(bifrost_sync::throttle::ThrottleBucket::new()),
         scheduler,
         account_generation: tokio::sync::watch::channel(
@@ -258,7 +258,7 @@ impl Harness {
             boundary: view,
             shutdown: shutdown.clone(),
             control,
-            reopen_tx: reopen_tx.clone(),
+            reopen_tx: reopen_tx.clone().into(),
             throttles: Arc::new(bifrost_sync::ThrottleBucket::new()),
             scheduler: Scheduler::new(SchedulerConfig::default(), gate),
             account_generation: generation_rx,
@@ -327,7 +327,7 @@ async fn an_account_wide_directive_holds_the_remainder_until_the_generation_move
     assert!(matches!(
         harness.reopen.try_recv(),
         Ok(bifrost_sync::ReopenRequest::Recovery {
-            generation: Some(generation),
+            stamp: bifrost_sync::Stamp::Incarnation(generation),
             ..
         }) if generation == bifrost_sync::Incarnation::initial_generation()
     ));
@@ -356,7 +356,7 @@ async fn shutdown_unparks_a_directive_send_against_a_full_reopen_channel() {
         .try_send(bifrost_sync::ReopenRequest::Recovery {
             scope: None,
             error: error.clone(),
-            generation: None,
+            stamp: bifrost_sync::Stamp::Unattributed,
         })
         .is_ok()
     {}
@@ -442,7 +442,7 @@ async fn a_reattach_during_the_failing_drive_releases_the_hold_at_once() {
     assert!(matches!(
         harness.reopen.try_recv(),
         Ok(bifrost_sync::ReopenRequest::Recovery {
-            generation: Some(generation),
+            stamp: bifrost_sync::Stamp::Incarnation(generation),
             ..
         }) if generation == bifrost_sync::Incarnation::initial_generation()
     ));

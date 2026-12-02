@@ -423,12 +423,13 @@ impl SyncEngine {
         // backpressure crosses into a scope the sender does not own; the bare
         // observation that the channel is bounded and the listener is serial
         // is not that evidence.
-        let (reopen_tx, reopen_rx) = mpsc::channel::<ReopenRequest>(16);
+        let (reopen_tx, reopen_rx) = mpsc::channel::<SupervisorRequest>(16);
+        let worker_reopen = ReopenSender::supervisor(reopen_tx.clone());
 
         let sink_target = crate::push::SinkTarget {
             ingress: Arc::clone(&ingress),
             delivery: Arc::clone(&delivery),
-            reopen_tx: reopen_tx.clone(),
+            reopen_tx: worker_reopen.clone(),
             throttles: Arc::clone(&throttles),
             boundary: boundary_view.clone(),
         };
@@ -508,7 +509,7 @@ impl SyncEngine {
             boundary: boundary_view.clone(),
             shutdown: shutdown.clone(),
             control: control.clone(),
-            reopen_tx: reopen_tx.clone(),
+            reopen_tx: worker_reopen.clone(),
             throttles: Arc::clone(&throttles),
             scheduler: self.scheduler.clone(),
             account_generation: account_generation_rx.clone(),
@@ -566,7 +567,7 @@ impl SyncEngine {
             delivery: Arc::clone(&delivery),
             control: control.clone(),
             shutdown: multiplexer_cancel.clone(),
-            reopen_tx: reopen_tx.clone(),
+            reopen_tx: worker_reopen,
             scope_tokens: Arc::clone(&scope_tokens),
             throttles: Arc::clone(&throttles),
             scheduler: self.scheduler.clone(),
@@ -831,7 +832,7 @@ pub(super) async fn run_deferred_inventory_establishment(
         // `ctx.recover` triggered has committed before the next item is
         // popped, so this sees it. Re-checked after admission below.
         if coverage.scope_fence(&scope) != inventory.fence {
-            let request = ReopenRequest::EstablishIfAbsent {
+            let request = SupervisorRequest::EstablishIfAbsent {
                 scope,
                 epoch: inventory.epoch,
             };
@@ -942,7 +943,7 @@ pub(super) async fn run_deferred_inventory_establishment(
             // with no admission or activity held; it establishes only if the
             // scope is absent and its lifecycle epoch has not moved since attach.
             Ok(crate::multiplexer::FusionOutcome::Invalidated) => {
-                let request = ReopenRequest::EstablishIfAbsent {
+                let request = SupervisorRequest::EstablishIfAbsent {
                     scope,
                     epoch: inventory.epoch,
                 };

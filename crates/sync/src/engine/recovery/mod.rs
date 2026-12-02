@@ -15,7 +15,7 @@ pub(super) use scoped::re_establish_scope_with_backoff;
 
 pub(crate) use dispatch::handle_account_error;
 pub(super) use dispatch::stale_generation;
-pub use parked::ResetCount;
+pub(crate) use parked::ResetCount;
 pub(crate) use parked::{DeferredSchemaReset, DeferredScopeRepairs};
 pub(crate) use schema::run_parked_schema_reset;
 pub(crate) use scoped::establish_if_absent;

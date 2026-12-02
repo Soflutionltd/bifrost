@@ -2,7 +2,7 @@ use super::*;
 use bifrost_types::{AccountErrorBuilder, AccountOperation, AuthCause, PrimaryCause, StateCause};
 
 use crate::delivery::tests::{account_change_checkpoint, lag_test_control, lag_test_control_over};
-use crate::multiplexer::tests::{scope_tokens, track};
+use crate::multiplexer::tests::{reopen_channel, scope_tokens, track};
 #[test]
 fn retiring_a_deleted_scope_revokes_its_producers_before_its_cursor() {
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
@@ -32,7 +32,7 @@ async fn a_deleted_scope_leaves_no_registry_entry_and_a_moved_fence() {
     cursors.put(crate::test_common::cursor_for(&scope, b"live"));
     let old = coverage.scope_fence(&scope);
     let epoch = cursors.lifecycle_epoch(&scope);
-    let (tx, _rx) = mpsc::channel(4);
+    let (tx, _rx) = reopen_channel(4);
     apply_lifecycle_transition(
         &cursors,
         &control,
@@ -53,7 +53,7 @@ async fn a_deleted_scope_leaves_no_registry_entry_and_a_moved_fence() {
 /// pinned separately with hand-built requests; this pins the producer, run
 /// through the real `Multiplexer::run`, so a request queued past a reattach
 /// carries the old incarnation and cannot restart the replacement.
-/// Ablation: stamping `None` fails the match.
+/// Ablation: stamping `Stamp::Unattributed` fails the match.
 #[tokio::test(start_paused = true)]
 async fn a_lifecycle_termination_is_stamped_with_its_streams_incarnation() {
     const GENERATION: crate::types::AccountGeneration =
@@ -77,7 +77,7 @@ async fn a_lifecycle_termination_is_stamped_with_its_streams_incarnation() {
     let control =
         crate::control::SyncControl::new(account_id.clone(), boundary, priority, bandwidth);
     let (tx, _events) = broadcast::channel(8);
-    let (reopen_tx, mut reopen_rx) = mpsc::channel(4);
+    let (reopen_tx, mut reopen_rx) = reopen_channel(4);
     let (_generation, generation_rx) = watch::channel(GENERATION);
     let gate = crate::scheduler::BudgetGate::new(crate::scheduler::ConcurrencyBudget::default());
     gate.register(account_id.clone());
@@ -109,7 +109,7 @@ async fn a_lifecycle_termination_is_stamped_with_its_streams_incarnation() {
             request,
             ReopenRequest::Recovery {
                 scope: None,
-                generation: Some(GENERATION),
+                stamp: Stamp::Incarnation(GENERATION),
                 ..
             }
         ),
@@ -145,7 +145,7 @@ async fn deleted_lifecycle_purges_cursor_and_requests_durable_deletion() {
     let registry_cancel = cursors
         .scope_cancel(&scope)
         .expect("registered scope token");
-    let (reopen_tx, mut reopen_rx) = mpsc::channel(4);
+    let (reopen_tx, mut reopen_rx) = reopen_channel(4);
 
     apply_lifecycle_transition(
         &cursors,
@@ -190,7 +190,7 @@ async fn created_lifecycle_requests_establishment_only_if_absent() {
     });
     let folder = bifrost_types::FolderId("Fresh".into());
     let scope = CursorScope::Folder(folder.clone());
-    let (reopen_tx, mut reopen_rx) = mpsc::channel(4);
+    let (reopen_tx, mut reopen_rx) = reopen_channel(4);
 
     apply_lifecycle_transition(
         &cursors,
@@ -236,7 +236,7 @@ async fn same_id_rename_keeps_the_cursor_and_requests_only_establishment() {
     let tokens = scope_tokens();
     track(&tokens, &scope);
     let epoch = cursors.lifecycle_epoch(&scope);
-    let (reopen_tx, mut reopen_rx) = mpsc::channel(4);
+    let (reopen_tx, mut reopen_rx) = reopen_channel(4);
 
     apply_lifecycle_transition(
         &cursors,
@@ -278,7 +278,7 @@ async fn cross_id_rename_of_the_last_folder_cursor_still_creates_the_new_id() {
     cursors.link_membership(old.clone(), old_scope.clone());
     let tokens = scope_tokens();
     track(&tokens, &old_scope);
-    let (reopen_tx, mut reopen_rx) = mpsc::channel(4);
+    let (reopen_tx, mut reopen_rx) = reopen_channel(4);
 
     apply_lifecycle_transition(
         &cursors,
@@ -325,7 +325,7 @@ async fn deleting_a_folder_while_no_folder_cursor_is_registered_still_routes_the
     let tokens = scope_tokens();
     track(&tokens, &old_scope);
     let control = lag_test_control();
-    let (reopen_tx, mut reopen_rx) = mpsc::channel(4);
+    let (reopen_tx, mut reopen_rx) = reopen_channel(4);
 
     apply_lifecycle_transition(
         &cursors,

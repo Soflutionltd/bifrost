@@ -10,6 +10,15 @@ pub(super) fn scope_tokens() -> ScopeTokens {
     Arc::new(StdMutex::new(HashMap::new()))
 }
 
+/// A worker-route reopen sender and the receiver its requests land on, as a
+/// consumer assembling the multiplexer outside the engine would build it.
+pub(super) fn reopen_channel(
+    capacity: usize,
+) -> (ReopenSender, tokio::sync::mpsc::Receiver<ReopenRequest>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+    (tx.into(), rx)
+}
+
 #[test]
 fn registry_replacement_and_scope_restart_retire_poll_ownership() {
     for replace_account in [false, true] {
@@ -90,7 +99,7 @@ async fn fresh_bad_checkpoint_terminates_only_its_cursor_scope() {
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_scope_does_not_wait_out_its_retry_hint() {
     let scope = CursorScope::Account;
-    let (reopen_tx, _reopen_rx) = mpsc::channel(1);
+    let (reopen_tx, _reopen_rx) = reopen_channel(1);
     let error = bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Server(
         bifrost_types::ServerCause::RateLimited {
             throttle: Default::default(),
@@ -133,7 +142,7 @@ async fn account_error_from_driver_routes_through_recovery_plan() {
         Checkpoint::Change(cursor) => cursor,
         _ => unreachable!(),
     });
-    let (reopen_tx, mut reopen_rx) = mpsc::channel(1);
+    let (reopen_tx, mut reopen_rx) = reopen_channel(1);
     let error = crate::engine_errors::cursor_decode_failure(AccountOperation::SyncChanges);
     let recovery = handle_drive_outcome(
         &scope,
@@ -152,7 +161,7 @@ async fn account_error_from_driver_routes_through_recovery_plan() {
     let request = reopen_rx.try_recv().expect("engine directive forwarded");
     assert!(matches!(
         request,
-        ReopenRequest::Recovery { error: routed, generation: Some(generation), .. }
+        ReopenRequest::Recovery { error: routed, stamp: Stamp::Incarnation(generation), .. }
             if routed.kind() == error.kind() && generation == crate::types::AccountGeneration::for_test(7)
     ));
 }
@@ -162,7 +171,7 @@ async fn account_error_from_driver_routes_through_recovery_plan() {
 /// by shutdown alone, leaving the scope retired.
 #[tokio::test(start_paused = true)]
 async fn shutdown_unparks_an_engine_directive_send_against_a_full_reopen_channel() {
-    let (reopen_tx, reopen_rx) = mpsc::channel(1);
+    let (reopen_tx, reopen_rx) = reopen_channel(1);
     reopen_tx
         .try_send(ReopenRequest::ScopeCreated {
             scope: CursorScope::Account,
@@ -206,7 +215,7 @@ async fn shutdown_unparks_an_engine_directive_send_against_a_full_reopen_channel
 #[tokio::test]
 async fn terminal_drive_outcome_parks_the_scope_instead_of_retiring_it() {
     let scope = CursorScope::Account;
-    let (reopen_tx, mut reopen_rx) = mpsc::channel(1);
+    let (reopen_tx, mut reopen_rx) = reopen_channel(1);
     let error = AccountErrorBuilder::new(PrimaryCause::Auth(AuthCause::Expired))
         .operation(AccountOperation::SyncChanges)
         .try_build()

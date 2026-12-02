@@ -79,10 +79,11 @@ pub(crate) struct AccountSlot {
     /// `changes_tx`. Lets deferred-inventory workers park on `notified`
     /// instead of hot-polling `receiver_count`.
     pub subscriber_notify: Arc<Notify>,
-    /// Per-account reopen channel. The bulk-mutation campaign routes
-    /// `EngineDirective::*` raised mid-stream through here so the
-    /// reopen listener dispatches via `handle_engine_directive`.
-    pub reopen_tx: mpsc::Sender<ReopenRequest>,
+    /// Per-account reopen queue, carrying the public workers' requests and
+    /// the engine's parked obligations in one FIFO. The bulk-mutation
+    /// campaign routes `EngineDirective::*` raised mid-stream through here
+    /// so the reopen listener dispatches via `handle_engine_directive`.
+    pub reopen_tx: mpsc::Sender<SupervisorRequest>,
     /// Slot-fenced view of engine-wide deadlines (shared so tenant /
     /// provider budgets cross accounts). Retirement refuses new account and
     /// resource holds without erasing existing waits or late provider-budget
@@ -153,8 +154,8 @@ impl AccountSlot {
     /// [`DeferredScopeRepairs`] and [`DeferredSchemaReset`].
     ///
     /// `expected_generation` is the generation of the incarnation that raised
-    /// the error, when known (`ReopenRequest::PushRecovery`, a stamped
-    /// `ReopenRequest::Recovery`, a deferred inventory walk): every
+    /// the error, when known (a `ReopenRequest::Recovery` stamped
+    /// `Stamp::Incarnation`, a deferred inventory walk): every
     /// engine-directive arm declines a stamped request as stale, under the
     /// reopen lock and before any effect, once that incarnation has been
     /// replaced. `None` acts on whichever incarnation is current.

@@ -22,7 +22,7 @@ mod teardown;
 
 use crate::cancel::{BoundaryRequest, BoundaryView};
 use crate::delivery::{ChangeDelivery, EventScope, MultiplexerEvent};
-use crate::engine::supervisor::ReopenRequest;
+use crate::engine::supervisor::{ReopenRequest, ReopenSender, Stamp};
 use crate::recovery::RecoveryPlan;
 use crate::throttle::ThrottleBucket;
 use crate::{InvalidationSink, SinkPush, WatchEvent};
@@ -42,7 +42,7 @@ pub use subscription::SubscriptionRegistry;
 pub struct SinkTarget {
     pub ingress: Arc<PushIngress>,
     pub delivery: Arc<ChangeDelivery>,
-    pub reopen_tx: mpsc::Sender<ReopenRequest>,
+    pub reopen_tx: ReopenSender,
     pub throttles: Arc<ThrottleBucket>,
     /// The account's boundary, read synchronously (`peek`) before an engine
     /// directive is queued.
@@ -168,7 +168,7 @@ pub(crate) fn route_watch_event(
                 return match target.reopen_tx.try_send(ReopenRequest::Recovery {
                     scope: directive.target_scope(),
                     error,
-                    generation: None,
+                    stamp: Stamp::Unattributed,
                 }) {
                     Ok(()) => SinkPush::Accepted,
                     Err(mpsc::error::TrySendError::Full(ReopenRequest::Recovery {
@@ -226,7 +226,7 @@ mod tests {
         let target = SinkTarget {
             ingress: sink.new_ingress(1),
             delivery: Arc::new(ChangeDelivery::new(tx)),
-            reopen_tx,
+            reopen_tx: reopen_tx.into(),
             throttles: Arc::new(ThrottleBucket::new()),
             boundary: view,
         };
@@ -275,6 +275,42 @@ mod tests {
         assert_eq!(returned.message_key(), error.message_key());
         assert!(reopen.try_recv().is_ok());
         assert!(reopen.try_recv().is_err());
+    }
+    /// The same saturation contract on the engine's own reopen queue, where
+    /// the request is wrapped as it is enqueued: a full queue hands the
+    /// original termination back, and a closed one reads as not attached.
+    #[test]
+    fn sink_on_the_engine_queue_refuses_when_full_and_is_not_attached_when_closed() {
+        let (sink, account, mut target, _boundary, _, _) = setup();
+        let (engine_tx, mut engine_rx) =
+            mpsc::channel::<crate::engine::supervisor::SupervisorRequest>(1);
+        target.reopen_tx = ReopenSender::supervisor(engine_tx);
+        sink.register(account.clone(), target);
+        assert!(matches!(
+            sink.push(account.clone(), WatchEvent::Terminated(restart())),
+            SinkPush::Accepted
+        ));
+        let error = restart();
+        let SinkPush::Refused(WatchEvent::Terminated(returned)) =
+            sink.push(account.clone(), WatchEvent::Terminated(error.clone()))
+        else {
+            panic!("a full engine queue must return the original event");
+        };
+        assert_eq!(returned.message_key(), error.message_key());
+        assert!(matches!(
+            engine_rx.try_recv(),
+            Ok(crate::engine::supervisor::SupervisorRequest::Worker(
+                ReopenRequest::Recovery {
+                    stamp: Stamp::Unattributed,
+                    ..
+                }
+            ))
+        ));
+        drop(engine_rx);
+        assert!(matches!(
+            sink.push(account, WatchEvent::Terminated(restart())),
+            SinkPush::NotAttached
+        ));
     }
     #[test]
     fn sink_engine_directive_is_refused_while_the_boundary_is_not_run() {

@@ -336,7 +336,7 @@ impl SyncEngine {
             // Every directive this action raises is stamped with the incarnation
             // it ran against, so one queued past a reattach is declined rather
             // than restarting, resetting or disabling the replacement.
-            let incarnation = Some(account.generation());
+            let incarnation = Stamp::Incarnation(account.generation());
             if !campaign.declaration_matches(
                 index,
                 &remaining,
@@ -513,18 +513,18 @@ impl SyncEngine {
 async fn forward_campaign_directives(
     slot: &AccountSlot,
     directives: Vec<(Option<CursorScope>, AccountError)>,
-    generation: Option<crate::types::AccountGeneration>,
+    stamp: Stamp,
 ) -> bool {
     for (scope, error) in directives {
         let request = ReopenRequest::Recovery {
             scope,
             error,
-            generation,
+            stamp,
         };
         tokio::select! {
             biased;
             () = slot.shutdown.cancelled() => return false,
-            _ = slot.reopen_tx.send(request) => {}
+            _ = slot.reopen_tx.send(request.into()) => {}
         }
     }
     true

@@ -2,18 +2,19 @@
 
 use super::*;
 
-/// Reopen request raised by per-scope drivers when a stream ends with
-/// an account-side failure. The engine listens on the receiver and
-/// dispatches according to the carried `AccountError`'s recovery.
+/// What a public worker (the multiplexer, its lifecycle observer, the push
+/// reconciler, the consumer push sink) asks of the account's reopen
+/// listener. A worker assembled outside the engine hands these to whatever
+/// receiver its [`ReopenSender`] was built from.
 ///
-/// `scope` is `Option<CursorScope>`: scope-bound directives
-/// (`Engine(RestartScope)`, `Engine(DowngradeCapabilityForScope)`,
-/// `Engine(DowngradeStrategy)` with `ErrorScope::Cursor`) carry
-/// `Some(scope)`. Account-wide directives (`RestartAccount`,
-/// `SchemaIncompatible`, `OperatorOverrideRequired`)
-/// carry `None`. Workers must not paper over an account-wide directive
-/// with the worker's own scope - passing `Some(arbitrary_scope)` would
-/// mask the directive's account-wide intent.
+/// The engine's own parked obligations (re-establishing a scope at a recorded
+/// lifecycle epoch, re-running a declined schema reset) travel on the same
+/// queue, so the listener sees one FIFO, but they are a crate-private request
+/// kind: their epochs and reset counts mean nothing outside the engine, and no
+/// public worker raises them. `ScopeCreated` and `ScopeDeleted` are not engine
+/// plumbing in that sense and stay here: the public `Multiplexer` emits them,
+/// they carry only a scope, and a consumer driving a multiplexer on its own
+/// channel needs them to learn of provider folder creation and deletion.
 ///
 /// `#[non_exhaustive]` is deliberate and stays: the enum is `pub` and
 /// re-exported from `lib.rs`, so new request kinds must not break
@@ -22,28 +23,22 @@ use super::*;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum ReopenRequest {
-    /// Push directive stamped with the account instance that produced it.
-    PushRecovery {
-        scope: Option<CursorScope>,
-        error: AccountError,
-        generation: crate::types::AccountGeneration,
-    },
-    /// Account error observed at the scope's stream terminus, or raised by a
-    /// mutation campaign or a cold-start walk.
+    /// Account error observed at a stream terminus (poll drive, lifecycle
+    /// stream, push lane, push reconciler drive, consumer push sink), or
+    /// raised by a mutation campaign or a cold-start walk.
     ///
-    /// `generation` is the generation of the incarnation
-    /// ([`crate::Incarnation`]) whose operation failed. A stamped request is
-    /// declined, under the reopen lock and before any effect, once a reattach
-    /// has installed a different incarnation: a directive about the retired
-    /// connection must not restart, reset or disable its replacement, and the
-    /// replacement's own workers raise it again if the fault persists. `None`
-    /// acts on whichever incarnation is current when the listener reaches it;
-    /// the engine leaves only a consumer-injected `InvalidationSink::push`
-    /// termination unstamped, since nothing names the instance it came from.
+    /// `scope` is `Option<CursorScope>`: scope-bound directives
+    /// (`Engine(RestartScope)`, `Engine(DowngradeCapabilityForScope)`,
+    /// `Engine(DowngradeStrategy)` with `ErrorScope::Cursor`) carry
+    /// `Some(scope)`. Account-wide directives (`RestartAccount`,
+    /// `SchemaIncompatible`, `OperatorOverrideRequired`) carry `None`.
+    /// Workers must not paper over an account-wide directive with the
+    /// worker's own scope - passing `Some(arbitrary_scope)` would mask the
+    /// directive's account-wide intent.
     Recovery {
         scope: Option<CursorScope>,
         error: AccountError,
-        generation: Option<crate::types::AccountGeneration>,
+        stamp: Stamp,
     },
     /// A provider lifecycle event deleted this scope's folder. The engine
     /// must purge the scope's durable rows - the change cursor AND the
@@ -60,18 +55,65 @@ pub enum ReopenRequest {
     /// by account generation, since it states a fact about the server rather
     /// than about the connection that observed it.
     ScopeCreated { scope: CursorScope },
-    /// Engine plumbing: establish `scope` unless it is already registered or
-    /// a provider deletion moved its lifecycle epoch past `epoch` since the
-    /// obligation was recorded. Raised by parked scope repairs and by the
-    /// deferred inventory worker for a walk a reset or deletion superseded.
-    /// The epoch is an engine-internal counter and means nothing to a
-    /// consumer.
+}
+
+/// Which account incarnation a [`ReopenRequest::Recovery`] is about.
+///
+/// The type states the dispatch contract, not where the request came from:
+/// it cannot certify that an unattributed request really was a consumer
+/// injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Stamp {
+    /// The generation of the incarnation ([`crate::Incarnation`]) whose
+    /// operation failed. The request is declined, under the reopen lock and
+    /// before any effect, once a reattach has installed a different
+    /// incarnation: a directive about the retired connection must not
+    /// restart, reset or disable its replacement, and the replacement's own
+    /// workers raise it again if the fault persists. Every engine producer
+    /// stamps this way. A push lane is the one producer whose stamp can lag
+    /// its account during a cutover: it reads the generation watch before
+    /// loading the incarnation, so its stamp is never newer than the account
+    /// it ran on, and a lagging stamp only gets the request declined and
+    /// raised again by the restarted lanes.
+    Incarnation(crate::types::AccountGeneration),
+    /// Names no incarnation; acts on whichever is current when the listener
+    /// reaches it. The engine leaves only a consumer-injected
+    /// `InvalidationSink::push` termination unattributed, since the
+    /// consumer's watch is not one of the engine's connections and the push
+    /// names no instance.
+    Unattributed,
+}
+
+impl Stamp {
+    fn expected_generation(self) -> Option<crate::types::AccountGeneration> {
+        match self {
+            Self::Incarnation(generation) => Some(generation),
+            Self::Unattributed => None,
+        }
+    }
+}
+
+/// One item on the account's reopen queue: a public worker's request, or one
+/// of the engine's own parked obligations. All of them share one channel so
+/// the listener drives them in a single FIFO - a `ScopeDeleted` must be
+/// ordered against an establishment queued ahead of or behind it.
+#[derive(Debug)]
+pub(crate) enum SupervisorRequest {
+    Worker(ReopenRequest),
+    /// Establish `scope` unless it is already registered or a provider
+    /// deletion moved its lifecycle epoch past `epoch` since the obligation
+    /// was recorded. Raised by parked scope repairs and by the deferred
+    /// inventory worker for a walk a reset or deletion superseded. Unlike a
+    /// provider `ScopeCreated`, which reads the epoch at dispatch, this keeps
+    /// the epoch it was recorded at, so a deletion dispatched in between
+    /// cancels it.
     EstablishIfAbsent {
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
     },
-    /// Engine plumbing: re-run an account-wide schema reset that was declined
-    /// under a pause or exhausted its retry budget, owing re-establishment to
+    /// Re-run an account-wide schema reset that was declined under a pause
+    /// or exhausted its retry budget, owing re-establishment to
     /// `reestablish` (scope -> lifecycle epoch). `parked_at` is the count of
     /// completed account resets as of the newest decline; a reset that has
     /// committed since already cleared every row, so the listener then only
@@ -82,8 +124,84 @@ pub enum ReopenRequest {
     },
 }
 
+impl From<ReopenRequest> for SupervisorRequest {
+    fn from(request: ReopenRequest) -> Self {
+        Self::Worker(request)
+    }
+}
+
+/// Where a public worker sends its [`ReopenRequest`]s.
+///
+/// Built from a plain `mpsc::Sender<ReopenRequest>` by a consumer assembling
+/// a worker outside the engine, who then reads the requests off the matching
+/// receiver. Inside an attached account it feeds the engine's reopen queue,
+/// which also carries the engine's private obligations; the request is
+/// wrapped only once capacity is reserved, so a full or closed queue hands
+/// the original request back exactly as `mpsc::Sender` does.
+#[derive(Debug, Clone)]
+pub struct ReopenSender(Route);
+
+#[derive(Debug, Clone)]
+enum Route {
+    Worker(mpsc::Sender<ReopenRequest>),
+    Supervisor(mpsc::Sender<SupervisorRequest>),
+}
+
+impl From<mpsc::Sender<ReopenRequest>> for ReopenSender {
+    fn from(sender: mpsc::Sender<ReopenRequest>) -> Self {
+        Self(Route::Worker(sender))
+    }
+}
+
+impl ReopenSender {
+    pub(crate) fn supervisor(sender: mpsc::Sender<SupervisorRequest>) -> Self {
+        Self(Route::Supervisor(sender))
+    }
+
+    /// Wait for capacity, then enqueue `request`; `Err` hands it back when
+    /// the receiver is gone. Cancelling the future drops the request, as
+    /// `mpsc::Sender::send` does.
+    pub async fn send(
+        &self,
+        request: ReopenRequest,
+    ) -> Result<(), mpsc::error::SendError<ReopenRequest>> {
+        match &self.0 {
+            Route::Worker(sender) => sender.send(request).await,
+            Route::Supervisor(sender) => match sender.reserve().await {
+                Ok(permit) => {
+                    permit.send(SupervisorRequest::Worker(request));
+                    Ok(())
+                }
+                Err(_) => Err(mpsc::error::SendError(request)),
+            },
+        }
+    }
+
+    /// Enqueue `request` without waiting; `Full` and `Closed` hand it back.
+    pub fn try_send(
+        &self,
+        request: ReopenRequest,
+    ) -> Result<(), mpsc::error::TrySendError<ReopenRequest>> {
+        match &self.0 {
+            Route::Worker(sender) => sender.try_send(request),
+            Route::Supervisor(sender) => match sender.try_reserve() {
+                Ok(permit) => {
+                    permit.send(SupervisorRequest::Worker(request));
+                    Ok(())
+                }
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    Err(mpsc::error::TrySendError::Full(request))
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    Err(mpsc::error::TrySendError::Closed(request))
+                }
+            },
+        }
+    }
+}
+
 /// Drive requests in channel order, observing the reset epoch at receipt.
-pub(super) async fn run(reopen_ctx: SlotContext, mut reopen_rx: mpsc::Receiver<ReopenRequest>) {
+pub(super) async fn run(reopen_ctx: SlotContext, mut reopen_rx: mpsc::Receiver<SupervisorRequest>) {
     let mut queued = std::collections::VecDeque::new();
     loop {
         let (req, observed) = match queued.pop_front() {
@@ -114,8 +232,8 @@ pub(super) async fn run(reopen_ctx: SlotContext, mut reopen_rx: mpsc::Receiver<R
 /// must get its own reset, as users expect a refreshed folder to recover too.
 /// Staging is bounded by the channel capacity and preserves FIFO order.
 async fn receive_during_dispatch(
-    requests: &mut mpsc::Receiver<ReopenRequest>,
-    queued: &mut std::collections::VecDeque<(ReopenRequest, ResetCount)>,
+    requests: &mut mpsc::Receiver<SupervisorRequest>,
+    queued: &mut std::collections::VecDeque<(SupervisorRequest, ResetCount)>,
     epoch: impl Fn() -> ResetCount,
     action: impl std::future::Future<Output = ()>,
 ) {
@@ -151,25 +269,29 @@ async fn recover(
     ctx.park_followup(followup);
 }
 
-pub(super) async fn dispatch(reopen_ctx: &SlotContext, req: ReopenRequest, observed: ResetCount) {
+pub(super) async fn dispatch(
+    reopen_ctx: &SlotContext,
+    req: SupervisorRequest,
+    observed: ResetCount,
+) {
     match req {
-        ReopenRequest::PushRecovery {
+        SupervisorRequest::Worker(ReopenRequest::Recovery {
             scope,
             error,
-            generation,
-        } => {
-            recover(reopen_ctx, scope, error, Some(generation), observed).await;
+            stamp,
+        }) => {
+            recover(
+                reopen_ctx,
+                scope,
+                error,
+                stamp.expected_generation(),
+                observed,
+            )
+            .await;
         }
-        ReopenRequest::Recovery {
-            scope,
-            error,
-            generation,
-        } => {
-            recover(reopen_ctx, scope, error, generation, observed).await;
-        }
-        // Both run under the reopen lock, like every
-        // other scope repair.
-        ReopenRequest::EstablishIfAbsent { scope, epoch } => {
+        // The establishment and reset arms take the reopen lock here, like
+        // every other scope repair; recovery takes it inside the handler.
+        SupervisorRequest::EstablishIfAbsent { scope, epoch } => {
             let writer = reopen_ctx.writer();
             let recovery = reopen_ctx.recovery(&writer);
             let _guard = reopen_ctx.reopen_lock.lock().await;
@@ -181,7 +303,7 @@ pub(super) async fn dispatch(reopen_ctx: &SlotContext, req: ReopenRequest, obser
         // this request has bumped it by now, and one
         // queued behind it bumps it later and retires
         // what this establishes.
-        ReopenRequest::ScopeCreated { scope } => {
+        SupervisorRequest::Worker(ReopenRequest::ScopeCreated { scope }) => {
             let writer = reopen_ctx.writer();
             let recovery = reopen_ctx.recovery(&writer);
             let _guard = reopen_ctx.reopen_lock.lock().await;
@@ -189,7 +311,7 @@ pub(super) async fn dispatch(reopen_ctx: &SlotContext, req: ReopenRequest, obser
             let followup = super::recovery::establish_if_absent(&recovery, scope, epoch).await;
             reopen_ctx.park_followup(followup);
         }
-        ReopenRequest::SchemaReset {
+        SupervisorRequest::SchemaReset {
             reestablish,
             parked_at,
         } => {
@@ -200,7 +322,7 @@ pub(super) async fn dispatch(reopen_ctx: &SlotContext, req: ReopenRequest, obser
                 super::recovery::run_parked_schema_reset(&recovery, reestablish, parked_at).await;
             reopen_ctx.park_followup(followup);
         }
-        ReopenRequest::ScopeDeleted { scope } => {
+        SupervisorRequest::Worker(ReopenRequest::ScopeDeleted { scope }) => {
             // Keep retirement and its writer delete inside the same topology
             // transaction as reattach. Otherwise a replacement can establish
             // between them and lose its newly earned cursor to this delete.
@@ -267,16 +389,16 @@ mod tests {
         let action = std::future::poll_fn(|cx| {
             match step {
                 0 => {
-                    tx.try_send(ReopenRequest::ScopeCreated {
+                    tx.try_send(SupervisorRequest::from(ReopenRequest::ScopeCreated {
                         scope: CursorScope::Account,
-                    })
+                    }))
                     .expect("pre-reset duplicate");
                 }
                 1 => {
                     epoch.set(ResetCount::for_test(1));
-                    tx.try_send(ReopenRequest::ScopeCreated {
+                    tx.try_send(SupervisorRequest::from(ReopenRequest::ScopeCreated {
                         scope: CursorScope::Account,
-                    })
+                    }))
                     .expect("post-reset failure");
                 }
                 _ => return std::task::Poll::Ready(()),

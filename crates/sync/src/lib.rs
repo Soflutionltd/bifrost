@@ -106,6 +106,9 @@ pub use mutation::{
 
 // Consumer output types for the per-account change broadcast.
 pub use delivery::{ChangesReceiver, EventScope, MultiplexerEvent};
-pub use engine::supervisor::ReopenRequest;
+
+// What the public workers (multiplexer, push reconciler, push sink) ask of
+// the account's reopen listener, and the sender they ask through.
+pub use engine::supervisor::{ReopenRequest, ReopenSender, Stamp};
 
 pub use push::health::{PushHealth, PushLaneHealth, PushLaneState};
