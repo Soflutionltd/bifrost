@@ -265,13 +265,6 @@ face.
   Some of these can duplicate (IMAP's COPY-based move fallback), others
   cannot (label add/remove, rename by id). Decide per operation; the
   predicate is the one place to change.
-- **A dedupe-bearing stream termination leaves same-round per-item
-  SameRequest/AfterAuthRefresh blind retry candidates eligible.** Whether
-  whole-submission dedupe should suppress these retries needs a ruling.
-  **Recommendation (owner-agreed, low stakes; not a ruling):** the
-  whole-submission "observe first" overrides same-round per-item blind retry
-  candidates. The owner notes duplicates are also acceptable, so this is
-  hygiene, not urgency.
 
 ### Write outcomes and compensation
 
@@ -374,13 +367,24 @@ face.
   of desired push coverage and rejoins when re-enabled; holding a server watch
   for a folder the engine will not sync wastes a provider subscription and
   produces notifications nothing acts on.
-- **Uncertain mutation items carrying Engine recovery are observed but do not
-  forward the directive** (`classify_item_outcome` in sync engine bulk). The
-  reassertion path protects these ids; forwarding is separate work.
-  **Recommendation (yardstick, not a ruling):** forward it. An item whose
-  error asks the engine to restart a scope or resync is evidence the engine's
-  state is stale; observing it without acting leaves the user looking at that
-  stale state.
+- **A campaign whose forwarded directive pauses the account parks before
+  read-back.** In `run_bulk_pipeline` (`crates/sync/src/engine/bulk.rs`) the
+  loop checks `aborting()` and awaits `wait_until_running` before reaching
+  `prepare_cleanup`; an engine block alone is not aborting. When a forwarded
+  `OperatorOverrideRequired` takes effect first, the call waits for resume or
+  shutdown before observing anything or returning counters. This predates the
+  uncertain-item forwarding but that made it reachable for an item whose own
+  possibly-landed write still needs observation. Decide whether an
+  engine-blocked campaign returns partial counters when a pause prevents
+  observation.
+- **Docs promise a dedupe warning kind the code does not emit.**
+  `bulk_set_flags` docs (`crates/sync/src/engine/bulk.rs`), the
+  `dedupe_by_client_id` counter docs (`crates/sync/src/mutation/mod.rs`) and
+  `reference/sync.md` say a `Reconcile { DedupeByClientId }` broadcasts
+  `Warning::OperatorAttentionNeeded`. A per-item answer only increments the
+  counter; only a stream termination warns, and with
+  `WarningKind::Engine(EngineNotice::DedupeByClientId)`. Decide which is
+  right and make the other match.
 
 ### New capability
 
@@ -458,6 +462,15 @@ Narrow edge cases, audits with no known defect, and design work.
   without a break, starts again with "Compensate an aborted reattach by
   deleting the cursor rows it inserted.", so rustdoc renders two summaries
   under one item. Merge them into one doc.
+- **reference/sync.md says "the other delete methods do not yet carry" caller
+  versions, two sentences after naming the delete methods that do.** In the
+  section ending just before "Caller-version mutation campaigns", the text
+  states that `contact_delete_if_version` and `event_delete_if_version` forward
+  the caller version, then closes with "Bulk mail mutations carry caller
+  versions only through the campaigns below; the other delete methods do not
+  yet carry them." Which delete methods are meant is not stated, so the
+  sentence reads as contradicting the one above it. Name the methods without a
+  caller-version door, or drop the clause.
 - **`DebtLedger::record_proof` is still O(open entries x proofs) in its
   discharge pass** (medium, performance). The proof-retention sweep is now
   indexed by scope (`retain_contributing_proofs`), but the loop above it calls
@@ -582,7 +595,7 @@ Narrow edge cases, audits with no known defect, and design work.
 - **Consumer-injected terminations cannot be attributed to an incarnation.**
   `InvalidationSink::push` (`route_watch_event` in
   `crates/sync/src/push/mod.rs`) sends `ReopenRequest::Recovery` with
-  `generation: None` by policy, so a delayed termination from an obsolete
+  `Stamp::Unattributed` by policy, so a delayed termination from an obsolete
   external watch (a webhook or Pub/Sub subscription the consumer runs) still
   restarts, resets or disables the replacement after a reattach. Closing it
   needs optional incarnation attribution on the consumer-facing push API

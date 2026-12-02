@@ -3142,9 +3142,15 @@ async fn dedupe_guidance_is_observed_but_never_reasserted() {
     third
         .items
         .insert(ObjectId("c3".into()), ItemScript::Failed(conflict_error()));
+    // A same-round per-item blind retry answer: the protected termination
+    // overrides it, so c4 is observed rather than resubmitted.
+    third.items.insert(
+        ObjectId("c4".into()),
+        ItemScript::Failed(retryable_transport()),
+    );
     third.termination = Some(dedupe_error());
     let state = reassert_state(
-        &["a", "b", "c1", "c2", "c3"],
+        &["a", "b", "c1", "c2", "c3", "c4"],
         vec![
             round(&["a"], ItemScript::Failed(dedupe_error())),
             round(&["b"], ItemScript::Uncertain(dedupe_error())),
@@ -3157,6 +3163,7 @@ async fn dedupe_guidance_is_observed_but_never_reasserted() {
         ("c1", "C"),
         ("c2", "C"),
         ("c3", "C"),
+        ("c4", "C"),
     ] {
         state.keys.lock().unwrap().insert(
             ObjectId(target.into()),
@@ -3164,13 +3171,13 @@ async fn dedupe_guidance_is_observed_but_never_reasserted() {
         );
     }
     let (engine, id) = reassert_engine(&state, 5, 10, true, None).await;
-    let counters = cohort_run(&engine, &id, &["a", "b", "c1", "c2", "c3"])
+    let counters = cohort_run(&engine, &id, &["a", "b", "c1", "c2", "c3", "c4"])
         .await
         .unwrap();
     assert_eq!(state.doors.lock().unwrap().len(), 3);
-    assert_eq!(counters.pending_retry, 5);
+    assert_eq!(counters.pending_retry, 6);
     let reads = state.reads.lock().unwrap();
-    for target in ["a", "b", "c1", "c2", "c3"] {
+    for target in ["a", "b", "c1", "c2", "c3", "c4"] {
         assert_eq!(
             reads.iter().flatten().filter(|id| id.0 == target).count(),
             1
@@ -3178,30 +3185,71 @@ async fn dedupe_guidance_is_observed_but_never_reasserted() {
     }
 }
 #[tokio::test(start_paused = true)]
-async fn an_uncertain_engine_or_terminal_outcome_is_never_reasserted() {
+async fn an_uncertain_terminal_outcome_is_observed_never_reasserted() {
     let state = reassert_state(
-        &["a", "b"],
-        vec![
-            round(&["a"], ItemScript::Uncertain(engine_error())),
-            round(
-                &["b"],
-                ItemScript::Uncertain(unsupported(bifrost_types::AccountOperation::UpdateFlags)),
-            ),
-        ],
+        &["b"],
+        vec![round(
+            &["b"],
+            ItemScript::Uncertain(unsupported(bifrost_types::AccountOperation::UpdateFlags)),
+        )],
     );
-    for target in ["a", "b"] {
-        state.keys.lock().unwrap().insert(
-            ObjectId(target.into()),
-            bifrost_types::ThrottleKey::Budget(bifrost_types::ThrottleBudget::new(target)),
-        );
-    }
     let (engine, id) = reassert_engine(&state, 5, 10, true, None).await;
-    let counters = cohort_run(&engine, &id, &["a", "b"]).await.unwrap();
-    assert_eq!(state.doors.lock().unwrap().len(), 2);
-    assert_eq!(state.reads.lock().unwrap().len(), 2);
-    assert_eq!(counters.pending_retry, 2);
+    let counters = cohort_run(&engine, &id, &["b"]).await.unwrap();
+    assert_eq!(state.doors.lock().unwrap().len(), 1);
+    assert_eq!(state.reads.lock().unwrap().len(), 1);
+    assert_eq!(counters.pending_retry, 1);
     assert_eq!(counters.blocked_by_engine, 0);
     assert!(counters.error.is_none());
+}
+#[tokio::test(start_paused = true)]
+async fn an_uncertain_engine_outcome_forwards_its_directive_and_is_still_observed() {
+    let mut first = round(&["a"], ItemScript::Uncertain(operator_error()));
+    first.items.insert(
+        ObjectId("b".into()),
+        ItemScript::Failed(retryable_transport()),
+    );
+    let state = reassert_state(&["a", "b"], vec![first]);
+    let (engine, id) = reassert_engine(&state, 5, 10, true, None).await;
+    let mut controls = engine.account_control_stream(&id).unwrap();
+    let task = spawn_campaign(&engine, &id, &["a", "b"]);
+    let event = controls.recv().await.unwrap();
+    assert!(matches!(
+        event,
+        bifrost_sync::AccountControl::Pause(bifrost_sync::PauseReason::OperatorOverrideRequired)
+    ));
+    engine.resume_account(&id).unwrap();
+    let counters = task.await.unwrap();
+    // The block stops the blind retry of b; a, whose write may have landed,
+    // is still read back exactly once and never reasserted.
+    assert_eq!(state.doors.lock().unwrap().len(), 1);
+    let reads = state.reads.lock().unwrap();
+    assert_eq!(reads.iter().flatten().filter(|id| id.0 == "a").count(), 1);
+    assert_eq!(counters.pending_retry + counters.blocked_by_engine, 2);
+    assert!(counters.error.is_none());
+}
+#[tokio::test(start_paused = true)]
+async fn a_protected_termination_keeps_an_overridden_retry_hint_on_the_read() {
+    let mut first = round(&["a"], ItemScript::Failed(held_error(None, 30)));
+    first.termination = Some(dedupe_error());
+    let state = reassert_state(&["a"], vec![first]);
+    let (engine, id) = reassert_engine(&state, 3, 10, true, None).await;
+    let task = spawn_campaign(&engine, &id, &["a"]);
+    loop {
+        let entered = state.door_entered.notified();
+        if !state.doors.lock().unwrap().is_empty() {
+            break;
+        }
+        entered.await;
+    }
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(29)).await;
+    tokio::task::yield_now().await;
+    assert!(state.reads.lock().unwrap().is_empty());
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    let counters = task.await.unwrap();
+    assert_eq!(state.reads.lock().unwrap().len(), 1);
+    assert_eq!(state.doors.lock().unwrap().len(), 1);
+    assert_eq!(counters.pending_retry, 1);
 }
 #[tokio::test(start_paused = true)]
 async fn moves_never_reassert() {

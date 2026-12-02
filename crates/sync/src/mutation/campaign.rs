@@ -689,6 +689,45 @@ impl Campaign {
                     }
                 }
                 let origin = reconcile_origin(&advice);
+                if origin == ReadbackOrigin::Protected {
+                    // A protected termination says the whole submission may
+                    // have landed in a way only observation can settle. A
+                    // same-round per-item blind retry answer is overridden:
+                    // observe first, so a user never sees a duplicate created
+                    // by replaying a write the server may already hold.
+                    // `begin_submission` resets every target to `InFlight`, so
+                    // a `PendingRetry` here is this round's per-item answer.
+                    let mut promoted = false;
+                    for id in &submission.targets {
+                        if matches!(self.outcomes.get(id), Some(MutationBucket::PendingRetry)) {
+                            self.outcomes.insert(
+                                id.clone(),
+                                MutationBucket::PendingReadback(ReadbackOrigin::Protected),
+                            );
+                            promoted = true;
+                        }
+                    }
+                    submission.retry_ids.retain(|id| {
+                        !matches!(
+                            self.outcomes.get(id),
+                            Some(MutationBucket::PendingReadback(_))
+                        )
+                    });
+                    // The promoted answers' own hints must still gate the
+                    // read. `item_retry_advice` holds exactly those answers'
+                    // advice folded to the latest deadline, and evaluating it
+                    // now (after every answer) only lengthens the wait.
+                    if promoted && let Some(item_advice) = &submission.item_retry_advice {
+                        submission.reconcile_at = submission.reconcile_at.max(
+                            tokio::time::Instant::now()
+                                + crate::recovery::retry_delay(
+                                    item_advice,
+                                    std::time::SystemTime::now(),
+                                    crate::recovery::HINTLESS_RETRY_WAIT,
+                                ),
+                        );
+                    }
+                }
                 for id in &submission.targets {
                     if matches!(self.outcomes.get(id), Some(MutationBucket::InFlight))
                         || (origin == ReadbackOrigin::Protected
@@ -1246,6 +1285,8 @@ fn keep_longer_advice(current: &mut Option<RetryAdvice>, candidate: RetryAdvice)
 ///   to avoid blindly replaying writes whose first attempt may have
 ///   landed. Reconcile dedupe, engine and terminal guidance protects such
 ///   uncertain targets from desired-state reassertion after observation.
+///   An explicit `Engine(_)` recovery on an uncertain item is also
+///   returned for forwarding; the item itself stays in read-back.
 pub(crate) fn classify_item_outcome(
     item: ItemOutcome<MutationSuccess>,
     outcomes: &mut HashMap<bifrost_types::ObjectId, MutationBucket>,
@@ -1356,7 +1397,19 @@ pub(crate) fn classify_item_outcome(
                 id,
                 MutationBucket::PendingReadback(uncertain_origin(&uncertain.error)),
             );
-            None
+            // An explicit engine directive is evidence the engine's state is
+            // stale; observing the item without acting would leave the user
+            // looking at that stale state. Forward it (the caller blocks
+            // further writes) while the possibly-landed write stays in
+            // protected read-back, as a read-back engine failure does. Only
+            // an explicit `Engine` recovery forwards: unknown recovery is not
+            // turned into an operator directive nobody asked for.
+            match uncertain.error.recovery() {
+                bifrost_types::RecoveryClass::Engine(directive) => {
+                    Some((directive.clone(), uncertain.error))
+                }
+                _ => None,
+            }
         }
     }
 }

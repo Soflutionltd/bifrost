@@ -2840,8 +2840,13 @@ Unknown future success variants remain protected in the read-back lane.
   reasserted under the declaration and shared bounds above. Any reconcile
   action other than CheckTarget makes the origin protected, observed only.
   A protected stream termination protects every read-back id of its round,
-  including items already answered into reassertable read-back. Same-round
-  per-item blind retry candidates retain their existing retry policy.
+  including items already answered into reassertable read-back, and it
+  overrides same-round per-item blind retry candidates
+  (`Retry { SameRequest | AfterAuthRefresh }`): they enter protected
+  read-back instead of being resubmitted, and their own retry hints still
+  gate the read. Observing first is what a user who must not see a
+  duplicate expects; the server may already hold the write the stream
+  could not account for.
 - `Reconcile { DedupeByClientId }` increments
   `dedupe_by_client_id` and broadcasts a
   `Warning::OperatorAttentionNeeded` (the dedupe lives at the
@@ -2868,8 +2873,15 @@ with CheckTarget-only reconciliation and is reassertable.
 `ItemOutcome::Uncertain` always queues for read-back. Retry advice with a
 known disposition or CheckTarget-only reconcile advice permits bounded
 reassertion after observation; dedupe guidance, engine, terminal, or unknown
-recovery protects the target from reassertion. Failed engine and terminal
-items retain their existing blocked and terminal lanes without read-back.
+recovery protects the target from reassertion. An uncertain item whose
+recovery is explicitly `Engine(_)` also forwards its directive (deduped by
+identity like any other) and stops further submissions, exactly as a
+read-back engine failure does; the item itself stays in protected read-back
+and its final bucket comes from observation or cleanup. An engine directive
+is evidence the engine's state is stale, and observing without acting would
+leave the user looking at that stale state. Unknown recovery on an uncertain
+item forwards nothing. Failed engine and terminal items retain their
+existing blocked and terminal lanes without read-back.
 
 A stream AfterStateRefresh termination routes unanswered unguarded ids to
 read-back. Guarded ids retain the safe retry through the versioned door with

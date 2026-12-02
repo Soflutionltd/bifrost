@@ -35,7 +35,12 @@ impl SyncEngine {
     ///   accounting for work seen so far. (sync-D5)
     /// - terminal recovery -> `failed_terminal`.
     ///
-    /// `ItemOutcome::Uncertain` is always queued for read-back.
+    /// `ItemOutcome::Uncertain` is always queued for read-back. One whose
+    /// recovery is explicitly `Engine(_)` also forwards its directive and
+    /// stops further submissions, while the item itself is still observed.
+    /// A stream termination with protecting reconcile guidance turns that
+    /// round's per-item retry candidates into read-back instead of
+    /// resubmitting them.
     pub async fn bulk_set_flags(
         &self,
         account_id: &AccountId,
