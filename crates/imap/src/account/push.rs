@@ -19,6 +19,42 @@ struct PushScopes {
     by_handle: HashMap<String, HashSet<CursorScope>>,
     version: u64,
     exclusions: HashMap<String, u64>,
+    /// Folders bifrost-sync quarantined (`push_withdraw_scope`), by account
+    /// id. They leave lane assignment and the `NOTIFY SET` list but stay in
+    /// `by_handle`, so admission keeps their slot reserved: a restore then
+    /// returns the folder to push without evicting a folder admitted since.
+    withdrawn: HashSet<String>,
+    /// Bumped by every withdraw and restore. A SELECT or NOTIFY refusal is
+    /// acted on only if no transition happened since its attempt read the
+    /// assignment, so a failure from before a restore can neither re-exclude
+    /// the folder nor re-quarantine its freshly installed cursor. Kept apart
+    /// from `version` so a transition does not discard sibling exclusions.
+    transitions: u64,
+}
+
+/// What a lane's attempt observed of the subscription set when it chose its
+/// folder or built its `NOTIFY SET` list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AssignmentStamp {
+    version: u64,
+    transitions: u64,
+}
+
+impl PushScopes {
+    fn stamp(&self) -> AssignmentStamp {
+        AssignmentStamp {
+            version: self.version,
+            transitions: self.transitions,
+        }
+    }
+
+    /// Every subscribed folder a lane may watch: the admission ledger minus
+    /// what bifrost-sync withdrew.
+    fn watched_folders(&self) -> Vec<crate::types::MailboxName> {
+        let mut folders = subscribed_idle_folders(&self.by_handle);
+        folders.retain(|f| !self.withdrawn.contains(&f.account_id()));
+        folders
+    }
 }
 
 pub(crate) struct PushState {
@@ -44,6 +80,8 @@ impl PushState {
                 by_handle: HashMap::new(),
                 version: 0,
                 exclusions: HashMap::new(),
+                withdrawn: HashSet::new(),
+                transitions: 0,
             }),
             supports_notify,
             push_capacity,
@@ -292,15 +330,66 @@ fn classify(error: crate::Error, folder: &crate::types::MailboxName) -> AccountE
     )
 }
 
-fn exclude(account: &ImapAccount, folder: &crate::types::MailboxName, version: u64) {
+/// Exclude `folder` from lane assignment after a quarantining refusal.
+/// Returns whether the refusal is still current: `false` means a withdraw,
+/// restore or subscription change happened since the attempt read `stamp`,
+/// so the caller must not forward the refusal as a recovery directive either.
+fn exclude(
+    account: &ImapAccount,
+    folder: &crate::types::MailboxName,
+    stamp: AssignmentStamp,
+) -> bool {
     let mut scopes = account
         .push
         .scopes
         .lock()
         .expect("push scopes lock poisoned");
-    if scopes.version == version {
-        scopes.exclusions.insert(folder.account_id(), version);
+    let current = scopes.stamp() == stamp;
+    if current {
+        scopes.exclusions.insert(folder.account_id(), stamp.version);
     }
+    drop(scopes);
+    account.push.bump_generation();
+    current
+}
+
+/// See [`bifrost_types::Account::push_withdraw_scope`]. Only folder scopes
+/// are ever admitted, so any other scope has nothing to withdraw.
+pub(crate) fn push_withdraw_scope(account: &ImapAccount, scope: &CursorScope) {
+    let CursorScope::Folder(folder) = scope else {
+        return;
+    };
+    let mut scopes = account
+        .push
+        .scopes
+        .lock()
+        .expect("push scopes lock poisoned");
+    if !scopes.withdrawn.insert(folder.0.clone()) {
+        return;
+    }
+    scopes.transitions = scopes.transitions.wrapping_add(1);
+    drop(scopes);
+    account.push.bump_generation();
+}
+
+/// See [`bifrost_types::Account::push_restore_scope`]. The folder's own
+/// exclusion goes too: a restore means bifrost-sync installed a live cursor
+/// for it again, so an exclusion from the refusal that quarantined it no
+/// longer describes the folder.
+pub(crate) fn push_restore_scope(account: &ImapAccount, scope: &CursorScope) {
+    let CursorScope::Folder(folder) = scope else {
+        return;
+    };
+    let mut scopes = account
+        .push
+        .scopes
+        .lock()
+        .expect("push scopes lock poisoned");
+    if !scopes.withdrawn.remove(&folder.0) {
+        return;
+    }
+    scopes.exclusions.remove(&folder.0);
+    scopes.transitions = scopes.transitions.wrapping_add(1);
     drop(scopes);
     account.push.bump_generation();
 }
@@ -396,7 +485,7 @@ pub(crate) fn push_stream(
             };
             let conn = match dialed { Ok(conn) => conn, Err(e) => { yield E::Failed(classify(e, &folder)); return; } };
             assignment.borrow_and_update();
-            let Some((current, version)) = choose_assignment(&account, slot) else { drop(conn); continue; };
+            let Some((current, stamp)) = choose_assignment(&account, slot) else { drop(conn); continue; };
             if current != folder { walk = retained(&current); }
             let folder = current;
             drop(entries);
@@ -411,7 +500,9 @@ pub(crate) fn push_stream(
                 Err(e) => {
                     drop(conn);
                     let e = walk.error(e, ImapErrorContext::operation(AccountOperation::PushStream));
-                    if select_excludes(&e, &folder) { exclude(&account, &folder, version); yield E::UnitFailed(e); yield E::Ended(End::Reconfigure); }
+                    // A stale refusal only re-chooses: the next attempt
+                    // reports the folder's current state instead.
+                    if select_excludes(&e, &folder) { if exclude(&account, &folder, stamp) { yield E::UnitFailed(e); } yield E::Ended(End::Reconfigure); }
                     else { yield E::Failed(e); }
                     return;
                 }
@@ -424,16 +515,21 @@ pub(crate) fn push_stream(
             let mut first = true;
             let mut covered = Vec::new();
             loop {
-                let watched = { let scopes = account.push.scopes.lock().expect("push scopes lock poisoned"); subscribed_idle_folders(&scopes.by_handle) };
-                let notify = tokio::select! { () = stop.stopped() => break 'assignment, () = account.shutdown.cancelled() => break 'assignment, result = register_notify(&conn, &folder, &watched, account.push.supports_notify, account.command_timeout()) => result };
+                // Stamped per round: one SELECTed connection re-IDLEs across
+                // topology changes, and a refusal of THIS list is judged
+                // against what the list was built from.
+                let (watched, notify_stamp) = { let scopes = account.push.scopes.lock().expect("push scopes lock poisoned"); (scopes.watched_folders(), scopes.stamp()) };
+                let registered_others = covered.iter().any(|f| f != &folder);
+                let notify = tokio::select! { () = stop.stopped() => break 'assignment, () = account.shutdown.cancelled() => break 'assignment, result = register_notify(&conn, &folder, &watched, registered_others, account.push.supports_notify, account.command_timeout()) => result };
                 let registered = match notify {
                     Ok(registered) => registered,
                     Err(e) => {
                         let owner = walk.owner();
                         let (e, degrade) = notify_failure(e, &folder, owner.as_ref());
                         if matches!(e.recovery(), bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::DisableScope(_))) {
-                            drop(conn); exclude(&account, &folder, version);
-                            yield E::UnitFailed(e); yield E::Ended(End::Reconfigure); return;
+                            drop(conn);
+                            if exclude(&account, &folder, notify_stamp) { yield E::UnitFailed(e); }
+                            yield E::Ended(End::Reconfigure); return;
                         }
                         if e.recovery().is_retryable() || e.recovery().requires_reconciliation() { yield E::UnitFailed(e); }
                         else if degrade { yield E::Warning(bifrost_types::Warning::support_only(bifrost_types::WarningKind::NotifyRefused, format!("NOTIFY SET refused: {}", e.message_key())).with_error(e)); }
@@ -540,7 +636,7 @@ fn resubscribe_action(
 fn choose_assignment(
     account: &ImapAccount,
     slot: usize,
-) -> Option<(crate::types::MailboxName, u64)> {
+) -> Option<(crate::types::MailboxName, AssignmentStamp)> {
     let mut scopes = account
         .push
         .scopes
@@ -552,16 +648,23 @@ fn choose_assignment(
         return None;
     }
     let mut folders = subscribed_idle_folders(&scopes.by_handle);
+    // The INBOX fallback keys on the UNFILTERED list: a set whose every folder
+    // was withdrawn parks rather than watching INBOX, which may itself be the
+    // withdrawn folder or one nobody subscribed.
     if folders.is_empty()
         && let Some(inbox) = first_inbox_folder(account.folders.entries())
     {
         folders.push(inbox);
     }
+    let stamp = scopes.stamp();
     folders
         .into_iter()
-        .filter(|f| !scopes.exclusions.contains_key(&f.account_id()))
+        .filter(|f| {
+            let id = f.account_id();
+            !scopes.exclusions.contains_key(&id) && !scopes.withdrawn.contains(&id)
+        })
         .nth(slot)
-        .map(|f| (f, version))
+        .map(|f| (f, stamp))
 }
 
 fn first_inbox_folder(
@@ -667,6 +770,7 @@ async fn register_notify(
     conn: &crate::connection::ImapConnection,
     selected: &crate::types::MailboxName,
     watched: &[crate::types::MailboxName],
+    registered_others: bool,
     account_notify: bool,
     timeout: std::time::Duration,
 ) -> Result<bool, crate::Error> {
@@ -676,6 +780,13 @@ async fn register_notify(
         .map(crate::types::MailboxArgument::from)
         .collect();
     if others.is_empty() {
+        // A same-connection round whose list shrank to the selected mailbox
+        // (the last other folder was unsubscribed or withdrawn) must clear
+        // the registration the previous round made, or the server keeps
+        // pushing for a folder nobody watches any more.
+        if registered_others {
+            conn.notify_none(timeout).await?;
+        }
         return Ok(true);
     }
     if !account_notify {
@@ -1216,6 +1327,47 @@ mod assignment_tests {
                 .exclusions
                 .contains_key(&folder.account_id())
         );
+        assert!(choose_assignment(&account, 0).is_some());
+    }
+    #[tokio::test]
+    async fn a_withdrawn_folder_keeps_its_slot_and_rejoins_on_restore() {
+        let (account, _peer) = account().await;
+        let inbox = CursorScope::Folder(bifrost_types::FolderId("INBOX".into()));
+        let other = CursorScope::Folder(bifrost_types::FolderId("Other".into()));
+        account.push_withdraw_scope(&inbox);
+        assert!(choose_assignment(&account, 0).is_none());
+        assert!(
+            account
+                .push
+                .scopes
+                .lock()
+                .unwrap()
+                .watched_folders()
+                .is_empty()
+        );
+        // The withdrawn folder's slot stays reserved for its rejoin.
+        let result = account.push_subscribe(&[other]).await.unwrap();
+        assert!(result.handle().is_none());
+        assert_eq!(result.outcomes().failed().len(), 1);
+        account.push_restore_scope(&inbox);
+        let (folder, _) = choose_assignment(&account, 0).unwrap();
+        assert_eq!(folder_scope(&folder), inbox);
+    }
+    #[tokio::test]
+    async fn a_refusal_spanning_a_withdraw_and_restore_neither_excludes_nor_reports() {
+        let (account, _peer) = account().await;
+        let (folder, stale) = choose_assignment(&account, 0).unwrap();
+        let scope = folder_scope(&folder);
+        account.push_withdraw_scope(&scope);
+        account.push_restore_scope(&scope);
+        assert!(!exclude(&account, &folder, stale));
+        let (folder, current) = choose_assignment(&account, 0).unwrap();
+        assert!(exclude(&account, &folder, current));
+        assert!(choose_assignment(&account, 0).is_none());
+        // A restore means the engine holds a live cursor again, so the
+        // refusal that quarantined the folder no longer excludes it.
+        account.push_withdraw_scope(&scope);
+        account.push_restore_scope(&scope);
         assert!(choose_assignment(&account, 0).is_some());
     }
     #[tokio::test]

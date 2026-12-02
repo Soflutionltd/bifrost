@@ -216,16 +216,27 @@ pub(in crate::engine) async fn restart_scope_admitted(
 /// self-terminates on its next iteration when `cursors.snapshot(scope)`
 /// returns `None` (the self-drain check in the multiplexer). Unlike
 /// `restart_scope`, there is NO re-establishment, NO pause, and NO
-/// account-wide escalation: a revoked shared folder must stay gone until
-/// the next full account reopen re-runs discovery (where MYRIGHTS filters
-/// it out if still revoked, or it re-appears if access was restored).
-/// Siblings are untouched.
+/// account-wide escalation: a revoked shared folder stays gone until
+/// something establishes it again - the next full account reopen re-running
+/// discovery (where MYRIGHTS filters it out if still revoked, or it
+/// re-appears if access was restored), or an establish-if-absent raised by a
+/// provider lifecycle event. It is also withdrawn from push coverage until
+/// then. Siblings are untouched.
 pub(in crate::engine) async fn disable_scope(
     ctx: &RecoveryContext<'_>,
     scope: CursorScope,
     error: AccountError,
 ) {
     ctx.cursors.delete(&scope);
+    // The quarantined scope leaves live push coverage too: an enterprise user
+    // whose access to a shared folder was revoked expects the client to stop
+    // watching it, and expects push to resume when access returns. The
+    // registry row stays as it is, because it records what the consumer
+    // asked for; withdrawal changes eligibility on this account instance
+    // only, and `re_establish_scope_inner` restores it on the next live
+    // cursor. Every caller holds the reopen lock with the incarnation pinned,
+    // so `current` is the instance the directive was raised against.
+    ctx.current.load_full().push_withdraw_scope(&scope);
     if let Err(err) = ctx.writer.reset_scope_for_disable(scope.clone()).await {
         tracing::warn!(
             target: "bifrost.sync.changes",
@@ -310,6 +321,11 @@ async fn re_establish_scope_inner(
         .await
         {
             Ok(_) => {
+                // Only a committed live cursor rejoins push: `Ok` also covers
+                // an establishment that ended with no cursor at all.
+                if ctx.cursors.snapshot(&scope).is_some() {
+                    acc.push_restore_scope(&scope);
+                }
                 if let Err(err) = link_discovered_memberships(acc, &ctx.cursors).await {
                     if let Error::Account(error) = &err {
                         pacing.observe(ctx, error);

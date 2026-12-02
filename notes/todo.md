@@ -358,15 +358,49 @@ face.
   polling stops, push stops submitting, watch renewal continues (so resuming
   does not cost a full resubscribe), idle connections may be released.
   Resume picks up without a resync.
-- **Scope disable and push subscriptions.** DisableScope quarantines a cursor
-  but does not narrow desired push subscriptions. An IMAP folder excluded after
-  SELECT refusal remains in the subscription registry until consumer
-  unsubscribe or account replacement. Decide whether engine scope quarantine
-  should also change desired coverage.
-  **Recommendation (yardstick, not a ruling):** yes. A disabled scope drops out
-  of desired push coverage and rejoins when re-enabled; holding a server watch
-  for a folder the engine will not sync wastes a provider subscription and
-  produces notifications nothing acts on.
+- **Graph and JMAP keep the no-op `push_withdraw_scope`.** `DisableScope` now
+  calls `Account::push_withdraw_scope` and re-establishment calls
+  `push_restore_scope`; only IMAP implements them. Graph webhook: a withdrawn
+  shared folder's row stays leased and renewed; renewal can PATCH or recreate
+  it after 404/410, a nonterminal failure feeds `UnitFailed` and an
+  `Incomplete` renewal-lane end, and a throttle hold checked per row can delay
+  siblings in the same pass (`crates/graph/src/account/push/renewal.rs`). A fix
+  withdraws the scope from this incarnation's lease scope sets under the
+  exchange lock, releases the row's current server id when its last live
+  lease leaves, and keeps a failed DELETE as condemned cleanup debt retried
+  apart from the live group. Graph EWS: drop the folder from the registered
+  sets and bump topology. JMAP (`crates/jmap/src/sync/push.rs`): narrow the
+  WebSocket data-type union when the withdrawn scope was the last user of a
+  type. Google's mailbox-wide `users.watch` correctly stays a no-op.
+- **Reattach loses or over-asks push intent.** `crates/sync/src/engine/reattach/transaction.rs`
+  recreation re-subscribes `record.scopes` filtered by raw discovery and
+  writes back only what the replacement accepted, dropping a record whose
+  filtered list is empty. So a scope absent from one reopen and back in the
+  next never rejoins push, a scope discovered but refused push is lost from
+  intent, and a scope skipped after a scope-local establishment failure is
+  still asked for. Deciding it needs consumer intent kept separately from a
+  handle's accepted scopes, with `unsubscribe_push` clearing it.
+- **A queued `DisableScope` can quarantine a cursor restored since.**
+  `crates/sync/src/push/supervisor.rs` queues a push `UnitFailed`'s directive
+  as `ReopenRequest::Recovery` stamped only with the incarnation; a poll
+  source does the same. If an establish-if-absent re-establishes the scope
+  first, the queued directive passes the incarnation check and deletes the
+  fresh cursor (and now withdraws push again). IMAP drops a refusal whose own
+  attempt spans a withdraw or restore, but cannot see the queue. Closing it
+  needs the scope's lifecycle epoch carried in the directive and checked at
+  dispatch under the reopen lock. Neighbour of the section 5 entry on
+  consumer-injected terminations lacking incarnation attribution.
+- **IMAP NOTIFY refusals are pinned on the selected folder.**
+  `crates/imap/src/account/push.rs`, `push_stream`: a `NOTIFY SET` naming
+  several mailboxes that fails with `DisableScope` is classified through
+  `notify_failure(e, &folder, ..)` and excludes the SELECTed folder, whichever
+  listed mailbox the server actually objected to. Check whether the response
+  identifies the mailbox, and attribute to it when it does.
+- **`disable_scope` always says "shared folder access revoked".**
+  `crates/sync/src/engine/recovery/scoped.rs` hard-codes that user-safe text
+  while `DisableScope` also derives from Graph inventory and changes and from
+  JMAP error mapping, whose cause may not be a shared-folder revocation. Word
+  it from the error's own cause, or neutrally.
 - **A campaign whose forwarded directive pauses the account parks before
   read-back.** In `run_bulk_pipeline` (`crates/sync/src/engine/bulk.rs`) the
   loop checks `aborting()` and awaits `wait_until_running` before reaching

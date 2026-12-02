@@ -4444,10 +4444,18 @@ text remains diagnostic evidence, never a new dispatch input.
 `disable-scope` flows. `DisableScope` quarantines a single cursor scope
 (an admin revoked one shared/other-user IMAP folder mid-sync): the engine
 deletes the scope's in-memory and durable cursor, drops it from the
-membership index, and broadcasts a scoped
-`Warning::OperatorAttentionNeeded`; the poll loop self-drains on the next
-iteration, siblings keep syncing, and the account is neither paused nor
-treated as auth-lost. `Terminal(Fatal)` is the type-system collapse point
+membership index, calls `Account::push_withdraw_scope` on the current
+instance, and broadcasts a scoped `WarningKind::Engine(EngineNotice::ScopeDisabled)`
+warning; the poll loop self-drains on the next iteration, siblings keep
+syncing, and the account is neither paused nor treated as auth-lost. Push
+withdrawal is the enterprise expectation that a revoked folder stops being
+watched and resumes when access returns: the subscription registry row is
+left alone (it records consumer desire, which reattach recreation reads), and
+a scope re-establishment that commits a live cursor calls
+`Account::push_restore_scope`. Withdrawal is instance-local and unpersisted;
+a reopened account starts with nothing withdrawn. Providers may keep
+coverage at the granularity they support - IMAP implements it, the others
+take the no-op default. `Terminal(Fatal)` is the type-system collapse point
 that enforces "the engine has nothing left to try"; both the terminal arms
 (multiplexer and engine) emit a structured `TelemetryView` `warn!` rather
 than writing to any built-in queue or dashboard. Any operator-notification

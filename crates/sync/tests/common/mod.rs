@@ -83,6 +83,9 @@ pub struct PushLog {
     /// `(push_label of the account called, handle)` per `push_unsubscribe`,
     /// failed calls included.
     pub unsubscribed: Mutex<Vec<(String, SubscriptionHandle)>>,
+    /// Every `push_withdraw_scope` (`true`) and `push_restore_scope`
+    /// (`false`) call, in call order.
+    pub eligibility: Mutex<Vec<(CursorScope, bool)>>,
 }
 
 impl PushLog {
@@ -1110,6 +1113,22 @@ impl Account for StubAccount {
                 Ok(())
             }
         })
+    }
+
+    fn push_withdraw_scope(&self, scope: &CursorScope) {
+        self.push_log
+            .eligibility
+            .lock()
+            .expect("push log lock")
+            .push((scope.clone(), true));
+    }
+
+    fn push_restore_scope(&self, scope: &CursorScope) {
+        self.push_log
+            .eligibility
+            .lock()
+            .expect("push log lock")
+            .push((scope.clone(), false));
     }
 
     fn push_lanes(&self) -> Vec<bifrost_types::PushLaneSpec> {

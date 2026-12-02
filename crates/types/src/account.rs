@@ -551,6 +551,41 @@ pub trait Account: Send + Sync {
         handle: SubscriptionHandle,
     ) -> AccountFuture<Result<(), AccountError>>;
 
+    /// Withdraw `scope` from live push coverage on this account instance,
+    /// because `bifrost-sync` quarantined it (`EngineDirective::DisableScope`).
+    ///
+    /// An enterprise user whose access to a shared folder was revoked expects
+    /// the client to stop watching that folder, and expects it to resume
+    /// pushing, without evicting any other folder, when access returns. So the
+    /// scope stays in every subscription that named it: this is a change of
+    /// eligibility, not of consumer desire, and a later
+    /// [`push_restore_scope`](Self::push_restore_scope) brings the scope back
+    /// with the coverage it had. A provider with a bounded push budget keeps
+    /// the withdrawn scope's share of it reserved for that rejoin.
+    ///
+    /// A local commit, synchronous and infallible: the provider owns any
+    /// remote reconciliation it does and that work's retries. Not persisted;
+    /// a new account instance starts with nothing withdrawn, and the engine
+    /// re-subscribes a reopened account only against what discovery found.
+    ///
+    /// The default is a no-op, which the contract allows: a provider may keep
+    /// coverage at the granularity it supports. Google's `users.watch` is
+    /// mailbox-wide and needs nothing. `bifrost-sync` discards hints for a
+    /// scope without a cursor, so a retained watch costs provider resources,
+    /// never wrong sync.
+    #[admission(exempt)]
+    fn push_withdraw_scope(&self, scope: &CursorScope) {
+        let _ = scope;
+    }
+
+    /// Undo [`push_withdraw_scope`](Self::push_withdraw_scope): `bifrost-sync`
+    /// installed a live cursor for `scope` again on this account instance. A
+    /// no-op for a scope that is not withdrawn.
+    #[admission(exempt)]
+    fn push_restore_scope(&self, scope: &CursorScope) {
+        let _ = scope;
+    }
+
     /// The push lanes this account instance runs, constant for its life.
     /// Empty when push is unavailable. Consumers use [`crate::effective_push_lanes`]
     /// to apply the capability gate consistently for this account generation.

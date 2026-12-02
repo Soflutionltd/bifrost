@@ -652,6 +652,73 @@ async fn a_same_folder_resubscribe_re_idles_on_the_same_connection() {
     account.close().await.unwrap();
 }
 
+/// Withdrawing the last folder a same-connection round registered beside the
+/// selected mailbox clears the server registration with `NOTIFY NONE` before
+/// the next IDLE; skipping the command left the server pushing for it.
+#[tokio::test(start_paused = true)]
+async fn withdrawing_the_last_notify_folder_clears_the_registration() {
+    use bifrost_types::{Account, PushGate, PushLane, PushSessionEvent as E, SessionStop};
+    let (account, peer, mut dials) = session_account(2, 1, true).await;
+    account
+        .push_subscribe(&[push_folder("INBOX"), push_folder("Archive")])
+        .await
+        .unwrap();
+    let mut session = account.push_stream(PushLane(0), SessionStop::never(), PushGate::open());
+    let setup = async {
+        let mut server = dials.servers.recv().await.unwrap();
+        let auth = read_line(&mut server).await;
+        session_auth_with(&mut server, &auth, "IMAP4rev1 IDLE UNSELECT NOTIFY").await;
+        session_select(&mut server, "Archive").await;
+        let notify = read_line(&mut server).await;
+        assert!(notify.contains("NOTIFY SET"), "{notify}");
+        assert!(notify.contains("INBOX"), "{notify}");
+        respond(
+            &mut server,
+            &format!("{} OK registered\r\n", tag_of(&notify)),
+        )
+        .await;
+        server
+    };
+    let (events, mut server) = tokio::join!(
+        next_events_until(&mut session, |e| matches!(e, E::Established)),
+        setup
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, E::Established)),
+        "{events:?}"
+    );
+    let script = async {
+        let idle = read_line(&mut server).await;
+        assert!(idle.contains("IDLE"), "{idle}");
+        respond(&mut server, "+ idling\r\n").await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        account.push_withdraw_scope(&push_folder("INBOX"));
+        let done = read_line(&mut server).await;
+        assert!(done.contains("DONE"), "{done}");
+        respond(&mut server, &format!("{} OK idle done\r\n", tag_of(&idle))).await;
+        let none = read_line(&mut server).await;
+        assert!(none.contains("NOTIFY NONE"), "registration cleared: {none}");
+        respond(&mut server, &format!("{} OK cleared\r\n", tag_of(&none))).await;
+        let again = read_line(&mut server).await;
+        assert!(again.contains("IDLE"), "re-IDLE, not a redial: {again}");
+        respond(&mut server, "+ idling\r\n").await;
+        respond(&mut server, "* 2 EXISTS\r\n").await;
+        let done = read_line(&mut server).await;
+        assert!(done.contains("DONE"), "{done}");
+        respond(&mut server, &format!("{} OK idle done\r\n", tag_of(&again))).await;
+    };
+    let (events, ()) = tokio::join!(
+        next_events_until(&mut session, |e| matches!(e, E::Healthy)),
+        script
+    );
+    assert!(events.iter().any(|e| matches!(e, E::Healthy)), "{events:?}");
+    assert_eq!(dials.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(session);
+    drop(server);
+    drop(peer);
+    account.close().await.unwrap();
+}
+
 /// On a NOTIFY account, a `NOTIFY SET` the server refuses collapses coverage
 /// to the selected mailbox while the subscribe outcome already reported every
 /// folder pushed. Every round whose registration did not take, the fresh one

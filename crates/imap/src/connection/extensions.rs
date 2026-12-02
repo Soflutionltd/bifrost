@@ -84,7 +84,6 @@ impl ImapConnection {
         Ok(())
     }
 
-    #[cfg(test)]
     /// NOTIFY NONE  -  cancel all event subscriptions (RFC 5465 Section 3).
     ///
     /// Reverts to baseline IMAP behavior where the server only sends

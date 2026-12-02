@@ -113,6 +113,44 @@ fn calls(account: &common::StubAccount) -> usize {
     account.established.lock().expect("calls").len()
 }
 
+/// A quarantined scope leaves push coverage and rejoins on the next committed
+/// live cursor, both on the account instance the recovery ran against.
+#[tokio::test]
+async fn a_disabled_scope_is_withdrawn_from_push_and_restored_by_re_establishment() {
+    let account = Arc::new(common::StubAccount::new(vec![]));
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::<
+        common::StubAccount,
+    >::clone(
+        &account
+    )])))
+    .await;
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    let revoked = bifrost_types::AccountErrorBuilder::new(PrimaryCause::State(
+        bifrost_types::StateCause::ScopeRevoked {
+            scope: SCOPE.clone(),
+        },
+    ))
+    .operation(bifrost_types::AccountOperation::SyncChanges)
+    .try_build()
+    .expect("valid revocation");
+    super::recovery::disable_scope(&ctx, SCOPE.clone(), revoked).await;
+    let eligibility = || account.push_log.eligibility.lock().expect("log").clone();
+    assert_eq!(eligibility(), vec![(SCOPE.clone(), true)]);
+    re_establish_scope_with_backoff(
+        &ctx,
+        SCOPE,
+        &ctx.control,
+        fixture.slot.coverage.scope_fence(&SCOPE),
+    )
+    .await;
+    assert!(fixture.slot.cursors.snapshot(&SCOPE).is_some());
+    assert_eq!(
+        eligibility(),
+        vec![(SCOPE.clone(), true), (SCOPE.clone(), false)]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn repair_declared_hold_blocks_first_attempt_and_clears() {
     let account = Arc::new(account());

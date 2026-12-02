@@ -11,7 +11,7 @@ mod scoped;
 #[cfg(test)]
 pub(super) use schema::handle_schema_incompatible;
 #[cfg(test)]
-pub(super) use scoped::re_establish_scope_with_backoff;
+pub(super) use scoped::{disable_scope, re_establish_scope_with_backoff};
 
 pub(crate) use dispatch::handle_account_error;
 pub(super) use dispatch::stale_generation;

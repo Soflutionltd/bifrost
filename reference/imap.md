@@ -1890,7 +1890,20 @@ SELECT excludes a folder only for terminal recovery or `DisableScope` for
 that folder, reports `UnitFailed`, then ends `Reconfigure`. Exclusions are
 stamped with the subscription version and expire when the subscribed set
 changes or the account is replaced. Stale attempts cannot exclude a new
-version's folder. Account-wide directives and repairable scope failures end
+version's folder.
+
+`push_withdraw_scope` (bifrost-sync quarantined the folder) removes the folder
+from lane assignment and from every `NOTIFY SET` list but leaves it in its
+handles, so admission keeps its IDLE slot reserved; `push_restore_scope`
+returns it to push without evicting a folder admitted meanwhile, and clears
+its own exclusion. Each withdraw or restore bumps a transition counter
+separate from the subscription version: a SELECT or NOTIFY refusal whose
+attempt read the assignment before a transition neither excludes nor reports
+`UnitFailed` (which would re-quarantine a freshly restored cursor), and only
+re-chooses; sibling exclusions survive. Each NOTIFY round is stamped when its
+list is built. A same-connection round whose list shrank to the selected
+mailbox (the last other folder withdrawn or unsubscribed) sends `NOTIFY NONE`
+before the next IDLE, so the server stops pushing for the dropped folder. Account-wide directives and repairable scope failures end
 `Failed` without excluding. BYE and IDLE errors never exclude. Lanes take
 their slot from the filtered lexical assignment list, so an exclusion shifts
 higher slots and makes those sessions reconfigure once. All-excluded lanes

@@ -687,6 +687,14 @@ impl Account for ImapAccount {
         push::push_unsubscribe(self.clone(), handle)
     }
 
+    fn push_withdraw_scope(&self, scope: &CursorScope) {
+        push::push_withdraw_scope(self, scope);
+    }
+
+    fn push_restore_scope(&self, scope: &CursorScope) {
+        push::push_restore_scope(self, scope);
+    }
+
     // One IDLE/NOTIFY session per lane, driven by the engine; direct users
     // of the connection layer call idle().
     fn push_lanes(&self) -> Vec<bifrost_types::PushLaneSpec> {
