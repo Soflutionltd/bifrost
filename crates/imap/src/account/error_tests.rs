@@ -290,7 +290,7 @@ fn sieve_nonexistent_is_a_missing_filter() {
 }
 
 #[test]
-fn sieve_alreadyexists_is_a_concurrency_conflict() {
+fn sieve_alreadyexists_is_a_name_collision_not_a_retry() {
     let account = sieve_error(
         Some(SieveResponseCode::AlreadyExists),
         AccountOperation::FilterCreate,
@@ -298,9 +298,27 @@ fn sieve_alreadyexists_is_a_concurrency_conflict() {
 
     assert!(matches!(
         account.kind(),
-        AccountErrorKind::ConcurrencyConflict
+        AccountErrorKind::Request(RequestErrorKind::PreconditionFailed)
     ));
-    assert!(account.recovery().is_retryable());
+    assert!(account.recovery().is_terminal());
+}
+
+/// A BYE after a write confirms nothing. The account layer says so with
+/// `InFlight`, which must win over the `Acknowledged` a tagged response
+/// otherwise reads as, so a lost activation reads uncertain.
+#[test]
+fn a_caller_supplied_in_flight_overrides_a_tagged_bye() {
+    let error = crate::sieve::Error::Sieve {
+        code: None,
+        message: "shutting down".into(),
+    };
+    let ctx = ImapErrorContext::sieve(AccountOperation::FilterUpdate)
+        .with_transmission_state(TransmissionState::InFlight);
+    let account = super::sieve_account_error(error, ctx);
+    assert_eq!(
+        bifrost_types::Application::from_leaf(&account),
+        bifrost_types::Application::Uncertain
+    );
 }
 
 /// An unmodelled extension code, and a rejection with no code at all,

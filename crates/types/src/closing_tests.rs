@@ -241,7 +241,7 @@ impl Account for Stub {
         quota_get() -> Option<crate::QuotaInfo>;
         filters_list() -> Vec<crate::ServerFilter>;
         filter_create(_f: crate::ServerFilterCreate) -> crate::Created<crate::ServerFilterId>;
-        filter_update(_f: crate::ServerFilterId, _p: crate::ServerFilterPatch) -> ();
+        filter_update(_f: crate::ServerFilterId, _p: crate::ServerFilterPatch) -> crate::Updated;
         filter_delete(_f: crate::ServerFilterId) -> ();
         filter_validate(_f: crate::ServerFilterCreate) -> crate::FilterValidation;
         address_books_list() -> Vec<crate::AddressBook>;

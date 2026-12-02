@@ -1000,7 +1000,7 @@ impl Account for ImapAccount {
         &self,
         filter: ServerFilterId,
         patch: ServerFilterPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::Updated, AccountError>> {
         sieve::filter_update(self.clone(), filter, patch)
     }
 

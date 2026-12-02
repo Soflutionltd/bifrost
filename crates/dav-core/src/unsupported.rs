@@ -296,7 +296,7 @@ macro_rules! dav_unsupported_account_methods {
         &self,
         _filter: ServerFilterId,
         _patch: ServerFilterPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::Updated, AccountError>> {
         $crate::collection_account::DavCollectionAccount::<$dialect>::unsupported_future(AccountOperation::FilterUpdate)
     }
 

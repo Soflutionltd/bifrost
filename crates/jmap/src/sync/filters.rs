@@ -239,7 +239,7 @@ pub(crate) fn update(
     sieve: Option<SieveAccount>,
     filter: ServerFilterId,
     patch: ServerFilterPatch,
-) -> AccountFuture<Result<(), AccountError>> {
+) -> AccountFuture<Result<bifrost_types::Updated, AccountError>> {
     Box::pin(async move {
         let account = require_sieve(sieve, AccountOperation::FilterUpdate)?;
         let ServerFilterPatch::Script(patch) = patch else {
@@ -317,7 +317,7 @@ pub(crate) fn update(
             }
         }
         if !has_patch && patch.is_active != Some(true) && !deactivate {
-            return Ok(());
+            return Ok(bifrost_types::Updated::new());
         }
 
         let mut response = account
@@ -348,7 +348,8 @@ pub(crate) fn update(
                 ));
             }
         }
-        Ok(())
+        // One atomic SieveScript/set carries no advisory channel.
+        Ok(bifrost_types::Updated::new())
     })
 }
 
@@ -654,7 +655,7 @@ mod tests {
                 .to_string();
                 let account =
                     sieve_account_with_session([read, write], &meter, sieve_session(), &requests);
-                update(
+                let _ = update(
                     Some(account),
                     ServerFilterId("B".into()),
                     ServerFilterPatch::Script(bifrost_types::FilterScriptPatch {

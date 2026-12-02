@@ -907,7 +907,7 @@ impl Account for FlagsAccount {
         &self,
         _filter: ServerFilterId,
         _patch: ServerFilterPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::Updated, AccountError>> {
         Box::pin(async { Err(unsupported(bifrost_types::AccountOperation::FilterUpdate)) })
     }
 
@@ -2861,7 +2861,7 @@ impl Account for ReassertAccount {
         &self,
         _filter: ServerFilterId,
         _patch: ServerFilterPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::Updated, AccountError>> {
         self.inner.filter_update(_filter, _patch)
     }
     fn filter_delete(&self, _filter: ServerFilterId) -> AccountFuture<Result<(), AccountError>> {

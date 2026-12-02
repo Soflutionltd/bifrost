@@ -1074,7 +1074,7 @@ impl Account for GoogleAccount {
         &self,
         _filter: ServerFilterId,
         _patch: ServerFilterPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::Updated, AccountError>> {
         self.shutdown_future(
             AccountOperation::FilterUpdate,
             Box::pin(async {

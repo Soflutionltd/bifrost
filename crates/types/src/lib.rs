@@ -29,6 +29,8 @@ pub mod conveniences;
 pub mod coverage;
 pub mod created;
 pub use created::Created;
+pub mod updated;
+pub use updated::Updated;
 pub mod cursor;
 pub mod directory;
 pub mod error;

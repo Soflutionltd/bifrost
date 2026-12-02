@@ -1127,9 +1127,14 @@ impl Account for GraphAccount {
         &self,
         filter: ServerFilterId,
         patch: ServerFilterPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::Updated, AccountError>> {
         let account = self.clone();
-        Box::pin(async move { filters::update(account, filter, patch).await })
+        // A Graph rule PATCH answers with the rule and no advisory.
+        Box::pin(async move {
+            filters::update(account, filter, patch)
+                .await
+                .map(|()| bifrost_types::Updated::new())
+        })
     }
 
     fn filter_delete(&self, filter: ServerFilterId) -> AccountFuture<Result<(), AccountError>> {

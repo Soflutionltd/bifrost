@@ -149,10 +149,13 @@ impl ImapErrorContext {
         self
     }
 
-    /// Unused: the driver stamps transmission state on the `Error` itself
+    /// The IMAP driver stamps transmission state on the `Error` itself
     /// (`error.attempt()`), which `into_account_error` prefers over the
-    /// context. So `ctx.transmission_state` is always `None` today.
-    #[allow(dead_code)]
+    /// context, so IMAP callers leave this unset. ManageSieve has no driver:
+    /// its account layer sets `InFlight` here for a write whose answer never
+    /// confirmed it (`WriteOutcome::Unconfirmed`), and `sieve_account_error`
+    /// lets that override the `Acknowledged` a tagged `BYE` would otherwise
+    /// read as.
     #[must_use]
     pub(crate) fn with_transmission_state(mut self, state: TransmissionState) -> Self {
         self.transmission_state = Some(state);
@@ -309,11 +312,13 @@ pub(crate) fn sieve_account_error(
     use crate::sieve::Error as Se;
     let common = match error {
         Se::Sieve { code, message } => {
-            return finish_translation(
-                classify_sieve(code.as_ref(), &message, &ctx),
-                ctx.transmission_state,
-                ctx,
-            );
+            let mut translation = classify_sieve(code.as_ref(), &message, &ctx);
+            // A caller-supplied state is evidence classify_sieve cannot see:
+            // a BYE after a write is a tagged response that confirms nothing.
+            if let Some(state) = ctx.transmission_state {
+                translation.attempt = Some(state);
+            }
+            return finish_translation(translation, ctx.transmission_state, ctx);
         }
         Se::Io { source } => Error::Transport {
             kind: crate::error::TransportFailure::Io(crate::error::IoFailure(source)),
@@ -835,8 +840,19 @@ fn classify_sieve(
             what: ResourceKind::Filter,
             id: None,
         })),
+        // ManageSieve names are the script identity, so ALREADYEXISTS
+        // (RENAMESCRIPT onto a taken name, RFC 5804 2.11.1) is a name
+        // collision. Refreshing state does not free the name, so this is not
+        // the ConcurrencyConflict a retry-after-refresh would follow: an
+        // Outlook user creating a rule with a taken name expects "choose
+        // another name". Same taxonomy as the account layer's own refusal
+        // when it sees the name taken before writing.
         Some(Sc::AlreadyExists) => {
-            Translation::new(PrimaryCause::State(StateCause::ConcurrencyConflict))
+            Translation::new(PrimaryCause::Request(RequestCause::PreconditionFailed {
+                detail: DiagnosticText::support_only(
+                    "a ManageSieve script with this name already exists",
+                ),
+            }))
         }
         // Deleting or overwriting the active script. A precondition the
         // caller must satisfy (deactivate first), not a server fault.

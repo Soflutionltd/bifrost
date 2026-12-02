@@ -542,7 +542,7 @@ impl Account for StubAccount {
         &self,
         _filter: ServerFilterId,
         _patch: ServerFilterPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::Updated, AccountError>> {
         Box::pin(async { Err(unsupported(AccountOperation::FilterUpdate)) })
     }
 

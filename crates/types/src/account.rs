@@ -1214,13 +1214,16 @@ pub trait Account: Send + Sync {
         filter: ServerFilterCreate,
     ) -> AccountFuture<Result<crate::Created<ServerFilterId>, AccountError>>;
 
-    /// Update a server-side filter rule or script.
+    /// Update a server-side filter rule or script. `Ok` means the server
+    /// stored the edit; what did not go to plan after that (a server
+    /// advisory, an activation change that did not complete) rides on the
+    /// [`crate::Updated`] as warnings.
     #[admission(FilterUpdate)]
     fn filter_update(
         &self,
         filter: ServerFilterId,
         patch: ServerFilterPatch,
-    ) -> AccountFuture<Result<(), AccountError>>;
+    ) -> AccountFuture<Result<crate::Updated, AccountError>>;
 
     /// Delete a server-side filter rule or script.
     #[admission(FilterDelete)]

@@ -292,26 +292,20 @@ face.
   role. Whether a draft save that never yields an id is worth advertising is a
   product decision. The APPEND path also does not consult `UIDNOTSTICKY`
   (same RFC 4315 condition as BUG-048).
-- **filter_update has no channel for server warnings.** IMAP ManageSieve
-  `filter_create` now surfaces `OK (WARNINGS)` from PUTSCRIPT and SETACTIVE as
-  `WarningKind::ServerAdvisory` on `Created`, but `Account::filter_update`
-  returns `()` on every provider, so the same warnings on an edit are dropped
-  (`crates/imap/src/account/sieve.rs`). The yardstick answer is the same as
-  for create (an Outlook user editing a rule expects to see them); it needs a
-  return-type change across every provider's filter door.
-- **IMAP ManageSieve filter_update records nothing when SETACTIVE fails
-  after a stored body.** A patch with both body and `is_active` runs
-  PUTSCRIPT then SETACTIVE; a SETACTIVE failure returns a bare error although
-  the new body is stored. Unlike the warnings above, this needs no new
-  channel: the existing `Err` can carry a partial-commit record (committed
-  `Updated` step). `sieve::Activation` already tells refused from
-  unconfirmed.
-- **IMAP ManageSieve filter_create silently replaces a script of the same
-  name.** The caller-supplied name is the id and PUTSCRIPT replaces by name
-  (RFC 5804 2.6), so creating "main" over an existing "main" overwrites the
-  user's script and reports `Created`. No ALREADYEXISTS check or
-  list-before-put exists. Product question: an Outlook user creating a rule
-  with a taken name would expect a refusal, not a silent replacement.
+- **JMAP activation-only filter_update reports a clean enable for a missing
+  script.** An activation-only `SieveScript/set` sends no update map and
+  relies on `onSuccessActivateScript`; draft 14 has the server ignore an id
+  that names no script, so the answer carries no `notUpdated` and
+  `filters::update` (`crates/jmap/src/sync/filters.rs`) returns an empty
+  `Updated`. Create already checks `isActive` in `created`; update does not
+  look for activation evidence in `updated`. Found while sparring the IMAP
+  ManageSieve filter doors; not verified against a server.
+- **Partial-commit records on ManageSieve writes cannot name the script.**
+  `ErrorScope` has no filter or script variant, so the staged-create records
+  in `crates/imap/src/account/sieve.rs` use `StepTargets::unknown()`: a
+  caller learns a staging script may be left but not which one. A
+  `ErrorScope::Filter` variant would let the record carry the staging and
+  destination names. Also a ledger wire-tag addition.
 - **IMAP container operations return a refresh_folders failure after the
   write commits.** The partial-commit record makes this honest; whether to
   return success with a stale registry is a separate API decision.

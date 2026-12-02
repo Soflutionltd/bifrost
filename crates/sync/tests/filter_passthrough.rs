@@ -135,7 +135,12 @@ impl FilterAccount {
                     return Err(unsupported(bifrost_types::AccountOperation::FilterUpdate));
                 }
                 rec.lock().expect("recorder lock").updated = Some((filter, patch));
-                Ok(())
+                Ok(
+                    bifrost_types::Updated::new().with_warning(bifrost_types::Warning::user_safe(
+                        bifrost_types::WarningKind::ServerAdvisory,
+                        "line 1: deprecated",
+                    )),
+                )
             })
         }));
         let config_for_hook = Arc::clone(&config);
@@ -231,10 +236,15 @@ async fn filter_passthroughs_forward_arguments_and_relay_returns() {
         body: Some("discard;".to_owned()),
         is_active: Some(false),
     });
-    engine
+    let updated = engine
         .filter_update(&account_id, ServerFilterId("edit-me".to_owned()), patch)
         .await
         .expect("filter_update forwards");
+    assert_eq!(
+        updated.warnings()[0].kind,
+        bifrost_types::WarningKind::ServerAdvisory,
+        "the account's warnings are relayed"
+    );
     match rec.lock().expect("recorder lock").updated.clone() {
         Some((id, ServerFilterPatch::Script(script))) => {
             assert_eq!(id, ServerFilterId("edit-me".to_owned()));

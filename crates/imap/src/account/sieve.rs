@@ -1,16 +1,17 @@
 //! Account filter-lane adapter for the sibling ManageSieve protocol.
 
 use bifrost_types::{
-    AccountError, AccountFuture, AccountOperation, Created, DiagnosticText, FilterScript,
-    FilterValidation, ScriptLanguage, ServerFilter, ServerFilterCreate, ServerFilterId,
-    ServerFilterPatch, Warning, WarningKind,
+    AccountError, AccountFuture, AccountOperation, Application, CompensationOutcome, Created,
+    DiagnosticText, FilterScript, FilterValidation, PartialCommitBuilder, PrimaryLeg,
+    ScriptLanguage, ServerFilter, ServerFilterCreate, ServerFilterId, ServerFilterPatch,
+    StepEffect, StepReplay, StepTargets, TransmissionState, Updated, Warning, WarningKind,
 };
 
 use super::error::ImapErrorContext;
 use super::{ImapAccount, account_error_with};
 use crate::Error;
 pub use crate::sieve::ManageSieveConfig;
-use crate::sieve::{Activation, Error as SieveError, ManageSieveClient, validation_error};
+use crate::sieve::{Error as SieveError, ManageSieveClient, WriteOutcome, validation_error};
 
 pub(crate) fn filters_list(
     account: ImapAccount,
@@ -59,21 +60,176 @@ pub(crate) fn filter_create(
                 "IMAP ManageSieve script creation requires a name",
             )
         })?;
+        let staging = staging_name()?;
         let mut client = open_client(&account, AccountOperation::FilterCreate).await?;
-        let advisory = client
-            .put_script(&name, &script.body)
-            .await
-            .map_err(to_acct_err(AccountOperation::FilterCreate))?;
-        let activation = if script.is_active {
-            Some(client.set_active(Some(&name)).await)
-        } else {
-            None
-        };
-        Ok(created_after_save(name, advisory, activation))
+        create_script(&mut client, name, &script.body, script.is_active, &staging).await
     })
 }
 
-/// The answer to a create whose PUTSCRIPT the server accepted.
+/// A unique name to upload a new script under before renaming it into
+/// place. It is an ordinary script name, visible to other clients while it
+/// exists.
+fn staging_name() -> Result<String, AccountError> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|error| {
+        to_acct_err(AccountOperation::FilterCreate)(SieveError::Internal(format!(
+            "failed to generate a staging script name: {error}"
+        )))
+    })?;
+    let suffix: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("bifrost-staging-{suffix}"))
+}
+
+/// Create `name` without replacing a script that already has it.
+///
+/// PUTSCRIPT replaces by name (RFC 5804 2.6), and the caller-supplied name
+/// is the filter id, so a plain PUTSCRIPT over an existing "main" would
+/// silently overwrite the user's script and report `Created`. An Outlook
+/// user creating a rule with a taken name expects a refusal instead.
+///
+/// On a server advertising `VERSION` the script is uploaded under a unique
+/// staging name and moved into place with RENAMESCRIPT, which the server
+/// refuses atomically when the name is taken. Limits: a staging script left
+/// by a lost connection stays visible until deleted, and another client
+/// could activate the staging script in the moment before the rename, so a
+/// `Created` for an inactive create cannot certify the script was inactive
+/// when installed. On an older server without RENAMESCRIPT the name is
+/// checked with LISTSCRIPTS first and then written directly: best effort,
+/// since a script created by another client between the two is overwritten.
+async fn create_script(
+    client: &mut ManageSieveClient,
+    name: String,
+    body: &str,
+    is_active: bool,
+    staging: &str,
+) -> Result<Created<ServerFilterId>, AccountError> {
+    const OP: AccountOperation = AccountOperation::FilterCreate;
+    let advisories = if client.renames() {
+        staged_put(client, &name, body, staging).await?
+    } else {
+        let scripts = client.list_scripts().await.map_err(to_acct_err(OP))?;
+        if scripts.iter().any(|script| script.name == name) {
+            return Err(name_taken());
+        }
+        match client.put_script(&name, body).await {
+            WriteOutcome::Done { advisory } => advisory.into_iter().collect(),
+            // One write of the caller's own body under the caller's name:
+            // replaying it converges, so an unconfirmed put needs no record.
+            outcome => return Err(failed_write(OP, outcome)),
+        }
+    };
+    let activation = if is_active {
+        Some(client.set_active(Some(&name)).await)
+    } else {
+        None
+    };
+    Ok(created_after_save(name, advisories, activation))
+}
+
+/// Upload under `staging`, then rename onto `name`. Returns the server's
+/// advisories in wire order.
+async fn staged_put(
+    client: &mut ManageSieveClient,
+    name: &str,
+    body: &str,
+    staging: &str,
+) -> Result<Vec<String>, AccountError> {
+    const OP: AccountOperation = AccountOperation::FilterCreate;
+    let mut advisories = Vec::new();
+    match client.put_script(staging, body).await {
+        WriteOutcome::Done { advisory } => advisories.extend(advisory),
+        WriteOutcome::Refused(error) => return Err(to_acct_err(OP)(error)),
+        WriteOutcome::Unconfirmed(error) => {
+            // The named filter was never written, so a replay cannot
+            // duplicate it; at worst it leaves another staging script.
+            let leaf = unconfirmed_err(OP)(error);
+            let record = PartialCommitBuilder::new(PrimaryLeg::new(
+                StepEffect::Created,
+                StepTargets::unknown(),
+                StepReplay::Repeatable,
+                Application::from_leaf(&leaf),
+            ));
+            return Err(super::error::finish_partial(leaf, record));
+        }
+    }
+    let (leaf, refused) = match client.rename_script(staging, name).await {
+        WriteOutcome::Done { advisory } => {
+            advisories.extend(advisory);
+            return Ok(advisories);
+        }
+        WriteOutcome::Refused(error) => (to_acct_err(OP)(error), true),
+        WriteOutcome::Unconfirmed(error) => (unconfirmed_err(OP)(error), false),
+    };
+    // The rename leg failed after the staging upload committed. A replay
+    // after a rename that did land meets the name this create took.
+    let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
+        StepEffect::Created,
+        StepTargets::unknown(),
+        StepReplay::Blocking,
+        Application::from_leaf(&leaf),
+    ));
+    let staged = record.committed(
+        StepEffect::Created,
+        StepTargets::unknown(),
+        StepReplay::Repeatable,
+    );
+    // Only a definite refusal leaves the staging script where it was. After
+    // an unconfirmed rename it may already be the named filter, which must
+    // never be deleted as compensation.
+    if refused {
+        let outcome = match client.delete_script(staging).await {
+            Ok(()) => CompensationOutcome::Succeeded,
+            Err(error) => {
+                CompensationOutcome::from_error(to_acct_err(AccountOperation::FilterDelete)(error))
+            }
+        };
+        record.compensation(
+            StepEffect::Deleted,
+            StepTargets::unknown(),
+            vec![staged],
+            outcome,
+        );
+    }
+    Err(super::error::finish_partial(leaf, record))
+}
+
+/// The refusal for a create whose name is already taken: the same
+/// classification as the server's own ALREADYEXISTS, with nothing sent.
+fn name_taken() -> AccountError {
+    super::error::sieve_account_error(
+        SieveError::Sieve {
+            code: Some(crate::sieve::SieveResponseCode::AlreadyExists),
+            message: "a filter with this name already exists".into(),
+        },
+        ImapErrorContext::sieve(AccountOperation::FilterCreate)
+            .with_transmission_state(TransmissionState::Unsent),
+    )
+}
+
+/// The refusal for an update whose target was not listed: nothing was
+/// written, so the update never recreates a script deleted elsewhere.
+fn target_missing() -> AccountError {
+    super::error::sieve_account_error(
+        SieveError::Sieve {
+            code: Some(crate::sieve::SieveResponseCode::NonExistent),
+            message: "no filter with this name exists".into(),
+        },
+        ImapErrorContext::sieve(AccountOperation::FilterUpdate)
+            .with_transmission_state(TransmissionState::Unsent),
+    )
+}
+
+/// A write that did not complete, as a plain error: a refusal changed
+/// nothing; an unconfirmed write carries `InFlight` evidence.
+fn failed_write(op: AccountOperation, outcome: WriteOutcome) -> AccountError {
+    match outcome {
+        WriteOutcome::Refused(error) => to_acct_err(op)(error),
+        WriteOutcome::Unconfirmed(error) => unconfirmed_err(op)(error),
+        WriteOutcome::Done { .. } => unreachable!("a completed write is not a failure"),
+    }
+}
+
+/// The answer to a create whose script the server stored under its name.
 ///
 /// From the save on the filter exists, so the answer is `Created` whatever
 /// activation does: an Outlook user whose rule was saved expects "saved",
@@ -81,27 +237,38 @@ pub(crate) fn filter_create(
 /// rides along as warnings, in the order it happened.
 fn created_after_save(
     name: String,
-    advisory: Option<String>,
-    activation: Option<Activation>,
+    advisories: Vec<String>,
+    activation: Option<WriteOutcome>,
 ) -> Created<ServerFilterId> {
-    let mut created = Created::identified(ServerFilterId(name));
-    if let Some(text) = advisory {
-        created = created.with_warning(advisory_warning(text));
-    }
-    match activation {
-        None | Some(Activation::Done { advisory: None }) => created,
-        Some(Activation::Done {
-            advisory: Some(text),
-        }) => created.with_warning(advisory_warning(text)),
-        Some(Activation::Refused(error)) => created.with_warning(activation_warning(
+    let mut warnings: Vec<Warning> = advisories.into_iter().map(advisory_warning).collect();
+    warnings.extend(activation.and_then(|outcome| {
+        activation_result(
+            AccountOperation::FilterCreate,
+            outcome,
             "The filter was saved, but the server refused to make it the active filter",
-            error,
-        )),
-        Some(Activation::Unconfirmed(error)) => created.with_warning(activation_warning(
             "The filter was saved, but whether it is now the active filter could not be \
              confirmed",
-            error,
-        )),
+        )
+    }));
+    warnings.into_iter().fold(
+        Created::identified(ServerFilterId(name)),
+        Created::with_warning,
+    )
+}
+
+/// The warning, if any, an activation leg adds after the script was stored.
+fn activation_result(
+    op: AccountOperation,
+    outcome: WriteOutcome,
+    refused: &str,
+    unconfirmed: &str,
+) -> Option<Warning> {
+    match outcome {
+        WriteOutcome::Done { advisory } => advisory.map(advisory_warning),
+        WriteOutcome::Refused(error) => Some(activation_warning(refused, to_acct_err(op)(error))),
+        WriteOutcome::Unconfirmed(error) => {
+            Some(activation_warning(unconfirmed, unconfirmed_err(op)(error)))
+        }
     }
 }
 
@@ -124,17 +291,19 @@ fn advisory_warning(text: String) -> Warning {
 /// An activation that did not complete after the save did. No claim about
 /// the resulting active state is made: a replaced script may have kept its
 /// earlier status. The activation leg's error is attached; its recovery
-/// advice concerns activation, never the save.
-fn activation_warning(message: &str, error: SieveError) -> Warning {
-    Warning::user_safe(WarningKind::FilterActivationIncomplete, message)
-        .with_error(to_acct_err(AccountOperation::FilterCreate)(error))
+/// advice concerns activation, never the save. Its attempt evidence is the
+/// machine-readable difference between the two: `Acknowledged` for a refusal
+/// (nothing changed), `InFlight` for an answer that never confirmed the
+/// change (it may have happened).
+fn activation_warning(message: &str, error: AccountError) -> Warning {
+    Warning::user_safe(WarningKind::FilterActivationIncomplete, message).with_error(error)
 }
 
 pub(crate) fn filter_update(
     account: ImapAccount,
     filter: ServerFilterId,
     patch: ServerFilterPatch,
-) -> AccountFuture<Result<(), AccountError>> {
+) -> AccountFuture<Result<Updated, AccountError>> {
     Box::pin(async move {
         let ServerFilterPatch::Script(patch) = patch else {
             return Err(shape_unsupported(&account, AccountOperation::FilterUpdate));
@@ -145,25 +314,110 @@ pub(crate) fn filter_update(
                 "IMAP ManageSieve script names are filter ids and cannot be patched",
             ));
         }
-        // `filter_update` returns no success payload, so a server's
-        // `OK (WARNINGS)` on either leg has no channel here and is dropped.
+        if account.config.sieve.is_none() {
+            return Err(super::error::unsupported(AccountOperation::FilterUpdate));
+        }
+        if patch.body.is_none() && patch.is_active.is_none() {
+            return Ok(Updated::new());
+        }
         let mut client = open_client(&account, AccountOperation::FilterUpdate).await?;
-        if let Some(body) = patch.body {
-            client
-                .put_script(&filter.0, &body)
-                .await
-                .map_err(to_acct_err(AccountOperation::FilterUpdate))?;
-        }
-        if let Some(is_active) = patch.is_active {
-            let active = is_active.then_some(filter.0.as_str());
-            client
-                .set_active(active)
-                .await
-                .into_result()
-                .map_err(to_acct_err(AccountOperation::FilterUpdate))?;
-        }
-        Ok(())
+        update_script(
+            &mut client,
+            &filter.0,
+            patch.body.as_deref(),
+            patch.is_active,
+        )
+        .await
     })
+}
+
+/// Apply a script edit, then an activation change.
+///
+/// The target must be listed before anything is written: PUTSCRIPT creates
+/// a missing name, and an update must not recreate a script deleted
+/// elsewhere. That refuses a target observed absent; ManageSieve has no
+/// conditional PUTSCRIPT, so a script deleted between the listing and the
+/// write is still recreated.
+///
+/// Deactivation is `SETACTIVE ""`, which turns off whichever script is
+/// active, not the one named. It is sent only when a listing taken
+/// immediately before shows this script active, so an edit that marks an
+/// already-inactive script inactive leaves another active script alone.
+/// ManageSieve has no conditional SETACTIVE, so another client activating a
+/// different script between that listing and the command is still turned
+/// off.
+///
+/// Once the body is stored, the answer is `Ok` whatever activation does,
+/// the same contract as create: an Outlook user who edited a rule expects
+/// "saved" with a note that it could not be turned on or off, not a failure
+/// that invites making the edit again. Without a body, the activation
+/// change is the whole update and its failure is the error.
+async fn update_script(
+    client: &mut ManageSieveClient,
+    name: &str,
+    body: Option<&str>,
+    is_active: Option<bool>,
+) -> Result<Updated, AccountError> {
+    const OP: AccountOperation = AccountOperation::FilterUpdate;
+    let listed = client.list_scripts().await.map_err(to_acct_err(OP))?;
+    let Some(target) = listed.iter().find(|script| script.name == name) else {
+        return Err(target_missing());
+    };
+    let mut target_active = target.is_active;
+    let mut updated = Updated::new();
+    let mut stored = false;
+    if let Some(body) = body {
+        match client.put_script(name, body).await {
+            WriteOutcome::Done { advisory } => {
+                updated = advisory
+                    .into_iter()
+                    .map(advisory_warning)
+                    .fold(updated, Updated::with_warning);
+                stored = true;
+            }
+            // A replay stores the same body under the same name, which
+            // converges, so a failed put needs no record.
+            outcome => return Err(failed_write(OP, outcome)),
+        }
+    }
+    let Some(is_active) = is_active else {
+        return Ok(updated);
+    };
+    let outcome = if is_active {
+        client.set_active(Some(name)).await
+    } else {
+        if stored {
+            match client.list_scripts().await {
+                Ok(scripts) => {
+                    target_active = scripts
+                        .iter()
+                        .any(|script| script.name == name && script.is_active);
+                }
+                Err(error) => {
+                    return Ok(updated.with_warning(activation_warning(
+                        "The filter was saved, but it could not be checked before turning it \
+                         off, so it was left as it was",
+                        to_acct_err(OP)(error),
+                    )));
+                }
+            }
+        }
+        if target_active {
+            client.set_active(None).await
+        } else {
+            WriteOutcome::Done { advisory: None }
+        }
+    };
+    if !stored && !matches!(outcome, WriteOutcome::Done { .. }) {
+        return Err(failed_write(OP, outcome));
+    }
+    let warning = activation_result(
+        OP,
+        outcome,
+        "The filter was saved, but the server refused to change whether it is active",
+        "The filter was saved, but whether its active state changed could not be confirmed",
+    );
+    Ok(warning.into_iter().fold(updated, Updated::with_warning))
 }
 
 pub(crate) fn filter_delete(
@@ -226,6 +480,17 @@ fn to_acct_err(op: AccountOperation) -> impl Fn(SieveError) -> AccountError {
     move |err| super::error::sieve_account_error(err, ImapErrorContext::sieve(op))
 }
 
+/// Translate the error of a write whose answer never confirmed it: the
+/// command may have taken effect, so the evidence is `InFlight`.
+fn unconfirmed_err(op: AccountOperation) -> impl Fn(SieveError) -> AccountError {
+    move |err| {
+        super::error::sieve_account_error(
+            err,
+            ImapErrorContext::sieve(op).with_transmission_state(TransmissionState::InFlight),
+        )
+    }
+}
+
 /// A filter shape ManageSieve cannot carry. Named on the ManageSieve leg when
 /// one is configured; an account without one has no filter leg, so the
 /// refusal stays the IMAP account's.
@@ -267,17 +532,17 @@ mod tests {
         };
         for (activation, expected) in [
             (None, vec![]),
-            (Some(Activation::Done { advisory: None }), vec![]),
+            (Some(WriteOutcome::Done { advisory: None }), vec![]),
             (
-                Some(Activation::Refused(refused)),
+                Some(WriteOutcome::Refused(refused)),
                 vec![WarningKind::FilterActivationIncomplete],
             ),
             (
-                Some(Activation::Unconfirmed(SieveError::Timeout)),
+                Some(WriteOutcome::Unconfirmed(SieveError::Timeout)),
                 vec![WarningKind::FilterActivationIncomplete],
             ),
         ] {
-            let created = created_after_save("main".into(), None, activation);
+            let created = created_after_save("main".into(), vec![], activation);
             assert_eq!(created.id().map(|id| id.0.as_str()), Some("main"));
             assert_eq!(kinds(&created), expected);
             for warning in created.warnings() {
@@ -290,16 +555,16 @@ mod tests {
     #[test]
     fn refused_and_unconfirmed_activation_say_different_things() {
         let message = |activation| {
-            created_after_save("main".into(), None, Some(activation)).warnings()[0]
+            created_after_save("main".into(), vec![], Some(activation)).warnings()[0]
                 .message
                 .as_str()
                 .to_owned()
         };
-        let refused = message(Activation::Refused(SieveError::Sieve {
+        let refused = message(WriteOutcome::Refused(SieveError::Sieve {
             code: None,
             message: "no".into(),
         }));
-        let unconfirmed = message(Activation::Unconfirmed(SieveError::Timeout));
+        let unconfirmed = message(WriteOutcome::Unconfirmed(SieveError::Timeout));
         assert!(refused.contains("refused"), "{refused}");
         assert!(
             unconfirmed.contains("could not be confirmed"),
@@ -311,8 +576,8 @@ mod tests {
     fn server_warnings_on_save_and_activation_reach_the_user_in_order() {
         let created = created_after_save(
             "main".into(),
-            Some("line 2: deprecated".into()),
-            Some(Activation::Done {
+            vec!["line 2: deprecated".into()],
+            Some(WriteOutcome::Done {
                 advisory: Some(String::new()),
             }),
         );
@@ -327,5 +592,204 @@ mod tests {
         assert_eq!(detail.as_str(), "line 2: deprecated");
         assert_eq!(detail.visibility, bifrost_types::DetailVisibility::UserSafe);
         assert!(created.warnings()[1].protocol_detail.is_none());
+    }
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A ManageSieve server that has already sent `replies`. With `hang_up`
+    /// it then closes its side, so the next read finds a lost connection.
+    async fn server(renames: bool, replies: &str, hang_up: bool) -> (ManageSieveClient, Server) {
+        let (client, mut peer) = ManageSieveClient::in_memory(renames);
+        peer.write_all(replies.as_bytes()).await.unwrap();
+        if hang_up {
+            peer.shutdown().await.unwrap();
+        }
+        (client, Server(peer))
+    }
+
+    struct Server(tokio::io::DuplexStream);
+
+    impl Server {
+        /// Every command the client sent, once the client is gone.
+        async fn commands(mut self, client: ManageSieveClient) -> String {
+            drop(client);
+            let mut sent = Vec::new();
+            self.0.read_to_end(&mut sent).await.unwrap();
+            String::from_utf8(sent).unwrap()
+        }
+    }
+
+    const STAGING: &str = "bifrost-staging-test";
+
+    async fn create(
+        renames: bool,
+        replies: &str,
+        hang_up: bool,
+        is_active: bool,
+    ) -> (Result<Created<ServerFilterId>, AccountError>, String) {
+        let (mut client, server) = server(renames, replies, hang_up).await;
+        let result = create_script(&mut client, "main".into(), "keep;", is_active, STAGING).await;
+        (result, server.commands(client).await)
+    }
+
+    async fn update(
+        replies: &str,
+        hang_up: bool,
+        body: Option<&str>,
+        is_active: Option<bool>,
+    ) -> (Result<Updated, AccountError>, String) {
+        let (mut client, server) = server(true, replies, hang_up).await;
+        let result = update_script(&mut client, "main", body, is_active).await;
+        (result, server.commands(client).await)
+    }
+
+    #[tokio::test]
+    async fn a_create_is_staged_and_renamed_into_place() {
+        let (created, sent) = create(true, "OK\r\nOK\r\n", false, false).await;
+        let created = created.expect("created");
+        assert_eq!(created.id().map(|id| id.0.as_str()), Some("main"));
+        assert!(created.warnings().is_empty());
+        assert!(
+            sent.starts_with(&format!("PUTSCRIPT \"{STAGING}\"")),
+            "{sent}"
+        );
+        assert!(
+            sent.contains(&format!("RENAMESCRIPT \"{STAGING}\" \"main\"\r\n")),
+            "{sent}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_create_over_a_taken_name_is_refused_and_the_staging_script_removed() {
+        let (error, sent) = create(
+            true,
+            "OK\r\nNO (ALREADYEXISTS) \"exists\"\r\nOK\r\n",
+            false,
+            false,
+        )
+        .await;
+        let error = error.expect_err("taken name refused");
+        assert!(matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::Request(
+                bifrost_types::RequestErrorKind::PreconditionFailed
+            )
+        ));
+        let record = error.partial_commit().expect("staging upload recorded");
+        assert_eq!(record.primary().application, Application::NotApplied);
+        assert_eq!(record.steps().len(), 1);
+        assert!(matches!(
+            record.compensations()[0].outcome(),
+            CompensationOutcome::Succeeded
+        ));
+        assert!(
+            sent.contains(&format!("DELETESCRIPT \"{STAGING}\"\r\n")),
+            "{sent}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_rename_is_uncertain_and_never_compensated() {
+        let (error, sent) = create(true, "OK\r\n", true, false).await;
+        let error = error.expect_err("unconfirmed rename");
+        let record = error.partial_commit().expect("staging upload recorded");
+        assert_eq!(record.primary().application, Application::Uncertain);
+        assert!(record.compensations().is_empty());
+        assert!(!sent.contains("DELETESCRIPT"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_staging_upload_is_uncertain_and_repeatable() {
+        let (error, sent) = create(true, "", true, false).await;
+        let error = error.expect_err("unconfirmed upload");
+        let record = error.partial_commit().expect("staging upload recorded");
+        assert_eq!(record.primary().application, Application::Uncertain);
+        assert_eq!(record.primary().replay, StepReplay::Repeatable);
+        assert!(!sent.contains("RENAMESCRIPT"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_legacy_server_refuses_a_listed_name_before_writing() {
+        let (error, sent) = create(false, "\"main\"\r\nOK\r\n", false, false).await;
+        let error = error.expect_err("taken name refused");
+        assert!(matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::Request(
+                bifrost_types::RequestErrorKind::PreconditionFailed
+            )
+        ));
+        assert_eq!(Application::from_leaf(&error), Application::NotApplied);
+        assert_eq!(sent, "LISTSCRIPTS\r\n");
+    }
+
+    #[tokio::test]
+    async fn a_legacy_server_writes_a_free_name_directly() {
+        let (created, sent) = create(false, "\"other\"\r\nOK\r\nOK\r\n", false, false).await;
+        assert!(created.expect("created").warnings().is_empty());
+        assert!(sent.contains("PUTSCRIPT \"main\""), "{sent}");
+        assert!(!sent.contains("RENAMESCRIPT"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn an_update_never_recreates_a_missing_script() {
+        let (error, sent) = update("\"other\"\r\nOK\r\n", false, Some("keep;"), None).await;
+        let error = error.expect_err("missing target");
+        assert!(matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Filter)
+        ));
+        assert_eq!(sent, "LISTSCRIPTS\r\n");
+    }
+
+    #[tokio::test]
+    async fn deactivating_an_inactive_script_leaves_the_active_one_alone() {
+        let listing = "\"main\"\r\n\"other\" ACTIVE\r\nOK\r\n";
+        let replies = format!("{listing}OK (WARNINGS) \"line 1: deprecated\"\r\n{listing}");
+        let (updated, sent) = update(&replies, false, Some("keep;"), Some(false)).await;
+        let updated = updated.expect("updated");
+        let kinds: Vec<_> = updated.warnings().iter().map(|w| w.kind.clone()).collect();
+        assert_eq!(kinds, vec![WarningKind::ServerAdvisory]);
+        assert!(!sent.contains("SETACTIVE"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn deactivating_the_active_script_sends_setactive_empty() {
+        let replies = "\"main\" ACTIVE\r\nOK\r\nOK\r\n";
+        let (updated, sent) = update(replies, false, None, Some(false)).await;
+        assert!(updated.expect("updated").warnings().is_empty());
+        assert!(sent.ends_with("SETACTIVE \"\"\r\n"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_stored_edit_is_updated_whatever_activation_does() {
+        let listing = "\"main\"\r\nOK\r\n";
+        let refused = format!("{listing}OK\r\nNO \"cannot\"\r\n");
+        let (updated, _) = update(&refused, false, Some("keep;"), Some(true)).await;
+        let updated = updated.expect("saved edit is Ok");
+        let warning = &updated.warnings()[0];
+        assert_eq!(warning.kind, WarningKind::FilterActivationIncomplete);
+        let error = warning.error.as_ref().expect("activation error");
+        assert_eq!(Application::from_leaf(error), Application::NotApplied);
+
+        let lost = format!("{listing}OK\r\nBYE \"going away\"\r\n");
+        let (updated, _) = update(&lost, false, Some("keep;"), Some(true)).await;
+        let updated = updated.expect("saved edit is Ok");
+        let error = updated.warnings()[0]
+            .error
+            .as_ref()
+            .expect("activation error");
+        assert_eq!(Application::from_leaf(error), Application::Uncertain);
+    }
+
+    #[tokio::test]
+    async fn an_activation_only_update_that_fails_is_an_error() {
+        let (error, _) = update(
+            "\"main\"\r\nOK\r\nNO \"cannot\"\r\n",
+            false,
+            None,
+            Some(true),
+        )
+        .await;
+        error.expect_err("nothing stored, so the failure is the answer");
     }
 }

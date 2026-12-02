@@ -1044,7 +1044,7 @@ impl SyncEngine {
         account_id: &AccountId,
         filter: bifrost_types::ServerFilterId,
         patch: bifrost_types::ServerFilterPatch,
-    ) -> Result<(), Error> {
+    ) -> Result<bifrost_types::Updated, Error> {
         self.direct_call(account_id, |account| account.filter_update(filter, patch))
             .await
     }

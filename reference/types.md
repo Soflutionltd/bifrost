@@ -780,8 +780,16 @@ whose activation was refused or never confirmed; the activation leg's error
 attached, no claim about the resulting active state) and
 `WarningKind::ServerAdvisory` (the server completed the request with advice of
 its own, such as Sieve compiler warnings, its text in `protocol_detail`).
-IMAP ManageSieve is the producer of both. Provider boundaries validate the native id
+IMAP ManageSieve produces both; JMAP's filter create also produces
+`FilterActivationIncomplete`. Provider boundaries validate the native id
 (absent or empty means unidentified) before wrapping or joining it.
+
+`updated.rs` exports `Updated`, the success of `filter_update`: the server
+stored the edit, and its warnings (the same `FilterActivationIncomplete` and
+`ServerAdvisory` kinds, in the order they happened) say what did not go to
+plan after that. They are advisory, never an instruction to repeat the edit.
+IMAP ManageSieve is the producer; JMAP and Graph return it empty. Other update
+doors return nothing until one has an advisory to carry.
 
 ## Partial write effects
 

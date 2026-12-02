@@ -1169,7 +1169,7 @@ impl Account for JmapAccount {
         &self,
         filter: ServerFilterId,
         patch: ServerFilterPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::Updated, AccountError>> {
         filters::update(
             self.registry
                 .family(&self.registry.families.sieve)

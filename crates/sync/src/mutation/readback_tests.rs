@@ -336,7 +336,7 @@ impl Account for ScriptAccount {
         &self,
         _filter: ServerFilterId,
         _patch: ServerFilterPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::Updated, AccountError>> {
         unreachable!("unexpected account door")
     }
     fn filter_delete(&self, _filter: ServerFilterId) -> AccountFuture<Result<(), AccountError>> {

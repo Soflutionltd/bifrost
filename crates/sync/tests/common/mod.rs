@@ -227,7 +227,10 @@ pub type FilterCreateHook = Arc<
 >;
 
 pub type FilterUpdateHook = Arc<
-    dyn Fn(ServerFilterId, ServerFilterPatch) -> AccountFuture<Result<(), AccountError>>
+    dyn Fn(
+            ServerFilterId,
+            ServerFilterPatch,
+        ) -> AccountFuture<Result<bifrost_types::Updated, AccountError>>
         + Send
         + Sync,
 >;
@@ -1563,7 +1566,7 @@ impl Account for StubAccount {
         &self,
         _filter: ServerFilterId,
         _patch: ServerFilterPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::Updated, AccountError>> {
         if let Some(hook) = &self.lanes.filters.filter_update {
             return hook(_filter, _patch);
         }

@@ -159,6 +159,7 @@ pub(crate) fn validation_error(message: impl Into<String>) -> FilterValidation {
 pub(crate) struct ManageSieveClient {
     stream: SieveStream,
     timeout: Duration,
+    renames: bool,
 }
 
 pub(crate) struct ListedScript {
@@ -166,26 +167,24 @@ pub(crate) struct ListedScript {
     pub(crate) is_active: bool,
 }
 
-/// How a `SETACTIVE` ended.
-pub(crate) enum Activation {
+/// How a state-changing command (`PUTSCRIPT`, `RENAMESCRIPT`, `SETACTIVE`)
+/// ended.
+///
+/// Not a `Result`: a caller that has already written something needs to
+/// tell a server refusal (`NO`) from an answer that never confirmed
+/// anything (`BYE`, a lost connection, an unreadable reply), and
+/// [`Error::Sieve`] does not keep that distinction - a `BYE` and a `NO`
+/// both become it.
+pub(crate) enum WriteOutcome {
     /// The server answered `OK`, possibly with an advisory.
     Done { advisory: Option<String> },
     /// The server answered `NO`, or the request was refused before sending.
+    /// Nothing changed.
     Refused(Error),
     /// Nothing confirmed the outcome: `BYE`, a lost or timed-out connection,
-    /// or an answer that could not be read.
+    /// or an answer that could not be read. The command may have taken
+    /// effect.
     Unconfirmed(Error),
-}
-
-impl Activation {
-    /// The plain command result, for a caller with no use for the
-    /// refused-versus-unconfirmed distinction.
-    pub(crate) fn into_result(self) -> Result<Option<String>, Error> {
-        match self {
-            Self::Done { advisory } => Ok(advisory),
-            Self::Refused(error) | Self::Unconfirmed(error) => Err(error),
-        }
-    }
 }
 
 impl ManageSieveClient {
@@ -254,7 +253,32 @@ impl ManageSieveClient {
         Ok(Self {
             stream,
             timeout: config.command_timeout,
+            renames: capabilities.version,
         })
+    }
+
+    /// An authenticated client over an in-memory stream, for transcript
+    /// tests of the account layer. `renames` stands for `VERSION` having
+    /// been advertised.
+    #[cfg(test)]
+    pub(crate) fn in_memory(renames: bool) -> (Self, tokio::io::DuplexStream) {
+        let (client, peer) = tokio::io::duplex(256 * 1024);
+        let stream = SieveStream {
+            transport: SieveTransport::Memory(client),
+            budget: bifrost_net::BandwidthBudget::default(),
+            sink: None,
+        };
+        let client = Self {
+            stream,
+            timeout: Duration::from_secs(5),
+            renames,
+        };
+        (client, peer)
+    }
+
+    /// Whether the server implements `RENAMESCRIPT` (it advertised `VERSION`).
+    pub(crate) fn renames(&self) -> bool {
+        self.renames
     }
 
     pub(crate) async fn list_scripts(&mut self) -> Result<Vec<ListedScript>, Error> {
@@ -274,50 +298,58 @@ impl ManageSieveClient {
         script_from(response.records)
     }
 
-    /// Store a script. `Ok` carries the server's advisory when it answered
-    /// `OK (WARNINGS)` (RFC 5804 2.6): the script is stored, and the user
-    /// saving it expects to see what the server warned about.
-    pub(crate) async fn put_script(
-        &mut self,
-        name: &str,
-        body: &str,
-    ) -> Result<Option<String>, Error> {
-        let command = literal_command("PUTSCRIPT", Some(name), body)?;
-        write_command(&mut self.stream, self.timeout, &command).await?;
-        let response = read_response(&mut self.stream, self.timeout)
-            .await?
-            .ensure_ok()?;
-        Ok(response.status.advisory())
+    /// Store a script, replacing any script of that name (RFC 5804 2.6).
+    /// `Done` carries the server's advisory when it answered
+    /// `OK (WARNINGS)`: the script is stored, and the user saving it expects
+    /// to see what the server warned about.
+    pub(crate) async fn put_script(&mut self, name: &str, body: &str) -> WriteOutcome {
+        let command = literal_command("PUTSCRIPT", Some(name), body);
+        self.write(command).await
+    }
+
+    /// Rename a script (RFC 5804 2.11.1). The server refuses with
+    /// `ALREADYEXISTS` when `to` is taken, which makes this the one
+    /// server-atomic "create only if absent" ManageSieve offers. Only
+    /// servers that advertise `VERSION` implement it; see [`Self::renames`].
+    pub(crate) async fn rename_script(&mut self, from: &str, to: &str) -> WriteOutcome {
+        let command = script_name_arg(from).and_then(|from| {
+            script_name_arg(to).map(|to| format!("RENAMESCRIPT {from} {to}\r\n").into_bytes())
+        });
+        self.write(command).await
     }
 
     /// Make `name` the active script, or deactivate with `None`.
-    ///
-    /// Not a `Result`: a caller that has already stored the script needs to
-    /// tell a server refusal (`NO`) from an answer that never confirmed
-    /// anything (`BYE`, a lost connection, an unreadable reply), and
-    /// [`Error::Sieve`] does not keep that distinction.
-    pub(crate) async fn set_active(&mut self, name: Option<&str>) -> Activation {
-        let command = match name.map_or_else(|| quote_string(""), script_name_arg) {
-            Ok(arg) => format!("SETACTIVE {arg}\r\n"),
-            Err(error) => return Activation::Refused(error),
+    pub(crate) async fn set_active(&mut self, name: Option<&str>) -> WriteOutcome {
+        let command = name
+            .map_or_else(|| quote_string(""), script_name_arg)
+            .map(|arg| format!("SETACTIVE {arg}\r\n").into_bytes());
+        self.write(command).await
+    }
+
+    /// Send one state-changing command and say how it ended. A command that
+    /// could not be built was refused before sending; anything that fails
+    /// once writing has begun is unconfirmed.
+    async fn write(&mut self, command: Result<Vec<u8>, Error>) -> WriteOutcome {
+        let command = match command {
+            Ok(command) => command,
+            Err(error) => return WriteOutcome::Refused(error),
         };
-        if let Err(error) = write_command(&mut self.stream, self.timeout, command.as_bytes()).await
-        {
-            return Activation::Unconfirmed(error);
+        if let Err(error) = write_command(&mut self.stream, self.timeout, &command).await {
+            return WriteOutcome::Unconfirmed(error);
         }
         match read_response(&mut self.stream, self.timeout).await {
             Ok(response) => match response.status {
-                status @ SieveStatus::Ok { .. } => Activation::Done {
+                status @ SieveStatus::Ok { .. } => WriteOutcome::Done {
                     advisory: status.advisory(),
                 },
                 SieveStatus::No { code, message } => {
-                    Activation::Refused(Error::Sieve { code, message })
+                    WriteOutcome::Refused(Error::Sieve { code, message })
                 }
                 SieveStatus::Bye { code, message } => {
-                    Activation::Unconfirmed(Error::Sieve { code, message })
+                    WriteOutcome::Unconfirmed(Error::Sieve { code, message })
                 }
             },
-            Err(error) => Activation::Unconfirmed(error),
+            Err(error) => WriteOutcome::Unconfirmed(error),
         }
     }
 
@@ -1552,6 +1584,10 @@ impl SieveResponse {
             };
             if key.eq_ignore_ascii_case("STARTTLS") {
                 capabilities.starttls = true;
+            } else if key.eq_ignore_ascii_case("VERSION") {
+                // RFC 5804 1.7: a server advertising VERSION implements
+                // RENAMESCRIPT, CHECKSCRIPT and NOOP.
+                capabilities.version = true;
             } else if key.eq_ignore_ascii_case("SASL")
                 && let Some(mechanisms) = value
             {
@@ -1738,6 +1774,8 @@ impl SieveResponseCode {
 #[derive(Default)]
 struct SieveCapabilities {
     starttls: bool,
+    /// `VERSION` advertised, so `RENAMESCRIPT` is available.
+    version: bool,
     sasl: Vec<String>,
 }
 
