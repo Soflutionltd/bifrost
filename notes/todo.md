@@ -285,13 +285,12 @@ face.
   just like a transient failure. The next session and account close can
   retry that same ID under the same account. Decide how release should retire
   a permanently denied ID while preserving transient cleanup retries.
-- **IMAP draft_create still requires UIDPLUS.** The gate
-  (`capabilities.rs`, `draft_create: has_drafts && can_identify_append`)
-  existed because the door needed APPENDUID; an APPEND without one is now an
-  unidentified success, so the gate could admit every server with a Drafts
-  role. Whether a draft save that never yields an id is worth advertising is a
-  product decision. The APPEND path also does not consult `UIDNOTSTICKY`
-  (same RFC 4315 condition as BUG-048).
+- **IMAP `draft_create` is frozen at open while Drafts resolves live.**
+  `capabilities.rs` sets `draft_create: has_drafts` from the open-time
+  registry, but the door resolves `role_entry(Drafts)` at call time. A Drafts
+  folder created or gaining `\Drafts` mid-session stays refused by the flag
+  until reopen; one that vanishes is refused at runtime with
+  `MissingMailboxRole`, which is fine. Found in the UIDPLUS-gate spar.
 - **JMAP activation-only filter_update reports a clean enable for a missing
   script.** An activation-only `SieveScript/set` sends no update map and
   relies on `onSuccessActivateScript`; draft 14 has the server ignore an id
@@ -306,13 +305,27 @@ face.
   caller learns a staging script may be left but not which one. A
   `ErrorScope::Filter` variant would let the record carry the staging and
   destination names. Also a ledger wire-tag addition.
-- **IMAP container operations return a refresh_folders failure after the
-  write commits.** The partial-commit record makes this honest; whether to
-  return success with a stale registry is a separate API decision.
-  **Recommendation (yardstick, not a ruling):** return success. The folder was created, renamed or
-  deleted; reporting failure invites a duplicate retry. The stale registry is
-  repaired by the next refresh, and the refresh failure is logged, not
-  returned.
+- **IMAP registry readers outside the container doors ignore the stale
+  mark.** A failed post-write re-LIST marks `FolderRegistry` stale, and
+  `containers_list` plus the name-resolving container doors re-LIST first
+  (`crates/imap/src/account/containers.rs`, `reconcile_if_stale`). Scope
+  discovery (`scopes.rs`) and Sent / Drafts / Trash role resolution read the
+  registry directly, so until someone lists folders they can use pre-edit
+  names, e.g. filing a Sent copy into a mailbox recreated under an old name.
+  The same staleness existed when the door returned the refresh failure as
+  `Err`. Found in the container-refresh spar.
+- **IMAP `container_create` returns the requested name, not the server's.**
+  The id is built from the CREATE argument. An IMAP4rev2 server can normalize
+  the name and report the stored one via LIST `OLDNAME`; the returned
+  `Created::identified` then names a mailbox that does not exist, on the
+  success path as well as after a failed re-LIST. Mapping the re-LIST's
+  answer back to the created mailbox, or returning `Created` without an id
+  when it cannot be established, would fix it.
+- **`replace_personal` keeps stale shared rows after a shared-folder edit.**
+  A rename or delete of a folder under a foreign namespace succeeds, and the
+  successful personal re-LIST retains every shared entry it did not list
+  (`FolderRegistry::replace_personal`), so the old shared row survives until
+  reopen. The container doors do not restrict operands to personal folders.
 - **Graph send_message leaves an orphan draft after a refused send;** each
   automatic retry can create another. Accepted Repeatable clutter, bounded by
   retry budgets. Orphan cleanup would be a new compensation; none exists in

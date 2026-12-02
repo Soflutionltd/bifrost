@@ -1776,14 +1776,6 @@ pub(super) mod test_support {
         .expect("valid account error classification")
     }
 
-    pub(in crate::account) fn unavailable_without_context() -> AccountError {
-        AccountErrorBuilder::new(PrimaryCause::Server(
-            bifrost_types::ServerCause::Unavailable { retry_hint: None },
-        ))
-        .try_build()
-        .unwrap()
-    }
-
     pub(in crate::account) fn expired_auth() -> AccountError {
         AccountErrorBuilder::new(PrimaryCause::Auth(AuthCause::Expired))
             .context(ERROR_CONTEXT)

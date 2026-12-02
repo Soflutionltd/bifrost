@@ -57,6 +57,121 @@ async fn container_create_completes_under_a_single_permit_pool() {
     let _server = script.await.unwrap();
 }
 
+/// A tagged OK to CREATE is the result the user sees, even when the re-LIST
+/// after it fails: the folder exists, and an error would invite a retry that
+/// hits ALREADYEXISTS. The failed re-LIST leaves the registry stale, and the
+/// next folder listing re-LISTs before it answers, so the new folder appears
+/// without the edit being repeated.
+#[tokio::test]
+async fn container_create_succeeds_when_the_relist_fails_and_the_next_list_catches_up() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_account(conn, 1);
+
+    let script = tokio::spawn(async move {
+        let create = read_line(&mut server).await;
+        assert!(create.contains("CREATE"), "expected CREATE, got {create}");
+        respond(
+            &mut server,
+            &format!("{} OK CREATE done\r\n", tag_of(&create)),
+        )
+        .await;
+        let list = read_line(&mut server).await;
+        assert!(list.contains("LIST"), "expected LIST, got {list}");
+        respond(
+            &mut server,
+            &format!("{} NO [UNAVAILABLE] try later\r\n", tag_of(&list)),
+        )
+        .await;
+
+        // The lazy re-LIST behind the next folder listing.
+        let list = read_line(&mut server).await;
+        assert!(list.contains("LIST"), "expected LIST, got {list}");
+        respond(
+            &mut server,
+            &format!(
+                "* LIST (\\HasNoChildren) \".\" INBOX\r\n\
+                 * LIST (\\HasNoChildren) \".\" Archive\r\n\
+                 {} OK LIST done\r\n",
+                tag_of(&list)
+            ),
+        )
+        .await;
+        server
+    });
+
+    let created = crate::account::containers::container_create(
+        account.clone(),
+        ContainerKind::Folder,
+        "Archive".to_owned(),
+        None,
+        None,
+    )
+    .await
+    .expect("a committed CREATE is a success even when the re-LIST fails");
+    assert_eq!(created.id().expect("the id is the local name").0, "Archive");
+    assert!(account.folders.personal_stale());
+    assert!(account.folders.get(&created_name()).is_none());
+
+    let listed = crate::account::containers::containers_list(account.clone())
+        .await
+        .expect("the lazy re-LIST succeeds");
+    assert!(
+        listed
+            .containers
+            .iter()
+            .any(|container| container.id.0 == "Archive"),
+        "the next listing shows the folder the failed re-LIST missed"
+    );
+    assert!(!account.folders.personal_stale());
+    let _server = script.await.unwrap();
+}
+
+/// A caller that leaves once CREATE is on the wire does not lose the
+/// re-LIST: the write and its refresh run on an account-owned task, so the
+/// registry still learns of the folder the server created.
+#[tokio::test]
+async fn container_create_refreshes_after_its_caller_leaves() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_account(conn, 1);
+
+    let door = tokio::spawn(crate::account::containers::container_create(
+        account.clone(),
+        ContainerKind::Folder,
+        "Archive".to_owned(),
+        None,
+        None,
+    ));
+    let create = read_line(&mut server).await;
+    assert!(create.contains("CREATE"), "expected CREATE, got {create}");
+    door.abort();
+    let _ = door.await;
+    respond(
+        &mut server,
+        &format!("{} OK CREATE done\r\n", tag_of(&create)),
+    )
+    .await;
+    let list = read_line(&mut server).await;
+    assert!(list.contains("LIST"), "expected LIST, got {list}");
+    respond(
+        &mut server,
+        &format!(
+            "* LIST (\\HasNoChildren) \".\" INBOX\r\n\
+             * LIST (\\HasNoChildren) \".\" Archive\r\n\
+             {} OK LIST done\r\n",
+            tag_of(&list)
+        ),
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while account.folders.get(&created_name()).is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the account-owned task publishes the re-LIST");
+}
+
 /// DELETE must not be sent on a pooled connection that still has its target
 /// selected. IMAP4rev2 provides UNSELECT, so this transcript proves the
 /// affinity-free checkout explicitly deselects before STATUS/DELETE rather

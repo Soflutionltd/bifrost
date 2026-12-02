@@ -1282,7 +1282,7 @@ race cannot be closed by this client.
 - Search paging (`search::SearchPager`): every page call re-runs the search, so the page cursor is a position, never an offset - an offset into a re-run result skips the boundary survivor whenever an earlier result is expunged between pages. The walk is ordered by folder (`MailboxName::cmp_account_order`) and then by key UID ascending (the message UID; for threads, the lowest member UID), and the cursor (the `imapsearch3:` envelope described above, whose position field is `imapsearch1:` plus the canonical `imap2` id of the last returned position) resumes strictly after it. Folders ordered before the cursor's are not searched again, and once one item past the page is known no later folder is searched. An undecodable cursor and a cursor outside the `SearchFilter::In` restriction are `Request(Malformed)` with cause `InvalidArgument { field: Some("page_cursor") }`, the shared signal (JMAP uses it too) to restart from page one. A changed UIDVALIDITY on the cursor's folder uses the shared `SyncState(CursorInvalid)` classification and `Engine(RestartScope(Folder))` recovery: re-inventory that folder and repeat the search from page one. An enterprise Outlook user expects a rebuilt folder to refresh and the action to retry against fresh identities. Stale message ids and part handles use the same recovery; an old UID must never be replayed against the new generation. A zero limit is `Request(Malformed)` without that cursor marker. `estimated_total` is set only when one call enumerated the whole result from the start. Not promised: items moved, or folders created or renamed, behind the cursor are not returned, and a thread whose membership changed between pages may repeat under a new id or be passed.
 - Containers: LIST-backed enumeration plus CREATE, RENAME-as-rename, RENAME-as-move, and guarded DELETE (checks `STATUS MESSAGES`, refuses non-empty mailboxes).
 - Quota: `GETQUOTAROOT`, mapped from STORAGE units to bytes when QUOTA is advertised. The account probes the Inbox role when it exists; otherwise it chooses the first selectable folder by display name, wire octets, and encoding mode. Hydration: one-shot message FETCH and synthetic thread hydration.
-- Draft create/discard: APPEND to Drafts with `\Draft` when a delimiter-aware Drafts role and UIDPLUS or active IMAP4rev2 are present (create returns the APPENDUID-derived id; a tagged OK without a usable APPENDUID, as RFC 4315 requires for a `UIDNOTSTICKY` mailbox, is still a saved draft and returns `Created` with no id and a `CreatedWithoutIdentity` warning carrying no error leaf, since the protocol permits it); discard is advertised on every server and removes through the shared removal path above. Draft bodies use the shared `bifrost-mime` assembler (inline attachments supported; uploaded-attachment handles rejected as `AttachmentUpload`), preserving the `Bcc:` header in the saved draft.
+- Draft create/discard: APPEND to Drafts with `\Draft` when a delimiter-aware Drafts role is present, with or without UIDPLUS (create returns the APPENDUID-derived id when the server sends a usable one; a tagged OK without a usable APPENDUID, as RFC 4315 requires for a `UIDNOTSTICKY` mailbox, is still a saved draft and returns `Created` with no id and a `CreatedWithoutIdentity` warning carrying no error leaf, since the protocol permits it). A present APPENDUID is withheld the same way, with its own diagnostic, on observed evidence that it may not name the draft: the Drafts name and entry are resolved together (`FolderRegistry::role_entry`), and the id is dropped when that entry was replaced in the registry during the save or the current entry was last selected `UIDNOTSTICKY`. An unchanged entry is only the last observation, not an incarnation guarantee; discard is advertised on every server and removes through the shared removal path above. Draft bodies use the shared `bifrost-mime` assembler (inline attachments supported; uploaded-attachment handles rejected as `AttachmentUpload`), preserving the `Bcc:` header in the saved draft.
 - Send / draft-send: real when `ImapAccountConfig::with_submission(SmtpSubmissionConfig)` is set (see "Submission" below); `Unsupported` otherwise.
 
 Unsupported PIM methods return `Error::Unsupported` with false flags: attachment upload, `host_attachment` (Gmail/Graph only), draft update, Gmail label membership, Graph categories/extended properties, identities + identity update, vacation get/set, `scheduled_send` (cancel/reschedule too). `scheduled_send` is statically false even with submission because FUTURERELEASE is a per-connection EHLO truth unknown at open; the send is attempted and the relay's EHLO decides. SMTP send/draft-send are unsupported only without submission config. IMAP identities and vacation responders are not in Stage 1.
@@ -2238,13 +2238,40 @@ move_thread_inner, never the attaching public forms. draft_send reports its
 post-send discard failure, record attached, in its `SendReceipt` rather than as
 `Err`.
 
-Container CREATE/RENAME/move/DELETE followed by a failed refresh records a
-Blocking Created/Moved/Moved/Deleted effect and an effectless refresh primary.
-Replay protection does not change the existing failure-return contract.
+Container CREATE/RENAME/move/DELETE answered with a tagged OK is a success even
+when the re-LIST after it fails, so it carries no record: the folder was
+created, renamed or deleted, and an error would tell an enterprise user it was
+not and invite a retry that hits ALREADYEXISTS or a missing source name. See
+"Hierarchy writes and the stale registry" for how the folder list catches up.
 Sent APPEND and post-send draft discard failures are successes reported on the
 `SendReceipt`, outside the failure-path producer set. A draft create without
 APPENDUID is likewise a success (`Created` without an id), so it carries no
 record.
+
+### Hierarchy writes and the stale registry
+
+Each container door runs its CREATE / RENAME / DELETE and the personal re-LIST
+after it on an account-owned task, the caller awaiting the outcome. Checkout,
+`deselect_target` and the DELETE emptiness check stay in the caller's future,
+so a caller leaving during them withdraws the edit; from the handoff onward
+the write and its refresh-or-mark complete even if the caller leaves, so an
+invalidation is never lost to cancellation. The handoff precedes driver
+admission only by the spawn.
+
+Every personal re-LIST, post-write or lazy, runs inside
+`FolderRegistry::personal_lane` from the LIST command through publication,
+so snapshots publish in the order they were taken. A failed post-write re-LIST
+is logged and bumps the registry's stale generation; a write whose own outcome
+is unknown (`InFlight`) bumps it too, as a best-effort refresh trigger only,
+since the returned error carries the uncertainty. Definite refusals and unsent
+failures mark nothing. A re-LIST clears only the generation it sampled inside
+the lane, so a mark made while it runs survives its publication.
+`containers_list`, and the doors that resolve registry names (create under a
+parent, rename, move), re-LIST first while the registry is stale; a failure
+there fails that call with nothing committed, and the next one tries again.
+The registry is never patched from the request itself: a tagged OK does not
+tell the resulting tree (an INBOX rename leaves INBOX in place, DELETE can
+leave a `\Noselect` parent, CREATE can make ancestors).
 
 ## Date and Message-ID helpers
 

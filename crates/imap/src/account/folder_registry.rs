@@ -588,6 +588,37 @@ pub(crate) struct FolderRegistry {
     /// shared folder deleted and created again has no superseded entry to
     /// inherit from, and only these roots still say it is not personal.
     namespaces: NamespaceKnowledge,
+    /// Serializes every personal re-LIST from the LIST command through its
+    /// publication, so snapshots land in the order they were taken: without
+    /// it, a LIST taken before a hierarchy write committed could publish
+    /// after one taken since, and silently drop the new folder.
+    personal_lane: tokio::sync::Mutex<()>,
+    /// Bumped when a hierarchy write may have changed the server's personal
+    /// tree and no re-LIST after it published (its refresh failed, or the
+    /// write's outcome is unknown). Stale while it exceeds `reconciled`.
+    stale_generation: std::sync::atomic::AtomicU64,
+    /// The highest `stale_generation` a successful re-LIST sampled before
+    /// its LIST and then published.
+    reconciled: std::sync::atomic::AtomicU64,
+}
+
+/// Holds the personal re-LIST lane; see [`FolderRegistry::personal_lane`].
+pub(crate) struct PersonalRelist<'a> {
+    registry: &'a FolderRegistry,
+    generation: u64,
+    _lane: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl PersonalRelist<'_> {
+    /// Publish a personal LIST taken while this lane was held. Clears only
+    /// the staleness marked before the lane was entered: a write that marks
+    /// while the LIST is running keeps the registry stale.
+    pub(crate) fn publish(self, folders: Vec<MailboxInfo>) {
+        self.registry.replace_personal(folders);
+        self.registry
+            .reconciled
+            .fetch_max(self.generation, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 fn role_from_special_use(role: crate::types::mailbox::SpecialUse) -> Option<FolderRole> {
@@ -661,6 +692,43 @@ impl FolderRegistry {
         role_folder_from_entries(self.entries(), role)
     }
 
+    /// The role folder together with the entry it resolved to, read from one
+    /// snapshot so the name and the incarnation cannot come from different
+    /// registry states.
+    pub(crate) fn role_entry(&self, role: FolderRole) -> Option<Arc<FolderEntry>> {
+        let entries = self.entries();
+        let name = role_folder_from_entries(entries.clone(), role)?;
+        entries.into_iter().find(|entry| entry.name == name)
+    }
+
+    /// Enter the personal re-LIST lane. The caller already holds its pooled
+    /// connection and must not wait for another while holding the lane, so
+    /// the acquisition order is always checkout, then lane.
+    pub(crate) async fn personal_lane(&self) -> PersonalRelist<'_> {
+        let lane = self.personal_lane.lock().await;
+        PersonalRelist {
+            registry: self,
+            generation: self
+                .stale_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+            _lane: lane,
+        }
+    }
+
+    /// Record that the server's personal tree may have changed with no
+    /// re-LIST published after it. The next reader that needs hierarchy
+    /// facts re-LISTs first.
+    pub(crate) fn mark_personal_stale(&self) {
+        self.stale_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(crate) fn personal_stale(&self) -> bool {
+        self.stale_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            > self.reconciled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn from_list(folders: Vec<MailboxInfo>) -> Self {
         let registry = Self::default();
         registry.replace_all(folders);
@@ -686,8 +754,8 @@ impl FolderRegistry {
         namespaces: NamespaceKnowledge,
     ) -> Self {
         let registry = Self {
-            by_name: RwLock::default(),
             namespaces,
+            ..Self::default()
         };
         registry.replace_all(personal);
         registry.ingest_shared(shared);

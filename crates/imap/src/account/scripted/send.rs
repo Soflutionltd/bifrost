@@ -11,17 +11,34 @@ fn correlation(token: &str) -> bifrost_types::SubmissionRef {
 async fn draft_create_answered(
     reply: &'static str,
 ) -> bifrost_types::Created<bifrost_types::DraftHandle> {
+    draft_create_observed(reply, |_| {}, |_| {}).await
+}
+
+fn drafts_listing() -> crate::types::MailboxInfo {
+    crate::types::MailboxInfo {
+        name: crate::types::MailboxName::new("Drafts").unwrap(),
+        delimiter: Some('/'),
+        attributes: vec![crate::types::MailboxAttribute::Drafts],
+        ..crate::types::MailboxInfo::default()
+    }
+}
+
+/// `draft_create_answered` with the registry prepared before the save and
+/// touched again while the APPEND is outstanding, before its tagged reply.
+async fn draft_create_observed(
+    reply: &'static str,
+    before: impl FnOnce(&FolderRegistry),
+    during: impl FnOnce(&FolderRegistry) + Send + 'static,
+) -> bifrost_types::Created<bifrost_types::DraftHandle> {
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 LITERAL+ UIDPLUS")).await;
     let mut caps = crate::account::test_support::stub_capabilities();
     caps.pim_methods.draft_create = true;
+    let folders = Arc::new(FolderRegistry::from_list(vec![drafts_listing()]));
+    before(&folders);
+    let during_folders = Arc::clone(&folders);
     let account = ImapAccount::new(ImapAccountParts {
         capabilities: caps,
-        folders: Arc::new(FolderRegistry::from_list(vec![crate::types::MailboxInfo {
-            name: crate::types::MailboxName::new("Drafts").unwrap(),
-            delimiter: Some('/'),
-            attributes: vec![crate::types::MailboxAttribute::Drafts],
-            ..crate::types::MailboxInfo::default()
-        }])),
+        folders,
         ..scripted_account_parts(conn, 1)
     });
     let script = tokio::spawn(async move {
@@ -39,6 +56,7 @@ async fn draft_create_answered(
             .expect("literal length");
         let _body = crate::connection::test_support::read_exact(&mut server, len).await;
         let _trailer = read_line(&mut server).await;
+        during(&during_folders);
         respond(&mut server, &format!("{tag} {reply}\r\n")).await;
         server
     });
@@ -86,6 +104,63 @@ async fn draft_create_with_appenduid_names_the_draft() {
         Some(expected.0.as_str())
     );
     assert!(created.warnings().is_empty());
+}
+
+fn assert_saved_without_identity(created: &bifrost_types::Created<bifrost_types::DraftHandle>) {
+    assert!(created.id().is_none(), "the APPENDUID is withheld");
+    let [warning] = created.warnings() else {
+        panic!("one warning explains the missing identity");
+    };
+    assert_eq!(
+        warning.kind,
+        bifrost_types::WarningKind::CreatedWithoutIdentity
+    );
+}
+
+/// RFC 4315 forbids APPENDUID for a UIDNOTSTICKY mailbox, so one arriving
+/// while Drafts was last selected NotSticky contradicts the folder's own
+/// state: the draft is saved, but no handle is minted from that UID.
+#[tokio::test]
+async fn draft_create_withholds_an_appenduid_from_a_not_sticky_drafts_folder() {
+    let created = draft_create_observed(
+        "OK [APPENDUID 7 3] done",
+        |folders| {
+            let drafts = folders
+                .get(&crate::types::MailboxName::new("Drafts").unwrap())
+                .unwrap();
+            let sequence = drafts.begin_selection();
+            drafts.observe_selection(
+                sequence,
+                &crate::types::SelectedMailbox {
+                    uid_not_sticky: true,
+                    ..Default::default()
+                },
+            );
+        },
+        |_| {},
+    )
+    .await;
+    assert_saved_without_identity(&created);
+}
+
+/// A Drafts entry replaced while the APPEND was outstanding means the name
+/// may have reached a different mailbox incarnation, so its APPENDUID cannot
+/// be trusted to name this draft.
+#[tokio::test]
+async fn draft_create_withholds_an_appenduid_when_drafts_was_replaced_mid_save() {
+    let created = draft_create_observed(
+        "OK [APPENDUID 7 3] done",
+        |_| {},
+        |folders| {
+            folders.apply_mailbox_event(crate::types::MailboxInfo {
+                attributes: vec![crate::types::MailboxAttribute::NonExistent],
+                ..drafts_listing()
+            });
+            folders.apply_mailbox_event(drafts_listing());
+        },
+    )
+    .await;
+    assert_saved_without_identity(&created);
 }
 
 #[tokio::test]

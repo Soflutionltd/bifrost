@@ -50,9 +50,13 @@ pub(crate) fn build_capabilities_for_registry(
         .role_folder(bifrost_types::container::FolderRole::Drafts)
         .is_some();
     let mail_set_flags = profile.supports_condstore();
-    // `draft_create` returns the APPENDUID-derived id of the saved draft, so
-    // it needs UIDPLUS (advertised, or in the IMAP4rev2 baseline). Message
-    // removal does not: every removal path runs `expunge_uids_or_fall_back`,
+    // `draft_create` needs only a Drafts folder. Its id comes from APPENDUID
+    // when the server sends a usable one (UIDPLUS, or the IMAP4rev2
+    // baseline), but a save without one is still a saved draft and returns
+    // `Created` without an id: identity is a per-result fact, so no static
+    // flag predicts it, and refusing to save on a server without UIDPLUS
+    // would deny an enterprise user the save itself. Message
+    // removal needs no UIDPLUS either: every removal path runs `expunge_uids_or_fall_back`,
     // which on a server without UID EXPUNGE falls back to plain EXPUNGE only
     // when `UID SEARCH DELETED` shows no foreign `\Deleted` message, and
     // otherwise refuses with the batch left flagged. A `PimMethodSupport`
@@ -60,7 +64,6 @@ pub(crate) fn build_capabilities_for_registry(
     // and `draft_discard` are advertised on every server; gating them on
     // UIDPLUS also left a failed post-send discard in `draft_send` (which
     // always runs the same removal) with no public method to retry it.
-    let can_identify_append = profile.supports(Capability::UidPlus);
     let has_thread_references = profile.capabilities.iter().any(
         |cap| matches!(cap, Capability::Thread(alg) if alg.eq_ignore_ascii_case("REFERENCES")),
     );
@@ -119,7 +122,7 @@ pub(crate) fn build_capabilities_for_registry(
             send_message: submission_configured,
             attachment_upload: false,
             host_attachment: false,
-            draft_create: has_drafts && can_identify_append,
+            draft_create: has_drafts,
             draft_update: false,
             draft_discard: true,
             draft_send: submission_configured,
@@ -501,9 +504,8 @@ mod tests {
         }
     }
 
-    // `draft_create` APPENDs to Drafts and needs the APPENDUID from
-    // UIDPLUS to mint the returned handle, so both halves must be present
-    // before the flag goes true.
+    // `draft_create` APPENDs to Drafts, so the flag follows the Drafts role
+    // resolver; the role must not be missed under a singular name.
     #[test]
     fn singular_draft_name_is_advertised() {
         let profile = ServerProfile::new(vec![Capability::UidPlus], Vec::new());
@@ -521,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_create_requires_both_a_drafts_folder_and_uidplus() {
+    fn draft_create_requires_a_drafts_folder_and_not_uidplus() {
         let with_uidplus = ServerProfile::new(vec![Capability::UidPlus], Vec::new());
         let without_uidplus = ServerProfile::new(Vec::new(), Vec::new());
         let drafts = [mailbox("Drafts", Vec::new())];
@@ -555,7 +557,10 @@ mod tests {
             false,
             1,
         );
-        assert!(!caps.pim_methods.draft_create, "no UIDPLUS, no APPENDUID");
+        assert!(
+            caps.pim_methods.draft_create,
+            "without UIDPLUS a save still succeeds, returning Created without an id",
+        );
 
         let caps = build_capabilities(&with_uidplus, &[], false, None, None, false, false, 1);
         assert!(!caps.pim_methods.draft_create, "nowhere to APPEND a draft");
@@ -617,15 +622,16 @@ mod tests {
     }
 
     #[test]
-    fn removal_is_advertised_everywhere_and_draft_create_needs_uidplus_or_rev2() {
+    fn removal_and_draft_create_are_advertised_without_uidplus() {
         // Removal runs the guarded plain-EXPUNGE fallback without UIDPLUS,
-        // so it is handled on a bare server; draft_create needs APPENDUID.
+        // and draft_create saves without APPENDUID, so both are handled on a
+        // bare server with a Drafts folder.
         let bare = ServerProfile::new(Vec::new(), Vec::new());
         let drafts = [mailbox("Drafts", Vec::new())];
         let caps = build_capabilities(&bare, &drafts, false, None, None, false, false, 1);
         assert!(caps.pim_methods.remove_from_container);
         assert!(caps.pim_methods.draft_discard);
-        assert!(!caps.pim_methods.draft_create);
+        assert!(caps.pim_methods.draft_create);
 
         let uidplus = ServerProfile::new(vec![Capability::UidPlus], Vec::new());
         let caps = build_capabilities(&uidplus, &[], false, None, None, false, false, 1);

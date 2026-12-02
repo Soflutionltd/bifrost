@@ -51,15 +51,16 @@ pub(crate) fn draft_create(
             .capabilities
             .pim_methods
             .gate(AccountOperation::DraftCreate, bifrost_types::Protocol::Imap)?;
-        let folder = account
+        let drafts = account
             .folders
-            .role_folder(FolderRole::Drafts)
+            .role_entry(FolderRole::Drafts)
             .ok_or_else(|| {
                 super::error::unsupported_with_reason(
                     AccountOperation::DraftCreate,
                     bifrost_types::UnsupportedReason::MissingMailboxRole,
                 )
             })?;
+        let folder = drafts.name.clone();
         let raw = draft_patch_to_rfc5322(&patch)?;
         let err = op_err(AccountOperation::DraftCreate);
         let conn = account.pool.checkout_any().await.map_err(err)?;
@@ -78,21 +79,47 @@ pub(crate) fn draft_create(
         // saved a draft expects "saved", and a failure here would invite a
         // retry that appends the draft again. The missing UID is permitted
         // by the protocol, so the warning carries no error leaf.
+        //
+        // A present APPENDUID is withheld on observed evidence that it may
+        // not name this draft: RFC 4315 forbids APPENDUID for a
+        // UIDNOTSTICKY mailbox, so one arriving while Drafts was last
+        // selected NotSticky is contradictory, and a Drafts entry replaced
+        // in the registry during the save means the name may have reached a
+        // different incarnation. Only observed evidence counts: an
+        // unchanged entry is the last observation, not a guarantee.
+        let suppressed = appended.is_some() && appenduid_untrusted(&account, &drafts);
+        let diagnostic = if suppressed {
+            "IMAP APPEND to Drafts returned an APPENDUID the Drafts folder's observed state \
+             contradicts; the draft is saved without an id"
+        } else {
+            "IMAP APPEND to Drafts succeeded without a usable APPENDUID"
+        };
         Ok(bifrost_types::Created::from_option(
-            appended.map(
+            appended.filter(|_| !suppressed).map(
                 |crate::types::AppendUid {
                      validity: uidvalidity,
                      uid,
                  }| DraftHandle(encode_object_id(&folder, uidvalidity, uid).0),
             ),
-            || {
-                bifrost_types::DiagnosticText::support_only(
-                    "IMAP APPEND to Drafts succeeded without a usable APPENDUID",
-                )
-            },
+            || bifrost_types::DiagnosticText::support_only(diagnostic),
             || None,
         ))
     })
+}
+
+/// Whether the Drafts entry the save resolved was observably replaced, or
+/// the current entry for that name was last selected UIDNOTSTICKY.
+fn appenduid_untrusted(
+    account: &ImapAccount,
+    resolved: &std::sync::Arc<super::folder_registry::FolderEntry>,
+) -> bool {
+    match account.folders.get(&resolved.name) {
+        Some(current) => {
+            !std::sync::Arc::ptr_eq(&current, resolved)
+                || current.uid_stickiness() == super::folder_registry::UidStickiness::NotSticky
+        }
+        None => true,
+    }
 }
 
 pub(crate) fn send_message(

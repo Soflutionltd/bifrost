@@ -10,14 +10,14 @@ use bifrost_types::container::{
     Provenance,
 };
 use bifrost_types::{
-    AccountError, AccountFuture, AccountOperation, ErrorScope, PartialCommitBuilder, PrimaryLeg,
-    ProtocolKind, StepEffect, StepReplay, StepTargets, TargetRef, TargetRole,
+    AccountError, AccountFuture, AccountOperation, Cause, ProtocolKind, TransmissionState,
 };
 
 pub(crate) fn containers_list(
     account: ImapAccount,
 ) -> AccountFuture<Result<ContainerList, AccountError>> {
     Box::pin(async move {
+        reconcile_if_stale(&account, AccountOperation::ContainersList).await?;
         Ok(ContainerList {
             containers: containers_snapshot(&account),
             skipped_scopes: account.discovery_skips.clone(),
@@ -25,30 +25,109 @@ pub(crate) fn containers_list(
     })
 }
 
-fn container_refresh_error(
-    error: AccountError,
-    effect: StepEffect,
-    source: &MailboxName,
-    destination: Option<&MailboxName>,
-) -> AccountError {
-    let mut refs = vec![TargetRef::new(
-        if destination.is_some() {
-            TargetRole::Source
-        } else {
-            TargetRole::Subject
-        },
-        ErrorScope::Cursor(super::folder_scope(source)),
-    )];
-    if let Some(destination) = destination {
-        refs.push(TargetRef::new(
-            TargetRole::Destination,
-            ErrorScope::Cursor(super::folder_scope(destination)),
-        ));
+/// One hierarchy write, owned so it can run on an account-owned task.
+enum HierarchyWrite {
+    Create(MailboxName),
+    Rename { from: MailboxName, to: MailboxName },
+    Delete(MailboxName),
+}
+
+/// Run a hierarchy write and the personal re-LIST that must follow it on a
+/// task the account owns, the caller awaiting its outcome.
+///
+/// The tagged OK is the user's result: the folder was created, renamed or
+/// deleted, so the door returns success even when the re-LIST after it
+/// fails. Reporting that as a failure, as this door once did, told an
+/// enterprise user the edit had not happened and invited a retry that hits
+/// ALREADYEXISTS or a missing source name. A failed re-LIST is logged and
+/// marks the registry stale; `reconcile_if_stale` re-LISTs before the next
+/// folder listing or hierarchy edit, so the list catches up at the next
+/// look without the edit being repeated. A tagged OK alone does not tell us
+/// the new tree (an INBOX rename leaves INBOX, DELETE can leave a
+/// `\Noselect` parent, CREATE can make ancestors), so the registry is never
+/// patched from the request; only a LIST is published.
+///
+/// The task boundary is the point of no return. Checkout, `deselect_target`
+/// and the DELETE emptiness check run in the caller's future, so a caller
+/// that leaves during them withdraws the edit. From the handoff onward the
+/// write and its refresh-or-mark run to completion: a caller dropping after
+/// the command reached the wire must not lose the invalidation, and the
+/// connection would be retired as abandoned anyway. The handoff precedes
+/// driver admission only by the spawn itself.
+///
+/// A failed write is returned as before. One whose outcome is unknown
+/// (in flight when it failed) may have committed, so it also marks the
+/// registry stale; this is a best-effort refresh trigger only, since a LIST
+/// on another connection can still run before a late commit lands, and the
+/// returned error is what carries the uncertainty. Definite refusals and
+/// unsent failures mark nothing, so an ordinary refusal cannot turn into a
+/// failure of the next folder read.
+async fn commit_hierarchy_write(
+    account: ImapAccount,
+    conn: super::pool::PooledConn,
+    op: AccountOperation,
+    write: HierarchyWrite,
+    map_err: impl FnOnce(crate::error::Error) -> AccountError + Send + 'static,
+) -> Result<(), AccountError> {
+    let task = tokio::spawn(async move {
+        let timeout = account.command_timeout();
+        let connection = conn.connection();
+        let written = match &write {
+            HierarchyWrite::Create(name) => connection.create(name, timeout).await,
+            HierarchyWrite::Rename { from, to } => connection.rename(from, to, timeout).await,
+            HierarchyWrite::Delete(name) => connection.delete(name, timeout).await,
+        };
+        if let Err(error) = written {
+            let error = map_err(error);
+            if outcome_unknown(&error) {
+                account.folders.mark_personal_stale();
+            }
+            return Err(error);
+        }
+        if let Err(error) = refresh_folders(&account, connection, op).await {
+            account.folders.mark_personal_stale();
+            tracing::warn!(
+                operation = ?op,
+                error = %error,
+                "IMAP folder re-LIST after a committed hierarchy write failed; \
+                 the folder list re-LISTs at the next look"
+            );
+        }
+        Ok(())
+    });
+    match task.await {
+        Ok(result) => result,
+        Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
+        Err(_) => Err(op_err(op)(crate::error::Error::Internal {
+            kind: crate::error::InternalFailure::Runtime(
+                "hierarchy write task cancelled by runtime shutdown".into(),
+            ),
+            mid_exchange: Some(TransmissionState::InFlight),
+        })),
     }
-    let targets = StepTargets::complete(refs);
-    let mut record = PartialCommitBuilder::new(PrimaryLeg::effectless(targets.clone()));
-    record.committed(effect, targets, StepReplay::Blocking);
-    super::mutate::finish_partial(error, record)
+}
+
+fn outcome_unknown(error: &AccountError) -> bool {
+    error.chain().iter().any(|cause| {
+        matches!(
+            cause,
+            Cause::Attempt(attempt) if attempt.transmission_state == TransmissionState::InFlight
+        )
+    })
+}
+
+/// Re-LIST before reading hierarchy facts when a committed write left the
+/// registry stale. The re-LIST repeats no edit; if it fails, the reader
+/// fails with nothing committed, and the next look tries again.
+async fn reconcile_if_stale(
+    account: &ImapAccount,
+    op: AccountOperation,
+) -> Result<(), AccountError> {
+    if !account.folders.personal_stale() {
+        return Ok(());
+    }
+    let conn = account.pool.checkout_any().await.map_err(op_err(op))?;
+    refresh_folders(account, conn.connection(), op).await
 }
 
 pub(crate) fn container_create(
@@ -63,6 +142,9 @@ pub(crate) fn container_create(
     Box::pin(async move {
         if !matches!(kind, ContainerKind::Folder) {
             return Err(super::error::unsupported(AccountOperation::ContainerCreate));
+        }
+        if parent.is_some() {
+            reconcile_if_stale(&account, AccountOperation::ContainerCreate).await?;
         }
         let full_name = child_name(
             &account,
@@ -81,27 +163,21 @@ pub(crate) fn container_create(
             })
             .transpose()?;
         let walk = account.begin_walk(authority.as_ref().unwrap_or(&full_name));
-        let err = |error| {
-            walk.error(
-                error,
-                super::error::ImapErrorContext::operation(AccountOperation::ContainerCreate),
-            )
-        };
-        let conn = account.pool.checkout_any().await.map_err(err)?;
-        conn.connection()
-            .create(&full_name, account.command_timeout())
+        let conn = account
+            .pool
+            .checkout_any()
             .await
-            .map_err(err)?;
-        refresh_folders(
-            &account,
-            conn.connection(),
+            .map_err(folder_err(&walk, AccountOperation::ContainerCreate))?;
+        let id = ContainerId(full_name.account_id());
+        commit_hierarchy_write(
+            account.clone(),
+            conn,
             AccountOperation::ContainerCreate,
+            HierarchyWrite::Create(full_name),
+            move |error| folder_err(&walk, AccountOperation::ContainerCreate)(error),
         )
-        .await
-        .map_err(|error| container_refresh_error(error, StepEffect::Created, &full_name, None))?;
-        Ok(bifrost_types::Created::identified(ContainerId(
-            full_name.account_id(),
-        )))
+        .await?;
+        Ok(bifrost_types::Created::identified(id))
     })
 }
 
@@ -118,6 +194,7 @@ pub(crate) fn container_rename(
             &container,
             AccountOperation::ContainerRename,
         )?;
+        reconcile_if_stale(&account, AccountOperation::ContainerRename).await?;
         let new_name =
             renamed_sibling(&account, &folder, &name, AccountOperation::ContainerRename)?;
         let walk = account.begin_walk(&folder);
@@ -126,19 +203,17 @@ pub(crate) fn container_rename(
         conn.deselect_target(&folder, account.command_timeout())
             .await
             .map_err(err)?;
-        conn.connection()
-            .rename(&folder, &new_name, account.command_timeout())
-            .await
-            .map_err(err)?;
-        refresh_folders(
-            &account,
-            conn.connection(),
+        commit_hierarchy_write(
+            account.clone(),
+            conn,
             AccountOperation::ContainerRename,
+            HierarchyWrite::Rename {
+                from: folder,
+                to: new_name,
+            },
+            move |error| folder_err(&walk, AccountOperation::ContainerRename)(error),
         )
         .await
-        .map_err(|error| {
-            container_refresh_error(error, StepEffect::Moved, &folder, Some(&new_name))
-        })
     })
 }
 
@@ -153,6 +228,7 @@ pub(crate) fn container_move(
             &container,
             AccountOperation::ContainerMove,
         )?;
+        reconcile_if_stale(&account, AccountOperation::ContainerMove).await?;
         let leaf = leaf_name(&account, &folder);
         let new_name = child_name(
             &account,
@@ -175,21 +251,23 @@ pub(crate) fn container_move(
         conn.deselect_target(&folder, account.command_timeout())
             .await
             .map_err(err)?;
-        conn.connection()
-            .rename(&folder, &new_name, account.command_timeout())
-            .await
-            .map_err(|error| {
+        commit_hierarchy_write(
+            account.clone(),
+            conn,
+            AccountOperation::ContainerMove,
+            HierarchyWrite::Rename {
+                from: folder,
+                to: new_name,
+            },
+            move |error| {
                 walk.pair_error(
                     error,
                     destination_walk.as_ref(),
                     super::error::ImapErrorContext::operation(AccountOperation::ContainerMove),
                 )
-            })?;
-        refresh_folders(&account, conn.connection(), AccountOperation::ContainerMove)
-            .await
-            .map_err(|error| {
-                container_refresh_error(error, StepEffect::Moved, &folder, Some(&new_name))
-            })
+            },
+        )
+        .await
     })
 }
 
@@ -221,17 +299,14 @@ pub(crate) fn container_delete(
         if non_empty {
             return Err(super::error::non_empty_mailbox(&folder));
         }
-        conn.connection()
-            .delete(&folder, account.command_timeout())
-            .await
-            .map_err(err)?;
-        refresh_folders(
-            &account,
-            conn.connection(),
+        commit_hierarchy_write(
+            account.clone(),
+            conn,
             AccountOperation::ContainerDelete,
+            HierarchyWrite::Delete(folder),
+            move |error| folder_err(&walk, AccountOperation::ContainerDelete)(error),
         )
         .await
-        .map_err(|error| container_refresh_error(error, StepEffect::Deleted, &folder, None))
     })
 }
 
@@ -396,6 +471,7 @@ async fn refresh_folders(
 ) -> Result<(), AccountError> {
     let err = op_err(op);
     let profile = conn.server_profile();
+    let lane = account.folders.personal_lane().await;
     let folders = factory::list_folders(conn, &account.config, &profile)
         .await
         .map_err(err)?;
@@ -403,7 +479,7 @@ async fn refresh_folders(
     // other-user entries NAMESPACE discovery installed at open, taking their
     // owner tags and MYRIGHTS with them, so every container mutation would
     // blank the shared half of `containers_list` until the next reopen.
-    account.folders.replace_personal(folders);
+    lane.publish(folders);
     Ok(())
 }
 

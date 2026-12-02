@@ -1,7 +1,7 @@
 use super::*;
 use crate::account::folder_registry::{FolderRegistry, SharedFolderEntry};
 use crate::types::{MailboxAttribute, MailboxInfo};
-use bifrost_types::{Application, FolderRole};
+use bifrost_types::FolderRole;
 
 fn registry_with_shared(rights: Option<&str>) -> FolderRegistry {
     let personal = MailboxInfo {
@@ -244,20 +244,25 @@ fn parent_id_needs_the_servers_delimiter() {
     );
 }
 
-#[test]
-fn partial_commit_container_create_refresh_failure_is_protected() {
-    let leaf = crate::account::error::test_support::unavailable_without_context();
-    let error = container_refresh_error(
-        leaf,
-        StepEffect::Created,
-        &MailboxName::new("new").unwrap(),
-        None,
-    );
-    assert_eq!(
-        error.partial_commit().unwrap().primary().application,
-        Application::NotApplicable
-    );
+/// A re-LIST clears only the staleness marked before it entered the lane:
+/// a write that fails its refresh while another re-LIST is running keeps
+/// the registry stale, so that LIST's older snapshot cannot be taken as
+/// the reconciliation of an edit it never saw.
+#[tokio::test]
+async fn a_relist_clears_only_staleness_marked_before_it_began() {
+    let registry = FolderRegistry::default();
+    assert!(!registry.personal_stale());
+    registry.mark_personal_stale();
+    assert!(registry.personal_stale());
+
+    let lane = registry.personal_lane().await;
+    registry.mark_personal_stale();
+    lane.publish(Vec::new());
     assert!(
-        matches!(error.recovery(),bifrost_types::RecoveryClass::Reconcile(a) if a.guidance.actions.contains(&bifrost_types::ReconcileAction::ObserveOnly))
+        registry.personal_stale(),
+        "a mark made during the LIST outlives its publication"
     );
+
+    registry.personal_lane().await.publish(Vec::new());
+    assert!(!registry.personal_stale());
 }
