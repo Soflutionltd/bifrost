@@ -475,27 +475,15 @@ pub(crate) fn send_message(
     mut request: bifrost_types::SendRequest,
 ) -> AccountFuture<Result<bifrost_types::SendReceipt, AccountError>> {
     let email_states = mail.email_states.clone();
-    let account_id = mail.id_str().to_string();
 
     Box::pin(async move {
         let mail = mail
             .view::<crate::core::capability::Mail>()
             .map_err(to_acct_err(AccountOperation::Send))?;
 
-        // Every id this call hands back - the receipt id, the Sent copy, and
-        // the partial-commit targets - is in the public form: a send-as
-        // through a foreign account owner-qualifies the native id, because
-        // id-only readers (`get_stream`, `open_blob`, mutations) would route
-        // a bare one to the primary account. The wire (implicit Email/set
-        // lookup, cleanup destroy) keeps the native id.
-        let is_foreign = foreign.is_some();
-        let public = |native: &str| {
-            if is_foreign {
-                crate::sync::foreign::encode_object(&account_id, native)
-            } else {
-                native.to_owned()
-            }
-        };
+        // Consumer Email ids follow the sending account. Wire callbacks
+        // and cleanup continue to use the server's native ids.
+        let public = |native: &str| mail.public_id(native);
         request.validate_recipients(bifrost_types::Protocol::Jmap)?;
         // Refuse an out-of-range origination date before any wire contact;
         // the body build resolves the same instant into `sentAt`.
@@ -875,7 +863,13 @@ pub(crate) fn send_raw_message(
                     (Some(email), true) => Some(discard_created_send_email(&mail, email).await),
                     _ => None,
                 };
-                return Err(failed_submission(error, rejected, email.as_ref(), cleanup));
+                let public_email = email.map(|id| EmailId::new(mail.public_id(id.as_str())));
+                return Err(failed_submission(
+                    error,
+                    rejected,
+                    public_email.as_ref(),
+                    cleanup,
+                ));
             }
         };
         let (email_result, _imported_state) = match email_result {
@@ -912,15 +906,10 @@ pub(crate) fn send_raw_message(
         };
         email_states.observe_set(implicit_email_state).await;
         let email_id = email_result.map_err(|error| {
-            acknowledged_send_error(
-                error,
-                None,
-                submission
-                    .id()
-                    .map(crate::email_submission::EmailSubmissionId::as_str),
-            )
+            let public_submission = submission.id().map(|id| mail.public_id(id.as_str()));
+            acknowledged_send_error(error, None, public_submission.as_deref())
         })?;
-        let email = ObjectId(email_id.into_string());
+        let email = ObjectId(mail.public_id(email_id.as_str()));
         let id = submitted_email_ref(implicit.as_ref(), on_success, &email);
         let sent_copy = implicit_sent_copy(
             implicit.expect("the implicit outcome is read whenever the email id is"),
@@ -998,9 +987,10 @@ pub(crate) fn draft_send(
             None
         };
 
-        let draft_id = EmailId::new(draft.0);
+        let draft_id = EmailId::new(mail.family_wire(&draft.0, op)?);
+        let public_email = mail.public_id(draft_id.as_str());
         let scope = ErrorScope::Message {
-            id: ObjectId(draft_id.as_str().to_owned()),
+            id: ObjectId(public_email.clone()),
         };
         // These reads cannot have submitted anything, so a transient
         // failure is safe to retry even though DraftSend itself is not.
@@ -1133,7 +1123,7 @@ pub(crate) fn draft_send(
             .map_err(to_acct_err(AccountOperation::DraftSend))?;
         let mut response = request.send().await.map_err(send_boundary_error(
             AccountOperation::DraftSend,
-            Some(draft_id.clone()),
+            Some(EmailId::new(public_email.clone())),
         ))?;
         // A proven refusal is the plain leaf (a lone `NotApplied` primary);
         // anything else is an uncertain submission of the caller's draft,
@@ -1146,7 +1136,7 @@ pub(crate) fn draft_send(
                 if rejected {
                     error
                 } else {
-                    uncertain_submission(error, Some(&draft_id))
+                    uncertain_submission(error, Some(&EmailId::new(&public_email)))
                 }
             })?;
         // The submission is already committed. A failed cache refresh must
@@ -1165,7 +1155,7 @@ pub(crate) fn draft_send(
                 .observe_probe(prior_state.as_ref(), fresh)
                 .await;
         }
-        let email = ObjectId(draft_id.into_string());
+        let email = ObjectId(public_email);
         let id = if scheduled.is_some() {
             let id = require_created_submission_id(&submission, AccountOperation::DraftSend)
                 .map_err(|error| {
@@ -1179,7 +1169,7 @@ pub(crate) fn draft_send(
                     finish_partial(error, record)
                 })?;
             bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(
-                id.into_string(),
+                mail.public_id(id.as_str()),
             ))
         } else {
             submitted_email_ref(Some(&implicit), OnSuccess::File, &email)
@@ -1249,7 +1239,9 @@ pub(crate) fn cancel_scheduled_send(
     handle: bifrost_types::ScheduledSendHandle,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
-        let submission_id = crate::email_submission::EmailSubmissionId::from(handle.0.as_str());
+        let native =
+            submission_account.family_wire(&handle.0, AccountOperation::CancelScheduledSend)?;
+        let submission_id = crate::email_submission::EmailSubmissionId::from(native);
         let mut set = EmailSubmissionSet::new();
         set.update(submission_id.clone())
             .undo_status(UndoStatus::Canceled);
@@ -1290,7 +1282,9 @@ pub(crate) fn reschedule_send(
         let hold_until =
             checked_timestamp(scheduled, AccountOperation::RescheduleSend)?.to_string();
 
-        let submission_id = crate::email_submission::EmailSubmissionId::new(handle.0.as_str());
+        let native = submission_account.family_wire(&handle.0, AccountOperation::RescheduleSend)?;
+        let submission_id = crate::email_submission::EmailSubmissionId::new(native);
+        let public_submission_id = submission_account.public_id(native);
 
         // Fetch the existing submission to recover its emailId and
         // envelope (the mailFrom we must restamp with the new hold).
@@ -1300,7 +1294,7 @@ pub(crate) fn reschedule_send(
             .map_err(to_acct_err(AccountOperation::RescheduleSend))?;
         let existing = existing
             .pop()
-            .ok_or_else(|| reschedule_not_found(&handle.0))?;
+            .ok_or_else(|| reschedule_not_found(&public_submission_id))?;
         let email_id = existing
             .email_id()
             .cloned()
@@ -1322,7 +1316,9 @@ pub(crate) fn reschedule_send(
             .map_err(to_acct_err(AccountOperation::RescheduleSend))?;
         match email_response.answer(&email_id, |email| email.id() == Some(&email_id)) {
             crate::core::answer::IdAnswer::NotFound(_) => {
-                return Err(reschedule_not_found(email_id.as_str()));
+                return Err(reschedule_not_found(
+                    &mail_account.public_id(email_id.as_str()),
+                ));
             }
             answer => {
                 answer
@@ -1367,7 +1363,7 @@ pub(crate) fn reschedule_send(
             }
             let record = PartialCommitBuilder::new(PrimaryLeg::new(
                 StepEffect::Cancelled,
-                submission_targets(Some(submission_id.as_str())),
+                submission_targets(Some(&public_submission_id)),
                 StepReplay::Blocking,
                 application,
             ));
@@ -1404,7 +1400,7 @@ pub(crate) fn reschedule_send(
             ));
             record.committed(
                 StepEffect::Cancelled,
-                submission_targets(Some(submission_id.as_str())),
+                submission_targets(Some(&public_submission_id)),
                 StepReplay::Blocking,
             );
             finish_partial(error, record)
@@ -1423,7 +1419,7 @@ pub(crate) fn reschedule_send(
                         PartialCommitBuilder::new(PrimaryLeg::effectless(StepTargets::unknown()));
                     record.committed(
                         StepEffect::Cancelled,
-                        submission_targets(Some(submission_id.as_str())),
+                        submission_targets(Some(&public_submission_id)),
                         StepReplay::Blocking,
                     );
                     record.committed(
@@ -1433,7 +1429,9 @@ pub(crate) fn reschedule_send(
                     );
                     finish_partial(error, record)
                 })?;
-        Ok(bifrost_types::ScheduledSendHandle(new_id.into_string()))
+        Ok(bifrost_types::ScheduledSendHandle(
+            submission_account.public_id(new_id.as_str()),
+        ))
     })
 }
 

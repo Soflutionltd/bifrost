@@ -569,7 +569,7 @@ fn search_filter_to_jmap(
         // A blank name is malformed on every provider, so it is reported as
         // such before any capability question.
         SearchFilter::Attachment(AttachmentFilter::Name(name)) if name.trim().is_empty() => {
-            return Err(crate::sync::error::search_malformed(
+            return Err(crate::sync::error::request_malformed(
                 op,
                 "attachment name search needs a name",
             ));
@@ -608,7 +608,7 @@ fn search_filter_to_jmap(
         // sent verbatim: it is text data, so nothing can escape a group.
         SearchFilter::ProviderQuery(value) => {
             if value.trim().is_empty() {
-                return Err(crate::sync::error::search_malformed(
+                return Err(crate::sync::error::request_malformed(
                     op,
                     "provider query leaf is empty",
                 ));

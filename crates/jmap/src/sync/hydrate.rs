@@ -212,7 +212,7 @@ async fn fetch_route(
 ) -> crate::Result<Option<Batch<ItemOutcome<HydratedObject>>>> {
     let handle = match route {
         HydrationRoute::Primary => &foreign_mail.primary,
-        HydrationRoute::Foreign(account) => match foreign_mail.shared_slot(account.as_str()) {
+        HydrationRoute::Foreign(account) => match foreign_mail.qualified_slot(account.as_str()) {
             Some(handle) => handle,
             None => {
                 // A route minted while the handle existed, drained after

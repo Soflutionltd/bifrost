@@ -55,7 +55,7 @@ pub(crate) fn draft_update(
     patch: DraftPatch,
 ) -> AccountFuture<Result<DraftUpdated, AccountError>> {
     Box::pin(async move {
-        let source = EmailId::new(draft.0);
+        let source = EmailId::new(mail.family_wire(&draft.0, OP)?);
         let patch = apply_draft_identity(&mail, patch, OP).await?;
         let header_only = draft_edit::is_header_only(&patch);
         let empty = header_only && draft_edit::patched_header_names(&patch).is_empty();
@@ -67,12 +67,12 @@ pub(crate) fn draft_update(
         let written = loop {
             attempt += 1;
             let stored = read_stored(&mail, &source, header_only).await?;
-            check_editable(&stored, &source, submission.as_ref()).await?;
+            check_editable(&mail, &stored, &source, submission.as_ref()).await?;
             if empty {
                 // Nothing to write, but the handle was proved a live,
                 // editable draft before success is claimed for it.
                 return Ok(DraftUpdated::in_place(DraftHandle(
-                    source.as_str().to_owned(),
+                    mail.public_id(source.as_str()),
                 )));
             }
             let message_id = message_id
@@ -153,28 +153,35 @@ async fn read_stored(
         answer_context,
         id.as_str(),
         OP,
-        message_scope(id),
+        message_scope(mail, id),
     )?;
     Ok(Stored { email, state })
 }
 
-fn message_scope(id: &EmailId) -> ErrorScope {
+fn message_scope(mail: &MailAccount, id: &EmailId) -> ErrorScope {
     ErrorScope::Message {
-        id: ObjectId(id.as_str().to_owned()),
+        id: ObjectId(mail.public_id(id.as_str())),
     }
 }
 
-fn refused(id: &EmailId, reason: UnsupportedReason, message: &'static str) -> AccountError {
-    unsupported_error(OP, Some(message_scope(id)), reason, message)
+fn refused(
+    mail: &MailAccount,
+    id: &EmailId,
+    reason: UnsupportedReason,
+    message: &'static str,
+) -> AccountError {
+    unsupported_error(OP, Some(message_scope(mail, id)), reason, message)
 }
 
 async fn check_editable(
+    mail: &MailAccount,
     stored: &Stored,
     id: &EmailId,
     submission: Option<&SubmissionAccount>,
 ) -> Result<(), AccountError> {
     if !stored.email.keywords().contains(&DRAFT_KEYWORD) {
         return Err(refused(
+            mail,
             id,
             UnsupportedReason::RequestShape,
             "the message is no longer a draft",
@@ -204,6 +211,7 @@ async fn check_editable(
         Ok(())
     } else {
         Err(refused(
+            mail,
             id,
             UnsupportedReason::RequestShape,
             "the draft is scheduled to send or was already sent; a scheduled send is cancelled or rescheduled instead",
@@ -277,8 +285,13 @@ fn stored_mailboxes(email: &Email) -> Vec<crate::mailbox::MailboxId> {
     email.mailbox_ids().into_iter().cloned().collect()
 }
 
-fn data_refusal(id: &EmailId, message: &'static str) -> Write {
-    Write::Failed(refused(id, UnsupportedReason::DataRepresentation, message))
+fn data_refusal(mail: &MailAccount, id: &EmailId, message: &'static str) -> Write {
+    Write::Failed(refused(
+        mail,
+        id,
+        UnsupportedReason::DataRepresentation,
+        message,
+    ))
 }
 
 /// Header-only edit: the stored message with its top-level header block
@@ -295,10 +308,13 @@ async fn write_spliced(
         .id()
         .cloned()
         .unwrap_or_else(|| EmailId::new(""));
-    let blob = stored
-        .email
-        .blob_id()
-        .ok_or_else(|| data_refusal(&id, "the server did not return the stored draft's blob"))?;
+    let blob = stored.email.blob_id().ok_or_else(|| {
+        data_refusal(
+            mail,
+            &id,
+            "the server did not return the stored draft's blob",
+        )
+    })?;
     let raw = mail
         .client()
         .download(&crate::blob::BlobRef::new(mail.id().clone(), blob.clone()))
@@ -310,7 +326,7 @@ async fn write_spliced(
     let mut dropped = draft_edit::patched_header_names(patch);
     dropped.extend(["Date", "Message-ID"]);
     let spliced = draft_edit::splice_headers(&raw, &dropped, &date)
-        .map_err(|message| data_refusal(&id, message))?;
+        .map_err(|message| data_refusal(mail, &id, message))?;
     let upload = mail
         .upload(spliced, Some("message/rfc822"))
         .await
@@ -373,11 +389,16 @@ async fn write_rebuilt(
 ) -> Result<Written, Write> {
     let email = &stored.email;
     let id = email.id().cloned().unwrap_or_else(|| EmailId::new(""));
-    let root = email
-        .body_structure()
-        .ok_or_else(|| data_refusal(&id, "the server did not return the stored draft's body"))?;
+    let root = email.body_structure().ok_or_else(|| {
+        data_refusal(
+            mail,
+            &id,
+            "the server did not return the stored draft's body",
+        )
+    })?;
     let headers = email.header_list().ok_or_else(|| {
         data_refusal(
+            mail,
             &id,
             "the server did not return the stored draft's header fields",
         )
@@ -385,6 +406,7 @@ async fn write_rebuilt(
     if draft_edit::has_duplicate_content_id(patch.attachments_inline.as_deref().unwrap_or_default())
     {
         return Err(data_refusal(
+            mail,
             &id,
             "two new attachments claim the same Content-ID",
         ));
@@ -406,7 +428,7 @@ async fn write_rebuilt(
             added,
         },
     )
-    .map_err(|message| data_refusal(&id, message))?;
+    .map_err(|message| data_refusal(mail, &id, message))?;
 
     let patched = draft_edit::patched_header_names(patch);
     let mut create = crate::email::EmailCreate::new(None);
@@ -488,7 +510,10 @@ fn write_patched_properties(create: &mut crate::email::EmailCreate, patch: &Draf
 
 /// Settle the original once the replacement exists.
 async fn retire(mail: &MailAccount, source: &EmailId, written: Written) -> DraftUpdated {
-    let draft = written.created.clone().map(DraftHandle);
+    let draft = written
+        .created
+        .clone()
+        .map(|id| DraftHandle(mail.public_id(&id)));
     let keep = |error| DraftUpdated::replaced(draft.clone(), OriginalDraft::Retained { error });
     let Some(replacement) = written.created.id() else {
         return keep(None);
@@ -498,7 +523,7 @@ async fn retire(mail: &MailAccount, source: &EmailId, written: Written) -> Draft
         // consumer would adopt a handle naming the unedited version.
         let error = crate::sync::error::contract_violation(
             OP,
-            Some(message_scope(source)),
+            Some(message_scope(mail, source)),
             "the replacement draft was answered with the original's id",
         );
         return DraftUpdated::replaced(
@@ -575,7 +600,7 @@ async fn survival(mail: &MailAccount, source: &EmailId) -> OriginalDraft {
         answer_context,
         source.as_str(),
         OP,
-        message_scope(source),
+        message_scope(mail, source),
     ) {
         Ok(_) => OriginalDraft::Retained { error: None },
         Err(error) if matches!(error.kind(), bifrost_types::AccountErrorKind::NotFound(_)) => {

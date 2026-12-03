@@ -5,7 +5,9 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::Arc;
 
-use bifrost_types::{CursorScope, MembershipScope, OpaqueChangeState};
+use bifrost_types::{
+    AccountError, AccountOperation, CursorScope, MembershipScope, OpaqueChangeState,
+};
 
 use crate::account::Account;
 use crate::core::capability::{self, Capability};
@@ -131,6 +133,30 @@ impl<C: Capability> Slot<C> {
         }
     }
 
+    pub(crate) fn public_id(&self, native: &str) -> String {
+        JmapRef::encode(self.owner(), native)
+    }
+
+    /// Legacy bare draft and scheduled handles already used a fixed family.
+    /// A qualified handle must name the selected account so an Outlook user
+    /// cannot act on a different object with a colliding native id.
+    pub(crate) fn family_wire<'a>(
+        &self,
+        raw: &'a str,
+        op: AccountOperation,
+    ) -> Result<&'a str, AccountError> {
+        let parsed = JmapRef::parse(raw);
+        if let Owner::Shared(owner) = parsed.owner
+            && owner != self.id_str()
+        {
+            return Err(super::error::request_malformed(
+                op,
+                "handle belongs to another JMAP account",
+            ));
+        }
+        Ok(parsed.native)
+    }
+
     pub(crate) fn wire<'a>(&self, raw: &'a str) -> &'a str {
         JmapRef::parse(raw).wire(self.owner())
     }
@@ -222,6 +248,7 @@ impl<C: Capability> PimShares<C> {
 pub(crate) struct Registry {
     pub(crate) primary: Slot,
     accounts: BTreeMap<AccountKey, Slot>,
+    submission_mail: Option<Slot>,
     pub(crate) families: Families,
     pub(crate) shared_contacts: PimShares<capability::Contacts>,
     pub(crate) shared_calendars: PimShares<capability::Calendars>,
@@ -232,6 +259,7 @@ impl Registry {
         Self {
             primary,
             accounts: BTreeMap::new(),
+            submission_mail: None,
             families: Families::default(),
             shared_contacts: PimShares::default(),
             shared_calendars: PimShares::default(),
@@ -242,6 +270,19 @@ impl Registry {
         slot.shared = true;
         self.accounts
             .insert(AccountKey(slot.mail.id().clone()), slot);
+    }
+
+    pub(crate) fn install_submission(&mut self, handle: Account<capability::Submission>) {
+        let mut slot = self.install_family(handle);
+        self.submission_mail = if slot.id() != self.primary.id() && !slot.shared {
+            slot.shared = true;
+            // Outlook users opening their submitted message expect the
+            // sending account, even when it has no discovered sync scope.
+            slot.view::<capability::Mail>().ok()
+        } else {
+            None
+        };
+        self.families.submission = Some(slot);
     }
 
     /// Optional families keep typed handles, sharing an observation cell with
@@ -263,7 +304,7 @@ impl Registry {
         if id == self.primary.mail.id() {
             Some(&self.primary)
         } else {
-            self.accounts.get(id.as_str())
+            self.qualified_slot(id.as_str())
         }
     }
 
@@ -285,8 +326,21 @@ impl Registry {
         self.accounts.get(id).filter(|slot| slot.shared)
     }
 
+    pub(crate) fn qualified_slot(&self, id: &str) -> Option<&Slot> {
+        self.shared_slot(id).or_else(|| {
+            self.submission_mail
+                .as_ref()
+                .filter(|slot| slot.id_str() == id)
+        })
+    }
+
     pub(crate) fn route(&self, id: JmapRef<'_>) -> Route<'_> {
-        self.route_owner(id.owner)
+        match id.owner {
+            Owner::Primary => Route::Primary(&self.primary),
+            Owner::Shared(owner) => self
+                .qualified_slot(owner)
+                .map_or(Route::Departed, Route::Shared),
+        }
     }
 
     pub(crate) fn route_owner(&self, owner: Owner<'_>) -> Route<'_> {
@@ -311,7 +365,7 @@ impl Registry {
 
     pub(crate) fn scope(&self, scope: &CursorScope) -> Route<'_> {
         match scope {
-            CursorScope::Folder(folder) => self.route(JmapRef::parse(&folder.0)),
+            CursorScope::Folder(folder) => self.route_owner(JmapRef::parse(&folder.0).owner),
             _ => Route::Primary(&self.primary),
         }
     }

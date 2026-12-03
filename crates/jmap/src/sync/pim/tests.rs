@@ -2597,6 +2597,13 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     ],
                     "notFound": []
                 }),
+                "EmailSubmission/query" => serde_json::json!({
+                    "accountId": account_id,
+                    "queryState": "submission-query",
+                    "canCalculateChanges": false,
+                    "position": 0,
+                    "ids": []
+                }),
                 "EmailSubmission/get" => serde_json::json!({
                     "accountId": account_id,
                     "state": "submission-state",
@@ -2935,13 +2942,13 @@ impl crate::test_wire::ServerDouble for SendTransport {
 
     fn upload(
         &self,
-        _url: &str,
+        url: &str,
         body: Vec<u8>,
         _content_type: Option<&str>,
     ) -> Result<bytes::Bytes, crate::test_wire::Refused> {
         Ok(bytes::Bytes::from(
             serde_json::json!({
-                "accountId": "primary",
+                "accountId": url.trim_end_matches('/').rsplit('/').next(),
                 "blobId": "blob-1",
                 "type": "message/rfc822",
                 "size": body.len()
@@ -3456,6 +3463,124 @@ async fn raw_and_draft_sends_report_a_refused_sent_move() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn separate_submission_account_routes_receipts_and_drafts() {
+    use bifrost_types::{DraftHandle, SentCopy, SubmissionRef};
+
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.implicit_email_state = Some("email-after-send");
+    let primary = send_account(transport.clone());
+    let submission = crate::account::Account::new(primary.client().clone(), "shared");
+    let mut registry = crate::sync::registry::Registry::new(primary);
+    registry.install_submission(submission);
+    let submission = registry.families.submission.clone().unwrap();
+    let mail = submission.view::<crate::core::capability::Mail>().unwrap();
+
+    let created = draft_create(mail.clone(), bifrost_types::DraftPatch::default())
+        .await
+        .unwrap();
+    let draft = created.id().unwrap().clone();
+    let saved = draft_update(
+        mail.clone(),
+        Some(submission.clone()),
+        draft.clone(),
+        bifrost_types::DraftPatch::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.draft.id(), Some(&draft));
+    let expected = super::super::foreign::encode_object("shared", "email-created");
+    let ordinary = send_message(submission.clone(), 0, None, basic_send_request())
+        .await
+        .unwrap();
+    let SubmissionRef::Message(id) = ordinary.id.clone() else {
+        panic!("the receipt should name an Email");
+    };
+    let raw = send_raw_message(submission.clone(), Bytes::from_static(b"raw message"), None)
+        .await
+        .unwrap();
+    let from_draft = draft_send(submission.clone(), draft.clone(), None, None, 0)
+        .await
+        .unwrap();
+    for receipt in [ordinary, raw, from_draft] {
+        assert_eq!(receipt.id, message_ref(&expected));
+        assert!(matches!(
+            receipt.sent_copy,
+            SentCopy::Filed { id: Some(id) } if id.0 == expected
+        ));
+    }
+    assert_eq!(draft, DraftHandle(expected));
+    assert_eq!(registry.object(&draft.0).id_str(), "shared");
+    assert_eq!(registry.object("email-created").id_str(), "primary");
+    assert_eq!(registry.shared().count(), 0);
+
+    let before = transport.calls("Email/set").len();
+    let wrong = super::super::foreign::encode_object("other", "email-created");
+    assert!(
+        draft_discard(mail.clone(), DraftHandle(wrong))
+            .await
+            .is_err()
+    );
+    assert_eq!(transport.calls("Email/set").len(), before);
+    draft_discard(mail, draft).await.unwrap();
+    assert_eq!(
+        transport.calls("Email/set").last().unwrap()["destroy"],
+        serde_json::json!(["email-created"])
+    );
+
+    let mut scheduled = basic_send_request();
+    scheduled.scheduled =
+        Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800));
+    let SubmissionRef::Scheduled(handle) =
+        send_message(submission.clone(), usize::MAX, None, scheduled)
+            .await
+            .unwrap()
+            .id
+    else {
+        panic!("the receipt should name a scheduled submission");
+    };
+    assert_eq!(
+        handle.0,
+        super::super::foreign::encode_object("shared", "new-submission")
+    );
+    let original = bifrost_types::ScheduledSendHandle(super::super::foreign::encode_object(
+        "shared",
+        "old-submission",
+    ));
+    let replacement = reschedule_send(
+        submission.clone(),
+        usize::MAX,
+        original,
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_900),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replacement, handle);
+    cancel_scheduled_send(submission, replacement)
+        .await
+        .unwrap();
+    let sets = transport.calls("EmailSubmission/set");
+    assert_eq!(
+        sets.last().unwrap()["update"]["new-submission"]["undoStatus"],
+        "canceled"
+    );
+
+    let read = crate::sync::hydrate::stream(
+        Arc::new(registry),
+        Box::pin(futures::stream::iter([
+            id,
+            ObjectId("email-created".into()),
+        ])),
+        bifrost_types::Projection::FlagsOnly,
+    );
+    let _events = read.collect::<Vec<_>>().await;
+    let gets = transport.calls("Email/get");
+    for (get, account) in gets[gets.len() - 2..].iter().zip(["primary", "shared"]) {
+        assert_eq!(get["accountId"], account);
+        assert_eq!(get["ids"], serde_json::json!(["email-created"]));
+    }
 }
 
 #[tokio::test]

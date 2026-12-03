@@ -292,7 +292,9 @@ impl AccountFactory for JmapAccountFactory {
 
             // Install each typed family before the next so optional families
             // sharing an account reuse one observation cell even without Mail.
-            registry.families.submission = submission.map(|handle| registry.install_family(handle));
+            if let Some(handle) = submission {
+                registry.install_submission(handle);
+            }
             registry.families.vacation = vacation.map(|handle| registry.install_family(handle));
             registry.families.quota = quota.map(|handle| registry.install_family(handle));
             registry.families.sieve = sieve.map(|handle| registry.install_family(handle));

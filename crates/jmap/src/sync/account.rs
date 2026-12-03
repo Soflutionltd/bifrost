@@ -465,10 +465,8 @@ impl Account for JmapAccount {
         ids: AccountStream<ObjectId>,
         projection: Projection,
     ) -> AccountStream<SyncEvent<ItemOutcome<HydratedObject>>> {
-        // A foreign-qualified id must hydrate against its OWNING account
-        // (the same selection `Registry::scope` makes on the changes path);
-        // `Email/get` is accountId-scoped, so routing it through the primary
-        // account cannot reach a shared mailbox's mail.
+        // Email/get is account scoped. The object route also covers a
+        // separate Submission account without a discovered changes scope.
         hydrate::stream(Arc::clone(&self.registry), ids, projection)
     }
 
@@ -1676,8 +1674,8 @@ fn close_outcome(result: crate::Result<()>) -> Result<(), AccountError> {
 /// Pure send-as routing decision. Returns `Ok(())` when the request may be
 /// dispatched to the foreign account named by `send_as`, or the boundary
 /// rejection otherwise. Precedence: the feature being absent outright is
-/// answered first; then scheduled foreign sends (their bare submission handles
-/// cannot be safely cancelled or rescheduled through the primary account); then
+/// answered first; then scheduled foreign sends (cancel and reschedule select
+/// the primary Submission account); then
 /// an id absent from the seeded routing table, which is a malformed request
 /// (the consumer got it from foreign membership ownership); then a
 /// known-but-not-submission-capable id, which is unsupported.

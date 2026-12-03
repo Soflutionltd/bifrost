@@ -616,10 +616,9 @@ pub(crate) fn search_result_set_superseded(operation: AccountOperation) -> Accou
     .expect("valid account error classification")
 }
 
-/// A search filter leaf whose operand cannot form a query (an empty raw
-/// query leaf). Maps to `Request(Malformed)`.
+/// A caller operand that cannot safely form a JMAP request.
 #[must_use]
-pub(crate) fn search_malformed(operation: AccountOperation, detail: &'static str) -> AccountError {
+pub(crate) fn request_malformed(operation: AccountOperation, detail: &'static str) -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::Malformed {
         detail: DiagnosticText::support_only(detail),
     }))

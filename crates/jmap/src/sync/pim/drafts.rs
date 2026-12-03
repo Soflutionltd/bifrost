@@ -127,7 +127,7 @@ pub(crate) fn draft_create(
             AccountOperation::DraftCreate,
             "Email/set",
         )
-        .map(bifrost_types::DraftHandle))
+        .map(|id| bifrost_types::DraftHandle(mail.public_id(&id))))
     })
 }
 
@@ -136,9 +136,10 @@ pub(crate) fn draft_discard(
     draft: bifrost_types::DraftHandle,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
+        let native = mail.family_wire(&draft.0, AccountOperation::DraftDiscard)?;
         destroy_emails(
             &mail,
-            [EmailId::new(draft.0)],
+            [EmailId::new(native)],
             AccountOperation::DraftDiscard,
         )
         .await
