@@ -108,6 +108,12 @@ pub fn unsupported_error(operation: AccountOperation, protocol: DavProtocol) -> 
 /// exports, while CardDAV's `not_found_error` - built on [`status_error`] -
 /// stamped `Acknowledged` for the same kind of answer. Not for a local
 /// refusal: that is [`local_error`].
+///
+/// Its evidence is `Local` all the same: the server returned a resource,
+/// and it is the client that reads a calendar object lacking the requested
+/// component or recurrence instance as the event being gone. The series can
+/// survive while one instance is not there, so no consumer may settle an
+/// item's absence on it.
 #[must_use]
 pub fn not_found_error(
     operation: AccountOperation,
@@ -118,7 +124,7 @@ pub fn not_found_error(
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what: protocol.item_resource(),
         id: Some(id.into()),
-        evidence: AbsenceEvidence::Unqualified,
+        evidence: AbsenceEvidence::Local,
     }))
     .push_cause(Cause::Attempt(AttemptCause::new(
         TransmissionState::Acknowledged,
@@ -774,6 +780,8 @@ mod tests {
             let missing_resource = not_found_error(AccountOperation::EventGet, "one.ics", protocol);
             assert!(acknowledged(&missing_resource), "{missing_resource:?}");
             assert_eq!(missing_resource.recovery(), &RecoveryClass::ProviderRefused);
+            // The client read the returned object as the item missing.
+            assert!(!missing_resource.permits_absence_inference(protocol.item_resource()));
             assert!(acknowledged(&missing_field_error(
                 AccountOperation::Discover,
                 "missing current-user-principal",

@@ -299,7 +299,7 @@ pub(super) async fn delete_extended_property(
         operation,
         StepEffect::Updated,
         StepReplay::Repeatable,
-        crate::account::batch::AbsentMeans::Success,
+        crate::account::batch::AbsentMeans::AlreadyClear,
     )
     .await?;
     batch_progress_error(progress, ids, StepEffect::Updated, StepReplay::Repeatable)

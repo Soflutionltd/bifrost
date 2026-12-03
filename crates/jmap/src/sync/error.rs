@@ -1264,12 +1264,25 @@ pub(super) fn reschedule_missing_field(detail: &'static str) -> AccountError {
 /// (gone, already sent, or canceled by a concurrent reschedule), `Message`
 /// for its linked Email. The kind stays `NotFound(Message)` because to the
 /// user a scheduled send is a message, as on every other provider.
+///
+/// Only the linked Email's own `notFound` is evidence that a message is
+/// gone. A missing, sent or canceled submission says nothing about the
+/// Email (RFC 8621 keeps the two lifetimes apart: a losing concurrent
+/// reschedule finds its old submission canceled while the Email and the
+/// replacement live on), so those are `Local`: the client reads the
+/// submission answer as "this scheduled send is gone", and no consumer may
+/// settle a message's absence on it. The scope says which object it was.
 pub(super) fn reschedule_not_found(scope: ErrorScope) -> AccountError {
     let id = scope.object_id().map(ToOwned::to_owned);
+    let evidence = if matches!(scope, ErrorScope::Message { .. }) {
+        AbsenceEvidence::Unqualified
+    } else {
+        AbsenceEvidence::Local
+    };
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what: ResourceKind::Message,
         id,
-        evidence: AbsenceEvidence::Unqualified,
+        evidence,
     }))
     .scope(scope)
     .context(ERROR_CONTEXT)
@@ -1423,6 +1436,33 @@ pub(super) fn raw_message_not_found(id: &str) -> AccountError {
         id: Some(id.to_owned()),
         evidence: AbsenceEvidence::Unqualified,
     }))
+    .operation(AccountOperation::OpenRawRfc822)
+    .context(ERROR_CONTEXT)
+    .try_build()
+    .expect("valid account error classification")
+}
+
+/// `Email/get` returned the requested Email but without the `blobId` the
+/// raw read asked for. RFC 8621 makes `blobId` a server-set property every
+/// Email has, so this is a server fault, not a vanished message: the server
+/// just showed the message exists, and an Outlook user must not be told it
+/// was deleted.
+pub(super) fn raw_message_missing_blob(id: &str) -> AccountError {
+    AccountErrorBuilder::new(PrimaryCause::Protocol {
+        kind: ProtocolErrorKind::MissingField,
+        wire: WireCause::MalformedResponse {
+            protocol: Protocol::Jmap,
+            detail: Some(DiagnosticText::support_only(
+                "Email/get returned the requested Email without its blobId",
+            )),
+        },
+    })
+    .push_cause(Cause::Attempt(AttemptCause::new(
+        TransmissionState::Acknowledged,
+    )))
+    .scope(ErrorScope::Message {
+        id: id.to_owned().into(),
+    })
     .operation(AccountOperation::OpenRawRfc822)
     .context(ERROR_CONTEXT)
     .try_build()

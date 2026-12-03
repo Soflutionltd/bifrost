@@ -4646,6 +4646,10 @@ async fn reschedule_writes_nothing_unless_the_read_answers_the_requested_submiss
                 }),
                 "{name}"
             );
+            assert!(
+                !error.permits_absence_inference(bifrost_types::ResourceKind::Message),
+                "{name}: a missing submission says nothing about its Email"
+            );
         }
         assert!(
             transport.calls("EmailSubmission/set").is_empty(),
@@ -4693,6 +4697,10 @@ async fn reschedule_checks_the_email_before_canceling_legacy_destroyed_schedules
             id: bifrost_types::ObjectId("email-old".into())
         }),
         "a missing Email is told apart from a missing submission"
+    );
+    assert!(
+        error.permits_absence_inference(bifrost_types::ResourceKind::Message),
+        "the Email's own notFound is ordinary message absence"
     );
     assert_eq!(
         transport.method_sequence(),
@@ -4751,6 +4759,8 @@ async fn a_reschedule_that_loses_the_race_creates_no_second_replacement() {
         error.kind(),
         bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Message)
     ));
+    // The old submission is canceled, the Email and its replacement live on.
+    assert!(!error.permits_absence_inference(bifrost_types::ResourceKind::Message));
     let sets = transport.calls("EmailSubmission/set");
     assert_eq!(sets.len(), 1, "one guarded cancel, no create: {sets:?}");
     assert_eq!(sets[0]["ifInState"], "submission-state");

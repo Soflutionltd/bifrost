@@ -18,7 +18,13 @@ pub(crate) const LIMIT: usize = 20;
 /// is independent: every successful write consumes its observed validator.
 #[derive(Clone, Copy)]
 pub(crate) enum AbsentMeans {
+    /// The addressed message being gone settles the write: a 404 whose
+    /// classified error is a message miss eligible for absence inference.
     Success,
+    /// The write clears a property of an extant message, so a 404 says the
+    /// property is already clear, not that the message is gone: any
+    /// ordinary eligible miss settles it, without claiming message absence.
+    AlreadyClear,
     Failure,
 }
 

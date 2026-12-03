@@ -2521,7 +2521,7 @@ transcripts. Live Exchange behavior is unverified.
 `set_extended_property` patches
 `singleValueExtendedProperties` when `Some`, else `DELETE`s it (404-tolerant).
 Graph PATCH and move requests use typed `If-Match` validators from the fetched
-message. Public items refuse importance and extended-property writes. The property-clear DELETE is unconditional and 404-tolerant.
+message. Public items refuse importance and extended-property writes. The property-clear DELETE is unconditional and settles an ordinary 404 as already clear (`AbsentMeans::AlreadyClear`), without claiming the message is gone; a 404 that classifies as denial, a claims challenge or an undecodable body fails.
 Successful PIM batch writes evict the message's cached validator even when a
 response contains an etag, so a subsequent bulk write refreshes its observation.
 Property clears retain their parent message targets for this eviction and for
@@ -3218,7 +3218,10 @@ Batch readers reject numeric statuses outside 100..=999 as acknowledged
 `Protocol(ContractViolation)` errors rather than substituting a retryable 500.
 
 `mutation_item_outcome` projects per-id `$batch` responses onto `ItemOutcome`:
-2xx -> `Succeeded(Applied)`, 404-on-absorbable-message-operation -> `Succeeded(Skipped)`, 412 ->
+2xx -> `Succeeded(Applied)`, 404-on-absorbable-message-operation -> `Succeeded(Skipped)`
+only once the subresponse has been classified and the error is a message miss
+`permits_absence_inference` accepts (a claims challenge, an `AccessDenied` envelope
+or an undecodable 404 body stays `Failed`), 412 ->
 `Failed(ConcurrencyConflict)`, 429/other -> `Failed` carrying `Protocol::Graph`
 + `AttemptCause(Acknowledged)` + wire signal. Before projection, bulk mutation
 responses update the etag cache: flag writes record the returned etag or evict

@@ -633,6 +633,12 @@ no enhanced status code the reply is classified by status alone, where the
 `Authorization(PermissionDenied)`. Enhanced-code rejections such as `5.1.1`
 classify identically for every phase, so a test built on one cannot pin this.
 
+Every SMTP `NotFound(Mailbox)` reads to the user as an unreachable recipient,
+but only `X.1.1` (the mailbox does not exist) carries `Unqualified` absence
+evidence. A bare recipient 550 (RFC 5321: not found, no access, or policy), 551
+(user not local), `X.1.2` (bad destination system), `X.1.6` (mailbox moved) and
+a permanent recipient `X.4.4` (routing) are `AbsenceEvidence::Ambiguous`.
+
 This covers normal negative replies as well as transport failures, which is the
 case a per-call-site decoration missed: a server rejecting `MAIL FROM` is
 `MailFrom`, a rejected recipient is `RcptTo`, a rejected `DATA` is

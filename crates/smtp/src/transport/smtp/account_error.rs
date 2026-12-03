@@ -424,10 +424,20 @@ fn classify_enhanced(
     match (class, code.subject, code.detail) {
         // X.1 address status
         (_, 1, 0) => None,
-        (_, 1, 1 | 2 | 6) => Some(PrimaryCause::Request(RequestCause::NotFound {
+        // The kind is a coarse "this recipient cannot be reached at that
+        // address" for all three, which is what an Outlook NDR shows and what
+        // the user acts on. Only X.1.1 (RFC 3463: the mailbox does not exist)
+        // says the mailbox is absent; X.1.2 (bad destination system) and
+        // X.1.6 (mailbox moved) are about routing, so their evidence is
+        // `Ambiguous`.
+        (_, 1, detail @ (1 | 2 | 6)) => Some(PrimaryCause::Request(RequestCause::NotFound {
             what: ResourceKind::Mailbox,
             id: response.message().next().map(str::to_owned),
-            evidence: AbsenceEvidence::Unqualified,
+            evidence: if detail == 1 {
+                AbsenceEvidence::Unqualified
+            } else {
+                AbsenceEvidence::Ambiguous
+            },
         })),
         (_, 1, 3 | 4 | 7 | 8) => Some(malformed(response)),
         (_, 1, 5) => None,
@@ -467,11 +477,14 @@ fn classify_enhanced(
         (_, 4, 1..=3) => Some(PrimaryCause::Server(ServerCause::Unavailable {
             retry_hint: None,
         })),
+        // A permanent routing failure for a recipient reads to the user as
+        // an unreachable address, but it can name a directory fault for a
+        // valid mailbox (RFC 3463 X.4.4), so it is not evidence of absence.
         (_, 4, 4) if class == 5 && is_recipient_lane => {
             Some(PrimaryCause::Request(RequestCause::NotFound {
                 what: ResourceKind::Mailbox,
                 id: response.message().next().map(str::to_owned),
-                evidence: AbsenceEvidence::Unqualified,
+                evidence: AbsenceEvidence::Ambiguous,
             }))
         }
         (_, 4, 4) => Some(PrimaryCause::Server(ServerCause::Unavailable {
@@ -603,12 +616,16 @@ fn classify_status(
         503 => contract_violation(response, protocol),
         530 | 535 => auth_reauth(),
         534 | 538 => policy_blocked(),
+        // RFC 5321 4.2.3: 550 is "mailbox unavailable (e.g., mailbox not
+        // found, no access, or command rejected for policy reasons)" and 551
+        // is "user not local". The user still sees an unreachable recipient,
+        // but neither reply is evidence the mailbox is absent.
         550 => {
             if is_recipient_lane {
                 PrimaryCause::Request(RequestCause::NotFound {
                     what: ResourceKind::Mailbox,
                     id: response.message().next().map(str::to_owned),
-                    evidence: AbsenceEvidence::Unqualified,
+                    evidence: AbsenceEvidence::Ambiguous,
                 })
             } else {
                 permission_denied()
@@ -617,7 +634,7 @@ fn classify_status(
         551 => PrimaryCause::Request(RequestCause::NotFound {
             what: ResourceKind::Mailbox,
             id: response.message().next().map(str::to_owned),
-            evidence: AbsenceEvidence::Unqualified,
+            evidence: AbsenceEvidence::Ambiguous,
         }),
         552 => {
             if reply_mentions(response, QUOTA_HINTS) {
@@ -874,6 +891,34 @@ mod tests {
             account.kind(),
             AccountErrorKind::NotFound(ResourceKind::Mailbox)
         ));
+        assert!(account.permits_absence_inference(ResourceKind::Mailbox));
+    }
+
+    #[test]
+    fn routing_refusals_are_not_evidence_of_mailbox_absence() {
+        for (detail, text) in [
+            (Detail::Two, "5.1.2 bad destination system"),
+            (Detail::Six, "5.1.6 mailbox moved"),
+        ] {
+            let resp = response(
+                Severity::PermanentNegativeCompletion,
+                Category::Information,
+                detail,
+                &[text],
+            );
+            let account = into_account_error(smtp_error::status(resp), ctx_smtp_send());
+            assert!(
+                matches!(
+                    account.kind(),
+                    AccountErrorKind::NotFound(ResourceKind::Mailbox)
+                ),
+                "{text}"
+            );
+            assert!(
+                !account.permits_absence_inference(ResourceKind::Mailbox),
+                "{text}"
+            );
+        }
     }
 
     #[test]

@@ -749,8 +749,15 @@ pub enum AbsenceEvidence {
     /// for a missing item and for denied access alike, so it cannot show that
     /// an item the user could still see is gone.
     Ambiguous,
-    /// No server answered the request this error stands for: the client
-    /// refused it, or reconstructed the absence from local state.
+    /// No server reported this resource absent; the classification is the
+    /// client's. The client refused the request, rebuilt the absence from
+    /// local state, or read as "gone" an answer about something else: a
+    /// scheduled submission that is no longer pending, a calendar object
+    /// lacking the requested component or instance, a filter a listing
+    /// omitted before an update that was never sent. A protocol's own
+    /// specified way of answering a miss for the addressed object (a JMAP
+    /// `notFound` id, an IMAP `UID FETCH` that returns no row for the UID) is
+    /// not this; it is `Unqualified`.
     Local,
 }
 

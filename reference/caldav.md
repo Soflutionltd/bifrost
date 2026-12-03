@@ -334,7 +334,9 @@ its scope and action.
   alone, and the
   `RECURRENCE-ID` value selects the VEVENT by exact match against the value the
   listing minted the id from. `event_get` returns that VEVENT under the id it
-  was asked for; an instance no VEVENT carries any more is `NotFound`.
+  was asked for; an instance no VEVENT carries any more is `NotFound`, with
+  `AbsenceEvidence::Local`: the server returned the resource and the client
+  read it as the instance missing, so no consumer settles an absence on it.
   `event_update` splices only that VEVENT and PUTs the resource, leaving every
   other VEVENT byte for byte; a recurrence replacement stays `Unsupported`
   (any override present), and a `calendar_id` move is refused before any I/O

@@ -230,15 +230,31 @@ fn name_taken() -> AccountError {
 
 /// The refusal for an update whose target was not listed: nothing was
 /// written, so the update never recreates a script deleted elsewhere.
+///
+/// Built here, not as a fabricated server `NONEXISTENT`: no server answered
+/// the update, the client read the listing's omission as absence, so the
+/// evidence is `Local`. A real `NONEXISTENT` reply stays ordinary absence.
 fn target_missing() -> AccountError {
-    super::error::sieve_account_error(
-        SieveError::Sieve {
-            code: Some(crate::sieve::SieveResponseCode::NonExistent),
-            message: "no filter with this name exists".into(),
-        },
-        ImapErrorContext::sieve(AccountOperation::FilterUpdate)
-            .with_transmission_state(TransmissionState::Unsent),
-    )
+    use bifrost_types::{
+        AbsenceEvidence, AccountErrorBuilder, AttemptCause, Cause, PrimaryCause, Protocol,
+        RequestCause, ResourceKind,
+    };
+    AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
+        what: ResourceKind::Filter,
+        id: None,
+        evidence: AbsenceEvidence::Local,
+    }))
+    .push_cause(Cause::Attempt(AttemptCause::new(TransmissionState::Unsent)))
+    .text(DiagnosticText::support_only(
+        "no filter with this name exists",
+    ))
+    .context(bifrost_types::AccountErrorContext::new(
+        None,
+        Protocol::ManageSieve,
+    ))
+    .operation(AccountOperation::FilterUpdate)
+    .try_build()
+    .expect("valid account error classification")
 }
 
 /// A write that did not complete, as a plain error: a refusal changed
@@ -783,6 +799,20 @@ mod tests {
             error.kind(),
             bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Filter)
         ));
+        // The client read the listing's omission; no server refused the update.
+        assert!(!error.permits_absence_inference(bifrost_types::ResourceKind::Filter));
+        let attempt = error.chain().iter().find_map(|c| match c {
+            bifrost_types::Cause::Attempt(a) => Some(a.transmission_state),
+            _ => None,
+        });
+        assert_eq!(attempt, Some(TransmissionState::Unsent));
+        assert!(
+            !error
+                .chain()
+                .iter()
+                .any(|c| matches!(c, bifrost_types::Cause::Wire(_))),
+            "no fabricated server code: {error:?}"
+        );
         assert_eq!(sent, "LISTSCRIPTS\r\n");
     }
 

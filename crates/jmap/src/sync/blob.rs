@@ -150,8 +150,9 @@ pub(crate) fn open_raw_rfc822(
 }
 
 // An Outlook user must not see an unrelated server object reported as a
-// vanished message, or receive that object's body. Only an explicit miss or
-// the requested Email without its whole-message blob takes the missing lane.
+// vanished message, or receive that object's body. Only an explicit miss takes
+// the missing lane; the requested Email answered without its whole-message
+// blob is a server fault, since the answer just showed the message exists.
 fn raw_message_blob(
     response: &crate::core::get::GetResponse<crate::email::Email>,
     native_message: &str,
@@ -165,7 +166,7 @@ fn raw_message_blob(
         IdAnswer::Ok(email) => email
             .blob_id()
             .cloned()
-            .ok_or_else(|| super::error::raw_message_not_found(consumer_message)),
+            .ok_or_else(|| super::error::raw_message_missing_blob(consumer_message)),
         IdAnswer::NotFound(_) => Err(super::error::raw_message_not_found(consumer_message)),
         // A self-contradicting answer proves neither presence nor absence, so
         // it takes the shared retryable PartialResponse class, not the
@@ -334,7 +335,7 @@ mod tests {
             (
                 serde_json::json!([{"id": "M1"}]),
                 serde_json::json!([]),
-                AccountErrorKind::NotFound(ResourceKind::Message),
+                AccountErrorKind::Protocol(ProtocolErrorKind::MissingField),
             ),
             (
                 serde_json::json!([]),
@@ -356,8 +357,29 @@ mod tests {
                 "accountId": "primary", "state": "s1", "list": list, "notFound": not_found
             }))
             .unwrap();
-            let error = super::raw_message_blob(&response, "M1", "M1").unwrap_err();
+            let error = super::raw_message_blob(&response, "M1", "public-M1").unwrap_err();
             assert_eq!(error.kind(), &expected);
+            if expected == AccountErrorKind::NotFound(ResourceKind::Message) {
+                assert!(error.permits_absence_inference(ResourceKind::Message));
+            }
+            if expected == AccountErrorKind::Protocol(ProtocolErrorKind::MissingField) {
+                // The answer showed the message exists: a server fault about
+                // the consumer's message, read from an acknowledged answer.
+                assert_eq!(
+                    error.scope(),
+                    Some(&bifrost_types::ErrorScope::Message {
+                        id: "public-M1".into()
+                    })
+                );
+                let attempt = error.chain().iter().find_map(|c| match c {
+                    bifrost_types::Cause::Attempt(a) => Some(a.transmission_state),
+                    _ => None,
+                });
+                assert_eq!(
+                    attempt,
+                    Some(bifrost_types::TransmissionState::Acknowledged)
+                );
+            }
         }
     }
 

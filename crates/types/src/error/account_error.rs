@@ -214,11 +214,19 @@ impl AccountError {
     /// Whether an outcome may be settled on this error meaning "the `what`
     /// resource is absent": the primary cause is a `NotFound` for `what` whose
     /// `AbsenceEvidence` is `Unqualified`. `Ambiguous` (a reply documented to
-    /// also mean denied access) and `Local` (no server answered) refuse.
+    /// also mean something else, such as denied access) and `Local` (no
+    /// server reported the resource absent; the classification is the
+    /// client's) refuse.
     ///
     /// This is a policy over the producer's evidence, not a proof: an
     /// `Unqualified` absence is accepted because it is what every provider
-    /// reported before the evidence was typed. It reads the primary cause
+    /// reported before the evidence was typed. Requiring positive evidence
+    /// instead was considered and refused: a correctly routed, correlated
+    /// ordinary miss (HTTP 404, JMAP `notFound`, IMAP's absent UID) is each
+    /// provider's documented absence, and refusing it would turn a message
+    /// deleted elsewhere into an error on every move and delete, where an
+    /// Outlook user expects it simply gone. Producers that know better say
+    /// so with `Ambiguous` or `Local`. It reads the primary cause
     /// only, so causes appended by decoration have no say. The caller still
     /// owns whether the error concerns its own target.
     #[must_use]

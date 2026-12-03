@@ -1576,7 +1576,8 @@ pub(crate) fn batch_status_error(
 
 /// Translate a single `$batch` response item into an
 /// `ItemOutcome<MutationSuccess>`. Centralizes the mutation outcome
-/// rules from the plan: 2xx -> applied, destroy-404 -> skipped, 404 -> not
+/// rules from the plan: 2xx -> applied, an eligible message miss on an
+/// absence-tolerant write -> skipped, 404 -> not
 /// found, 409 / 412 -> concurrency conflict (never `Skipped`), 429 ->
 /// rate limited with retry-after + throttle scope, 5xx -> unavailable.
 #[must_use]
@@ -1599,12 +1600,30 @@ pub(crate) fn mutation_item_outcome<K>(
     if (200..300).contains(&status) {
         return ItemOutcome::Succeeded(BatchSuccess::new(item_id, MutationSuccess::Applied));
     }
-    if status == 404 && matches!(absent, crate::account::batch::AbsentMeans::Success) {
-        return ItemOutcome::Succeeded(BatchSuccess::new(item_id, MutationSuccess::Skipped));
-    }
     let mut ctx = GraphErrorContext::graph(operation).with_scope(scope);
     ctx.budget = budget;
     let error = batch_status_error(status, headers, body, &ctx);
+    // The 404 is classified before the absence policy reads it, so a claims
+    // challenge, an `AccessDenied` envelope or an undecodable body on a 404
+    // stays the failure it is rather than a silent skip. Every caller scopes
+    // an item to the message it addresses, so for a message write only a
+    // message miss the producer left eligible for absence inference settles
+    // as `Skipped`; a property clear needs only an eligible ordinary miss.
+    let settles = match absent {
+        crate::account::batch::AbsentMeans::Success => {
+            error.permits_absence_inference(bifrost_types::ResourceKind::Message)
+        }
+        crate::account::batch::AbsentMeans::AlreadyClear => match error.kind() {
+            bifrost_types::AccountErrorKind::NotFound(what) => {
+                error.permits_absence_inference(*what)
+            }
+            _ => false,
+        },
+        crate::account::batch::AbsentMeans::Failure => false,
+    };
+    if status == 404 && settles {
+        return ItemOutcome::Succeeded(BatchSuccess::new(item_id, MutationSuccess::Skipped));
+    }
     ItemOutcome::Failed(BatchFailure::new(item_id, error))
 }
 

@@ -1044,6 +1044,53 @@ fn mutation_destroy_404_is_skipped() {
 }
 
 #[test]
+fn mutation_destroy_404_that_classifies_as_denial_is_not_skipped() {
+    let outcome = mutation_item_outcome(
+        404,
+        HeaderMap::new(),
+        Bytes::from_static(br#"{"error":{"code":"AccessDenied","message":"denied"}}"#),
+        crate::account::batch::AbsentMeans::Success,
+        bifrost_types::ObjectId("m1".to_string()),
+        AccountOperation::BulkDestroy,
+        ErrorScope::Message {
+            id: ("m1".to_string()).into(),
+        },
+        None,
+    );
+    assert!(
+        matches!(outcome, bifrost_types::ItemOutcome::Failed(ref f)
+            if matches!(f.error.kind(), AccountErrorKind::Authorization(AccessErrorKind::PermissionDenied))),
+        "a denial envelope on a 404 must stay a denial, got {outcome:?}"
+    );
+}
+
+#[test]
+fn a_property_clear_settles_an_ordinary_404_but_not_a_denial() {
+    let clear = |body: &'static [u8]| {
+        mutation_item_outcome(
+            404,
+            HeaderMap::new(),
+            Bytes::from_static(body),
+            crate::account::batch::AbsentMeans::AlreadyClear,
+            bifrost_types::ObjectId("m1".to_string()),
+            AccountOperation::UpdateFlags,
+            ErrorScope::Message {
+                id: ("m1".to_string()).into(),
+            },
+            None,
+        )
+    };
+    assert!(matches!(
+        clear(b""),
+        bifrost_types::ItemOutcome::Succeeded(ref s) if matches!(s.output, bifrost_types::MutationSuccess::Skipped)
+    ));
+    assert!(matches!(
+        clear(br#"{"error":{"code":"AccessDenied","message":"denied"}}"#),
+        bifrost_types::ItemOutcome::Failed(_)
+    ));
+}
+
+#[test]
 fn mutation_non_destroy_404_is_failed_notfound() {
     let outcome = mutation_item_outcome(
         404,

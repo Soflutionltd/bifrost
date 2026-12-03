@@ -624,15 +624,30 @@ every constructor must state; there is no default. `Unqualified` means the
 producer adds nothing beyond the kind (every provider's ordinary not-found).
 `Ambiguous` means a server answered but the answer is documented to mean
 something other than absence as well: Exchange's EWS `ErrorItemNotFound`, which
-also covers denied access. `Local` means no server answered the request the
-error stands for (a client-side refusal, or absence rebuilt from a cursor). The
-kind, message key and recovery ignore it. `AccountError::permits_absence_inference(what)`
+also covers denied access, and SMTP's bare 550 and 551 and the X.1.2, X.1.6 and
+recipient X.4.4 enhanced codes, which are routing or policy refusals (SMTP's
+X.1.1 says the mailbox does not exist and stays `Unqualified`). `Local` means no
+server reported the resource absent and the classification is the client's: a
+client-side refusal, absence rebuilt from a cursor, a ManageSieve update refused
+because the listing omitted the script, a JMAP scheduled send whose submission
+is missing, sent or canceled (the Email may live on), a CalDAV object that lacks
+the requested component or instance. A protocol's own specified miss for the
+addressed object (HTTP 404, a JMAP `notFound` id, an IMAP `UID FETCH` with no row)
+is `Unqualified`. The kind, message key and recovery ignore the evidence.
+`AccountError::permits_absence_inference(what)`
 reads it from the primary cause only, so decoration cannot change it, and is the
-one predicate consumers use before settling an outcome on absence: sync destroy
-read-back, Graph's absent-subject skip, Gmail's permanent thread delete and
-the Gmail cursor bridge. It is
+predicate consumers use before settling an outcome on an `AccountError`'s
+absence: sync destroy read-back, Graph's absent-subject skip and its `$batch`
+404 skip, Gmail's permanent thread delete and the Gmail cursor bridge. A
+protocol answer that is settled before any `AccountError` is built does not pass
+through it: JMAP's mail `/set` classifier skips a correlated per-item `notFound`
+directly, which is the protocol's own specified miss. It is
 policy, not proof: `Unqualified` is accepted because it is what every provider
-reported before the evidence was typed. The cause summary does not export it.
+reported before the evidence was typed. Requiring positive evidence instead was
+considered and refused: a correctly routed, correlated ordinary miss is each
+provider's documented absence, and refusing it would turn a message deleted
+elsewhere into an error on every move and delete, where an Outlook user expects
+it simply gone. The cause summary does not export it.
 
 `WireCause` preserves native diagnostic evidence. Its raw code does not
 classify the error or choose its protocol. The failing leg's protocol field
