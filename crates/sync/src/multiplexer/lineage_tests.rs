@@ -496,6 +496,54 @@ async fn a_live_drive_announces_its_input_generation_and_stops_after_a_begin() {
     );
 }
 
+/// A live drive whose delivery was closed under it (detach in flight) sends
+/// nothing, so it installs no cursor for the batch and leaves no registration
+/// behind, and it ends quietly rather than asking for a restart: the account
+/// is going away. An open gate with no numbered receiver still installs.
+#[tokio::test]
+async fn a_live_drive_on_a_closed_gate_installs_no_cursor() {
+    let (h, _) = Harness::seeded().await;
+    h.writer.load_lineage(scope()).await.expect("lineage read");
+    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+    account.cursor_identity = Some(classify);
+    account.changes_hook = Some(Arc::new(|_| {
+        vec![SyncEvent::Batch(bifrost_types::Batch {
+            items: crate::inventory_walk::created(&[bifrost_types::ObjectId("new".into())])
+                .collect(),
+            page_boundary: bifrost_types::PageBoundary::Final,
+            server_latency: std::time::Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: Some(Checkpoint::Change(cursor(b"G2"))),
+        })]
+    }));
+    let (_boundary, view) = crate::cancel::Boundary::new();
+    let registry = Arc::new(CursorRegistry::new());
+    registry.put(cursor(b"G1"));
+    h.delivery.close();
+    let outcome = crate::multiplexer::changes::drive_changes_stream(
+        &account,
+        scope(),
+        cursor(b"G1"),
+        Arc::clone(&registry),
+        Arc::clone(&h.delivery),
+        view.clone(),
+        Some(h.control.clone()),
+        Some(registry.drive_generation(&scope())),
+    )
+    .await
+    .expect("drive");
+    assert!(
+        matches!(outcome, crate::multiplexer::changes::ChangesEvent::Done),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        registry.snapshot(&scope()),
+        Some(cursor(b"G1")),
+        "no cursor for a batch nobody was sent"
+    );
+    assert_eq!(h.coverage.pending_checkpoints(), 0);
+}
+
 /// An account clear forgets every lineage. A scope whose provider has no
 /// identity generations, whose (absent) lineage the writer had read before
 /// the clear, keeps publishing afterwards: no path of such a scope ever reads

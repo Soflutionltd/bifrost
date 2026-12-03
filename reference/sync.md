@@ -4195,10 +4195,23 @@ supersedes an older outstanding one for acknowledgement purposes, the survivor
 absorbs the superseded claim; dropping it would stop the control path waiting for
 the older checkpoint while quietly discarding its obligations. A consumer may
 still acknowledge the superseded batch - it received it, and producers run ahead
-of consumers - and that acknowledgement persists its checkpoint while ingesting
-nothing, because its coverage now rides the survivor. Cumulative reports
-within one walk make this harmless duplication; across partitions it is the only
-thing keeping partition A's debt alive when B supersedes it.
+of consumers - and that acknowledgement persists its checkpoint and admits only
+the DEBT of the prefix it certifies (`ClaimLookup::Folded`), never its proof,
+which rides the survivor. The debt cannot ride the survivor alone: the survivor
+may never be acknowledged (a crash or detach right after this acknowledgement,
+or a survivor whose send lost a race with delivery close and was retired), and
+a position committed without the debt of its own prefix resumes the next
+attachment past an object nobody recorded as missing. The debt comes from the
+superseded token's own receipt, frozen after its registration's fold, in
+either representation (a live claim or a decoded replay).
+`DebtLedger::admit_folded_debt` admits it more narrowly than rediscovery:
+it inserts an obligation the ledger does not hold and reopens a discharged one
+only on strictly newer evidence, but leaves an OPEN entry untouched, so the
+older receipt cannot rebind the target a repair may already be computed
+against. The survivor's acknowledgement later ingests the same reports through
+the ordinary path. Cumulative reports within one walk make this harmless
+duplication; across partitions it is the only thing keeping partition A's debt
+alive when B supersedes it.
 
 ### One atomic transition
 
@@ -6094,7 +6107,14 @@ receiver dropped at detach. This includes a page racing delivery close before
 control stop: closing delivery does not fence acknowledgements of already
 sent pages or prove retained resume rows stop before that unsent page.
 Retiring only its receipt cannot establish that proof. The discard deliberately favors
-replaying the scope over silently missing messages. Warnings raised during
+replaying the scope over silently missing messages. A retired page may have
+folded an older page the consumer already holds; that older page's
+acknowledgement still persists its checkpoint together with its own prefix's
+debt (see "Supersession FOLDS"), so the retirement loses only proof, which costs
+a re-walk. The guarded send reports a closed gate as `FencedSend::Closed`,
+distinct from `Sent(false)` (an open gate with no numbered receiver): a live
+drive then retires its registration, installs no cursor for the batch it never
+broadcast and ends with a quiet `Done` rather than a restart. Warnings raised during
 teardown go to tracing only. A user who detached an account expects its feed
 to end, not to keep receiving events from a mailbox they removed.
 

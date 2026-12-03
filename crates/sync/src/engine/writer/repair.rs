@@ -128,7 +128,9 @@ impl Writer {
             // owed in the ledger, which is the conservative direction; the
             // `Ok` is `RepairAccepted`, an acknowledgement of delivery that
             // promises no write.
-            (None, ClaimLookup::Apply(_) | ClaimLookup::Replay(_)) => {
+            // `Folded` cannot come from the repair stream, which never
+            // supersedes; answered like any other resolved lookup.
+            (None, ClaimLookup::Apply(_) | ClaimLookup::Replay(_) | ClaimLookup::Folded(_)) => {
                 coverage.settle_repair(publication);
                 Ok(())
             }

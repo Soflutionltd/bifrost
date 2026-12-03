@@ -298,6 +298,11 @@ pub(crate) enum FencedSend {
     Refused,
     /// Refused because the gate is bound to another ledger; nothing sent.
     LedgerMismatch,
+    /// Admitted by the fence, but delivery was closed (detach): nothing sent
+    /// and no receiver can ever take it. Distinct from `Sent(false)`, an open
+    /// gate with no numbered receiver, so a live drive installs no cursor for
+    /// an event it never broadcast and ends quietly instead.
+    Closed,
 }
 
 impl PagePublisher {
@@ -383,6 +388,7 @@ impl PagePublisher {
                 &lineage,
             ) {
                 FencedSend::Sent(reached) => reached,
+                FencedSend::Closed => false,
                 FencedSend::Refused => return Ok(InventoryPublication::Refused(empty)),
                 FencedSend::LedgerMismatch => {
                     return Ok(InventoryPublication::LedgerMismatch(empty));
@@ -563,6 +569,11 @@ impl PagePublisher {
             // or prove retained resume rows stop before this unsent page.
             // Retiring only its receipt cannot establish that proof. Users
             // expect a replay rather than a resume that could skip messages.
+            // A close landing between the claim and this send is not ordered
+            // against registration, and need not be: a same-stream page this
+            // one folded stays acknowledgeable, and its acknowledgement commits
+            // its own prefix's debt (`ClaimLookup::Folded`), so retiring here
+            // loses only proof, which costs a re-walk.
             if backfill {
                 self.coverage.note_undelivered_publication(&id);
             }
@@ -945,17 +956,19 @@ impl ChangeDelivery {
         // between registration and this send; its claim is folded into the
         // survivor, so suppressing the page would certify items never sent.
         let receipt = publication.as_ref().filter(|_| backfill);
-        let result = coverage.with_scope_fence(scope, fence, receipt, lineage, || {
-            state.tx.as_ref().is_some_and(|tx| tx.send(event).is_ok()) && reached
-        });
-        if result == Some(true)
+        let result =
+            coverage.with_scope_fence(scope, fence, receipt, lineage, || match &state.tx {
+                Some(tx) => FencedSend::Sent(tx.send(event).is_ok() && reached),
+                None => FencedSend::Closed,
+            });
+        if result == Some(FencedSend::Sent(true))
             && backfill
             && let Some(id) = &publication
         {
             coverage.mark_delivered(id, state.next);
         }
         drop(state);
-        result.map_or(FencedSend::Refused, FencedSend::Sent)
+        result.unwrap_or(FencedSend::Refused)
     }
 
     /// Whether any NUMBERED receiver is live: the subscriber gate's question.

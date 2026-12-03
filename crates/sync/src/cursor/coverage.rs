@@ -1086,6 +1086,11 @@ pub enum ClaimLookup {
     Apply(CoverageClaim),
     /// Codec-restored reports, normalized to the durable evidence the writer ingests.
     Replay(Vec<super::DebtLedger>),
+    /// A publication superseded by a still-outstanding successor on its
+    /// stream: persist the checkpoint and admit only the debt of the prefix it
+    /// certifies ([`super::DebtLedger::admit_folded_debt`]), never its proof,
+    /// which the successor carries.
+    Folded(Vec<super::DebtLedger>),
     /// Already persisted. Report success, change nothing.
     AlreadyPersisted,
     /// No such publication. NEVER treat this as complete coverage - an unknown
@@ -2868,22 +2873,28 @@ impl PendingCoverage {
                         .is_some_and(|watermark| *watermark >= id)
                 {
                     ClaimLookup::AlreadyPersisted
-                } else if let Some(claim) = ledger
+                } else if ledger
                     .claims
                     .folded
                     .get(stream)
-                    .filter(|watermark| mine && **watermark >= id)
-                    .map(|_| CoverageClaim {
-                        reports: Vec::new(),
-                        generation: crate::cursor::PendingCoverage::initial_generation(),
-                    })
+                    .is_some_and(|watermark| mine && *watermark >= id)
                 {
                     // Superseded, and its coverage moved to a successor that is
                     // still outstanding. The BOUNDARY is real - the consumer
-                    // reached it - so persist the checkpoint, but ingest
-                    // nothing, or the successor's acknowledgement would ingest
-                    // the same reports a second time.
-                    ClaimLookup::Apply(claim)
+                    // reached it - so the checkpoint persists. Its proof stays
+                    // with the successor: applying it here as well would ingest
+                    // it twice. Its DEBT does not: this acknowledgement commits
+                    // a position past every obligation in its prefix, and the
+                    // successor holding them may never be acknowledged (a crash
+                    // or detach after this ack, or a successor whose send lost a
+                    // race with delivery close and was retired). Committing the
+                    // position without the debt resumes the next attachment
+                    // past an object nobody recorded as missing, which an
+                    // enterprise user experiences as a message that never
+                    // arrives. The receipt was frozen after folding, so it holds
+                    // exactly this prefix's evidence; `Folded` admits it without
+                    // overwriting a newer open entry's repair binding.
+                    ClaimLookup::Folded(folded_debt(&id))
                 } else if id
                     .1
                     .checkpoint
@@ -3015,6 +3026,27 @@ fn record_reader(
     }
     readers.push(receiver_seq);
     true
+}
+
+/// The debt a folded publication's receipt holds, one ledger per report, in
+/// either representation: a live token carries its claim, a decoded one its
+/// normalized replay. Proof a replay carries is never read from these:
+/// [`super::DebtLedger::admit_folded_debt`] admits entries only.
+fn folded_debt(id: &AckToken) -> Vec<super::DebtLedger> {
+    match &id.1.replay {
+        Some(reports) => reports.clone(),
+        None => {
+            id.1.claim
+                .reports
+                .iter()
+                .map(|report| {
+                    let mut debt = super::DebtLedger::default();
+                    debt.ingest_debt_only(report, id.1.claim.generation, 0);
+                    debt
+                })
+                .collect()
+        }
+    }
 }
 
 fn carry_forward(carried: &mut Option<CoverageClaim>, claim: CoverageClaim) {
@@ -3525,10 +3557,11 @@ mod tests {
         );
 
         // The consumer acknowledges P - it really received that batch - which
-        // resolves P without touching the debt now riding Q.
+        // hands the writer P's own prefix debt without touching the debt now
+        // riding Q.
         assert!(matches!(
             pending.claim_checkpoint(p, &cp),
-            ClaimLookup::Apply(_)
+            ClaimLookup::Folded(_)
         ));
         pending.mark_delivered(&q, crate::delivery::ReceiverSequence::for_test(1));
 
@@ -4074,10 +4107,13 @@ mod tests {
 
     /// A consumer may acknowledge a batch that has since been superseded -
     /// producers routinely run ahead of consumers. The boundary is real, so it
-    /// persists; the coverage is not, because it moved to the survivor and
-    /// ingesting it twice would double-count.
+    /// persists, and so must the DEBT of the prefix it certifies: the survivor
+    /// carrying that debt was sent but may never be acknowledged (a crash or a
+    /// detach right after this ack), and a position committed without it
+    /// resumes past an object nobody recorded as missing. Only the debt: the
+    /// survivor's own acknowledgement still carries both reports.
     #[test]
-    fn acknowledging_a_superseded_publication_persists_without_reingesting() {
+    fn acknowledging_a_superseded_publication_commits_its_prefix_debt() {
         let pending = PendingCoverage::new();
         let cp = backfill_checkpoint(b"page-a");
         let first = pending.register(
@@ -4095,18 +4131,73 @@ mod tests {
             ),
         );
 
-        let ClaimLookup::Apply(claim) = pending.claim_checkpoint(first, &cp) else {
+        // The successor is never acknowledged: only the predecessor's ack
+        // reaches the writer, which admits what the lookup hands it.
+        let ClaimLookup::Folded(reports) = pending.claim_checkpoint(first, &cp) else {
             panic!("a superseded batch the consumer received is still acknowledgeable");
         };
-        assert!(
-            claim.reports.is_empty(),
-            "its coverage rides the survivor now"
+        let mut ledger = crate::cursor::DebtLedger::default();
+        for report in &reports {
+            ledger.admit_folded_debt(report, 7);
+        }
+        let open: Vec<_> = ledger
+            .open_debt()
+            .map(|entry| entry.key.0.clone())
+            .collect();
+        assert_eq!(
+            open,
+            vec![b"first".to_vec()],
+            "the predecessor's own debt, and nothing of the successor's"
         );
 
         let ClaimLookup::Apply(claim) = pending.claim_checkpoint(second, &cp) else {
             panic!("the survivor keeps its own acknowledgement");
         };
         assert_eq!(claim.reports.len(), 2);
+    }
+
+    /// The same for a token that went through the codec: a same-attachment
+    /// receipt restored from its encoding carries its evidence in `replay`,
+    /// not in the claim, and must not reach the folded branch empty-handed.
+    #[test]
+    fn a_decoded_superseded_token_still_commits_its_prefix_debt() {
+        let pending = PendingCoverage::new();
+        let cp = backfill_checkpoint(b"page-a");
+        let first = pending.register(
+            cp.clone(),
+            CoverageClaim::new(
+                degraded("first"),
+                crate::cursor::WalkGeneration::for_test(1),
+            ),
+        );
+        let _second = pending.register(
+            cp.clone(),
+            CoverageClaim::new(
+                degraded("second"),
+                crate::cursor::WalkGeneration::for_test(2),
+            ),
+        );
+        let keys = crate::cursor::AckKeyring::single(crate::cursor::AckKey::new(0, [3; 32]));
+        let decoded =
+            crate::cursor::decode_ack_token(&crate::cursor::encode_ack_token(&first, &keys), &keys)
+                .expect("round trip");
+        assert!(
+            decoded.1.replay.is_some(),
+            "the codec path is the one under test"
+        );
+
+        let ClaimLookup::Folded(reports) = pending.claim_checkpoint(decoded, &cp) else {
+            panic!("a decoded token of this ledger must take the folded branch");
+        };
+        let mut ledger = crate::cursor::DebtLedger::default();
+        for report in &reports {
+            ledger.admit_folded_debt(report, 7);
+        }
+        let open: Vec<_> = ledger
+            .open_debt()
+            .map(|entry| entry.key.0.clone())
+            .collect();
+        assert_eq!(open, vec![b"first".to_vec()]);
     }
 
     /// Two producers registering for one stream concurrently must leave exactly

@@ -246,9 +246,9 @@ pub async fn drive_changes_stream(
         let checkpoint = checkpoint_for(&event).cloned();
         // A BACKFILL checkpoint on the live changes stream is refused, exactly as
         // the fusion path refuses one, and for the same structural reason: this
-        // driver registers the publication and then publishes it unstamped
-        // (`publish_acknowledgeable`, not `publish_backfill`), so the entry is
-        // never stamped with a delivery. An unsent stamp is
+        // driver is not a walk, so a backfill entry it registered would carry no
+        // walk's reading and could go unstamped (the standalone branch sends
+        // through `publish_acknowledgeable`, which never stamps). An unsent stamp is
         // deliberately never swept, so a `PublicationStream::Backfill` entry minted here is
         // charged against the account's backfill bound until an acknowledgement,
         // a lag or a reset frees it - a permanent slot of the bound spent per
@@ -374,6 +374,13 @@ pub async fn drive_changes_stream(
         // refusal would otherwise ask for: no `Terminated` goes out through a
         // gate whose receivers belong to another ledger.
         let mismatch = std::cell::Cell::new(false);
+        // Set when delivery was closed under the send (detach in flight). The
+        // closure then answers `None` like a refusal, so no cursor is installed
+        // for an event nobody was sent, and the drive ends with a quiet `Done`
+        // rather than the restart a refusal asks for: the account is going
+        // away and its feed is meant to end. An open gate with no numbered
+        // receiver is different and still installs, as before.
+        let closed = std::cell::Cell::new(false);
         let mut publish = || {
             let Some((coverage, fence)) = &gate else {
                 if let Some(lead) = &lead {
@@ -397,6 +404,10 @@ pub async fn drive_changes_stream(
                     &lineage,
                 ) {
                     FencedSend::Sent(_) => {}
+                    FencedSend::Closed => {
+                        closed.set(true);
+                        return None;
+                    }
                     FencedSend::Refused => return None,
                     FencedSend::LedgerMismatch => {
                         mismatch.set(true);
@@ -421,11 +432,14 @@ pub async fn drive_changes_stream(
                 &lineage,
             ) {
                 FencedSend::Sent(reached) => Some((reached, expected)),
-                refused @ (FencedSend::Refused | FencedSend::LedgerMismatch) => {
+                refused @ (FencedSend::Refused
+                | FencedSend::LedgerMismatch
+                | FencedSend::Closed) => {
                     if let (Some(control), Some(expected)) = (&control, expected) {
                         control.retire_publication(expected);
                     }
                     mismatch.set(refused == FencedSend::LedgerMismatch);
+                    closed.set(refused == FencedSend::Closed);
                     None
                 }
             }
@@ -457,6 +471,9 @@ pub async fn drive_changes_stream(
         let Some((reached, expected)) = published else {
             if mismatch.get() {
                 return Err(Error::DeliveryLedgerMismatch);
+            }
+            if closed.get() {
+                return Ok(ChangesEvent::Done);
             }
             // Refused by the fence or the lineage this drive started under.
             // A reset or deletion that moved the fence also retired this

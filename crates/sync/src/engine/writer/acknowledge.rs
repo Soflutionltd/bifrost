@@ -421,6 +421,13 @@ pub(super) async fn persist_ack_request(
         // path too when that row is byte-equal to this cursor, so a delayed
         // reattach abort cannot delete an acknowledged cursor; but nothing
         // was written NOW, so a row that differs is not this acknowledgement's.
+        ClaimLookup::Folded(reports) => {
+            let now = jiff::Timestamp::now().as_second();
+            for report in &reports {
+                ledger.accrue().admit_folded_debt(report, now);
+                candidate.admit_folded_debt(report, now);
+            }
+        }
         ClaimLookup::AlreadyPersisted => return Ok(AckPersistOutcome::AlreadyPersisted),
         // A receipt bound to this checkpoint of this account that another
         // attachment minted resolves `Unknown` only behind a reset or discard

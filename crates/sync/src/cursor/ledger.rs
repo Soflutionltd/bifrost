@@ -639,6 +639,10 @@ impl AccruingLedger<'_> {
     pub(crate) fn replay_ack_debt(&mut self, report: &DebtLedger, now: i64) {
         self.0.replay_ack_report(report, now, false);
     }
+
+    pub(crate) fn admit_folded_debt(&mut self, report: &DebtLedger, now: i64) {
+        self.0.admit_folded_debt(report, now);
+    }
 }
 
 /// Incidents, proof and policy are private candidates until their store operation succeeds.
@@ -1359,6 +1363,30 @@ impl DebtLedger {
             },
             now,
         );
+    }
+
+    /// Admit the debt of a folded publication's prefix: the predecessor whose
+    /// acknowledgement persists a position while its evidence rides in a
+    /// successor that may never be acknowledged. Entries only, never proof.
+    ///
+    /// Narrower than rediscovery on purpose. The successor's own
+    /// acknowledgement, when it comes, ingests the same reports through the
+    /// ordinary path; this admission exists only so the committed position
+    /// does not cross unrecorded debt. So it inserts an obligation the ledger
+    /// does not hold, and reopens a discharged one only on strictly newer
+    /// evidence. An OPEN entry is left alone: it is already owed, and
+    /// replacing its target with this older receipt's would break the binding
+    /// between that target and a repair result already computed against it.
+    pub(crate) fn admit_folded_debt(&mut self, report: &Self, now: i64) {
+        for restored in report.entries.values() {
+            match self.entries.get(&restored.key) {
+                Some(existing)
+                    if existing.is_open() || existing.generation >= restored.generation => {}
+                _ => self.upsert_evidence(restored.clone(), now),
+            }
+        }
+        self.compact_if_large();
+        self.settle_lineages();
     }
 
     // Ordinary reports and decoded acknowledgement reports share rediscovery's
@@ -2092,6 +2120,62 @@ mod tests {
             ),
             snapshot: SnapshotIdentity::unstable(),
         }
+    }
+
+    /// A folded predecessor's acknowledgement admits only what the ledger does
+    /// not already owe: an absent key is inserted, an open entry keeps the
+    /// domain and target a repair may already be bound to, and a discharged
+    /// one reopens only on strictly newer evidence.
+    #[test]
+    fn folded_debt_admission_never_rebinds_an_open_entry() {
+        let a = ObligationKey(b"a".to_vec());
+        let b = ObligationKey(b"b".to_vec());
+        let folded = |generation: u64| {
+            let mut report = DebtLedger::new();
+            report.ingest_debt_only(
+                &InventoryCoverageReport::degraded(
+                    time_domain(0, 10),
+                    vec![object("a"), object("b")],
+                ),
+                crate::cursor::WalkGeneration::for_test(generation),
+                0,
+            );
+            report
+        };
+        let mut ledger = DebtLedger::new();
+        ledger.ingest(
+            &InventoryCoverageReport::degraded(time_domain(30, 90), vec![object("a")]),
+            crate::cursor::WalkGeneration::for_test(2),
+            100,
+        );
+
+        ledger.admit_folded_debt(&folded(1), 200);
+        let entry = ledger.entry(&a).expect("still owed");
+        assert!(entry.is_open());
+        assert_eq!(
+            entry.domain,
+            time_domain(30, 90),
+            "the open entry is not rebound"
+        );
+        assert!(ledger.entry(&b).expect("absent debt admitted").is_open());
+
+        assert!(ledger.discharge_repaired(
+            &a,
+            crate::cursor::WalkGeneration::for_test(2),
+            DischargeEvidence::ProvedIrrelevant {
+                detail: "repaired".into(),
+            },
+        ));
+        ledger.admit_folded_debt(&folded(1), 300);
+        assert!(
+            !ledger.entry(&a).expect("retained").is_open(),
+            "older evidence does not reopen a discharge"
+        );
+        ledger.admit_folded_debt(&folded(3), 400);
+        assert!(
+            ledger.entry(&a).expect("retained").is_open(),
+            "newer evidence is a fresh gap"
+        );
     }
 
     #[test]
