@@ -605,9 +605,10 @@ pub struct BarrierIncident {
     pub failure_label: String,
     pub evidence: ErrorDigest,
     pub policy: BarrierPolicy,
-    /// The last checkpoint proved to precede the whole barrier region, if the
-    /// walk accepted one. Where a later walk resumes from. An account schema
-    /// clear drops it, since it names a row the clear deleted.
+    /// The last checkpoint the walk accepted before the barrier, if any.
+    /// This observed position may precede consumer acknowledgement. Later
+    /// walks resume from durable checkpoint rows. An account schema clear
+    /// drops the observation even if it never had a durable row.
     pub resume_from: Option<bifrost_types::Checkpoint>,
 }
 

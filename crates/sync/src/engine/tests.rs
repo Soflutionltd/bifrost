@@ -3398,16 +3398,10 @@ fn folder_type_scope_rejects_other_mailbox_membership() {
     assert!(!scope.covers(&membership));
 }
 
-/// `disable_scope` quarantines a single shared-folder scope by
-/// deleting its cursor and dropping its membership index edges. The
-/// poll loop self-drains on the next iteration once
-/// `cursors.snapshot(scope)` returns `None`. This pins the registry
-/// mechanism the quarantine relies on: a shared `Folder` scope tagged
-/// with its owning `Owner` membership is fully removed by
-/// `CursorRegistry::delete` (cursor + membership), and an untargeted
-/// sibling scope is untouched.
+/// Registry deletion removes the shared folder's cursor and owner membership
+/// edge while preserving the sibling's cursor and folder membership edge.
 #[test]
-fn disable_scope_deletes_cursor_and_drops_membership() {
+fn registry_delete_removes_cursor_and_membership_for_one_scope() {
     use crate::cursor::CursorRegistry;
     use bifrost_types::{ChangeCursor, OpaqueChangeState, PrincipalId, ProtocolKind};
 
@@ -3436,8 +3430,6 @@ fn disable_scope_deletes_cursor_and_drops_membership() {
         sibling.clone(),
     );
 
-    // The mechanism inside `disable_scope`: a single registry delete
-    // drops both the cursor and the membership edges for the scope.
     cursors.delete(&shared);
 
     assert!(cursors.snapshot(&shared).is_none());
