@@ -102,6 +102,100 @@ async fn an_answered_uid_without_bodystructure_fails_rather_than_reads_as_no_att
     ));
 }
 
+/// Scripts universe `1 2`, both plain, then one criteria SEARCH answered
+/// with an unrequested `PARTIAL` that may carry the match for UID 1.
+async fn run_with_flagged_leaf(tree: FilterNode) -> Result<BTreeSet<u32>, crate::Error> {
+    let (conn, mut server) = selected().await;
+    let script = tokio::spawn(async move {
+        let line = read_line(&mut server).await;
+        let tag = tag_of(&line).to_owned();
+        respond(&mut server, &format!("* SEARCH 1 2\r\n{tag} OK done\r\n")).await;
+        let line = read_line(&mut server).await;
+        assert!(line.contains("UID FETCH"), "{line}");
+        let tag = tag_of(&line).to_owned();
+        respond(
+            &mut server,
+            &format!(
+                "* 1 FETCH (UID 1 BODYSTRUCTURE {PLAIN})\r\n\
+                 * 2 FETCH (UID 2 BODYSTRUCTURE {PLAIN})\r\n\
+                 {tag} OK done\r\n"
+            ),
+        )
+        .await;
+        let line = read_line(&mut server).await;
+        assert!(line.contains("UID SEARCH FROM \"a\""), "{line}");
+        let tag = tag_of(&line).to_owned();
+        respond(
+            &mut server,
+            &format!("* ESEARCH (TAG \"{tag}\") UID ALL 2 PARTIAL (1:1 1)\r\n{tag} OK done\r\n"),
+        )
+        .await;
+        server
+    });
+    let result = matching_uids(
+        &conn,
+        Surface::Messages,
+        &tree,
+        &SearchCriteria::new().all(),
+        T,
+    )
+    .await;
+    let _server = script.await.unwrap();
+    result
+}
+
+fn from_a() -> FilterNode {
+    FilterNode::Server(SearchCriteria::new().from("a").unwrap())
+}
+
+fn no_attachment() -> FilterNode {
+    FilterNode::Not(Box::new(FilterNode::Has(AttachmentFilter::Any)))
+}
+
+#[tokio::test]
+async fn a_negated_leaf_refuses_an_answer_that_may_omit_matches() {
+    // NOT (From a AND has attachment): UID 1's From match rides only in the
+    // unmodelled PARTIAL, so the complement would show it as a hit.
+    let tree = FilterNode::Not(Box::new(FilterNode::And(vec![
+        from_a(),
+        FilterNode::Has(AttachmentFilter::Any),
+    ])));
+    let error = run_with_flagged_leaf(tree)
+        .await
+        .expect_err("a complement over an incomplete answer is not a result");
+    assert!(matches!(
+        error,
+        crate::Error::Provider(crate::error::ProviderFailure::Missing(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_positive_leaf_reads_an_answer_that_may_omit_matches_best_effort() {
+    let tree = FilterNode::And(vec![from_a(), no_attachment()]);
+    let result = run_with_flagged_leaf(tree).await.unwrap();
+    assert_eq!(result.into_iter().collect::<Vec<_>>(), [2]);
+}
+
+#[tokio::test]
+async fn a_leaf_negated_anywhere_is_read_strictly_for_every_occurrence() {
+    // The same leaf appears positively and negated; one command serves both,
+    // and the negated occurrence decides how it is read.
+    let tree = FilterNode::Or(vec![
+        FilterNode::And(vec![from_a(), no_attachment()]),
+        FilterNode::Not(Box::new(FilterNode::Or(vec![
+            from_a(),
+            FilterNode::Has(AttachmentFilter::Any),
+        ]))),
+    ]);
+    let error = run_with_flagged_leaf(tree)
+        .await
+        .expect_err("the negated occurrence must not read best-effort");
+    assert!(matches!(
+        error,
+        crate::Error::Provider(crate::error::ProviderFailure::Missing(_))
+    ));
+}
+
 #[tokio::test]
 async fn server_subtrees_are_searched_once_and_composed_with_has() {
     let (conn, mut server) = selected().await;

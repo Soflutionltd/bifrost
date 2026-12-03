@@ -827,8 +827,9 @@ impl<I> SearchResult<I> {
     /// The matches for a user query or criteria search, whose results drive
     /// no removal, baseline or expunge. Unmodelled result options are
     /// ignored, as RFC 4466 extension data is meant to be; an omission here
-    /// costs a missing result, or a spurious one where the attachment
-    /// search complements a set (`NOT`).
+    /// costs a missing result. A reader that complements the set (the
+    /// attachment search under `NOT`) would turn an omission into a spurious
+    /// hit, so it reads through `into_membership` instead.
     pub(crate) fn into_best_effort_ids(self) -> Vec<u32> {
         self.ids
     }

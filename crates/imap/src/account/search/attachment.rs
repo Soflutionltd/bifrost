@@ -10,7 +10,10 @@
 //!    filter (every `Has` and every negated attachment subtree widened to
 //!    `ALL`) conjoined with the provider query.
 //! 2. Every attachment-free subtree is one SEARCH of its own, intersected
-//!    with `U`. Identical subtrees share one command.
+//!    with `U`. Identical subtrees share one command. A subtree under an odd
+//!    number of `Not`s refuses an answer whose ESEARCH result options may
+//!    have omitted matches (see `Read`); every other SEARCH, the universe
+//!    included, reads such an answer best-effort.
 //! 3. `Has` leaves are evaluated from a `UID FETCH (UID BODYSTRUCTURE)` over
 //!    `U`, in bounded chunks, aggregated per requested UID across the whole
 //!    command (an unsolicited FLAGS update for the same UID can arrive before
@@ -63,7 +66,7 @@ pub(super) async fn matching_uids(
 
     let mut values = Vec::new();
     let mut criteria = Vec::new();
-    collect_leaves(tree, &mut values, &mut criteria);
+    collect_leaves(tree, false, &mut values, &mut criteria);
 
     let mut has_sets: HashMap<AttachmentFilter, BTreeSet<u32>> = HashMap::new();
     if !values.is_empty() && !universe_uids.is_empty() {
@@ -80,11 +83,22 @@ pub(super) async fn matching_uids(
     }
 
     let mut server_sets: HashMap<String, BTreeSet<u32>> = HashMap::new();
-    for leaf in criteria {
+    // One command per distinct leaf, read strictly when any occurrence of it
+    // is negated: strictness is combined before the command is issued.
+    let mut strict: HashMap<&str, bool> = HashMap::new();
+    for (leaf, negated) in &criteria {
+        *strict.entry(leaf.as_str()).or_default() |= *negated;
+    }
+    for (leaf, _) in &criteria {
         if server_sets.contains_key(leaf.as_str()) {
             continue;
         }
-        let uids = criteria_uids(conn, surface, &leaf, timeout).await?;
+        let read = if strict[leaf.as_str()] {
+            Read::Membership
+        } else {
+            Read::BestEffort
+        };
+        let uids = criteria_uids_as(conn, surface, leaf, read, timeout).await?;
         server_sets.insert(leaf.as_str().to_owned(), uids);
     }
 
@@ -124,13 +138,17 @@ pub(super) fn evaluate(
     }
 }
 
+/// Collects the `Has` values and the `Server` leaves, each leaf with whether
+/// it sits under an odd number of local `Not`s. A `NOT` inside a `Server`
+/// leaf's own criteria was evaluated by the server and does not count.
 fn collect_leaves(
     node: &FilterNode,
+    negated: bool,
     values: &mut Vec<AttachmentFilter>,
-    criteria: &mut Vec<SearchCriteria>,
+    criteria: &mut Vec<(SearchCriteria, bool)>,
 ) {
     match node {
-        FilterNode::Server(leaf) => criteria.push(leaf.clone()),
+        FilterNode::Server(leaf) => criteria.push((leaf.clone(), negated)),
         FilterNode::Has(value) => {
             if !values.contains(value) {
                 values.push(value.clone());
@@ -138,11 +156,27 @@ fn collect_leaves(
         }
         FilterNode::And(nodes) | FilterNode::Or(nodes) => {
             for node in nodes {
-                collect_leaves(node, values, criteria);
+                collect_leaves(node, negated, values, criteria);
             }
         }
-        FilterNode::Not(inner) => collect_leaves(inner, values, criteria),
+        FilterNode::Not(inner) => collect_leaves(inner, !negated, values, criteria),
     }
+}
+
+/// How a criteria SEARCH's answer is read.
+///
+/// An answer carrying an ESEARCH result option the client does not model
+/// may omit matches. `And`, `Or` and the universe restriction are monotone,
+/// so at even negation parity an omission can only hide a hit, which is the
+/// cost every user search already accepts. Under an odd number of `Not`s the
+/// complement turns the omitted match into a hit: a message the user's
+/// filter excludes would be shown. An enterprise user would rather see the
+/// search fail than be shown mail the filter rules out, so a negated leaf is
+/// read as membership and refuses such an answer.
+#[derive(Debug, Clone, Copy)]
+enum Read {
+    BestEffort,
+    Membership,
 }
 
 async fn criteria_uids(
@@ -151,14 +185,27 @@ async fn criteria_uids(
     criteria: &SearchCriteria,
     timeout: std::time::Duration,
 ) -> Result<BTreeSet<u32>, crate::Error> {
+    criteria_uids_as(conn, surface, criteria, Read::BestEffort, timeout).await
+}
+
+async fn criteria_uids_as(
+    conn: &ImapConnection,
+    surface: Surface,
+    criteria: &SearchCriteria,
+    read: Read,
+    timeout: std::time::Duration,
+) -> Result<BTreeSet<u32>, crate::Error> {
     match surface {
-        Surface::Messages => Ok(conn
-            .uid_search(criteria.clone(), timeout)
-            .await?
-            .into_best_effort_ids()
-            .into_iter()
-            .filter(|uid| *uid != 0)
-            .collect()),
+        Surface::Messages => {
+            let result = conn.uid_search(criteria.clone(), timeout).await?;
+            let ids = match read {
+                Read::BestEffort => result.into_best_effort_ids(),
+                Read::Membership => result.into_membership()?,
+            };
+            Ok(ids.into_iter().filter(|uid| *uid != 0).collect())
+        }
+        // UID THREAD has no ESEARCH result options, so there is nothing a
+        // strict read could refuse.
         Surface::Threads => {
             let roots = conn
                 .uid_thread("REFERENCES", "UTF-8", criteria.clone(), timeout)
