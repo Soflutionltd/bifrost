@@ -311,7 +311,7 @@ fn checkpoint_free_inventory_checks_the_fence_at_the_send() {
             &id
         });
         let result = publisher
-            .publish_inventory(&scope, &batch, ids, [], None, generation, fence)
+            .publish_inventory(&scope, &batch, ids, [], None, generation, fence, None)
             .expect("valid inventory projection");
         assert!(matches!(result, InventoryPublication::Refused(_)));
         assert!(matches!(
@@ -329,6 +329,7 @@ fn checkpoint_free_inventory_checks_the_fence_at_the_send() {
                 None,
                 generation,
                 h.coverage.scope_fence(&scope),
+                None,
             )
             .expect("replacement inventory projection");
         assert!(matches!(result, InventoryPublication::Published));
@@ -987,7 +988,12 @@ fn registered_pages_and_markers_are_not_sent_after_invalidation() {
                     .expect("marker registered")
             } else {
                 h.control
-                    .publish_checkpoint_if_fence(checkpoint.clone(), claim, fence)
+                    .publish_checkpoint_if_fence(
+                        checkpoint.clone(),
+                        claim,
+                        fence,
+                        &crate::cursor::coverage::LineageClaim::Announcing(None),
+                    )
                     .expect("page registered")
             };
             // Stage the exact gap between registration and the guarded send.
@@ -1004,8 +1010,13 @@ fn registered_pages_and_markers_are_not_sent_after_invalidation() {
                 publication: Some(id),
             };
             assert_eq!(
-                h.delivery
-                    .publish_inventory_if_fence(event, &h.coverage, &scope, fence),
+                h.delivery.publish_inventory_if_fence(
+                    event,
+                    &h.coverage,
+                    &scope,
+                    fence,
+                    &crate::cursor::coverage::LineageClaim::Announcing(None),
+                ),
                 None
             );
             assert!(matches!(
@@ -1031,11 +1042,21 @@ fn a_superseded_change_inventory_page_is_still_sent() {
     };
     let inventory = h
         .control
-        .publish_checkpoint_if_fence(checkpoint.clone(), claim(), fence)
+        .publish_checkpoint_if_fence(
+            checkpoint.clone(),
+            claim(),
+            fence,
+            &crate::cursor::coverage::LineageClaim::Announcing(None),
+        )
         .expect("inventory registered");
     let live = h
         .control
-        .publish_checkpoint_if_fence(account_change_checkpoint(b"live"), claim(), fence)
+        .publish_checkpoint_if_fence(
+            account_change_checkpoint(b"live"),
+            claim(),
+            fence,
+            &crate::cursor::coverage::LineageClaim::Announcing(None),
+        )
         .expect("live publication supersedes inventory");
     assert_ne!(inventory, live);
     assert_eq!(h.coverage.pending_checkpoints(), 1);
@@ -1053,8 +1074,13 @@ fn a_superseded_change_inventory_page_is_still_sent() {
         publication: Some(inventory.clone()),
     };
     assert_eq!(
-        h.delivery
-            .publish_inventory_if_fence(event, &h.coverage, &scope, fence),
+        h.delivery.publish_inventory_if_fence(
+            event,
+            &h.coverage,
+            &scope,
+            fence,
+            &crate::cursor::coverage::LineageClaim::Announcing(None),
+        ),
         Some(true)
     );
     let received = receiver

@@ -370,12 +370,51 @@ impl WriterHandle {
         &self,
         attempt: crate::engine::ReattachAttempt,
         cursor: ChangeCursor,
+        lineage: Option<crate::cursor::LineageId>,
     ) -> Result<(), Error> {
         let (done, recv) = oneshot::channel();
         self.tx
             .send(WriterRequest::ReattachInsert {
                 attempt,
                 cursor,
+                lineage,
+                done,
+            })
+            .await
+            .map_err(|_| Error::ShuttingDown)?;
+        recv.await.map_err(|_| Error::ShuttingDown)?
+    }
+
+    /// The scope's durable lineage, read through the writer and mirrored.
+    pub(crate) async fn load_lineage(
+        &self,
+        scope: CursorScope,
+    ) -> Result<Option<crate::cursor::ScopeLineage>, Error> {
+        let (done, recv) = oneshot::channel();
+        self.tx
+            .send(WriterRequest::LoadLineage { scope, done })
+            .await
+            .map_err(|_| Error::ShuttingDown)?;
+        recv.await.map_err(|_| Error::ShuttingDown)?
+    }
+
+    /// Begin a new lineage of `scope` at `generation`, owned by a walk whose
+    /// fence is `expected_fence`. Answers the lineage and the fence the walk
+    /// continues under.
+    pub(crate) async fn begin_lineage(
+        &self,
+        scope: CursorScope,
+        generation: bifrost_types::IdentityGeneration,
+        delete_change_cursor: bool,
+        expected_fence: crate::cursor::ScopeFence,
+    ) -> Result<(crate::cursor::ScopeLineage, crate::cursor::ScopeFence), super::BeginFailure> {
+        let (done, recv) = oneshot::channel();
+        self.tx
+            .send(WriterRequest::BeginLineage {
+                scope,
+                generation,
+                delete_change_cursor,
+                expected_fence,
                 done,
             })
             .await

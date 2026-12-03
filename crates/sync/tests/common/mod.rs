@@ -538,6 +538,9 @@ pub struct StubAccount {
     /// `establish_failures`. Lets a test act between an establishment attempt
     /// and its retry.
     pub establish_failed: Arc<tokio::sync::Notify>,
+    /// Answers `cursor_identity`. Default `None`: a provider without identity
+    /// generations.
+    pub cursor_identity: Option<fn(&ChangeCursor) -> Option<bifrost_types::IdentityGeneration>>,
 }
 
 /// Observes the LIFETIME of a stalled provider stream, not just its effects.
@@ -714,6 +717,7 @@ impl StubAccount {
             capabilities_panic: std::sync::atomic::AtomicBool::new(false),
             establish_failures: std::sync::atomic::AtomicUsize::new(0),
             establish_failed: Arc::new(tokio::sync::Notify::new()),
+            cursor_identity: None,
         }
     }
 
@@ -898,6 +902,10 @@ impl Account for StubAccount {
     fn is_inventory_cursor(&self, _: &ChangeCursor) -> bool {
         self.resume_inventory_classifier
             .unwrap_or(self.resume_inventory)
+    }
+
+    fn cursor_identity(&self, cursor: &ChangeCursor) -> Option<bifrost_types::IdentityGeneration> {
+        self.cursor_identity.and_then(|classify| classify(cursor))
     }
 
     fn inventory_resume_stream(

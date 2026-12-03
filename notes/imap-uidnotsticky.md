@@ -1,9 +1,9 @@
 # IMAP UIDNOTSTICKY folders: design chain
 
-Status: links 0 and 1 built, plus the admission guard (below); the access
-model is settled (retained selection) but unbuilt. Link 2a's retirement
-contract is ruled (below, "Link 2a ruling"); its evidence half (2a-i) is
-built, and its engine emission half (2a-ii) is next.
+Status: links 0, 1 and 2a (both halves) built, plus the admission guard
+(below); the engine now emits `MembershipGeneration` under a durable scope
+lineage ("Durable lineage ruling"). The access model is settled (retained
+selection) but unbuilt: links 2b, 2c and 3 remain.
 Owner of the item: BUG-048 in
 `notes/bugs.md`.
 
@@ -101,7 +101,8 @@ collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
    The generation is opaque to the engine, so this does not depend on 2b and
    lands first. Ruled 2026-12-03 (see "Link 2a ruling"): a consumer-applied
    predicate announced by the establishment authority, no new trigger
-   directive. Split into 2a-i (built) and 2a-ii (next link).
+   directive. Split into 2a-i (built) and 2a-ii (built 2026-12-03 under the
+   durable lineage ruling; see "Link 2a-ii as built").
 2b. **Retained-selection owner (settled shape, unbuilt).** Behind the
    `Account`: a budgeted set of held selections (SELECT read-write where
    granted), each owning a non-reused client generation carried in the ids and
@@ -129,7 +130,11 @@ collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
      behind the `Account` interface, not inside one stream.
    - Generation retirement: use the contract from 2a for selection expiry;
      validate that every retained-selection producer uses the fence for its
-     own generation, including backfill.
+     own generation, including backfill. Until this link lands, a folder
+     that renumbers per selection begins a new scope lineage on every poll's
+     restart: the consumer's copy is swept and re-delivered, and the purged
+     backfill rows re-walk, each poll interval. A retained selection's
+     client generation must stay stable across polls, or that churn stays.
    - Mutation campaigns: stale-generation failures become `BlockedByEngine`
      and a scope restart does not translate campaign ids; read-back and retry
      need the same treatment as first dispatch.
@@ -213,7 +218,9 @@ fusion both establish a cursorless scope under one scope fence today). So:
   assertions in `scripted/inventory.rs`, and
   `an_identity_stamp_publishes_no_membership_generation` (engine boundary).
   All three ablated and bite.
-- **2a-ii (next link, must land whole).**
+- **2a-ii (built; the plan as written before the durable lineage ruling,
+  kept for the reasoning; "Link 2a-ii as built" records where the build
+  differs).**
   A. Per-scope establishment owner, shared by live and staged registries,
      taken before the provider inventory or resume stream opens and held
      through the last send and the cursor install, by run_establish (every
@@ -269,6 +276,235 @@ prior-attachment receipt rewinding the durable cursor is independent of
 generations (filed in `notes/todo.md`); it cannot regress the consumer
 predicate because a G-lineage drive against an H server fails validation
 before publishing.
+
+### Durable lineage ruling (2026-12-03)
+
+Sparred to consensus with codex (session
+01a23a26-930d-7002-869a-00b00c340a94, four exchanges plus a drift check).
+Answers the handback below.
+
+**Ruling: persist establishment authority before the first destructive send,
+as a lineage, and bind every durable write to it.**
+
+- D1 Store. Per scope a `ScopeLineage { id, generation }`, where `id` is 128
+  random bits minted per generation change (probabilistic non-reuse; never a
+  counter, so an account clear cannot make an old id reappear). One new atomic
+  store operation begins a lineage: write the lineage and the ledger, delete
+  every backfill row of the scope, optionally delete the change cursor. A
+  read returns it; `clear_account_checkpoints` clears it. Providers whose
+  `cursor_identity` is `None` never get one.
+- D2 The writer owns the lineage and mirrors it into the coverage ledger in
+  three states (unknown, loaded-absent, present). Beginning validates the
+  owner's expected fence, retires the scope's publications, raises the fence
+  and marks the mirror unknown in one coverage critical section; after the
+  store write it reconfirms currency before publishing the new lineage and
+  hands the owner the fence it minted. A failed begin leaves the mirror
+  unknown and persists the debt it retired. The account clear marks every
+  mirror entry unknown. Unknown authorizes no send, no ack and no bootstrap.
+- D3 Receipts carry the lineage id they were minted under (ack token wire
+  version 4). The writer refuses a checkpoint whose receipt lineage differs
+  from the scope's, before claim lookup or proof ingestion, live or replayed;
+  a lineage-less receipt for a scope that has a lineage is refused (one-time
+  reprocessing after upgrade). Direct cursor writes (established, reattach
+  insert) and backfill permits carry it too.
+- D4 Fusion's first stamp decides: a generation other than the lineage's (or
+  no lineage) begins a new lineage, deleting the cursor; an equal one is
+  same-identity repair and keeps every row. A resumed stream whose first stamp
+  differs from its input cursor's identity is dropped without publishing and
+  the walk restarts fresh. A fresh `Ready` cursor carrying an identity is an
+  `AccountContract` failure (a head cursor cannot reconstruct the baseline the
+  consumer may lack); a stored `Ready` cursor is accepted when its identity
+  equals the lineage.
+- D5 Bootstrap: a stored cursor with an identity and no lineage begins one
+  at the cursor's generation without deleting the cursor, which purges legacy
+  backfill rows (one history replay per such folder). The old engine never
+  announced, so the cursor is continuous with the consumer's rows. A stored
+  cursor disagreeing with its lineage is condemned (restart).
+- D6 Live and backfill publications capture the lineage id and fence with
+  their input position and are registered only when both still hold; a live
+  refusal raises `RestartScope`, a backfill refusal waits for
+  re-establishment.
+
+Counterexamples that shaped it: G->H->G (a record holding only the last
+generation adopts a swept G cursor; a lineage id per begin does not); a
+prior-attachment G receipt replayed after the purge (refused by lineage id
+rather than by removing cross-attachment replay, which is a capability); a
+resumed G inventory cursor whose resume selects H (skips H's prefix).
+
+Agreed out of scope: a same-lineage replay restoring a position a reset meant
+to discard (the filed prior-attachment-replay item; no sweep follows from
+it); the repair acknowledgement lane (IMAP obligations are keyed by the full
+id, UIDVALIDITY included, and `discharge_repaired` rejects proof older than a
+reopened entry).
+
+### Link 2a-ii as built (2026-12-03)
+
+Built under the durable lineage ruling above; the contract is in
+`reference/sync.md` ("Identity generations", "Checkpoint store"). Where the
+build differs from parts A-E as planned, and why:
+
+- A (owner): `PendingCoverage::establishment_owner`, a per-scope async mutex
+  shared by the live and staged registries (they share the ledger). Taken in
+  `run_establish` (restart, establish-if-absent, reattach) before the store
+  read and any admission, and in the deferred-attach worker before admission;
+  released at loop end before `EstablishIfAbsent` or recovery dispatch. The
+  deferred worker skips a scope another establishment installed while it
+  waited. Attach's `establish_one` takes no owner: nothing publishes yet.
+- B (register): the writer's lineage map mirrored into the coverage ledger
+  (`LineageGate`), admitted in `register_stream_in` and `with_scope_fence`.
+  The planned active-owner bit is subsumed: a begin marks the gate unknown,
+  and a live drive cannot run on the cursorless scope an establishment owns;
+  any drive that outlives a begin or reset is refused by its captured fence.
+- C (emission): as planned, with live drives fenced (they captured no fence
+  before) and the announcement on a checkpoint-bearing `Done` carried by an
+  announcement-only page just before it. Fusion's own announcement-only page
+  precedes its terminal checkpoint, so an empty folder announces.
+- D (refusal wakeups): simplified. A refused live drive asks for
+  `RestartScope` (quiet when its drive generation is gone). A refused
+  backfill page fails the partition onto the rescan ramp; the begin's new
+  incarnation replans. A staged reattach cursor carries its lineage into
+  `ReattachInsert` and is refused if another establishment began a newer
+  one, which aborts that reattach attempt for retry. An owner that announced
+  and failed before installing leaves durable state (new lineage, no cursor)
+  that the next establishment walks; within the attachment the existing
+  retry budget applies.
+- E (completion rows): no generation tag on rows. A begin deletes every
+  backfill row atomically with the lineage write, so every surviving row
+  belongs to the current lineage; legacy rows are purged by the upgrade
+  bootstrap (one history replay per folder that had a stored cursor).
+
+A cold review (codex session 01a23a46-6d2b-7422-9a65-fd49d9aa1b0c) found
+five P1 and three P2 issues in the first build. Fixed: an account clear marked
+non-announcing scopes unknown and stalled them (now the mirror is dropped); a
+begin's fence move made the owner's own retry read as superseded and stranded
+the scope (now the minted fence is handed back, failed store write included);
+a reattach skipped a scope the deferred worker installed and cutover dropped
+it (now the live cursor is staged); a standalone drive announced without
+authority (now only a drive with a control announces); an empty backfill
+completion of another generation could conclude the walk; a fusion page
+checkpoint of another generation could become durable. Filed in
+`notes/todo.md`: reattach persisting a staged cursor before the consumer
+commits its walk (predates lineages) and a control snapshot naming rows a
+begin deleted. Accepted with an inline comment: a staged cursor retired by a
+begin after its insert still cuts over and heals through the gate's restart.
+
+A second cold review (codex session 01a23a51-6988-75a1-9fec-403fbf2955fe)
+found four P1 and two P2 issues, all fixed: the reattach read the staged
+cursor's lineage after releasing the owner (now `run_establish` returns it,
+read under the owner); a deferred walk's engine error dropped the scope (now
+it restarts through scoped recovery); a wedged deferred walk held the owner
+that recovery paths wait for under the reopen lock (now the deferred worker
+holds it preemptibly and every `run_establish` preempts it); a provider batch
+could carry its own retirement past the gate (now a contract violation); a
+failed begin kept completion evidence for rows it may have purged; folder-less
+scopes gained a lineage read on every first acknowledgement. Its P3 - making
+`PagePublisher::publish_page` crate-private removed a public door - was
+reverted: it stays public and announces nothing. Not pinned by a hermetic
+test: the round-1 reattach staging of a scope another establishment
+installed, the round-2 owner-held lineage read, the deferred worker's restart
+dispatch, the failed begin's evidence drop and the folder-only ack read; each
+is a short, reviewed branch.
+
+A third cold review (codex session 01a23a5a-3345-7fd0-b3d5-fd3bd2eec2b6)
+found four P1 and two P2 issues. Fixed: a reattach released each scope's owner
+before its cutover, so a deferred walk could begin a lineage under a staged
+cursor (now the reattach holds every owner it took until the attempt ends,
+which closes the G->H->G staged-cursor case too); a preemptible acquirer
+could take the owner after a preemptor sampled the holder slot, and the
+deferred worker held the owner through admission and a throttle sleep (now a
+pending-preemption count cancels late holders, admission races preemption,
+and the owner is released before sleeping); the public page door forwarded a
+caller-built retirement (now refused). Documented rather than fixed: a
+receiver joining between the announcement page and the terminal checkpoint
+(the pre-existing prefix gap across receiver replacement; the repeated live
+announcement closes it). Filed: a fusion page checkpoint naming another scope
+(predates lineages).
+
+A fourth cold review (codex session 01a23a63-b3d1-7233-b297-cb8fa1b7e31a)
+found two P1 and three P2 issues. Fixed: a scope discovered twice made a
+reattach wait on an owner it already held (now each scope is established
+once); a resumed walk began a lineage over a present lineage of another
+generation (now it restarts the scope; only a pre-lineage resume may begin);
+a condemned cursor's reset moved the fence without handing it to the retry;
+`publish_unacked` forwarded a caller-built retirement. Accepted: a pre-v4
+receipt replayed between a legacy cursor's read and its bootstrap can leave
+another cursor paired with the bootstrapped lineage; the next attach condemns
+that pairing and walks the scope fresh. Filed with its fusion twin: a live
+batch whose checkpoint names another scope.
+
+A fifth cold review (codex session 01a23a69-fe71-75c1-8b30-267115bc8fa6)
+found three P1 and three P2 issues. Fixed: a condemned stored resume position
+failed every reattach attempt until the account paused (now `run_establish`
+deletes the row it resumed when the walk asks for a restart); a reattach
+superseded by a deferred begin skipped a scope nothing else would establish
+(now it retries once under the moved fence); a drive handed a retained cursor
+could mint a current-lineage receipt for a retired position (now only a drive
+with a registry generation announces); a condemned reset's fence was lost when
+the reset itself failed; `publish_acknowledgeable` and `publish_backfill`
+forwarded a caller-built retirement. Filed: concurrent standalone fusions of
+one scope (predates lineages).
+
+A sixth cold review (codex session 01a23a70-dfe9-7ec3-b290-24ceb9829ad2)
+found two P1 and three P2 issues. Fixed: a public caller pairing a current
+drive generation with a kept cursor could mint a current-lineage receipt (now
+the drive checks its input is the registry's cursor); a folder `Ready` cursor
+naming no generation bypassed a present lineage (now condemned). Accepted with
+reasons in `reference/sync.md`: an aborted reattach leaving its retirement in
+force (server truth, scope back where it was), a deferred cursor laid over a
+newer staged one (refused at first publication, restarts), a pre-v4 receipt
+replayed after an account clear (provider generation check restarts the
+scope). The findings by this round were public-API misuse and self-healing
+interleavings rather than defects of the engine's own paths.
+
+A seventh cold review (codex session 01a23a77-ce5c-70c3-962b-e3169d6fe1ec)
+found three P1 and one P2, and the review loop stopped there. All three P1
+are low-level public doors through which a caller hands the engine a position
+from outside its lineage bookkeeping (a kept resume cursor into standalone
+fusion, a control-less drive over a gated delivery, the direct-store backfill
+writer); none is reachable from the engine's own paths, and guarding versus
+narrowing them is a public-surface ruling outside this link (narrowing removes
+capability). The P2 (reattach inserting after a deletion fence) predates
+lineages. All four are filed in `notes/todo.md` with their evidence. Also
+noted, not filed: a folder `Ready` cursor naming no generation now costs one
+lineage read, which a failing store turns into an establishment failure.
+
+Tests (hermetic, each ablated and biting): the `multiplexer::fusion`
+`lineage_tests` module (empty renumbered folder; same-identity repair;
+G->H->G replay and staged insert; resume mismatch; live drive announcement
+and refusal after a begin; writer mirror), `ready_lineage_tests` in
+`engine/establish.rs` (fresh-Ready contract, upgrade bootstrap, condemnation),
+`an_establishment_waits_for_the_scope_owner_before_it_reads_or_walks`, and
+`a_lineage_begin_purges_the_scope_rows_and_nothing_else`.
+
+The handback that asked for the ruling, kept for its evidence:
+
+- An authoritative checkpoint-free H page can commit the consumer's H
+  predicate while the engine's durable cursor still names G. Process exit
+  loses the coverage register. On attach a stored change cursor takes the
+  `Establishment::Ready` path and can drive changes without going through
+  fusion. To the new register this looks the same as a clean attachment at
+  G. Treating the empty register as proof that no generation was published
+  lets a provider that can produce progress under G reannounce G and sweep
+  H. IMAP's UIDVALIDITY check normally catches this while the server is at
+  H. The shared `cursor_identity` contract only classifies cursor bytes, and
+  comparing equal input and output identities says nothing about the last
+  consumer commit. Refusing all stored-cursor bootstrap needs a path that
+  actually re-establishes authority, since a normal attach would otherwise
+  keep driving its stored cursor.
+- Existing completion rows have the same evidence gap. The sentinel in
+  `backfill::marker` stores scope and progress with no generation.
+  `CheckpointStore::get_backfill` selects one winner, completion outranks
+  partial rows, and compaction can already have removed all the partitions
+  that might have supplied evidence. `reset_scope_for_restart` preserves the
+  sentinel. A completion proved at G and retained across a repair to H is
+  indistinguishable from one proved at H once the durable change cursor
+  names H. Adopting it as H can suppress a needed walk. Forcing one replay
+  for untagged participating scopes would also replay valid completions.
+  The writer's cached completion and issued permits must follow the same
+  adoption rule as the store.
+
+The ruling chose the first: persist authority before the first destructive
+send.
 
 ### Pre-ruling notes (kept for the evidence)
 

@@ -4,6 +4,47 @@ use super::*;
 
 impl Writer {
     pub(super) async fn ack(&mut self, req: AckRequest) {
+        // A publication of a retired lineage is refused before anything reads
+        // its claim or the ledger, whether it was minted by this attachment or
+        // replayed from an earlier one: its position describes rows a lineage
+        // begin deleted and the consumer was told to sweep. Nothing is retired
+        // either, as for every rejection: the begin already retired what this
+        // attachment had outstanding for the scope.
+        //
+        // Only a scope that can announce can have a lineage (a folder, see
+        // `crate::cursor::lineage::announced_membership`); `lineage_mismatch`
+        // asks the store about no other scope, so a provider without identity
+        // generations gains no new store read on its acknowledgement path.
+        if validate_ack_scope(&req.scope, &req.checkpoint).is_ok() {
+            let refusal = match self
+                .lineage_mismatch(&req.scope, req.publication.1.lineage)
+                .await
+            {
+                Some(Error::Superseded) => Some(Error::AckRejected(AckRejection::RetiredLineage)),
+                Some(error) => Some(Error::AckStore(Box::new(error))),
+                None => None,
+            };
+            if let Some(error) = refusal {
+                tracing::warn!(
+                    target: "bifrost.sync.changes",
+                    account = ?self.account_id,
+                    scope = ?req.scope,
+                    error = %error,
+                    "ack: acknowledgement of another scope lineage refused"
+                );
+                // A store that could not say which lineage is current is a
+                // failed write, not a verdict about the caller: retire the
+                // publication as every store failure does, so boundary waiters
+                // are not gated on it.
+                if matches!(error, Error::AckStore(_)) {
+                    self.control.retire_publication(req.publication);
+                }
+                if let Some(done) = req.complete {
+                    let _ = done.send(Err(error));
+                }
+                return;
+            }
+        }
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let control = self.control.clone();

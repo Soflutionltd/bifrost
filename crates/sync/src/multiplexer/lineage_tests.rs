@@ -1,0 +1,881 @@
+//! Scope lineage through the real writer: what a renumbered folder's
+//! establishment announces, what it retires durably, and which old writes it
+//! refuses afterwards. See `crate::cursor::lineage`.
+
+use super::*;
+use crate::cursor::lineage::LineageGate;
+use crate::cursor::{
+    CheckpointStore, InMemoryCheckpointStore, LineageBegin, LineageId, ScopeLineage,
+};
+use bifrost_types::{
+    BackfillCheckpoint, ChangeCursor, IdentityGeneration, InventoryEvent, MembershipScope,
+};
+
+const G: u8 = b'G';
+const H: u8 = b'H';
+
+fn scope() -> CursorScope {
+    CursorScope::Folder(bifrost_types::FolderId("inbox".into()))
+}
+
+fn generation(tag: u8) -> IdentityGeneration {
+    IdentityGeneration(vec![tag])
+}
+
+/// A cursor whose first byte names its generation, as `classify` reads it.
+fn cursor(state: &[u8]) -> ChangeCursor {
+    crate::test_common::cursor_for(&scope(), state)
+}
+
+fn classify(cursor: &ChangeCursor) -> Option<IdentityGeneration> {
+    cursor
+        .server_state
+        .bytes
+        .first()
+        .map(|tag| IdentityGeneration(vec![*tag]))
+}
+
+fn completion_row() -> BackfillCheckpoint {
+    BackfillCheckpoint {
+        scope: scope(),
+        partition: crate::backfill::marker::BackfillKey::Complete.encode(),
+        progress_marker: None,
+        progress: bifrost_types::BackfillProgress {
+            items_done: 3,
+            items_estimated: None,
+        },
+        envelope_version: bifrost_types::TraitEnvelopeVersion::new(crate::cursor::ENGINE_VERSION),
+    }
+}
+
+/// A walk of an empty folder whose selection is `tag`, ending at `done`.
+fn empty_walk(tag: u8, done: &[u8]) -> bifrost_types::AccountStream<InventoryEvent> {
+    let mut completion = bifrost_types::InventoryCompletion::complete(
+        bifrost_types::CoverageDomain::full(scope()),
+        Some(Checkpoint::Change(cursor(done))),
+        bifrost_types::PartitionEnd::Exhausted,
+    );
+    completion.identity = Some(generation(tag));
+    Box::pin(futures::stream::iter(vec![InventoryEvent::Done(
+        completion,
+    )]))
+}
+
+struct Harness {
+    account: bifrost_types::AccountId,
+    store: Arc<InMemoryCheckpointStore>,
+    coverage: Arc<crate::cursor::PendingCoverage>,
+    control: SyncControl,
+    delivery: Arc<ChangeDelivery>,
+    writer: crate::engine::writer::WriterHandle,
+    receiver: crate::delivery::ChangesReceiver,
+    _views: (
+        crate::cancel::BoundaryView,
+        tokio::sync::watch::Receiver<bifrost_types::Priority>,
+        tokio::sync::watch::Receiver<Option<bifrost_types::BandwidthCap>>,
+    ),
+}
+
+impl Harness {
+    /// A store holding the G-era rows a consumer could have built on: lineage
+    /// L1 at G, a G cursor and a completed backfill.
+    async fn seeded() -> (Self, ScopeLineage) {
+        let account = bifrost_types::AccountId("lineage".into());
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let l1 = ScopeLineage {
+            id: LineageId::mint(),
+            generation: generation(G),
+        };
+        store
+            .begin_scope_lineage(
+                &account,
+                LineageBegin {
+                    scope: scope(),
+                    lineage: l1.clone(),
+                    delete_change_cursor: false,
+                },
+                crate::cursor::DebtLedger::default(),
+            )
+            .await
+            .expect("seed lineage");
+        store
+            .put_change_cursor(&account, cursor(b"G1"))
+            .await
+            .expect("seed cursor");
+        store
+            .put_backfill(&account, completion_row())
+            .await
+            .expect("seed completion");
+        (Self::over(account, store), l1)
+    }
+
+    fn over(account: bifrost_types::AccountId, store: Arc<InMemoryCheckpointStore>) -> Self {
+        let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+        let (boundary, view) = crate::cancel::Boundary::new();
+        let (priority, p) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+        let (bandwidth, b) = tokio::sync::watch::channel(None);
+        let control = SyncControl::new_with_publications(
+            account.clone(),
+            boundary,
+            priority,
+            bandwidth,
+            Arc::clone(&coverage),
+        );
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let dyn_store: Arc<crate::cursor::DynCheckpointStore> =
+            Arc::<InMemoryCheckpointStore>::clone(&store);
+        tokio::spawn(crate::engine::writer::ack_writer(
+            account.clone(),
+            dyn_store,
+            control.clone(),
+            Arc::clone(&coverage),
+            rx,
+        ));
+        let (broadcast, _) = tokio::sync::broadcast::channel(64);
+        let delivery = Arc::new(ChangeDelivery::new(broadcast));
+        let receiver = delivery.subscribe(Some(control.clone()), Arc::clone(&coverage));
+        Self {
+            account,
+            store,
+            coverage,
+            control,
+            delivery,
+            writer: crate::engine::writer::WriterHandle::new(tx),
+            receiver,
+            _views: (view, p, b),
+        }
+    }
+
+    fn fusion(&self) -> InventoryFusion {
+        InventoryFusion {
+            expected_fence: self.coverage.scope_fence(&scope()),
+            account_id: self.account.clone(),
+            cursors: Arc::new(CursorRegistry::new()),
+            publisher: crate::delivery::PagePublisher::new(
+                Arc::clone(&self.delivery),
+                self.control.clone(),
+                self.writer.clone(),
+                tokio_util::sync::CancellationToken::new(),
+            ),
+            generation: self.coverage.next_generation(),
+            adopted: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// A live G publication of the current lineage, as a consumer would hold
+    /// its token: registered against the mirrored lineage.
+    async fn live_receipt(&self, state: &[u8]) -> crate::cursor::AckToken {
+        self.writer
+            .load_lineage(scope())
+            .await
+            .expect("lineage read");
+        self.control
+            .publish_live_checkpoint(
+                Checkpoint::Change(cursor(state)),
+                self.coverage.scope_fence(&scope()),
+                &crate::cursor::coverage::LineageClaim::Announcing(Some(generation(G))),
+            )
+            .expect("current lineage admits the live publication")
+    }
+
+    fn drain(&mut self) -> Vec<MultiplexerEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = self.receiver.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    async fn lineage(&self) -> Option<ScopeLineage> {
+        self.store
+            .get_scope_lineage(&self.account, &scope())
+            .await
+            .expect("lineage read")
+    }
+}
+
+fn announced(event: &MultiplexerEvent) -> Option<IdentityGeneration> {
+    let SyncEvent::Batch(batch) = event.event.as_ref() else {
+        return None;
+    };
+    match batch.items.first() {
+        Some(bifrost_types::Change::MembershipGeneration(announcement)) => {
+            assert_eq!(
+                announcement.membership,
+                MembershipScope::Folder(bifrost_types::FolderId("inbox".into()))
+            );
+            Some(announcement.generation.clone())
+        }
+        _ => None,
+    }
+}
+
+/// G holding A, then an authoritative walk finds the folder EMPTY at H. The
+/// walk publishes nothing but its completion, so the announcement must ride a
+/// page of its own: the consumer learns H, and through it that A is gone. The
+/// begin is durable before that page: the G cursor and G-era completion are
+/// deleted with the lineage write, and the H checkpoint then lands normally.
+/// A G receipt the consumer held from before - replayed across a restart
+/// through the token wire - is refused and restores nothing.
+#[tokio::test]
+async fn an_empty_renumbered_folder_announces_its_generation_and_retires_the_old_lineage() {
+    let (mut h, l1) = Harness::seeded().await;
+    let held = h.live_receipt(b"G2").await;
+    let keys = crate::cursor::AckKeyring::single(crate::cursor::AckKey::new(1, [7; 32]));
+    let persisted = crate::cursor::encode_ack_token(&held, &keys);
+
+    let outcome = h
+        .fusion()
+        .run_stream(scope(), empty_walk(H, b"H1"))
+        .await
+        .expect("walk");
+    assert!(matches!(outcome, FusionOutcome::Established), "{outcome:?}");
+
+    let events = h.drain();
+    assert_eq!(
+        announced(&events[0]),
+        Some(generation(H)),
+        "the empty walk announces H before its checkpoint: {events:?}"
+    );
+    let done = events
+        .iter()
+        .find(|event| matches!(event.event.as_ref(), SyncEvent::Done(Some(_))))
+        .expect("terminal checkpoint published")
+        .clone();
+
+    let lineage = h.lineage().await.expect("a lineage");
+    assert_eq!(lineage.generation, generation(H));
+    assert_ne!(lineage.id, l1.id);
+    assert!(
+        h.store
+            .get_change_cursor(&h.account, &scope())
+            .await
+            .unwrap()
+            .is_none(),
+        "the G cursor went with the begin"
+    );
+    assert!(
+        h.store
+            .get_backfill(&h.account, &scope())
+            .await
+            .unwrap()
+            .is_none(),
+        "a completion proved at G does not cover H"
+    );
+
+    // The consumer replays the G receipt it stored before the restart.
+    let replayed = crate::cursor::decode_ack_token(&persisted, &keys).expect("token");
+    assert!(matches!(
+        h.writer.ack(replayed).await,
+        Err(Error::AckRejected(crate::AckRejection::RetiredLineage))
+    ));
+    assert!(
+        h.store
+            .get_change_cursor(&h.account, &scope())
+            .await
+            .unwrap()
+            .is_none(),
+        "a retired lineage's position must not come back"
+    );
+
+    // The H checkpoint is an ordinary acknowledgement.
+    assert_eq!(
+        h.writer
+            .ack(done.ack_token().expect("token").clone())
+            .await
+            .expect("H checkpoint lands"),
+        crate::AckOutcome::Durable
+    );
+    assert_eq!(
+        h.store
+            .get_change_cursor(&h.account, &scope())
+            .await
+            .unwrap(),
+        Some(cursor(b"H1"))
+    );
+}
+
+/// A walk that finds the generation the lineage already names is a
+/// same-identity repair: nothing begins, the lineage id and the completed
+/// backfill survive, and the announcement repeats G, which sweeps nothing.
+#[tokio::test]
+async fn a_same_generation_repair_keeps_the_lineage_and_its_rows() {
+    let (mut h, l1) = Harness::seeded().await;
+    let outcome = h
+        .fusion()
+        .run_stream(scope(), empty_walk(G, b"G5"))
+        .await
+        .expect("walk");
+    assert!(matches!(outcome, FusionOutcome::Established), "{outcome:?}");
+    assert_eq!(announced(&h.drain()[0]), Some(generation(G)));
+    assert_eq!(h.lineage().await, Some(l1));
+    assert_eq!(
+        h.store.get_backfill(&h.account, &scope()).await.unwrap(),
+        Some(completion_row())
+    );
+}
+
+/// G -> H -> G. The returning G is a NEW lineage: the original G receipt and a
+/// reattach's delayed insert of a G cursor, both made under the first G
+/// lineage, are refused, though their generation matches the current one.
+/// Equality of generations is not continuity: H swept the consumer's G rows.
+#[tokio::test]
+async fn a_return_to_an_earlier_generation_does_not_revive_its_writes() {
+    let (h, l1) = Harness::seeded().await;
+    let held = h.live_receipt(b"G2").await;
+    for (tag, done) in [(H, b"H1"), (G, b"G9")] {
+        let outcome = h
+            .fusion()
+            .run_stream(scope(), empty_walk(tag, done))
+            .await
+            .expect("walk");
+        assert!(matches!(outcome, FusionOutcome::Established), "{outcome:?}");
+    }
+    let l3 = h.lineage().await.expect("lineage");
+    assert_eq!(l3.generation, generation(G));
+    assert_ne!(l3.id, l1.id);
+
+    assert!(matches!(
+        h.writer.ack(held).await,
+        Err(Error::AckRejected(crate::AckRejection::RetiredLineage))
+    ));
+    assert!(matches!(
+        h.writer
+            .reattach_insert(
+                crate::engine::ReattachAttempt::for_test(3),
+                cursor(b"G2"),
+                Some(l1.id),
+            )
+            .await,
+        Err(Error::Superseded)
+    ));
+    assert!(
+        h.store
+            .get_change_cursor(&h.account, &scope())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A resumed walk whose selection is no longer its input cursor's generation
+/// would skip the new generation's prefix. It publishes nothing, begins
+/// nothing, and asks for the fresh walk a restart runs.
+#[tokio::test]
+async fn a_resumed_walk_selecting_another_generation_publishes_nothing() {
+    let (mut h, l1) = Harness::seeded().await;
+    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+    account.cursor_identity = Some(classify);
+    let resumed = cursor(b"G3");
+    let outcome = h
+        .fusion()
+        .run_stream_with(
+            Some(&account),
+            scope(),
+            empty_walk(H, b"H1"),
+            Some(&resumed),
+        )
+        .await
+        .expect("walk");
+    let FusionOutcome::Terminated(error) = outcome else {
+        panic!("a moved resume must restart the scope: {outcome:?}");
+    };
+    assert!(matches!(
+        error.recovery(),
+        bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(_))
+    ));
+    assert!(
+        h.drain()
+            .iter()
+            .all(|event| matches!(event.event.as_ref(), SyncEvent::Terminated(_)))
+    );
+    assert_eq!(h.lineage().await, Some(l1));
+}
+
+/// A retained position of another generation, resumed after the scope's
+/// lineage moved on, does not begin a lineage over the present one: its walk
+/// starts past that generation's prefix and could not reconstruct what the
+/// retirement would sweep. It restarts the scope instead, begins nothing and
+/// publishes nothing.
+#[tokio::test]
+async fn a_resume_never_begins_over_a_present_lineage() {
+    let (mut h, l1) = Harness::seeded().await;
+    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+    account.cursor_identity = Some(classify);
+    let retained = cursor(b"H0");
+    let outcome = h
+        .fusion()
+        .run_stream_with(
+            Some(&account),
+            scope(),
+            empty_walk(H, b"H1"),
+            Some(&retained),
+        )
+        .await
+        .expect("walk");
+    let FusionOutcome::Terminated(error) = outcome else {
+        panic!("a resume over another lineage must restart: {outcome:?}");
+    };
+    assert!(matches!(
+        error.recovery(),
+        bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(_))
+    ));
+    assert_eq!(h.lineage().await, Some(l1));
+    assert!(
+        h.drain()
+            .iter()
+            .all(|event| matches!(event.event.as_ref(), SyncEvent::Terminated(_)))
+    );
+}
+
+/// The live drive repeats its input cursor's generation at the head of every
+/// batch, so a consumer that missed the establishment's announcement still
+/// learns it. Once a lineage begin has moved the scope on, a drive from the old
+/// position publishes nothing and asks for a restart.
+#[tokio::test]
+async fn a_live_drive_announces_its_input_generation_and_stops_after_a_begin() {
+    let (mut h, _) = Harness::seeded().await;
+    h.writer.load_lineage(scope()).await.expect("lineage read");
+    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+    account.cursor_identity = Some(classify);
+    account.changes_hook = Some(Arc::new(|_| {
+        vec![SyncEvent::Batch(bifrost_types::Batch {
+            items: crate::inventory_walk::created(&[bifrost_types::ObjectId("new".into())])
+                .collect(),
+            page_boundary: bifrost_types::PageBoundary::Final,
+            server_latency: std::time::Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: Some(Checkpoint::Change(cursor(b"G2"))),
+        })]
+    }));
+    // The boundary sender stays alive for the whole test: a dropped one reads
+    // as a stop request.
+    let (_boundary, view) = crate::cancel::Boundary::new();
+    // An engine-owned drive: its input is the registry's cursor, under the
+    // registry's drive generation.
+    let registry = Arc::new(CursorRegistry::new());
+    registry.put(cursor(b"G1"));
+    let drive = |h: &Harness| {
+        crate::multiplexer::changes::drive_changes_stream(
+            &account,
+            scope(),
+            cursor(b"G1"),
+            Arc::clone(&registry),
+            Arc::clone(&h.delivery),
+            view.clone(),
+            Some(h.control.clone()),
+            Some(registry.drive_generation(&scope())),
+        )
+    };
+    drive(&h).await.expect("drive");
+    let events = h.drain();
+    assert_eq!(announced(&events[0]), Some(generation(G)), "{events:?}");
+
+    h.writer
+        .begin_lineage(
+            scope(),
+            generation(H),
+            true,
+            h.coverage.scope_fence(&scope()),
+        )
+        .await
+        .expect("begin");
+    let outcome = drive(&h).await.expect("drive");
+    let crate::multiplexer::changes::ChangesEvent::Terminated(error) = outcome else {
+        panic!("a drive of a retired lineage must stop: {outcome:?}");
+    };
+    assert!(matches!(
+        error.recovery(),
+        bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(_))
+    ));
+    assert!(
+        h.drain()
+            .iter()
+            .all(|event| !matches!(event.event.as_ref(), SyncEvent::Batch(_))),
+        "nothing of the old lineage is published"
+    );
+}
+
+/// An account clear forgets every lineage. A scope whose provider has no
+/// identity generations, whose (absent) lineage the writer had read before
+/// the clear, keeps publishing afterwards: no path of such a scope ever reads
+/// a lineage again, so a clear that left its entry "unknown" stalled it.
+#[tokio::test]
+async fn an_account_clear_does_not_stall_a_scope_without_generations() {
+    let (h, _) = Harness::seeded().await;
+    let plain = CursorScope::Type(bifrost_types::ObjectType::Email);
+    assert_eq!(
+        h.writer.load_lineage(plain.clone()).await.expect("read"),
+        None
+    );
+    h.writer
+        .reset_account_for_schema_recovery()
+        .await
+        .expect("clear");
+    assert!(
+        h.control
+            .publish_live_checkpoint(
+                Checkpoint::Change(crate::test_common::cursor_for(&plain, b"after")),
+                h.coverage.scope_fence(&plain),
+                &crate::cursor::coverage::LineageClaim::Announcing(None),
+            )
+            .is_some(),
+        "a scope that never announces must not wait on a lineage read"
+    );
+}
+
+/// A walk that began a lineage and then failed still moved the scope's fence.
+/// The fence it minted is handed back to the owner, whose retry continues
+/// under it; without it the retry reads its own begin as a superseding reset
+/// and leaves the scope with no cursor and nothing queued to establish it.
+#[tokio::test]
+async fn a_failed_walk_hands_back_the_fence_its_begin_minted() {
+    let (h, _) = Harness::seeded().await;
+    let mut page = bifrost_types::InventoryBatch::try_new(
+        Vec::new(),
+        bifrost_types::PageBoundary::Page,
+        std::time::Duration::ZERO,
+        0,
+        None,
+        bifrost_types::InventoryCoverageReport::complete(bifrost_types::CoverageDomain::full(
+            scope(),
+        )),
+    )
+    .expect("page");
+    page.identity = Some(generation(H));
+    let failure = crate::engine_errors::restart_scope_error(
+        scope(),
+        bifrost_types::AccountOperation::SyncInventory,
+    );
+    let fusion = h.fusion();
+    let before = fusion.expected_fence;
+    let outcome = fusion
+        .run_stream(
+            scope(),
+            Box::pin(futures::stream::iter(vec![
+                InventoryEvent::Batch(page),
+                InventoryEvent::Terminated(failure),
+            ])),
+        )
+        .await
+        .expect("walk");
+    assert!(
+        matches!(outcome, FusionOutcome::Terminated(_)),
+        "{outcome:?}"
+    );
+    let adopted = fusion.adopted_fence().expect("the begin's fence");
+    assert_ne!(adopted, before);
+    assert_eq!(adopted, h.coverage.scope_fence(&scope()));
+}
+
+/// A retirement is the engine's to announce. A provider that slips one into a
+/// live batch - here an H retirement inside a batch of a G drive - is a
+/// contract violation, and nothing of that batch reaches the consumer.
+#[tokio::test]
+async fn a_provider_supplied_retirement_is_refused() {
+    let (mut h, _) = Harness::seeded().await;
+    h.writer.load_lineage(scope()).await.expect("read");
+    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+    account.cursor_identity = Some(classify);
+    account.changes_hook = Some(Arc::new(|_| {
+        vec![SyncEvent::Batch(bifrost_types::Batch {
+            items: vec![bifrost_types::Change::MembershipGeneration(
+                bifrost_types::MembershipGeneration {
+                    membership: MembershipScope::Folder(bifrost_types::FolderId("inbox".into())),
+                    generation: IdentityGeneration(vec![H]),
+                },
+            )],
+            page_boundary: bifrost_types::PageBoundary::Final,
+            server_latency: std::time::Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: Some(Checkpoint::Change(cursor(b"G2"))),
+        })]
+    }));
+    let (_boundary, view) = crate::cancel::Boundary::new();
+    let outcome = crate::multiplexer::changes::drive_changes_stream(
+        &account,
+        scope(),
+        cursor(b"G1"),
+        Arc::new(CursorRegistry::new()),
+        Arc::clone(&h.delivery),
+        view,
+        Some(h.control.clone()),
+        None,
+    )
+    .await
+    .expect("drive");
+    let crate::multiplexer::changes::ChangesEvent::Terminated(error) = outcome else {
+        panic!("a provider retirement must stop the drive: {outcome:?}");
+    };
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Internal(
+            bifrost_types::InternalErrorKind::AccountContract
+        )
+    );
+    assert!(
+        h.drain()
+            .iter()
+            .all(|event| !matches!(event.event.as_ref(), SyncEvent::Batch(_))),
+        "nothing of the batch is forwarded"
+    );
+}
+
+/// The public page door announces nothing, and it refuses a caller-built page
+/// that carries a retirement of its own - even on a scope with no lineage,
+/// where the gate alone would admit it.
+#[tokio::test]
+async fn the_public_page_door_refuses_a_caller_built_retirement() {
+    let (mut h, _) = Harness::seeded().await;
+    let plain = CursorScope::Type(bifrost_types::ObjectType::Email);
+    let checkpoint = Checkpoint::Change(crate::test_common::cursor_for(&plain, b"p1"));
+    let event = MultiplexerEvent {
+        scope: EventScope::Cursor(plain.clone()),
+        event: Arc::new(SyncEvent::Batch(bifrost_types::Batch {
+            items: vec![bifrost_types::Change::MembershipGeneration(
+                bifrost_types::MembershipGeneration {
+                    membership: MembershipScope::Folder(bifrost_types::FolderId("inbox".into())),
+                    generation: IdentityGeneration(vec![H]),
+                },
+            )],
+            page_boundary: bifrost_types::PageBoundary::Final,
+            server_latency: std::time::Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: Some(checkpoint.clone()),
+        })),
+        checkpoint: Some(checkpoint),
+        publication: None,
+    };
+    let publisher = crate::delivery::PagePublisher::new(
+        Arc::clone(&h.delivery),
+        h.control.clone(),
+        h.writer.clone(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    assert!(
+        publisher
+            .publish_page(
+                event,
+                crate::cursor::CoverageClaim {
+                    reports: Vec::new(),
+                    generation: h.coverage.next_generation(),
+                },
+                h.coverage.scope_fence(&plain),
+            )
+            .is_err()
+    );
+    assert!(h.drain().is_empty());
+}
+
+/// A drive handed a cursor from outside the registry cannot prove which
+/// lineage wrote it: after G -> H -> G a retained G position matches the
+/// current generation while predating its lineage. Such a drive announces
+/// nothing, so on a scope with a lineage it is refused, mints no receipt, and
+/// asks for a restart.
+#[tokio::test]
+async fn a_drive_of_a_cursor_outside_the_registry_mints_nothing() {
+    let (mut h, _) = Harness::seeded().await;
+    h.writer.load_lineage(scope()).await.expect("read");
+    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+    account.cursor_identity = Some(classify);
+    account.changes_hook = Some(Arc::new(|_| {
+        vec![SyncEvent::Batch(bifrost_types::Batch {
+            items: Vec::new(),
+            page_boundary: bifrost_types::PageBoundary::Final,
+            server_latency: std::time::Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: Some(Checkpoint::Change(cursor(b"G2"))),
+        })]
+    }));
+    let (_boundary, view) = crate::cancel::Boundary::new();
+    // No registry generation at all; then a current registry generation
+    // paired with a cursor the caller kept, which is not the registry's.
+    let registry = Arc::new(CursorRegistry::new());
+    registry.put(cursor(b"G9"));
+    for generation in [None, Some(registry.drive_generation(&scope()))] {
+        let outcome = crate::multiplexer::changes::drive_changes_stream(
+            &account,
+            scope(),
+            cursor(b"G1"),
+            Arc::clone(&registry),
+            Arc::clone(&h.delivery),
+            view.clone(),
+            Some(h.control.clone()),
+            generation,
+        )
+        .await
+        .expect("drive");
+        assert!(
+            matches!(
+                outcome,
+                crate::multiplexer::changes::ChangesEvent::Terminated(_)
+            ),
+            "{generation:?}: {outcome:?}"
+        );
+        assert_eq!(h.coverage.pending_checkpoints(), 0, "no receipt was minted");
+        assert!(
+            h.drain()
+                .iter()
+                .all(|event| !matches!(event.event.as_ref(), SyncEvent::Batch(_)))
+        );
+        assert_eq!(registry.snapshot(&scope()), Some(cursor(b"G9")));
+    }
+}
+
+/// A drive with no control has no lineage authority: it announces nothing,
+/// and an identity-bearing output cursor is not judged against an
+/// announcement it never made.
+#[tokio::test]
+async fn a_standalone_drive_announces_nothing() {
+    let (mut h, _) = Harness::seeded().await;
+    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+    account.cursor_identity = Some(classify);
+    account.changes_hook = Some(Arc::new(|_| {
+        vec![SyncEvent::Batch(bifrost_types::Batch {
+            items: Vec::new(),
+            page_boundary: bifrost_types::PageBoundary::Final,
+            server_latency: std::time::Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: Some(Checkpoint::Change(cursor(b"G2"))),
+        })]
+    }));
+    let (_boundary, view) = crate::cancel::Boundary::new();
+    let outcome = crate::multiplexer::changes::drive_changes_stream(
+        &account,
+        scope(),
+        cursor(b"G1"),
+        Arc::new(CursorRegistry::new()),
+        Arc::clone(&h.delivery),
+        view,
+        None,
+        None,
+    )
+    .await
+    .expect("drive");
+    assert!(
+        !matches!(
+            outcome,
+            crate::multiplexer::changes::ChangesEvent::Terminated(_)
+        ),
+        "{outcome:?}"
+    );
+    let events = h.drain();
+    assert!(!events.is_empty());
+    assert!(
+        events.iter().all(|event| announced(event).is_none()),
+        "{events:?}"
+    );
+}
+
+/// An empty backfill partition publishes no page, so nothing admits its
+/// generation but the completion itself. One that selected another
+/// generation proves nothing about the scope's current lineage: it fails with
+/// no progress instead of letting the walk conclude.
+#[tokio::test]
+async fn an_empty_backfill_of_another_generation_concludes_nothing() {
+    let (h, _) = Harness::seeded().await;
+    h.writer.load_lineage(scope()).await.expect("read");
+    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+    account.partition_hook = Some(Arc::new(|scope: &CursorScope, _: &_| {
+        let mut completion = bifrost_types::InventoryCompletion::complete(
+            bifrost_types::CoverageDomain::full(scope.clone()),
+            None,
+            bifrost_types::PartitionEnd::Exhausted,
+        );
+        completion.identity = Some(IdentityGeneration(vec![H]));
+        vec![InventoryEvent::Done(completion)]
+    }));
+    let publisher = crate::delivery::PagePublisher::new(
+        Arc::clone(&h.delivery),
+        h.control.clone(),
+        h.writer.clone(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let result = crate::backfill::runner::BackfillRunner::run_partition(
+        &account,
+        scope(),
+        bifrost_types::InventoryPartition::Full,
+        &crate::backfill::runner::LiveSupersedes::default(),
+        bifrost_types::TraitEnvelopeVersion::new(crate::cursor::ENGINE_VERSION),
+        &publisher,
+        h.coverage.next_generation(),
+        None,
+        h.coverage.scope_fence(&scope()),
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Superseded)), "{result:?}");
+}
+
+/// A page's own checkpoint can become durable before the walk ends, so a
+/// page whose position belongs to another generation than the walk announces
+/// is a contract failure at that page, not only at the terminal cursor.
+#[tokio::test]
+async fn a_page_checkpoint_of_another_generation_is_refused_at_the_page() {
+    let (mut h, _) = Harness::seeded().await;
+    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+    account.cursor_identity = Some(classify);
+    let mut page = bifrost_types::InventoryBatch::try_new(
+        Vec::new(),
+        bifrost_types::PageBoundary::Page,
+        std::time::Duration::ZERO,
+        0,
+        Some(Checkpoint::Change(cursor(b"G7"))),
+        bifrost_types::InventoryCoverageReport::complete(bifrost_types::CoverageDomain::full(
+            scope(),
+        )),
+    )
+    .expect("page");
+    page.identity = Some(generation(H));
+    let outcome = h
+        .fusion()
+        .run_stream_with(
+            Some(&account),
+            scope(),
+            Box::pin(futures::stream::iter(vec![InventoryEvent::Batch(page)])),
+            None,
+        )
+        .await
+        .expect("walk");
+    let FusionOutcome::Terminated(error) = outcome else {
+        panic!("a mismatched page position must stop the walk: {outcome:?}");
+    };
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Internal(
+            bifrost_types::InternalErrorKind::AccountContract
+        )
+    );
+    assert!(
+        h.drain().iter().all(|event| event.checkpoint.is_none()),
+        "the G position was never published"
+    );
+}
+
+/// The writer mirrors what it reads and begins into the coverage ledger,
+/// which is what admits publications under its lock.
+#[tokio::test]
+async fn the_writer_mirrors_the_lineage_it_reads_and_begins() {
+    let (h, l1) = Harness::seeded().await;
+    assert_eq!(h.coverage.lineage(&scope()), None);
+    h.writer.load_lineage(scope()).await.expect("read");
+    assert_eq!(h.coverage.lineage(&scope()), Some(LineageGate::Present(l1)));
+    let fence = h.coverage.scope_fence(&scope());
+    let (l2, minted) = h
+        .writer
+        .begin_lineage(scope(), generation(H), true, fence)
+        .await
+        .expect("begin");
+    assert_ne!(minted, fence, "a begin moves the fence its owner adopts");
+    assert_eq!(h.coverage.lineage(&scope()), Some(LineageGate::Present(l2)));
+    // A begin from an owner whose fence has moved is refused outright, and
+    // hands back no fence: it never opened, so it moved nothing.
+    assert!(matches!(
+        h.writer
+            .begin_lineage(scope(), generation(G), true, fence)
+            .await,
+        Err(crate::engine::writer::BeginFailure {
+            error: Error::Superseded,
+            minted: None,
+        })
+    ));
+}

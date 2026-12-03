@@ -16,6 +16,7 @@ pub mod coverage;
 pub mod envelope;
 pub mod ledger;
 pub mod ledger_envelope;
+pub mod lineage;
 pub mod store;
 
 use std::collections::HashMap;
@@ -43,8 +44,10 @@ pub use ledger::{
 pub use ledger_envelope::{
     LEDGER_ENVELOPE_VERSION, MIN_MIGRATABLE_LEDGER, decode_ledger, encode_ledger,
 };
+pub use lineage::{LineageId, ScopeLineage};
 pub use store::{
     CheckpointStore, CheckpointTransition, DynCheckpointStore, InMemoryCheckpointStore,
+    LineageBegin,
 };
 
 /// In-memory cursor registry. Holds the latest known `ChangeCursor`
@@ -610,6 +613,41 @@ impl CursorRegistry {
         }
         let result = publish();
         if let Some(cursor) = cursor {
+            self.put_locked(&mut guard, cursor);
+        }
+        Some(result)
+    }
+
+    /// [`Self::publish_if_drive_generation`] for a publication that can itself
+    /// be refused: `publish` answers `None` when it sent nothing, and then the
+    /// output cursor is NOT installed. Installing the position of a batch no
+    /// consumer was sent would skip its changes.
+    pub(crate) fn publish_if_drive_generation_gated<R>(
+        &self,
+        cursor: Option<ChangeCursor>,
+        scope: &CursorScope,
+        generation: DriveGeneration,
+        publish: impl FnOnce() -> Option<R>,
+    ) -> Option<Option<R>> {
+        let mut guard = self.state.write().expect("poisoned");
+        if TopologyGeneration(self.registry_generation.load(Ordering::SeqCst))
+            != generation.registry
+        {
+            return None;
+        }
+        if guard
+            .scope_generations
+            .get(scope)
+            .copied()
+            .unwrap_or(ScopeDeleteGeneration(0))
+            != generation.scope
+        {
+            return None;
+        }
+        let result = publish();
+        if result.is_some()
+            && let Some(cursor) = cursor
+        {
             self.put_locked(&mut guard, cursor);
         }
         Some(result)

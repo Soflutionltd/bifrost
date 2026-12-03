@@ -60,9 +60,25 @@ pub struct InventoryFusion {
     pub cursors: Arc<CursorRegistry>,
     pub publisher: super::PagePublisher,
     pub generation: crate::cursor::WalkGeneration,
+    /// The fence this walk's lineage begin minted, if it began one (see
+    /// [`InventoryFusion::adopted_fence`]). Start it empty.
+    pub adopted: std::sync::Mutex<Option<crate::cursor::ScopeFence>>,
 }
 
 impl InventoryFusion {
+    /// The fence a lineage begin by this walk moved the scope to, whatever
+    /// the walk's outcome. The establishment that owns the walk must carry it
+    /// into its next attempt: a retry still holding `expected_fence` would read
+    /// its own begin as a reset that superseded it, and give the scope up with
+    /// no cursor and no retry queued.
+    #[must_use]
+    pub fn adopted_fence(&self) -> Option<crate::cursor::ScopeFence> {
+        *self
+            .adopted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Drive an `inventory_stream(scope)` to completion. On the
     /// terminal `Done`, register the cursor carried in its checkpoint.
     /// Every batch is forwarded through the required publisher; mid-stream
@@ -93,7 +109,8 @@ impl InventoryFusion {
         scope: CursorScope,
     ) -> Result<FusionOutcome, Error> {
         let stream = account.inventory_stream(scope.clone());
-        self.run_stream(scope, stream).await
+        self.run_stream_with(Some(account), scope, stream, None)
+            .await
     }
 
     /// Resume a provider-owned inventory page cursor. The account returns
@@ -106,9 +123,15 @@ impl InventoryFusion {
     ) -> Result<FusionOutcome, Error> {
         let scope = cursor.scope.clone();
         let classified_as_inventory = account.is_inventory_cursor(&cursor);
-        let stream = account.inventory_resume_stream(cursor);
-        self.run_resume_stream_with_broadcast(scope, classified_as_inventory, stream)
-            .await
+        let stream = account.inventory_resume_stream(cursor.clone());
+        self.run_resume_stream_with_broadcast(
+            account,
+            &cursor,
+            scope,
+            classified_as_inventory,
+            stream,
+        )
+        .await
     }
 
     /// Resume a cursor after its classifier and stream have already been
@@ -118,6 +141,8 @@ impl InventoryFusion {
     /// when the stream hook returns `Some` for an unclassified cursor.
     pub(crate) async fn run_resume_stream_with_broadcast(
         &self,
+        account: &dyn Account,
+        resumed: &bifrost_types::ChangeCursor,
         scope: CursorScope,
         classified_as_inventory: bool,
         stream: Option<bifrost_types::AccountStream<bifrost_types::InventoryEvent>>,
@@ -139,13 +164,136 @@ impl InventoryFusion {
         let Some(stream) = stream else {
             return Ok(FusionOutcome::NoCursor);
         };
-        self.run_stream(scope, stream).await
+        self.run_stream_with(Some(account), scope, stream, Some(resumed))
+            .await
     }
 
+    /// The walk without an account to classify cursors with: lineage is still
+    /// decided from the page stamps, but neither a resumed input nor the
+    /// terminal cursor is checked against them.
+    #[cfg(test)]
     async fn run_stream(
         &self,
         scope: CursorScope,
+        stream: bifrost_types::AccountStream<bifrost_types::InventoryEvent>,
+    ) -> Result<FusionOutcome, Error> {
+        self.run_stream_with(None, scope, stream, None).await
+    }
+
+    /// Decide this walk's lineage from its first identity stamp, before its
+    /// first publication. See `crate::cursor::lineage`.
+    ///
+    /// For a scope the engine announces for, the stamp is compared with the
+    /// scope's durable lineage: the same generation is a same-identity repair
+    /// (nothing begins, every row stays); any other generation, or no lineage
+    /// yet, begins a new lineage through the writer - which deletes the
+    /// scope's cursor and backfill rows and moves the scope fence - and the
+    /// walk continues under the fence the begin minted. A resumed stream whose
+    /// first stamp is not its input cursor's generation is dropped unpublished:
+    /// resuming would skip the new generation's prefix.
+    async fn decide_lineage(
+        &self,
+        account: Option<&dyn Account>,
+        scope: &CursorScope,
+        resumed: Option<&bifrost_types::ChangeCursor>,
+        stamp: Option<&bifrost_types::IdentityGeneration>,
+        fence: &mut crate::cursor::ScopeFence,
+    ) -> Result<Result<Option<bifrost_types::IdentityGeneration>, FusionOutcome>, Error> {
+        if crate::cursor::lineage::announced_membership(scope).is_none() {
+            return Ok(Ok(None));
+        }
+        let stamp = crate::cursor::lineage::announced_generation(scope, stamp);
+        if let (Some(account), Some(resumed)) = (account, resumed)
+            && account.cursor_identity(resumed) != stamp
+        {
+            let error = crate::engine_errors::inventory_resume_contract_failure(scope.clone());
+            self.publisher
+                .delivery
+                .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
+            return Ok(Err(FusionOutcome::Terminated(error)));
+        }
+        let current = self.publisher.writer.load_lineage(scope.clone()).await?;
+        // A resumed position continues the lineage it was written under; it
+        // never starts one over a present lineage of another generation. Such
+        // a pairing (a retained cursor resumed after the scope moved on) would
+        // otherwise retire the current generation on the strength of a walk
+        // that begins past its prefix. Only a scope with no lineage at all -
+        // a position written before lineages existed - may begin one here.
+        if resumed.is_some()
+            && let (Some(generation), Some(current)) = (&stamp, &current)
+            && current.generation != *generation
+        {
+            let error = crate::engine_errors::inventory_resume_contract_failure(scope.clone());
+            self.publisher
+                .delivery
+                .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
+            return Ok(Err(FusionOutcome::Terminated(error)));
+        }
+        match (stamp, current) {
+            (None, None) => Ok(Ok(None)),
+            (None, Some(_)) => {
+                // The scope announced a generation before, and this walk's
+                // selection names none: a provider contradicting its own
+                // identity contract. Nothing it publishes could be admitted.
+                Ok(Err(self.identity_contract(scope)))
+            }
+            (Some(generation), Some(current)) if current.generation == generation => {
+                Ok(Ok(Some(generation)))
+            }
+            (Some(generation), _) => {
+                match self
+                    .publisher
+                    .writer
+                    .begin_lineage(scope.clone(), generation.clone(), true, *fence)
+                    .await
+                {
+                    Ok((_, minted)) => {
+                        *fence = minted;
+                        self.adopt(minted);
+                        Ok(Ok(Some(generation)))
+                    }
+                    Err(failure) => {
+                        if let Some(minted) = failure.minted {
+                            self.adopt(minted);
+                        }
+                        match failure.error {
+                            Error::Superseded => {
+                                Self::warn_invalidated(scope, &self.publisher.delivery);
+                                Ok(Err(FusionOutcome::Invalidated))
+                            }
+                            error => Err(error),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn adopt(&self, fence: crate::cursor::ScopeFence) {
+        *self
+            .adopted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fence);
+    }
+
+    fn identity_contract(&self, scope: &CursorScope) -> FusionOutcome {
+        let error = crate::engine_errors::fresh_cursor_contract_error(
+            None,
+            bifrost_types::AccountOperation::SyncInventory,
+            scope,
+        );
+        self.publisher
+            .delivery
+            .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
+        FusionOutcome::Terminated(error)
+    }
+
+    async fn run_stream_with(
+        &self,
+        account: Option<&dyn Account>,
+        scope: CursorScope,
         mut stream: bifrost_types::AccountStream<bifrost_types::InventoryEvent>,
+        resumed: Option<&bifrost_types::ChangeCursor>,
     ) -> Result<FusionOutcome, Error> {
         let delivery = &self.publisher.delivery;
         let _activity = self
@@ -157,9 +305,14 @@ impl InventoryFusion {
         // be a barrier, this is the position a future walk resumes from - it
         // certifies a prefix ending before the barrier region begins.
         let mut walk = InventoryWalk::default();
-        let stamp = crate::cursor::coverage::WalkStamp {
+        // The walk's fence. It starts as the owner's and moves exactly once if
+        // this walk begins a new lineage, to the fence that begin minted.
+        let mut fence = self.expected_fence;
+        // The generation this walk announces, decided by its first stamp.
+        let mut decided: Option<Option<bifrost_types::IdentityGeneration>> = None;
+        let mut stamp = crate::cursor::coverage::WalkStamp {
             scope: scope.clone(),
-            fence: self.expected_fence,
+            fence,
         };
         loop {
             // The shutdown arm wraps the provider poll and nothing else. Every
@@ -194,6 +347,30 @@ impl InventoryFusion {
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
                         return Ok(FusionOutcome::Terminated(error));
                     }
+                    if decided.is_none() {
+                        match self
+                            .decide_lineage(
+                                account,
+                                &scope,
+                                resumed,
+                                completion.identity.as_ref(),
+                                &mut fence,
+                            )
+                            .await?
+                        {
+                            Ok(generation) => decided = Some(generation),
+                            Err(outcome) => return Ok(outcome),
+                        }
+                        stamp.fence = fence;
+                    }
+                    let announced = decided.clone().flatten();
+                    if crate::cursor::lineage::announced_generation(
+                        &scope,
+                        completion.identity.as_ref(),
+                    ) != announced
+                    {
+                        return Ok(self.identity_contract(&scope));
+                    }
                     let verdict = match walk
                         .judge(
                             &completion.coverage,
@@ -212,7 +389,50 @@ impl InventoryFusion {
                     }
                     let checkpoint = completion.checkpoint.accepted(verdict.crossed()).cloned();
                     validate_checkpoint_envelope(checkpoint.as_ref())?;
+                    // The cursor this walk installs must belong to the
+                    // generation it announced: a live drive repeats its input
+                    // cursor's generation, and one that differed would sweep
+                    // what this walk delivered.
+                    if let (Some(account), Some(Checkpoint::Change(cursor))) =
+                        (account, checkpoint.as_ref())
+                        && crate::cursor::lineage::announced_generation(
+                            &scope,
+                            account.cursor_identity(cursor).as_ref(),
+                        ) != announced
+                    {
+                        return Ok(self.identity_contract(&scope));
+                    }
                     walk.warn_coverage(delivery, &scope, &completion.coverage, verdict, true);
+                    // An announcing walk ends with the announcement on a page
+                    // of its own, so even an empty folder - which yields no
+                    // page at all - tells the consumer which generation it now
+                    // holds before the terminal checkpoint lands.
+                    if announced.is_some() {
+                        let empty = bifrost_types::InventoryBatch {
+                            items: Vec::new(),
+                            removed: Vec::new(),
+                            page_boundary: bifrost_types::PageBoundary::Page,
+                            server_latency: std::time::Duration::ZERO,
+                            bytes_in: 0,
+                            checkpoint: bifrost_types::PageCheckpoint::None,
+                            coverage: completion.coverage.clone(),
+                            identity: announced.clone(),
+                        };
+                        match self.forward_inventory_batch(
+                            &scope,
+                            &empty,
+                            None,
+                            fence,
+                            announced.as_ref(),
+                        ) {
+                            Ok(Forwarded::Published) => {}
+                            Ok(Forwarded::Undelivered) => return Ok(FusionOutcome::Undelivered),
+                            Ok(Forwarded::Refused(claim)) => {
+                                return self.refused(&scope, delivery, claim).await;
+                            }
+                            Err(error) => return Ok(FusionOutcome::Terminated(error)),
+                        }
+                    }
                     if let Some(cp) = checkpoint.clone() {
                         // Register the claim BEFORE publishing: a fast consumer
                         // can acknowledge between the send and a later
@@ -224,13 +444,14 @@ impl InventoryFusion {
                             checkpoint: Some(cp),
                             publication: None,
                         };
-                        match self.publisher.publish_page(
+                        match self.publisher.publish_page_claimed(
                             me,
                             crate::cursor::CoverageClaim::new(
                                 completion.coverage.clone(),
                                 self.generation,
                             ),
-                            self.expected_fence,
+                            fence,
+                            &crate::cursor::coverage::LineageClaim::Announcing(announced.clone()),
                         ) {
                             Ok(true) => {}
                             // Retiring a publication does not authorize installing its
@@ -239,7 +460,7 @@ impl InventoryFusion {
                             Err(claim) => return self.refused(&scope, delivery, claim).await,
                         }
                     }
-                    let outcome = self.finalize(scope.clone(), checkpoint).await?;
+                    let outcome = self.finalize(scope.clone(), checkpoint, fence).await?;
                     if matches!(outcome, FusionOutcome::Invalidated) {
                         Self::warn_invalidated(&scope, delivery);
                     }
@@ -277,6 +498,30 @@ impl InventoryFusion {
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
                         return Ok(FusionOutcome::Terminated(error));
                     }
+                    if decided.is_none() {
+                        match self
+                            .decide_lineage(
+                                account,
+                                &scope,
+                                resumed,
+                                batch.identity.as_ref(),
+                                &mut fence,
+                            )
+                            .await?
+                        {
+                            Ok(generation) => decided = Some(generation),
+                            Err(outcome) => return Ok(outcome),
+                        }
+                        stamp.fence = fence;
+                    }
+                    // One selection per walk: every later page must name the
+                    // generation the first one decided.
+                    let announced = decided.clone().flatten();
+                    if crate::cursor::lineage::announced_generation(&scope, batch.identity.as_ref())
+                        != announced
+                    {
+                        return Ok(self.identity_contract(&scope));
+                    }
                     // A barrier TAINTS THE WALK. Refusing only this one
                     // checkpoint is not enough: the next page's checkpoint, or
                     // the terminal delta link, would simply leap over the same
@@ -293,7 +538,13 @@ impl InventoryFusion {
                         Err(error) => return Self::judge_failed(&scope, delivery, error),
                     };
                     if verdict == PageVerdict::Stop {
-                        match self.forward_inventory_batch(&scope, &batch, None) {
+                        match self.forward_inventory_batch(
+                            &scope,
+                            &batch,
+                            None,
+                            fence,
+                            announced.as_ref(),
+                        ) {
                             Ok(Forwarded::Published) => {}
                             Ok(Forwarded::Undelivered) => return Ok(FusionOutcome::Undelivered),
                             Ok(Forwarded::Refused(claim)) => {
@@ -306,8 +557,27 @@ impl InventoryFusion {
                     }
                     let checkpoint = batch.checkpoint.accepted(verdict.crossed()).cloned();
                     validate_checkpoint_envelope(checkpoint.as_ref())?;
+                    // A page's own position is published with the page's
+                    // lineage, and an acknowledgement can make it durable
+                    // before the walk ends, so it is held to the walk's
+                    // generation here rather than at the terminal cursor.
+                    if let (Some(account), Some(Checkpoint::Change(cursor))) =
+                        (account, checkpoint.as_ref())
+                        && crate::cursor::lineage::announced_generation(
+                            &scope,
+                            account.cursor_identity(cursor).as_ref(),
+                        ) != announced
+                    {
+                        return Ok(self.identity_contract(&scope));
+                    }
                     walk.accept(checkpoint.clone());
-                    match self.forward_inventory_batch(&scope, &batch, checkpoint) {
+                    match self.forward_inventory_batch(
+                        &scope,
+                        &batch,
+                        checkpoint,
+                        fence,
+                        announced.as_ref(),
+                    ) {
                         Ok(Forwarded::Published) => {}
                         Ok(Forwarded::Undelivered) => return Ok(FusionOutcome::Undelivered),
                         Ok(Forwarded::Refused(claim)) => {
@@ -393,6 +663,8 @@ impl InventoryFusion {
         scope: &CursorScope,
         batch: &bifrost_types::InventoryBatch,
         checkpoint: Option<Checkpoint>,
+        fence: crate::cursor::ScopeFence,
+        announced: Option<&bifrost_types::IdentityGeneration>,
     ) -> Result<Forwarded, AccountError> {
         self.publisher.publish_inventory(
             scope,
@@ -401,7 +673,8 @@ impl InventoryFusion {
             batch.removed.iter(),
             checkpoint,
             self.generation,
-            self.expected_fence,
+            fence,
+            announced,
         )
     }
 
@@ -409,6 +682,7 @@ impl InventoryFusion {
         &self,
         expected_scope: CursorScope,
         checkpoint: Option<Checkpoint>,
+        fence: crate::cursor::ScopeFence,
     ) -> Result<FusionOutcome, Error> {
         let Some(Checkpoint::Change(cursor)) = checkpoint else {
             return Ok(FusionOutcome::NoCursor);
@@ -420,7 +694,7 @@ impl InventoryFusion {
             });
         }
         if !self.cursors.put_if(cursor, || {
-            self.publisher.coverage.scope_fence(&expected_scope) == self.expected_fence
+            self.publisher.coverage.scope_fence(&expected_scope) == fence
         }) {
             return Ok(FusionOutcome::Invalidated);
         }
@@ -489,6 +763,10 @@ fn inventory_resume_stream_checked(
 }
 
 #[cfg(test)]
+#[path = "lineage_tests.rs"]
+mod lineage_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -534,6 +812,7 @@ mod tests {
                     tokio_util::sync::CancellationToken::new(),
                 ),
                 generation: crate::cursor::WalkGeneration::for_test(1),
+                adopted: std::sync::Mutex::new(None),
             },
             delivery,
             rx,
@@ -753,7 +1032,8 @@ mod tests {
                     Some(Checkpoint::Change(crate::test_common::cursor_for(
                         &CursorScope::Account,
                         b"done"
-                    )))
+                    ))),
+                    fusion.expected_fence,
                 )
                 .await
                 .expect("finalize"),
@@ -1167,13 +1447,12 @@ mod tests {
     }
 
     /// An inventory page's `identity` stamp is evidence of which selection
-    /// supplied it, not an authoritative retirement. Until the engine owns
-    /// establishment exclusively per scope, a published `MembershipGeneration`
-    /// could roll a consumer's predicate back and destroy rows a later
-    /// announcement cannot restore, so stamped pages and an empty stamped
-    /// completion must forward their entries and nothing more.
+    /// supplied it, not an authoritative retirement. On a scope that names no
+    /// single membership (an account or type cursor) there is nothing it could
+    /// retire, so stamped pages and an empty stamped completion forward their
+    /// entries and nothing more. A folder walk announces: see `lineage_tests`.
     #[tokio::test]
-    async fn an_identity_stamp_publishes_no_membership_generation() {
+    async fn an_identity_stamp_on_a_wide_scope_publishes_no_membership_generation() {
         let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel(4);
         let mut fusion = fusion_with_writer(writer_tx);
         let stamp = Some(bifrost_types::IdentityGeneration(vec![0, 0, 0, 5]));

@@ -992,9 +992,13 @@ mail from the user entirely, which removes a capability and needs an owner
 ruling. Its UIDs do not persist across selections (RFC 4315 Section 3 says
 its UIDVALIDITY differs on each selection), so a changes poll that re-SELECTs
 reports `CursorInvalid` and the engine's `RestartScope` re-runs inventory. That
-cycle is not a working recurring sync: the restart does not retire the old
-generation's object ids (inventory emits no removals for them, the same gap a
-sticky folder's UIDVALIDITY change has), and since every operation issues a
+cycle is not a working recurring sync. The restart's walk does retire the old
+generation's object ids, as for a sticky folder whose UIDVALIDITY changed: its
+stamped pages announce the new generation (`Change::MembershipGeneration`,
+`reference/sync.md` "Identity generations") and the engine begins a new scope
+lineage, purging the folder's cursor and backfill rows. On a folder that
+renumbers per selection that happens on every poll, so the consumer's copy is
+swept and re-delivered each poll interval, and since every operation issues a
 fresh SELECT/EXAMINE, hydration and mutation of an id minted under one
 selection fail against the next. Cursor-free recurring
 inventory alone would not fix that: `CursorEstablishment` only has `Ready` and

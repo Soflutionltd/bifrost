@@ -291,6 +291,9 @@ async fn re_establish_scope_inner(
     walk_fence: crate::cursor::ScopeFence,
     allow_schema_reset: bool,
 ) {
+    // Carried across attempts: an attempt whose walk began a scope lineage
+    // moved the fence itself, and the retry continues under the moved one.
+    let mut walk_fence = walk_fence;
     let mut backoff = crate::backoff::ReconnectBackoff::new(REOPEN_BACKOFF);
     let mut last_account_error: Option<AccountError> = None;
     let mut pacing = RepairPacing::default();
@@ -317,7 +320,7 @@ async fn re_establish_scope_inner(
             None,
             ctx,
             &mut pacing,
-            walk_fence,
+            &mut walk_fence,
         )
         .await
         {

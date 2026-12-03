@@ -173,6 +173,14 @@ pub enum AckRejection {
     UnsupportedCheckpoint,
     #[error("invalid checkpoint envelope")]
     InvalidEnvelope,
+    /// The publication belongs to a scope lineage the engine has since
+    /// replaced: the membership was renumbered (or its renumbering repaired)
+    /// after it was published, and its position describes rows the consumer
+    /// was told to retire. Nothing durable changed. The consumer keeps the
+    /// batch's data subject to its membership predicate and carries on; the
+    /// current lineage's own publications advance the cursor.
+    #[error("publication of a retired scope lineage")]
+    RetiredLineage,
 }
 
 /// Why a stored acknowledgement token did not open.

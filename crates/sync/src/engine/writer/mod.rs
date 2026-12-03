@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 mod acknowledge;
 mod handle;
 mod ledger_ops;
+mod lineage;
 mod protocol;
 mod provisional;
 mod repair;
@@ -20,7 +21,7 @@ use crate::{AckOutcome, AckRejection, CompletionRefusal};
 
 pub use handle::WriterHandle;
 use ledger_ops::persist_ledger_only;
-pub(crate) use protocol::{AckRequest, OperatorDecision, WriterRequest};
+pub(crate) use protocol::{AckRequest, BeginFailure, OperatorDecision, WriterRequest};
 use provisional::ProvisionalRows;
 use repair::RepairPairing;
 use reset::discard_backfill;
@@ -79,6 +80,7 @@ pub(crate) async fn ack_writer(
         pending_debt: Vec::new(),
         completed_backfills: HashSet::new(),
         backfill_permits: BackfillPermits::default(),
+        lineages: HashMap::new(),
     };
     while let Some(request) = rx.recv().await {
         writer.dispatch(request).await;
@@ -187,6 +189,10 @@ struct Writer {
     // resume read detect a broken store ordering without another store read.
     completed_backfills: HashSet<CursorScope>,
     backfill_permits: BackfillPermits,
+    /// Durable scope lineages this writer has read or begun, mirrored into
+    /// `coverage`. A scope absent here is not known: the next question about
+    /// it reads the store. See `crate::cursor::lineage`.
+    lineages: HashMap<CursorScope, Option<crate::cursor::ScopeLineage>>,
     // Retain debt even if loading or writing the authoritative ledger fails.
     pending_debt: Vec<(
         bifrost_types::InventoryCoverageReport,
@@ -228,8 +234,34 @@ impl Writer {
             WriterRequest::ReattachInsert {
                 attempt,
                 cursor,
+                lineage,
                 done,
-            } => self.reattach_insert(attempt, cursor, done).await,
+            } => {
+                if let Some(refusal) = self.lineage_mismatch(&cursor.scope, lineage).await {
+                    let _ = done.send(Err(refusal));
+                } else {
+                    self.reattach_insert(attempt, cursor, done).await;
+                }
+            }
+            WriterRequest::LoadLineage { scope, done } => {
+                let _ = done.send(self.lineage_of(&scope).await);
+            }
+            WriterRequest::BeginLineage {
+                scope,
+                generation,
+                delete_change_cursor,
+                expected_fence,
+                done,
+            } => {
+                self.begin_lineage(
+                    scope,
+                    generation,
+                    delete_change_cursor,
+                    expected_fence,
+                    done,
+                )
+                .await;
+            }
             WriterRequest::RecordBarrier {
                 incident,
                 stamp,

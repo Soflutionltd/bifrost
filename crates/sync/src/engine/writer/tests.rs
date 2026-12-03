@@ -11,6 +11,8 @@ struct FlakyLedgerStore {
 }
 
 impl CheckpointStore for FlakyLedgerStore {
+    crate::delegate_scope_lineage!(inner);
+
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
@@ -280,6 +282,7 @@ async fn provisional_ack_abort_case(case: &str) {
     tx.send(WriterRequest::ReattachInsert {
         attempt: crate::engine::ReattachAttempt::for_test(71),
         cursor: change_cursor(b"provisional"),
+        lineage: None,
         done,
     })
     .await
@@ -371,6 +374,7 @@ async fn a_live_read_neither_sees_nor_adopts_an_unsettled_reattach_row() {
     tx.send(WriterRequest::ReattachInsert {
         attempt: crate::engine::ReattachAttempt::for_test(71),
         cursor: change_cursor(b"never-live"),
+        lineage: None,
         done,
     })
     .await
@@ -431,6 +435,7 @@ async fn a_live_read_alone_leaves_an_aborted_reattach_row_to_its_rollback() {
     tx.send(WriterRequest::ReattachInsert {
         attempt: crate::engine::ReattachAttempt::for_test(71),
         cursor: change_cursor(b"never-live"),
+        lineage: None,
         done,
     })
     .await

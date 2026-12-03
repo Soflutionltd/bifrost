@@ -73,6 +73,30 @@ pub struct PublicationReceipt {
     /// It is only meaningful to the `PendingCoverage` that minted it: see
     /// [`PendingCoverage::walk_watermark`].
     pub(crate) walk_watermark: Option<crate::cursor::UndeliveredMark>,
+    /// The scope lineage this publication was admitted under, for a scope
+    /// whose provider has identity generations. The writer refuses an
+    /// acknowledgement whose lineage is not the scope's current one, live or
+    /// replayed across a restart, before it reads a claim or the ledger: a
+    /// position of a retired lineage describes rows the consumer has swept.
+    pub(crate) lineage: Option<crate::cursor::LineageId>,
+}
+
+/// Which lineage a publication claims, checked under the coverage lock in the
+/// same critical section as its fence and its registration or send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LineageClaim {
+    /// No lineage check, no lineage on the receipt. Test registrations only.
+    #[cfg(test)]
+    Unchecked,
+    /// The publication announces this generation (`None`: announces nothing).
+    /// Admitted only while the scope's lineage names exactly that (see
+    /// `LineageGate::admit`); the receipt carries the lineage id.
+    Announcing(Option<bifrost_types::IdentityGeneration>),
+    /// A backfill completion marker. It announces nothing of its own: the
+    /// pages it concludes were admitted under the walk's fence, and a lineage
+    /// begin moves that fence, so whatever lineage is present now is the
+    /// walk's. Refused while a begin is in flight.
+    Current,
 }
 
 /// Coverage proof order, issued by the coverage owner, never by repair ids.
@@ -641,6 +665,10 @@ struct Ledger {
     /// question is about what was minted, not about what is still in flight. One
     /// entry per scope, so it stays bounded exactly as `fenced` does.
     last_backfill_mint: HashMap<CursorScope, PublicationNumber>,
+    /// The writer's lineage of every scope it has loaded or begun, mirrored
+    /// here so a publication is admitted against it under this guard. See
+    /// `crate::cursor::lineage`.
+    lineages: HashMap<CursorScope, crate::cursor::lineage::LineageGate>,
 }
 
 #[derive(Debug, Default)]
@@ -795,6 +823,27 @@ impl Ledger {
                 next: segment << PendingCoverage::SEGMENT_SHIFT,
             },
             last_backfill_mint: HashMap::new(),
+            lineages: HashMap::new(),
+        }
+    }
+
+    /// Admit `claim` for `scope` against the mirrored lineage.
+    fn admit_lineage(
+        &self,
+        scope: &CursorScope,
+        claim: &LineageClaim,
+    ) -> Result<Option<crate::cursor::LineageId>, ()> {
+        use crate::cursor::lineage::LineageGate;
+        let gate = self.lineages.get(scope);
+        match claim {
+            #[cfg(test)]
+            LineageClaim::Unchecked => Ok(None),
+            LineageClaim::Announcing(generation) => LineageGate::admit(gate, generation.as_ref()),
+            LineageClaim::Current => match gate {
+                None | Some(LineageGate::Absent) => Ok(None),
+                Some(LineageGate::Present(lineage)) => Ok(Some(lineage.id)),
+                Some(LineageGate::Unknown) => Err(()),
+            },
         }
     }
 }
@@ -844,6 +893,10 @@ pub struct PendingCoverage {
     /// boundary entry pulses it, which is one more thing that comes for free
     /// from capacity being a property of the record.
     capacity: tokio::sync::Notify,
+    /// One establishment owner per scope, shared by every registry that
+    /// publishes through this ledger (the live one and a reattach's staged
+    /// one). See [`PendingCoverage::establishment_owner`].
+    owners: Mutex<HashMap<CursorScope, std::sync::Arc<crate::cursor::lineage::EstablishmentOwner>>>,
 }
 
 /// Attachment and reset ownership captured when a loss requests deletion.
@@ -939,6 +992,7 @@ impl Default for PendingCoverage {
             next_generation: AtomicU64::new(0),
             loss: LossLedger::default(),
             capacity: tokio::sync::Notify::new(),
+            owners: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -1069,6 +1123,7 @@ impl PendingCoverage {
             checkpoint: None,
             claim: claim.clone(),
             walk_watermark: None,
+            lineage: None,
         };
         let mut ledger = self.guard();
         let id = self.mint(&mut ledger, receipt);
@@ -1090,8 +1145,9 @@ impl PendingCoverage {
     /// lock. Two backfill partitions of one scope are in flight together by
     /// design, and any gap here lets both leave a live entry for the same stream,
     /// after which one acknowledgement discharges only one of them.
+    #[cfg(test)]
     pub(crate) fn register(&self, checkpoint: Checkpoint, claim: CoverageClaim) -> AckToken {
-        self.register_in(checkpoint, claim, None, None)
+        self.register_in(checkpoint, claim, None, None, &LineageClaim::Unchecked)
             .expect("unconditional registration")
     }
 
@@ -1105,8 +1161,14 @@ impl PendingCoverage {
         claim: CoverageClaim,
         walk_watermark: crate::cursor::UndeliveredMark,
     ) -> AckToken {
-        self.register_in(checkpoint, claim, Some(walk_watermark), None)
-            .expect("unconditional registration")
+        self.register_in(
+            checkpoint,
+            claim,
+            Some(walk_watermark),
+            None,
+            &LineageClaim::Unchecked,
+        )
+        .expect("unconditional registration")
     }
 
     fn register_in(
@@ -1115,9 +1177,17 @@ impl PendingCoverage {
         claim: CoverageClaim,
         walk_watermark: Option<crate::cursor::UndeliveredMark>,
         expected_fence: Option<crate::cursor::ScopeFence>,
+        lineage: &LineageClaim,
     ) -> Result<AckToken, CoverageClaim> {
         let stream = PublicationStream::of(&checkpoint);
-        self.register_stream_in(checkpoint, claim, walk_watermark, expected_fence, stream)
+        self.register_stream_in(
+            checkpoint,
+            claim,
+            walk_watermark,
+            expected_fence,
+            stream,
+            lineage,
+        )
     }
 
     fn register_stream_in(
@@ -1127,14 +1197,8 @@ impl PendingCoverage {
         walk_watermark: Option<crate::cursor::UndeliveredMark>,
         expected_fence: Option<crate::cursor::ScopeFence>,
         stream: PublicationStream,
+        lineage: &LineageClaim,
     ) -> Result<AckToken, CoverageClaim> {
-        let receipt = PublicationReceipt {
-            account: self.account.clone(),
-            replay: None,
-            checkpoint: Some(checkpoint.clone()),
-            claim: claim.clone(),
-            walk_watermark,
-        };
         let mut ledger = self.guard();
         // The fence comparison is the first step under the SAME guard as the
         // mint and the registration, so no reset can close between a producer
@@ -1149,6 +1213,26 @@ impl PendingCoverage {
                 return Err(claim);
             }
         }
+        // The lineage check shares the guard too, so a lineage begin (which
+        // marks the scope unknown under this guard) cannot interleave with an
+        // admission. A refusal mints nothing.
+        let admitted = match (lineage, stream.scope()) {
+            #[cfg(test)]
+            (LineageClaim::Unchecked, _) => None,
+            (_, None) => return Err(claim),
+            (claim_kind, Some(scope)) => match ledger.admit_lineage(scope, claim_kind) {
+                Ok(admitted) => admitted,
+                Err(()) => return Err(claim),
+            },
+        };
+        let receipt = PublicationReceipt {
+            account: self.account.clone(),
+            replay: None,
+            checkpoint: Some(checkpoint.clone()),
+            claim: claim.clone(),
+            walk_watermark,
+            lineage: admitted,
+        };
         let mut id = self.mint(&mut ledger, receipt);
         let mut claim = claim;
         if let PublicationStream::Backfill(scope, _) = &stream {
@@ -1317,8 +1401,117 @@ impl PendingCoverage {
         claim: CoverageClaim,
         expected_fence: crate::cursor::ScopeFence,
         walk_watermark: Option<crate::cursor::UndeliveredMark>,
+        lineage: &LineageClaim,
     ) -> Result<AckToken, CoverageClaim> {
-        self.register_in(checkpoint, claim, walk_watermark, Some(expected_fence))
+        self.register_in(
+            checkpoint,
+            claim,
+            walk_watermark,
+            Some(expected_fence),
+            lineage,
+        )
+    }
+
+    /// The exclusive establishment owner of `scope`.
+    ///
+    /// Every establishment of a scope - scoped restart, establish-if-absent,
+    /// a reattach's staged walk and the deferred-attach worker - holds it from
+    /// before its provider stream opens through its cursor install, so two
+    /// walks of one scope never publish concurrently and the lineage a walk
+    /// begins is never interleaved with another walk's. Without it, a walk
+    /// numbered first could select after a later one and announce an older
+    /// generation over a newer one.
+    ///
+    /// Lock order: the owner before scheduler admission, everywhere. A holder
+    /// may take admission; nothing holding admission waits for an owner, and
+    /// an owner is released before any wait on the reopen lock or the
+    /// supervisor queue. Recovery paths, which wait for it under the reopen
+    /// lock, preempt the deferred-attach worker rather than wait out its walk
+    /// (see `EstablishmentOwner`).
+    pub(crate) fn establishment_owner(
+        &self,
+        scope: &CursorScope,
+    ) -> std::sync::Arc<crate::cursor::lineage::EstablishmentOwner> {
+        std::sync::Arc::clone(
+            self.owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(scope.clone())
+                .or_default(),
+        )
+    }
+
+    /// The scope's mirrored lineage, if the writer has loaded or begun one.
+    pub(crate) fn lineage(
+        &self,
+        scope: &CursorScope,
+    ) -> Option<crate::cursor::lineage::LineageGate> {
+        self.guard().lineages.get(scope).cloned()
+    }
+
+    /// Mirror the writer's lineage of `scope`. Writer only.
+    pub(crate) fn set_lineage(
+        &self,
+        scope: &CursorScope,
+        gate: crate::cursor::lineage::LineageGate,
+    ) {
+        self.guard().lineages.insert(scope.clone(), gate);
+    }
+
+    /// An account clear deleted every durable lineage: nothing mirrored is
+    /// true any more. Every entry goes, which admits only publications that
+    /// announce nothing until the writer reads a scope again - an announcing
+    /// producer needs a present lineage, so it waits for that read, while a
+    /// scope of a provider without identity generations keeps publishing.
+    /// Marking the entries unknown instead stalled those scopes for good: no
+    /// path of theirs ever reads a lineage. Writer only.
+    pub(crate) fn forget_lineages(&self) {
+        self.guard().lineages.clear();
+    }
+
+    /// Open a lineage begin for `scope`, in ONE critical section: refuse
+    /// unless the scope fence is still `expected` (the owner's walk fence), mark
+    /// the lineage unknown so nothing announcing can register or send, retire
+    /// every publication of the scope and raise its fence exactly as a scope
+    /// reset does. Returns the debt the retired publications carried, which
+    /// the begin's store write must persist, and the fence this transition
+    /// minted, which the owner adopts.
+    ///
+    /// The fence check and the raise share the guard: a deletion raising the
+    /// fence directly cannot land between them and let a stale owner burn a
+    /// newer fence and adopt it.
+    pub(crate) fn open_lineage_begin(
+        &self,
+        scope: &CursorScope,
+        expected: ScopeFence,
+    ) -> Option<(CoverageClaim, ScopeFence)> {
+        let mut ledger = self.guard();
+        if ledger.fences.scope_fence(scope) != expected {
+            return None;
+        }
+        ledger
+            .lineages
+            .insert(scope.clone(), crate::cursor::lineage::LineageGate::Unknown);
+        let debt = self.invalidate_held(&mut ledger, scope, None, None, false);
+        let minted = ledger.fences.scope_fence(scope);
+        drop(ledger);
+        self.wake_capacity();
+        Some((debt, minted))
+    }
+
+    /// Close a lineage begin opened at `minted`: mirror what the store now
+    /// holds, and answer whether the owner may still publish under `minted`.
+    /// `false` when anything moved the fence during the store write; the gate
+    /// is set either way, because it describes the store, not the owner.
+    pub(crate) fn close_lineage_begin(
+        &self,
+        scope: &CursorScope,
+        gate: crate::cursor::lineage::LineageGate,
+        minted: ScopeFence,
+    ) -> bool {
+        let mut ledger = self.guard();
+        ledger.lineages.insert(scope.clone(), gate);
+        ledger.fences.scope_fence(scope) == minted
     }
 
     /// Empty-claim proof order before a walk has supplied evidence.
@@ -2032,10 +2225,18 @@ impl PendingCoverage {
         scope: &CursorScope,
         expected: ScopeFence,
         publication: Option<&AckToken>,
+        lineage: &LineageClaim,
         send: impl FnOnce() -> T,
     ) -> Option<T> {
         let ledger = self.guard();
         if ledger.fences.scope_fence(scope) != expected {
+            return None;
+        }
+        // A checkpoint-free announcing page has no registration to have been
+        // refused at, so the send itself is admitted against the lineage. A
+        // registered page is admitted twice; the second answer is the same
+        // unless a begin closed in between, which is exactly when it must stop.
+        if ledger.admit_lineage(scope, lineage).is_err() {
             return None;
         }
         if let Some(id) = publication {
@@ -2235,6 +2436,23 @@ impl PendingCoverage {
         settle_discard: bool,
     ) -> CoverageClaim {
         let mut ledger = self.guard();
+        let carried =
+            self.invalidate_held(&mut ledger, scope, stream_kind, through, settle_discard);
+        drop(ledger);
+        self.wake_capacity();
+        carried
+    }
+
+    /// The body of [`Self::invalidate_in`] under a guard the caller holds. The
+    /// caller wakes capacity after releasing it.
+    fn invalidate_held(
+        &self,
+        ledger: &mut Ledger,
+        scope: &CursorScope,
+        stream_kind: Option<PublicationStreamKind>,
+        through: Option<&AckToken>,
+        settle_discard: bool,
+    ) -> CoverageClaim {
         let mut ids: Vec<AckToken> = Vec::new();
         // Removing the ENTRY is what frees the capacity - including the pages it
         // subsumed, which is the whole reason the charge lives on the entry
@@ -2307,7 +2525,7 @@ impl PendingCoverage {
         // The fence is an EXCLUSIVE bound, so a bounded invalidation fences one
         // past the ceiling: everything the old attempt minted, and nothing the
         // retry will.
-        let watermark = through.map_or_else(|| self.burn_fence(&mut ledger), ScopeFence::after);
+        let watermark = through.map_or_else(|| self.burn_fence(ledger), ScopeFence::after);
         match stream_kind {
             // No narrowing: the whole scope is invalidated, every stream with it.
             None | Some(PublicationStreamKind::Other) => {
@@ -2320,8 +2538,6 @@ impl PendingCoverage {
         if settle_discard {
             self.take_backfill_discard(scope);
         }
-        drop(ledger);
-        self.wake_capacity();
         carried
     }
 
@@ -2656,7 +2872,13 @@ mod tests {
         assert_eq!(pending.pending_checkpoints(), 1);
         let sent = std::cell::Cell::new(false);
         assert_eq!(
-            pending.with_scope_fence(&scope, fence, Some(&id), || sent.set(true)),
+            pending.with_scope_fence(
+                &scope,
+                fence,
+                Some(&id),
+                &super::LineageClaim::Unchecked,
+                || sent.set(true)
+            ),
             None
         );
         assert!(!sent.get(), "excluded receipt must never reach broadcast");
@@ -2726,6 +2948,7 @@ mod tests {
             None,
             Some(PendingCoverage::initial_fence()),
             PublicationStream::UnkeyedCheckpoint,
+            &super::LineageClaim::Unchecked,
         );
         let claim = result.expect_err("an unkeyed stream cannot pass a scope fence");
         assert_eq!(claim.reports.len(), 1);
@@ -2754,7 +2977,13 @@ mod tests {
         let old = p.scope_fence(&scope());
         p.raise_scope_fence(&scope());
         let refused = p
-            .register_if_fence(checkpoint(b"old"), claim.clone(), old, None)
+            .register_if_fence(
+                checkpoint(b"old"),
+                claim.clone(),
+                old,
+                None,
+                &super::LineageClaim::Unchecked,
+            )
             .expect_err("stale");
         assert_eq!(refused.generation, claim.generation);
         let encoded = |reports: &[InventoryCoverageReport]| {
@@ -2767,8 +2996,14 @@ mod tests {
         assert_eq!(encoded(&refused.reports), encoded(&claim.reports));
         assert_eq!(p.pending_checkpoints(), 0);
         assert!(
-            p.register_if_fence(checkpoint(b"new"), claim, p.scope_fence(&scope()), None)
-                .is_ok()
+            p.register_if_fence(
+                checkpoint(b"new"),
+                claim,
+                p.scope_fence(&scope()),
+                None,
+                &super::LineageClaim::Unchecked,
+            )
+            .is_ok()
         );
     }
 

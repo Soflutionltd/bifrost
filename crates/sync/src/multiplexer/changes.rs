@@ -118,6 +118,40 @@ pub async fn drive_changes_stream(
         },
         None => None,
     };
+    // The drive repeats its INPUT cursor's generation on every batch (see
+    // `crate::cursor::lineage`): a consumer that missed the establishment's
+    // announcement still learns the generation from the next live batch. The
+    // fence and the lineage are captured with the input position, so a drive
+    // that outlives a reset or a lineage begin publishes nothing more.
+    //
+    // Only an engine-owned drive announces: one with a control (whose coverage
+    // ledger admits the announcement against the scope's lineage) AND a
+    // registry generation (whose input is the registry's cursor, installed
+    // under the current lineage). A standalone drive has no lineage authority,
+    // and a drive handed a retained cursor cannot prove which lineage wrote
+    // it: after G -> H -> G its generation matches the current lineage while
+    // its position predates it. Such a drive announces nothing, so on a scope
+    // with a lineage the gate refuses it and it asks for a restart.
+    //
+    // "The registry's cursor" is checked, not assumed from the generation: a
+    // caller could pair a current drive generation with a cursor it kept.
+    let from_registry = cursors.snapshot(&scope).as_ref() == Some(&cursor);
+    let announced = control
+        .as_ref()
+        .zip(registry_generation)
+        .filter(|_| from_registry)
+        .and_then(|_| {
+            crate::cursor::lineage::announced_generation(
+                &scope,
+                account.cursor_identity(&cursor).as_ref(),
+            )
+        });
+    let gate = control.as_ref().map(|control| {
+        let coverage = control.publication_ledger();
+        let fence = coverage.scope_fence(&scope);
+        (coverage, fence)
+    });
+    let lineage = crate::cursor::coverage::LineageClaim::Announcing(announced.clone());
     let mut stream = account.changes_stream(cursor);
     loop {
         let event = match poll_next_event(&mut stream, &mut boundary).await {
@@ -142,6 +176,32 @@ pub async fn drive_changes_stream(
         {
             let error = crate::engine_errors::batch_boundary_violation(
                 violation,
+                batch.checkpoint.as_ref(),
+                bifrost_types::AccountOperation::SyncChanges,
+                &scope,
+            );
+            if !publish_contract_termination(
+                &cursors,
+                &delivery,
+                &scope,
+                registry_generation,
+                &error,
+            ) {
+                return Ok(ChangesEvent::Done);
+            }
+            return Ok(ChangesEvent::Terminated(error));
+        }
+        // A retirement is the engine's to announce, under the scope's durable
+        // lineage; a provider that yields one itself is breaking the `Change`
+        // contract, and forwarding it would sweep the consumer's rows on no
+        // authority at all. Refused like any other contract violation.
+        if let SyncEvent::Batch(batch) = &event
+            && batch
+                .items
+                .iter()
+                .any(|item| matches!(item, Change::MembershipGeneration(_)))
+        {
+            let error = crate::engine_errors::fresh_cursor_contract_error(
                 batch.checkpoint.as_ref(),
                 bifrost_types::AccountOperation::SyncChanges,
                 &scope,
@@ -206,6 +266,54 @@ pub async fn drive_changes_stream(
             }
             return Err(Error::Account(error));
         }
+        // The position this drive installs must stay in the generation it
+        // announces; a provider answering with a cursor of another generation
+        // is contradicting the selection it was handed.
+        if let Some(Checkpoint::Change(output)) = &checkpoint
+            && announced.is_some()
+            && crate::cursor::lineage::announced_generation(
+                &scope,
+                account.cursor_identity(output).as_ref(),
+            ) != announced
+        {
+            let error = crate::engine_errors::fresh_cursor_contract_error(
+                checkpoint.as_ref(),
+                bifrost_types::AccountOperation::SyncChanges,
+                &scope,
+            );
+            if !publish_contract_termination(
+                &cursors,
+                &delivery,
+                &scope,
+                registry_generation,
+                &error,
+            ) {
+                return Ok(ChangesEvent::Done);
+            }
+            return Ok(ChangesEvent::Terminated(error));
+        }
+        let head = announced
+            .as_ref()
+            .and_then(|generation| crate::cursor::lineage::announcement(&scope, generation));
+        let mut event = event;
+        if let (Some(head), SyncEvent::Batch(batch)) = (&head, &mut event) {
+            batch.items.insert(0, head.clone());
+        }
+        // A checkpoint-bearing `Done` carries no items, so its announcement
+        // travels on a checkpoint-free page of its own just before it.
+        let lead = match (&head, &event) {
+            (Some(head), SyncEvent::Done(Some(_))) => Some(MultiplexerEvent::unacked(
+                EventScope::Cursor(scope.clone()),
+                Arc::new(SyncEvent::Batch(bifrost_types::Batch {
+                    items: vec![head.clone()],
+                    page_boundary: bifrost_types::PageBoundary::Page,
+                    server_latency: std::time::Duration::ZERO,
+                    bytes_in: 0,
+                    checkpoint: None,
+                })),
+            )),
+            _ => None,
+        };
         let is_done = matches!(&event, SyncEvent::Done(_));
         // Capture the full `AccountError` so the engine has the
         // derived recovery, scope, operation, provider, protocol, and
@@ -229,35 +337,97 @@ pub async fn drive_changes_stream(
         // A consumer that receives, persists and acks between the send
         // and the registration would otherwise leave behind an entry
         // no ack can ever match, permanently wedging boundary waiters.
+        //
+        // With a control, registration and send are both admitted against the
+        // fence and lineage this drive captured; a refusal sends nothing and
+        // installs no cursor. A drive without one (a standalone caller) has no
+        // coverage ledger to answer to and publishes as before.
         let mut publish = || {
+            let Some((coverage, fence)) = &gate else {
+                if let Some(lead) = &lead {
+                    let _ = delivery.publish_unacked(lead.clone());
+                }
+                return Some((delivery.publish_acknowledgeable(me.clone()), None));
+            };
+            if let Some(lead) = &lead {
+                delivery.publish_inventory_if_fence(
+                    lead.clone(),
+                    coverage,
+                    &scope,
+                    *fence,
+                    &lineage,
+                )?;
+            }
             let expected = match (&control, &checkpoint) {
                 (Some(control), Some(checkpoint)) => {
-                    let publication = control.publish_checkpoint_without_report(checkpoint.clone());
+                    let publication =
+                        control.publish_live_checkpoint(checkpoint.clone(), *fence, &lineage)?;
                     me.publication = Some(publication.clone());
                     Some(publication)
                 }
                 _ => None,
             };
-            (delivery.publish_acknowledgeable(me.clone()), expected)
+            match delivery.publish_inventory_if_fence(
+                me.clone(),
+                coverage,
+                &scope,
+                *fence,
+                &lineage,
+            ) {
+                Some(reached) => Some((reached, expected)),
+                None => {
+                    if let (Some(control), Some(expected)) = (&control, expected) {
+                        control.retire_publication(expected);
+                    }
+                    None
+                }
+            }
         };
         let change_cursor = match &checkpoint {
             Some(Checkpoint::Change(cursor)) => Some(cursor.clone()),
             _ => None,
         };
         let published = match registry_generation {
-            Some(generation) => {
-                cursors.publish_if_drive_generation(change_cursor, &scope, generation, publish)
-            }
+            Some(generation) => cursors.publish_if_drive_generation_gated(
+                change_cursor,
+                &scope,
+                generation,
+                publish,
+            ),
             None => {
                 let result = publish();
-                if let Some(cursor) = change_cursor {
+                if result.is_some()
+                    && let Some(cursor) = change_cursor
+                {
                     cursors.put(cursor);
                 }
                 Some(result)
             }
         };
-        let Some((reached, expected)) = published else {
+        let Some(published) = published else {
             return Ok(ChangesEvent::Done);
+        };
+        let Some((reached, expected)) = published else {
+            // Refused by the fence or the lineage this drive started under.
+            // A reset or deletion that moved the fence also retired this
+            // drive's registry generation, which the fenced termination below
+            // answers with a quiet `Done`; what remains is a current cursor
+            // whose lineage the scope no longer holds, and only a fresh walk
+            // can repair that.
+            let error = crate::engine_errors::restart_scope_error(
+                scope.clone(),
+                bifrost_types::AccountOperation::SyncChanges,
+            );
+            if !publish_contract_termination(
+                &cursors,
+                &delivery,
+                &scope,
+                registry_generation,
+                &error,
+            ) {
+                return Ok(ChangesEvent::Done);
+            }
+            return Ok(ChangesEvent::Terminated(error));
         };
         if !reached && let (Some(control), Some(expected)) = (&control, expected) {
             // No numbered receiver saw this batch - only the slot's sentinel

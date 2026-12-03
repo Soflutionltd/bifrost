@@ -225,6 +225,22 @@ pub struct ChangeDelivery {
     state: StdMutex<SubscriberState>,
 }
 
+/// Whether a caller-built event carries a `Change::MembershipGeneration` of its
+/// own. A retirement is destructive and the engine announces it only through
+/// the lineage-admitted sends (see `crate::cursor::lineage`), so every public
+/// door that sends a caller's event unadmitted refuses one.
+fn carries_retirement(event: &MultiplexerEvent) -> bool {
+    let carries = matches!(event.event.as_ref(), SyncEvent::Batch(batch)
+        if batch
+            .items
+            .iter()
+            .any(|item| matches!(item, bifrost_types::Change::MembershipGeneration(_))));
+    if carries {
+        tracing::error!("refusing a caller-built retirement");
+    }
+    carries
+}
+
 /// Required safety services for an inventory walk. The writer channel can be
 /// served by an in-process test double; omission never selects weaker safety.
 #[derive(Debug, Clone)]
@@ -247,6 +263,12 @@ pub(crate) enum InventoryPublication {
 impl PagePublisher {
     /// Both inventory front ends use this projection and fence-before-forward
     /// rule. The caller supplies only its accepted or minted checkpoint.
+    ///
+    /// `announced` is the identity generation the page belongs to, as the walk
+    /// established it. For a scope the engine announces for (see
+    /// `crate::cursor::lineage`), the page carries the
+    /// `Change::MembershipGeneration` at its head and is admitted only while
+    /// the scope's lineage names that generation; elsewhere it is ignored.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_inventory<'a>(
         &self,
@@ -257,6 +279,7 @@ impl PagePublisher {
         checkpoint: Option<Checkpoint>,
         generation: crate::cursor::WalkGeneration,
         fence: crate::cursor::ScopeFence,
+        announced: Option<&bifrost_types::IdentityGeneration>,
     ) -> Result<InventoryPublication, bifrost_types::AccountError> {
         if checkpoint.is_none() && self.coverage.scope_fence(scope) != fence {
             return Ok(InventoryPublication::Refused(
@@ -270,8 +293,15 @@ impl PagePublisher {
             self.delivery
                 .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
         })?;
+        let announced = crate::cursor::lineage::announced_generation(scope, announced);
+        let head = announced
+            .as_ref()
+            .and_then(|generation| crate::cursor::lineage::announcement(scope, generation));
+        let lineage = crate::cursor::coverage::LineageClaim::Announcing(announced);
         let synthetic = bifrost_types::Batch {
-            items: crate::inventory_walk::created(ids)
+            items: head
+                .into_iter()
+                .chain(crate::inventory_walk::created(ids))
                 .chain(removals)
                 .collect(),
             page_boundary: batch.page_boundary,
@@ -286,10 +316,11 @@ impl PagePublisher {
             publication: None,
         };
         let reached = if checkpoint.is_some() {
-            match self.publish_page(
+            match self.publish_page_claimed(
                 event,
                 crate::cursor::CoverageClaim::new(batch.coverage.clone(), generation),
                 fence,
+                &lineage,
             ) {
                 Ok(reached) => reached,
                 Err(claim) => return Ok(InventoryPublication::Refused(claim)),
@@ -297,10 +328,13 @@ impl PagePublisher {
         } else {
             // This page belongs to the prefix Done would certify, even though
             // it has no standalone acknowledgement. Fusion must retry if lost.
-            let Some(reached) =
-                self.delivery
-                    .publish_inventory_if_fence(event, &self.coverage, scope, fence)
-            else {
+            let Some(reached) = self.delivery.publish_inventory_if_fence(
+                event,
+                &self.coverage,
+                scope,
+                fence,
+                &lineage,
+            ) else {
                 return Ok(InventoryPublication::Refused(
                     crate::cursor::CoverageClaim {
                         reports: Vec::new(),
@@ -381,7 +415,13 @@ impl PagePublisher {
         event.publication = Some(id.clone());
         let reached = self
             .delivery
-            .publish_inventory_if_fence(event, &self.coverage, &scope, fence)
+            .publish_inventory_if_fence(
+                event,
+                &self.coverage,
+                &scope,
+                fence,
+                &crate::cursor::coverage::LineageClaim::Current,
+            )
             .unwrap_or(false);
         if !reached {
             self.coverage.note_undelivered_publication(&id);
@@ -393,11 +433,37 @@ impl PagePublisher {
     /// Register against the walk's original fence, recheck under the send guard,
     /// then send and retire an unreachable publication synchronously. Cancellation cannot split these
     /// steps. A mail user must get a retry rather than a completed empty folder.
+    ///
+    /// The page announces no identity generation, so it is admitted only on a
+    /// scope with no scope lineage (see `crate::cursor::lineage`); a page of a
+    /// scope that has one is refused like a stale fence, its claim handed back.
+    /// So is a page whose batch carries a `Change::MembershipGeneration` of its
+    /// own: a retirement is the engine's to announce, under a lineage it began.
     pub fn publish_page(
+        &self,
+        event: MultiplexerEvent,
+        claim: crate::cursor::CoverageClaim,
+        fence: crate::cursor::ScopeFence,
+    ) -> Result<bool, crate::cursor::CoverageClaim> {
+        if carries_retirement(&event) {
+            return Err(claim);
+        }
+        self.publish_page_claimed(
+            event,
+            claim,
+            fence,
+            &crate::cursor::coverage::LineageClaim::Announcing(None),
+        )
+    }
+
+    /// [`Self::publish_page`] for a page that claims a lineage: registration
+    /// and send are both admitted against it.
+    pub(crate) fn publish_page_claimed(
         &self,
         mut event: MultiplexerEvent,
         claim: crate::cursor::CoverageClaim,
         fence: crate::cursor::ScopeFence,
+        lineage: &crate::cursor::coverage::LineageClaim,
     ) -> Result<bool, crate::cursor::CoverageClaim> {
         let Some(checkpoint) = event.checkpoint.clone() else {
             tracing::error!("refusing page without checkpoint");
@@ -414,11 +480,11 @@ impl PagePublisher {
         };
         let id = self
             .control
-            .publish_checkpoint_if_fence(checkpoint, claim, fence)?;
+            .publish_checkpoint_if_fence(checkpoint, claim, fence, lineage)?;
         event.publication = Some(id.clone());
         let reached = self
             .delivery
-            .publish_inventory_if_fence(event, &self.coverage, &scope, fence)
+            .publish_inventory_if_fence(event, &self.coverage, &scope, fence, lineage)
             .unwrap_or(false);
         if !reached {
             // Keep the discard even if detach just closed delivery. Closing
@@ -540,6 +606,10 @@ impl ChangeDelivery {
             tracing::error!("refusing unregistered checkpoint publication");
             return UnackedPublication::Refused;
         }
+        // Nor a retirement.
+        if carries_retirement(&event) {
+            return UnackedPublication::Refused;
+        }
         let state = self.guard();
         let Some(tx) = &state.tx else {
             return UnackedPublication::NoReceivers;
@@ -593,6 +663,10 @@ impl ChangeDelivery {
         coverage: &crate::cursor::PendingCoverage,
         publication: Option<&crate::cursor::AckToken>,
     ) -> bool {
+        // An unadmitted retirement is refused (answered as reaching nobody).
+        if carries_retirement(&event) {
+            return false;
+        }
         let state = self.guard();
         // Every receiver that can possibly hold this batch is numbered below
         // `state.next`, and no `subscribe` and no departing receiver's sweep can
@@ -637,6 +711,10 @@ impl ChangeDelivery {
     /// expect no acknowledgement - warnings, terminations - go on
     /// [`Self::publish_unacked`] directly and share the delivery lock.
     pub fn publish_acknowledgeable(&self, event: MultiplexerEvent) -> bool {
+        // An unadmitted retirement is refused (answered as reaching nobody).
+        if carries_retirement(&event) {
+            return false;
+        }
         let state = self.guard();
         let Some(tx) = &state.tx else {
             return false;
@@ -647,13 +725,16 @@ impl ChangeDelivery {
         reached
     }
 
-    /// Order inventory pages and checkpoint markers with reset under the fence owner.
-    fn publish_inventory_if_fence(
+    /// Order inventory pages, live changes and checkpoint markers with reset
+    /// and lineage begin under the fence owner. `None` is a refusal: nothing
+    /// was sent.
+    pub(crate) fn publish_inventory_if_fence(
         &self,
         event: MultiplexerEvent,
         coverage: &crate::cursor::PendingCoverage,
         scope: &CursorScope,
         fence: crate::cursor::ScopeFence,
+        lineage: &crate::cursor::coverage::LineageClaim,
     ) -> Option<bool> {
         // Membership always precedes coverage. The callback only sends: it
         // neither re-enters coverage nor calls the writer. A reset that wins
@@ -670,7 +751,7 @@ impl ChangeDelivery {
         // between registration and this send; its claim is folded into the
         // survivor, so suppressing the page would certify items never sent.
         let receipt = publication.as_ref().filter(|_| backfill);
-        let result = coverage.with_scope_fence(scope, fence, receipt, || {
+        let result = coverage.with_scope_fence(scope, fence, receipt, lineage, || {
             state.tx.as_ref().is_some_and(|tx| tx.send(event).is_ok()) && reached
         });
         if result == Some(true)

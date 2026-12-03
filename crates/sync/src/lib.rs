@@ -76,9 +76,9 @@ pub use cursor::{
     AckKey, AckKeyring, AckToken, BarrierIncident, BarrierPolicy, CheckpointStore,
     CheckpointTransition, CursorRegistry, DebtLedger, DischargeEvidence, DynCheckpointStore,
     ENGINE_VERSION, EntryPolicy, InMemoryCheckpointStore, LEDGER_ENVELOPE_VERSION, LedgerEntry,
-    LineageBudget, MIN_MIGRATABLE, MIN_MIGRATABLE_LEDGER, OperatorId, PendingCoverage, ProofStatus,
-    PublicationReceipt, UnixSeconds, decode_ack_token, decode_envelope, decode_ledger,
-    encode_ack_token, encode_envelope, encode_ledger,
+    LineageBegin, LineageBudget, LineageId, MIN_MIGRATABLE, MIN_MIGRATABLE_LEDGER, OperatorId,
+    PendingCoverage, ProofStatus, PublicationReceipt, ScopeLineage, UnixSeconds, decode_ack_token,
+    decode_envelope, decode_ledger, encode_ack_token, encode_envelope, encode_ledger,
 };
 
 // Inventory coverage repair.

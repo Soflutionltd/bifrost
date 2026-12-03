@@ -67,10 +67,23 @@ happen, plus one surface gap that matters if the consumer relies on it.
   attachment, p2 persisted by a fresh attachment, then p1 replayed before any
   fence the fresh attachment raises; the replay lookup deliberately does not
   apply the fresh attachment's persisted watermark to a foreign receipt, so
-  the writer's fallback can persist p1 over p2. Independent of identity
-  generations. Verify with a hermetic writer test before fixing; if real, the
-  durable write needs a monotonic lineage check (or the receipt an
-  attachment-epoch bound the store compares).
+  the writer's fallback can persist p1 over p2. Across a scope lineage begin
+  the replay is now refused (`AckRejection::RetiredLineage`); within one
+  lineage it is still open, and a same-identity restart keeps its lineage. Verify
+  with a hermetic writer test before fixing; if real, the durable write needs a
+  position bound within the lineage (or the receipt an attachment-epoch bound
+  the store compares).
+- **A reattach makes a freshly established cursor durable before the
+  consumer commits the walk that produced it.** `crates/sync/src/engine/reattach/transaction.rs`
+  (`newly_established` -> `ReattachInsert`) and `crates/sync/src/multiplexer/fusion.rs`
+  (`finalize` installs the terminal cursor once its publication reached a
+  numbered receiver). The staged cursor is written through the writer before
+  the consumer acknowledges the inventory pages it concludes; a process exit in
+  between leaves a stored cursor the next attach adopts as `Ready`, past a
+  baseline the consumer never committed. Predates scope lineages; since they
+  landed the stored cursor also matches its lineage, so nothing condemns it.
+  Reported by a cold review of the lineage change; verify with a hermetic
+  test (insert, crash before the terminal ack, reattach) before fixing.
 - **Graph push expiry figure is unverified.** `reference/sync.md` (push
   section: up to seven days for Graph basic notifications) and
   `notes/bugs.md` BUG-190 ("seven-day expiry we request"). The engine comment
@@ -584,6 +597,70 @@ face.
 ## 5. Low priority
 
 Narrow edge cases, audits with no known defect, and design work.
+
+- **A fusion page checkpoint naming another scope is published before any
+  scope check.** `crates/sync/src/multiplexer/fusion.rs` (the page arm checks
+  only the envelope; `finalize` checks the terminal cursor's scope after its
+  publication) and `crates/sync/src/delivery/mod.rs` (`publish_page_claimed`
+  registers under the checkpoint's own scope). A provider walking scope A that
+  returns an envelope-valid change cursor for scope B gets B's checkpoint
+  registered, and `WriterHandle::ack` routes by the receipt's checkpoint scope,
+  so B's cursor can become durable from A's walk. Predates scope lineages;
+  reported by a cold review of the lineage change. Refuse a page checkpoint
+  whose scope is not the walk's before registering it. The live drive has the
+  same hole: `crates/sync/src/multiplexer/changes.rs` `drive_changes_stream`
+  registers and installs a checkpoint under that checkpoint's own scope (the
+  registry's `put_locked` keys by `cursor.scope`), so A's drive can advance B.
+- **Low-level public doors can hand the engine a position from outside its
+  lineage bookkeeping (needs a ruling: guard or narrow).** The engine's own
+  paths cannot reach these (stored resume rows are purged at every lineage
+  begin, engine drives carry a control and the registry's cursor, and the
+  attached backfill writer's permits are revoked by a begin), but a consumer
+  calling the published low-level APIs directly can: (1)
+  `InventoryFusion::run_resume_with_broadcast`
+  (`crates/sync/src/multiplexer/fusion.rs`) with a resume cursor kept from a
+  first G lineage, after G -> H -> G and with the current fence, passes
+  `decide_lineage` (it compares generations, not lineage ids) and can publish
+  and make durable a second-G receipt for a position that skips G's prefix;
+  (2) `drive_changes_stream` (`crates/sync/src/multiplexer/changes.rs`) with
+  `control: None` over a delivery gate whose ledger mirrors a lineage sends
+  through `publish_acknowledgeable` with no lineage gate and installs its
+  output cursor in the registry; (3) `BackfillCheckpointWriter` over
+  `BackfillCheckpointTarget::direct` (`crates/sync/src/backfill/checkpoint.rs`)
+  writes a completion straight to the store after a begin purged its
+  generation's rows, and the next backfill skips the walk. Guarding them means
+  a lineage id on resume cursors or a mirror check on every door; narrowing
+  them removes a published capability. Reported by a cold review of the
+  lineage change (round 7).
+- **A reattach can insert and install a staged cursor after a provider
+  deletion fenced its scope.** `crates/sync/src/multiplexer/lifecycle.rs`
+  (the lifecycle reader raises the scope fence without the reopen lock),
+  `crates/sync/src/engine/reattach/transaction.rs` (`ReattachInsert`, then
+  cutover with no fence recheck) and `crates/sync/src/engine/supervisor.rs`
+  (the durable purge queues behind the reopen lock). The insert's lineage
+  check passes, since deletion does not move the lineage; the queued purge
+  normally cleans up, but a process exit before it leaves the row durable.
+  Predates scope lineages; reported by a cold review of the lineage change.
+  Recheck each staged scope's fence before its insert and at cutover.
+- **Two standalone `InventoryFusion` walks of one scope can overwrite each
+  other's terminal cursor.** `crates/sync/src/multiplexer/fusion.rs` (`run`,
+  `run_with_broadcast`, `run_resume_with_broadcast` take no establishment
+  owner). The engine's own callers hold `PendingCoverage::establishment_owner`
+  around a walk; a caller building fusions directly over a shared publisher and
+  registry can run two concurrently, and when neither begins a lineage (both
+  select the current generation) neither moves the fence, so the older walk's
+  terminal cursor can land after the newer one's. Predates scope lineages;
+  reported by a cold review of the lineage change. Either take the owner
+  inside the public entry points or narrow them.
+- **A control's durable-checkpoint snapshot can name rows a lineage begin
+  deleted.** `crates/sync/src/control.rs` (the acknowledged-checkpoint set
+  `pause` and `checkpoint_now` report) and `crates/sync/src/engine/writer/lineage.rs`
+  (`begin_lineage` purges the scope's cursor and backfill rows). After G
+  checkpoints are acknowledged and a begin moves the scope to H, a pause before
+  the first H acknowledgement reports the deleted G change cursor and backfill
+  partitions as durable, and partitions absent from H can linger in the
+  snapshot after H acknowledges. Reported by a cold review of the lineage
+  change; drop the scope's entries when a begin commits.
 
 - **IMAP `PartSpec::verify_uidvalidity` has only test callers.**
   `crates/imap/src/account/parts.rs` keeps a stale-generation check that no

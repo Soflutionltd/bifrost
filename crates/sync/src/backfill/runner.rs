@@ -341,6 +341,13 @@ impl BackfillRunner {
         // deleted. The comparison is made under the coverage lock, atomically
         // with the mint (`publish_checkpoint_if_fence`), so a reset closing
         // inside a capacity wait or between two pages is refused alike.
+        //
+        // Each page is also admitted against the scope's lineage under that
+        // lock, by the generation its own identity stamp names: a lineage
+        // begin moves the walk fence, and a page whose selection names a
+        // generation other than the lineage's (the folder renumbered under a
+        // running walk) is refused with no progress, leaving the scope to the
+        // establishment the changes drive will request.
         loop {
             // Cancellation is armed around the POLL and nowhere else.
             //
@@ -412,6 +419,7 @@ impl BackfillRunner {
                             None,
                             generation,
                             walk_fence,
+                            batch.identity.as_ref(),
                         )? {
                             InventoryPublication::Refused(claim) => {
                                 if let Err(error) = crate::inventory_walk::record_refused_debt(
@@ -495,6 +503,7 @@ impl BackfillRunner {
                             Some(expected),
                             generation,
                             walk_fence,
+                            batch.identity.as_ref(),
                         )? {
                             if let Err(error) =
                                 crate::inventory_walk::record_refused_debt(Some(writer_tx), claim)
@@ -523,6 +532,26 @@ impl BackfillRunner {
                         delivery
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
                         return Err(Error::Account(error));
+                    }
+                    // A completion's `end` decides whether the scope's walk can
+                    // conclude, and an EMPTY partition publishes no page whose
+                    // admission would have checked its generation. Hold the
+                    // completion's own stamp to the scope's lineage here: a
+                    // walk that selected another generation proves nothing
+                    // about the current one, and must not leave a completion
+                    // marker behind it. No progress; the scope waits for the
+                    // establishment its changes drive will request.
+                    if crate::cursor::lineage::LineageGate::admit(
+                        publisher.coverage.lineage(&scope).as_ref(),
+                        crate::cursor::lineage::announced_generation(
+                            &scope,
+                            completion.identity.as_ref(),
+                        )
+                        .as_ref(),
+                    )
+                    .is_err()
+                    {
+                        return Err(Error::Superseded);
                     }
                     end = Some(completion.end);
                     let verdict = walk

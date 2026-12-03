@@ -5,11 +5,14 @@
 //! The in-memory backend is for tests and for consumers happy to lose state on
 //! process restart.
 //!
-//! Three kinds of stored object:
+//! Four kinds of stored object:
 //! - `ChangeCursor` per `(account, scope)`.
 //! - `BackfillCheckpoint` per `(account, scope, partition)`.
 //! - One `DebtLedger` per account: what enumeration coverage was PROVED, what
 //!   is still owed, and what an operator has decided about it.
+//! - `ScopeLineage` per `(account, scope)` whose provider has identity
+//!   generations: the generation the engine last began announcing, see
+//!   [`crate::cursor::lineage`].
 //!
 //! Backfill partitions are addressed by their opaque `Partition` bytes so
 //! resume can pick up inside a partition rather than at the start.
@@ -42,6 +45,7 @@ use bifrost_types::{
 };
 
 use crate::cursor::ledger::DebtLedger;
+use crate::cursor::lineage::ScopeLineage;
 use crate::error::Error;
 
 /// One durable checkpoint advance, together with the ledger state that becomes
@@ -245,6 +249,91 @@ pub trait CheckpointStore: Send + Sync {
         account: &'a AccountId,
         scope: &'a CursorScope,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+
+    /// Read the scope's lineage: which identity generation the engine last
+    /// began announcing for it, and that lineage's id. `None` when the scope
+    /// never had one (every scope of a provider without identity generations).
+    /// See [`crate::cursor::lineage`].
+    fn get_scope_lineage<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ScopeLineage>, Error>> + Send + 'a>>;
+
+    /// Begin a new lineage for `begin.scope`, as ONE atomic operation: store
+    /// `begin.lineage` as the scope's lineage (replacing any previous one),
+    /// persist `ledger` as the account's debt ledger, delete every backfill
+    /// checkpoint of the scope (the completion marker included) and, when
+    /// `begin.delete_change_cursor`, delete the scope's change cursor.
+    ///
+    /// The engine calls this before the first publication that announces a
+    /// generation the scope's lineage does not already name, so every row the
+    /// store keeps for the scope belongs to the current lineage. Atomic like
+    /// [`Self::apply_transition`]: a crash between the lineage write and the
+    /// deletes would leave a cursor of the old generation beside a lineage of
+    /// the new one, and a later return to the old generation would adopt it.
+    /// Rows of other scopes and accounts are untouched; the engine assumes one
+    /// attached engine per account and store.
+    fn begin_scope_lineage<'a>(
+        &'a self,
+        account: &'a AccountId,
+        begin: LineageBegin,
+        ledger: DebtLedger,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+}
+
+/// Implement [`CheckpointStore::get_scope_lineage`] and
+/// [`CheckpointStore::begin_scope_lineage`] by delegating to the store held in
+/// field `$inner`, for a store that wraps another (instrumentation, fault
+/// injection) without changing lineage behaviour. Use inside the `impl`.
+#[macro_export]
+macro_rules! delegate_scope_lineage {
+    ($inner:ident) => {
+        fn get_scope_lineage<'a>(
+            &'a self,
+            account: &'a ::bifrost_types::AccountId,
+            scope: &'a ::bifrost_types::CursorScope,
+        ) -> ::std::pin::Pin<
+            Box<
+                dyn ::std::future::Future<
+                        Output = ::std::result::Result<
+                            ::std::option::Option<$crate::cursor::ScopeLineage>,
+                            $crate::error::Error,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            #[allow(unused_imports)]
+            use $crate::cursor::CheckpointStore as _;
+            self.$inner.get_scope_lineage(account, scope)
+        }
+
+        fn begin_scope_lineage<'a>(
+            &'a self,
+            account: &'a ::bifrost_types::AccountId,
+            begin: $crate::cursor::LineageBegin,
+            ledger: $crate::cursor::DebtLedger,
+        ) -> ::std::pin::Pin<
+            Box<
+                dyn ::std::future::Future<Output = ::std::result::Result<(), $crate::error::Error>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            #[allow(unused_imports)]
+            use $crate::cursor::CheckpointStore as _;
+            self.$inner.begin_scope_lineage(account, begin, ledger)
+        }
+    };
+}
+
+/// One lineage begin: see [`CheckpointStore::begin_scope_lineage`].
+#[derive(Debug, Clone)]
+pub struct LineageBegin {
+    pub scope: CursorScope,
+    pub lineage: ScopeLineage,
+    pub delete_change_cursor: bool,
 }
 
 /// Engine-side erased handle type. The slot holds `Arc<dyn CheckpointStore>`
@@ -264,6 +353,7 @@ struct Inner {
     change: HashMap<(AccountId, CursorScope), ChangeCursor>,
     backfill: HashMap<(AccountId, CursorScope, Partition), BackfillCheckpoint>,
     ledgers: HashMap<AccountId, DebtLedger>,
+    lineages: HashMap<(AccountId, CursorScope), ScopeLineage>,
 }
 
 impl InMemoryCheckpointStore {
@@ -290,6 +380,7 @@ impl CheckpointStore for InMemoryCheckpointStore {
             let mut guard = self.inner.lock().expect("poisoned");
             guard.change.retain(|(aid, _), _| aid != account);
             guard.backfill.retain(|(aid, _, _), _| aid != account);
+            guard.lineages.retain(|(aid, _), _| aid != account);
             guard.ledgers.insert(account.clone(), ledger);
             Ok(())
         })
@@ -422,6 +513,43 @@ impl CheckpointStore for InMemoryCheckpointStore {
             guard
                 .backfill
                 .retain(|(aid, s, _), _| !(aid == &account && s == &scope));
+            Ok(())
+        })
+    }
+
+    fn get_scope_lineage<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ScopeLineage>, Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let guard = self.inner.lock().expect("poisoned");
+            Ok(guard
+                .lineages
+                .get(&(account.clone(), scope.clone()))
+                .cloned())
+        })
+    }
+
+    fn begin_scope_lineage<'a>(
+        &'a self,
+        account: &'a AccountId,
+        begin: LineageBegin,
+        ledger: DebtLedger,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+        Box::pin(async move {
+            // One lock, one critical section, as `apply_transition`.
+            let mut guard = self.inner.lock().expect("poisoned");
+            guard
+                .backfill
+                .retain(|(aid, s, _), _| !(aid == account && s == &begin.scope));
+            if begin.delete_change_cursor {
+                guard.change.remove(&(account.clone(), begin.scope.clone()));
+            }
+            guard
+                .lineages
+                .insert((account.clone(), begin.scope), begin.lineage);
+            guard.ledgers.insert(account.clone(), ledger);
             Ok(())
         })
     }
@@ -581,6 +709,139 @@ mod resume_tests {
             Some(row(b"complete:v2", 0))
         );
         assert_eq!(store.inner.lock().unwrap().backfill.len(), 4);
+    }
+
+    /// A lineage begin replaces the lineage and removes the scope's backfill
+    /// rows (and, when asked, its change cursor) in the same operation, and
+    /// touches no other scope. G -> H -> G leaves no G-era row behind: the
+    /// second G lineage is a new id over an empty scope.
+    #[tokio::test]
+    async fn a_lineage_begin_purges_the_scope_rows_and_nothing_else() {
+        use crate::cursor::lineage::{LineageId, ScopeLineage};
+        let store = InMemoryCheckpointStore::new();
+        let account = AccountId("lineage".into());
+        let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
+        let sibling = CursorScope::Folder(bifrost_types::FolderId("sent".into()));
+        let cursor = |scope: &CursorScope| crate::test_common::cursor_for(scope, b"g100");
+        let mut completion = row(b"complete:v2", 3);
+        completion.scope = scope.clone();
+        let mut sibling_row = row(b"complete:v2", 3);
+        sibling_row.scope = sibling.clone();
+        for checkpoint in [
+            Checkpoint::Change(cursor(&scope)),
+            Checkpoint::Change(cursor(&sibling)),
+            Checkpoint::Backfill(completion),
+            Checkpoint::Backfill(sibling_row.clone()),
+        ] {
+            store
+                .apply_transition(
+                    &account,
+                    CheckpointTransition {
+                        checkpoint,
+                        ledger: DebtLedger::default(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let lineage = |n: u8| ScopeLineage {
+            id: LineageId::mint(),
+            generation: bifrost_types::IdentityGeneration(vec![n]),
+        };
+        let g = lineage(1);
+        // Bootstrap keeps the cursor and purges the unprovable rows.
+        store
+            .begin_scope_lineage(
+                &account,
+                LineageBegin {
+                    scope: scope.clone(),
+                    lineage: g.clone(),
+                    delete_change_cursor: false,
+                },
+                DebtLedger::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_scope_lineage(&account, &scope).await.unwrap(),
+            Some(g.clone())
+        );
+        assert!(
+            store
+                .get_change_cursor(&account, &scope)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_backfill(&account, &scope)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // G -> H -> G: each begin drops the cursor, and the returning G is a
+        // different lineage.
+        for next in [lineage(2), lineage(1)] {
+            store
+                .begin_scope_lineage(
+                    &account,
+                    LineageBegin {
+                        scope: scope.clone(),
+                        lineage: next.clone(),
+                        delete_change_cursor: true,
+                    },
+                    DebtLedger::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                store.get_scope_lineage(&account, &scope).await.unwrap(),
+                Some(next)
+            );
+            assert!(
+                store
+                    .get_change_cursor(&account, &scope)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_ne!(
+            store.get_scope_lineage(&account, &scope).await.unwrap(),
+            Some(g)
+        );
+        // The sibling is untouched.
+        assert!(
+            store
+                .get_change_cursor(&account, &sibling)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store.get_backfill(&account, &sibling).await.unwrap(),
+            Some(sibling_row)
+        );
+        assert!(
+            store
+                .get_scope_lineage(&account, &sibling)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // An account clear forgets every lineage.
+        store
+            .clear_account_checkpoints(&account, DebtLedger::default())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .get_scope_lineage(&account, &scope)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

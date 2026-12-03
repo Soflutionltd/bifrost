@@ -82,7 +82,31 @@ pub(crate) enum WriterRequest {
     ReattachInsert {
         attempt: crate::engine::ReattachAttempt,
         cursor: ChangeCursor,
+        /// The scope lineage the cursor was established under. Refused
+        /// `Superseded` when the scope's lineage has moved on since: a staged
+        /// cursor of a retired lineage must not become durable.
+        lineage: Option<crate::cursor::LineageId>,
         done: oneshot::Sender<Result<(), Error>>,
+    },
+    /// Read the scope's durable lineage, through the writer so the answer is
+    /// ordered with begins and mirrored into the coverage ledger.
+    LoadLineage {
+        scope: CursorScope,
+        done: oneshot::Sender<Result<Option<crate::cursor::ScopeLineage>, Error>>,
+    },
+    /// Begin a new lineage for `scope` at `generation`: see
+    /// `crate::cursor::lineage` and `CheckpointStore::begin_scope_lineage`.
+    /// Refused `Superseded` unless the scope fence is still `expected_fence`
+    /// when the writer opens the begin, or if it moved before the begin
+    /// closed. Answers the new lineage and the fence its owner adopts.
+    BeginLineage {
+        scope: CursorScope,
+        generation: bifrost_types::IdentityGeneration,
+        delete_change_cursor: bool,
+        expected_fence: crate::cursor::ScopeFence,
+        done: oneshot::Sender<
+            Result<(crate::cursor::ScopeLineage, crate::cursor::ScopeFence), BeginFailure>,
+        >,
     },
     /// The named reattach attempt aborted: delete the rows IT owns that are
     /// STILL provisional. A scope whose checkpoint was acknowledged in the
@@ -253,6 +277,29 @@ pub(crate) enum WriterRequest {
     },
 }
 
+/// Why a lineage begin did not hand its owner a lineage.
+///
+/// `minted` is the fence the begin raised when it got that far: a store write
+/// that failed after the begin opened has still moved the scope's fence, and
+/// the owner's retry must continue under it, or its own begin would read as a
+/// reset that superseded it and strand the scope with no cursor and no retry.
+/// `None` when the begin never opened (a stale owner, an unloaded ledger, a
+/// departed writer) or when something else moved the fence while it ran.
+#[derive(Debug)]
+pub(crate) struct BeginFailure {
+    pub(crate) error: Error,
+    pub(crate) minted: Option<crate::cursor::ScopeFence>,
+}
+
+impl From<Error> for BeginFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            minted: None,
+        }
+    }
+}
+
 /// What an operator decided about an obligation.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -281,6 +328,18 @@ impl std::fmt::Debug for WriterRequest {
                 .debug_struct("ReattachInsert")
                 .field("attempt", attempt)
                 .field("scope", &cursor.scope)
+                .finish(),
+            Self::LoadLineage { scope, .. } => {
+                f.debug_struct("LoadLineage").field("scope", scope).finish()
+            }
+            Self::BeginLineage {
+                scope,
+                delete_change_cursor,
+                ..
+            } => f
+                .debug_struct("BeginLineage")
+                .field("scope", scope)
+                .field("delete_change_cursor", delete_change_cursor)
                 .finish(),
             Self::ReattachAbort { attempt, .. } => f
                 .debug_struct("ReattachAbort")
@@ -384,6 +443,12 @@ impl WriterRequest {
                 if let Some(done) = req.complete {
                     let _ = done.send(Err(Error::AckStore(Box::new(error))));
                 }
+            }
+            WriterRequest::LoadLineage { done, .. } => {
+                let _ = done.send(Err(error));
+            }
+            WriterRequest::BeginLineage { done, .. } => {
+                let _ = done.send(Err(error.into()));
             }
             WriterRequest::ReattachInsert { done, .. }
             | WriterRequest::PersistEstablished { done, .. }

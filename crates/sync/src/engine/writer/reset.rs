@@ -187,6 +187,11 @@ impl Writer {
         let cleared = store
             .clear_account_checkpoints(&account_id, ledger.clone())
             .await;
+        // The clear deletes every lineage, or may have: nothing the writer
+        // remembers about one is authoritative now. Both copies are dropped,
+        // so nothing announces until its scope's lineage is read again.
+        self.lineages.clear();
+        coverage.forget_lineages();
         // Only a committed clear removed the provisional rows. A failed
         // clear left them in place, and a delayed `ReattachAbort` must
         // still find its ownership to delete them.

@@ -193,8 +193,24 @@ pub(in crate::engine) async fn reattach_account_paced(
         // on, including scopes left without a cursor below.
         staged.note_discovered(&discovered);
         let mut newly_established = Vec::new();
+        // The establishment owner of every scope this reattach established,
+        // held until the attempt ends - past the cutover that makes its staged
+        // cursors live, or past the abort that discards them. Released between
+        // its establishment and the cutover, a scope's owner could pass to the
+        // deferred-attach worker, which (finding no live cursor) would walk the
+        // scope again and could begin a newer lineage under a staged cursor
+        // this reattach then installs. Nothing this attempt awaits while
+        // holding them waits on an establishment owner.
+        let mut held_owners = Vec::new();
+        // Each scope once: discovery is provider output and may repeat one,
+        // and a second establishment of a scope whose owner this attempt
+        // already holds would wait on itself under the reopen lock.
+        let mut visited = HashSet::new();
 
         for scope in &discovered {
+            if !visited.insert(scope.clone()) {
+                continue;
+            }
             if let Some(existing) = ctx.cursors.snapshot(scope) {
                 staged.put(existing);
                 continue;
@@ -218,32 +234,64 @@ pub(in crate::engine) async fn reattach_account_paced(
             // the row, or it would stay owned by an attempt that never
             // settles it. An abort with nothing owned is a no-op.
             guard.rollback_owed = true;
-            let walk_fence = ctx.coverage.scope_fence(scope);
-            let result = run_establish(
-                &ctx.account_id,
-                next.as_ref(),
-                scope.clone(),
-                Arc::clone(&staged),
-                ctx.writer,
-                Arc::clone(&ctx.delivery),
-                &admitted,
-                Arc::clone(&ctx.coverage),
-                false,
-                &ctx.shutdown,
-                Some(guard.attempt),
-                ctx,
-                pacing,
-                walk_fence,
-            )
-            .await;
+            let mut walk_fence = ctx.coverage.scope_fence(scope);
+            let mut result = Err(Error::Superseded);
+            // Twice at most. This attempt holds the reopen lock, so no reset
+            // or provider deletion can move the scope's fence meanwhile; what
+            // can is a lineage begin by the deferred-attach walk this
+            // establishment preempted. That walk released the scope with no
+            // cursor (it would be live otherwise, and is checked below), and
+            // its own recovery is stamped with the incarnation this cutover
+            // retires, so nothing else would establish the scope: walk it
+            // again under the fence the begin moved.
+            for _ in 0..2 {
+                result = run_establish(
+                    &ctx.account_id,
+                    next.as_ref(),
+                    scope.clone(),
+                    Arc::clone(&staged),
+                    ctx.writer,
+                    Arc::clone(&ctx.delivery),
+                    &admitted,
+                    Arc::clone(&ctx.coverage),
+                    false,
+                    &ctx.shutdown,
+                    Some(guard.attempt),
+                    ctx,
+                    pacing,
+                    &mut walk_fence,
+                )
+                .await;
+                if !matches!(result, Err(Error::Superseded))
+                    || ctx.cursors.snapshot(scope).is_some()
+                {
+                    break;
+                }
+                walk_fence = ctx.coverage.scope_fence(scope);
+            }
             match (reattach_scope_step(&result), result) {
-                (_, Ok(EstablishOrigin::ResumedStored)) => {}
-                (_, Ok(EstablishOrigin::CreatedFresh)) => {
-                    if let Some(cursor) = staged.snapshot(scope) {
-                        newly_established.push(cursor);
+                (_, Ok(established)) => {
+                    if established.origin == EstablishOrigin::CreatedFresh
+                        && let Some(cursor) = staged.snapshot(scope)
+                    {
+                        // The lineage the cursor was established under, read
+                        // while that establishment still owned the scope,
+                        // rides the insert, which the writer refuses if
+                        // another establishment has begun a newer one since.
+                        newly_established.push((cursor, established.lineage));
                     }
+                    held_owners.push(established.owner);
                 }
                 (ReattachScopeStep::Skip, Err(error)) => {
+                    // The establishment this one waited on (the deferred
+                    // attach worker, which owned the scope first) may have
+                    // installed it, moving its fence with a lineage begin.
+                    // Carry that live cursor into the staged topology, or the
+                    // cutover would drop a healthy scope nothing re-establishes.
+                    if let Some(existing) = ctx.cursors.snapshot(scope) {
+                        staged.put(existing);
+                        continue;
+                    }
                     tracing::warn!(
                         target: "bifrost.sync.reopen",
                         account = ?&ctx.account_id,
@@ -346,8 +394,17 @@ pub(in crate::engine) async fn reattach_account_paced(
         }
         let attempt = guard.attempt;
         let durable_result = async {
-            for cursor in &newly_established {
-                ctx.writer.reattach_insert(attempt, cursor.clone()).await?;
+            // Each insert is refused if the scope's lineage moved on since the
+            // cursor was staged. Within this attachment nothing can move it
+            // between the insert and the cutover: this attempt still holds the
+            // scope's establishment owner (`held_owners`). Should a lineage be
+            // retired under a staged cursor anyway, the cursor still cuts over,
+            // its live drive announces a generation the gate no longer admits,
+            // publishes nothing, and asks for the restart that walks it afresh.
+            for (cursor, lineage) in &newly_established {
+                ctx.writer
+                    .reattach_insert(attempt, cursor.clone(), *lineage)
+                    .await?;
             }
             Ok::<(), Error>(())
         }
@@ -853,9 +910,7 @@ pub(in crate::engine) enum ReattachScopeStep {
 /// `ScopeDeleted` owns the follow-up. Failing the attempt instead would make a
 /// deletion racing a reattach cost a full reattach retry, and enough of them
 /// would exhaust the reopen budget and pause the account.
-pub(in crate::engine) fn reattach_scope_step(
-    result: &Result<EstablishOrigin, Error>,
-) -> ReattachScopeStep {
+pub(in crate::engine) fn reattach_scope_step<T>(result: &Result<T, Error>) -> ReattachScopeStep {
     match result {
         Ok(_) => ReattachScopeStep::Keep,
         Err(Error::Superseded) => ReattachScopeStep::Skip,

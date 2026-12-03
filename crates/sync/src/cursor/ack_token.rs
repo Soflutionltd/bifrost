@@ -9,15 +9,19 @@ use super::{
 };
 use crate::{AckTokenFault, Error};
 
+// Version 4 appends the scope lineage the publication was admitted under, so
+// the writer can refuse a replayed acknowledgement of a retired lineage.
 // Version 3 names the signing key with one id byte after the header, so a
 // token signed under a retired key reports `KeyUnknown` rather than looking
 // corrupt, and a keyring can accept the previous key while issuing under the
-// current one. Version 2 (account binding, no key id) still decodes by trying
+// current one; it still decodes, with no lineage, and is refused for a scope
+// that has one. Version 2 (account binding, no key id) still decodes by trying
 // each keyring key. Version 1 has no account binding and cannot safely be
 // replayed by an account writer, so it is not readable.
 const PREFIX: &[u8] = b"bifrost-ack";
 const V2: u8 = 2;
 const V3: u8 = 3;
+const V4: u8 = 4;
 
 /// One application-owned 32-byte token secret and the id tokens name it by.
 #[derive(Clone)]
@@ -111,9 +115,16 @@ impl AckKeyring {
 pub fn encode_ack_token(token: &AckToken, keys: &AckKeyring) -> Vec<u8> {
     let key = keys.current();
     let mut out = PREFIX.to_vec();
-    out.push(V3);
+    out.push(V4);
     out.push(key.id);
     encode_body(&mut out, token);
+    match token.1.lineage {
+        None => out.push(0),
+        Some(lineage) => {
+            out.push(1);
+            out.extend_from_slice(&lineage.0);
+        }
+    }
     let tag = authenticate(&key.secret, &out);
     out.extend_from_slice(&tag);
     out
@@ -190,8 +201,9 @@ pub fn decode_ack_token(bytes: &[u8], keys: &AckKeyring) -> Result<AckToken, Err
     if reader.take(PREFIX.len())? != PREFIX {
         return Err(invalid());
     }
-    match reader.byte()? {
-        V3 => {
+    let version = reader.byte()?;
+    match version {
+        V3 | V4 => {
             let key_id = reader.byte()?;
             let key = keys
                 .key(key_id)
@@ -213,7 +225,7 @@ pub fn decode_ack_token(bytes: &[u8], keys: &AckKeyring) -> Result<AckToken, Err
         }
         _ => return Err(Error::SchemaIncompatible),
     }
-    decode_body(reader)
+    decode_body(reader, version >= V4)
 }
 
 fn tag_matches(secret: &[u8; 32], payload: &[u8], supplied: &[u8]) -> bool {
@@ -225,7 +237,7 @@ fn tag_matches(secret: &[u8; 32], payload: &[u8], supplied: &[u8]) -> bool {
         == 0
 }
 
-fn decode_body(mut reader: Reader<'_>) -> Result<AckToken, Error> {
+fn decode_body(mut reader: Reader<'_>, carries_lineage: bool) -> Result<AckToken, Error> {
     let account = match reader.byte()? {
         0 => None,
         1 => Some(bifrost_types::AccountId(
@@ -250,6 +262,17 @@ fn decode_body(mut reader: Reader<'_>) -> Result<AckToken, Error> {
     for _ in 0..count {
         reports.push(decode_ledger(reader.blob()?)?);
     }
+    let lineage = if carries_lineage {
+        match reader.byte()? {
+            0 => None,
+            1 => Some(crate::cursor::LineageId(
+                reader.take(16)?.try_into().map_err(|_| invalid())?,
+            )),
+            _ => return Err(invalid()),
+        }
+    } else {
+        None
+    };
     if !reader.0.is_empty() {
         return Err(invalid());
     }
@@ -264,6 +287,7 @@ fn decode_body(mut reader: Reader<'_>) -> Result<AckToken, Error> {
             },
             walk_watermark,
             replay: Some(reports),
+            lineage,
         }),
     ))
 }

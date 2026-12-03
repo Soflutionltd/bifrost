@@ -1143,25 +1143,147 @@ removals.
   "no longer available while the folder refreshes" outcome, never a different
   message.
 
-**The engine emits no `MembershipGeneration` today.** The sweep is
-destructive: an announcement published out of selection order would roll the
-consumer's predicate back and delete rows no later announcement restores. Two
-establishments of one cursorless scope can run concurrently (a deferred-attach
-walk and a reattach walk both establish under the same scope fence), and a
-walk-attempt number is allocated before the provider selects, so neither the
-fence nor attempt order proves which selection is newer. Emission needs, in one
-change: an exclusive per-scope establishment owner taken before the provider
-walk opens and held through the cursor install, in one lock order with
-scheduler admission; a published-identity register checked in the same
-critical section that admits a send against the scope fence, and never cleared
-by a fence raise, failed establishment or reattach cutover; live and backfill
-publications that only repeat the established identity and are refused
-otherwise, with no progress registered; and backfill completion rows bound to
-the identity they were proved under. Until then a renumbered folder's old
-messages stay in the consumer's store, and hydrating one fails with the
-stale-generation error. `an_identity_stamp_publishes_no_membership_generation`
-pins that stamped inventory, an empty stamped completion included, forwards
-nothing more than its entries.
+**What the engine announces.** Only a `CursorScope::Folder` names one
+membership, so only folder scopes announce (`cursor::lineage`); a stamp on a
+wider scope is evidence and nothing more. For a folder scope:
+
+- Every batch an establishment walk publishes, and a checkpoint-free page of
+  its own before its terminal checkpoint (so an empty folder announces too),
+  carries `Change::MembershipGeneration` at its head. Every live batch repeats
+  the INPUT cursor's generation, and a checkpoint-bearing live `Done` is
+  preceded by an announcement-only page, so a consumer that missed the
+  establishment's announcement (a lag, a restart) learns it from the next live
+  publication. Backfill pages announce their stamp's generation.
+- Announcing is destructive, so its authority is durable: a **scope lineage**
+  (`ScopeLineage { id, generation }`, `CheckpointStore::begin_scope_lineage`).
+  An establishment walk's first identity stamp decides. The lineage's own
+  generation is a same-identity repair: nothing begins and every row stays. Any
+  other generation, or no lineage, begins a new one BEFORE the walk's first
+  publication: a fresh random id, written atomically with the deletion of the
+  scope's change cursor and backfill rows. Every row the store keeps for a
+  scope therefore belongs to its current lineage, so a backfill completion is
+  never adopted across a renumbering.
+- The single writer owns the lineage and mirrors it into the coverage ledger,
+  where every registration and every fenced send is admitted only if it
+  announces exactly the mirrored generation (a scope without a lineage admits
+  only publications that announce nothing). A begin checks the owner's fence,
+  marks the lineage unknown (nothing announcing publishes), retires the scope's
+  publications and raises its fence in one critical section; the walk continues
+  under the fence the begin minted. That fence is handed back to the
+  establishment even when the walk then fails, or the begin's store write
+  failed after it moved the fence, so a retry continues under it instead of
+  reading its own begin as a superseding reset (`run_establish` writes it back
+  into its caller's walk fence; the deferred worker carries it on the queued
+  item). A failed begin leaves the lineage unknown until it is read again. An
+  account clear drops every mirrored lineage, so a scope whose provider has no
+  generations keeps publishing and an announcing walk re-reads its lineage.
+- Every acknowledgement receipt carries the lineage it was admitted under (ack
+  token version 4), and the writer refuses one of another lineage before it
+  reads a claim or the ledger, with `AckRejection::RetiredLineage`. A lineage
+  id is never reused, so a G -> H -> G return does not revive a G receipt
+  replayed from before the H announcement: generation equality is not
+  continuity. A reattach's insert of a staged cursor carries the lineage too.
+- Establishment is exclusive per scope (`PendingCoverage::establishment_owner`,
+  taken before the stored-cursor read and any admission, held through the
+  cursor install, released before any reopen-lock or supervisor wait), so two
+  walks of one scope never interleave their announcements. The recovery paths
+  (scoped restart, establish-if-absent, reattach), which wait for it under the
+  reopen lock, take it preempting; the deferred-attach worker takes it
+  preemptibly, so its walk stops at the next provider poll when a recovery
+  path needs the scope and the worker queues the scope again. A preemptible
+  acquirer that gets the owner while a preemptor waits starts preempted, the
+  worker's admission wait races the preemption, and it releases the owner
+  before sleeping out a throttle hold. A stream that never yields therefore
+  cannot hold the reopen lock hostage. A deferred walk
+  that fails with an engine error restarts the scope through scoped recovery
+  (bounded by its retry budget) instead of leaving it without a cursor.
+  `run_establish` answers the lineage its installed cursor belongs to, read
+  while it still owns the scope, and a reattach carries that into its insert.
+- A provider batch carrying its own `Change::MembershipGeneration` is an
+  `AccountContract` violation: retirement is the engine's to announce.
+- Only a folder scope can have a lineage, so the writer reads lineages for
+  acknowledgements of folder scopes only; `PagePublisher::publish_page` stays a
+  public door for pages that announce nothing, admitted on scopes without a
+  lineage, and refuses a page whose batch carries a retirement of its own;
+  `ChangeDelivery::publish_unacked`, `publish_acknowledgeable` and
+  `publish_backfill` refuse one too. A reattach establishes
+  each discovered scope once, however often discovery repeats it.
+- A resumed inventory walk whose first stamp is not its input cursor's
+  generation publishes nothing and restarts the scope, and so does one whose
+  generation is not a present lineage's: a resumed position continues its
+  lineage and never begins one over another (only a scope with no lineage at
+  all, a pre-lineage position, may begin one from a resume). A condemned stored
+  cursor's reset is the establishment's own fence move, carried into its retry. A walk whose later
+  stamp, page checkpoint or terminal cursor names another generation is an
+  `AccountContract` failure. A backfill partition whose completion is stamped
+  with a generation other than the lineage's fails with no progress, so an
+  empty partition (which publishes no page to be checked) cannot conclude the
+  walk for the wrong generation.
+- A reattach whose own establishment of a scope was superseded stages the
+  live cursor another establishment installed meanwhile. A reattach holds the
+  establishment owner of every scope it established until the attempt ends,
+  so no begin can retire a staged cursor's lineage before its cutover; should
+  one be retired anyway, its first live publication is refused by the gate and
+  restarts the scope, so nothing of it reaches the consumer.
+- The announcement before a terminal checkpoint rides its own page, so a
+  receiver that joins between the two can acknowledge the checkpoint without
+  having received the announcement (the same prefix gap any checkpoint-free
+  page has across a receiver replacement). Every later live publication of the
+  scope repeats the announcement, which is what closes it.
+- Only an engine-owned live drive announces: `drive_changes_stream` with a
+  control and a registry generation, whose input is the registry's current
+  cursor (checked, not inferred from the generation). A drive without a
+  control, or handed a cursor other than the registry's,
+  announces nothing and judges no output cursor's generation; on a scope with
+  a lineage the gate refuses it, so it mints no receipt and asks for a restart.
+  A retained cursor of a retired lineage cannot be re-minted that way.
+- A resumed walk that asks for its scope's restart (a condemned resume
+  position) has its stored row deleted by `run_establish` before it returns,
+  under the owner, so the retry walks the scope fresh instead of failing on the
+  same row; a reattach whose establishment was superseded by a deferred begin
+  (the only fence move possible under its reopen lock) retries once under the
+  moved fence before skipping the scope.
+- A FRESH `Ready` cursor carrying an identity is an `AccountContract` failure:
+  a head cursor reconstructs none of the baseline the consumer may lack, so a
+  provider with identity generations establishes through inventory. A STORED
+  `Ready` cursor is adopted when its generation is its lineage's. One with no
+  lineage predates lineages (the engine that wrote it never announced): its
+  lineage begins at its generation, keeping the cursor and purging the scope's
+  backfill rows, so a folder upgraded from that engine walks its history once
+  more. One of another generation is condemned and the scope restarts, and so
+  is a folder cursor naming no generation under a present lineage.
+- Accepted, because each heals without wrong data persisting: a reattach that
+  aborts after its staged walk began a lineage leaves that retirement in force
+  (it reflects the server's current generation, and the scope is left as it
+  was before the reattach); a deferred-attach cursor installed over a staged
+  one of a newer lineage cuts over, and its first publication is refused and
+  restarts the scope; a pre-v4 receipt replayed after an account clear can
+  recreate an older position with no lineage, which the provider's own
+  generation check sends back through a restart and a fresh announcing walk.
+- A live drive captures its fence with its input position; once a begin or
+  reset moves the fence, it publishes and installs nothing and asks for a
+  restart (a quiet stop when its drive generation is gone too).
+
+The pins: `an_empty_renumbered_folder_announces_its_generation_and_retires_the_old_lineage`,
+`a_same_generation_repair_keeps_the_lineage_and_its_rows`,
+`a_return_to_an_earlier_generation_does_not_revive_its_writes`,
+`a_resumed_walk_selecting_another_generation_publishes_nothing`,
+`a_live_drive_announces_its_input_generation_and_stops_after_a_begin`,
+`an_account_clear_does_not_stall_a_scope_without_generations`,
+`a_provider_supplied_retirement_is_refused`,
+`a_preempting_acquirer_cancels_the_preemptible_holder`,
+`a_preemptible_acquirer_behind_a_waiting_preemptor_starts_preempted`,
+`the_public_page_door_refuses_a_caller_built_retirement`,
+`a_resume_never_begins_over_a_present_lineage`,
+`a_drive_of_a_cursor_outside_the_registry_mints_nothing`,
+`a_failed_walk_hands_back_the_fence_its_begin_minted`,
+`a_standalone_drive_announces_nothing`,
+`an_empty_backfill_of_another_generation_concludes_nothing`,
+`a_page_checkpoint_of_another_generation_is_refused_at_the_page`,
+`an_establishment_waits_for_the_scope_owner_before_it_reads_or_walks`, the
+`ready_lineage_tests` and `a_lineage_begin_purges_the_scope_rows_and_nothing_else`.
+`an_identity_stamp_on_a_wide_scope_publishes_no_membership_generation` pins that
+a wider scope's stamp forwards nothing more than its entries.
 
 ### Batch boundary validation
 
@@ -4462,8 +4584,30 @@ pub trait CheckpointStore: Send + Sync {
         account: &'a AccountId,
         scope: &'a CursorScope,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+    fn get_scope_lineage<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ScopeLineage>, Error>> + Send + 'a>>;
+    fn begin_scope_lineage<'a>(
+        &'a self,
+        account: &'a AccountId,
+        begin: LineageBegin,
+        ledger: DebtLedger,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
 }
 ```
+
+The two lineage methods are required. `begin_scope_lineage` is one atomic
+operation: store `begin.lineage` as the scope's lineage, persist `ledger`, delete
+every backfill row of `begin.scope` (completion marker included) and, when
+`begin.delete_change_cursor`, its change cursor. A crash between the lineage
+write and the deletes would leave a cursor of the old generation beside a lineage
+of the new one, which a later return to the old generation would adopt.
+`clear_account_checkpoints` deletes the account's lineages with its other rows.
+A store wrapping another can implement both with
+`bifrost_sync::delegate_scope_lineage!(field)`. The engine assumes one attached
+engine per account and store; the lineage is not a cross-process fence.
 
 `get_backfill` implementations MUST select rows with
 `backfill_checkpoint_is_later`, including when maintaining a latest-row index.
@@ -4585,8 +4729,10 @@ checkpoint write. Repair resolution and acknowledgement can arrive in either
 order; the writer combines them before discharging debt. Withholding preserves the existing
 retirement and ledger rules; it does not announce a durable checkpoint.
 `Error::AckRejected(AckRejection)` identifies unknown publications, routing
-mismatches and invalid envelopes before writing. `Error::AckStore` preserves the
-store's original error after a valid ack, distinct from caller rejection.
+mismatches, invalid envelopes and publications of a retired scope lineage
+(`RetiredLineage`, see "Identity generations") before writing. `Error::AckStore`
+preserves the store's original error after a valid ack, distinct from caller
+rejection.
 
 Scheduler pressure is `AdmissionFailure::LaneFull { priority, capacity }`.
 Forgotten account budgets, poisoned budget locks and closed pools retain distinct
@@ -5690,9 +5836,12 @@ Cursor and backfill inspection contracts:
   through waits and drops on completion, refusal or cancellation.
 - Account writers bind every issued acknowledgement receipt to their account
   id and check that binding before resolving live claims or restart replay.
-  Acknowledgement token format version 2 authenticates this account id, and
-  version 3 adds the signing key's id. The decode window is versions 2 and 3:
-  a version 2 token names no key and is tried against every keyring key.
+  Acknowledgement token format version 2 authenticates this account id,
+  version 3 adds the signing key's id, and version 4 adds the scope lineage the
+  publication was admitted under. The decode window is versions 2 to 4: a
+  version 2 token names no key and is tried against every keyring key, and a
+  version 2 or 3 token decodes with no lineage, which the writer refuses for a
+  scope that has one (`RetiredLineage`).
   Version 1 cannot be migrated safely because it contains no account identity. Standalone unbound coverage registries remain
   usable together, but their receipts are refused by account-bound writers.
 - Standalone `PendingCoverage::supersede` changes live claims only. It cannot

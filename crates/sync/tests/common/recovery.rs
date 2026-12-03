@@ -56,6 +56,8 @@ impl PoisonedStore {
 }
 
 impl CheckpointStore for PoisonedStore {
+    bifrost_sync::delegate_scope_lineage!(inner);
+
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a AccountId,

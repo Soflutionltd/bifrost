@@ -88,6 +88,100 @@ pub(in crate::engine) async fn establishment(
     }
 }
 
+/// A successful establishment.
+pub(in crate::engine) struct Established {
+    pub(in crate::engine) origin: EstablishOrigin,
+    /// The scope lineage the installed cursor belongs to, read while the
+    /// establishment still owned the scope.
+    pub(in crate::engine) lineage: Option<crate::cursor::LineageId>,
+    /// The scope's establishment owner, still held. A caller that installs
+    /// the cursor somewhere other than the live registry - a reattach staging
+    /// its topology - holds it until that cursor is live, so no other
+    /// establishment can begin a lineage between the two. Others drop it.
+    pub(in crate::engine) owner: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// What a `Ready` cursor's lineage allows. See `crate::cursor::lineage`.
+pub(in crate::engine) enum ReadyLineage {
+    /// Adopt the cursor, under the fence `ready_lineage` left in its `fence`.
+    Adopted,
+    /// A stored cursor of another lineage: drop it and walk afresh.
+    Condemned,
+}
+
+/// Judge a `Ready` cursor against the scope's lineage before it is installed.
+///
+/// A scope the engine does not announce for, or a cursor naming no
+/// generation, is adopted as before. Otherwise:
+///
+/// - A FRESH cursor is refused as a provider contract failure. A head cursor
+///   reconstructs nothing: the consumer may hold rows of another generation,
+///   or none of this one's baseline, and only an inventory walk can supply
+///   that. Every provider with identity generations establishes through
+///   inventory.
+/// - A STORED cursor whose generation is the lineage's is adopted.
+/// - A stored cursor with no lineage at all predates lineages: the engine
+///   that wrote it never announced, so it is continuous with the consumer's
+///   rows. Its lineage begins at its generation, keeping the cursor and
+///   purging the scope's backfill rows, whose generation nothing recorded (the
+///   history is walked once more).
+/// - A stored cursor of any other generation is condemned.
+///
+/// `fence` is the caller's walk fence; a bootstrap begin moves the scope's
+/// fence and writes the new one back, failed store write included.
+pub(in crate::engine) async fn ready_lineage(
+    account: &dyn Account,
+    writer: &WriterHandle,
+    scope: &CursorScope,
+    cursor: &ChangeCursor,
+    origin: EstablishOrigin,
+    fence: &mut crate::cursor::ScopeFence,
+) -> Result<ReadyLineage, Error> {
+    let Some(generation) = crate::cursor::lineage::announced_generation(
+        scope,
+        account.cursor_identity(cursor).as_ref(),
+    ) else {
+        // A cursor naming no generation is adopted as before - unless its
+        // folder already has a lineage, which only a generation-bearing
+        // provider could have begun. Such a cursor cannot be the lineage's,
+        // and adopting it would publish unannounced data the lineage refuses.
+        if crate::cursor::lineage::announced_membership(scope).is_some()
+            && writer.load_lineage(scope.clone()).await?.is_some()
+        {
+            return Ok(ReadyLineage::Condemned);
+        }
+        return Ok(ReadyLineage::Adopted);
+    };
+    if origin == EstablishOrigin::CreatedFresh {
+        return Err(Error::Account(
+            crate::engine_errors::fresh_cursor_contract_error(
+                Some(&bifrost_types::Checkpoint::Change(cursor.clone())),
+                bifrost_types::AccountOperation::EstablishCursor,
+                scope,
+            ),
+        ));
+    }
+    match writer.load_lineage(scope.clone()).await? {
+        Some(lineage) if lineage.generation == generation => Ok(ReadyLineage::Adopted),
+        Some(_) => Ok(ReadyLineage::Condemned),
+        None => match writer
+            .begin_lineage(scope.clone(), generation, false, *fence)
+            .await
+        {
+            Ok((_, minted)) => {
+                *fence = minted;
+                Ok(ReadyLineage::Adopted)
+            }
+            Err(failure) => {
+                if let Some(minted) = failure.minted {
+                    *fence = minted;
+                }
+                Err(failure.error)
+            }
+        },
+    }
+}
+
 /// Re-establish a single scope using the shared establishment decision.
 ///
 /// `walk_fence` is the scope fence the CALLER's ownership of this
@@ -98,6 +192,16 @@ pub(in crate::engine) async fn establishment(
 /// would publish and install past every conditional check. Every install is
 /// therefore `put_if` against `walk_fence`, both fusions take it as their
 /// `expected_fence`, and a moved fence ends the call with `Error::Superseded`.
+///
+/// The one fence move this establishment makes itself - a scope lineage begin,
+/// by its walk or by a stored cursor's bootstrap - is written back into
+/// `walk_fence` whatever the outcome, so a caller that retries continues under
+/// it instead of reading its own begin as a reset that superseded it.
+///
+/// Success also answers the scope lineage the installed cursor belongs to,
+/// read while this establishment still owns the scope: read after, another
+/// establishment's begin could pair a staged cursor with a lineage it does not
+/// belong to.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine) async fn run_establish(
     account_id: &AccountId,
@@ -113,10 +217,31 @@ pub(in crate::engine) async fn run_establish(
     reattach_attempt: Option<crate::engine::ReattachAttempt>,
     ctx: &RecoveryContext<'_>,
     pacing: &mut RepairPacing,
-    walk_fence: crate::cursor::ScopeFence,
-) -> Result<EstablishOrigin, Error> {
+    walk_fence: &mut crate::cursor::ScopeFence,
+) -> Result<Established, Error> {
+    let owned_scope = scope.clone();
+    let lineage_of = move |coverage: &PendingCoverage| match coverage.lineage(&owned_scope) {
+        Some(crate::cursor::lineage::LineageGate::Present(lineage)) => Some(lineage.id),
+        _ => None,
+    };
     let result = async {
         let _activity = control.begin_activity().ok_or(Error::Paused)?;
+        // The scope's establishment owner, taken before the store read and
+        // every admission below and held to the cursor install. Waiting for it
+        // holds no admission, so a holder that needs the last permit gets it.
+        // Every caller is a recovery path under the reopen lock, so it
+        // preempts a deferred-attach walk rather than waiting it out.
+        let owner = coverage.establishment_owner(&scope);
+        let owner = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Err(Error::ShuttingDown),
+            owner = owner.acquire_preempting() => owner,
+        };
+        // The previous holder may have reset, deleted or re-established the
+        // scope while this waited.
+        if coverage.scope_fence(&scope) != *walk_fence {
+            return Err(Error::Superseded);
+        }
         // Only a reattach passes an attempt. Its resume read claims a still
         // provisional row through the writer. An ordinary read (the live
         // scope's recovery) is shown a still-provisional row as absent and
@@ -156,7 +281,7 @@ pub(in crate::engine) async fn run_establish(
         let admitted = pacing
             .admit(ctx, control, Some(account), Some(&scope))
             .await?;
-        if coverage.scope_fence(&scope) != walk_fence {
+        if coverage.scope_fence(&scope) != *walk_fence {
             return Err(Error::Superseded);
         }
         // Only consume the previous failure's local hold after admission has
@@ -169,32 +294,58 @@ pub(in crate::engine) async fn run_establish(
         pacing.local_deadline = None;
         let decision = establishment(account, &scope, stored).await?;
         drop(admitted);
-        let (classified_as_inventory, resume_stream) = match decision {
+        let (classified_as_inventory, resume_stream, resumed) = match decision {
             Establishment::Ready(cursor) => {
+                match ready_lineage(account, writer, &scope, &cursor, origin, walk_fence).await? {
+                    ReadyLineage::Adopted => {}
+                    ReadyLineage::Condemned => {
+                        // A stored cursor of another lineage cannot have been
+                        // reached by the consumer's rows: drop it and ask for
+                        // the fresh walk a restart runs. The reset moves the
+                        // fence; it is this establishment's own move (it owns
+                        // the scope, under the reopen lock every caller
+                        // holds), so the retry continues under it rather than
+                        // reading it as a reset that superseded the walk. The
+                        // reset raises the fence before its store write, so it
+                        // is adopted whether or not that write succeeded.
+                        let reset = writer.reset_scope_for_restart(scope.clone()).await;
+                        *walk_fence = coverage.scope_fence(&scope);
+                        reset?;
+                        return Err(Error::Account(crate::engine_errors::restart_scope_error(
+                            scope.clone(),
+                            bifrost_types::AccountOperation::EstablishCursor,
+                        )));
+                    }
+                }
                 if persist_ready && origin == EstablishOrigin::CreatedFresh {
                     // Establishment proves no coverage; preserve the ledger.
                     writer.persist_established(cursor.clone()).await?;
                 }
-                if !cursors.put_if(cursor, || coverage.scope_fence(&scope) == walk_fence) {
+                let fence = *walk_fence;
+                if !cursors.put_if(cursor, || coverage.scope_fence(&scope) == fence) {
                     return Err(Error::Superseded);
                 }
-                return Ok(origin);
+                return Ok(Established {
+                    origin,
+                    lineage: lineage_of(&coverage),
+                    owner,
+                });
             }
             Establishment::Resume {
+                cursor,
                 classified_as_inventory,
                 stream,
-                ..
-            } => (Some(classified_as_inventory), stream),
-            Establishment::Inventory => (None, None),
+            } => (Some(classified_as_inventory), stream, Some(cursor)),
+            Establishment::Inventory => (None, None, None),
         };
         let _admitted = pacing
             .admit(ctx, control, Some(account), Some(&scope))
             .await?;
-        if coverage.scope_fence(&scope) != walk_fence {
+        if coverage.scope_fence(&scope) != *walk_fence {
             return Err(Error::Superseded);
         }
         let fusion = crate::multiplexer::InventoryFusion {
-            expected_fence: walk_fence,
+            expected_fence: *walk_fence,
             account_id: account_id.clone(),
             cursors: Arc::clone(&cursors),
             publisher: PagePublisher::new(
@@ -204,23 +355,58 @@ pub(in crate::engine) async fn run_establish(
                 shutdown.clone(),
             ),
             generation: coverage.next_generation(),
+            adopted: std::sync::Mutex::new(None),
         };
-        let outcome = match classified_as_inventory {
-            Some(classified) => {
+        let resuming = resumed.is_some();
+        let outcome = match (classified_as_inventory, resumed) {
+            (Some(classified), Some(resumed)) => {
                 fusion
-                    .run_resume_stream_with_broadcast(scope.clone(), classified, resume_stream)
-                    .await?
+                    .run_resume_stream_with_broadcast(
+                        account,
+                        &resumed,
+                        scope.clone(),
+                        classified,
+                        resume_stream,
+                    )
+                    .await
             }
-            None => fusion.run_with_broadcast(account, scope).await?,
+            _ => fusion.run_with_broadcast(account, scope.clone()).await,
         };
+        if let Some(adopted) = fusion.adopted_fence() {
+            *walk_fence = adopted;
+        }
+        let outcome = outcome?;
         match outcome {
             crate::multiplexer::FusionOutcome::Established
-            | crate::multiplexer::FusionOutcome::NoCursor => Ok(origin),
+            | crate::multiplexer::FusionOutcome::NoCursor => Ok(Established {
+                origin,
+                lineage: lineage_of(&coverage),
+                owner,
+            }),
             crate::multiplexer::FusionOutcome::Invalidated => Err(Error::Superseded),
             // Lost delivery is unfinished establishment, not successful NoCursor.
             // Keep it in the owner's bounded retry policy.
             crate::multiplexer::FusionOutcome::Undelivered => Err(Error::InventoryUndelivered),
             crate::multiplexer::FusionOutcome::Terminated(error) => {
+                // A resumed walk that asks for its scope to restart condemned
+                // the stored position it resumed (its selection is another
+                // generation, or its lineage is). Retrying would resume the
+                // same row and fail the same way - for a reattach, once per
+                // account restart until the budget pauses the account. Drop
+                // the row now, under the owner; the retry walks the scope
+                // fresh, under the fence this reset moved.
+                if resuming
+                    && matches!(
+                        error.recovery(),
+                        bifrost_types::RecoveryClass::Engine(
+                            bifrost_types::EngineDirective::RestartScope(restart)
+                        ) if *restart == scope
+                    )
+                {
+                    let reset = writer.reset_scope_for_restart(scope.clone()).await;
+                    *walk_fence = coverage.scope_fence(&scope);
+                    reset?;
+                }
                 Err(Error::EstablishCursorTerminated(error))
             }
         }
@@ -230,4 +416,239 @@ pub(in crate::engine) async fn run_establish(
         pacing.observe(ctx, error);
     }
     result
+}
+
+#[cfg(test)]
+mod ready_lineage_tests {
+    use super::*;
+    use crate::cursor::{CheckpointStore, InMemoryCheckpointStore, LineageBegin, ScopeLineage};
+
+    fn scope() -> CursorScope {
+        CursorScope::Folder(bifrost_types::FolderId("inbox".into()))
+    }
+
+    fn classify(cursor: &ChangeCursor) -> Option<bifrost_types::IdentityGeneration> {
+        cursor
+            .server_state
+            .bytes
+            .first()
+            .map(|tag| bifrost_types::IdentityGeneration(vec![*tag]))
+    }
+
+    fn stub() -> crate::test_common::StubAccount {
+        let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+        account.cursor_identity = Some(classify);
+        account
+    }
+
+    fn writer_over(
+        store: Arc<InMemoryCheckpointStore>,
+    ) -> (WriterHandle, Arc<crate::cursor::PendingCoverage>) {
+        let account = AccountId("ready".into());
+        let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+        let (boundary, view) = crate::cancel::Boundary::new();
+        let (priority, p) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+        let (bandwidth, b) = tokio::sync::watch::channel(None);
+        let control = SyncControl::new_with_publications(
+            account.clone(),
+            boundary,
+            priority,
+            bandwidth,
+            Arc::clone(&coverage),
+        );
+        std::mem::forget((view, p, b));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let store: Arc<crate::cursor::DynCheckpointStore> = store;
+        tokio::spawn(super::writer::ack_writer(
+            account,
+            store,
+            control,
+            Arc::clone(&coverage),
+            rx,
+        ));
+        (WriterHandle::new(tx), coverage)
+    }
+
+    fn account_id() -> AccountId {
+        AccountId("ready".into())
+    }
+
+    async fn seed(store: &InMemoryCheckpointStore, lineage: Option<u8>) {
+        if let Some(tag) = lineage {
+            store
+                .begin_scope_lineage(
+                    &account_id(),
+                    LineageBegin {
+                        scope: scope(),
+                        lineage: ScopeLineage {
+                            id: crate::cursor::LineageId::mint(),
+                            generation: bifrost_types::IdentityGeneration(vec![tag]),
+                        },
+                        delete_change_cursor: false,
+                    },
+                    crate::cursor::DebtLedger::default(),
+                )
+                .await
+                .expect("seed lineage");
+        }
+        store
+            .put_change_cursor(
+                &account_id(),
+                crate::test_common::cursor_for(&scope(), b"G1"),
+            )
+            .await
+            .expect("seed cursor");
+        store
+            .put_backfill(
+                &account_id(),
+                bifrost_types::BackfillCheckpoint {
+                    scope: scope(),
+                    partition: crate::backfill::marker::BackfillKey::Complete.encode(),
+                    progress_marker: None,
+                    progress: bifrost_types::BackfillProgress::default(),
+                    envelope_version: bifrost_types::TraitEnvelopeVersion::new(
+                        crate::cursor::ENGINE_VERSION,
+                    ),
+                },
+            )
+            .await
+            .expect("seed completion");
+    }
+
+    /// A head cursor of a provider with identity generations reconstructs
+    /// nothing the consumer may lack, so it is a contract failure rather than
+    /// an establishment.
+    #[tokio::test]
+    async fn a_fresh_ready_cursor_with_an_identity_is_a_contract_failure() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let (writer, coverage) = writer_over(Arc::clone(&store));
+        let result = ready_lineage(
+            &stub(),
+            &writer,
+            &scope(),
+            &crate::test_common::cursor_for(&scope(), b"G1"),
+            EstablishOrigin::CreatedFresh,
+            &mut coverage.scope_fence(&scope()),
+        )
+        .await;
+        let Err(Error::Account(error)) = result else {
+            panic!("a fresh identity-bearing Ready cursor must be refused");
+        };
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Internal(
+                bifrost_types::InternalErrorKind::AccountContract
+            )
+        );
+        assert!(
+            store
+                .get_scope_lineage(&account_id(), &scope())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// The upgrade path: a stored cursor written by an engine that never
+    /// announced has no lineage. It is adopted, and its lineage begins at its
+    /// own generation; the backfill rows, whose generation nothing recorded,
+    /// are purged so the history is walked once more.
+    #[tokio::test]
+    async fn a_stored_cursor_without_a_lineage_bootstraps_one_and_purges_backfill() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        seed(&store, None).await;
+        let (writer, coverage) = writer_over(Arc::clone(&store));
+        let fence = coverage.scope_fence(&scope());
+        let mut adopted = fence;
+        let judged = ready_lineage(
+            &stub(),
+            &writer,
+            &scope(),
+            &crate::test_common::cursor_for(&scope(), b"G1"),
+            EstablishOrigin::ResumedStored,
+            &mut adopted,
+        )
+        .await
+        .expect("bootstrap");
+        assert!(
+            matches!(judged, ReadyLineage::Adopted),
+            "a pre-lineage cursor is adopted"
+        );
+        assert_ne!(adopted, fence, "the bootstrap begin moved the fence");
+        assert_eq!(adopted, coverage.scope_fence(&scope()));
+        let lineage = store
+            .get_scope_lineage(&account_id(), &scope())
+            .await
+            .unwrap()
+            .expect("lineage begun");
+        assert_eq!(
+            lineage.generation,
+            bifrost_types::IdentityGeneration(vec![b'G'])
+        );
+        assert!(
+            store
+                .get_change_cursor(&account_id(), &scope())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_backfill(&account_id(), &scope())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A folder cursor naming no generation, under a lineage only a
+    /// generation-bearing provider could have begun, is not the lineage's.
+    #[tokio::test]
+    async fn a_cursor_without_a_generation_is_condemned_under_a_lineage() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        seed(&store, Some(b'G')).await;
+        let (writer, coverage) = writer_over(Arc::clone(&store));
+        let judged = ready_lineage(
+            &stub(),
+            &writer,
+            &scope(),
+            &crate::test_common::cursor_for(&scope(), b""),
+            EstablishOrigin::ResumedStored,
+            &mut coverage.scope_fence(&scope()),
+        )
+        .await
+        .expect("judged");
+        assert!(matches!(judged, ReadyLineage::Condemned));
+    }
+
+    /// A stored cursor of a generation its lineage does not name cannot be
+    /// continuous with the consumer's rows; only a fresh walk repairs it. One
+    /// that matches is adopted with every row kept.
+    #[tokio::test]
+    async fn a_stored_cursor_is_judged_against_its_lineage() {
+        for (lineage, condemned) in [(b'H', true), (b'G', false)] {
+            let store = Arc::new(InMemoryCheckpointStore::new());
+            seed(&store, Some(lineage)).await;
+            let (writer, coverage) = writer_over(Arc::clone(&store));
+            let judged = ready_lineage(
+                &stub(),
+                &writer,
+                &scope(),
+                &crate::test_common::cursor_for(&scope(), b"G1"),
+                EstablishOrigin::ResumedStored,
+                &mut coverage.scope_fence(&scope()),
+            )
+            .await
+            .expect("judged");
+            assert_eq!(matches!(judged, ReadyLineage::Condemned), condemned);
+            assert!(
+                store
+                    .get_backfill(&account_id(), &scope())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "judging writes nothing: the condemnation's restart does the deleting"
+            );
+        }
+    }
 }

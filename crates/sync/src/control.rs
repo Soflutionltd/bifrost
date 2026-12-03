@@ -436,10 +436,11 @@ impl SyncControl {
         checkpoint: Checkpoint,
         claim: crate::cursor::CoverageClaim,
         expected_fence: crate::cursor::ScopeFence,
+        lineage: &crate::cursor::coverage::LineageClaim,
     ) -> Result<crate::cursor::AckToken, crate::cursor::CoverageClaim> {
         self.inner
             .publications
-            .register_if_fence(checkpoint, claim, expected_fence, None)
+            .register_if_fence(checkpoint, claim, expected_fence, None, lineage)
     }
 
     /// The completion-marker flavour of [`Self::publish_checkpoint_if_fence`]:
@@ -461,6 +462,7 @@ impl SyncControl {
             },
             expected_fence,
             Some(walk_watermark),
+            &crate::cursor::coverage::LineageClaim::Current,
         )
     }
 
@@ -470,6 +472,35 @@ impl SyncControl {
         self.inner.publications.raise_scope_fence(scope);
     }
 
+    /// A live change publication: report-less, and admitted only while the
+    /// drive's fence still holds and the scope's lineage names the generation
+    /// the drive announces. A refusal mints nothing.
+    pub(crate) fn publish_live_checkpoint(
+        &self,
+        checkpoint: Checkpoint,
+        expected_fence: crate::cursor::ScopeFence,
+        lineage: &crate::cursor::coverage::LineageClaim,
+    ) -> Option<crate::cursor::AckToken> {
+        let generation = self.inner.publications.next_generation();
+        self.inner
+            .publications
+            .register_if_fence(
+                checkpoint,
+                crate::cursor::CoverageClaim {
+                    reports: Vec::new(),
+                    generation,
+                },
+                expected_fence,
+                None,
+                lineage,
+            )
+            .ok()
+    }
+
+    /// An unconditional report-less registration, for tests that stage a live
+    /// publication without a drive. Production live publications go through
+    /// [`Self::publish_live_checkpoint`].
+    #[cfg(test)]
     pub(crate) fn publish_checkpoint_without_report(
         &self,
         checkpoint: Checkpoint,

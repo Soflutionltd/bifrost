@@ -536,6 +536,7 @@ async fn writer_boundary_case(stored_inventory: bool, exhaust: bool) {
     let writer = WriterHandle::new(writer_tx);
     let ctx = fixture.ctx(&writer);
     let mut pacing = RepairPacing::default();
+    let mut walk_fence = PendingCoverage::initial_fence();
     if exhaust {
         fixture.hold(100);
     }
@@ -553,7 +554,7 @@ async fn writer_boundary_case(stored_inventory: bool, exhaust: bool) {
         None,
         &ctx,
         &mut pacing,
-        PendingCoverage::initial_fence(),
+        &mut walk_fence,
     );
     tokio::pin!(establish);
     if exhaust {
@@ -612,6 +613,7 @@ async fn unreadable_stored_envelope_returns_error_without_reset_request() {
     let mut invalid = common::cursor_for(&SCOPE, b"legacy-page");
     invalid.envelope_version = bifrost_types::TraitEnvelopeVersion::new(u32::MAX);
     let mut pacing = RepairPacing::default();
+    let mut walk_fence = PendingCoverage::initial_fence();
     let establish = run_establish(
         &fixture.id,
         account.as_ref(),
@@ -626,7 +628,7 @@ async fn unreadable_stored_envelope_returns_error_without_reset_request() {
         Some(crate::engine::ReattachAttempt::for_test(44)),
         &ctx,
         &mut pacing,
-        PendingCoverage::initial_fence(),
+        &mut walk_fence,
     );
     tokio::pin!(establish);
 
@@ -1320,6 +1322,7 @@ async fn run_establish_judges_its_installs_against_the_fence_it_was_given() {
         let old = ctx.coverage.scope_fence(&SCOPE);
         ctx.coverage.raise_scope_fence(&SCOPE);
         let mut receiver = ctx.delivery.observe();
+        let mut stale = old;
         let result = run_establish(
             &fixture.id,
             account.as_ref(),
@@ -1334,7 +1337,7 @@ async fn run_establish_judges_its_installs_against_the_fence_it_was_given() {
             None,
             &ctx,
             &mut RepairPacing::default(),
-            old,
+            &mut stale,
         )
         .await;
         assert!(matches!(result, Err(Error::Superseded)));
@@ -1391,11 +1394,11 @@ async fn a_parked_schema_reset_after_a_completed_one_only_establishes() {
 #[test]
 fn a_superseded_scope_is_skipped_by_a_reattach_not_failed() {
     assert_eq!(
-        reattach_scope_step(&Err(Error::Superseded)),
+        reattach_scope_step::<EstablishOrigin>(&Err(Error::Superseded)),
         ReattachScopeStep::Skip
     );
     assert_eq!(
-        reattach_scope_step(&Err(Error::ShuttingDown)),
+        reattach_scope_step::<EstablishOrigin>(&Err(Error::ShuttingDown)),
         ReattachScopeStep::Fail
     );
     assert_eq!(
@@ -1822,4 +1825,65 @@ async fn provider_deletion_waits_for_the_topology_transaction_before_retiring() 
     deletion.await;
     assert_ne!(fixture.slot.coverage.scope_fence(&SCOPE), fence);
     fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
+/// Two establishments of one scope never overlap: while another owns the
+/// scope, an establishment neither reads the stored cursor nor admits a walk,
+/// so a walk numbered first cannot select after a later one and announce an
+/// older generation over a newer one. The owner is taken before admission
+/// and holds none while it waits, and it preempts the deferred-attach walk
+/// holding it rather than waiting on a provider stream that may never yield.
+#[tokio::test(start_paused = true)]
+async fn an_establishment_waits_for_the_scope_owner_before_it_reads_or_walks() {
+    let account = Arc::new(account());
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::clone(
+        &account,
+    )])))
+    .await;
+    let (writer_tx, mut writer_rx) = mpsc::channel(8);
+    let writer = WriterHandle::new(writer_tx);
+    let ctx = fixture.ctx(&writer);
+    // Held the way the deferred-attach worker holds it: preemptibly.
+    let (held, walk) = ctx
+        .coverage
+        .establishment_owner(&SCOPE)
+        .acquire_preemptible(&tokio_util::sync::CancellationToken::new())
+        .await;
+    let mut pacing = RepairPacing::default();
+    let mut walk_fence = PendingCoverage::initial_fence();
+    let establish = run_establish(
+        &fixture.id,
+        account.as_ref(),
+        SCOPE,
+        Arc::clone(&ctx.cursors),
+        &writer,
+        Arc::clone(&ctx.delivery),
+        &ctx.control,
+        Arc::clone(&ctx.coverage),
+        false,
+        &ctx.shutdown,
+        None,
+        &ctx,
+        &mut pacing,
+        &mut walk_fence,
+    );
+    tokio::pin!(establish);
+    tokio::select! {
+        biased;
+        _ = &mut establish => panic!("finished while another establishment owned the scope"),
+        request = writer_rx.recv() => {
+            panic!("read the stored cursor while another establishment owned the scope: {request:?}")
+        }
+        () = turns() => {}
+    }
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 0);
+    // A recovery path does not wait out the holder's walk: it stops it.
+    assert!(walk.is_cancelled(), "the preemptible walk was preempted");
+    drop(held);
+    let request = tokio::select! {
+        biased;
+        _ = &mut establish => panic!("establishment must read the stored cursor first"),
+        request = writer_rx.recv() => request.expect("cursor read"),
+    };
+    assert!(matches!(request, WriterRequest::GetChangeCursor { .. }));
 }

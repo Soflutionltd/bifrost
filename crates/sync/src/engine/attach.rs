@@ -345,6 +345,7 @@ impl SyncEngine {
                     scope.clone(),
                     stored.remove(&scope),
                     Arc::clone(&cursors),
+                    pending_coverage.scope_fence(&scope),
                 )
                 .await;
             match established {
@@ -731,10 +732,40 @@ impl SyncEngine {
         scope: CursorScope,
         stored: Option<ChangeCursor>,
         cursors: Arc<CursorRegistry>,
+        fence: crate::cursor::ScopeFence,
     ) -> Result<InitialScope, Error> {
         let fresh = stored.is_none();
         match super::establish::establishment(account, &scope, stored).await? {
             super::establish::Establishment::Ready(cursor) => {
+                // Nothing publishes yet, so no establishment owner is needed:
+                // the lineage judgement runs before any producer exists.
+                let origin = if fresh {
+                    super::establish::EstablishOrigin::CreatedFresh
+                } else {
+                    super::establish::EstablishOrigin::ResumedStored
+                };
+                // Producers start only after attach, and each reads the scope
+                // fence when it starts, so the fence a bootstrap begin moves
+                // needs no carrying here.
+                let mut fence = fence;
+                match super::establish::ready_lineage(
+                    account, writer, &scope, &cursor, origin, &mut fence,
+                )
+                .await?
+                {
+                    super::establish::ReadyLineage::Adopted => {}
+                    super::establish::ReadyLineage::Condemned => {
+                        // A stored cursor of a retired lineage: drop it and
+                        // establish the scope by a fresh walk, as a restart
+                        // would. The caller re-reads the moved fence.
+                        writer.reset_scope_for_restart(scope.clone()).await?;
+                        return Ok(InitialScope::DeferredInventory(DeferredInventory {
+                            epoch: cursors.lifecycle_epoch(&scope),
+                            fence: crate::cursor::PendingCoverage::initial_fence(),
+                            kind: DeferredKind::Start(scope),
+                        }));
+                    }
+                }
                 if fresh {
                     // No coverage claim: the single writer preserves debt.
                     writer.persist_established(cursor.clone()).await?;
@@ -814,7 +845,7 @@ pub(super) async fn run_deferred_inventory_establishment(
     let mut queue: std::collections::VecDeque<DeferredInventory> = scopes.into();
     let mut held_in_a_row = 0_usize;
     let mut earliest_hold: Option<std::time::Duration> = None;
-    'queue: while let Some(inventory) = queue.pop_front() {
+    'queue: while let Some(mut inventory) = queue.pop_front() {
         // Subscription is not permanent: the last reader may leave during a
         // walk or between scopes. Keep undelivered work here until a reader
         // joins, without spending recovery retries or polling the provider.
@@ -852,6 +883,26 @@ pub(super) async fn run_deferred_inventory_establishment(
             if !control.wait_until_running(&shutdown).await {
                 return;
             }
+            // The scope's establishment owner, before admission (the lock
+            // order every establishment keeps) and held through the walk's
+            // cursor install. It is released when this loop body ends, so the
+            // follow-ups below - an `EstablishIfAbsent` request, a recovery
+            // dispatch - never wait while holding it. Held PREEMPTIBLY: a
+            // recovery path that needs the scope cancels `walk`, and this
+            // walk stops at its next provider poll and queues the scope again
+            // rather than holding the reopen lock hostage on a stream that may
+            // never yield (see `EstablishmentOwner`).
+            let owner = coverage.establishment_owner(&scope);
+            let (owner_guard, walk) = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                held = owner.acquire_preemptible(&shutdown) => held,
+            };
+            // Another establishment (a reattach's, a restart's) may have
+            // installed the scope while this waited: nothing is left to do.
+            if cursors.snapshot(&scope).is_some() {
+                continue 'queue;
+            }
             let gate = super::drive_start::DriveStart {
                 current: &account,
                 control: &control,
@@ -860,17 +911,28 @@ pub(super) async fn run_deferred_inventory_establishment(
                 account_id: &account_id,
                 shutdown: &shutdown,
             };
-            let admitted = match gate
-                .admit_drive(
+            // The admission wait races the preemption: a recovery path that
+            // needs the scope must not wait out this worker's queue position.
+            let admission = tokio::select! {
+                biased;
+                () = walk.cancelled(), if !shutdown.is_cancelled() => None,
+                admission = gate.admit_drive(
                     bifrost_types::ThrottleWork::Scope(&scope),
                     crate::scheduler::WorkKind::Backfill,
-                )
-                .await
-            {
+                ) => Some(admission),
+            };
+            let Some(admission) = admission else {
+                drop(owner_guard);
+                queue.push_back(inventory);
+                continue 'queue;
+            };
+            let admitted = match admission {
                 Ok(admitted) => admitted,
                 Err(super::drive_start::StartRefused::ShuttingDown) => return,
                 Err(super::drive_start::StartRefused::Paused) => continue,
                 Err(super::drive_start::StartRefused::Held { until, .. }) => {
+                    // Never sleep out a hold while owning the scope.
+                    drop(owner_guard);
                     let wait = until.saturating_duration_since(tokio::time::Instant::now());
                     queue.push_back(inventory);
                     held_in_a_row += 1;
@@ -888,6 +950,13 @@ pub(super) async fn run_deferred_inventory_establishment(
             };
             held_in_a_row = 0;
             earliest_hold = None;
+            // Preempted while waiting for admission: give the scope up to the
+            // recovery path and come back to it.
+            if walk.is_cancelled() && !shutdown.is_cancelled() {
+                drop(admitted);
+                queue.push_back(inventory);
+                continue 'queue;
+            }
             let acc_arc = &admitted.incarnation;
             walked_generation = acc_arc.generation();
             let acc: &dyn Account = acc_arc.as_ref().as_ref();
@@ -913,9 +982,10 @@ pub(super) async fn run_deferred_inventory_establishment(
                     Arc::clone(&ctx.delivery),
                     control.clone(),
                     writer_tx.clone(),
-                    shutdown.clone(),
+                    walk.clone(),
                 ),
                 generation: coverage.next_generation(),
+                adopted: std::sync::Mutex::new(None),
             };
             let result = match &inventory.kind {
                 DeferredKind::Start(_) => fusion.run_with_broadcast(acc, scope.clone()).await,
@@ -923,12 +993,24 @@ pub(super) async fn run_deferred_inventory_establishment(
                     fusion.run_resume_with_broadcast(acc, cursor.clone()).await
                 }
             };
+            // A lineage begin by this walk moved the fence itself; the queued
+            // retry continues under it rather than reading it as a reset.
+            if let Some(adopted) = fusion.adopted_fence() {
+                inventory.fence = adopted;
+            }
             drop(admitted);
             if matches!(result, Err(Error::Paused)) {
                 continue;
             }
             if matches!(result, Err(Error::ShuttingDown)) {
-                return;
+                if shutdown.is_cancelled() {
+                    return;
+                }
+                // Preempted mid-walk by a recovery path. It owns the scope
+                // now; this item comes back round and finds it established,
+                // or walks it again.
+                queue.push_back(inventory);
+                continue 'queue;
             }
             break result;
         };
@@ -996,8 +1078,22 @@ pub(super) async fn run_deferred_inventory_establishment(
                     account = ?account_id,
                     scope = ?scope,
                     error = %err,
-                    "deferred inventory failed"
+                    "deferred inventory failed; restarting the scope"
                 );
+                // Dropping the item would leave the scope with no cursor and
+                // nothing to establish it for the rest of the attachment - a
+                // transient store failure (a lineage begin's, say) must not
+                // cost a folder its sync. The scoped restart retries under its
+                // own bounded budget and terminates the scope when spent.
+                ctx.recover(
+                    Some(scope.clone()),
+                    crate::engine_errors::restart_scope_error(
+                        scope,
+                        bifrost_types::AccountOperation::EstablishCursor,
+                    ),
+                    Some(walked_generation),
+                )
+                .await;
             }
         }
     }
@@ -1254,6 +1350,7 @@ mod tests {
                 scope.clone(),
                 Some(cursor.clone()),
                 Arc::clone(&cursors),
+                crate::cursor::PendingCoverage::initial_fence(),
             )
             .await
             .expect("stored cursor is deferred for the resume guard");

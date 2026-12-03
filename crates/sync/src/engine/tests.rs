@@ -1212,6 +1212,29 @@ async fn a_failed_store_write_still_frees_the_bound() {
 struct FailingTransitionStore;
 
 impl crate::cursor::store::CheckpointStore for FailingTransitionStore {
+    fn get_scope_lineage<'a>(
+        &'a self,
+        _account: &'a bifrost_types::AccountId,
+        _scope: &'a CursorScope,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<crate::cursor::ScopeLineage>, Error>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn begin_scope_lineage<'a>(
+        &'a self,
+        _account: &'a bifrost_types::AccountId,
+        _begin: crate::cursor::LineageBegin,
+        _ledger: crate::cursor::DebtLedger,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
+        Box::pin(async { Err(Error::CheckpointStore("store is down".into())) })
+    }
+
     fn clear_account_checkpoints<'a>(
         &'a self,
         _account: &'a bifrost_types::AccountId,
@@ -1315,6 +1338,8 @@ struct FailingDeleteStore {
 }
 
 impl CheckpointStore for FailingDeleteStore {
+    crate::delegate_scope_lineage!(inner);
+
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
@@ -1401,6 +1426,8 @@ struct FailingOnceStore {
 }
 
 impl CheckpointStore for FailingOnceStore {
+    crate::delegate_scope_lineage!(inner);
+
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
@@ -1514,6 +1541,8 @@ impl GatedDeleteStore {
 }
 
 impl CheckpointStore for GatedDeleteStore {
+    crate::delegate_scope_lineage!(inner);
+
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
@@ -2613,6 +2642,7 @@ async fn an_aborted_reattach_spares_a_cursor_an_ack_has_claimed() {
         tx.send(WriterRequest::ReattachInsert {
             attempt: crate::engine::ReattachAttempt::for_test(1),
             cursor: cursor(name),
+            lineage: None,
             done,
         })
         .await
@@ -2727,6 +2757,7 @@ impl ProvisionalWriter {
                     advanced_through: None,
                     envelope_version: bifrost_types::TraitEnvelopeVersion::new(1),
                 },
+                lineage: None,
                 done,
             })
             .await
@@ -3429,6 +3460,7 @@ async fn a_failed_account_clear_keeps_reattach_ownership() {
         .reattach_insert(
             crate::engine::ReattachAttempt::for_test(7),
             change_cursor(b"provisional"),
+            None,
         )
         .await
         .expect("insert");
@@ -3460,6 +3492,7 @@ async fn failed_scope_reset_ownership_case(fail_ledger: bool, transfer: bool) {
         .reattach_insert(
             crate::engine::ReattachAttempt::for_test(7),
             change_cursor(b"provisional"),
+            None,
         )
         .await
         .expect("insert");
@@ -3551,6 +3584,7 @@ async fn a_failed_scope_reset_backfill_delete_preserves_reattach_ownership() {
         .reattach_insert(
             crate::engine::ReattachAttempt::for_test(7),
             change_cursor(b"provisional"),
+            None,
         )
         .await
         .expect("insert");
@@ -3592,6 +3626,7 @@ async fn a_successful_scope_reset_releases_ownership_before_reestablishment() {
         .reattach_insert(
             crate::engine::ReattachAttempt::for_test(7),
             change_cursor(b"provisional"),
+            None,
         )
         .await
         .expect("insert");
@@ -3723,6 +3758,7 @@ async fn mismatched_ack_scopes_preserve_provisional_ownership_and_checkpoint_row
         tx.send(WriterRequest::ReattachInsert {
             attempt: crate::engine::ReattachAttempt::for_test(1),
             cursor: provisional_cursor.clone(),
+            lineage: None,
             done,
         })
         .await
@@ -3819,6 +3855,7 @@ async fn failed_rollback_ownership_case(transfer: bool) {
         .reattach_insert(
             crate::engine::ReattachAttempt::for_test(7),
             change_cursor(b"provisional"),
+            None,
         )
         .await
         .expect("insert");
@@ -3912,6 +3949,7 @@ async fn an_already_persisted_change_ack_promotes_a_provisional_row() {
         .reattach_insert(
             crate::engine::ReattachAttempt::for_test(7),
             change_cursor(b"acked"),
+            None,
         )
         .await
         .expect("insert");

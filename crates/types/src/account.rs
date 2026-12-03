@@ -391,6 +391,12 @@ pub trait Account: Send + Sync {
     /// The identity generation a change cursor was established under, as
     /// [`Self::identity_generation`] classifies ids. Pure; `None` when the
     /// cursor carries none.
+    ///
+    /// A provider whose cursors classify must establish through inventory
+    /// (`CursorEstablishment::EstablishViaInventory`) and stamp every page:
+    /// the engine announces the generation a walk selected, and refuses a
+    /// fresh `Ready` cursor carrying one, which could reconstruct none of the
+    /// baseline a consumer of another generation lacks.
     #[admission(exempt)]
     fn cursor_identity(&self, _cursor: &ChangeCursor) -> Option<IdentityGeneration> {
         None
