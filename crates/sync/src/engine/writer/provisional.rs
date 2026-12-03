@@ -21,6 +21,13 @@ pub(super) type ProvisionalMap = HashMap<CursorScope, ProvisionalRow>;
 pub(super) struct ProvisionalRow {
     pub(super) attempt: crate::engine::ReattachAttempt,
     pub(super) cursor: ChangeCursor,
+    /// The attempt's cutover refused this scope (it was retired after the
+    /// insert) and its discard has not deleted the row yet. Such a row is
+    /// never promoted by the attempt's commit and never handed to a read,
+    /// claiming one included: it is a cursor of a deleted or quarantined
+    /// scope, kept only until a delete succeeds - a retried discard, or the
+    /// purge the retirement owes.
+    pub(super) refused: bool,
 }
 
 impl ProvisionalRow {
@@ -31,8 +38,10 @@ impl ProvisionalRow {
     /// would shield an unacknowledged position from the abort that exists
     /// to delete it. Byte equality is the evidence: an equal row is the
     /// acknowledged position, whoever wrote it.
+    /// A refused row holds nothing: a replay that wrote nothing must not
+    /// promote a retired scope's cursor on byte equality.
     pub(super) fn holds(&self, checkpoint: &Checkpoint) -> bool {
-        matches!(checkpoint, Checkpoint::Change(cursor) if *cursor == self.cursor)
+        !self.refused && matches!(checkpoint, Checkpoint::Change(cursor) if *cursor == self.cursor)
     }
 }
 
@@ -107,7 +116,14 @@ impl Writer {
             )
             .await;
         if result.is_ok() {
-            provisional.insert(scope, ProvisionalRow { attempt, cursor });
+            provisional.insert(
+                scope,
+                ProvisionalRow {
+                    attempt,
+                    cursor,
+                    refused: false,
+                },
+            );
         }
         let _ = done.send(result);
     }
@@ -143,10 +159,47 @@ impl Writer {
         }
         let _ = done.send(());
     }
+    pub(super) async fn reattach_discard(
+        &mut self,
+        attempt: crate::engine::ReattachAttempt,
+        scope: CursorScope,
+        done: oneshot::Sender<()>,
+    ) {
+        if let Some(row) = self
+            .provisional
+            .rows
+            .get_mut(&scope)
+            .filter(|row| row.attempt == attempt)
+        {
+            // Marked before the delete, so a failed delete still leaves the
+            // row outside the commit's promotion and every read.
+            row.refused = true;
+            match self
+                .store
+                .delete_change_cursor(&self.account_id, &scope)
+                .await
+            {
+                Ok(()) => {
+                    self.provisional.rows.remove(&scope);
+                }
+                // Left provisional and refused: the commit does not promote
+                // it, no read is handed it, and the purge the retirement owes
+                // deletes it.
+                Err(error) => tracing::warn!(
+                    target: "bifrost.sync.reopen",
+                    account = ?self.account_id,
+                    scope = ?scope,
+                    error = %error,
+                    "failed to discard a reattach cursor its cutover refused"
+                ),
+            }
+        }
+        let _ = done.send(());
+    }
     pub(super) async fn reattach_commit(&mut self, attempt: crate::engine::ReattachAttempt) {
         let provisional = &mut self.provisional.rows;
 
-        provisional.retain(|_, row| row.attempt != attempt);
+        provisional.retain(|_, row| row.attempt != attempt || row.refused);
     }
     pub(super) async fn get_change_cursor(
         &mut self,
@@ -206,6 +259,8 @@ impl Writer {
             && let Some(row) = provisional.get_mut(&scope)
         {
             match claim_for {
+                // A refused row is a retired scope's cursor: never resumed.
+                _ if row.refused => result = Ok(None),
                 // The row is unchanged; only its owner moves.
                 Some(attempt) => row.attempt = attempt,
                 None => result = Ok(None),

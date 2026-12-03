@@ -117,6 +117,11 @@ pub(in crate::engine) struct ReattachGuard {
     close_owed: Option<Arc<dyn Account>>,
     pub(super) rollback_owed: bool,
     pub(super) commit_owed: bool,
+    /// Scopes the cutover refused (retired after their establishment), set in
+    /// the same synchronous step as the swap. Their rows are discarded ahead of
+    /// the commit, on a drop as on the ordinary path, so the commit never
+    /// promotes a cursor of a deleted or quarantined scope.
+    pub(super) refused: Vec<CursorScope>,
     /// Bound on each subscription delete a dropped reattach's cleanup runs,
     /// so a wedged delete cannot keep the owed close from ever starting.
     delete_wait: Duration,
@@ -156,6 +161,7 @@ impl ReattachGuard {
             live: Vec::new(),
             rollback_owed: false,
             commit_owed: false,
+            refused: Vec::new(),
             delete_wait: ctx.close_wait,
         }
     }
@@ -267,8 +273,11 @@ impl Drop for ReattachGuard {
                 .settle_reattach_on_drop(self.attempt, false, &self.runtime);
         }
         if self.commit_owed {
-            self.writer
-                .settle_reattach_on_drop(self.attempt, true, &self.runtime);
+            self.writer.commit_reattach_on_drop(
+                self.attempt,
+                std::mem::take(&mut self.refused),
+                &self.runtime,
+            );
         }
         let live = std::mem::take(&mut self.live);
         let close = self.close_owed.take();
@@ -479,6 +488,19 @@ pub(super) async fn rollback_reattach_inserts(
 /// `reattach_commit` is only a channel send), so a drop parked while the
 /// channel is full still promotes the rows.
 pub(super) async fn commit_reattach_inserts(ctx: &RecoveryContext<'_>, guard: &mut ReattachGuard) {
+    // Discards first, each awaited. A drop parked in one leaves `refused`
+    // and `commit_owed` set, and the guard re-sends every discard ahead of
+    // the commit (a repeated discard is harmless).
+    for scope in guard.refused.clone() {
+        tracing::info!(
+            target: "bifrost.sync.reopen",
+            account = ?&ctx.account_id,
+            scope = ?scope,
+            "scope retired during reopen; its staged cursor was not installed"
+        );
+        ctx.writer.reattach_discard(guard.attempt, scope).await;
+    }
+    guard.refused.clear();
     if ctx.writer.reattach_commit(guard.attempt).await.is_err() {
         tracing::error!(
             target: "bifrost.sync.reopen",

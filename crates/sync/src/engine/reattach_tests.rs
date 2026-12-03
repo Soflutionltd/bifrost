@@ -2730,3 +2730,122 @@ async fn viewed_scopes_stay_on_the_installed_account_during_reattach() {
     );
     fixture.engine.detach(&fixture.id).await.expect("detach");
 }
+
+/// A reattach writes only a fresh `Ready` cursor itself. A cursor its inventory
+/// walk concluded stays in memory until the consumer acknowledges the walk's
+/// terminal page: written at the cutover, a process exit before that
+/// acknowledgement would leave a stored cursor the next attach adopts as
+/// `Ready`, past a baseline the consumer never committed.
+#[tokio::test(start_paused = true)]
+async fn a_reattach_leaves_a_walked_cursor_to_the_consumers_acknowledgement() {
+    let folder = |name: &str| CursorScope::Folder(bifrost_types::FolderId(name.into()));
+    let (walked, ready) = (folder("walked"), folder("ready"));
+    let mut next = common::StubAccount::new(vec![walked.clone(), ready.clone()]);
+    next.establishment = |scope| match scope {
+        CursorScope::Folder(folder) if folder.0 == "walked" => {
+            CursorEstablishment::EstablishViaInventory
+        }
+        _ => CursorEstablishment::Ready(common::cursor_for(scope, b"stub-ready")),
+    };
+    next.inventory_hook = Some(common::establishing_inventory());
+    let next = Arc::new(next);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(account()),
+        Arc::clone(&next),
+    ])))
+    .await;
+    // A reader that never acknowledges.
+    let _consumer = fixture
+        .engine
+        .account_changes_stream(&fixture.id)
+        .expect("subscribe");
+
+    fixture.engine.reattach(&fixture.id).await.expect("cutover");
+    assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 1);
+    assert!(fixture.slot.cursors.snapshot(&walked).is_some());
+    assert!(fixture.slot.cursors.snapshot(&ready).is_some());
+    let stored = |scope: CursorScope| {
+        let store = Arc::clone(&fixture.engine.checkpoints);
+        let id = fixture.id.clone();
+        async move { store.get_change_cursor(&id, &scope).await.expect("read") }
+    };
+    assert!(
+        stored(walked).await.is_none(),
+        "an unacknowledged walk's cursor must not be durable"
+    );
+    assert!(
+        stored(ready).await.is_some(),
+        "a fresh Ready cursor is still the reattach's to write"
+    );
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
+/// A provider deletion retires a scope without the reopen lock a reattach
+/// holds. A scope retired while the reattach is staging must not come back at
+/// the cutover: neither a carried copy of a live cursor the retirement deleted,
+/// nor a cursor the reattach established before the retirement, which must not
+/// be made durable either.
+#[tokio::test(start_paused = true)]
+async fn a_scope_retired_during_a_reattach_is_not_installed_or_persisted() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicBool;
+
+    let folder = |name: &str| CursorScope::Folder(bifrost_types::FolderId(name.into()));
+    let (carried, established, trigger) =
+        (folder("carried"), folder("established"), folder("trigger"));
+    let slot: Arc<OnceLock<Arc<AccountSlot>>> = Arc::new(OnceLock::new());
+    let fired = Arc::new(AtomicBool::new(false));
+    let mut next =
+        common::StubAccount::new(vec![carried.clone(), established.clone(), trigger.clone()]);
+    // Consulted once per cursorless scope, in discovery order: by the time
+    // `trigger` is asked, `established` has its staged cursor and `carried`
+    // its staged copy. Retire both there, as the lifecycle reader would.
+    next.defer_establishment_hook = Some({
+        let slot = Arc::clone(&slot);
+        let fired = Arc::clone(&fired);
+        let (carried, established, trigger) =
+            (carried.clone(), established.clone(), trigger.clone());
+        Arc::new(move |scope| {
+            if scope == &trigger && !fired.swap(true, Ordering::SeqCst) {
+                let slot = slot.get().expect("slot");
+                let writer = slot.writer();
+                let ctx = slot.recovery(&writer);
+                for retired in [&carried, &established] {
+                    crate::multiplexer::retire_deleted_scope(&ctx.cursors, &ctx.control, retired);
+                }
+            }
+            false
+        })
+    });
+    let next = Arc::new(next);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(common::StubAccount::new(vec![carried.clone()])),
+        Arc::clone(&next),
+    ])))
+    .await;
+    assert!(fixture.slot.cursors.snapshot(&carried).is_some());
+    let _ = slot.set(Arc::clone(&fixture.slot));
+
+    fixture.engine.reattach(&fixture.id).await.expect("cutover");
+    assert!(fired.load(Ordering::SeqCst));
+    assert!(fixture.slot.cursors.snapshot(&trigger).is_some());
+    assert!(
+        fixture.slot.cursors.snapshot(&carried).is_none(),
+        "a carried copy must not resurrect a retired scope"
+    );
+    assert!(
+        fixture.slot.cursors.snapshot(&established).is_none(),
+        "a staged cursor of a retired scope must not be installed"
+    );
+    assert!(
+        fixture
+            .engine
+            .checkpoints
+            .get_change_cursor(&fixture.id, &established)
+            .await
+            .expect("read")
+            .is_none(),
+        "a staged cursor of a retired scope must not be made durable"
+    );
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}

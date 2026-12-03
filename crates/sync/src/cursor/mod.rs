@@ -443,8 +443,47 @@ impl CursorRegistry {
     /// retained scope. Account reopen builds the replacement off to the side;
     /// workers see neither a half-refreshed index nor an older staged cursor.
     pub fn replace_topology_preserving_cursors(&self, replacement: &Self) {
+        self.replace_topology_admitting(replacement, |_, _| true);
+    }
+
+    /// [`Self::replace_topology_preserving_cursors`], keeping a staged cursor
+    /// only while `admit(scope, live_has_cursor)` holds, evaluated under the
+    /// live registry's write lock. Answers the scopes it refused, whose
+    /// staged cursor, incarnation and membership edges are dropped.
+    ///
+    /// The lock is the point: `retire_deleted_scope` bumps the lifecycle
+    /// epoch, raises the fence, and only then deletes under this same lock.
+    /// A check made here either sees the retirement, or the retirement's
+    /// delete runs after this install and removes what it installed. A check
+    /// made before the swap could pass and then reinstall a cursor the
+    /// retirement had already deleted, for a worker to drive meanwhile.
+    pub(crate) fn replace_topology_admitting(
+        &self,
+        replacement: &Self,
+        admit: impl Fn(&CursorScope, bool) -> bool,
+    ) -> Vec<CursorScope> {
         let mut replacement = replacement.state.read().expect("poisoned").clone();
         let mut current = self.state.write().expect("poisoned");
+        let mut refused = Vec::new();
+        replacement.cursors.retain(|scope, _| {
+            let keep = admit(scope, current.cursors.contains_key(scope));
+            if !keep {
+                refused.push(scope.clone());
+            }
+            keep
+        });
+        for scope in &refused {
+            replacement.incarnations.remove(scope);
+            replacement.scope_cancels.remove(scope);
+            for entry in replacement.membership_index.values_mut() {
+                entry.retain(|s| s != scope);
+            }
+        }
+        if !refused.is_empty() {
+            replacement
+                .membership_index
+                .retain(|_, scopes| !scopes.is_empty());
+        }
         for (scope, cursor) in &current.cursors {
             if replacement.cursors.contains_key(scope) {
                 replacement.cursors.insert(scope.clone(), cursor.clone());
@@ -495,6 +534,7 @@ impl CursorRegistry {
         // Terminal verdicts from either registry describe an older account.
         replacement.parked.clear();
         *current = replacement;
+        refused
     }
 
     /// Claim exclusive ownership of a scope's change cursor drive.

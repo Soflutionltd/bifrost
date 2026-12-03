@@ -384,13 +384,55 @@ impl WriterHandle {
             let (done, _ignored) = oneshot::channel();
             WriterRequest::ReattachAbort { attempt, done }
         };
-        match self.tx.try_send(request) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-            Err(mpsc::error::TrySendError::Full(request)) => {
-                let writer = self.clone();
-                runtime.spawn(async move {
-                    let _ = writer.tx.send(request).await;
-                });
+        self.enqueue_on_drop(vec![request], runtime);
+    }
+
+    /// A dropped committed reattach's settlement: a discard of every scope its
+    /// cutover refused, then the commit, in that order, so the commit finds
+    /// those rows already refused and does not promote them.
+    pub(crate) fn commit_reattach_on_drop(
+        &self,
+        attempt: crate::engine::ReattachAttempt,
+        refused: Vec<CursorScope>,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        let mut requests: Vec<WriterRequest> = refused
+            .into_iter()
+            .map(|scope| {
+                let (done, _ignored) = oneshot::channel();
+                WriterRequest::ReattachDiscard {
+                    attempt,
+                    scope,
+                    done,
+                }
+            })
+            .collect();
+        requests.push(WriterRequest::ReattachCommit { attempt });
+        self.enqueue_on_drop(requests, runtime);
+    }
+
+    /// Enqueue `requests` in order, synchronously while the channel has room.
+    /// The first that does not fit, and everything after it, go to ONE spawned
+    /// task that sends them in the same order.
+    fn enqueue_on_drop(&self, requests: Vec<WriterRequest>, runtime: &tokio::runtime::Handle) {
+        let mut requests = requests.into_iter();
+        while let Some(request) = requests.next() {
+            match self.tx.try_send(request) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                Err(mpsc::error::TrySendError::Full(request)) => {
+                    let writer = self.clone();
+                    let rest: Vec<WriterRequest> =
+                        std::iter::once(request).chain(requests).collect();
+                    runtime.spawn(async move {
+                        for request in rest {
+                            if writer.tx.send(request).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                    return;
+                }
             }
         }
     }
@@ -456,6 +498,27 @@ impl WriterHandle {
         if self
             .tx
             .send(WriterRequest::ReattachAbort { attempt, done })
+            .await
+            .is_ok()
+        {
+            let _ = recv.await;
+        }
+    }
+
+    /// Delete `scope`'s row if `attempt` still owns it provisionally.
+    pub(crate) async fn reattach_discard(
+        &self,
+        attempt: crate::engine::ReattachAttempt,
+        scope: CursorScope,
+    ) {
+        let (done, recv) = oneshot::channel();
+        if self
+            .tx
+            .send(WriterRequest::ReattachDiscard {
+                attempt,
+                scope,
+                done,
+            })
             .await
             .is_ok()
         {

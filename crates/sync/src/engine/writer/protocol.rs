@@ -133,6 +133,15 @@ pub(crate) enum WriterRequest {
         attempt: crate::engine::ReattachAttempt,
         done: oneshot::Sender<()>,
     },
+    /// `ReattachAbort` for one scope: the attempt cut over, but its cutover
+    /// refused this scope's staged cursor (the scope was retired by a provider
+    /// deletion or a quarantine after the insert). Deletes the row only while
+    /// that attempt still owns it provisionally, exactly as an abort would.
+    ReattachDiscard {
+        attempt: crate::engine::ReattachAttempt,
+        scope: CursorScope,
+        done: oneshot::Sender<()>,
+    },
     /// The named reattach attempt cut over: the rows it owns are now ordinary
     /// durable state. Rows owned by other attempts stay provisional.
     ReattachCommit {
@@ -372,6 +381,11 @@ impl std::fmt::Debug for WriterRequest {
                 .debug_struct("ReattachAbort")
                 .field("attempt", attempt)
                 .finish(),
+            Self::ReattachDiscard { attempt, scope, .. } => f
+                .debug_struct("ReattachDiscard")
+                .field("attempt", attempt)
+                .field("scope", scope)
+                .finish(),
             Self::ReattachCommit { attempt } => f
                 .debug_struct("ReattachCommit")
                 .field("attempt", attempt)
@@ -535,7 +549,8 @@ impl WriterRequest {
             WriterRequest::GetChangeCursor { done, .. } => {
                 let _ = done.send(Err(super::purge_read_error(error)));
             }
-            WriterRequest::ReattachAbort { done, .. } => {
+            WriterRequest::ReattachAbort { done, .. }
+            | WriterRequest::ReattachDiscard { done, .. } => {
                 let _ = done.send(());
             }
             WriterRequest::ReattachCommit { .. } => {}

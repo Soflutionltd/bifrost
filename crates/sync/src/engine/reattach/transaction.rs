@@ -213,6 +213,20 @@ pub(in crate::engine) async fn reattach_account_paced(
         // and a second establishment of a scope whose owner this attempt
         // already holds would wait on itself under the reopen lock.
         let mut visited = HashSet::new();
+        // How the cutover admits each staged cursor, checked under the live
+        // registry's write lock (`replace_topology_admitting`), since a
+        // provider deletion or a quarantine retires a scope without the reopen
+        // lock this attempt holds. A CARRIED scope copied a live cursor, and
+        // keeps the live registry's cursor only while there still is one: the
+        // copy itself is never reinstalled, so a retirement that deleted the
+        // live cursor after the copy cannot be undone by the swap (an epoch
+        // read beside the copy can already show the retirement's bump while
+        // the copy still holds its cursor). An ESTABLISHED scope keeps its
+        // staged cursor only while its lifecycle epoch is the one read before
+        // its establishment began.
+        let mut carried: HashSet<CursorScope> = HashSet::new();
+        let mut established_at: HashMap<CursorScope, crate::cursor::LifecycleEpoch> =
+            HashMap::new();
 
         for scope in &discovered {
             if !visited.insert(scope.clone()) {
@@ -220,6 +234,7 @@ pub(in crate::engine) async fn reattach_account_paced(
             }
             if let Some(existing) = ctx.cursors.snapshot(scope) {
                 staged.put(existing);
+                carried.insert(scope.clone());
                 continue;
             }
             let epoch = ctx.cursors.lifecycle_epoch(scope);
@@ -235,6 +250,7 @@ pub(in crate::engine) async fn reattach_account_paced(
                 };
                 if let Some(existing) = ctx.cursors.snapshot(scope) {
                     staged.put(existing);
+                    carried.insert(scope.clone());
                 } else if ctx.cursors.lifecycle_epoch(scope) == epoch {
                     staged_waits.push((scope.clone(), epoch, owner, StagedWait::Capacity));
                 }
@@ -308,7 +324,15 @@ pub(in crate::engine) async fn reattach_account_paced(
                 {
                     break;
                 }
-                walk_fence = ctx.coverage.scope_fence(scope);
+                // The fence first, then the epoch: a retirement bumps the
+                // epoch before it raises the fence, so a fence read here that
+                // already carries a deletion's raise is caught by the epoch
+                // check after it, and the retry never walks under it.
+                let fence = ctx.coverage.scope_fence(scope);
+                if ctx.cursors.lifecycle_epoch(scope) != epoch {
+                    break;
+                }
+                walk_fence = fence;
             }
             // The walk's own condemnation of the row it read. A committed
             // purge settles any record; a failed one is recorded on the slot at
@@ -346,6 +370,7 @@ pub(in crate::engine) async fn reattach_account_paced(
                     // The old deferred-attach worker installed the scope while
                     // the owner was free: carry its cursor through the swap.
                     staged.put(existing);
+                    carried.insert(scope.clone());
                     held_owners.push(owner);
                 } else {
                     staged_waits.push((scope.clone(), epoch, owner, StagedWait::Reader));
@@ -354,14 +379,19 @@ pub(in crate::engine) async fn reattach_account_paced(
             }
             match (reattach_scope_step(&result), result) {
                 (_, Ok(established)) => {
-                    if established.origin == EstablishOrigin::CreatedFresh
+                    established_at.insert(scope.clone(), epoch);
+                    // Only a fresh `Ready` cursor is written here. A cursor a
+                    // walk produced becomes durable through the consumer's
+                    // acknowledgement of the walk's terminal page, as on
+                    // every establishment path: see `Established::insert_owed`.
+                    if established.insert_owed
                         && let Some(cursor) = staged.snapshot(scope)
                     {
                         // The lineage the cursor was established under, read
                         // while that establishment still owned the scope,
                         // rides the insert, which the writer refuses if
                         // another establishment has begun a newer one since.
-                        newly_established.push((cursor, established.lineage));
+                        newly_established.push((cursor, established.lineage, epoch));
                     }
                     held_owners.push(established.owner);
                 }
@@ -373,6 +403,7 @@ pub(in crate::engine) async fn reattach_account_paced(
                     // cutover would drop a healthy scope nothing re-establishes.
                     if let Some(existing) = ctx.cursors.snapshot(scope) {
                         staged.put(existing);
+                        carried.insert(scope.clone());
                         continue;
                     }
                     tracing::warn!(
@@ -484,7 +515,14 @@ pub(in crate::engine) async fn reattach_account_paced(
             // retired under a staged cursor anyway, the cursor still cuts over,
             // its live drive announces a generation the gate no longer admits,
             // publishes nothing, and asks for the restart that walks it afresh.
-            for (cursor, lineage) in &newly_established {
+            for (cursor, lineage, epoch) in &newly_established {
+                // A scope retired since its establishment is refused at the
+                // cutover; do not make its cursor durable first. A retirement
+                // landing after this check is the cutover's to refuse, and its
+                // row is discarded there (or purged by the retirement).
+                if ctx.cursors.lifecycle_epoch(&cursor.scope) != *epoch {
+                    continue;
+                }
                 ctx.writer
                     .reattach_insert(attempt, cursor.clone(), *lineage)
                     .await?;
@@ -625,9 +663,22 @@ pub(in crate::engine) async fn reattach_account_paced(
             // OLD account (the replacement is live) and promote the provisional
             // rows instead of rolling them back.
             guard.swapped(Arc::clone(previous.account()));
-            ctx.cursors.replace_topology_preserving_cursors(&staged);
+            let refused =
+                ctx.cursors
+                    .replace_topology_admitting(&staged, |scope, live_has_cursor| {
+                        if carried.contains(scope) {
+                            live_has_cursor
+                        } else if let Some(epoch) = established_at.get(scope) {
+                            ctx.cursors.lifecycle_epoch(scope) == *epoch
+                        } else {
+                            true
+                        }
+                    });
             // A reopened mailbox name can name a different folder. Let the
             // consumer assert interest after seeing the replacement topology.
+            // In the swap's own synchronous step: a drop from here on commits,
+            // and must discard these rows ahead of that commit.
+            guard.refused = refused;
             viewed.clear();
             (installed_generation, previous)
         };
@@ -749,6 +800,10 @@ pub(in crate::engine) async fn reattach_account_paced(
         // send, and the lifecycle reader is waiting on that watch to resubscribe
         // to the replacement handle - no await belongs between the topology swap
         // and the bump that publishes it.
+        //
+        // A scope the cutover refused (`guard.refused`) has the row this
+        // attempt inserted for it discarded first, so the commit does not
+        // promote a cursor of a deleted or quarantined scope.
         commit_reattach_inserts(ctx, &mut guard).await;
 
         // Delete vanished-scope rows only now that the cutover is committed.

@@ -112,7 +112,17 @@ pub(in crate::engine) async fn establishment(
 
 /// A successful establishment.
 pub(in crate::engine) struct Established {
-    pub(in crate::engine) origin: EstablishOrigin,
+    /// The installed cursor is a fresh `Ready` cursor nothing has persisted:
+    /// the caller passed `persist_ready = false` and owes its durable write
+    /// (a reattach, through `ReattachInsert`). Never set for a cursor a walk
+    /// produced. That cursor concludes inventory pages the consumer has not
+    /// committed yet, and the acknowledgement of the walk's terminal page is
+    /// what makes it durable, as on every other establishment path. Writing
+    /// it earlier would let a process exit before that acknowledgement leave a
+    /// stored cursor the next attach adopts as `Ready`, past a baseline the
+    /// consumer never committed: an enterprise user would silently miss the
+    /// unacknowledged part of the folder.
+    pub(in crate::engine) insert_owed: bool,
     /// The scope lineage the installed cursor belongs to, read while the
     /// establishment still owned the scope.
     pub(in crate::engine) lineage: Option<crate::cursor::LineageId>,
@@ -355,7 +365,7 @@ pub(in crate::engine) async fn run_establish(
                     return Err(Error::Superseded);
                 }
                 return Ok(Established {
-                    origin,
+                    insert_owed: !persist_ready && origin == EstablishOrigin::CreatedFresh,
                     lineage: lineage_of(&coverage),
                     owner,
                 });
@@ -408,7 +418,7 @@ pub(in crate::engine) async fn run_establish(
         match outcome {
             crate::multiplexer::FusionOutcome::Established
             | crate::multiplexer::FusionOutcome::NoCursor => Ok(Established {
-                origin,
+                insert_owed: false,
                 lineage: lineage_of(&coverage),
                 owner,
             }),

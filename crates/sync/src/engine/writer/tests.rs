@@ -557,6 +557,114 @@ async fn a_reattach_insert_keeps_a_row_acknowledged_during_its_setup() {
     task.await.expect("writer finished");
 }
 
+/// A cutover that refused one scope discards only the row its own attempt still
+/// owns: another attempt's discard is a no-op, its own deletes the row.
+#[tokio::test]
+async fn a_reattach_discard_deletes_only_its_own_provisional_row() {
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::ReattachInsert {
+        attempt: crate::engine::ReattachAttempt::for_test(81),
+        cursor: change_cursor(b"refused"),
+        lineage: None,
+        done,
+    })
+    .await
+    .expect("writer alive");
+    wait.await.expect("insert answered").expect("insert landed");
+    let discard = |attempt| {
+        let tx = tx.clone();
+        async move {
+            let (done, wait) = oneshot::channel();
+            tx.send(WriterRequest::ReattachDiscard {
+                attempt: crate::engine::ReattachAttempt::for_test(attempt),
+                scope: email_scope(),
+                done,
+            })
+            .await
+            .expect("writer alive");
+            wait.await.expect("discard answered");
+        }
+    };
+    let row = || async {
+        store
+            .inner
+            .get_change_cursor(&account, &email_scope())
+            .await
+            .expect("durable read")
+    };
+    discard(82).await;
+    assert!(
+        row().await.is_some(),
+        "another attempt's row is not touched"
+    );
+    discard(81).await;
+    assert!(
+        row().await.is_none(),
+        "the owning attempt's row is discarded"
+    );
+    drop(tx);
+    task.await.expect("writer finished");
+}
+
+/// A refused row whose discard could not delete it is not promoted by the
+/// attempt's commit, and no read - a live one or a later reattach's claim - is
+/// handed it: it is a retired scope's cursor, waiting for the retirement's
+/// purge.
+#[tokio::test]
+async fn a_refused_row_survives_its_commit_unpromoted_and_unread() {
+    let store = seeded_store().await;
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::ReattachInsert {
+        attempt: crate::engine::ReattachAttempt::for_test(91),
+        cursor: change_cursor(b"refused"),
+        lineage: None,
+        done,
+    })
+    .await
+    .expect("writer alive");
+    wait.await.expect("insert answered").expect("insert landed");
+    store
+        .fail_cursor_deletes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::ReattachDiscard {
+        attempt: crate::engine::ReattachAttempt::for_test(91),
+        scope: email_scope(),
+        done,
+    })
+    .await
+    .expect("writer alive");
+    wait.await.expect("discard answered");
+    tx.send(WriterRequest::ReattachCommit {
+        attempt: crate::engine::ReattachAttempt::for_test(91),
+    })
+    .await
+    .expect("writer alive");
+    for claim_for in [None, Some(crate::engine::ReattachAttempt::for_test(92))] {
+        let (done, wait) = oneshot::channel();
+        tx.send(WriterRequest::GetChangeCursor {
+            scope: email_scope(),
+            claim_for,
+            done,
+        })
+        .await
+        .expect("writer alive");
+        assert!(
+            wait.await
+                .expect("read answered")
+                .expect("read landed")
+                .is_none(),
+            "a refused row is handed to no read ({claim_for:?})"
+        );
+    }
+    drop(tx);
+    task.await.expect("writer finished");
+}
+
 #[tokio::test]
 async fn a_live_read_neither_sees_nor_adopts_an_unsettled_reattach_row() {
     let store = seeded_store().await;

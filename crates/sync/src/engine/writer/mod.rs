@@ -406,6 +406,11 @@ impl Writer {
             WriterRequest::ReattachAbort { attempt, done } => {
                 self.reattach_abort(attempt, done).await;
             }
+            WriterRequest::ReattachDiscard {
+                attempt,
+                scope,
+                done,
+            } => self.reattach_discard(attempt, scope, done).await,
             WriterRequest::ReattachCommit { attempt } => self.reattach_commit(attempt).await,
             WriterRequest::GetLedger { done } => self.get_ledger(done).await,
             WriterRequest::GetBackfill { scope, done } => self.get_backfill(scope, done).await,

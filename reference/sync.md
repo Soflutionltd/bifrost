@@ -875,10 +875,43 @@ old connection is failing, and a success would mint a handle the retry must
 tear down again.
 
 Cursor establishment for newly discovered scopes is staged in memory. After
-replacement subscription creation, reattach durably persists only the cursors
-it freshly created - a scope whose row already existed in the store (persisted
-by a prior session and rediscovered by the replacement) is resumed from,
-never rewritten. An aborted swap (store failure or old-handle teardown
+replacement subscription creation, reattach durably persists only the fresh
+`Ready` cursors it created without a walk (`Established::insert_owed`) - a
+scope whose row already existed in the store (persisted by a prior session and
+rediscovered by the replacement) is resumed from, never rewritten. A cursor an
+inventory or resume walk concluded is NOT written by the reattach: it becomes
+durable when the consumer acknowledges the walk's terminal page, as on attach
+and scoped recovery. Writing it at the cutover let a process exit before that
+acknowledgement leave a stored cursor the next attach adopted as `Ready`, past
+a baseline the consumer never committed - an enterprise user would silently
+miss the unacknowledged part of the folder. Pinned by
+`a_reattach_leaves_a_walked_cursor_to_the_consumers_acknowledgement`.
+
+A provider deletion or a quarantine retires a scope without the reopen lock a
+reattach holds, so the cutover admits each staged cursor under the live
+registry's write lock (`CursorRegistry::replace_topology_admitting`): a scope
+the reattach CARRIED from the live registry keeps the live cursor only while
+there still is one (the staged copy is never reinstalled, so a retirement that
+deleted the live cursor after the copy is not undone), and a scope it
+ESTABLISHED keeps its staged cursor only while its lifecycle epoch is the one
+read before its establishment. `retire_deleted_scope` bumps the epoch before
+its delete takes that lock, so the check either sees the retirement or the
+delete runs after the install and removes it. The insert loop skips a scope
+whose epoch already moved, and an inserted row the cutover refused is sent
+`ReattachDiscard` ahead of the commit, on a drop as on the ordinary path; the
+writer marks it refused before deleting, so a failed delete leaves a row the
+commit does not promote and no read (a claiming one included) is handed, until
+the retirement's purge deletes it. A `Superseded` establishment retry samples
+the fence before checking the epoch, so it never walks under a deletion's
+fence. Pinned by `a_scope_retired_during_a_reattach_is_not_installed_or_persisted`
+and `a_refused_row_survives_its_commit_unpromoted_and_unread`. Not closed: a
+retirement landing while the insert is queued or in the store write leaves a
+durable row that only the retirement's queued purge removes, so a process exit
+first keeps it; and a cancelled cutover whose discard falls back to a spawned
+send (full writer channel) can be overtaken by the next reattach's claiming
+read, which adopts the refused row before the writer learns the verdict.
+
+An aborted swap (store failure or old-handle teardown
 failure) compensates by deleting exactly those freshly created rows, so a
 replacement that is later closed cannot leave durable cursor state for a
 topology the engine never installed, and the abort path can never destroy or
@@ -899,9 +932,9 @@ errors were swallowed (`.is_ok_and`) demoted a preexisting prior-session row to
 "created" on a transient read failure, and the abort path then deleted it - the
 exact data loss the staged design existed to eliminate, resurfacing through the
 error path of a duplicated read, plus a TOCTOU between the two reads.
-`run_establish` now reports the origin off its own single read
-(`EstablishOrigin`), so a store error aborts the reattach before any durable
-write. Pinned by
+`run_establish` now derives the origin off its own single read
+(`EstablishOrigin`) and answers whether a durable insert is owed from it, so a
+store error aborts the reattach before any durable write. Pinned by
 `transient_get_failure_cannot_demote_preexisting_cursor_to_created`. Generally:
 a classification that feeds a destructive compensation must come from the read
 the action uses, and must fail closed on error.
@@ -953,7 +986,8 @@ decision, resume-hook classification, initial establishment and fresh-envelope
 validation. Attach defers inventory until subscription; recovery and reattach
 run fusion inline under the caller's captured fence. Writer resume reads retain
 reattach attempt ownership. Only freshly created Ready cursors need a new
-durable write. An unreadable stored row resets the whole account only during attach
+durable write; a walk's cursor is made durable by the consumer's
+acknowledgement. An unreadable stored row resets the whole account only during attach
 preflight; a replacement preserves it because it can still abort while the live
 account acknowledges newer work. `engine_errors::classify_envelope` uses explicit
 fresh or stored provenance: fresh invalid envelopes are scoped terminal account
