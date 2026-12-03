@@ -1542,7 +1542,10 @@ fn nc2b_review_ews_not_found_keeps_existing_mail_read_and_unscoped_defaults() {
             &AccountErrorKind::NotFound(ResourceKind::Message)
         );
         assert_eq!(error.scope(), scope.as_ref());
-        assert!(error.chain().iter().any(|cause| matches!(cause, Cause::Request(RequestCause::NotFound { what: ResourceKind::Message, id }) if id.as_deref() == if scope.as_ref() == Some(&message) { Some("public-message") } else { None })));
+        assert!(error.chain().iter().any(|cause| matches!(cause, Cause::Request(RequestCause::NotFound { what: ResourceKind::Message, id, evidence: bifrost_types::AbsenceEvidence::Ambiguous }) if id.as_deref() == if scope.as_ref() == Some(&message) { Some("public-message") } else { None })));
+        // Exchange also answers ErrorItemNotFound for denied access, so no
+        // absence-settling consumer may read this as "the message is gone".
+        assert!(!error.permits_absence_inference(ResourceKind::Message));
     }
 }
 

@@ -2864,8 +2864,16 @@ only `MembershipScope::Folder`, and carries `Importance::Normal` and no
 `thread_id` (EWS's message shape reports neither). EWS mail hydration maps
 `ErrorItemNotFound` to message not-found only for a structurally correlated
 `GetItem` response. Correlation identifies the request. The same response can
-represent denied access, so it leaves actual absence ambiguous. An endpoint
-HTTP 404 is account-scoped.
+represent denied access, so it leaves actual absence ambiguous: the
+`RequestCause::NotFound` carries `AbsenceEvidence::Ambiguous`, for every
+resource kind the EWS mapper serves (mail, public contacts and events). The
+kind stays `NotFound`, so hydration reports the item not found as before, but
+`AccountError::permits_absence_inference` refuses it, and with it the sync
+destroy read-back. (Graph's own absent-subject skip asks the same predicate,
+but its observations are REST `/messages/{id}` reads.) An enterprise user whose
+delete went unanswered sees it unconfirmed rather than falsely landed while
+the message may still exist. The unroutable-public-resource refusal is
+`AbsenceEvidence::Local`. An endpoint HTTP 404 is account-scoped.
 
 The EWS domain kind (`EwsItemKind`) is separate from request shape
 (`EwsItemShape`). Class matching requires the exact class or a dot-separated

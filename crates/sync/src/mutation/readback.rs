@@ -6,8 +6,8 @@
 use std::collections::{HashMap, HashSet};
 
 use bifrost_types::{
-    Account, AccountErrorKind, FlagOp, HydratedObject, HydratedObjectKind, ItemOutcome,
-    MembershipScope, ObjectId, Projection, SyncEvent,
+    Account, FlagOp, HydratedObject, HydratedObjectKind, ItemOutcome, MembershipScope, ObjectId,
+    Projection, SyncEvent,
 };
 use futures::stream::{self, StreamExt};
 
@@ -132,7 +132,10 @@ pub async fn run_move_readback_guard(
 /// - the fetch `Succeeded` -> the object is still hydratable, so the
 ///   destroy did NOT land; the `Failed` outcome stands (`still_failed`).
 /// - the fetch `Failed(NotFound(Message))` -> the server no longer returns
-///   the message, so the destroy landed; downgrade to `Skipped`.
+///   the message, so the destroy landed; downgrade to `Skipped`. Not when
+///   the not-found is qualified (`permits_absence_inference` is false: the
+///   reply may mask denied access, or no server answered) or carries an
+///   `Unsent` attempt: those are uncertain like any other failure.
 /// - any other fetch `Failed` -> the read-back itself failed; classify
 ///   it as uncertain so the original mutation outcome stands.
 /// - the fetch was `Uncertain` -> `uncertain`; the original `Failed`
@@ -290,17 +293,20 @@ pub(crate) async fn run_object_readback(
 fn destroy_readback_saw_absence(error: &bifrost_types::AccountError) -> bool {
     // Bulk destroy targets mail messages. A missing containing mailbox or
     // account does not establish that the message itself is absent. A
-    // local missing-route refusal likewise establishes no server absence.
-    matches!(
-        error.kind(),
-        AccountErrorKind::NotFound(bifrost_types::ResourceKind::Message)
-    ) && !error.chain().iter().any(|cause| {
-        matches!(
-            cause,
-            bifrost_types::Cause::Attempt(attempt)
-                if attempt.transmission_state == bifrost_types::TransmissionState::Unsent
-        )
-    })
+    // local missing-route refusal likewise establishes no server absence,
+    // and neither does a reply documented to mean denied access as well
+    // (Exchange's ErrorItemNotFound): an enterprise user whose delete went
+    // unanswered must not be told it landed while the message may remain.
+    // The Unsent scan stays beside the evidence check: a server-answered
+    // prerequisite can still leave the operation itself unsent.
+    error.permits_absence_inference(bifrost_types::ResourceKind::Message)
+        && !error.chain().iter().any(|cause| {
+            matches!(
+                cause,
+                bifrost_types::Cause::Attempt(attempt)
+                    if attempt.transmission_state == bifrost_types::TransmissionState::Unsent
+            )
+        })
 }
 
 #[cfg(test)]
@@ -314,6 +320,8 @@ mod tests {
             bifrost_types::RequestCause::NotFound {
                 what: ResourceKind::Message,
                 id: None,
+                // Unqualified on purpose: this pins the Unsent scan itself.
+                evidence: bifrost_types::AbsenceEvidence::Unqualified,
             },
         ))
         .push_cause(bifrost_types::Cause::Attempt(
@@ -330,11 +338,33 @@ mod tests {
             bifrost_types::RequestCause::NotFound {
                 what: ResourceKind::Message,
                 id: None,
+                evidence: bifrost_types::AbsenceEvidence::Unqualified,
             },
         ))
         .try_build()
         .expect("valid not-found classification");
         assert!(destroy_readback_saw_absence(&not_found));
+
+        // Answered and acknowledged, but documented to mean denied access as
+        // well (Exchange's ErrorItemNotFound), or answered by no server.
+        for evidence in [
+            bifrost_types::AbsenceEvidence::Ambiguous,
+            bifrost_types::AbsenceEvidence::Local,
+        ] {
+            let qualified = AccountErrorBuilder::new(PrimaryCause::Request(
+                bifrost_types::RequestCause::NotFound {
+                    what: ResourceKind::Message,
+                    id: None,
+                    evidence,
+                },
+            ))
+            .push_cause(bifrost_types::Cause::Attempt(
+                bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Acknowledged),
+            ))
+            .try_build()
+            .expect("valid not-found classification");
+            assert!(!destroy_readback_saw_absence(&qualified), "{evidence:?}");
+        }
 
         let rate_limited =
             AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::RateLimited {

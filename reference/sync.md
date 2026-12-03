@@ -3417,8 +3417,11 @@ derives no `DedupeByClientId` for the destroy family
 ambiguous destroy answer is therefore read back and, where the object is
 still present, deleted again; an absent object is `Skipped`. A message
 `NotFound` with explicit `Unsent` evidence, such as a public-folder route
-missing after discovery, leaves destroy read-back unresolved. That is what an
-enterprise user who deleted a message expects: it leaves the view.
+missing after discovery, leaves destroy read-back unresolved, as does a
+not-found whose reply may mean denied access (EWS `ErrorItemNotFound`). That is
+what an enterprise user who deleted a message expects: it leaves the view, and
+an unanswered delete is never reported landed on an answer that cannot tell
+a missing message from a hidden one.
 
 `SyncEngine::bulk_move` and `SyncEngine::bulk_move_from` use the move
 arm, which submits through
@@ -5030,7 +5033,10 @@ the explicit Folder/Mailbox bridge and excluding Owner tags. Destroy treats
 presence as unsatisfied and
 explicit `NotFound(Message)` as satisfied: bulk destroy targets mail messages.
 A missing mailbox, account, or any other resource kind does not prove the
-message absent and remains unresolved. Missing, failed, incomplete, wrong-projection,
+message absent and remains unresolved. So does a message not-found the
+producer qualified (`AccountError::permits_absence_inference` is false: the
+reply may mask denied access, as Exchange's `ErrorItemNotFound` does, or no
+server answered), and one with an `Unsent` attempt anywhere in its chain. Missing, failed, incomplete, wrong-projection,
 and indeterminate observations remain unresolved. Equal duplicates agree;
 disagreeing duplicates remain unresolved even if later observations agree.
 Per-item engine failures are retained alongside the observations.

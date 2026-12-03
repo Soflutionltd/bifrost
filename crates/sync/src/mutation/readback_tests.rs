@@ -612,6 +612,7 @@ async fn destroy_readback_requires_message_not_found() {
                     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
                         what: *kind,
                         id: None,
+                        evidence: bifrost_types::AbsenceEvidence::Unqualified,
                     }))
                     .try_build()
                     .expect("valid not-found classification");
@@ -644,6 +645,59 @@ async fn destroy_readback_requires_message_not_found() {
             }
         );
     }
+}
+
+/// A server-answered message not-found that may mask denied access (the
+/// shape Graph builds for Exchange's ErrorItemNotFound) leaves an uncertain
+/// destroy unconfirmed, beside an unqualified miss that still settles it.
+#[tokio::test]
+async fn destroy_readback_leaves_an_ambiguous_absence_unconfirmed() {
+    use bifrost_types::{AbsenceEvidence, BatchFailure, RequestCause, ResourceKind};
+
+    let cases = [
+        ("masked", AbsenceEvidence::Ambiguous),
+        ("gone", AbsenceEvidence::Unqualified),
+    ];
+    let account = scripted(
+        cases
+            .iter()
+            .map(|(id, evidence)| {
+                let error =
+                    AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
+                        what: ResourceKind::Message,
+                        id: Some((*id).into()),
+                        evidence: *evidence,
+                    }))
+                    .push_cause(bifrost_types::Cause::Attempt(
+                        bifrost_types::AttemptCause::new(
+                            bifrost_types::TransmissionState::Acknowledged,
+                        ),
+                    ))
+                    .try_build()
+                    .expect("valid not-found classification");
+                ItemOutcome::Failed(BatchFailure::new(
+                    bifrost_types::ObjectId((*id).into()),
+                    error,
+                ))
+            })
+            .collect(),
+    );
+    let outcome = run_destroy_readback_guard(
+        &account,
+        cases.iter().map(|(id, _)| ObjectId((*id).into())).collect(),
+    )
+    .await
+    .expect("per-item failures do not terminate read-back");
+
+    assert_eq!(outcome.skipped, 1);
+    assert_eq!(outcome.uncertain, 1);
+    let [masked, gone] = outcome.targets.as_slice() else {
+        panic!("one row per target: {:?}", outcome.targets);
+    };
+    assert_eq!(masked.id.0, "masked");
+    assert_eq!(masked.outcome, crate::mutation::TargetOutcome::Unconfirmed);
+    assert_eq!(gone.id.0, "gone");
+    assert_eq!(gone.outcome, crate::mutation::TargetOutcome::Skipped);
 }
 
 #[tokio::test]

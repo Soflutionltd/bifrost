@@ -724,7 +724,34 @@ pub enum RequestCause {
     NotFound {
         what: ResourceKind,
         id: Option<String>,
+        /// What the producer knows about the quality of this absence. Every
+        /// constructor states it; there is no default, so a producer that
+        /// knows its reply is masked or local cannot forget to say so.
+        evidence: AbsenceEvidence,
     },
+}
+
+/// How far a `RequestCause::NotFound` can be read as "the resource is gone".
+///
+/// The kind stays `NotFound` whatever this says: hydration, message keys and
+/// recovery are unchanged. Only a consumer that settles an outcome on
+/// absence (destroy read-back, a move whose source vanished, a cursor bridge)
+/// reads it, through `AccountError::permits_absence_inference`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AbsenceEvidence {
+    /// The producer adds nothing beyond the kind. This makes no claim of
+    /// certainty; it is the absence every provider reported before this
+    /// field existed, and absence-settling consumers accept it.
+    Unqualified,
+    /// A server answered, but the answer is documented to mean something
+    /// other than absence as well. Exchange's `ErrorItemNotFound` is returned
+    /// for a missing item and for denied access alike, so it cannot show that
+    /// an item the user could still see is gone.
+    Ambiguous,
+    /// No server answered the request this error stands for: the client
+    /// refused it, or reconstructed the absence from local state.
+    Local,
 }
 
 impl RequestCause {

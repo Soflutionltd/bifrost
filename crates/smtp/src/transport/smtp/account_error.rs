@@ -19,11 +19,11 @@
 #[cfg(test)]
 use bifrost_types::AccessErrorKind;
 use bifrost_types::error::{
-    AccessCause, AccountError, AccountErrorBuilder, AccountOperation, AttemptCause, AuthCause,
-    Cause, DiagnosticText, EnhancedStatusCode as TypesEnhancedStatusCode, InternalCause,
-    InternalErrorKind, MailboxUnavailableKind, PrimaryCause, Protocol, ProtocolErrorKind,
-    RequestCause, ResourceKind, ServerCause, ThrottleScope, TransmissionState, TransportCause,
-    TransportErrorKind, WireCause,
+    AbsenceEvidence, AccessCause, AccountError, AccountErrorBuilder, AccountOperation,
+    AttemptCause, AuthCause, Cause, DiagnosticText, EnhancedStatusCode as TypesEnhancedStatusCode,
+    InternalCause, InternalErrorKind, MailboxUnavailableKind, PrimaryCause, Protocol,
+    ProtocolErrorKind, RequestCause, ResourceKind, ServerCause, ThrottleScope, TransmissionState,
+    TransportCause, TransportErrorKind, WireCause,
 };
 #[cfg(test)]
 use bifrost_types::{AccountErrorKind, RequestErrorKind};
@@ -427,6 +427,7 @@ fn classify_enhanced(
         (_, 1, 1 | 2 | 6) => Some(PrimaryCause::Request(RequestCause::NotFound {
             what: ResourceKind::Mailbox,
             id: response.message().next().map(str::to_owned),
+            evidence: AbsenceEvidence::Unqualified,
         })),
         (_, 1, 3 | 4 | 7 | 8) => Some(malformed(response)),
         (_, 1, 5) => None,
@@ -470,6 +471,7 @@ fn classify_enhanced(
             Some(PrimaryCause::Request(RequestCause::NotFound {
                 what: ResourceKind::Mailbox,
                 id: response.message().next().map(str::to_owned),
+                evidence: AbsenceEvidence::Unqualified,
             }))
         }
         (_, 4, 4) => Some(PrimaryCause::Server(ServerCause::Unavailable {
@@ -606,6 +608,7 @@ fn classify_status(
                 PrimaryCause::Request(RequestCause::NotFound {
                     what: ResourceKind::Mailbox,
                     id: response.message().next().map(str::to_owned),
+                    evidence: AbsenceEvidence::Unqualified,
                 })
             } else {
                 permission_denied()
@@ -614,6 +617,7 @@ fn classify_status(
         551 => PrimaryCause::Request(RequestCause::NotFound {
             what: ResourceKind::Mailbox,
             id: response.message().next().map(str::to_owned),
+            evidence: AbsenceEvidence::Unqualified,
         }),
         552 => {
             if reply_mentions(response, QUOTA_HINTS) {

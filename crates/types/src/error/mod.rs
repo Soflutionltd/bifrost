@@ -19,7 +19,7 @@ pub use batch::{
 };
 pub use builder::{AccountErrorBuildError, AccountErrorBuilder, AccountErrorContext};
 pub use cause::{
-    AccessCause, AnswerEvidence, AttemptCause, AuthCause, BatchInputInvalidItem,
+    AbsenceEvidence, AccessCause, AnswerEvidence, AttemptCause, AuthCause, BatchInputInvalidItem,
     BatchInputInvalidReason, Cause, CauseChain, EnhancedStatusCode, GmailSignal, GraphSignal,
     ImapResponseCode, InternalCause, JmapMethod, PrimaryCause, RequestCause, ServerCause,
     StateCause, Throttle, TransmissionState, TransportCause, WireCause,

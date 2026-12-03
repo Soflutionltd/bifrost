@@ -860,7 +860,7 @@ Second</t:Street><t:City>London</t:City><t:State>Region</t:State><t:PostalCode>1
         );
         assert_eq!(error.scope(), Some(&ErrorScope::Contact { id: id.clone() }));
         assert!(error.chain().iter().any(|cause| matches!(cause,
-            bifrost_types::Cause::Request(bifrost_types::RequestCause::NotFound { what: bifrost_types::ResourceKind::Contact, id: Some(native) }) if native == &id.0)));
+            bifrost_types::Cause::Request(bifrost_types::RequestCause::NotFound { what: bifrost_types::ResourceKind::Contact, id: Some(native), evidence: bifrost_types::AbsenceEvidence::Ambiguous }) if native == &id.0)));
         assert_eq!(script.requests().len(), 1);
     }
 

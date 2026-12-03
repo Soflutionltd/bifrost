@@ -849,11 +849,10 @@ pub(crate) fn skips_absent_message(
     error: &bifrost_types::AccountError,
     operation: AccountOperation,
 ) -> bool {
+    // An ambiguous not-found (Exchange's ErrorItemNotFound can mean denied
+    // access) or a locally refused one proves nothing about the message.
     operation.skips_absent_target()
-        && matches!(
-            error.kind(),
-            bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Message)
-        )
+        && error.permits_absence_inference(bifrost_types::ResourceKind::Message)
         && matches!(error.scope(), Some(ErrorScope::Message { .. }))
 }
 

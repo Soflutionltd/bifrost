@@ -1601,6 +1601,67 @@ mod tests {
         assert!(matches!(metadata.as_slice(), [ItemOutcome::Succeeded(_)]));
     }
 
+    /// Through the real batch door at the projection destroy read-back uses:
+    /// a correlated `ErrorItemNotFound` stays an ordinary hydration
+    /// `NotFound(Message)`, answered by the server, yet carries the ambiguity
+    /// that keeps an uncertain destroy from being settled on it.
+    #[tokio::test]
+    async fn a_correlated_ews_item_not_found_is_ambiguous_absence() {
+        use bifrost_net::test_support::{Canned, ScriptedDispatch, scripted_account};
+        use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource, TokenSource};
+        use std::sync::Arc;
+
+        let answer = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"><s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Error"><m:ResponseCode>ErrorItemNotFound</m:ResponseCode></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#;
+        let script = ScriptedDispatch::new((0..2).map(|_| Canned::Response {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from(answer),
+        }));
+        let token_source: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
+        let net = scripted_account(
+            &script,
+            NetConfig::default(),
+            Vec::new(),
+            Arc::clone(&token_source),
+            RetryPolicy::disabled(),
+        );
+        let client =
+            GraphClient::with_account_net(net, "https://graph.contoso.test/v1.0", token_source);
+        let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
+        let folder = FolderId("AAMkPF=".to_string());
+        account
+            .seed_public_folder_for_tests(
+                folder.clone(),
+                crate::account::cursor::PublicFolderRouting {
+                    anchor_mailbox: "content@contoso.com".to_string(),
+                    public_folder_mailbox: None,
+                },
+            )
+            .await;
+        let id = super::super::foreign::encode_public_item_id(&folder, "AAMkItem=");
+        let target = [(id.clone(), folder)];
+
+        let outcomes = fetch_ews_outcomes(&account, &target, Projection::Metadata).await;
+        let [ItemOutcome::Failed(failure)] = outcomes.as_slice() else {
+            panic!("one per-item failure: {outcomes:?}");
+        };
+        assert_eq!(failure.item, id);
+        assert_eq!(
+            failure.error.kind(),
+            &bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Message)
+        );
+        assert!(failure.error.chain().iter().any(|cause| matches!(
+            cause,
+            bifrost_types::Cause::Attempt(attempt)
+                if attempt.transmission_state == bifrost_types::TransmissionState::Acknowledged
+        )));
+        assert!(
+            !failure
+                .error
+                .permits_absence_inference(bifrost_types::ResourceKind::Message)
+        );
+    }
+
     fn ews_item_of_class(item_id: &str, item_class: &str) -> crate::ews::EwsItem {
         let mut item = ews_item();
         item.item_id = item_id.to_string();

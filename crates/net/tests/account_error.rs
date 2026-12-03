@@ -284,6 +284,7 @@ fn status_404_with_message_scope_maps_not_found() {
         Cause::Request(RequestCause::NotFound {
             what: ResourceKind::Message,
             id: Some(id),
+            ..
         }) if id == "m1"
     ));
 }

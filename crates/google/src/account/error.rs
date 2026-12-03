@@ -2300,7 +2300,7 @@ mod tests {
             assert!(acc.chain().iter().any(|cause| {
                 matches!(
                     cause,
-                    Cause::Request(RequestCause::NotFound { what: actual, id: None })
+                    Cause::Request(RequestCause::NotFound { what: actual, id: None, .. })
                         if *actual == what
                 )
             }));
@@ -2321,6 +2321,7 @@ mod tests {
                 Cause::Request(RequestCause::NotFound {
                     what: ResourceKind::Event,
                     id: Some(id),
+                    ..
                 }) if id == "calendar::event"
             )
         }));
@@ -2343,6 +2344,7 @@ mod tests {
                 Cause::Request(RequestCause::NotFound {
                     what: ResourceKind::Calendar,
                     id: Some(id),
+                    ..
                 }) if id == "calendar::event"
             )
         }));
@@ -2365,6 +2367,7 @@ mod tests {
                 Cause::Request(RequestCause::NotFound {
                     what: ResourceKind::Contact,
                     id: Some(id),
+                    ..
                 }) if id == "people/c1"
             )
         }));

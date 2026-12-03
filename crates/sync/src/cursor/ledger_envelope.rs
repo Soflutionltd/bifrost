@@ -1509,6 +1509,7 @@ mod tests {
             bifrost_types::RequestCause::NotFound {
                 what: ResourceKind::Event,
                 id: Some("public-instance".into()),
+                evidence: bifrost_types::AbsenceEvidence::Unqualified,
             },
         ))
         .operation(AccountOperation::EventGet)

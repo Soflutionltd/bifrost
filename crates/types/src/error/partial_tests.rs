@@ -867,6 +867,7 @@ fn partial_commit_application_from_leaf_always_validates() {
         PrimaryCause::Request(RequestCause::NotFound {
             what: ResourceKind::Message,
             id: None,
+            evidence: crate::AbsenceEvidence::Unqualified,
         }),
         PrimaryCause::Request(RequestCause::Unsupported {
             operation: AccountOperation::Send,

@@ -170,21 +170,33 @@ unanswered expects no duplicate draft), so what remains is building the API.
   match, but an empty answer cannot authorize replay while the write may
   still land, so the slot is still needed.)
 
-## BUG-233 - Permission-masked EWS reads can establish a false destroy outcome
+## BUG-405 - Most not-found producers state no absence evidence of their own
 
-**Reported by:** the public-folder flag and destroy refusal fix (lateral).
+**Reported by:** the EWS masked-absence fix (lateral, codex spar).
 
-A correlated `GetItem` response with `ErrorItemNotFound` identifies the
-request, but Microsoft documents the same code for a missing item and denied
-access. `ews/ops.rs` accepts the correlated response and Graph maps it to
-acknowledged `NotFound(Message)` on the ordinary hydration stream. The sync
-destroy read-back guard in `crates/sync/src/mutation/readback.rs` accepts
-that result as proof that an uncertain destroy landed. Keep permission-masked
-read-back unresolved without changing ordinary public-folder hydration.
-Correlation proves which request failed, and a folder listing also lacks
-proof that the caller can see the specific item. The typed category
-preflight now fails before writing on this reply. No live Exchange probe was
-run.
+`RequestCause::NotFound` now carries `AbsenceEvidence`, and
+`AccountError::permits_absence_inference` accepts `Unqualified`. Only EWS
+`ErrorItemNotFound` (`Ambiguous`) and a few local refusals (`Local`: Graph
+unroutable public resource, JMAP `pim_departed`, IMAP restored search skip)
+were assigned anything else; every other producer kept `Unqualified` to
+preserve behaviour. Known candidates that deserve their own ruling:
+
+- JMAP `raw_message_not_found` (`crates/jmap/src/sync/error.rs`) is also used
+  in `blob.rs` when `Email/get` returned the message without a `blobId`, so the
+  predicate says "absent" about a message the server just returned. No
+  absence-settling consumer reads `OpenRawRfc822` today.
+- JMAP `reschedule_not_found` covers a final or canceled submission and a
+  missing submission, neither of which proves the Email absent.
+- Graph REST `ErrorItemNotFound` on shared mailboxes may mask denied access
+  the way EWS does; the direct REST 404 to `Skipped` shortcut in
+  `graph_error.rs` `mutation_item_outcome` bypasses `AccountError` entirely.
+- SMTP 550 and 551 and the X.1.2 and X.1.6 enhanced codes do not assert
+  mailbox absence; ManageSieve `target_missing` is a synthetic NONEXISTENT
+  after `LISTSCRIPTS` and is really local; generic net 404 can conceal
+  existence (RFC 9110); CalDAV `not_found_error` after a successful read
+  that lacked the VEVENT is a client conclusion.
+- Whether the predicate should flip to requiring positive evidence once
+  producers are audited.
 
 ## BUG-262 - Graph reschedule writes the deferred stamp without queue evidence
 

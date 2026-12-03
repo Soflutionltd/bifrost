@@ -8,10 +8,10 @@
 #[cfg(test)]
 use bifrost_types::ServerCause;
 use bifrost_types::{
-    AccountError, AccountErrorBuilder, AccountErrorKind, AccountOperation, AttemptCause, Cause,
-    DiagnosticText, PrimaryCause, Protocol, ProtocolErrorKind, RequestCause, RequestErrorKind,
-    ResourceKind, ServerErrorKind, TransmissionState, TransportCause, TransportErrorKind,
-    WireCause,
+    AbsenceEvidence, AccountError, AccountErrorBuilder, AccountErrorKind, AccountOperation,
+    AttemptCause, Cause, DiagnosticText, PrimaryCause, Protocol, ProtocolErrorKind, RequestCause,
+    RequestErrorKind, ResourceKind, ServerErrorKind, TransmissionState, TransportCause,
+    TransportErrorKind, WireCause,
 };
 use reqwest::StatusCode;
 
@@ -118,6 +118,7 @@ pub fn not_found_error(
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what: protocol.item_resource(),
         id: Some(id.into()),
+        evidence: AbsenceEvidence::Unqualified,
     }))
     .push_cause(Cause::Attempt(AttemptCause::new(
         TransmissionState::Acknowledged,

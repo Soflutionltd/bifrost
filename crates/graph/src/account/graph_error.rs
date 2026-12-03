@@ -12,11 +12,11 @@
 
 use bifrost_net::NetErrorContext;
 use bifrost_types::{
-    AccessCause, AccountError, AccountErrorBuilder, AccountOperation, AttemptCause, AuthCause,
-    Cause, CursorScope, DiagnosticText, ErrorScope, GraphSignal, InternalCause, InternalErrorKind,
-    MailboxUnavailableKind, PrimaryCause, PrincipalId, Protocol, ProtocolErrorKind, Provider,
-    RequestCause, ResourceKind, RetryHint, ServerCause, StateCause, ThrottleScope,
-    TransmissionState, WireCause,
+    AbsenceEvidence, AccessCause, AccountError, AccountErrorBuilder, AccountOperation,
+    AttemptCause, AuthCause, Cause, CursorScope, DiagnosticText, ErrorScope, GraphSignal,
+    InternalCause, InternalErrorKind, MailboxUnavailableKind, PrimaryCause, PrincipalId, Protocol,
+    ProtocolErrorKind, Provider, RequestCause, ResourceKind, RetryHint, ServerCause, StateCause,
+    ThrottleScope, TransmissionState, WireCause,
 };
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, RETRY_AFTER, WWW_AUTHENTICATE};
@@ -496,10 +496,12 @@ fn soap_fault_to_account_error(
                 .as_ref()
                 .and_then(ErrorScope::object_id)
                 .map(str::to_owned),
+            evidence: AbsenceEvidence::Unqualified,
         }),
         SoapFaultCode::ErrorItemNotFound => {
-            // Unscoped streaming and folder walks retain the historical item
-            // fallback; typed hydration identifies the actual resource.
+            // The resource comes from the error scope (a message for mail
+            // hydration, a contact or event for those public reads);
+            // unscoped streaming and folder walks fall back to a message.
             let resource = resource.unwrap_or(ResourceKind::Message);
             PrimaryCause::Request(RequestCause::NotFound {
                 what: resource,
@@ -508,6 +510,13 @@ fn soap_fault_to_account_error(
                     .as_ref()
                     .and_then(ErrorScope::object_id)
                     .map(str::to_owned),
+                // Exchange returns this code for a missing item and for
+                // denied access alike, even in a reply correlated to the
+                // request. Hydration still reports the item not found, since
+                // the user cannot see it either way, but nothing may settle a
+                // destroy or a move on it: a user whose delete went unanswered
+                // must not be told it landed while the message still exists.
+                evidence: AbsenceEvidence::Ambiguous,
             })
         }
         // A streaming subscription is intentionally short lived. These
@@ -614,6 +623,7 @@ fn autodiscover_error(
         PrimaryCause::Request(RequestCause::NotFound {
             what: ResourceKind::Mailbox,
             id: None,
+            evidence: AbsenceEvidence::Unqualified,
         })
     } else if is("InvalidRequest") || is("InvalidSetting") {
         PrimaryCause::Request(RequestCause::Malformed {
@@ -1266,6 +1276,7 @@ pub(crate) fn unroutable_public_resource_error(
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what: kind,
         id: Some(id.to_owned()),
+        evidence: AbsenceEvidence::Local,
     }))
     .push_cause(Cause::Attempt(AttemptCause::new(TransmissionState::Unsent)))
     .operation(operation)

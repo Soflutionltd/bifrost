@@ -137,12 +137,7 @@ pub(crate) fn delete_thread(
                     // DELETE has no label operand: a missing thread is the subject.
                     // Outlook users expect it gone without claiming a new write.
                     if operation.skips_absent_target()
-                        && matches!(
-                            error.kind(),
-                            bifrost_types::AccountErrorKind::NotFound(
-                                bifrost_types::ResourceKind::Thread
-                            )
-                        )
+                        && error.permits_absence_inference(bifrost_types::ResourceKind::Thread)
                     {
                         Ok(())
                     } else {

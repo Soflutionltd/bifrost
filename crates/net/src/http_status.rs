@@ -1,8 +1,8 @@
 //! Shared HTTP status classification and provider-declared refinements.
 
 use bifrost_types::{
-    AccessCause, AuthCause, CursorScope, DiagnosticText, ErrorScope, PrimaryCause, RequestCause,
-    ResourceKind, RetryHint, ServerCause, StateCause, ThrottleBudget, ThrottleScope,
+    AbsenceEvidence, AccessCause, AuthCause, CursorScope, DiagnosticText, ErrorScope, PrimaryCause,
+    RequestCause, ResourceKind, RetryHint, ServerCause, StateCause, ThrottleBudget, ThrottleScope,
 };
 
 /// A provider exception to the common HTTP table. Typed response-body signals
@@ -103,6 +103,10 @@ pub fn classify_status(
                 PrimaryCause::Request(RequestCause::NotFound {
                     what,
                     id: scope.and_then(ErrorScope::object_id).map(str::to_owned),
+                    // RFC 9110 lets a 404 conceal existence too; whether a
+                    // provider's 404 is masked is that provider's call, so
+                    // the generic table makes no claim.
+                    evidence: AbsenceEvidence::Unqualified,
                 })
             }
             409 | 412 => PrimaryCause::State(StateCause::ConcurrencyConflict),

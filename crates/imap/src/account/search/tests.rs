@@ -751,6 +751,7 @@ fn search_quarantines_folder_failures_without_claiming_a_complete_total() {
     let gone = AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what: ResourceKind::Mailbox,
         id: Some(folder.account_id()),
+        evidence: bifrost_types::AbsenceEvidence::Unqualified,
     }))
     .operation(AccountOperation::SearchMessages)
     .try_build()

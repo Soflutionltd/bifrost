@@ -2,12 +2,12 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
 
-use super::cause::{CauseChain, PrimaryCause};
+use super::cause::{AbsenceEvidence, CauseChain, PrimaryCause, RequestCause};
 use super::diagnostic::{
     DetailVisibility, DiagnosticInfo, SupportExportConsented, SupportExportInternal,
     SupportExportMinimal, TelemetryToken, TelemetryView, account_kind_discriminant,
 };
-use super::kind::{AccountErrorKind, UnsupportedReason};
+use super::kind::{AccountErrorKind, ResourceKind, UnsupportedReason};
 use super::partial::{CompensationOutcome, PartialCommit, StepOutcome};
 use super::recovery::{
     ReconcileAction, ReconcileReason, RecoveryClass, RemediationAction, RetryDisposition,
@@ -209,6 +209,31 @@ impl AccountError {
             .primary_cause
             .throttle()
             .is_some_and(|throttle| throttle.local_hold)
+    }
+
+    /// Whether an outcome may be settled on this error meaning "the `what`
+    /// resource is absent": the primary cause is a `NotFound` for `what` whose
+    /// `AbsenceEvidence` is `Unqualified`. `Ambiguous` (a reply documented to
+    /// also mean denied access) and `Local` (no server answered) refuse.
+    ///
+    /// This is a policy over the producer's evidence, not a proof: an
+    /// `Unqualified` absence is accepted because it is what every provider
+    /// reported before the evidence was typed. It reads the primary cause
+    /// only, so causes appended by decoration have no say. The caller still
+    /// owns whether the error concerns its own target.
+    #[must_use]
+    pub fn permits_absence_inference(&self, what: ResourceKind) -> bool {
+        match &self.inner.primary_cause {
+            PrimaryCause::Request(RequestCause::NotFound {
+                what: found,
+                evidence,
+                ..
+            }) if *found == what => match evidence {
+                AbsenceEvidence::Unqualified => true,
+                AbsenceEvidence::Ambiguous | AbsenceEvidence::Local => false,
+            },
+            _ => false,
+        }
     }
 
     /// Historical effects of this operation, when it crossed a partial commit.
@@ -634,6 +659,51 @@ mod tests {
     use crate::error::{
         AccountErrorBuilder, AccountErrorKind, Cause, DiagnosticText, PrimaryCause, RequestCause,
     };
+
+    #[test]
+    fn absence_inference_reads_only_an_unqualified_primary_not_found() {
+        let not_found = |evidence| {
+            AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
+                what: ResourceKind::Message,
+                id: None,
+                evidence,
+            }))
+            .try_build()
+            .unwrap()
+        };
+        let gone = not_found(AbsenceEvidence::Unqualified);
+        assert!(gone.permits_absence_inference(ResourceKind::Message));
+        // The absence names one resource kind; a missing message says nothing
+        // about a mailbox.
+        assert!(!gone.permits_absence_inference(ResourceKind::Mailbox));
+        // Both stay NotFound for every other reader.
+        for evidence in [AbsenceEvidence::Ambiguous, AbsenceEvidence::Local] {
+            let error = not_found(evidence);
+            assert_eq!(
+                error.kind(),
+                &AccountErrorKind::NotFound(ResourceKind::Message)
+            );
+            assert!(!error.permits_absence_inference(ResourceKind::Message));
+        }
+        // Only the primary cause counts: an unqualified not-found further
+        // down the chain does not make a denial into an absence.
+        let denied = AccountErrorBuilder::new(PrimaryCause::Access(
+            crate::error::AccessCause::PermissionDenied {
+                resource: Some(ResourceKind::Message),
+            },
+        ))
+        .try_build()
+        .unwrap()
+        .into_builder()
+        .push_cause(Cause::Request(RequestCause::NotFound {
+            what: ResourceKind::Message,
+            id: None,
+            evidence: AbsenceEvidence::Unqualified,
+        }))
+        .try_build()
+        .unwrap();
+        assert!(!denied.permits_absence_inference(ResourceKind::Message));
+    }
 
     #[test]
     fn closed_account_is_terminal_cancellation_without_remediation() {

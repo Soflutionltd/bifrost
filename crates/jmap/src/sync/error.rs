@@ -38,10 +38,10 @@ use bifrost_net::{
     NetErrorContext, into_account_error_with_throttle_scope as net_into_account_error,
 };
 use bifrost_types::{
-    AccessCause, AccountError, AccountErrorBuilder, AccountOperation, AttemptCause, Cause,
-    CursorScope, DiagnosticText, ErrorScope, InternalCause, InternalErrorKind, JmapMethod,
-    PartialCommitBuilder, PrimaryCause, Protocol, ProtocolErrorKind, RequestCause, ResourceKind,
-    RetryHint, ServerCause, StateCause, SyncEvent, ThrottleScope, TransmissionState,
+    AbsenceEvidence, AccessCause, AccountError, AccountErrorBuilder, AccountOperation,
+    AttemptCause, Cause, CursorScope, DiagnosticText, ErrorScope, InternalCause, InternalErrorKind,
+    JmapMethod, PartialCommitBuilder, PrimaryCause, Protocol, ProtocolErrorKind, RequestCause,
+    ResourceKind, RetryHint, ServerCause, StateCause, SyncEvent, ThrottleScope, TransmissionState,
     TransportCause, TransportErrorKind, WireCause,
 };
 #[cfg(test)]
@@ -775,7 +775,7 @@ pub(crate) fn pim_cross_account_move(
 /// A contact, event, address book or calendar id qualified with a shared
 /// account this session no longer holds. The share was revoked or not
 /// granted at open, so to an Outlook user the item is gone: a scoped
-/// `NotFound`, answered locally. Sending the qualified id to the primary
+/// `NotFound`, answered locally (`AbsenceEvidence::Local`). Sending the qualified id to the primary
 /// account would make the user's own account part of an operation on a
 /// colleague's item.
 #[must_use]
@@ -788,6 +788,7 @@ pub(crate) fn pim_departed(
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what,
         id: Some(id.to_string()),
+        evidence: AbsenceEvidence::Local,
     }))
     .context(ERROR_CONTEXT)
     .operation(operation)
@@ -922,7 +923,11 @@ pub(crate) fn set_error_to_account_error(
                 let id = scope_for_resource
                     .and_then(ErrorScope::object_id)
                     .map(str::to_owned);
-                PrimaryCause::Request(RequestCause::NotFound { what: resource, id })
+                PrimaryCause::Request(RequestCause::NotFound {
+                    what: resource,
+                    id,
+                    evidence: AbsenceEvidence::Unqualified,
+                })
             } else {
                 // Without a resource identity, the wire signal cannot name a
                 // missing target. Preserve it as an unknown protocol failure.
@@ -1264,6 +1269,7 @@ pub(super) fn reschedule_not_found(scope: ErrorScope) -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what: ResourceKind::Message,
         id,
+        evidence: AbsenceEvidence::Unqualified,
     }))
     .scope(scope)
     .context(ERROR_CONTEXT)
@@ -1415,6 +1421,7 @@ pub(super) fn raw_message_not_found(id: &str) -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what: ResourceKind::Message,
         id: Some(id.to_owned()),
+        evidence: AbsenceEvidence::Unqualified,
     }))
     .operation(AccountOperation::OpenRawRfc822)
     .context(ERROR_CONTEXT)
@@ -1891,6 +1898,7 @@ pub(crate) fn get_filter_not_found(id: &str, ctx: JmapErrorContext) -> AccountEr
         PrimaryCause::Request(RequestCause::NotFound {
             what: ResourceKind::Filter,
             id: Some(id.to_owned()),
+            evidence: AbsenceEvidence::Unqualified,
         }),
         &ctx,
     )
@@ -2277,6 +2285,7 @@ fn convert_id_not_found(id: String, ctx: JmapErrorContext) -> AccountError {
             PrimaryCause::Request(RequestCause::NotFound {
                 what: resource,
                 id: Some(id),
+                evidence: AbsenceEvidence::Unqualified,
             }),
             &ctx,
         )
@@ -3437,7 +3446,7 @@ mod tests {
             assert_eq!(err.kind(), &AccountErrorKind::NotFound(resource));
             assert!(err.chain().iter().any(|cause| matches!(
                 cause,
-                Cause::Request(RequestCause::NotFound { what, id: None }) if *what == resource
+                Cause::Request(RequestCause::NotFound { what, id: None, .. }) if *what == resource
             )));
         }
     }

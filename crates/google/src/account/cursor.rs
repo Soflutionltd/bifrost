@@ -30,18 +30,16 @@ pub(super) fn absence_proven_by_cursor_bridge(
     error: &bifrost_types::AccountError,
     message_id: &str,
 ) -> Option<bifrost_types::DefinitiveIrrelevance> {
-    matches!(
-        error.kind(),
-        bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Message)
-    )
-    .then(
-        || bifrost_types::DefinitiveIrrelevance::AbsentUnderCursorBridge {
-            detail: format!(
-                "Gmail message {message_id} absent; the history cursor precedes the \
+    error
+        .permits_absence_inference(bifrost_types::ResourceKind::Message)
+        .then(
+            || bifrost_types::DefinitiveIrrelevance::AbsentUnderCursorBridge {
+                detail: format!(
+                    "Gmail message {message_id} absent; the history cursor precedes the \
                  inventory walk, so the change stream bridges any removal"
-            ),
-        },
-    )
+                ),
+            },
+        )
 }
 
 pub(crate) const GMAIL_PROTOCOL: ProtocolKind = ProtocolKind::Gmail;

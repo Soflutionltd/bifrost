@@ -28,11 +28,11 @@
 #![warn(dead_code)]
 
 use bifrost_types::{
-    AccessCause, AccountError, AccountErrorBuilder, AccountErrorKind, AccountOperation,
-    AttemptCause, AuthCause, Cause, CursorScope, DiagnosticText, ErrorScope, ImapResponseCode,
-    InternalCause, InternalErrorKind, PrimaryCause, Protocol, ProtocolErrorKind, Provider,
-    RequestCause, ResourceKind, ServerCause, StateCause, StrategyDowngrade, ThrottleScope,
-    TransmissionState, TransportCause, TransportErrorKind, WireCause,
+    AbsenceEvidence, AccessCause, AccountError, AccountErrorBuilder, AccountErrorKind,
+    AccountOperation, AttemptCause, AuthCause, Cause, CursorScope, DiagnosticText, ErrorScope,
+    ImapResponseCode, InternalCause, InternalErrorKind, PrimaryCause, Protocol, ProtocolErrorKind,
+    Provider, RequestCause, ResourceKind, ServerCause, StateCause, StrategyDowngrade,
+    ThrottleScope, TransmissionState, TransportCause, TransportErrorKind, WireCause,
 };
 
 use crate::Error;
@@ -844,6 +844,7 @@ fn classify_sieve(
         Some(Sc::NonExistent) => Translation::new(PrimaryCause::Request(RequestCause::NotFound {
             what: ResourceKind::Filter,
             id: None,
+            evidence: AbsenceEvidence::Unqualified,
         })),
         // ManageSieve names are the script identity, so ALREADYEXISTS
         // (RENAMESCRIPT onto a taken name, RFC 5804 2.11.1) is a name
@@ -1110,12 +1111,14 @@ fn classify_response_code(code: &ResponseCode, ctx: &ImapErrorContext) -> Option
             Translation::new(PrimaryCause::Request(RequestCause::NotFound {
                 what: resource,
                 id: id_from_scope(),
+                evidence: AbsenceEvidence::Unqualified,
             }))
         }
         ResponseCode::TryCreate => {
             Translation::new(PrimaryCause::Request(RequestCause::NotFound {
                 what: ResourceKind::Mailbox,
                 id: id_from_scope(),
+                evidence: AbsenceEvidence::Unqualified,
             }))
         }
 
@@ -1651,6 +1654,7 @@ fn fetched_message_not_found(id: &bifrost_types::ObjectId, op: AccountOperation)
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what: ResourceKind::Message,
         id: Some(id.0.clone()),
+        evidence: AbsenceEvidence::Unqualified,
     }))
     .context(ERROR_CONTEXT)
     .operation(op)

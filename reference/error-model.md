@@ -619,6 +619,21 @@ timing). `StateCause` carries engine-directive payloads
 (`StrategyDowngrade`, `CapabilityChanged { delta }`,
 `OperatorOverrideNeeded { reason }`).
 
+`RequestCause::NotFound { what, id, evidence }` carries an `AbsenceEvidence`
+every constructor must state; there is no default. `Unqualified` means the
+producer adds nothing beyond the kind (every provider's ordinary not-found).
+`Ambiguous` means a server answered but the answer is documented to mean
+something other than absence as well: Exchange's EWS `ErrorItemNotFound`, which
+also covers denied access. `Local` means no server answered the request the
+error stands for (a client-side refusal, or absence rebuilt from a cursor). The
+kind, message key and recovery ignore it. `AccountError::permits_absence_inference(what)`
+reads it from the primary cause only, so decoration cannot change it, and is the
+one predicate consumers use before settling an outcome on absence: sync destroy
+read-back, Graph's absent-subject skip, Gmail's permanent thread delete and
+the Gmail cursor bridge. It is
+policy, not proof: `Unqualified` is accepted because it is what every provider
+reported before the evidence was typed. The cause summary does not export it.
+
 `WireCause` preserves native diagnostic evidence. Its raw code does not
 classify the error or choose its protocol. The failing leg's protocol field
 chooses the meaning of numeric statuses: SMTP and LMTP 5xx replies are permanent

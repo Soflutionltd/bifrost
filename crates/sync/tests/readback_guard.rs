@@ -2560,6 +2560,7 @@ fn not_found_error() -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what: bifrost_types::ResourceKind::Message,
         id: None,
+        evidence: bifrost_types::AbsenceEvidence::Unqualified,
     }))
     .try_build()
     .unwrap()

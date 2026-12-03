@@ -878,6 +878,8 @@ fn restored_runtime_skip(folder: &MailboxName, kind: u8, op: AccountOperation) -
         1 => PrimaryCause::Request(RequestCause::NotFound {
             what: ResourceKind::Mailbox,
             id: Some(folder.account_id()),
+            // Rebuilt from a cursor byte: no server answered this page.
+            evidence: bifrost_types::AbsenceEvidence::Local,
         }),
         _ => PrimaryCause::State(StateCause::ScopeRevoked {
             scope: scope.clone(),
