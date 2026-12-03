@@ -223,18 +223,20 @@ face.
   202, so nothing confirms that id still addresses the deferred message, and
   `cancel_scheduled_send` reports success on any successful message `DELETE`
   without checking the item is still queued (it may already be delivered and
-  filed, in which case the DELETE removes a Sent item or 404s). Decide what
-  evidence cancel needs (MS-OXOMSG queued-submission semantics) and whether
-  the handle should be re-read after send. Pre-existing; the typed handle only
-  made it visible. Found by the cold review of the typed receipt id.
-- **Smaller receipt-id edges.** A JMAP Sent move answered `notFound` yields
+  filed, in which case the DELETE removes a Sent item or 404s). Explicitly
+  scheduled `draft_send` returns the same kind of unconfirmed id. MS-OXOMSG
+  defines `RopAbortSubmit` to abort a still-queued message. Graph's message
+  DELETE documents no corresponding precondition, and a GET before DELETE
+  can race delivery. Find a provider-backed abort and usable queue identity,
+  or get an owner ruling on withdrawing the cancellation capability. A
+  post-send GET could establish addressability at one instant and would
+  still leave queue membership unconfirmed. Found by the cold review of the
+  typed receipt id.
+- **JMAP Sent move receipt contradicts its filing status.** A JMAP Sent move answered `notFound` yields
   `SubmissionRef::Correlation` (the Email is gone) while `implicit_sent_copy`
   still says `NotFiled { MoveRefused }` with a "may remain in Drafts" warning
   (`crates/jmap/src/sync/pim/submission.rs`), so the receipt contradicts
-  itself. And Gmail's send paths wrap any response id, including `""`, in
-  `SubmissionRef::Message` (`provider_managed` in
-  `crates/google/src/account/mod.rs`) without the empty-id check other create
-  paths apply. Found by the cold review of the typed receipt id.
+  itself. Found by the cold review of the typed receipt id.
 - **Send-path preflight reads carry non-idempotent recovery.** `role_mailboxes`
   (`crates/jmap/src/sync/pim/containers.rs`) runs its `Mailbox/get` stamped
   with the send's own operation (`Send`, `DraftSend`), so an unanswered or
@@ -432,26 +434,6 @@ face.
   the chunk contract (one Batch per chunk, metering) for every bulk op, so it
   needs its own ruling. Surfaced by the link 4 mixed-move spar.
 
-- **Check permission-masked EWS item absence in public flag and destroy writes.**
-  The single-source UpdateItem and DeleteItem verdict maps ErrorItemNotFound
-  to Skipped. Microsoft's response-code contract also allows that response
-  for denied access. Establish whether an item the user can still read can
-  receive this code on a write before trusting the skip in that case. The
-  MoveItem path retains the refusal.
-  [Microsoft EWS response codes](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/responsecode)
-
-- **Reconcile the Graph EWS flag judge reference with the bulk writer.**
-  The flag judge section in `reference/graph.md` still says EWS can only judge
-  seen because there is no EWS flag writer. Link 2 shipped the shared flag
-  projection and the public FlagsOnly verdict now uses that projection.
-
-- **Admit Graph rule destinations by mail-folder namespace.**
-  `account/filters.rs` copies `FilterAction::MoveTo` directly into the
-  Graph rule's `moveToFolder` field. A public container selected from
-  discovery would send an EWS folder ID in the Graph rule request. Check
-  both create and update and refuse public destinations before REST. This
-  is outside the public-folder mail mutation doors.
-
 ## 5. Low priority
 
 - **Cursorless supervisor recovery can exhaust delivery retries before a reader joins.**
@@ -466,89 +448,15 @@ face.
 
 Narrow edge cases, audits with no known defect, and design work.
 
-- **A retained folder with more than a million UIDs cannot be walked or
-  polled on an ESEARCH server.** Retained inventory takes its ceiling from
-  `UID SEARCH ALL` (the establishing UIDNEXT has aged) and the Held changes
-  poll takes membership from it (`crates/imap/src/account/inventory.rs`,
-  `crates/imap/src/account/changes.rs` `run_held`); an `ESEARCH ALL` answer
-  expanding past the decoder's one-million-UID cap fails both, where the
-  not-sticky walk used to stream `UID FETCH 1:*` (the fallback walk on an
-  ordinary not-sticky selection now enumerates by SEARCH too). Not-sticky stores
-  (mbox/Tenex-style) are unlikely to hold that many messages or speak ESEARCH.
-  A ceiling from `UID FETCH * (UID)` and a membership scan by UID band would
-  avoid the expansion. Reported by the cold review of retained selections.
-- **A batch mixing a live retained id with a valid wire-epoch id of the same
-  folder fails the wire one.** `ImapAccount::redeeming_generation`
-  (`crates/imap/src/account/mod.rs`) routes a folder batch to the live
-  retained selection when any id carries its generation, and a retained
-  selection admits no `imap2` id. A wire id can be valid beside it only when
-  the folder turned sticky while its retained selection stayed usable and a
-  separate ordinary selection minted the wire id. The refused id fails as
-  stale and succeeds on its own. Splitting a folder batch by generation would
-  close it. Reported by the second cold review of retained selections.
-- **Wire-epoch ids and UID partitions of a retained folder still open an
-  ordinary selection before failing.** `Intent::Redeem(None)`
-  (`crates/imap/src/account/mod.rs` `checkout_walk`) goes straight to the
-  pool, so a pre-retention `imap2` id or a stale UID partition for a folder
-  with a live retained selection waits for an ordinary session and sends an
-  EXAMINE before its admission check refuses it. No wrong message is read; the
-  cost is a session and a competing selection. Refusing such input up front
-  when the folder is retained would avoid both. Reported by the final cold
-  review of retained selections.
-- **Busy ordinary sessions can keep a folder from being retained although a
-  slot is free.** `Pool::has_spare_session` (`crates/imap/src/account/pool.rs`)
-  counts only free permits and parked members, so with every other session
-  checked out at that instant an establishment runs on an ordinary selection
-  and mints one-shot ids; the folder is retained at a later walk. A
-  per-account count of sessions outside retention would be exact. Reported by
-  the final cold review of retained selections. Slot rotation inherits it: a
-  granted waiter whose claim meets no spare session keeps its grant and
-  falls back again, so a pool that is always busy at claim time gives that
-  folder no readable turn.
-- **Two slot-rotation rules have no test that tells them apart from a
-  plausible wrong version.** In `crates/imap/src/account/scripted/retained.rs`,
-  `a_waiting_folder_gets_the_slot_once_the_holder_has_had_its_turn` completes
-  the first walk before advancing the clock, so it would also pass if
-  residency counted from establishment rather than from the walk's
-  completion; and `rotation_never_expires_a_selection_a_minting_lane_is_using`
-  takes its minting lease after the walk, so marking the establishing lease
-  in `RetainedSelections::establish` as non-minting (a stalled first walk
-  expired at `MAX_HOLD` mid-publication) passes every test. Holding a first
-  walk short of its terminal send while advancing the clock would pin both.
-  Also unpinned: a barrier's wait for an earlier uncounted teardown, waiter
-  expiry after `WAITER_TTL`, and requeue on a failed claim (including that
-  the requeue and the end of the claim's reservation happen under one lock,
-  so no sweep grants the folder again while it still counts as establishing).
-  Reported by the cold review of slot rotation.
-- **Account instances sharing one session budget each reserve their own push
-  and retention headroom.** `ImapAccountFactory` shares the physical session
-  semaphore by account id (`crates/imap/src/account/factory.rs`), while each
-  `ImapAccount` computes its push carve-out and its retained-selection slots
-  from the whole cap. Two live instances (a reopen overlapping a close) can
-  together hold every permit in push and retained sessions, leaving ordinary
-  work none; retention checks for a spare session only when it publishes.
-  Predates retention for push. A budget-wide reservation for ordinary work
-  would close it. Reported by the fifth and sixth cold reviews of retained
-  selections.
-- **An expired retained id whose fallback SELECT fails reports the SELECT
-  error, not the stale generation.** `ImapAccount::checkout_walk`
-  (`crates/imap/src/account/mod.rs`) falls back to an ordinary checkout when
-  an `imap3` generation has expired, and the redeeming lanes (raw read,
-  batch and single hydration, mutation, `draft_send`) judge admission only
-  after that SELECT succeeds. When the folder was renamed or deleted, the
-  EXAMINE fails first and the id surfaces a mailbox error instead of
-  `CursorInvalid` / `RestartScope`. A batch whose ids all name one expired
-  generation could skip the SELECT and fail them as stale directly. Reported
-  by the fifth cold review of retained selections.
-- **The sticky inventory walk publishes unsolicited and split FETCH rows as
-  records.** `crates/imap/src/account/inventory.rs` `run_inventory` admits any
-  nonzero UID a band's FETCH stream carries (the retained walk instead takes
-  only the UIDs it asked for, merged per UID through
-  `get::merge_requested_fetches`), so an unsolicited `FETCH (UID n FLAGS (...))` from
-  another session's change publishes a metadata-free record of a message
-  another band also delivers, and a server that splits one UID's data across
-  two responses yields two records and a duplicated known UID. Predates
-  retention; noticed while filtering the retained walk.
+- **An overlapping IMAP account can park the only ordinary session in
+  its own pool.** In `crates/imap/src/account/pool.rs`, ordinary checkout
+  waits on the shared physical semaphore and its local pool's return queue.
+  A retained folder can use one session at cap two, then an overlapping
+  open can park the other in its new pool. An ordinary checkout on the
+  first pool cannot reach that session while the new instance stays open.
+  Factory open already reclaims parked members across these pools. Decide
+  whether ordinary checkout should borrow or reclaim one, including what
+  each incarnation can assume about its session's negotiation state.
 
 - **A fusion page checkpoint naming another scope is published before any
   scope check.** `crates/sync/src/multiplexer/fusion.rs` (the page arm checks
@@ -614,12 +522,10 @@ Narrow edge cases, audits with no known defect, and design work.
   snapshot after H acknowledges. Reported by a cold review of the lineage
   change; drop the scope's entries when a begin commits.
 
-- **Two submission-uncertainty paths have no test.** The JMAP
-  `reschedule_send` replacement-create leg in
+- **The JMAP reschedule replacement-create uncertainty has no test.**
+  The `reschedule_send` replacement-create leg in
   `crates/jmap/src/sync/pim/submission.rs` raises a 5xx to `Uncertain`, and
-  the IMAP shared-rename refresh in `crates/imap/src/account/folder_registry.rs`
-  keeps a queued descendant probe across a failed LIST; neither is pinned by a
-  test that fails when the change is reverted.
+  no test fails when that change is reverted.
 - **`HydratedObjectKind::FlagsOnly` has no carrier for a server version.**
   A flags-only hydration (`crates/jmap/src/sync/hydrate.rs`) cannot return the
   `Email/get` state its flags came from, because the shared
@@ -663,12 +569,10 @@ Narrow edge cases, audits with no known defect, and design work.
   one; split the parent proving `[5,10)` with an object child observed in
   `[0,5)`; record an unrelated proof.
 
-- **Two outbound-relevant address-list parsers remain** (medium).
-  `bifrost-mime`'s tolerant `parse_address_list(_checked)` and smtp's nom
-  `Mailbox` / `Mailboxes` `FromStr` (all-or-nothing, validated through
-  `email_address` plus IDNA) have different contracts (tolerant inbound
-  versus validated construction). Whether they should share a grammar is a
-  separate question from the now-unified writer.
+- **`reference/google.md` names a symbol that does not exist.** Its
+  `draft_update` paragraph says the address fields are reparsed with
+  `Address::parse_list_checked`; the code calls
+  `bifrost_mime::parse_address_list_checked`. Doc-only fix.
 
 - **Graph `close` cannot certify late EWS releases.** A `PushTasks::join`
   covers the tasks tracked when it starts and gives up waiting after five
@@ -765,31 +669,54 @@ Narrow edge cases, audits with no known defect, and design work.
   request. That path resets the scope even though the account clear removed
   its old row. It also handles fences raised by a real scoped restart, so
   skipping the reset requires evidence of what superseded the queued item.
-- **Ledger-held barrier incidents survive an account schema reset unchanged.**
-  The writer now refuses `RecordBarrier` / `CrossWaivedBarriers` from a walk a
-  reset replaced, but an incident admitted before the reset stays in the ledger
-  the reset keeps (`reset_account_for_schema_recovery` in
-  `crates/sync/src/engine/writer/reset.rs` clears rows, keeps the ledger). Its
-  key may name an id in the old encoding, its `resume_from` names a position
-  under rows the reset deleted, and an `OperatorBlocked` policy on it parks the
-  replacement backfill before any provider call. Needs a policy for what a
-  reset does to ledger-held incidents (keep the operator's decision, drop the
-  old domain and resume position?), distinct from the debt-survives rule.
-- **A failed provider-deletion purge leaves the old backfill rows readable.**
-  `reset_scope_for_deletion` can fail at its ledger write or its
-  `delete_backfill`; the supervisor (`crates/sync/src/engine/supervisor.rs`,
-  deletion arm) logs and continues. Consumer backfill permits issued before it
-  are revoked at admission, but every later reader - a fresh
-  `backfill_checkpoint_writer`, the orchestrator's `get_backfill` - sees the
-  old resume row, possibly a completion marker, for a folder recreated under
-  the same id. A counter cannot express "refuse until the purge succeeds";
-  that needs per-scope purge-owed state in the writer.
-- **A barrier from a walk a lost-page discard replaced is still accepted.**
-  The walk stamp is the scope fence; a discard moves only the backfill receipt
-  fence (`fenced_backfill`), so the runner's `RecordBarrier` queued behind a
-  discard passes. Stamping the runner with its backfill attempt's validity
-  (fusion stays on the scope fence) would close it. Low impact: the discarded
-  attempt's retry re-meets any real barrier.
+- **A provider deletion's change cursor is not owed through any mark.** The
+  backfill lane of `reset_scope_for_deletion` is now owed durably
+  (`DebtLedger::backfill_purges_owed`, settled before any backfill read or
+  write), but the change cursor is not: a refused `delete_change_cursor`, or a
+  deletion rejected because the writer could not load its ledger (the purge is
+  latched, the change-cursor delete never attempted), leaves the predecessor's
+  cursor, and a folder recreated under the same id can resume from it through
+  establishment or a reattach. Owing it needs the gate on every change-lane
+  writer request (reads, `PersistEstablished`, `ReattachInsert`, change acks)
+  and an answer for change receipts replayed from a prior attachment, which
+  can recreate the row after the mark settles. A retry owner may also be
+  needed: `ScopeCreated` can exhaust its bounded retries while the store is
+  failing, with nothing to drive the purge afterwards.
+- **A deletion purge whose first ledger write fails is lost at detach.** The
+  owed mark becomes durable with the deletion's first ledger write. If that
+  write fails, or the ledger never loads in the attachment, the mark lives
+  only in writer memory, and a detach before any later successful ledger write
+  hands the next attachment the deleted folder's rows and completion marker
+  with no mark. Closing it needs a durable record the store accepts even while
+  the ledger write path fails, or a different authority for retirement.
+- **A ceilinged ack-path discard can delete rows a newer attempt already
+  read.** `discard_backfill` in `crates/sync/src/engine/writer/reset.rs` asks
+  `backfill_minted_after` whether a newer attempt exists, which only sees
+  attempts that have minted a publication. A newer scan incarnation (a scope
+  omitted by one topology replacement and rediscovered by the next) can have
+  read the resume row and be inside its first provider call when the old
+  walk's `WalkNotWhole` marker acknowledgement deletes every row. The newer
+  walk resumes past the hole it never replays, and an `OpenPages` plan can then
+  land a completion marker over it. The attempt needs an identity at resume
+  read, not at first mint.
+- **No operator action releases a barrier block without waiving the loss.**
+  `OperatorDecision` has `Block` and `Waive` only. A block on a region that
+  has since vanished (deleted mail, or an account schema reset that re-minted
+  ids) can only be lifted by declaring accepted loss, though the replacement
+  walk might find no loss at all. A "re-observe" decision that returns the
+  incident to `Undecided` would let the walk run without waiving anything.
+- **`BarrierIncident::resume_from` promises more than its producer
+  establishes.** Its doc says it is "where a later walk resumes from", but
+  `InventoryWalk` fills it with the walk's last ACCEPTED checkpoint, which may
+  never have been acknowledged by a consumer, and no engine path reads it.
+  Either make it acknowledged progress or document it as an observed position.
+- **The ack path's lineage store-failure arm retires an unvalidated
+  publication.** `Writer::ack` in `crates/sync/src/engine/writer/acknowledge.rs`
+  answers a `lineage_mismatch` store error as `AckStore` and retires
+  `req.publication` before any claim lookup has checked that the receipt names
+  the checkpoint's lane, so a mismatched receipt can release a live sibling
+  publication's capacity. The ordinary store-failure arm retires only after
+  `persist_ack_request` validated the receipt.
 
 ## Coverage gaps from the October 2026 hunt
 

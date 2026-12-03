@@ -164,23 +164,59 @@ replacement is confirmed, with a partial-commit record for a failure between
 the legs. The `draft_update` signature returns no handle today, so this is a
 trait change.
 
-## BUG-226 - A malformed inline vCard PHOTO after a valid one clears the photo
+## BUG-256 - A raw SMTP address header can emit a different recipient list than it parses as
 
-**Reported by:** the CardDAV photo-preservation work (lateral).
+**Reported by:** the address-grammar unification (lateral; found in spar).
 
-The vCard reader (`crates/carddav/src/vcard.rs`) assigns each inline `PHOTO`
-decode result directly to `parsed.photo`, so a card whose valid inline photo is
-followed by an undecodable one reads with no photo. A later patch of other
-fields can then write the card back without the photo the user saw elsewhere.
+`HeaderValue::new` (`Grammar::Raw`) keeps a caller's address value and falls
+back to RFC 2047-encoding each space-delimited word that holds non-ASCII
+(`crates/mime/src/writer.rs`, raw word encoding). That word can swallow
+address structure. `To: Jäne<alice@example.com>, <bob@example.com>` parses
+(typed getter, `address_identities`, the `edit_headers` freeze) as Alice and
+Bob, but the first word, comma included, is emitted as one encoded word, so
+the wire field and the header-derived `Envelope::try_from` (which reads the
+emitted fields) hold only Bob. `Équipe:alice@example.com;` is the same shape.
+A related gap is that typed getters and the edit guard read `raw_value` while
+recipients read the emitted field. `dangerous_new_pre_encoded` makes the two
+differ deliberately, and the guard cannot see it. Fix shape needs a ruling:
+refuse a raw value on an address header name unless it is wire-legal as
+written, or route it through the structured address writer, and let the
+build validator and edit guard read the emitted spelling.
 
-## BUG-227 - IMAP NOTIFY overflow on registration reports coverage it does not have
+## BUG-257 - Header unfolding collapses continuation whitespace
 
-**Reported by:** the IMAP NOTIFY partial-registration work (lateral).
+**Reported by:** the address-grammar unification (lateral; found in spar).
 
-`notify_set` (`crates/imap/src/connection/extensions.rs`) logs a
-`NOTIFICATIONOVERFLOW` on the registration's own answer and returns success.
-The push loop (`crates/imap/src/account/push.rs`) then announces coverage for
-every watched folder before it processes the queued overflow event that ends
-the session, so a consumer can briefly believe push covers folders whose
-changes were already dropped.
+`parse_header_block` (`crates/mime/src/header.rs`) replaces each CRLF plus
+its continuation whitespace with a single space and trims the line. RFC 5322
+section 2.2.3 unfolds by removing the CRLF only. A folded quoted local part
+such as `"a  b"@example.com` broken before its two spaces therefore reads
+back as `"a b"@example.com`, a different addr-spec, on IMAP submission and
+on smtp's header-derived envelope. Any header holding significant runs of
+whitespace across a fold is affected the same way.
 
+## BUG-233 - Permission-masked EWS reads can establish a false destroy outcome
+
+**Reported by:** the public-folder flag and destroy refusal fix (lateral).
+
+A correlated `GetItem` response with `ErrorItemNotFound` identifies the
+request, but Microsoft documents the same code for a missing item and denied
+access. `ews/ops.rs` accepts the correlated response and Graph maps it to
+acknowledged `NotFound(Message)` on the ordinary hydration stream. The sync
+destroy read-back guard in `crates/sync/src/mutation/readback.rs` accepts
+that result as proof that an uncertain destroy landed. Keep permission-masked
+read-back unresolved without changing ordinary public-folder hydration.
+Correlation proves which request failed, and a folder listing also lacks
+proof that the caller can see the specific item. The typed category
+preflight now fails before writing on this reply. No live Exchange probe was
+run.
+
+## BUG-262 - Graph reschedule writes the deferred stamp without queue evidence
+
+`reschedule_send` in `crates/graph/src/account/pim/send.rs` PATCHes
+`PidTagDeferredSendTime` by the supplied handle and returns the handle on
+success. Graph's PATCH acknowledgment confirms a property write, while the
+contract needs evidence that a pending submission was rescheduled. The
+current handle comes from the pre-submit draft id, and the PATCH carries
+no queued-state guard. Verify the provider mechanism for rescheduling
+before treating a successful property write as a queue update.
