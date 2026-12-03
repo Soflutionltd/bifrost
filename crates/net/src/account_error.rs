@@ -110,29 +110,20 @@ fn translate(error: Error, ctx: NetErrorContext, policy: &HttpErrorPolicy) -> Ac
             let reclassified =
                 !lone_transport && ledger.verdict() == crate::CommitEvidence::MayHaveCommitted;
             let mut builder = if reclassified {
-                partial_response(
+                partial_response_builder(
                     &ctx,
                     "logical request failed after earlier attempts".into(),
                     ledger.transmission_state(),
                 )
-                .into_builder()
             } else {
                 terminal.clone().into_builder()
             };
-            for error in &previous {
-                for cause in error.chain().iter() {
-                    // Keep the rejected-auth cause, but do not attach an
-                    // acknowledged transmission to a later transport retry:
-                    // the builder correctly refuses to classify a transport
-                    // failure with acknowledged transmission evidence.
-                    // A DAV target refusal is local, but earlier answered
-                    // hops remain evidence. Transport failures keep their
-                    // terminal attempt state for recovery classification.
-                    if !reclassified && !typed_hop_refusal && matches!(cause, Cause::Attempt(_)) {
-                        continue;
-                    }
-                    builder = builder.push_cause(cause.clone());
-                }
+            // A request that was not replayable may have reached the server.
+            // A blind same-request retry of the logical operation would replay
+            // it, so derive must see it as non-idempotent whatever the
+            // operation table says. The override only ever narrows.
+            if commit == crate::CommitEvidence::MayHaveCommitted {
+                builder = builder.idempotency_override(false);
             }
             if reclassified {
                 // Reclassification changes recovery, not the terminal response's
@@ -157,13 +148,24 @@ fn translate(error: Error, ctx: NetErrorContext, policy: &HttpErrorPolicy) -> Ac
                 for cause in terminal.chain().iter() {
                     builder = builder.push_cause(cause.clone());
                 }
+                // The terminal failure can supply operator advice alongside
+                // readback. Earlier attempts are diagnostic history only.
+                builder = finish(builder, &ctx).into_builder();
             }
-            // A request that was not replayable may have reached the server.
-            // A blind same-request retry of the logical operation would replay
-            // it, so derive must see it as non-idempotent whatever the
-            // operation table says. The override only ever narrows.
-            if commit == crate::CommitEvidence::MayHaveCommitted {
-                builder = builder.idempotency_override(false);
+            for error in &previous {
+                for cause in error.chain().iter() {
+                    // Keep the rejected-auth cause, but do not attach an
+                    // acknowledged transmission to a later transport retry:
+                    // the builder correctly refuses to classify a transport
+                    // failure with acknowledged transmission evidence.
+                    // A DAV target refusal is local, but earlier answered
+                    // hops remain evidence. Transport failures keep their
+                    // terminal attempt state for recovery classification.
+                    if !reclassified && !typed_hop_refusal && matches!(cause, Cause::Attempt(_)) {
+                        continue;
+                    }
+                    builder = builder.push_cause(cause.clone());
+                }
             }
             finish(builder, &ctx)
         }
@@ -394,7 +396,10 @@ fn transport_or_partial(
     transmission_state: TransmissionState,
 ) -> AccountError {
     if transmission_state == TransmissionState::Acknowledged {
-        return partial_response(ctx, message, transmission_state);
+        return finish(
+            partial_response_builder(ctx, message, transmission_state),
+            ctx,
+        );
     }
 
     let diagnostic = maybe_support_text(message.clone());
@@ -608,11 +613,11 @@ fn contract_violation(
     finish(push_attempt(builder, transmission_state), ctx)
 }
 
-fn partial_response(
+fn partial_response_builder(
     ctx: &NetErrorContext,
     detail: String,
     transmission_state: TransmissionState,
-) -> AccountError {
+) -> AccountErrorBuilder {
     let builder = base_builder(
         ctx,
         PrimaryCause::Protocol {
@@ -620,7 +625,7 @@ fn partial_response(
             wire: malformed_response_cause(ctx, detail),
         },
     );
-    finish(push_attempt(builder, transmission_state), ctx)
+    push_attempt(builder, transmission_state)
 }
 
 fn malformed_response_cause(ctx: &NetErrorContext, detail: String) -> WireCause {

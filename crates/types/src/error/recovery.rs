@@ -696,6 +696,17 @@ pub(crate) fn suggest(
             | ProtocolErrorKind::Unknown,
         )
         | AccountErrorKind::NotFound(_) => Some(RemediationAction::ContactProviderSupport),
+        // An enterprise user needs to verify whether the write landed and
+        // correct the proxy settings before making further requests.
+        AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse)
+            if matches!(recovery, RecoveryClass::Reconcile(_))
+                && chain.iter().any(|cause| {
+                    matches!(cause, Cause::Transport(transport)
+                        if transport.kind == TransportErrorKind::ProxyAuthentication)
+                }) =>
+        {
+            Some(RemediationAction::CheckProxySettings)
+        }
         AccountErrorKind::Transport(_)
         | AccountErrorKind::SyncState(
             SyncStateErrorKind::StrategyFailure

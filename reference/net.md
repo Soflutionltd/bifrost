@@ -1832,7 +1832,9 @@ translates to the same terminal `Transport(ProxyAuthentication)` with status
 407, but it is a response, not a refusal before dispatch: a proxy chain can
 relay a 407 after forwarding, so the attempt is recorded as answered, no
 `Attempt` cause is fabricated, and a non-replayable write reclassifies to a
-`Protocol(PartialResponse)` that reads back, with the proxy cause in its chain.
+`Protocol(PartialResponse)` with readback guidance and `CheckProxySettings`
+remediation. The proxy cause participates in classification for that error.
+Earlier attempt causes are retained as diagnostic history.
 A 407 on a direct route, or inside an HTTPS tunnel, has no proxy behind it on
 this Net and stays `Status`.
 

@@ -2844,7 +2844,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_forward_proxy_407_stops_the_request_without_claiming_it_unsent() {
         use bifrost_types::{
-            AccountErrorKind, AccountOperation, ProtocolErrorKind, TransportErrorKind,
+            AccountErrorKind, AccountOperation, ProtocolErrorKind, ReconcileAction, RecoveryClass,
+            RemediationAction, TransportErrorKind,
         };
         let mut headers = HeaderMap::new();
         headers.insert("proxy-authenticate", hv("Basic realm=\"corp\""));
@@ -2891,6 +2892,20 @@ mod tests {
             bifrost_types::Cause::Transport(transport)
                 if transport.kind == TransportErrorKind::ProxyAuthentication
         )));
+
+        let RecoveryClass::Reconcile(advice) = error.recovery() else {
+            panic!("the write may have reached the origin");
+        };
+        assert!(
+            advice
+                .guidance
+                .actions
+                .contains(&ReconcileAction::CheckTarget)
+        );
+        assert_eq!(
+            error.suggested_remediation(),
+            Some(&RemediationAction::CheckProxySettings)
+        );
 
         let next = account.get("http://mail.test/next").send().await;
         assert!(

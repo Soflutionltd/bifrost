@@ -365,7 +365,9 @@ queue is the consumer's to build off the broadcast
 `RefreshToken`, `Reauthorize`, `CheckProxySettings` (correct the proxy
 credentials and rebuild the transport; derived from the
 `ProxyCredentialsRejected` recovery itself, so a partial-commit projection that
-promotes a secondary leg's proxy rejection still names the proxy),
+promotes a secondary leg's proxy rejection still names the proxy, or from
+a typed proxy-authentication cause in a reconciling partial response's
+classification prefix),
 `RequestAdminConsent { needed }`,
 `UpdateTenantPolicy`, `CheckMailboxLicense`,
 `RetryLater { retry_hint }`, `FixClientRequest`,
@@ -409,13 +411,14 @@ operation is treated idempotent). The rules at altitude (read
   `Error::is_proxy_authentication_refusal`) projects to the same kind rather
   than `Auth(RefreshTransient)`, with no attempt cause for the outer request.
   A CONNECT refusal after earlier possible-commit evidence still projects to
-  `Protocol(PartialResponse)`, keeping the proxy cause and status 407.
+  `Protocol(PartialResponse)`, keeping the proxy cause and status 407 and
+  pairing readback guidance with `CheckProxySettings`.
   A 407 that arrives as a response to a plain-http request net sent to a
   forward proxy (`Error::ProxyAuthenticationResponse`) projects to the same
   kind with no attempt cause: a response cannot prove the origin never saw the
   request, so a non-replayable write reclassifies to `Protocol(PartialResponse)`
-  with the proxy cause in its chain, and the proxy-settings remediation reaches
-  the user on the next request rather than on that write. A 407 on a direct
+  with the proxy cause in its classification prefix. The user can verify the
+  write and correct the proxy settings from that same error. A 407 on a direct
   route stays on the status path. Net also latches a CONNECT-refused proxy
   credential and fails later requests through it locally with this kind
   (reference/net.md, "Proxy routing and upgrades").

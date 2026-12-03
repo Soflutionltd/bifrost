@@ -282,15 +282,6 @@ face.
   deployment contract ("this forward proxy is the only authenticator") or
   transport-level attribution of the challenge. Plain-http mail origins are
   rare in enterprise deployments; weigh before building.
-- **A forward-proxy 407 on a non-replayable write loses the proxy-settings
-  remediation.** `crates/net/src/account_error.rs`,
-  `forward_proxy_authentication`: the write reclassifies to
-  `Protocol(PartialResponse)` (honest: the response cannot prove the origin
-  never saw it), with the `Transport(ProxyAuthentication)` cause only in the
-  chain, so the user is told to verify the write but not to check proxy
-  settings until a later request fails. The user needs both. Remediation is
-  derived from the recovery class (`crates/types/src/error/recovery.rs`), so
-  carrying both is a bifrost-types model change.
 - **Registration push lanes never park on any terminal class.**
   `crates/sync/src/push/supervisor.rs`, `drive_lane`: the park branch requires
   a Connection lane, so a Registration lane (Graph subscriptions, Google watch)
