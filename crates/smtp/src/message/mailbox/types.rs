@@ -4,7 +4,6 @@ use std::{
     str::FromStr,
 };
 
-use super::parsers;
 use crate::address::{Address, AddressError};
 
 /// Represents an email address with an optional name for the sender/recipient.
@@ -90,17 +89,31 @@ impl<S: Into<String>, T: Into<String>> TryFrom<(S, T)> for Mailbox {
     }
 }
 
+/// Exactly one mailbox, through the same strict grammar as [`Mailboxes`].
 impl FromStr for Mailbox {
     type Err = AddressError;
 
     fn from_str(src: &str) -> Result<Mailbox, Self::Err> {
-        let (_rest, (name, (user, domain))) =
-            parsers::mailbox(src).map_err(|_errs| AddressError::InvalidInput)?;
-
-        let mailbox = Mailbox::new(name, Address::new(user, domain)?);
-
-        Ok(mailbox)
+        let mut mailboxes = parse_strict(src)?.into_iter();
+        match (mailboxes.next(), mailboxes.next()) {
+            (Some(mailbox), None) => Ok(mailbox),
+            _ => Err(AddressError::InvalidInput),
+        }
     }
+}
+
+/// Parse a mailbox list through `bifrost-mime`'s address grammar, the one
+/// the header-derived envelope reads, in its strict form: a raw address
+/// value is emitted as written, so no group, comment, control character,
+/// recovered structure or whitespace inside an addr-spec is accepted.
+/// Each addr-spec is then validated as an SMTP [`Address`] (local part,
+/// IDNA domain or IP literal), kept exactly as written, quotes included.
+fn parse_strict(src: &str) -> Result<Vec<Mailbox>, AddressError> {
+    bifrost_mime::parse_mailbox_list_strict(src)
+        .map_err(|_| AddressError::InvalidInput)?
+        .into_iter()
+        .map(|parsed| Ok(Mailbox::new(parsed.name, parsed.address.parse()?)))
+        .collect()
 }
 
 impl From<Address> for Mailbox {
@@ -307,22 +320,16 @@ impl FromStr for Mailboxes {
     type Err = AddressError;
 
     fn from_str(src: &str) -> Result<Self, Self::Err> {
-        let mut mailboxes = Vec::new();
-
-        let (_rest, parsed_mailboxes) =
-            parsers::mailbox_list(src).map_err(|_errs| AddressError::InvalidInput)?;
-
-        for (name, (user, domain)) in parsed_mailboxes {
-            mailboxes.push(Mailbox::new(name, Address::new(user, domain)?));
-        }
-
-        Ok(Mailboxes(mailboxes))
+        parse_strict(src).map(Mailboxes)
     }
 }
 
 // https://datatracker.ietf.org/doc/html/rfc2822#section-3.2.6
+// A literal name shaped like an RFC 2047 encoded word is quoted: bare, it
+// would read back as the decoded text (RFC 2047 section 5 decodes it only
+// outside a quoted string).
 fn write_word(f: &mut Formatter<'_>, s: &str) -> FmtResult {
-    if s.as_bytes().iter().copied().all(is_valid_atom_char) {
+    if !s.contains("=?") && s.as_bytes().iter().copied().all(is_valid_atom_char) {
         f.write_str(s)
     } else {
         // Quoted string: https://datatracker.ietf.org/doc/html/rfc2822#section-3.2.5
@@ -631,6 +638,45 @@ mod test {
                 Some(r#"Laşt, "First""#.into()),
                 "kayo@example.com".parse().unwrap()
             ))
+        );
+    }
+
+    /// `Display` then `FromStr` returns the same mailbox for names the bare
+    /// form would misread: one ending in a quote, and a literal that looks
+    /// like an RFC 2047 encoded word.
+    #[test]
+    fn display_round_trips_quote_and_encoded_word_shaped_names() {
+        for name in ["Pat\"", "=?UTF-8?Q?Pat?=", "K.", "Jäne"] {
+            let mailbox = Mailbox::new(Some(name.into()), "pat@example.com".parse().unwrap());
+            let rendered = mailbox.to_string();
+            assert_eq!(rendered.parse::<Mailbox>(), Ok(mailbox), "{rendered}");
+        }
+    }
+
+    /// The grammar is the header-derived envelope's, strict: a group, a
+    /// comment or a second mailbox is not one mailbox, while a quoted local
+    /// part and a domain literal keep their spelling.
+    #[test]
+    fn mailbox_parse_uses_the_strict_shared_grammar() {
+        for value in [
+            "Team: a@example.com;",
+            "a@example.com (note)",
+            "a@example.com, b@example.com",
+            "Undisclosed:;",
+        ] {
+            assert!(value.parse::<Mailbox>().is_err(), "{value}");
+        }
+        assert!("Undisclosed:;".parse::<Mailboxes>().is_err());
+        for value in [r#""a.b"@example.com"#, "a@[127.0.0.1]"] {
+            let mailbox: Mailbox = value.parse().unwrap();
+            assert_eq!(mailbox.email.to_string(), value);
+        }
+        assert!(
+            "".parse::<Mailboxes>()
+                .unwrap()
+                .into_iter()
+                .next()
+                .is_none()
         );
     }
 

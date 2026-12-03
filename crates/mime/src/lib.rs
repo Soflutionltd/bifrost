@@ -5,10 +5,13 @@
 //! It sits above `bifrost-types` (it renders a `SendRequest` and reports
 //! `AccountError`), so crates that only need the account contract do not
 //! compile MIME. Inbound parsing is deliberately tolerant and is never an
-//! outbound validator.
+//! outbound validator; the one exception is the address grammar, whose
+//! strict entry point ([`parse_mailbox_list_strict`]) is what bifrost-smtp
+//! constructs mailboxes through, so a single grammar serves both directions.
 
 #![forbid(unsafe_code)]
 
+mod address;
 mod charset;
 pub mod entity;
 mod header;
@@ -21,7 +24,8 @@ mod transfer;
 mod words;
 mod writer;
 
-pub use header::{HeaderMap, first_message_id, parse_address_list, parse_address_list_checked};
+pub use address::{parse_address_list, parse_address_list_checked, parse_mailbox_list_strict};
+pub use header::{HeaderMap, first_message_id};
 pub use limits::{Defect, MimeLimits};
 pub use params::{ContentType, decode_rfc2231_params, parse_content_type, parse_disposition};
 pub use parse::{MimePart, ParsedMessage, PartBody, parse_message, parse_message_with_limits};

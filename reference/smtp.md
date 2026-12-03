@@ -1031,11 +1031,17 @@ never re-derived after build, since the Bcc header is usually stripped by
 then and re-deriving would silently drop blind recipients. Instead, when the
 envelope was derived from the headers (recorded at build, not inferred),
 the addr-specs of From, Sender, To, Cc and Bcc are frozen per header:
-display names, folding, comments and order may change; adding, removing or
+display names, folding and order may change; adding, removing or
 moving an address between roles is refused (moving a Bcc address into To
 would disclose a blind recipient even though the recipient set is
 unchanged). Identity is the addr-spec as written, no case folding or alias
-inference; a header that does not parse is an error. Adding a Bcc after it
+inference; a header that does not parse is an error. Address headers parse
+through `Mailbox` / `Mailboxes` `FromStr`, which is `bifrost-mime`'s address
+grammar in its strict form (see `reference/mime.md`, "Address parsing")
+followed by `Address` validation of each addr-spec: groups, comments,
+control characters and whitespace inside an addr-spec do not parse, so an
+originator or frozen header holding one is an error. The header-derived
+envelope reads the same grammar in its checked form. Adding a Bcc after it
 was stripped is refused like any other change. The user expectation that
 settled it: mail reaches exactly the people the message shows, so a header
 that silently disagrees with delivery may not arise after build;

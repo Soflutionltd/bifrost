@@ -406,7 +406,9 @@ pub(crate) fn encode_phrase(value: &str) -> String {
     if !sanitized.is_ascii() || sanitized.len() > 70 || sanitized.bytes().any(is_control) {
         return encode_words(&sanitized);
     }
-    if is_atom_phrase(&sanitized) {
+    // A literal shaped like an encoded word is quoted, or a reader would
+    // decode it (RFC 2047 section 5 decodes only outside quoted strings).
+    if is_atom_phrase(&sanitized) && !sanitized.contains("=?") {
         sanitized
     } else {
         format!(

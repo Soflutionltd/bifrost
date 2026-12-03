@@ -805,9 +805,10 @@ fn validate_originators(headers: &Headers) -> Result<(), EmailError> {
     Ok(())
 }
 
-/// The addr-specs in one address header, sorted, with display names,
-/// folding and comments ignored and duplicates kept (so `From: a, a` still
-/// counts two authors). Identity is the addr-spec exactly as written: no
+/// The addr-specs in one address header, sorted, with display names ignored
+/// and duplicates kept (so `From: a, a` still counts two authors). Read
+/// through `Mailboxes`, so the strict shared grammar applies: a group or a
+/// comment does not parse. Identity is the addr-spec exactly as written: no
 /// case folding or alias equivalence is inferred. `None` when the header is
 /// absent; a header that does not parse is an error, never "absent".
 fn address_identities(headers: &Headers, name: &str) -> Result<Option<Vec<String>>, EmailError> {

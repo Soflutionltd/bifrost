@@ -5,6 +5,7 @@ use jiff::tz::Offset;
 
 use bifrost_types::compose::Address;
 
+use super::address::{parse_address_list, parse_addresses};
 use super::limits::{Defect, MimeLimits};
 use super::words::decode_encoded_words;
 
@@ -18,28 +19,6 @@ struct HeaderEntry {
     name: String,
     lower: String,
     value: String,
-}
-
-/// Parse an unfolded address-list header value, decoding display names.
-///
-/// Quoted local parts retain their quotes and quoted-pairs. This tolerant
-/// convenience returns accepted mailboxes only. Use
-/// [`parse_address_list_checked`] before rewriting a draft or submitting
-/// recipients.
-pub fn parse_address_list(value: &str) -> Vec<Address> {
-    parse_addresses(value).0
-}
-
-/// Parse an address list, failing with the original rejected items if any
-/// mailbox cannot be represented. Empty groups and empty lists are valid.
-/// No partial recipient list is returned on failure.
-pub fn parse_address_list_checked(value: &str) -> Result<Vec<Address>, Vec<String>> {
-    let (addresses, rejected) = parse_addresses(value);
-    if rejected.is_empty() {
-        Ok(addresses)
-    } else {
-        Err(rejected)
-    }
 }
 
 impl HeaderMap {
@@ -349,151 +328,6 @@ fn parse_header_block(raw: &[u8]) -> HeaderMap {
         });
     }
     map
-}
-
-// Only syntax outside quoted strings, nested comments and angle addresses
-// delimits a list or introduces a group. Quoted-pairs escape in comments too.
-fn address_syntax(value: &str) -> Vec<(usize, char)> {
-    let mut syntax = Vec::new();
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut comments = 0;
-    let mut angle = 0;
-    let mut literal = false;
-    for (index, ch) in value.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && (quoted || comments > 0) {
-            escaped = true;
-            continue;
-        }
-        if comments > 0 {
-            match ch {
-                '(' => comments += 1,
-                ')' => comments -= 1,
-                _ => {}
-            }
-            continue;
-        }
-        if ch == '"' && !literal {
-            quoted = !quoted;
-            continue;
-        }
-        if quoted {
-            continue;
-        }
-        match ch {
-            '(' if !literal => comments = 1,
-            '[' => literal = true,
-            ']' => literal = false,
-            '<' if !literal => {
-                if angle == 0 {
-                    syntax.push((index, ch));
-                }
-                angle += 1;
-            }
-            '>' if !literal && angle > 0 => {
-                angle -= 1;
-                if angle == 0 {
-                    syntax.push((index, ch));
-                }
-            }
-            ':' | ',' | ';' if angle == 0 && !literal => syntax.push((index, ch)),
-            _ => {}
-        }
-    }
-    syntax
-}
-
-fn parse_addresses(value: &str) -> (Vec<Address>, Vec<String>) {
-    let mut addresses = Vec::new();
-    let mut rejected = Vec::new();
-    for original in split_address_items(value) {
-        let item = original.trim();
-        let syntax = address_syntax(item);
-        let item = syntax
-            .iter()
-            .find(|(_, ch)| *ch == ':')
-            .map_or(item, |(index, _)| item[index + 1..].trim());
-        if item.is_empty() {
-            continue;
-        }
-        let syntax = address_syntax(item);
-        let mailbox = if let Some((open, _)) = syntax.iter().find(|(_, ch)| *ch == '<') {
-            syntax
-                .iter()
-                .find(|(index, ch)| *index > *open && *ch == '>')
-                .filter(|(close, _)| item[close + 1..].trim().is_empty())
-                .map(|(close, _)| (item[..*open].trim(), item[open + 1..*close].trim()))
-        } else {
-            Some(("", item))
-        };
-        let Some((name, address)) = mailbox.filter(|(_, address)| acceptable_addr_spec(address))
-        else {
-            rejected.push(original.trim().to_owned());
-            continue;
-        };
-        let name = name
-            .trim_matches('"')
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\");
-        addresses.push(Address {
-            name: (!name.is_empty()).then(|| decode_encoded_words(name.as_bytes())),
-            address: address.to_owned(),
-        });
-    }
-    (addresses, rejected)
-}
-
-// This is deliberately not full RFC validation. In particular, do not apply
-// an unquoted whitespace rule to a quoted local part (RFC 5322 section 3.2.4).
-fn acceptable_addr_spec(value: &str) -> bool {
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut at = None;
-    let mut literal = false;
-    for (index, ch) in value.char_indices() {
-        if escaped {
-            if !matches!(ch, ' '..='~' | '\t') {
-                return false;
-            }
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if quoted => escaped = true,
-            '"' if at.is_none() => quoted = !quoted,
-            '[' if !quoted && at.is_some() => literal = true,
-            ']' if literal => literal = false,
-            '@' if !quoted && !literal => {
-                if at.replace(index).is_some() {
-                    return false;
-                }
-            }
-            ' ' | '\t' if quoted => {}
-            ch if ch.is_whitespace() || ch.is_control() => return false,
-            '<' | '>' | ',' | ';' | ':' | '(' | ')' | '"' if !quoted && !literal => {
-                return false;
-            }
-            _ => {}
-        }
-    }
-    !quoted && !escaped && !literal && at.is_some_and(|index| index > 0 && index + 1 < value.len())
-}
-
-fn split_address_items(value: &str) -> Vec<&str> {
-    let mut items = Vec::new();
-    let mut start = 0;
-    for (index, ch) in address_syntax(value) {
-        if matches!(ch, ',' | ';') {
-            items.push(&value[start..index]);
-            start = index + 1;
-        }
-    }
-    items.push(&value[start..]);
-    items
 }
 
 fn parse_date(value: &str) -> Option<SystemTime> {

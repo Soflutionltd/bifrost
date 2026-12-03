@@ -139,7 +139,15 @@ fn header_missing_separator_bare_body_input_is_all_body() {
 
 #[test]
 fn address_list_round_trips_rendered_quoted_pairs_and_encoded_words() {
-    for name in ["a\", b", "a\\, b", "a\\\", b", "Doe, Jane", "Janne \u{e4}"] {
+    for name in [
+        "a\", b",
+        "a\\, b",
+        "a\\\", b",
+        "Doe, Jane",
+        "Janne \u{e4}",
+        "Pat\"",
+        "=?UTF-8?Q?Pat?=",
+    ] {
         let address = Address::named(name, "x@y");
         let value = crate::format_address(&address);
         let parsed = crate::parse_address_list(&value);
@@ -165,7 +173,13 @@ fn standalone_header_block_unfolds_and_preserves_repeated_addresses() {
 
 #[test]
 fn address_split_keeps_commas_inside_angle_brackets() {
-    assert_eq!(split_address_items("<a@b, c>, d@e"), ["<a@b, c>", " d@e"]);
+    assert_eq!(
+        crate::parse_address_list_checked("<a@b, c>, d@e").unwrap_err(),
+        ["<a@b, c>"]
+    );
+    let tolerant = crate::parse_address_list("<a@b, c>, d@e");
+    assert_eq!(tolerant.len(), 1);
+    assert_eq!(tolerant[0].address, "d@e");
 }
 
 #[test]
@@ -177,13 +191,13 @@ fn address_group_colons_respect_quoted_names_comments_and_angles() {
     assert_eq!(parsed[0].address, "role@example.test");
     assert_eq!(parsed[1].address, r#""local:part"@example.test"#);
     assert_eq!(parsed[2].address, r#""angle:part"@example.test"#);
-    assert_eq!(
-        address_syntax(r#"Name (nested (comment: ignored)) <"a:b"@example.test>"#)
-            .into_iter()
-            .map(|(_, ch)| ch)
-            .collect::<Vec<_>>(),
-        ['<', '>']
-    );
+    let commented = crate::parse_address_list_checked(
+        r#"Name (nested (comment: ignored)) <"a:b"@example.test>"#,
+    )
+    .expect("comment inside the phrase");
+    assert_eq!(commented.len(), 1);
+    assert_eq!(commented[0].name.as_deref(), Some("Name"));
+    assert_eq!(commented[0].address, r#""a:b"@example.test"#);
 }
 
 #[test]

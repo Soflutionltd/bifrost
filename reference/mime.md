@@ -22,21 +22,46 @@ imap -> smtp -> mime -> types.
 
 Inbound parsing is deliberately tolerant (`parse_content_type` substitutes
 text/plain on malformed input). It is never an outbound validator; outbound
-declarations are not fed back through it.
+declarations are not fed back through it. The address grammar is the one
+exception: its strict entry point is how bifrost-smtp constructs mailboxes.
 
 ## Address parsing
 
-`parse_address_list` parses unfolded address-list values using the same
-parser as `HeaderMap::addresses`: quoted commas and quoted-pairs are handled
-before display-name RFC 2047 decoding. Group colons and list separators count
-only outside quoted strings, nested comments, angle addresses and domain
-literals. Quoted local parts retain spaces, tabs, colons and quoted-pairs
-verbatim. This remains tolerant parsing, not complete RFC 5322 validation.
-`parse_address_list_checked` and `HeaderMap::addresses_checked` return
-`Result<Vec<Address>, Vec<String>>`: any rejected mailbox makes the whole
-result an error containing the original rejected items, rather than a partial
-recipient list. Empty lists and empty groups succeed. Unsupported syntax must
-be treated as a rejection, not evidence that the mailbox is invalid.
+`src/address.rs` holds the workspace's only address-list grammar: a
+tokenizer (atoms, quoted strings, nested comments, domain literals, the
+specials) under a structural parser that knows phrases, angle addresses and
+groups. List separators and group colons count only outside quoted strings,
+comments, angle addresses and domain literals. Display phrases are decoded
+with quote context: a quoted string is unescaped and never RFC 2047 decoded
+(RFC 2047 section 5); runs of unquoted words are. The addr-spec is kept as
+written: quoted local parts retain their quotes, spaces, tabs, colons and
+quoted-pairs. Whitespace between local part, `@` and domain is a rejection.
+Three policies apply to that one parse:
+
+- **Tolerant** (`parse_address_list`, `HeaderMap::addresses`): accepted
+  mailboxes only.
+- **Checked** (`parse_address_list_checked`, `HeaderMap::addresses_checked`,
+  `submission_envelope`): `Result<Vec<Address>, Vec<String>>`; any rejected
+  mailbox makes the whole result an error holding the original rejected
+  items, never a partial recipient list. Empty lists and empty groups
+  succeed. Recovery that keeps every mailbox and its multiplicity is not a
+  rejection: a group missing its `;`, a closed group not followed by a
+  comma, a `;` that closes no group, an empty list element, a comment around
+  an addr-spec. A colon after a complete addr-spec opens no group and is a
+  rejection, because accepting it would drop the addr-spec before it.
+  Unsupported syntax must be treated as a rejection, not evidence that the
+  mailbox is invalid.
+- **Strict** (`parse_mailbox_list_strict`): the grammar for a field that is
+  constructed and then emitted as written, used by bifrost-smtp's `Mailbox`
+  and `Mailboxes` `FromStr`. All or nothing. Any recovery, group, comment,
+  control character or whitespace inside an addr-spec (a quoted local part
+  included) is an error, because the writer cannot carry it faithfully.
+  Phrases may hold UTF-8, obsolete dotted words (`K.`) and encoded words; an
+  empty value is an empty list.
+
+Both phrase writers (`format_address` here and smtp's `Mailbox` `Display`)
+quote a literal name containing `=?`, so it reads back as written rather
+than decoded.
 The `parse_address_list` and `addresses` conveniences return only accepted
 mailboxes. IMAP submission uses the checked forms through
 `submission_envelope`; Google draft hydration also propagates rejected
