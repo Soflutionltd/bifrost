@@ -293,6 +293,7 @@ enum OnSuccess {
 #[derive(Debug)]
 enum ImplicitOutcome {
     Applied,
+    Missing(crate::Error),
     /// Proven not applied: the id is in `notUpdated` / `notDestroyed`, or the
     /// implicit call failed with a method-level error other than
     /// `serverPartialFail`, which RFC 8620 s3.6.2 guarantees made no change.
@@ -349,6 +350,11 @@ fn take_implicit_email_set(
         Err(error @ (crate::Error::IdUnanswered { .. } | crate::Error::IdContradicted { .. })) => {
             ImplicitOutcome::Unknown(error)
         }
+        Err(crate::Error::Set(error))
+            if error.error_type() == &crate::core::set::SetErrorType::NotFound =>
+        {
+            ImplicitOutcome::Missing(crate::Error::Set(error))
+        }
         Err(error) => ImplicitOutcome::Refused(error),
     };
     (state, outcome)
@@ -367,16 +373,10 @@ fn submitted_email_ref(
     public_id: &ObjectId,
 ) -> bifrost_types::SubmissionRef {
     use bifrost_types::{CorrelationToken, SubmissionRef};
-    let not_found = |error: &crate::Error| {
-        matches!(
-            error,
-            crate::Error::Set(e) if e.error_type() == &crate::core::set::SetErrorType::NotFound
-        )
-    };
     let gone = match outcome {
         Some(ImplicitOutcome::Applied) => on_success == OnSuccess::Destroy,
-        Some(ImplicitOutcome::Refused(error)) => not_found(error),
-        Some(ImplicitOutcome::Unknown(_)) | None => false,
+        Some(ImplicitOutcome::Missing(_)) => true,
+        Some(ImplicitOutcome::Refused(_) | ImplicitOutcome::Unknown(_)) | None => false,
     };
     if gone {
         SubmissionRef::Correlation(CorrelationToken(public_id.0.clone()))
@@ -399,7 +399,7 @@ fn implicit_sent_copy(
     let warning = |error: &crate::Error, what: &str| {
         bifrost_types::Warning::user_safe(
             bifrost_types::WarningKind::OperatorAttentionNeeded,
-            format!("Message sent, but {what}; it may remain in Drafts."),
+            format!("Message sent, but {what}."),
         )
         .with_protocol_detail(bifrost_types::DiagnosticText::support_only(
             error.to_string(),
@@ -411,12 +411,29 @@ fn implicit_sent_copy(
         },
         (OnSuccess::File, ImplicitOutcome::Refused(error)) => SentCopy::NotFiled {
             reason: SentCopyNotFiled::MoveRefused,
-            detail: Some(warning(&error, "the server refused to move it to Sent")),
+            detail: Some(warning(
+                &error,
+                "the server refused to move it to Sent; it may remain in Drafts",
+            )),
+        },
+        // A user needs to know why Sent has no copy without being sent to
+        // look for a draft that the server has confirmed is gone.
+        (OnSuccess::File, ImplicitOutcome::Missing(error)) => SentCopy::NotFiled {
+            reason: SentCopyNotFiled::MoveRefused,
+            detail: Some(warning(
+                &error,
+                "the message was gone when the server tried to file it in Sent",
+            )),
         },
         (OnSuccess::File, ImplicitOutcome::Unknown(error)) => SentCopy::Uncertain {
-            detail: warning(&error, "the server did not confirm moving it to Sent"),
+            detail: warning(
+                &error,
+                "the server did not confirm moving it to Sent; it may remain in Drafts",
+            ),
         },
-        (OnSuccess::Destroy, ImplicitOutcome::Applied) => SentCopy::NotRequested,
+        (OnSuccess::Destroy, ImplicitOutcome::Applied | ImplicitOutcome::Missing(_)) => {
+            SentCopy::NotRequested
+        }
         (OnSuccess::Destroy, ImplicitOutcome::Refused(error) | ImplicitOutcome::Unknown(error)) => {
             tracing::warn!(
                 email = %public_id.0,
@@ -934,13 +951,8 @@ pub(crate) fn draft_send(
             .view::<crate::core::capability::Mail>()
             .map_err(to_acct_err(AccountOperation::DraftSend))?;
 
-        let draft_id = EmailId::new(draft.0);
-        let mut submission_set = EmailSubmissionSet::new();
-        let submit = submission_set
-            .create_with_id(SUBMISSION_CREATE_ID)
-            .email_id(draft_id.clone());
-        if let Some(at) = scheduled {
-            let op = AccountOperation::DraftSend;
+        let op = AccountOperation::DraftSend;
+        let hold_until = if let Some(at) = scheduled {
             if max_delayed_send == 0 {
                 return Err(crate::sync::error::unsupported_error(
                     op,
@@ -958,41 +970,77 @@ pub(crate) fn draft_send(
                     .try_build()
                     .expect("valid scheduled draft refusal")
             })?;
-            let hold_until = checked_timestamp(at, op)?.to_string();
-            let response = mail
-                .call(EmailGet::new().ids([draft_id.clone()]).properties([
-                    EmailProperty::Id,
-                    EmailProperty::From,
-                    EmailProperty::To,
-                    EmailProperty::Cc,
-                    EmailProperty::Bcc,
-                ]))
-                .await
-                .map_err(to_acct_err(op))?;
-            let not_found = response.not_found().contains(&draft_id);
-            let answer_context = response.answer_context;
-            let draft = crate::sync::single_get::require_one(
-                response.into_list(),
-                |email| email.id() == Some(&draft_id),
-                not_found,
-                answer_context,
-                draft_id.as_str(),
-                op,
-                ErrorScope::Message {
-                    id: ObjectId(draft_id.as_str().to_owned()),
-                },
-            )?;
-            // Keep the saved draft's sender and recipients on a resume.
-            // An Outlook user scheduling an existing draft expects it held
-            // with the same addressing, or refused before it can be sent.
-            let from = draft
-                .from()
-                .and_then(|addresses| match addresses {
-                    [address] => Some(address_from_jmap(address)),
-                    _ => None,
-                })
-                .filter(|address| !address.address.trim().is_empty())
-                .ok_or_else(|| scheduled_requires_envelope(op))?;
+            Some(checked_timestamp(at, op)?.to_string())
+        } else {
+            None
+        };
+
+        let draft_id = EmailId::new(draft.0);
+        let scope = ErrorScope::Message {
+            id: ObjectId(draft_id.as_str().to_owned()),
+        };
+        // These reads cannot have submitted anything, so a transient
+        // failure is safe to retry even though DraftSend itself is not.
+        let read_error = |error: AccountError| {
+            error
+                .into_builder()
+                .scope(scope.clone())
+                .idempotency_override(true)
+                .try_build()
+                .expect("valid draft preflight error")
+        };
+        let mut properties = vec![
+            EmailProperty::Id,
+            EmailProperty::Keywords,
+            EmailProperty::From,
+        ];
+        if hold_until.is_some() {
+            properties.extend([EmailProperty::To, EmailProperty::Cc, EmailProperty::Bcc]);
+        }
+        let response = mail
+            .call(
+                EmailGet::new()
+                    .ids([draft_id.clone()])
+                    .properties(properties),
+            )
+            .await
+            .map_err(to_acct_err(op))
+            .map_err(read_error)?;
+        let not_found = response.not_found().contains(&draft_id);
+        let answer_context = response.answer_context;
+        let draft = crate::sync::single_get::require_one(
+            response.into_list(),
+            |email| email.id() == Some(&draft_id),
+            not_found,
+            answer_context,
+            draft_id.as_str(),
+            op,
+            scope.clone(),
+        )
+        .map_err(read_error)?;
+        // Sending preserves the Email id. An Outlook user expects a stale
+        // draft handle to refuse after filing clears $draft.
+        if !draft.keywords().contains(&DRAFT_KEYWORD) {
+            return Err(invalid_draft_send_input(
+                scope.clone(),
+                "The message is no longer a draft.",
+            ));
+        }
+        let from = draft
+            .from()
+            .and_then(|addresses| match addresses {
+                [address] => Some(address_from_jmap(address)),
+                _ => None,
+            })
+            .filter(|address| !address.address.trim().is_empty())
+            .ok_or_else(|| {
+                invalid_draft_send_input(scope.clone(), "The draft requires a single From address.")
+            })?;
+        let mut submission_set = EmailSubmissionSet::new();
+        let submit = submission_set
+            .create_with_id(SUBMISSION_CREATE_ID)
+            .email_id(draft_id.clone());
+        if let Some(hold_until) = hold_until {
             let recipients = [draft.to(), draft.cc(), draft.bcc()]
                 .into_iter()
                 .flatten()
@@ -1006,24 +1054,29 @@ pub(crate) fn draft_send(
             {
                 return Err(scheduled_requires_envelope(op));
             }
-            let identities = submission
-                .call(crate::identity::IdentityGet::new().properties([
-                    crate::identity::Property::Id,
-                    crate::identity::Property::Email,
-                ]))
-                .await
-                .map_err(to_acct_err(op))?;
-            let identity = draft_sending_identity(identities.into_list(), &from.address)?;
-            submit.identity_id(identity);
             let mut seen = std::collections::HashSet::new();
             submit.envelope(
-                SubmissionAddress::new(from.address).with_parameter("holduntil", Some(hold_until)),
+                SubmissionAddress::new(from.address.clone())
+                    .with_parameter("holduntil", Some(hold_until)),
                 recipients
                     .iter()
                     .filter(|&address| seen.insert(address.address.as_str()))
                     .map(submission_address_from_compose),
             );
         }
+        let identities = submission
+            .call(crate::identity::IdentityGet::new().properties([
+                crate::identity::Property::Id,
+                crate::identity::Property::Email,
+            ]))
+            .await
+            .map_err(to_acct_err(op))
+            .map_err(read_error)?;
+        // RFC 8621 requires identityId for both immediate and delayed sends.
+        submit.identity_id(draft_sending_identity(
+            identities.into_list(),
+            &from.address,
+        )?);
         // A per-call `save_to_sent = Some(false)` is a JMAP provider limit on
         // this door, as it is for Gmail and Graph on every send: the draft is
         // still filed to Sent and the receipt reports what happened to it.
@@ -1117,6 +1170,19 @@ pub(crate) fn draft_send(
         // submission refusal. This applies to scheduled submissions too.
         Ok(bifrost_types::SendReceipt::new(id, sent_copy))
     })
+}
+
+fn invalid_draft_send_input(scope: ErrorScope, detail: &str) -> AccountError {
+    bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Request(
+        bifrost_types::RequestCause::Malformed {
+            detail: bifrost_types::DiagnosticText::user_safe(detail),
+        },
+    ))
+    .operation(AccountOperation::DraftSend)
+    .protocol(bifrost_types::Protocol::Jmap)
+    .scope(scope)
+    .try_build()
+    .expect("valid draft preflight refusal")
 }
 
 // The draft records its From address. Resolve an exact identity, or a

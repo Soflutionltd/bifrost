@@ -504,9 +504,9 @@ pub fn validate_scheduled(
 #[non_exhaustive]
 pub struct DraftPatch {
     /// The sending identity the draft should use. When `from` is `None`,
-    /// JMAP and Graph draft saves and Gmail `draft_create` save this
-    /// identity's address as From. An explicit `from` (including a clear)
-    /// takes precedence. Gmail `draft_update` still requires an explicit `from`.
+    /// JMAP, Gmail and Graph draft saves use this identity's address as
+    /// From. An explicit `from` (including a clear) takes precedence.
+    /// On Gmail update, a clear uses the account default.
     pub identity: Option<IdentityId>,
     pub from: Option<Option<Address>>,
     pub to: Option<Vec<Address>>,
@@ -710,8 +710,8 @@ pub enum SentCopyNotFiled {
     AppendFailed,
     /// The server refused to move the submitted message into Sent (JMAP: the
     /// implicit `Email/set` answered `notUpdated` for it, or failed as a
-    /// method that made no change). The message keeps its pre-send
-    /// placement, so it may remain in Drafts.
+    /// method that made no change). The warning can report explicit absence
+    /// of the Email or that it may remain in Drafts.
     MoveRefused,
 }
 

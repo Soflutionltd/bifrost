@@ -2476,6 +2476,7 @@ struct SendTransport {
     omit_cancel: bool,
     fail_probe_after_submission: bool,
     missing_email: bool,
+    draft_keywords: Option<serde_json::Value>,
     implicit_email_state: Option<&'static str>,
     /// How the implicit Email/set (emitted only while
     /// `implicit_email_state` is set) answers for the Email: `"applied"`,
@@ -2502,6 +2503,7 @@ impl SendTransport {
             omit_cancel: false,
             fail_probe_after_submission,
             missing_email,
+            draft_keywords: Some(serde_json::json!({"$DrAfT": true})),
             implicit_email_state: None,
             implicit_answer: "applied",
         }
@@ -2627,6 +2629,13 @@ impl crate::test_wire::ServerDouble for SendTransport {
                                             serde_json::json!([{"email": "identity@example.test"}]);
                                         email["to"] =
                                             serde_json::json!([{"email": "rcpt@example.test"}]);
+                                    }
+                                    if let Some(keywords) = &self.draft_keywords
+                                        && args["properties"].as_array().is_some_and(|names| {
+                                            names.iter().any(|name| name == "keywords")
+                                        })
+                                    {
+                                        email["keywords"] = keywords.clone();
                                     }
                                     email
                                 })
@@ -3158,7 +3167,7 @@ async fn scheduled_draft_returns_the_existing_drafts_submission_handle() {
 }
 
 #[tokio::test]
-async fn draft_send_uses_implicit_email_set_state_without_a_probe() {
+async fn submission_regression_immediate_draft_uses_identity_and_implicit_state() {
     let mut transport = SendTransport::new(false, false, true, false);
     transport.implicit_email_state = Some("email-after-draft-send");
     let states = send_state_map();
@@ -3179,6 +3188,10 @@ async fn draft_send_uses_implicit_email_set_state_without_a_probe() {
     .await
     .expect("submission succeeds without a post-send probe");
 
+    let calls = transport.calls("EmailSubmission/set");
+    let create = &calls[0]["create"]["submit0"];
+    assert_eq!(create["identityId"], "identity-primary");
+    assert!(create.get("envelope").is_none());
     assert_eq!(sent.id, message_ref("email-old"));
     assert!(matches!(
         sent.sent_copy,
@@ -3190,8 +3203,63 @@ async fn draft_send_uses_implicit_email_set_state_without_a_probe() {
     );
     assert_eq!(
         transport.method_sequence(),
-        vec!["Mailbox/get", "EmailSubmission/set"]
+        vec![
+            "Email/get",
+            "Identity/get",
+            "Mailbox/get",
+            "EmailSubmission/set"
+        ]
     );
+}
+
+#[tokio::test]
+async fn submission_regression_draft_preflight_refuses_stale_or_missing_email() {
+    use bifrost_types::{AccountErrorKind, RequestErrorKind, ResourceKind};
+
+    for (missing, keywords, expected) in [
+        (
+            false,
+            Some(serde_json::json!({"$seen": true})),
+            AccountErrorKind::Request(RequestErrorKind::Malformed),
+        ),
+        (
+            false,
+            None,
+            AccountErrorKind::Request(RequestErrorKind::Malformed),
+        ),
+        (
+            true,
+            None,
+            AccountErrorKind::NotFound(ResourceKind::Message),
+        ),
+    ] {
+        let mut transport = SendTransport::new(false, false, false, missing);
+        transport.draft_keywords = keywords;
+        let error = draft_send(
+            crate::sync::registry::Slot::from_test(
+                send_account(transport.clone()),
+                send_state_map(),
+            )
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+            bifrost_types::DraftHandle("email-old".into()),
+            None,
+            None,
+            0,
+        )
+        .await
+        .expect_err("only an existing draft can be submitted");
+
+        assert_eq!(error.kind(), &expected);
+        assert_eq!(error.operation(), Some(AccountOperation::DraftSend));
+        assert_eq!(
+            error.scope(),
+            Some(&ErrorScope::Message {
+                id: ObjectId("email-old".into())
+            })
+        );
+        assert_eq!(transport.method_sequence(), ["Email/get"]);
+    }
 }
 
 fn message_ref(id: &str) -> bifrost_types::SubmissionRef {
@@ -3208,7 +3276,7 @@ fn correlation_ref(id: &str) -> bifrost_types::SubmissionRef {
 /// refused or unconfirmed outcome leaves the Email possibly in place, so the
 /// id stays addressable.
 #[tokio::test]
-async fn the_receipt_id_is_a_message_unless_the_email_is_known_gone() {
+async fn submission_regression_receipt_id_and_warning_agree_on_missing_email() {
     let cases = [
         ("applied", None, message_ref("email-created")),
         ("refused", None, message_ref("email-created")),
@@ -3222,6 +3290,16 @@ async fn the_receipt_id_is_a_message_unless_the_email_is_known_gone() {
     for (answer, save_to_sent, expected) in cases {
         let receipt = send_with_implicit_answer(answer, save_to_sent).await;
         assert_eq!(receipt.id, expected, "{answer} {save_to_sent:?}");
+        if answer == "notfound" && save_to_sent.is_none() {
+            let bifrost_types::SentCopy::NotFiled {
+                reason: bifrost_types::SentCopyNotFiled::MoveRefused,
+                detail: Some(warning),
+            } = receipt.sent_copy
+            else {
+                panic!("a missing Email cannot be filed");
+            };
+            assert!(warning.message.as_str().contains("was gone"), "{warning:?}");
+        }
     }
 }
 
@@ -3492,7 +3570,13 @@ async fn draft_send_keeps_success_when_the_post_send_state_probe_fails() {
     );
     assert_eq!(
         transport.method_sequence(),
-        vec!["Mailbox/get", "EmailSubmission/set", "Email/get"]
+        vec![
+            "Email/get",
+            "Identity/get",
+            "Mailbox/get",
+            "EmailSubmission/set",
+            "Email/get"
+        ]
     );
     assert_eq!(
         state_cache::guard(&states, "primary").await.as_deref(),

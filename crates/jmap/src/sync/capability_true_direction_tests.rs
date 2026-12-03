@@ -1045,7 +1045,25 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
         account.draft_discard(DraftHandle("d1".to_string())).await,
     );
 
+    let draft = ok(
+        "Email/get",
+        PRIMARY,
+        json!({"list": [{
+            "id": "d1",
+            "keywords": {"$draft": true},
+            "from": [{"email": "user@example.test"}],
+            "to": [{"email": "to@example.test"}],
+            "cc": [{"email": "cc@example.test"}],
+            "bcc": [{"email": "bcc@example.test"}]
+        }]}),
+    );
     wire.arm(vec![
+        draft.clone(),
+        ok(
+            "Identity/get",
+            PRIMARY,
+            json!({"list": identity_rows("user@example.test")}),
+        ),
         mailboxes(PRIMARY),
         forbidden("EmailSubmission/set", PRIMARY),
     ]);
@@ -1058,17 +1076,7 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
     );
 
     wire.arm(vec![
-        ok(
-            "Email/get",
-            PRIMARY,
-            json!({"list": [{
-                "id": "d1",
-                "from": [{"email": "user@example.test"}],
-                "to": [{"email": "to@example.test"}],
-                "cc": [{"email": "cc@example.test"}],
-                "bcc": [{"email": "bcc@example.test"}]
-            }]}),
-        ),
+        draft,
         ok(
             "Identity/get",
             PRIMARY,
