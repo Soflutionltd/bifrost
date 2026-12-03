@@ -190,18 +190,6 @@ face.
   be a cross-provider `SendReceipt` change; unbuilt unless the consumer wants
   that UI state.
 
-- **JMAP send ids are bare when the Submission account is not the primary Mail
-  account.** All three sends (and `draft_*`) run on the session's primary
-  Submission account, but hand back bare native ids: `SendReceipt::id`
-  (`SubmissionRef::Message`), `SentCopy::Filed`, and the draft handles. Id-only
-  readers route a bare id to the primary Mail account (`Registry::object` in
-  `crates/jmap/src/sync/registry.rs`), so where the two primaries differ a
-  lookup misses the Email or, on a native-id collision, finds another message.
-  `reference/jmap.md` already notes draft editing follows the Submission
-  account to match `draft_send`'s bare namespace. Decide whether such ids get
-  an owner qualification the registry can route (the Submission account is not
-  a `shared` slot today, so foreign encoding alone would route it `Departed`).
-  Found by the cold review of the typed receipt id; pre-existing.
 - **JMAP `draft_send` cannot honour a declined Sent copy.** The per-call
   `save_to_sent = Some(false)` is a documented provider limit on JMAP
   `draft_send` (the draft is filed anyway; `reference/jmap.md`), because the
@@ -235,18 +223,19 @@ face.
   transport-dropped read before any submission derives the reconcile-first
   recovery of a possibly completed send, though retrying is safe. Found by the
   cold review of the typed receipt id; pre-existing.
-- **A JMAP scheduled send that declines the Sent copy cannot be rescheduled.**
-  With `save_to_sent = Some(false)` the scheduled submission carries
-  `onSuccessDestroyEmail`, so the Email is destroyed when the submission is
-  created, not when it is delivered (RFC 8621 s7.5 leaves the queued
-  submission in place). `reschedule_send` needs that Email to recreate the
-  submission, so its preflight refuses (`reschedule_not_found` in
-  `crates/jmap/src/sync/pim/submission.rs`; documented in `reference/jmap.md`)
-  while `cancel_scheduled_send` still works. An Outlook user who schedules a
-  send without keeping a copy would expect to move its send time. Decide
-  whether a scheduled send keeps its Email until delivery and cleans it up
-  afterwards, or whether the receipt or capabilities should say the schedule
-  is cancel-only. Found while typing the scheduled-send handle.
+- **Decide how JMAP should support rescheduling without a Sent copy.**
+  Verified in `crates/jmap/src/sync/pim/submission.rs`. With
+  `save_to_sent = Some(false)`, RFC 8621 section 7.5 applies
+  `onSuccessDestroyEmail` when the submission is created. The queued
+  submission survives and can be canceled. Reschedule requires a readable
+  Email to create a replacement, so an explicit Email miss fails preflight
+  before canceling the original. The existing send and reschedule tests pin
+  those two wire behaviors. An Outlook user expects to move the send time
+  without keeping a Sent copy. Supporting both requires deciding where to
+  retain the Email and how to durably establish when to clean it up, including
+  when the provider removes the submission record. The alternative is to
+  expose a cancel-only schedule on the receipt while preserving its cancel
+  capability. The current behavior remains pending that decision.
 - **A JMAP send's leftover staging Email has no routable handle on the
   receipt.** When the implicit `Email/set` refuses or does not confirm the
   Sent move, the created/imported Email (or, for `draft_send`, the submitted
@@ -392,15 +381,14 @@ face.
 
 Narrow edge cases, audits with no known defect, and design work.
 
-- **The repair writer's early-acknowledgement set has no bound.**
-  `RepairPairing::acknowledged` in `crates/sync/src/engine/writer/repair.rs`
-  is a `HashSet` with no cap, while `pending` is capped at `PARKED_REPAIR_CAP`.
-  An acknowledgement whose `ApplyRepair` never arrives, or arrives after its
-  pass was evicted, stays in the set for the life of the attachment. The
-  eviction in `park_pending_repair` also picks the "oldest" pass with
-  `AckToken::cmp`, which orders by number before issuer. In practice every
-  parked token comes from this ledger, so the order holds. The source of this
-  entry is a scout reading, not a reproduction.
+- **reference/sync.md's Control section names writer and control functions
+  that no longer exist.** It cites `SyncControl::publish_checkpoint` (the code
+  has `publish_checkpoint_if_fence` and its siblings), names `put_change_cursor`
+  and `put_backfill` as the ack write (the ack path writes through
+  `apply_transition`), and says `persist_ack_request` answers `Durable` or
+  `SentinelWithheld` (its outcomes are `Committed`, `AlreadyPersisted` and
+  `Withheld`). Found by the pause-generation scout by grepping
+  `crates/sync/src`.
 
 - **A fusion page checkpoint naming another scope is published before any
   scope check.** `crates/sync/src/multiplexer/fusion.rs` (the page arm checks
@@ -540,8 +528,8 @@ Narrow edge cases, audits with no known defect, and design work.
   invalidate legacy bare ids rather than guess. This re-keys every id a
   consumer has stored, so it wants its own ruling. Documented as a known limit
   in `reference/jmap.md` ("Shared address books and calendars") and at
-  `pim_route.rs`. Related: "JMAP send ids are bare when the Submission account
-  is not the primary Mail account" above.
+  `pim_route.rs`. New Email ids returned from a separate Submission account
+  carry that owner. Older bare receipt ids still follow primary Mail.
 - **Lateral findings from the review of the design-hunt batch, unverified.**
   Each wants its own check and, where marked, a ruling.
   - SMTP: a rejected batch DATA reports per-recipient RCPT rejections. Batch

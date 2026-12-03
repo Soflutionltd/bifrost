@@ -231,29 +231,78 @@ committed insert and removal to control, or only surviving ack-earned rows,
 which would mean non-ack overwrites and removals invalidate the snapshot
 entries they replace.
 
-## BUG-329 - Pause can accept a quiescence observed before its boundary took effect
+## BUG-337 - Overlapping `checkpoint_now` calls can lose the latch under a waiter
 
-**Reported by:** the cross-issuer token ordering fix (lateral, from a spar
-review; read from source, not reproduced).
+**Reported by:** the pause-generation fix (lateral, from a spar review; read
+from source, not reproduced).
 
-`pause` in `crates/sync/src/control.rs` bumps the generation before
-installing `Pause`. A concurrent quiescence publisher can read the new
-generation and see an idle account. An operation can then begin while the
-boundary still reads `Run`. The waiter accepts the earlier idle observation as
-certifying its generation. The generation a waiter accepts must come from a
-quiescence check made after its boundary request took effect.
-`checkpoint_now` has the same sequence.
+`Boundary::request_checkpoint` in `crates/sync/src/cancel/boundary.rs` hands a
+second concurrent caller `Some(CheckpointNow)` when the latch is already set,
+so that caller owns no installation. When the first caller's
+`CheckpointLatchGuard` (`crates/sync/src/control.rs`) drops, it restores the
+displaced request (say `Run`) while the second waiter still depends on the
+latch. New work is admitted, and the second waiter can then accept a quiescence
+observed while that work runs. `restore_if_current` compares only the enum
+value, so it cannot tell two installations apart either: after an intervening
+`resume` and a third request, the first caller's restore can clear the third
+request's latch. The fix needs latch ownership that survives overlapping
+requests (a holder count or per-installation identity).
 
-## BUG-330 - A replayed acknowledgement promotes whatever provisional row its scope holds
+## BUG-338 - A reattach insert overwrites a cursor acknowledged during its own establishment
 
-**Reported by:** the cross-issuer token ordering fix (lateral, from a spar
-review; read from source, not reproduced).
+**Reported by:** the replayed-acknowledgement promotion fix (lateral, from a
+spar review; read from source, not reproduced).
 
-On `AlreadyPersisted` the ack writer (`crates/sync/src/engine/writer/acknowledge.rs`)
-still promotes the scope's provisional change row, so a delayed reattach abort
-cannot delete an acknowledged cursor. The watermark proves only that this
-ledger persisted the publication. It does not tie the publication to the
-provisional row now in place. A replay that lands after a reattach has
-installed a different provisional cursor promotes the replacement, and the
-abort can no longer delete it. Promotion on the no-write path needs evidence
-that ties the ack to that row.
+`crates/sync/src/engine/reattach/transaction.rs` writes the replacement's
+cursors through `ReattachInsert` only for scopes that had no stored cursor when
+the reattach began, and says its abort can therefore compensate by plain
+deletion. But the same code notes that a replacement inventory pass broadcasts
+checkpoint-bearing batches before the insert. The consumer can acknowledge one
+of those batches, and the writer commits cursor X. `reattach_insert`
+(`crates/sync/src/engine/writer/provisional.rs`) then overwrites X with the
+replacement cursor Y and marks it provisional. If the reattach aborts, the
+abort deletes Y, and the acknowledged position X is gone. The next attach
+re-inventories the scope. That cost is a re-inventory, not lost mail. The insert
+needs a writer-ordered check that the scope is still eligible for a provisional
+insert, and a disposition for a durable row that won the race.
+
+## BUG-339 - A standalone repair pass can publish through a gate bound to another ledger
+
+**Reported by:** the repair-pairing rework (lateral, from a spar review; read
+from source, not reproduced).
+
+`run_repair_pass` (`crates/sync/src/repair.rs`) hands the writer a delivery
+gate. The writer mints the repair token on its own coverage ledger, which
+`WriterHandle::spawn` takes from its `SyncControl`. `ChangeDelivery::subscribe`
+binds the gate to whatever ledger its first numbered subscriber supplied. A
+standalone caller can pair a writer on ledger A with a gate bound to ledger B.
+`publish_acknowledgeable` then counts B's receivers and reports a token minted
+by A as delivered, so lag and departure act on B while the claim and the parked
+proof live on A. Before the rework the pass minted on a caller-supplied
+coverage, which had the same mismatch. The writer turn should check the gate's
+binding against its own ledger under the delivery lock before sending.
+
+## BUG-340 - JMAP reschedule can use a different submission's Email
+
+`reschedule_send` in `crates/jmap/src/sync/pim/submission.rs` requests
+one EmailSubmission id but takes the last row with `GetResponse::pop`
+without correlating it to that id or the `notFound` lane. It then reads
+the returned row's Email and envelope, cancels the requested submission,
+and creates a replacement from the returned row. A reply containing an
+unrelated submission can therefore replace the requested schedule with a
+different message. Correlate the submission read before any write and
+exercise unrelated, missing and contradictory answers in process.
+
+## BUG-341 - JMAP reschedule drops the original identity and envelope parameters
+
+`reschedule_send` in `crates/jmap/src/sync/pim/submission.rs` rebuilds
+the replacement from the original envelope's address strings and the new
+`holduntil`. It omits the original `identityId` and all other envelope
+parameters, including recipient parameters. A send scheduled with a selected
+Identity can therefore lose that selection or have its replacement rejected
+after the original was canceled. An Outlook user changing the send time
+expects to keep the original sending identity and delivery options. Preserve
+the returned identity and envelope fields and change only the scheduling
+parameter.
+
+- [RFC 8621, section 7](https://www.rfc-editor.org/rfc/rfc8621.html#section-7)
