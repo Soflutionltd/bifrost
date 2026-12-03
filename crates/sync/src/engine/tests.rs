@@ -2354,7 +2354,7 @@ async fn seed_debt(
 async fn apply_repair(
     tx: &mpsc::Sender<WriterRequest>,
     resolutions: Vec<crate::repair::RepairResolution>,
-    publication: Option<crate::cursor::AckToken>,
+    publication: Option<crate::repair::RepairPublication>,
 ) {
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::ApplyRepair {
@@ -2403,8 +2403,11 @@ async fn a_recovery_discharges_only_after_the_consumer_acknowledges() {
         "an unacknowledged recovery must leave the obligation owed"
     );
 
-    // Now with an acknowledgeable publication.
-    let publication = coverage.publish_without_report(crate::cursor::WalkGeneration::for_test(0));
+    // Now published to a numbered receiver, which the writer does in the
+    // same turn that parks the proof.
+    let (changes_tx, _sentinel) = tokio::sync::broadcast::channel(16);
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::new(changes_tx));
+    let mut consumer = delivery.subscribe(None, Arc::clone(&coverage));
     apply_repair(
         &tx,
         vec![crate::repair::RepairResolution::Recovered {
@@ -2412,9 +2415,19 @@ async fn a_recovery_discharges_only_after_the_consumer_acknowledges() {
             attempt: bifrost_types::RepairAttemptId(2),
             generation: crate::cursor::WalkGeneration::for_test(1),
         }],
-        Some(publication.clone()),
+        Some(crate::repair::RepairPublication {
+            delivery: Arc::clone(&delivery),
+            scope: email_scope(),
+            ids: vec![bifrost_types::ObjectId("broken".into())],
+        }),
     )
     .await;
+    let publication = consumer
+        .try_recv()
+        .expect("the recovered id was published")
+        .ack_token()
+        .expect("acknowledgeable")
+        .clone();
 
     assert!(
         store
@@ -4029,6 +4042,59 @@ async fn an_already_persisted_change_ack_promotes_a_provisional_row() {
             .server_state
             .bytes,
         b"acked"
+    );
+    drop(handle);
+    drop(tx);
+    writer.await.expect("writer");
+}
+
+/// A replay answered `AlreadyPersisted` after a reattach overwrote the
+/// acknowledged row with a different cursor wrote nothing, and is no evidence
+/// about the replacement: the abort must still delete it, or the next attach
+/// resumes from a position no acknowledgement ever confirmed.
+#[tokio::test]
+async fn a_replayed_ack_does_not_promote_a_replacement_row() {
+    let (account, store, coverage, tx, writer) = writer_harness();
+    let checkpoint = bifrost_types::Checkpoint::Change(change_cursor(b"acked"));
+    let publication = register(
+        &coverage,
+        &checkpoint,
+        crate::cursor::CoverageClaim {
+            reports: Vec::new(),
+            generation: crate::cursor::WalkGeneration::for_test(0),
+        },
+    );
+    assert_eq!(
+        ack(&tx, checkpoint.clone(), publication.clone())
+            .await
+            .expect("first ack"),
+        crate::AckOutcome::Durable,
+    );
+    let handle = WriterHandle::new(tx.clone());
+    handle
+        .reattach_insert(
+            crate::engine::ReattachAttempt::for_test(7),
+            change_cursor(b"replacement"),
+            None,
+        )
+        .await
+        .expect("insert");
+    assert_eq!(
+        ack(&tx, checkpoint, publication)
+            .await
+            .expect("duplicate ack"),
+        crate::AckOutcome::Durable,
+    );
+    handle
+        .reattach_abort(crate::engine::ReattachAttempt::for_test(7))
+        .await;
+    assert_eq!(
+        store
+            .get_change_cursor(&account, &email_scope())
+            .await
+            .expect("read"),
+        None,
+        "the aborted replacement's cursor survived on a replay's word"
     );
     drop(handle);
     drop(tx);

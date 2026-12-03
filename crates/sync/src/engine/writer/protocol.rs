@@ -252,17 +252,20 @@ pub(crate) enum WriterRequest {
         generation: crate::cursor::WalkGeneration,
         done: oneshot::Sender<Result<(), Error>>,
     },
-    /// Apply the outcomes of one repair pass.
+    /// Publish one scope's recovered ids and apply that scope's resolutions.
     ///
-    /// `publication` is the repair batch's acknowledgement identity, present
-    /// only when ids were actually published to a live subscriber. A
+    /// The writer mints the batch's acknowledgement identity, broadcasts it
+    /// and parks the resolutions under it in ONE turn, so no acknowledgement
+    /// of the batch can reach the writer before its resolutions are parked. A
     /// `Recovered` resolution discharges only once that publication is
     /// acknowledged: the account having re-read the object proves the
     /// representation healed, but until the consumer durably accepts the
     /// existence notification it still does not know the object is there.
+    /// With no `publication`, or none a numbered receiver took, the
+    /// resolutions apply at once as unacknowledged.
     ApplyRepair {
         resolutions: Vec<crate::repair::RepairResolution>,
-        publication: Option<crate::cursor::AckToken>,
+        publication: Option<crate::repair::RepairPublication>,
         done: oneshot::Sender<Result<(), Error>>,
     },
     /// Confirm that the consumer durably accepted a publication with no

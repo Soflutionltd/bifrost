@@ -120,9 +120,8 @@ pub async fn run_repair_pass(
     account: &dyn Account,
     account_id: &AccountId,
     ledger: &DebtLedger,
-    delivery: Option<&ChangeDelivery>,
+    delivery: Option<&Arc<ChangeDelivery>>,
     writer_tx: &crate::engine::writer::WriterHandle,
-    coverage: &Arc<crate::cursor::PendingCoverage>,
     max_requests: usize,
 ) -> Result<usize, Error> {
     run_repair_pass_observed(
@@ -131,7 +130,6 @@ pub async fn run_repair_pass(
         ledger,
         delivery,
         writer_tx,
-        coverage,
         max_requests,
         None,
     )
@@ -144,9 +142,8 @@ pub(crate) async fn run_repair_pass_observed(
     account: &dyn Account,
     account_id: &AccountId,
     ledger: &DebtLedger,
-    delivery: Option<&ChangeDelivery>,
+    delivery: Option<&Arc<ChangeDelivery>>,
     writer_tx: &crate::engine::writer::WriterHandle,
-    coverage: &Arc<crate::cursor::PendingCoverage>,
     max_requests: usize,
     observe: Option<&(dyn Fn(&bifrost_types::AccountError) + Sync)>,
 ) -> Result<usize, Error> {
@@ -361,7 +358,14 @@ pub(crate) async fn run_repair_pass_observed(
     for scope in order {
         let resolutions = grouped.remove(&scope).unwrap_or_default();
         let ids = ids_by_scope.remove(&scope).unwrap_or_default();
-        let publication = publish_recovered(delivery, coverage, &scope, &ids);
+        // The writer mints, broadcasts and parks in one turn (see
+        // `publish_recovered`), so the pass never holds a token the consumer
+        // can acknowledge before the resolutions it pairs with are parked.
+        let publication = delivery.map(|delivery| RepairPublication {
+            delivery: Arc::clone(delivery),
+            scope,
+            ids,
+        });
         writer_tx.apply_repair(resolutions, publication).await?;
     }
     Ok(resolved)
@@ -430,13 +434,28 @@ fn validate_object_recovery(
 /// residual obligations for whichever ids did not land. Ids from another scope
 /// ride their own event and their own publication - an event carries exactly
 /// the ids its `scope` field names.
-fn publish_recovered(
-    delivery: Option<&ChangeDelivery>,
-    coverage: &Arc<crate::cursor::PendingCoverage>,
+/// One scope's recovered ids, handed to the writer to publish.
+#[derive(Debug)]
+pub(crate) struct RepairPublication {
+    pub(crate) delivery: Arc<ChangeDelivery>,
+    pub(crate) scope: CursorScope,
+    pub(crate) ids: Vec<bifrost_types::ObjectId>,
+}
+
+/// Mint, broadcast, and answer the token only if a numbered receiver took it.
+///
+/// Called only from inside the writer's own turn, with no await from the mint
+/// to the send: the resolutions are parked under the token before that turn
+/// ends, so no acknowledgement can reach the writer ahead of them. A pass that
+/// minted, published and THEN asked the writer to park left a window where the
+/// acknowledgement came first and had to be remembered on its own, in a set
+/// nothing could bound without dropping a proof a retry still needed.
+pub(crate) fn publish_recovered(
+    delivery: &ChangeDelivery,
+    coverage: &crate::cursor::PendingCoverage,
     scope: &CursorScope,
     recovered: &[bifrost_types::ObjectId],
 ) -> Option<crate::cursor::AckToken> {
-    let delivery = delivery?;
     if recovered.is_empty() {
         return None;
     }

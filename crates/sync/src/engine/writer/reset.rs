@@ -447,7 +447,7 @@ pub(super) async fn settle_purge(
     store: &Arc<DynCheckpointStore>,
     ledger: &mut crate::cursor::DebtLedger,
     completed_backfills: &mut HashSet<CursorScope>,
-    provisional: &mut HashMap<CursorScope, crate::engine::ReattachAttempt>,
+    provisional: &mut ProvisionalMap,
     scope: &CursorScope,
     lane: PurgeLane,
 ) -> Result<(), Error> {

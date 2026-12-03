@@ -1284,7 +1284,7 @@ impl SyncEngine {
             () = slot.shutdown.cancelled() => Err(Error::ShuttingDown),
             result = crate::repair::run_repair_pass_observed(
                 account.as_ref().as_ref(), account_id, &ledger,
-                Some(&slot.delivery), &writer, &slot.coverage, max_requests,
+                Some(&slot.delivery), &writer, max_requests,
                 Some(&observe),
             ) => result,
         }

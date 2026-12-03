@@ -90,6 +90,7 @@ async fn recovered_ids_are_published_under_their_own_scope() {
     let mut consumer = delivery.subscribe(None, Arc::clone(&coverage));
 
     let (writer_tx, mut writer_rx) = mpsc::channel::<WriterRequest>(16);
+    let writer_coverage = Arc::clone(&coverage);
     let writer = tokio::spawn(async move {
         let mut applied = Vec::new();
         while let Some(request) = writer_rx.recv().await {
@@ -99,7 +100,17 @@ async fn recovered_ids_are_published_under_their_own_scope() {
                 done,
             } = request
             {
-                applied.push((resolutions.len(), publication.is_some()));
+                // Publish exactly as the real writer's turn does.
+                let published = publication.is_some_and(|publication| {
+                    crate::repair::publish_recovered(
+                        &publication.delivery,
+                        &writer_coverage,
+                        &publication.scope,
+                        &publication.ids,
+                    )
+                    .is_some()
+                });
+                applied.push((resolutions.len(), published));
                 let _ = done.send(Ok(()));
             }
         }
@@ -112,7 +123,6 @@ async fn recovered_ids_are_published_under_their_own_scope() {
         &two_scope_ledger(),
         Some(&delivery),
         &WriterHandle::new(writer_tx.clone()),
-        &coverage,
         8,
     )
     .await

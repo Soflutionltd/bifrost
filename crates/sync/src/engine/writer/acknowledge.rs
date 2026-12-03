@@ -117,7 +117,17 @@ impl Writer {
                 // Only a durable change cursor promotes the provisional row.
                 // Rejected, withheld and failed writes leave it abort-owned;
                 // a backfill write does not commit the change cursor at all.
-                if matches!(&req.checkpoint, Checkpoint::Change(_)) {
+                // A committed write just made the row this cursor. A replay
+                // answered `AlreadyPersisted` wrote nothing, so it promotes
+                // only a row that still IS its cursor: a reattach may have
+                // overwritten the acknowledged row with a replacement since,
+                // and the abort must still be able to delete that.
+                if matches!(&req.checkpoint, Checkpoint::Change(_))
+                    && (outcome == AckPersistOutcome::Committed
+                        || provisional
+                            .get(&req.scope)
+                            .is_some_and(|row| row.holds(&req.checkpoint)))
+                {
                     provisional.remove(&req.scope);
                 }
                 // Notify pause / checkpoint_now waiters AFTER the
@@ -355,7 +365,7 @@ pub(super) async fn persist_ack_request(
     req: &AckRequest,
     completed_backfills: &mut HashSet<CursorScope>,
     permits: &mut BackfillPermits,
-    provisional: &mut HashMap<CursorScope, crate::engine::ReattachAttempt>,
+    provisional: &mut ProvisionalMap,
 ) -> Result<AckPersistOutcome, AckFailure> {
     validate_ack_request(coverage, req).map_err(AckFailure::Rejected)?;
     // A BACKFILL acknowledgement whose publication this ledger did not mint is
@@ -422,9 +432,10 @@ pub(super) async fn persist_ack_request(
         // Already persisted by an earlier acknowledgement of this exact
         // publication. Re-applying would double-ingest; reporting failure would
         // make a successful ack non-idempotent. Answered durable to the
-        // consumer, and the caller must promote a provisional change row on
-        // this path too, so a delayed reattach abort cannot delete an
-        // acknowledged cursor; but nothing was written NOW.
+        // consumer, and the caller promotes a provisional change row on this
+        // path too when that row is byte-equal to this cursor, so a delayed
+        // reattach abort cannot delete an acknowledged cursor; but nothing
+        // was written NOW, so a row that differs is not this acknowledgement's.
         ClaimLookup::AlreadyPersisted => return Ok(AckPersistOutcome::AlreadyPersisted),
         ClaimLookup::Unknown => {
             // Emphatically NOT treated as complete coverage. An unknown

@@ -2,46 +2,58 @@
 
 use super::*;
 
-/// Repair proofs and consumer acknowledgements may arrive in either order.
-/// Neither side alone authorizes discharging a recovered object's obligation.
+/// Repair resolutions waiting for the consumer's acknowledgement of the batch
+/// that carried their recovered ids. A proof alone never discharges a
+/// recovered object's obligation.
+///
+/// Only one side waits. The writer parks a pass's resolutions in the same turn
+/// that mints and broadcasts its batch (`apply_repair`), so the
+/// acknowledgement is always the later of the two; an acknowledgement that
+/// finds nothing parked has nothing to pair with, ever, and is not remembered.
 #[derive(Default)]
 pub(super) struct RepairPairing {
     pub(super) pending: HashMap<crate::cursor::AckToken, Vec<crate::repair::RepairResolution>>,
-    pub(super) acknowledged: HashSet<crate::cursor::AckToken>,
 }
 
 impl Writer {
     pub(super) async fn apply_repair(
         &mut self,
         resolutions: Vec<crate::repair::RepairResolution>,
-        publication: Option<crate::cursor::AckToken>,
+        publication: Option<crate::repair::RepairPublication>,
         done: oneshot::Sender<Result<(), Error>>,
     ) {
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let pending_repairs = &mut self.repairs.pending;
-        let acknowledged_publications = &mut self.repairs.acknowledged;
 
-        // A repair discharges only once the CONSUMER has acknowledged
-        // the batch of recovered ids. The acknowledgement can arrive
-        // either side of this request, so the resolutions park here
-        // until it does.
-        let acknowledged = match publication {
-            Some(publication) => {
-                if acknowledged_publications.remove(&publication) {
-                    true
-                } else {
-                    park_pending_repair(&account_id, pending_repairs, publication, resolutions);
-                    let _ = done.send(Ok(()));
-                    return;
-                }
-            }
-            // Never published at all: nothing recovered may discharge.
-            None => false,
-        };
+        // A repair discharges only once the CONSUMER has acknowledged the batch
+        // of recovered ids. Minted, sent and parked with no await between, so
+        // the acknowledgement is processed after the park, by a later turn of
+        // this serial writer.
+        let token = publication.and_then(|publication| {
+            crate::repair::publish_recovered(
+                &publication.delivery,
+                &self.coverage,
+                &publication.scope,
+                &publication.ids,
+            )
+        });
+        if let Some(token) = token {
+            park_pending_repair(
+                &account_id,
+                &self.coverage,
+                pending_repairs,
+                token,
+                resolutions,
+            );
+            let _ = done.send(Ok(()));
+            return;
+        }
+        // Never published to a numbered receiver: nothing recovered may
+        // discharge.
         let result =
-            apply_repair_resolutions(&account_id, &store, ledger, resolutions, acknowledged).await;
+            apply_repair_resolutions(&account_id, &store, ledger, resolutions, false).await;
         let _ = done.send(result);
     }
     pub(super) async fn acknowledge_publication(
@@ -54,7 +66,6 @@ impl Writer {
         let coverage = Arc::clone(&self.coverage);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let pending_repairs = &mut self.repairs.pending;
-        let acknowledged_publications = &mut self.repairs.acknowledged;
 
         // The REPAIR lane specifically: a checkpoint publication's id
         // resolves to `Unknown` here rather than being consumed, so a
@@ -98,13 +109,15 @@ impl Writer {
                     }
                 }
             }
-            // Nothing parked: the acknowledgement arrived first, or the pass
-            // was evicted at the parking cap. Either way the obligations stay
+            // Nothing parked: the pass was evicted at the parking cap, or the
+            // token is a receipt this writer never parked (another
+            // attachment's, or a batch a numbered receiver never took). The
+            // park precedes every acknowledgement it could pair with, so
+            // nothing is remembered for a later pairing. The obligations stay
             // owed in the ledger, which is the conservative direction; the
             // `Ok` is `RepairAccepted`, an acknowledgement of delivery that
             // promises no write.
             (None, ClaimLookup::Apply(_) | ClaimLookup::Replay(_)) => {
-                acknowledged_publications.insert(publication.clone());
                 coverage.settle_repair(publication);
                 Ok(())
             }
@@ -123,11 +136,19 @@ impl Writer {
 /// A consumer that never acknowledges repair batches would otherwise
 /// accumulate one entry per pass for the life of the attachment. Evicting the
 /// oldest costs nothing durable: its obligations were never discharged, so they
-/// are still owed and a later pass retries them.
-const PARKED_REPAIR_CAP: usize = 64;
+/// are still owed and a later pass retries them. That includes a pass whose
+/// acknowledgement failed with a store error and was re-parked for the retry:
+/// evicted before the retry arrives, the retry is answered `RepairAccepted`
+/// and the discharge waits for a later pass.
+///
+/// "Oldest" is the smallest token, which is mint order: every parked token was
+/// minted by this writer's own ledger, inside the turn that parked it, so the
+/// keys share one issuer and the incoming token is always the newest.
+pub(super) const PARKED_REPAIR_CAP: usize = 64;
 
 pub(super) fn park_pending_repair(
     account_id: &AccountId,
+    coverage: &crate::cursor::PendingCoverage,
     parked: &mut HashMap<crate::cursor::AckToken, Vec<crate::repair::RepairResolution>>,
     publication: crate::cursor::AckToken,
     resolutions: Vec<crate::repair::RepairResolution>,
@@ -136,6 +157,10 @@ pub(super) fn park_pending_repair(
         && let Some(oldest) = parked.keys().min().cloned()
     {
         parked.remove(&oldest);
+        // Its coverage claim goes with it, or a consumer that reads repair
+        // batches and never acknowledges them grows the ledger's pending
+        // claims while this map stays capped.
+        coverage.retire(oldest);
         tracing::warn!(
             target: "bifrost.sync.repair",
             account = ?account_id,

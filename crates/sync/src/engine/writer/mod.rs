@@ -22,7 +22,7 @@ use crate::{AckOutcome, AckRejection, CompletionRefusal};
 pub use handle::WriterHandle;
 use ledger_ops::persist_ledger_only;
 pub(crate) use protocol::{AckRequest, BeginFailure, OperatorDecision, WriterRequest};
-use provisional::ProvisionalRows;
+use provisional::{ProvisionalMap, ProvisionalRows};
 use repair::RepairPairing;
 use reset::discard_backfill;
 

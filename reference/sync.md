@@ -746,8 +746,11 @@ discharges a scope's provisional state whichever attempt owns it only after a
 change-cursor acknowledgement is validated and durable. Rejected, withheld or
 failed acknowledgements preserve abort ownership. A durable backfill checkpoint
 does not promote the provisional change cursor for the same scope. An
-already-persisted change publication also counts as durable and promotes the
-row. Rollback removes ownership only after its cursor delete succeeds; a failed
+already-persisted change publication also counts as durable, but it wrote
+nothing now, so it promotes the row only when the row is byte-equal to its
+cursor: the writer keeps the cursor it wrote beside each provisional mark, and
+a reattach may have replaced the acknowledged row since. A replaced row stays
+abort-owned. Rollback removes ownership only after its cursor delete succeeds; a failed
 delete leaves the row owned for a later abort, claim, commit or acknowledgement.
 A scope reset likewise releases ownership only after its change-cursor delete
 succeeds. A failed debt-ledger write, backfill delete or change-cursor delete
@@ -3640,7 +3643,13 @@ operations plus every broadcast
 checkpoint awaiting a consumer ack. A boundary waiter resolves only
 when activity reaches zero and that pending set is empty. This gives an
 idle account a completion source without claiming safety while a batch
-is still in flight.
+is still in flight. `pause` and `checkpoint_now` put their boundary request
+in force BEFORE opening the generation their waiter accepts, so every idle
+observation in that generation was made against a boundary that already
+refuses new work: a publisher that read the new generation checks activity
+after the install, and any registration that saw `Run` was counted before it.
+Opening the generation first let an idle observation made while the boundary
+still read `Run` certify the request while work admitted by that `Run` ran.
 
 Every producer registers its checkpoint and its coverage claim as ONE
 publication (`SyncControl::publish_checkpoint`) BEFORE broadcasting the
@@ -4172,6 +4181,9 @@ hands a permit to a cancelled waiter.
 Provider deferrals and stream termination record all throttle observations.
 The public low-level `repair::run_repair_pass` remains available for callers
 that own their own admission; `SyncEngine::repair_debt` supplies these gates.
+It takes no coverage ledger: the writer publishes the recovered ids against
+its own ledger, so the delivery gate passed in must be bound to that same
+ledger.
 
 `Account::repair_inventory` takes a stream of `InventoryRepairRequest` and
 yields correlated outcomes. Not `get_stream`, which hydrates known ids at a
@@ -4905,12 +4917,18 @@ checkpoint advance. Human diagnostic text is not a discriminator.
 durable or completion was withheld before promising durability.
 Prior-attachment backfill rows are `Unvouchable`. A checkpoint-free repair ack
 is `RepairAccepted`: it acknowledges repair delivery without promising a
-checkpoint write. Repair resolution and acknowledgement can arrive in either
-order; the writer combines them before discharging debt. Resolutions parked
+checkpoint write. The writer mints a repair batch's token, broadcasts the
+batch and parks the pass's resolutions under the token in one turn, so the
+acknowledgement always arrives after its resolutions are parked and an
+acknowledgement that finds nothing parked is never remembered. At most 64
+passes stay parked; the oldest (smallest token, which is mint order, since
+every parked token is this ledger's own) is evicted together with its coverage
+claim, and its obligations stay owed for a later pass. Resolutions parked
 under the exact token are applied on acknowledgement even when the shared
 repair watermark already covers it (another pass settled in between), and a
 failed ledger write parks them again, so a retried acknowledgement re-applies
-rather than answering `Ok` with the discharge left to a later pass. Withholding preserves the existing
+rather than answering `Ok` with the discharge left to a later pass, unless
+the cap evicted them first. Withholding preserves the existing
 retirement and ledger rules; it does not announce a durable checkpoint.
 `Error::AckRejected(AckRejection)` identifies unknown publications, routing
 mismatches, invalid envelopes and publications of a retired scope lineage
@@ -5335,7 +5353,7 @@ creation model and deletion reach it reads.
 `engine::writer` owns the serial durable-state protocol and its typed
 `WriterHandle`. `Writer` loads the authoritative ledger and dispatches to one
 method per operation. `ProvisionalRows` owns reattach row marks;
-`RepairPairing` owns pending resolutions and acknowledgements. Acknowledgement,
+`RepairPairing` owns resolutions parked for their batch's acknowledgement. Acknowledgement,
 reset and operator handlers preserve their existing store and publication
 ordering. Unavailable-ledger replies live with `WriterRequest`, including the
 retention of offered debt and the cursor-only reads that can still proceed.

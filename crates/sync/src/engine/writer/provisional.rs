@@ -8,7 +8,32 @@ use super::*;
 /// newer replacement that inserted or adopted the same scope.
 #[derive(Default)]
 pub(super) struct ProvisionalRows {
-    pub(super) rows: HashMap<CursorScope, crate::engine::ReattachAttempt>,
+    pub(super) rows: ProvisionalMap,
+}
+
+pub(super) type ProvisionalMap = HashMap<CursorScope, ProvisionalRow>;
+
+/// One abort-owned row: the attempt that owns it and the cursor the writer
+/// wrote for it. The writer is the scope's only writer, so `cursor` is exactly
+/// what the store holds while the entry exists - which is what lets an
+/// acknowledgement that wrote nothing prove it names this row (see
+/// `ProvisionalRow::holds`).
+pub(super) struct ProvisionalRow {
+    pub(super) attempt: crate::engine::ReattachAttempt,
+    pub(super) cursor: ChangeCursor,
+}
+
+impl ProvisionalRow {
+    /// Whether the row in place IS `checkpoint`'s change cursor. An
+    /// acknowledgement answered `AlreadyPersisted` wrote nothing now; its
+    /// earlier write may since have been overwritten by a reattach's
+    /// replacement, and promoting that replacement on the replay's word
+    /// would shield an unacknowledged position from the abort that exists
+    /// to delete it. Byte equality is the evidence: an equal row is the
+    /// acknowledged position, whoever wrote it.
+    pub(super) fn holds(&self, checkpoint: &Checkpoint) -> bool {
+        matches!(checkpoint, Checkpoint::Change(cursor) if *cursor == self.cursor)
+    }
 }
 
 impl Writer {
@@ -50,13 +75,13 @@ impl Writer {
             .apply_transition(
                 &account_id,
                 CheckpointTransition {
-                    checkpoint: Checkpoint::Change(cursor),
+                    checkpoint: Checkpoint::Change(cursor.clone()),
                     ledger: ledger.clone(),
                 },
             )
             .await;
         if result.is_ok() {
-            provisional.insert(scope, attempt);
+            provisional.insert(scope, ProvisionalRow { attempt, cursor });
         }
         let _ = done.send(result);
     }
@@ -71,7 +96,7 @@ impl Writer {
 
         let owned: Vec<CursorScope> = provisional
             .iter()
-            .filter(|(_, owner)| **owner == attempt)
+            .filter(|(_, row)| row.attempt == attempt)
             .map(|(scope, _)| scope.clone())
             .collect();
         for scope in owned {
@@ -95,7 +120,7 @@ impl Writer {
     pub(super) async fn reattach_commit(&mut self, attempt: crate::engine::ReattachAttempt) {
         let provisional = &mut self.provisional.rows;
 
-        provisional.retain(|_, owner| *owner != attempt);
+        provisional.retain(|_, row| row.attempt != attempt);
     }
     pub(super) async fn get_change_cursor(
         &mut self,
@@ -151,11 +176,12 @@ impl Writer {
         // mark, so the late abort cannot delete the live row. An
         // enterprise user pays one re-inventory in this window rather
         // than silently missing mail.
-        if matches!(&result, Ok(Some(_))) && provisional.contains_key(&scope) {
+        if matches!(&result, Ok(Some(_)))
+            && let Some(row) = provisional.get_mut(&scope)
+        {
             match claim_for {
-                Some(attempt) => {
-                    provisional.insert(scope.clone(), attempt);
-                }
+                // The row is unchanged; only its owner moves.
+                Some(attempt) => row.attempt = attempt,
                 None => result = Ok(None),
             }
         }

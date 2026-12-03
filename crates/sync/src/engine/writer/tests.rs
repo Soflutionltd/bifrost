@@ -926,20 +926,18 @@ async fn a_failed_repair_acknowledgement_reapplies_on_retry() {
         }
     };
 
-    let first = coverage.publish_without_report(crate::cursor::WalkGeneration::for_test(0));
-    let (done, wait) = oneshot::channel();
-    tx.send(WriterRequest::ApplyRepair {
-        resolutions: vec![crate::repair::RepairResolution::Irrelevant {
+    let (delivery, mut consumer) = repair_delivery(&coverage);
+    let first = stage_repair(
+        &tx,
+        &delivery,
+        &mut consumer,
+        vec![crate::repair::RepairResolution::Irrelevant {
             key: key.clone(),
             detail: "the object is no longer owed".into(),
             generation: crate::cursor::WalkGeneration::for_test(1),
         }],
-        publication: Some(first.clone()),
-        done,
-    })
-    .await
-    .expect("writer alive");
-    wait.await.expect("repair answered").expect("parked");
+    )
+    .await;
 
     store
         .fail_writes
@@ -952,9 +950,8 @@ async fn a_failed_repair_acknowledgement_reapplies_on_retry() {
         .fail_writes
         .store(false, std::sync::atomic::Ordering::SeqCst);
 
-    // A later pass, acknowledged first, settles and raises the repair
-    // watermark over `first`.
-    let later = coverage.publish_without_report(crate::cursor::WalkGeneration::for_test(0));
+    // A later pass settles and raises the repair watermark over `first`.
+    let later = stage_repair(&tx, &delivery, &mut consumer, Vec::new()).await;
     acknowledge(later).await.expect("later pass acknowledged");
 
     acknowledge(first).await.expect("retry applied");
@@ -968,6 +965,70 @@ async fn a_failed_repair_acknowledgement_reapplies_on_retry() {
             .expect("resolved debt retained for audit")
             .is_open(),
         "the retried acknowledgement must apply the parked resolutions"
+    );
+
+    drop(tx);
+    task.await.expect("writer exits");
+}
+
+/// A delivery gate bound to `coverage`, with one numbered receiver.
+fn repair_delivery(
+    coverage: &Arc<PendingCoverage>,
+) -> (
+    Arc<crate::delivery::ChangeDelivery>,
+    crate::delivery::ChangesReceiver,
+) {
+    let (changes_tx, _sentinel) = tokio::sync::broadcast::channel(64);
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::new(changes_tx));
+    let consumer = delivery.subscribe(None, Arc::clone(coverage));
+    (delivery, consumer)
+}
+
+/// Run one repair pass's writer turn and return the token its batch carried.
+async fn stage_repair(
+    tx: &mpsc::Sender<WriterRequest>,
+    delivery: &Arc<crate::delivery::ChangeDelivery>,
+    consumer: &mut crate::delivery::ChangesReceiver,
+    resolutions: Vec<crate::repair::RepairResolution>,
+) -> crate::cursor::AckToken {
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::ApplyRepair {
+        resolutions,
+        publication: Some(crate::repair::RepairPublication {
+            delivery: Arc::clone(delivery),
+            scope: email_scope(),
+            ids: vec![bifrost_types::ObjectId("recovered".into())],
+        }),
+        done,
+    })
+    .await
+    .expect("writer alive");
+    wait.await.expect("repair answered").expect("parked");
+    consumer
+        .try_recv()
+        .expect("the batch reached the numbered receiver")
+        .ack_token()
+        .expect("an acknowledgeable batch")
+        .clone()
+}
+
+/// A consumer that reads repair batches and never acknowledges them: the
+/// parked passes stay capped, and an evicted pass's coverage claim leaves with
+/// it, so the ledger's outstanding claims are capped too.
+#[tokio::test]
+async fn an_evicted_repair_pass_retires_its_claim() {
+    let store = seeded_store().await;
+    let coverage = Arc::new(PendingCoverage::new());
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
+    let (delivery, mut consumer) = repair_delivery(&coverage);
+
+    for _ in 0..=super::repair::PARKED_REPAIR_CAP {
+        let _token = stage_repair(&tx, &delivery, &mut consumer, Vec::new()).await;
+    }
+    assert_eq!(
+        coverage.outstanding(),
+        super::repair::PARKED_REPAIR_CAP,
+        "an evicted pass left its claim outstanding"
     );
 
     drop(tx);

@@ -205,7 +205,7 @@ impl WriterHandle {
     pub(crate) async fn apply_repair(
         &self,
         resolutions: Vec<crate::repair::RepairResolution>,
-        publication: Option<crate::cursor::AckToken>,
+        publication: Option<crate::repair::RepairPublication>,
     ) -> Result<(), Error> {
         self.request(|done| WriterRequest::ApplyRepair {
             resolutions,

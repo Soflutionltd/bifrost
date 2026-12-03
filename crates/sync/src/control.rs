@@ -96,8 +96,10 @@ struct SyncControlInner {
     checkpoint_tx: watch::Sender<CheckpointSnapshot>,
     durable: std::sync::Mutex<HashMap<DurableStream, Checkpoint>>,
     /// Monotonic generation counter; bumped by `pause` /
-    /// `checkpoint_now` BEFORE flipping the boundary so the waiter
-    /// reads the new generation before parking.
+    /// `checkpoint_now` AFTER their boundary request is in force (see
+    /// `open_boundary_generation`), so every quiescence observation made
+    /// in the new generation was made against a boundary that already
+    /// refuses new work.
     generation: AtomicU64,
     active: AtomicU64,
     /// The per-account publication ledger: coverage claims, boundary
@@ -686,6 +688,32 @@ impl SyncControl {
         });
     }
 
+    /// Put a consumer boundary request in force, THEN open the generation its
+    /// waiter accepts. Returns what `install` returned and that generation.
+    ///
+    /// The order is the whole point. Every quiescence publisher reads the
+    /// current generation and then checks for activity. Had the generation
+    /// moved first, a publisher could read it while the boundary still said
+    /// `Run`, find the account idle and certify the new generation; an
+    /// operation admitted by that `Run` would then be running while the waiter
+    /// returned on the stale observation. Installed first, a publisher that
+    /// reads the new generation does so after the install (`SeqCst`), and any
+    /// `begin_activity` that saw `Run` raised the activity count before the
+    /// install, so the publisher's check sees it.
+    ///
+    /// A `resume` landing between the install and the bump still lets such a
+    /// waiter return while resumed work runs; a resume overrides the pause
+    /// anyway, so that answer is no less true than one taken just before it.
+    fn open_boundary_generation<R>(
+        &self,
+        install: impl FnOnce() -> R,
+    ) -> (R, CheckpointGeneration) {
+        let installed = install();
+        let generation =
+            CheckpointGeneration(self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1);
+        (installed, generation)
+    }
+
     fn end_activity(&self) {
         let previous = self.inner.active.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(previous > 0, "sync activity counter underflow");
@@ -804,12 +832,9 @@ impl Control for SyncControl {
             if self.inner.boundary.snapshot() == BoundaryRequest::Stop {
                 return Err(control_wait_ended("control: account detached"));
             }
-            // Bump the generation BEFORE flipping the boundary so
-            // `record_checkpoint` calls that race with us land in the
-            // new generation, not the old one.
-            let gen_id =
-                CheckpointGeneration(self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1);
-            self.engine_pause(crate::PauseReason::ConsumerRequested);
+            let ((), gen_id) = self.open_boundary_generation(|| {
+                self.engine_pause(crate::PauseReason::ConsumerRequested);
+            });
             self.publish_quiescence(gen_id);
             self.wait_for_checkpoint_at_or_after(gen_id).await
         })
@@ -828,8 +853,6 @@ impl Control for SyncControl {
             if self.inner.boundary.snapshot() == BoundaryRequest::Stop {
                 return Err(control_wait_ended("control: account detached"));
             }
-            let gen_id =
-                CheckpointGeneration(self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1);
             // Read-and-install is one atomic step, so a `Pause` landing
             // between the two is never displaced by this request.
             // The guard restores on EVERY exit from the wait, not just
@@ -840,10 +863,12 @@ impl Control for SyncControl {
             // to `wait_until_running`, so backfill, deferred inventory,
             // and `restart_account` all park until some unrelated write
             // moves the boundary.
-            let _latch = CheckpointLatchGuard {
+            // The guard exists before the generation opens, so no exit leaves
+            // the latch installed without its restore.
+            let (_latch, gen_id) = self.open_boundary_generation(|| CheckpointLatchGuard {
                 boundary: &self.inner.boundary,
                 previous: self.inner.boundary.request_checkpoint(),
-            };
+            });
             self.publish_quiescence(gen_id);
             self.wait_for_checkpoint_at_or_after(gen_id).await
         })
@@ -1004,6 +1029,37 @@ mod tests {
             control.begin_activity().is_none(),
             "paused accounts must refuse every new engine activity registration"
         );
+    }
+
+    /// A quiescence publisher and an admission racing a pause before its
+    /// boundary is in force: the publisher found the account idle and the
+    /// admission saw `Run`. Neither observation may certify the pause's
+    /// generation, or the waiter returns while admitted work runs.
+    #[tokio::test]
+    async fn a_quiescence_observed_before_the_boundary_takes_effect_does_not_certify_it() {
+        let control = control();
+        let mut admitted = None;
+        let ((), generation) = control.open_boundary_generation(|| {
+            control.publish_boundary_progress();
+            admitted = control.begin_activity();
+            control.engine_pause(crate::PauseReason::ConsumerRequested);
+        });
+        let admitted = admitted.expect("admitted while the boundary still read Run");
+        control.publish_quiescence(generation);
+
+        let waiter_control = control.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_control
+                .wait_for_checkpoint_at_or_after(generation)
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "an idle observation made before the boundary took effect certified the pause"
+        );
+        drop(admitted);
+        waiter.await.expect("waiter task").expect("pause");
     }
 
     /// Work nested inside a held registration is admitted under a pause, and a
