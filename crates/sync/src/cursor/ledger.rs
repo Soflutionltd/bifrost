@@ -2360,7 +2360,10 @@ mod tests {
         );
         let entry = ledger.entry(&k).expect("owed");
         assert_eq!(entry.domain, time_domain(0, 10));
-        assert_eq!(entry.generation, crate::cursor::WalkGeneration::for_test(12));
+        assert_eq!(
+            entry.generation,
+            crate::cursor::WalkGeneration::for_test(12)
+        );
         ledger.ingest(
             &InventoryCoverageReport::complete(time_domain(30, 90)),
             crate::cursor::WalkGeneration::for_test(13),
