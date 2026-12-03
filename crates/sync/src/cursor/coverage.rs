@@ -2650,10 +2650,23 @@ impl PendingCoverage {
     /// publication - or to a different stream entirely - resolves to `Unknown`
     /// rather than consuming a claim it does not name.
     pub(crate) fn claim_checkpoint(&self, id: AckToken, checkpoint: &Checkpoint) -> ClaimLookup {
-        if id.1.checkpoint.as_ref() != Some(checkpoint) {
+        if !self.receipt_binds(&id, checkpoint) {
             return ClaimLookup::Unknown;
         }
         self.claim_in(id, &PublicationStream::of(checkpoint))
+    }
+
+    /// Whether a receipt names exactly `checkpoint`, issued for this ledger's
+    /// account: the binding an acknowledgement must pass before anything is
+    /// claimed or retired on its strength. A receipt of another lane, another
+    /// position or another account names some other publication, possibly a
+    /// live one, so it is evidence about the caller.
+    ///
+    /// It does not prove the receipt was minted by THIS ledger; see
+    /// [`PendingCoverage::minted_here`] for that question.
+    #[must_use]
+    pub(crate) fn receipt_binds(&self, id: &AckToken, checkpoint: &Checkpoint) -> bool {
+        id.1.account == self.account && id.1.checkpoint.as_ref() == Some(checkpoint)
     }
 
     /// Resolve an acknowledgement of a REPAIR publication.

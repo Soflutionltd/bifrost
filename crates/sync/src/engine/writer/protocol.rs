@@ -433,14 +433,13 @@ impl std::fmt::Debug for WriterRequest {
 
 impl WriterRequest {
     /// Refuse work without inventing durable state when the initial ledger read
-    /// failed. No provisional rows can exist until that read succeeds. The change
-    /// cursor read remains available; the backfill read and the boolean policy
-    /// query conservatively refuse.
+    /// failed. No provisional rows can exist until that read succeeds. Both
+    /// resume reads refuse, since whether the scope owes a deletion purge is
+    /// recorded in the ledger, and the boolean policy query conservatively
+    /// refuses too.
     pub(super) async fn reject_unloaded(
         self,
         error: Error,
-        account: &AccountId,
-        store: &Arc<DynCheckpointStore>,
         pending_debt: &mut Vec<(
             bifrost_types::InventoryCoverageReport,
             crate::cursor::WalkGeneration,
@@ -506,8 +505,12 @@ impl WriterRequest {
             WriterRequest::GetBackfill { done, .. } => {
                 let _ = done.send(Err(error));
             }
-            WriterRequest::GetChangeCursor { scope, done, .. } => {
-                let _ = done.send(store.get_change_cursor(account, &scope).await);
+            // Fails closed for the same reason as `GetBackfill`: a deleted
+            // folder's cursor is what must not be handed to a folder recreated
+            // under its id. Never as `SchemaIncompatible`, which callers read
+            // as a verdict about the cursor row.
+            WriterRequest::GetChangeCursor { done, .. } => {
+                let _ = done.send(Err(super::purge_read_error(error)));
             }
             WriterRequest::ReattachAbort { done, .. } => {
                 let _ = done.send(());

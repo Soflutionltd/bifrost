@@ -10,10 +10,40 @@ struct FlakyLedgerStore {
     wrong_backfill_selection: std::sync::atomic::AtomicBool,
     fail_backfill_deletes: std::sync::atomic::AtomicBool,
     fail_clears: std::sync::atomic::AtomicBool,
+    fail_cursor_deletes: std::sync::atomic::AtomicBool,
+    fail_lineage_reads: std::sync::atomic::AtomicBool,
+    ledger_incompatible: std::sync::atomic::AtomicBool,
 }
 
 impl CheckpointStore for FlakyLedgerStore {
-    crate::delegate_scope_lineage!(inner);
+    fn get_scope_lineage<'a>(
+        &'a self,
+        account: &'a bifrost_types::AccountId,
+        scope: &'a CursorScope,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<crate::cursor::ScopeLineage>, Error>>
+                + Send
+                + 'a,
+        >,
+    > {
+        if self
+            .fail_lineage_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async { Err(Error::CheckpointStore("lineage read failed".into())) });
+        }
+        self.inner.get_scope_lineage(account, scope)
+    }
+
+    fn begin_scope_lineage<'a>(
+        &'a self,
+        account: &'a bifrost_types::AccountId,
+        begin: crate::cursor::LineageBegin,
+        ledger: crate::cursor::DebtLedger,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
+        self.inner.begin_scope_lineage(account, begin, ledger)
+    }
 
     fn clear_account_checkpoints<'a>(
         &'a self,
@@ -96,6 +126,12 @@ impl CheckpointStore for FlakyLedgerStore {
         if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
             return Box::pin(async { Err(Error::CheckpointStore("ledger read failed".into())) });
         }
+        if self
+            .ledger_incompatible
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async { Err(Error::SchemaIncompatible) });
+        }
         self.inner.get_ledger(account)
     }
 
@@ -104,6 +140,12 @@ impl CheckpointStore for FlakyLedgerStore {
         account: &'a bifrost_types::AccountId,
         scope: &'a CursorScope,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
+        if self
+            .fail_cursor_deletes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async { Err(Error::CheckpointStore("cursor delete failed".into())) });
+        }
         self.inner.delete_change_cursor(account, scope)
     }
 
@@ -269,6 +311,9 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
         wrong_backfill_selection: std::sync::atomic::AtomicBool::new(false),
         fail_backfill_deletes: std::sync::atomic::AtomicBool::new(false),
         fail_clears: std::sync::atomic::AtomicBool::new(false),
+        fail_cursor_deletes: std::sync::atomic::AtomicBool::new(false),
+        fail_lineage_reads: std::sync::atomic::AtomicBool::new(false),
+        ledger_incompatible: std::sync::atomic::AtomicBool::new(false),
     });
     let report = bifrost_types::InventoryCoverageReport::degraded(
         bifrost_types::CoverageDomain::full(email_scope()),
@@ -752,6 +797,7 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
             &request,
             &mut HashSet::new(),
             &mut super::BackfillPermits::default(),
+            &mut HashMap::new(),
         )
         .await
         .is_err()
@@ -782,6 +828,7 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
             &request,
             &mut HashSet::new(),
             &mut super::BackfillPermits::default(),
+            &mut HashMap::new(),
         )
         .await
         .is_ok()
@@ -1092,9 +1139,9 @@ async fn a_backfill_permit_is_revoked_by_every_row_deletion_and_only_by_one() {
 }
 
 /// Revocation is recorded when a deleting reset is ADMITTED. A deletion reset
-/// whose first ledger write fails never reaches its delete, and the attempt
-/// issued before it is still revoked: the reset will be retried and must not
-/// find a position written in between.
+/// whose ledger writes fail still answers an error, and the attempt issued
+/// before it is revoked whatever the store did: it must not write a position
+/// over the rows the deletion was removing.
 #[tokio::test]
 async fn a_deletion_reset_that_fails_before_deleting_still_revokes_the_permit() {
     let store = seeded_store().await;
@@ -1177,8 +1224,17 @@ async fn a_refused_deletion_purge_keeps_the_old_rows_unreadable_until_it_lands()
             .get_ledger(&account)
             .await
             .expect("ledger")
-            .backfill_purge_owed(&scope),
-        "the owed purge is durable"
+            .purge_owed(&scope, crate::cursor::PurgeLane::Backfill),
+        "the owed backfill purge is durable"
+    );
+    assert!(
+        !store
+            .inner
+            .get_ledger(&account)
+            .await
+            .expect("ledger")
+            .purge_owed(&scope, crate::cursor::PurgeLane::Change),
+        "the change lane's delete landed, and its release is durable"
     );
     assert!(matches!(
         writer.get_backfill(scope.clone()).await,
@@ -1194,6 +1250,19 @@ async fn a_refused_deletion_purge_keeps_the_old_rows_unreadable_until_it_lands()
         writer.issue_backfill_permit(scope.clone()).await,
         Err(Error::CheckpointStore(_))
     ));
+    // The refused backfill lane does not hold the change lane hostage: the
+    // change read gates attach, and the recreated folder establishes.
+    assert!(
+        writer
+            .get_change_cursor(scope.clone(), None)
+            .await
+            .expect("the change lane is clean")
+            .is_none()
+    );
+    writer
+        .persist_established(change_cursor(b"recreated"))
+        .await
+        .expect("the recreated folder persists its cursor under a backfill mark");
     store.fail_backfill_deletes.store(false, Ordering::SeqCst);
     assert!(
         writer
@@ -1202,15 +1271,302 @@ async fn a_refused_deletion_purge_keeps_the_old_rows_unreadable_until_it_lands()
             .expect("the purge lands")
             .is_none()
     );
+    let ledger = store.inner.get_ledger(&account).await.expect("ledger");
     assert!(
-        !store
+        ledger
+            .purges_owed(crate::cursor::PurgeLane::Backfill)
+            .is_empty()
+    );
+    assert!(
+        ledger
+            .purges_owed(crate::cursor::PurgeLane::Change)
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .inner
+            .get_change_cursor(&account, &scope)
+            .await
+            .expect("read")
+            .expect("the backfill settle leaves the recreated cursor")
+            .server_state
+            .bytes,
+        b"recreated".to_vec()
+    );
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+/// The change-lane half of the same guarantee. A provider deletion whose
+/// change-cursor delete the store refuses leaves the purge owed, durably, and
+/// neither this writer nor the next attachment's hands out the deleted
+/// folder's cursor, which would let a folder recreated under the same id
+/// resume past a baseline its consumer never received. A fresh cursor cannot
+/// be persisted under the mark either, since a later settle would delete it.
+#[tokio::test]
+async fn a_refused_cursor_delete_keeps_the_deleted_folders_cursor_unreadable_until_it_lands() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    writer
+        .persist_established(change_cursor(b"deleted-folder"))
+        .await
+        .expect("seed the folder's change cursor");
+
+    store.fail_cursor_deletes.store(true, Ordering::SeqCst);
+    assert!(
+        writer
+            .reset_scope_for_deletion(scope.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .inner
+            .get_change_cursor(&account, &scope)
+            .await
+            .expect("read")
+            .is_some(),
+        "the refused delete left the cursor in place"
+    );
+    assert!(
+        store
             .inner
             .get_ledger(&account)
             .await
             .expect("ledger")
-            .backfill_purge_owed(&scope)
+            .purge_owed(&scope, crate::cursor::PurgeLane::Change),
+        "the owed change purge is durable"
+    );
+    assert!(matches!(
+        writer.get_change_cursor(scope.clone(), None).await,
+        Err(Error::CheckpointStore(_))
+    ));
+    drop(writer);
+    task.await.expect("writer drained");
+
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    assert!(matches!(
+        writer.get_change_cursor(scope.clone(), None).await,
+        Err(Error::CheckpointStore(_))
+    ));
+    assert!(
+        writer
+            .persist_established(change_cursor(b"recreated"))
+            .await
+            .is_err(),
+        "a cursor written under the mark would be deleted by its settle"
+    );
+    store.fail_cursor_deletes.store(false, Ordering::SeqCst);
+    assert!(
+        writer
+            .get_change_cursor(scope.clone(), None)
+            .await
+            .expect("the purge lands")
+            .is_none()
+    );
+    writer
+        .persist_established(change_cursor(b"recreated"))
+        .await
+        .expect("the recreated folder persists its own cursor");
+    let ledger = store.inner.get_ledger(&account).await.expect("ledger");
+    assert!(!ledger.purge_owed(&scope, crate::cursor::PurgeLane::Change));
+    let stored = store
+        .inner
+        .get_change_cursor(&account, &scope)
+        .await
+        .expect("read")
+        .expect("the recreated folder's cursor");
+    assert_eq!(stored.server_state.bytes, b"recreated".to_vec());
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+/// A deletion whose ledger write fails still deletes the rows. The mark is
+/// then held only in writer memory and dies with the attachment, so the rows
+/// actually being gone is the only thing that survives a detach.
+#[tokio::test]
+async fn a_deletion_whose_ledger_write_fails_still_deletes_both_rows() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    seed_completion(&store, &writer, completion_row(&scope)).await;
+    writer
+        .persist_established(change_cursor(b"deleted-folder"))
+        .await
+        .expect("seed the folder's change cursor");
+
+    store.fail_writes.store(true, Ordering::SeqCst);
+    assert!(
+        writer
+            .reset_scope_for_deletion(scope.clone())
+            .await
+            .is_err()
     );
     drop(writer);
+    task.await.expect("writer drained");
+    store.fail_writes.store(false, Ordering::SeqCst);
+
+    assert!(
+        store
+            .inner
+            .get_backfill(&account, &scope)
+            .await
+            .expect("read")
+            .is_none(),
+        "the completion marker must not reach the next attachment"
+    );
+    assert!(
+        store
+            .inner
+            .get_change_cursor(&account, &scope)
+            .await
+            .expect("read")
+            .is_none(),
+        "the cursor must not reach the next attachment"
+    );
+}
+
+/// A deletion dequeued while the ledger cannot be loaded deletes the rows it
+/// can: the latch that owes the purge is memory only. And while the ledger is
+/// unreadable the change-cursor read fails closed, as the backfill read does,
+/// never as `SchemaIncompatible`, which callers take as a verdict on the row.
+#[tokio::test]
+async fn an_unloaded_writer_refuses_the_cursor_read_and_still_deletes_a_deleted_folders_rows() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    seed_completion(&store, &writer, completion_row(&scope)).await;
+    writer
+        .persist_established(change_cursor(b"deleted-folder"))
+        .await
+        .expect("seed the folder's change cursor");
+    drop(writer);
+    task.await.expect("writer drained");
+
+    store.fail_reads.store(true, Ordering::SeqCst);
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    assert!(matches!(
+        writer.get_change_cursor(scope.clone(), None).await,
+        Err(Error::CheckpointStore(_))
+    ));
+    assert!(
+        writer
+            .reset_scope_for_deletion(scope.clone())
+            .await
+            .is_err()
+    );
+    drop(writer);
+    task.await.expect("writer drained");
+    store.fail_reads.store(false, Ordering::SeqCst);
+
+    assert!(
+        store
+            .inner
+            .get_backfill(&account, &scope)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert!(
+        store
+            .inner
+            .get_change_cursor(&account, &scope)
+            .await
+            .expect("read")
+            .is_none()
+    );
+}
+
+/// An undecodable ledger is not an undecodable cursor row. Attach and scoped
+/// recovery clear the whole account on `SchemaIncompatible` from the change
+/// read, so the refused read must not answer in that shape.
+#[tokio::test]
+async fn an_undecodable_ledger_fails_the_cursor_read_as_a_store_error() {
+    let store = seeded_store().await;
+    store
+        .ledger_incompatible
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    assert!(matches!(
+        writer.get_change_cursor(email_scope(), None).await,
+        Err(Error::CheckpointStore(_))
+    ));
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+/// A lineage read the store fails is a store failure and retires the
+/// publication acknowledged - but only once the receipt has been bound to the
+/// checkpoint. A receipt of one lane presented with another lane's checkpoint
+/// names a live sibling, and must free none of its capacity.
+#[tokio::test]
+async fn a_mismatched_receipt_retires_nothing_when_the_lineage_read_fails() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let coverage = Arc::new(PendingCoverage::new());
+    let (boundary, _view) = crate::cancel::Boundary::new();
+    let (priority, _priority_view) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _bandwidth_view) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new_with_publications(
+        account.clone(),
+        boundary,
+        priority,
+        bandwidth,
+        Arc::clone(&coverage),
+    );
+    let (tx, rx) = mpsc::channel(16);
+    let task = tokio::spawn(ack_writer(
+        account,
+        Arc::clone(&store) as Arc<DynCheckpointStore>,
+        control.clone(),
+        Arc::clone(&coverage),
+        rx,
+    ));
+    let folder = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
+    let sibling = CursorScope::Folder(bifrost_types::FolderId("archive".into()));
+    let x = Checkpoint::Backfill(backfill_row(&folder, b"page:0:10", 10));
+    let y = Checkpoint::Backfill(backfill_row(&sibling, b"page:0:10", 10));
+    let x_id = control.publish_checkpoint_without_report(x.clone());
+    coverage.mark_delivered(&x_id, crate::delivery::ReceiverSequence::for_test(1));
+    let y_id = control.publish_checkpoint_without_report(y.clone());
+    coverage.mark_delivered(&y_id, crate::delivery::ReceiverSequence::for_test(1));
+    let in_flight = coverage.backfill_in_flight();
+
+    store.fail_lineage_reads.store(true, Ordering::SeqCst);
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::Ack(AckRequest {
+        scope: folder,
+        checkpoint: x,
+        publication: y_id,
+        complete: Some(done),
+    }))
+    .await
+    .expect("writer accepts the request");
+    let answer = wait.await.expect("writer answers");
+    assert_eq!(
+        coverage.backfill_in_flight(),
+        in_flight,
+        "a receipt naming a sibling must not retire it"
+    );
+    assert!(matches!(
+        answer,
+        Err(Error::AckRejected(AckRejection::UnknownPublication))
+    ));
+    drop(tx);
     task.await.expect("writer drained");
 }
 

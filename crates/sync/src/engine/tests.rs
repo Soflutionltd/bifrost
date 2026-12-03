@@ -261,7 +261,7 @@ async fn an_ack_settles_an_owed_deletion_purge_and_keeps_its_own_row() {
         unreachable!("backfill fixture");
     };
     let mut owed = crate::cursor::DebtLedger::default();
-    owed.owe_backfill_purge(&scope);
+    owed.owe_deletion_purge(&scope);
     store
         .apply_transition(
             &account,
@@ -294,7 +294,7 @@ async fn an_ack_settles_an_owed_deletion_purge_and_keeps_its_own_row() {
             .get_ledger(&account)
             .await
             .expect("ledger")
-            .backfill_purge_owed(&scope),
+            .purge_owed(&scope, crate::cursor::PurgeLane::Backfill),
         "the acknowledgement must not write the settled purge mark back"
     );
 

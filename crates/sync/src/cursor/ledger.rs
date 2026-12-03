@@ -575,20 +575,52 @@ pub struct DebtLedger {
     /// instead of a fresh one. `settle_lineages` restores every invariant on
     /// this table after each mutation.
     lineages: BTreeMap<ObligationKey, LineageBudget>,
-    /// Scopes whose backfill rows a provider deletion retired and whose
-    /// physical delete has not yet been confirmed. A `Vec` for the same reason
-    /// `compacted` is one (`CursorScope` has no `Ord`); one entry per scope.
+    /// Scopes a provider deletion retired whose backfill rows are not yet
+    /// confirmed gone. A `Vec` for the same reason `compacted` is one
+    /// (`CursorScope` has no `Ord`); one entry per scope.
     ///
     /// Durable, and written in the same ledger write that carries the
     /// deletion's retired debt, because the failure it guards outlives the
     /// attachment: a folder deleted while the store refused the delete, then
-    /// recreated under the same id, would otherwise read back its predecessor's
-    /// resume row or completion marker and skip its cold-start walk. A mark is
-    /// removed only once the rows are gone AND the removal itself is durable,
-    /// and the writer touches no backfill row of a marked scope before
-    /// settling it, so a settled-late purge can never delete rows written after
-    /// the deletion.
+    /// recreated under the same id, would otherwise read back its
+    /// predecessor's resume row or completion marker and skip its cold-start
+    /// walk. A mark is removed only once the rows are gone AND the removal
+    /// itself is durable, and the writer reads or writes no backfill row of a
+    /// marked scope before settling it, so a settled-late purge can never
+    /// delete a row written after the deletion.
     backfill_purges_owed: Vec<CursorScope>,
+    /// The change-lane twin of `backfill_purges_owed`: scopes whose change
+    /// cursor a provider deletion retired and whose delete is not confirmed.
+    /// A recreated folder that resumed from its predecessor's cursor would
+    /// skip a baseline its consumer never received.
+    ///
+    /// The lanes are owed and settled independently, because one lane's
+    /// refused delete must not make the other lane's rows unreadable too: the
+    /// change read gates attach, and a folder whose backfill rows the store
+    /// keeps refusing to delete must not keep the account from attaching.
+    ///
+    /// Envelope version 20 wrote the backfill table only. Its marks are read
+    /// as owing the change cursor too: the mark wins. A binary of that version
+    /// could persist a replacement cursor under its mark, so the upgrade can
+    /// cost that recreated folder one re-establishment, never a resume from
+    /// the deleted folder.
+    change_purges_owed: Vec<CursorScope>,
+}
+
+/// One lane of a provider deletion's purge. See
+/// `DebtLedger::purges_owed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PurgeLane {
+    /// The scope's backfill rows, completion marker included.
+    Backfill,
+    /// The scope's change cursor.
+    Change,
+}
+
+impl PurgeLane {
+    /// Both lanes, in a fixed order.
+    pub const ALL: [PurgeLane; 2] = [PurgeLane::Backfill, PurgeLane::Change];
 }
 
 /// Sticky debt admission cannot discharge obligations or change operator policy.
@@ -718,6 +750,7 @@ impl DebtLedger {
         compacted: Vec<(CursorScope, DischargeAudit)>,
         lineages: BTreeMap<ObligationKey, LineageBudget>,
         backfill_purges_owed: Vec<CursorScope>,
+        change_purges_owed: Vec<CursorScope>,
     ) -> Self {
         Self {
             entries,
@@ -726,30 +759,54 @@ impl DebtLedger {
             compacted,
             lineages,
             backfill_purges_owed,
+            change_purges_owed,
         }
     }
 
-    /// Scopes owed a backfill purge, in their durable order. See the field.
-    #[must_use]
-    pub fn backfill_purges_owed(&self) -> &[CursorScope] {
-        &self.backfill_purges_owed
-    }
-
-    #[must_use]
-    pub fn backfill_purge_owed(&self, scope: &CursorScope) -> bool {
-        self.backfill_purges_owed.contains(scope)
-    }
-
-    /// Record that `scope`'s backfill rows must be gone before anything reads
-    /// or writes them again. Idempotent.
-    pub(crate) fn owe_backfill_purge(&mut self, scope: &CursorScope) {
-        if !self.backfill_purge_owed(scope) {
-            self.backfill_purges_owed.push(scope.clone());
+    fn purge_table(&self, lane: PurgeLane) -> &Vec<CursorScope> {
+        match lane {
+            PurgeLane::Backfill => &self.backfill_purges_owed,
+            PurgeLane::Change => &self.change_purges_owed,
         }
     }
 
-    pub(crate) fn settle_backfill_purge(&mut self, scope: &CursorScope) {
-        self.backfill_purges_owed.retain(|owed| owed != scope);
+    fn purge_table_mut(&mut self, lane: PurgeLane) -> &mut Vec<CursorScope> {
+        match lane {
+            PurgeLane::Backfill => &mut self.backfill_purges_owed,
+            PurgeLane::Change => &mut self.change_purges_owed,
+        }
+    }
+
+    /// Scopes whose `lane` a provider deletion still owes a purge, in their
+    /// durable order. See the `backfill_purges_owed` and `change_purges_owed`
+    /// fields.
+    #[must_use]
+    pub fn purges_owed(&self, lane: PurgeLane) -> &[CursorScope] {
+        self.purge_table(lane)
+    }
+
+    #[must_use]
+    pub fn purge_owed(&self, scope: &CursorScope, lane: PurgeLane) -> bool {
+        self.purge_table(lane).contains(scope)
+    }
+
+    /// Record that `scope`'s `lane` rows must be gone before anything reads or
+    /// writes that lane again. Idempotent.
+    pub(crate) fn owe_purge(&mut self, scope: &CursorScope, lane: PurgeLane) {
+        if !self.purge_owed(scope, lane) {
+            self.purge_table_mut(lane).push(scope.clone());
+        }
+    }
+
+    /// A provider deletion owes both lanes.
+    pub(crate) fn owe_deletion_purge(&mut self, scope: &CursorScope) {
+        for lane in PurgeLane::ALL {
+            self.owe_purge(scope, lane);
+        }
+    }
+
+    pub(crate) fn settle_purge(&mut self, scope: &CursorScope, lane: PurgeLane) {
+        self.purge_table_mut(lane).retain(|owed| owed != scope);
     }
 
     /// What an account schema clear does to this ledger, applied to the ledger
@@ -762,12 +819,13 @@ impl DebtLedger {
     /// that names a row the clear deleted. A barrier's `resume_from` is such a
     /// position, under rows that are gone and possibly in the old encoding, so
     /// it is dropped; the replacement walk refreshes it if it meets the wall
-    /// again. Owed backfill purges are discharged by the clear itself.
+    /// again. Owed deletion purges are discharged by the clear itself.
     pub(crate) fn forget_cleared_rows(&mut self) {
         for barrier in self.barriers.values_mut() {
             barrier.resume_from = None;
         }
         self.backfill_purges_owed.clear();
+        self.change_purges_owed.clear();
     }
 
     /// The per-lineage budgets, in their durable order. Crate-private for the
@@ -884,6 +942,7 @@ impl DebtLedger {
             && self.proved.is_empty()
             && self.lineages.is_empty()
             && self.backfill_purges_owed.is_empty()
+            && self.change_purges_owed.is_empty()
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {
@@ -3320,6 +3379,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             lineages,
+            Vec::new(),
             Vec::new(),
         )
     }

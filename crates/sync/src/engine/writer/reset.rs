@@ -18,12 +18,14 @@ impl Writer {
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
-        settle_backfill_purge(
+        settle_purge(
             &account_id,
             &store,
             ledger,
             &mut self.completed_backfills,
+            &mut self.provisional.rows,
             &scope,
+            PurgeLane::Backfill,
         )
         .await?;
 
@@ -92,12 +94,14 @@ impl Writer {
         // A current permit was issued after any deletion, and issuing it read
         // the rows, which settled the purge. This is the same rule applied once
         // more rather than an argument about who could have reached here.
-        if let Err(error) = settle_backfill_purge(
+        if let Err(error) = settle_purge(
             &account_id,
             &store,
             ledger,
             &mut self.completed_backfills,
+            &mut self.provisional.rows,
             &checkpoint.scope,
+            PurgeLane::Backfill,
         )
         .await
         {
@@ -289,16 +293,19 @@ impl Writer {
         let provisional = &mut self.provisional.rows;
         // Before the first await: the ledger write below can fail before the
         // delete is attempted, and the attempt must be revoked regardless.
-        // The purge is owed from here on, and the mark rides the first ledger
-        // write below with the retired debt. A store that then refuses the
-        // delete leaves the mark durable, so this attachment and every later
-        // one settle it before reading or writing the scope's backfill rows: a
-        // folder recreated under the same id must not read back its
-        // predecessor's completion marker and skip its cold-start walk.
+        // The purge of both lanes is owed from here on, and the marks ride the
+        // first ledger write below with the retired debt. A store that then
+        // refuses a delete leaves that lane's mark durable, so this attachment
+        // and every later one settle it before reading or writing that lane of
+        // the scope: a folder recreated under the same id must neither read
+        // back its predecessor's completion marker and skip its cold-start
+        // walk, nor resume from its predecessor's change cursor and skip its
+        // baseline.
         if delete_backfill {
             self.backfill_permits.revoke_scope(&scope);
-            ledger.owe_backfill_purge(&scope);
+            ledger.owe_deletion_purge(&scope);
         }
+        let mut cursor_gone = false;
 
         // Nothing here touches backfill capacity explicitly, and that is
         // the fix rather than an omission. `invalidate_scope` removes the
@@ -325,32 +332,53 @@ impl Writer {
                 .ingest_debt_only(report, debt.generation, now);
         }
         let result = async {
-            // The mark (and the retired debt) is durable before any delete.
-            persist_ledger_only(&account_id, &store, ledger).await?;
             if !delete_backfill {
-                return store.delete_change_cursor(&account_id, &scope).await;
+                // A restart: the retired debt is durable before the delete,
+                // and a refused ledger write leaves the row for the retry.
+                persist_ledger_only(&account_id, &store, ledger).await?;
+                let deleted = store.delete_change_cursor(&account_id, &scope).await;
+                cursor_gone = deleted.is_ok();
+                return deleted;
             }
-            // Both deletes are attempted whatever the other answers: a
-            // refused backfill delete is owed through the mark, and must not
-            // also leave the deleted folder's change cursor behind.
+            // A deletion. The marks (and the retired debt) are written before
+            // any delete, but a refused write does not stop the deletes: the
+            // marks are then held only in this writer's memory and are lost
+            // with the attachment, so a row actually deleted now is the only
+            // thing that survives a detach. Both deletes are attempted whatever
+            // the others answer, for the same reason.
+            // Its answer is not needed: the write after the deletes carries
+            // everything it would have, and is the one whose failure counts.
+            let _ = persist_ledger_only(&account_id, &store, ledger).await;
             let backfill = store.delete_backfill(&account_id, &scope).await;
             if backfill.is_ok() {
                 self.completed_backfills.remove(&scope);
             }
             let cursor = store.delete_change_cursor(&account_id, &scope).await;
-            backfill.and(cursor)?;
-            // Only rows that are gone release the mark, and only durably. A
-            // failure here leaves a mark whose settle finds nothing to delete.
+            cursor_gone = cursor.is_ok();
+            // One more ledger write, whatever happened above: it releases the
+            // lanes whose rows are confirmed gone and keeps the others owed. It
+            // is also the second attempt at a mark the first write could not
+            // make durable, rather than leaving that to whatever ledger write
+            // this attachment happens to make before it detaches. A lane is
+            // released only durably; a failure here leaves its mark, whose
+            // settle then finds nothing to delete.
             let mut settled = ledger.stage();
-            settled.settle_backfill_purge(&scope);
-            persist_ledger_only(&account_id, &store, &settled).await?;
-            settled.commit(ledger);
-            Ok(())
+            if backfill.is_ok() {
+                settled.settle_purge(&scope, PurgeLane::Backfill);
+            }
+            if cursor.is_ok() {
+                settled.settle_purge(&scope, PurgeLane::Change);
+            }
+            let recorded = persist_ledger_only(&account_id, &store, &settled).await;
+            if recorded.is_ok() {
+                settled.commit(ledger);
+            }
+            recorded.and(backfill).and(cursor)
         }
         .await;
         // Ownership follows the change row, not the reset request. A
-        // failed ledger write or delete leaves that row abort-owned;
-        // release the mark only once its deletion has succeeded.
+        // refused delete leaves that row abort-owned; release the mark only
+        // once its deletion has succeeded, whatever else failed around it.
         // Retaining it cannot let the old attempt's abort delete a
         // freshly established cursor: both reset callers
         // (`establish_if_absent`, `restart_scope_admitted`) re-establish
@@ -360,7 +388,7 @@ impl Writer {
         // it is overwritten rather than resumed, and the persist then
         // releases the mark. A committed row that survived a failed
         // reset is resumed.
-        if result.is_ok() {
+        if cursor_gone {
             provisional.remove(&scope);
         }
         // Second pass, closing the window the deletes just opened.
@@ -394,32 +422,51 @@ impl Writer {
     }
 }
 
-/// Complete a provider deletion's backfill purge if `scope` still owes one;
-/// a no-op otherwise.
+/// Complete a provider deletion's purge of one lane of `scope` if it is still
+/// owed; a no-op otherwise.
 ///
-/// Every writer path that reads or writes a scope's backfill rows calls this
-/// first, so while the mark stands nothing reads the deleted folder's rows and
-/// nothing writes a row a later settle would then delete. Order: the ledger
-/// with the mark (and any retired debt) is made durable, the rows are deleted,
-/// and only then is a ledger without the mark written and committed. A failure
-/// anywhere leaves the mark, and the caller fails its request with the store
-/// error: a resume read answers an error (the orchestrator then walks from
-/// scratch), an acknowledgement fails as a store failure.
-pub(super) async fn settle_backfill_purge(
+/// Every writer path that reads or writes a lane's rows calls this for that
+/// lane first. The backfill lane: the backfill read and permit issue, consumer
+/// backfill `persist`, and a backfill acknowledgement. The change lane: the
+/// change-cursor read, `PersistEstablished`, `ReattachInsert` and a change
+/// acknowledgement. So while a lane's mark stands nothing reads the deleted
+/// folder's row of that lane, and nothing writes a row a later settle would
+/// then delete. The lanes are settled apart so that one lane's refused delete
+/// cannot make the other lane unreadable: the change read gates attach.
+///
+/// Order: the ledger with the mark (and any retired debt) is made durable,
+/// the lane's rows are deleted, and only then is a ledger without the lane's
+/// mark written and committed. A failure anywhere leaves the mark, and the
+/// caller fails its request with the store error: a resume read answers an
+/// error (the orchestrator then walks or establishes from scratch), an
+/// acknowledgement fails as a store failure. A confirmed delete releases the
+/// in-memory state that names the row at once - a cached completion, or the
+/// change row's provisional ownership, which has no row left to roll back.
+pub(super) async fn settle_purge(
     account_id: &AccountId,
     store: &Arc<DynCheckpointStore>,
     ledger: &mut crate::cursor::DebtLedger,
     completed_backfills: &mut HashSet<CursorScope>,
+    provisional: &mut HashMap<CursorScope, crate::engine::ReattachAttempt>,
     scope: &CursorScope,
+    lane: PurgeLane,
 ) -> Result<(), Error> {
-    if !ledger.backfill_purge_owed(scope) {
+    if !ledger.purge_owed(scope, lane) {
         return Ok(());
     }
     persist_ledger_only(account_id, store, ledger).await?;
-    store.delete_backfill(account_id, scope).await?;
-    completed_backfills.remove(scope);
+    match lane {
+        PurgeLane::Backfill => {
+            store.delete_backfill(account_id, scope).await?;
+            completed_backfills.remove(scope);
+        }
+        PurgeLane::Change => {
+            store.delete_change_cursor(account_id, scope).await?;
+            provisional.remove(scope);
+        }
+    }
     let mut settled = ledger.stage();
-    settled.settle_backfill_purge(scope);
+    settled.settle_purge(scope, lane);
     persist_ledger_only(account_id, store, &settled).await?;
     settled.commit(ledger);
     Ok(())

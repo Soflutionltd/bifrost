@@ -1019,7 +1019,8 @@ seeds that map with a cursorless triggering scope when present, then deletes
 registered cursors to revoke live drives. The writer invalidates all scoped
 publications and folds their debt into its existing ledger, atomically clears
 account checkpoints with that ledger (staged without barrier resume positions
-or owed backfill purges, and committed only if the clear succeeds), then
+or owed deletion purges of either lane, and committed only if the clear
+succeeds), then
 invalidates again and persists any
 second-pass debt. A failed clear still attempts a ledger write so first-pass
 debt survives; a failed second-pass write fails the reset. Provisional reattach
@@ -1593,26 +1594,51 @@ and the accompanying warning is what tells the consumer to reconcile.
   plausibly purged the folder's data on `Deleted`, so a marker surviving
   into a folder recreated under the same id would skip the new
   incarnation's entire cold-start walk.
-  A store that refuses the backfill delete does not leave the marker
-  readable. The deletion records the scope in the ledger's
-  `backfill_purges_owed` table, in the same ledger write that carries the
-  retired debt. Every writer path that reads or writes that scope's backfill
-  rows then settles the purge first: `get_backfill`, permit issue, consumer
-  `persist`, and a backfill acknowledgement. A lost-page discard does not:
-  it writes no row, and a settle failure ahead of it would skip the fence it
-  raises. Settling persists the mark, deletes the rows, and only then writes a
-  ledger without the mark. Until it succeeds, the request fails with the store
-  error. The orchestrator walks from scratch on a resume-read error, and an
-  acknowledgement fails as a store failure. The mark is durable, so a later
-  attachment is bound by it too. The deletion itself attempts the change-cursor
-  delete whether or not the backfill delete succeeded. A deletion dequeued
-  while the ledger cannot be loaded revokes permits and is latched into the
-  ledger at its first successful load, and an unloaded writer's backfill read
-  fails closed. What stays open: a mark whose first ledger write never
-  succeeds is lost with the attachment, and the change cursor is not owed
-  through any mark: a refused change-cursor delete, or a deletion rejected
-  because the ledger could not be loaded, leaves the predecessor's cursor in
-  place.
+  A store that refuses a delete does not leave that row readable. The
+  deletion owes a purge of each lane, recorded per lane in the ledger
+  (`DebtLedger::purges_owed`, `PurgeLane::Backfill` and `PurgeLane::Change`),
+  in the same ledger write that carries the retired debt. Every writer path
+  that reads or writes a lane's rows settles that lane's purge first. The
+  backfill lane: `get_backfill`, permit issue, consumer `persist`, and a
+  backfill acknowledgement. The change lane: the change-cursor read,
+  `PersistEstablished`, `ReattachInsert`, and a change acknowledgement. A
+  lost-page discard does not settle: it writes no row, and a settle failure
+  ahead of it would skip the fence it raises. Settling persists the mark,
+  deletes the lane's rows, and only then writes a ledger without that lane's
+  mark. Until it succeeds, the request fails with the store error. The
+  orchestrator walks or establishes from scratch on a resume-read error, and
+  an acknowledgement fails as a store failure. The marks are durable, so a
+  later attachment is bound by them too. The lanes are owed apart because the
+  change read gates attach: a folder whose backfill rows the store keeps
+  refusing to delete must not keep the account from attaching. A refused
+  change-cursor delete still can, and so can a store refusing the ledger
+  write that releases a lane.
+  The deletion attempts both deletes whatever the ledger write and the other
+  delete answer, then writes the ledger once more, releasing the lanes whose
+  delete landed and keeping the rest owed; that write is also the second
+  attempt at marks the first write could not make durable. A deletion
+  dequeued while the ledger cannot be loaded revokes permits, attempts both
+  deletes, and latches each lane whose delete failed into the ledger at its
+  first successful load. While the ledger cannot be loaded, both resume reads
+  fail closed, and the change read never answers `SchemaIncompatible` for an
+  unreadable ledger, since attach and scoped recovery read that as a verdict
+  on the cursor row.
+  What stays open. A mark that no ledger write makes durable is lost with the
+  attachment: a store refusing both ledger writes and a delete, then a detach
+  before any later ledger write lands, hands the next attachment the
+  surviving row. Settling is driven only by a request for the lane, so a
+  recreated folder whose establishment exhausts its bounded retries while the
+  store refuses the settle stays unestablished until the next scope recovery
+  or reattach. And the mark keeps a surviving row from being read; it does
+  not stop a change receipt the deleted folder's consumer retained from being
+  replayed into a later attachment and writing the deleted folder's position
+  back. Deletion does not move the scope's lineage, so that replay is the
+  same open hole as any prior-attachment receipt replayed within one lineage.
+  A ledger written by envelope version 20 owed the backfill lane only; its
+  marks are read as owing both lanes, since they were written by a deletion
+  that owed both. A version-20 writer could persist a replacement cursor
+  under such a mark, so the upgrade can cost that recreated folder one
+  re-establishment.
   Not every protocol feeds this stream: IMAP deliberately emits
   no lifecycle events (the stream stays open and yields nothing
   until shutdown). IMAP discovers folders only at open/reopen, and
@@ -2173,7 +2199,13 @@ doing, pulsing one `Notify`:
   start over a transient store error;
 - a REFUSED acknowledgement retires nothing. `AckFailure::Rejected` (a token
   from another lane, an undecodable envelope) is evidence about the caller and
-  `AckFailure::Store` is evidence about the write; only the second retires;
+  `AckFailure::Store` is evidence about the write; only the second retires.
+  "Valid" is checked before any store read that could fail: the scope, the
+  change envelope, and that the receipt names exactly the acknowledged
+  checkpoint of this account (`PendingCoverage::receipt_binds`). A store
+  failure on the lineage read that precedes the claim lookup therefore
+  retires the publication being acknowledged and never a sibling a
+  mismatched receipt names, which is refused as `UnknownPublication`;
 - a send that reached only the slot's sentinel receiver is retired by the
   runner, as it always was;
 - a subscriber lag (`abandon_checkpoints`) drains every registration;
@@ -3867,7 +3899,7 @@ account's mail that an engine-internal recovery does not revoke: a retained
 `OperatorBlocked` incident keeps parking the scope's orchestrated backfill
 until the operator waives it or a covering proof releases it. The clear's
 staged ledger drops each incident's `resume_from`, which names a row the
-clear deleted, together with every owed backfill purge.
+clear deleted, together with every owed deletion purge of either lane.
 
 An `OperatorBlocked` barrier parks the scope's backfill BEFORE any wire work:
 the orchestrator asks the writer (`WriterRequest::ScopeBarrierBlocked`) once
@@ -4634,7 +4666,14 @@ Version 16 appends protocol tag 13, `Protocol::ManageSieve`
 (`wire::ledger::MANAGE_SIEVE_PROTOCOL_VERSION`); older versions reject it, and
 that window was 3 through 16. Version 17 appends error scope tag 16,
 `ErrorScope::Recipient` (`wire::ledger::RECIPIENT_SCOPE_VERSION`); older
-versions reject it, and the current readable window is 3 through 17. Unknown tags, duplicate reason records, missing referenced records and reasons
+versions reject it, and that window was 3 through 17. Version 20 appends the
+table of scopes owed a backfill-lane deletion purge after the lineage budgets,
+and version 21 the change-lane table after it; a version-20 row reads its
+backfill marks as owing the change lane too (see the provider-deletion
+paragraph under "Lifecycle"). The versions between, and any later one, are
+listed beside `LEDGER_ENVELOPE_VERSION` in `cursor/ledger_envelope.rs`; the
+readable window runs from `MIN_MIGRATABLE_LEDGER` through
+`LEDGER_ENVELOPE_VERSION`. Unknown tags, duplicate reason records, missing referenced records and reasons
 attached to non-Unsupported kinds are rejected. Live telemetry and every support
 export tier also carry the optional structured reason.
 

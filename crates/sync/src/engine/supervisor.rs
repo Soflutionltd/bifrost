@@ -390,6 +390,11 @@ pub(super) async fn dispatch(
             // included. A surviving marker would make
             // a folder recreated under the same id
             // skip its cold-start walk entirely.
+            // A failure is only logged: what the deletion owes is recorded in
+            // the ledger's deletion-purge table, and the writer settles it
+            // before any later read or write of either lane of the scope. No
+            // retry is driven from here; a recreated folder's own establishment
+            // settles the purge when the store recovers.
             let writer = reopen_ctx.writer();
             if let Err(error) = writer.reset_scope_for_deletion(scope.clone()).await {
                 tracing::warn!(

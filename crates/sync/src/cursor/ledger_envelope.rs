@@ -131,7 +131,10 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // Version 19 adds the Filter error-scope tag (17), carrying ServerFilterId.
 // Version 20 adds the table of scopes owed a backfill purge, after the lineage
 // budgets; older rows read it as empty.
-pub const LEDGER_ENVELOPE_VERSION: u32 = 20;
+// Version 21 adds the table of scopes owed a change-cursor purge, after the
+// backfill one. A version-20 row reads it as a copy of the backfill table: a
+// version-20 mark was written by a deletion that owed both rows.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 21;
 const _: () = assert!(LEDGER_ENVELOPE_VERSION >= bifrost_types::wire::ledger::VOCABULARY_VERSION);
 
 /// Lowest ledger envelope version still readable by this engine.
@@ -163,20 +166,38 @@ pub fn encode_ledger(ledger: &DebtLedger) -> Vec<u8> {
 /// by re-labelling a current encoding.
 #[cfg(test)]
 fn encode_ledger_before_purges(ledger: &DebtLedger) -> Vec<u8> {
-    encode_ledger_layout(ledger, encode_unsupported_reason, false)
+    encode_ledger_layout(ledger, encode_unsupported_reason, PurgeTables::None)
+}
+
+/// The v20 layout (backfill purge table only), labelled version 20.
+#[cfg(test)]
+fn encode_ledger_v20(ledger: &DebtLedger) -> Vec<u8> {
+    let mut bytes = encode_ledger_layout(ledger, encode_unsupported_reason, PurgeTables::Backfill);
+    bytes[4..8].copy_from_slice(&20u32.to_le_bytes());
+    bytes
+}
+
+/// Which purge tables a layout carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PurgeTables {
+    #[cfg(test)]
+    None,
+    #[cfg(test)]
+    Backfill,
+    Both,
 }
 
 fn encode_ledger_with_reasons(
     ledger: &DebtLedger,
     encode_reason: impl Fn(bifrost_types::UnsupportedReason) -> Option<u8>,
 ) -> Vec<u8> {
-    encode_ledger_layout(ledger, encode_reason, true)
+    encode_ledger_layout(ledger, encode_reason, PurgeTables::Both)
 }
 
 fn encode_ledger_layout(
     ledger: &DebtLedger,
     encode_reason: impl Fn(bifrost_types::UnsupportedReason) -> Option<u8>,
-    purge_table: bool,
+    purge_tables: PurgeTables,
 ) -> Vec<u8> {
     let entries: Vec<&LedgerEntry> = ledger.entries().collect();
     let barriers: Vec<&BarrierIncident> = ledger.barriers().collect();
@@ -222,10 +243,18 @@ fn encode_ledger_layout(
         out.extend_from_slice(&budget.attempts.to_le_bytes());
         out.push(u8::from(budget.exhausted));
     }
-    // v20: scopes owed a backfill purge, always present (count may be zero).
-    if purge_table {
-        let purges = ledger.backfill_purges_owed();
-        write_count(&mut out, purges.len(), "backfill purges owed");
+    // v20: scopes owed a backfill purge; v21: scopes owed a change-cursor
+    // purge. Each always present in its version (count may be zero).
+    let lanes: &[crate::cursor::PurgeLane] = match purge_tables {
+        #[cfg(test)]
+        PurgeTables::None => &[],
+        #[cfg(test)]
+        PurgeTables::Backfill => &[crate::cursor::PurgeLane::Backfill],
+        PurgeTables::Both => &crate::cursor::PurgeLane::ALL,
+    };
+    for &lane in lanes {
+        let purges = ledger.purges_owed(lane);
+        write_count(&mut out, purges.len(), "purges owed");
         for scope in purges {
             write_bytes(&mut out, &encode_scope(scope));
         }
@@ -357,17 +386,29 @@ pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
         }
     }
 
-    let mut backfill_purges_owed: Vec<bifrost_types::CursorScope> = Vec::new();
-    if version >= 20 {
+    let mut read_purges = || -> Result<Vec<bifrost_types::CursorScope>, Error> {
         let count = reader.u32()? as usize;
+        let mut owed: Vec<bifrost_types::CursorScope> = Vec::new();
         for _ in 0..count {
             let scope = decode_scope(&reader.bytes()?)?;
-            if backfill_purges_owed.contains(&scope) {
-                return Err(duplicate("backfill purge"));
+            if owed.contains(&scope) {
+                return Err(duplicate("purge owed"));
             }
-            backfill_purges_owed.push(scope);
+            owed.push(scope);
         }
-    }
+        Ok(owed)
+    };
+    let backfill_purges_owed = if version >= 20 {
+        read_purges()?
+    } else {
+        Vec::new()
+    };
+    // A version-20 mark was written by a deletion that owed both rows.
+    let change_purges_owed = if version >= 21 {
+        read_purges()?
+    } else {
+        backfill_purges_owed.clone()
+    };
 
     if version >= 15 && !reader.is_finished() {
         let count = reader.u32()?;
@@ -428,6 +469,7 @@ pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
             compacted,
             lineages,
             backfill_purges_owed,
+            change_purges_owed,
         ),
     );
     ledger
@@ -872,22 +914,40 @@ mod tests {
     /// An owed deletion purge outlives the attachment, so it must outlive the
     /// codec; a version-19 row, written before the table existed, owes none.
     #[test]
-    fn owed_backfill_purges_round_trip_and_older_rows_owe_none() {
-        let scope = CursorScope::Type(bifrost_types::ObjectType::Email);
+    fn owed_purges_round_trip_per_lane_and_older_rows_owe_what_they_wrote() {
+        use crate::cursor::PurgeLane;
+        let both = CursorScope::Type(bifrost_types::ObjectType::Email);
+        let change_only = CursorScope::Type(bifrost_types::ObjectType::Contact);
         let mut ledger = DebtLedger::new();
-        ledger.owe_backfill_purge(&scope);
-        ledger.owe_backfill_purge(&scope);
+        ledger.owe_deletion_purge(&both);
+        ledger.owe_deletion_purge(&both);
+        ledger.owe_deletion_purge(&change_only);
+        ledger.settle_purge(&change_only, PurgeLane::Backfill);
         let restored = decode_ledger(&encode_ledger(&ledger)).expect("decodes");
         assert_eq!(
-            restored.backfill_purges_owed(),
-            std::slice::from_ref(&scope)
+            restored.purges_owed(PurgeLane::Backfill),
+            std::slice::from_ref(&both)
+        );
+        assert_eq!(
+            restored.purges_owed(PurgeLane::Change),
+            &[both.clone(), change_only.clone()]
         );
         assert!(!restored.is_empty());
+
+        // A version-20 mark owed the backfill rows of a deletion that owed
+        // the change cursor too, so it reads as owing both.
+        let mut backfill_only = DebtLedger::new();
+        backfill_only.owe_purge(&both, PurgeLane::Backfill);
+        let restored =
+            decode_ledger(&super::encode_ledger_v20(&backfill_only)).expect("a v20 row decodes");
+        assert!(restored.purge_owed(&both, PurgeLane::Backfill));
+        assert!(restored.purge_owed(&both, PurgeLane::Change));
 
         let mut v19 = super::encode_ledger_before_purges(&DebtLedger::new());
         v19[4..8].copy_from_slice(&19u32.to_le_bytes());
         let restored = decode_ledger(&v19).expect("a version-19 row decodes");
-        assert!(restored.backfill_purges_owed().is_empty());
+        assert!(restored.purges_owed(PurgeLane::Backfill).is_empty());
+        assert!(restored.purges_owed(PurgeLane::Change).is_empty());
         assert!(restored.is_empty());
     }
 
@@ -1367,6 +1427,7 @@ mod tests {
             Vec::new(),
             vec![(CursorScope::Account, audit)],
             BTreeMap::new(),
+            Vec::new(),
             Vec::new(),
         );
 

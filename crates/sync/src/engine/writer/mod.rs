@@ -2,7 +2,7 @@
 
 use crate::control::SyncControl;
 use crate::cursor::store::{CheckpointTransition, DynCheckpointStore};
-use crate::cursor::{ClaimLookup, PendingCoverage};
+use crate::cursor::{ClaimLookup, PendingCoverage, PurgeLane};
 use crate::error::Error;
 use bifrost_types::{AccountId, BackfillCheckpoint, ChangeCursor, Checkpoint, CursorScope};
 use std::collections::{HashMap, HashSet};
@@ -85,6 +85,23 @@ pub(crate) async fn ack_writer(
     };
     while let Some(request) = rx.recv().await {
         writer.dispatch(request).await;
+    }
+}
+
+/// The error a change-cursor read answers when the deletion-purge gate in
+/// front of it failed.
+///
+/// Attach and scoped recovery read `SchemaIncompatible` from that read as a
+/// verdict about the cursor ROW and clear the account on it. A ledger the
+/// writer could not decode, or a purge it could not settle, says nothing
+/// about the row, so it must not reach them in that shape.
+fn purge_read_error(error: Error) -> Error {
+    match error {
+        Error::SchemaIncompatible => Error::CheckpointStore(
+            "the debt ledger is unreadable, so whether this scope owes a deletion purge is unknown"
+                .into(),
+        ),
+        other => other,
     }
 }
 
@@ -191,8 +208,9 @@ struct Writer {
     completed_backfills: HashSet<CursorScope>,
     backfill_permits: BackfillPermits,
     /// Provider deletions dequeued before the ledger loaded, owed into it at
-    /// the first successful load. See `DebtLedger::backfill_purges_owed`.
-    latched_purges: HashSet<CursorScope>,
+    /// the first successful load, one entry per lane still owed. See
+    /// `DebtLedger::purges_owed`.
+    latched_purges: HashSet<(CursorScope, PurgeLane)>,
     /// Durable scope lineages this writer has read or begun, mirrored into
     /// `coverage`. A scope absent here is not known: the next question about
     /// it reads the store. See `crate::cursor::lineage`.
@@ -219,12 +237,17 @@ impl Writer {
             } = &request
             {
                 self.backfill_permits.revoke_scope(scope);
-                self.latched_purges.insert(scope.clone());
+                for lane in PurgeLane::ALL {
+                    self.latched_purges.insert((scope.clone(), lane));
+                }
             }
             match self.store.get_ledger(&self.account_id).await {
                 Ok(mut ledger) => {
-                    for scope in self.latched_purges.drain() {
-                        ledger.owe_backfill_purge(&scope);
+                    // A union: the latch adds what this attachment owes, and
+                    // an absent latch entry is no authority to clear a mark
+                    // the loaded ledger already holds durably.
+                    for (scope, lane) in self.latched_purges.drain() {
+                        ledger.owe_purge(&scope, lane);
                     }
                     for (report, generation) in self.pending_debt.drain(..) {
                         ledger.accrue().ingest_debt_only(
@@ -238,14 +261,38 @@ impl Writer {
                 Err(error) => {
                     tracing::error!(target: "bifrost.sync.changes", account = ?self.account_id,
                         error = %error, "failed to load debt ledger; refusing ledger-dependent requests");
-                    request
-                        .reject_unloaded(
-                            error,
-                            &self.account_id,
-                            &self.store,
-                            &mut self.pending_debt,
-                        )
-                        .await;
+                    // The latch is memory only and dies with the attachment,
+                    // so the deletion's rows are deleted now if the store lets
+                    // them be: deleting needs no ledger, and a row that is
+                    // gone needs no mark. A lane whose delete lands leaves the
+                    // latch; the rest is owed at the first load.
+                    if let WriterRequest::ResetScope {
+                        scope,
+                        delete_backfill: true,
+                        ..
+                    } = &request
+                    {
+                        if self
+                            .store
+                            .delete_backfill(&self.account_id, scope)
+                            .await
+                            .is_ok()
+                        {
+                            self.completed_backfills.remove(scope);
+                            self.latched_purges
+                                .remove(&(scope.clone(), PurgeLane::Backfill));
+                        }
+                        if self
+                            .store
+                            .delete_change_cursor(&self.account_id, scope)
+                            .await
+                            .is_ok()
+                        {
+                            self.latched_purges
+                                .remove(&(scope.clone(), PurgeLane::Change));
+                        }
+                    }
+                    request.reject_unloaded(error, &mut self.pending_debt).await;
                     return;
                 }
             }

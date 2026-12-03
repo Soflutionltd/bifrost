@@ -4,6 +4,27 @@ use super::*;
 
 impl Writer {
     pub(super) async fn ack(&mut self, req: AckRequest) {
+        // The request is checked against itself first: scope, envelope, and
+        // whether the receipt names exactly this checkpoint of this account.
+        // Every refusal from here on retires the publication it names, so it
+        // must name the publication being acknowledged; a receipt from one
+        // lane presented with another lane's checkpoint names a live SIBLING,
+        // and retiring that would free its capacity on the strength of a
+        // request the ledger would refuse. Such a request is rejected and
+        // retires nothing.
+        if let Err(error) = validate_ack_request(&self.coverage, &req) {
+            tracing::warn!(
+                target: "bifrost.sync.changes",
+                account = ?self.account_id,
+                scope = ?req.scope,
+                error = %error,
+                "ack: acknowledgement refused before any durable write"
+            );
+            if let Some(done) = req.complete {
+                let _ = done.send(Err(error));
+            }
+            return;
+        }
         // A publication of a retired lineage is refused before anything reads
         // its claim or the ledger, whether it was minted by this attachment or
         // replayed from an earlier one: its position describes rows a lineage
@@ -15,35 +36,34 @@ impl Writer {
         // `crate::cursor::lineage::announced_membership`); `lineage_mismatch`
         // asks the store about no other scope, so a provider without identity
         // generations gains no new store read on its acknowledgement path.
-        if validate_ack_scope(&req.scope, &req.checkpoint).is_ok() {
-            let refusal = match self
-                .lineage_mismatch(&req.scope, req.publication.1.lineage)
-                .await
-            {
-                Some(Error::Superseded) => Some(Error::AckRejected(AckRejection::RetiredLineage)),
-                Some(error) => Some(Error::AckStore(Box::new(error))),
-                None => None,
-            };
-            if let Some(error) = refusal {
-                tracing::warn!(
-                    target: "bifrost.sync.changes",
-                    account = ?self.account_id,
-                    scope = ?req.scope,
-                    error = %error,
-                    "ack: acknowledgement of another scope lineage refused"
-                );
-                // A store that could not say which lineage is current is a
-                // failed write, not a verdict about the caller: retire the
-                // publication as every store failure does, so boundary waiters
-                // are not gated on it.
-                if matches!(error, Error::AckStore(_)) {
-                    self.control.retire_publication(req.publication);
-                }
-                if let Some(done) = req.complete {
-                    let _ = done.send(Err(error));
-                }
-                return;
+        let refusal = match self
+            .lineage_mismatch(&req.scope, req.publication.1.lineage)
+            .await
+        {
+            Some(Error::Superseded) => Some(Error::AckRejected(AckRejection::RetiredLineage)),
+            Some(error) => Some(Error::AckStore(Box::new(error))),
+            None => None,
+        };
+        if let Some(error) = refusal {
+            tracing::warn!(
+                target: "bifrost.sync.changes",
+                account = ?self.account_id,
+                scope = ?req.scope,
+                error = %error,
+                "ack: acknowledgement of another scope lineage refused"
+            );
+            // A store that could not say which lineage is current is a failed
+            // write, not a verdict about the caller: retire the publication as
+            // every store failure does, so boundary waiters are not gated on
+            // it. The receipt was bound to this checkpoint above, so what is
+            // retired is the publication being acknowledged.
+            if matches!(error, Error::AckStore(_)) {
+                self.control.retire_publication(req.publication);
             }
+            if let Some(done) = req.complete {
+                let _ = done.send(Err(error));
+            }
+            return;
         }
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
@@ -51,13 +71,6 @@ impl Writer {
         let coverage = Arc::clone(&self.coverage);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let provisional = &mut self.provisional.rows;
-
-        if let Err(error) = validate_ack_scope(&req.scope, &req.checkpoint) {
-            if let Some(done) = req.complete {
-                let _ = done.send(Err(error));
-            }
-            return;
-        }
         // No lane bookkeeping here, deliberately. Backfill capacity IS the
         // publication's boundary registration, so each arm below frees it by
         // doing what it already does to the ledger: `record_publication`
@@ -75,6 +88,7 @@ impl Writer {
             &req,
             &mut self.completed_backfills,
             &mut self.backfill_permits,
+            provisional,
         )
         .await;
         match result {
@@ -166,6 +180,26 @@ impl Writer {
             }
         }
     }
+}
+
+/// Everything an acknowledgement can be refused for by looking at the request
+/// alone, before the store or the ledger is asked anything: the scope matches
+/// the checkpoint, a change cursor's envelope is valid, and the receipt names
+/// exactly this checkpoint of this writer's account
+/// (`PendingCoverage::receipt_binds`). A request that passes
+/// names the publication it acknowledges, so retiring that publication on a
+/// later store failure retires nothing else.
+fn validate_ack_request(coverage: &PendingCoverage, req: &AckRequest) -> Result<(), Error> {
+    validate_ack_scope(&req.scope, &req.checkpoint)?;
+    if let Checkpoint::Change(cursor) = &req.checkpoint {
+        cursor
+            .validate_envelope()
+            .map_err(|_| Error::AckRejected(AckRejection::InvalidEnvelope))?;
+    }
+    if !coverage.receipt_binds(&req.publication, &req.checkpoint) {
+        return Err(Error::AckRejected(AckRejection::UnknownPublication));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +328,9 @@ impl CompletionRefusal {
 /// The outcome distinguishes "the checkpoint is durable" from "only the ledger
 /// was written because the completion sentinel was withheld". The caller must
 /// not settle the watermark or announce a durable boundary for the latter.
+// A free function for the reason `discard_backfill` is one: the writer state it
+// updates is borrowed piecewise, and each argument is a distinct piece of it.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn persist_ack_request(
     account_id: &AccountId,
     store: &Arc<DynCheckpointStore>,
@@ -302,12 +339,9 @@ pub(super) async fn persist_ack_request(
     req: &AckRequest,
     completed_backfills: &mut HashSet<CursorScope>,
     permits: &mut BackfillPermits,
+    provisional: &mut HashMap<CursorScope, crate::engine::ReattachAttempt>,
 ) -> Result<AckPersistOutcome, AckFailure> {
-    if let Checkpoint::Change(cursor) = &req.checkpoint {
-        cursor
-            .validate_envelope()
-            .map_err(|_| AckFailure::Rejected(Error::AckRejected(AckRejection::InvalidEnvelope)))?;
-    }
+    validate_ack_request(coverage, req).map_err(AckFailure::Rejected)?;
     // A BACKFILL acknowledgement whose publication this ledger did not mint is
     // withheld, and checked before the claim lookup so nothing of a prior
     // attachment's evidence is ingested on the way past.
@@ -326,28 +360,12 @@ pub(super) async fn persist_ack_request(
     //
     // Answered `Ok` with nothing durable, as `Unvouchable` is: the consumer did
     // receive that batch, and the engine has nothing to reproach it with.
-    // Known imprecision, accepted rather than open: `minted_here` is false for
-    // an id minted by ANOTHER ACCOUNT's ledger in the same process just as it
-    // is for a prior attachment of THIS account, so such an id is also
-    // answered `Ok` and withheld rather than `Unknown`/`Rejected`. The
-    // instance segment is per-`PendingCoverage`, not per-account, so the two
-    // cases are indistinguishable here. Withholding is the conservative answer
-    // for both - a foreign row is exactly what must not become this account's
-    // resume position - so the imprecision costs nothing beyond a slightly
-    // generous status. Distinguishing them means putting an account identity
-    // into the token. The public token currently binds checkpoint and lane,
-    // while the caller still selects the account.
     //
-    // Only when the receipt really names THIS batch's lane. A publication from
-    // another lane presented with a backfill checkpoint is evidence about the
-    // caller, not a replay, and keeps its `Rejected` answer below.
-    if let Checkpoint::Backfill(acked) = &req.checkpoint
-        && !coverage.minted_here(&req.publication)
-        && matches!(
-            req.publication.1.checkpoint.as_ref(),
-            Some(Checkpoint::Backfill(saved))
-                if saved.scope == acked.scope && saved.partition == acked.partition
-        )
+    // Only for a receipt bound to this exact checkpoint of this account
+    // (`validate_ack_request` above): a receipt of another account, or of
+    // another lane presented with a backfill checkpoint, is evidence about
+    // the caller, not a replay, and was already rejected.
+    if matches!(&req.checkpoint, Checkpoint::Backfill(_)) && !coverage.minted_here(&req.publication)
     {
         tracing::warn!(
             target: "bifrost.sync.backfill",
@@ -402,27 +420,38 @@ pub(super) async fn persist_ack_request(
         }
     }
 
-    // An owed deletion purge is settled before this acknowledgement writes a
-    // backfill row, or a later settle would delete the row the consumer was
-    // told is durable. After the claim lookup, so a receipt that names the
-    // wrong publication keeps its `Rejected` answer, and after the claim's
-    // debt reached the live ledger, so a failed settle (answered as a store
-    // failure, which retires the publication) loses no obligation. The
-    // candidate was staged with the mark; it drops it to match what settling
-    // made durable, or its write would put the mark back over a fresh row.
-    if let Checkpoint::Backfill(b) = &req.checkpoint
-        && ledger.backfill_purge_owed(&b.scope)
-    {
-        super::reset::settle_backfill_purge(
+    // An owed deletion purge of this acknowledgement's lane is settled before
+    // it writes a row of that lane, or a later settle would delete the row the
+    // consumer was told is durable. After the claim lookup, so a receipt that
+    // names the wrong publication keeps its `Rejected` answer, and after the
+    // claim's debt reached the live ledger, so a failed settle (answered as a
+    // store failure, which retires the publication) loses no obligation. The
+    // candidate was staged with the mark; it drops exactly that lane's mark to
+    // match what settling made durable, or its write would put the mark back
+    // over a fresh row. The other lane's mark is kept: it is still owed.
+    //
+    // This keeps a surviving row of the deleted folder from being read; it
+    // does not stop a receipt the deleted folder's consumer retained from
+    // writing that folder's position back after the settle. Deletion does not
+    // move the scope's lineage, so such a replay is the same open hole as a
+    // prior attachment's receipt replayed within one lineage.
+    let lane = match &req.checkpoint {
+        Checkpoint::Backfill(_) => PurgeLane::Backfill,
+        _ => PurgeLane::Change,
+    };
+    if ledger.purge_owed(&req.scope, lane) {
+        super::reset::settle_purge(
             account_id,
             store,
             ledger,
             completed_backfills,
-            &b.scope,
+            provisional,
+            &req.scope,
+            lane,
         )
         .await
         .map_err(AckFailure::Store)?;
-        candidate.settle_backfill_purge(&b.scope);
+        candidate.settle_purge(&req.scope, lane);
     }
 
     if let Checkpoint::Backfill(b) = &req.checkpoint

@@ -24,6 +24,22 @@ impl Writer {
         let provisional = &mut self.provisional.rows;
 
         let scope = cursor.scope.clone();
+        // An owed change-lane purge first: the ledger written below carries
+        // the mark, and a later settle would delete this cursor.
+        if let Err(error) = super::reset::settle_purge(
+            &account_id,
+            &store,
+            ledger,
+            &mut self.completed_backfills,
+            provisional,
+            &scope,
+            PurgeLane::Change,
+        )
+        .await
+        {
+            let _ = done.send(Err(error));
+            return;
+        }
         // Carries NO coverage report, which means "leave the ledger
         // unchanged" - emphatically not "coverage is complete". A
         // reattach writes a cursor it obtained from establishment; it
@@ -89,8 +105,30 @@ impl Writer {
     ) {
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let provisional = &mut self.provisional.rows;
 
+        // A provider-deleted folder's cursor is never handed out: a folder
+        // recreated under the same id would resume from it and skip the
+        // baseline its consumer never received. The change lane's purge is
+        // settled first (that lane only: a refused backfill delete must not
+        // make this read, and with it attach, fail), and
+        // a failure fails the read, as a store error, never as a verdict
+        // about the row.
+        if let Err(error) = super::reset::settle_purge(
+            &account_id,
+            &store,
+            ledger,
+            &mut self.completed_backfills,
+            provisional,
+            &scope,
+            PurgeLane::Change,
+        )
+        .await
+        {
+            let _ = done.send(Err(purge_read_error(error)));
+            return;
+        }
         let mut result = store.get_change_cursor(&account_id, &scope).await;
         // A reattach's own resume read (`claim_for`) takes over a row an
         // earlier attempt inserted and has not settled, so that
@@ -139,6 +177,22 @@ impl Writer {
         // as absent, so the row now belongs to the live scope and an
         // aborting attempt must not delete it.
         let scope = cursor.scope.clone();
+        // As for `ReattachInsert`: the mark the written ledger carries would
+        // otherwise outlive this fresh cursor and delete it at its settle.
+        if let Err(error) = super::reset::settle_purge(
+            &account_id,
+            &store,
+            ledger,
+            &mut self.completed_backfills,
+            provisional,
+            &scope,
+            PurgeLane::Change,
+        )
+        .await
+        {
+            let _ = done.send(Err(error));
+            return;
+        }
         let result = store
             .apply_transition(
                 &account_id,
