@@ -146,10 +146,24 @@ impl GmailErrorContext {
         ctx
     }
 
+    /// The `users.history.list` request of a changes walk: the one request
+    /// that presents the history cursor, so the only one whose refusal
+    /// proves history loss.
     pub(crate) fn changes() -> Self {
+        let mut ctx = Self::changes_prelude();
+        ctx.endpoint = Some(crate::client::GmailEndpoint::History);
+        ctx
+    }
+
+    /// A changes-walk failure before `users.history.list` is sent: the
+    /// `users.getProfile` identity probe, or a persisted cursor that does
+    /// not decode. The cursor scope is diagnostic only. The probe presents
+    /// no history id, so its 404 or 410 says nothing about history, and an
+    /// enterprise user expects a profile hiccup to retry rather than resync
+    /// the whole mailbox.
+    pub(crate) fn changes_prelude() -> Self {
         let mut ctx = Self::base(AccountOperation::SyncChanges);
         ctx.scope = Some(ErrorScope::Cursor(CursorScope::Account));
-        ctx.endpoint = Some(crate::client::GmailEndpoint::History);
         ctx
     }
 
@@ -904,7 +918,7 @@ fn classify_by_status(
         status,
         ctx.scope.as_ref(),
         retry_hint,
-        http_error_policy(ctx).status,
+        &http_error_policy(ctx).status,
     )
 }
 
@@ -993,7 +1007,12 @@ fn malformed_cause(detail: String) -> PrimaryCause {
 }
 
 fn not_found_cause(ctx: &GmailErrorContext) -> PrimaryCause {
-    bifrost_net::classify_status(404, ctx.scope.as_ref(), None, http_error_policy(ctx).status)
+    bifrost_net::classify_status(
+        404,
+        ctx.scope.as_ref(),
+        None,
+        &http_error_policy(ctx).status,
+    )
 }
 
 fn http_error_policy(ctx: &GmailErrorContext) -> bifrost_net::HttpErrorPolicy {
@@ -1021,6 +1040,10 @@ fn http_error_policy(ctx: &GmailErrorContext) -> bifrost_net::HttpErrorPolicy {
             } else {
                 &[]
             },
+            // Gmail has one history cursor for the whole account. Inventory
+            // and push contexts carry `Cursor(Account)` for diagnostics but
+            // present no history id, so they name no recovery target.
+            cursor_recovery_target: history.then_some(CursorScope::Account),
         },
         throttle_scope: ctx.throttle_scope.or(Some(ThrottleScope::Account)),
         throttle_budget: None,
@@ -1647,6 +1670,27 @@ mod tests {
             acc.kind(),
             AccountErrorKind::SyncState(SyncStateErrorKind::CursorInvalid)
         ));
+    }
+
+    /// Requests that carry `Cursor(Account)` for diagnostics but present no
+    /// history id (the changes walk's profile probe, the inventory prelude)
+    /// cannot lose the history cursor: their 404 and 410 must not restart it.
+    #[test]
+    fn cursor_scoped_non_history_requests_keep_the_history_cursor() {
+        for ctx in [
+            GmailErrorContext::changes_prelude,
+            GmailErrorContext::inventory,
+        ] {
+            for status in [400, 404, 410] {
+                let err = gmail_response(status, &format!(r#"{{"error":{{"code":{status}}}}}"#));
+                let acc = into_account_error(err, ctx());
+                assert!(
+                    !matches!(acc.kind(), AccountErrorKind::SyncState(_)),
+                    "{status}: got {:?}",
+                    acc.kind()
+                );
+            }
+        }
     }
 
     #[test]

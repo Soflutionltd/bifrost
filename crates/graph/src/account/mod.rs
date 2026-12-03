@@ -640,10 +640,10 @@ impl Account for GraphAccount {
             let parsed = scope::GraphScope::parse(&scope).map_err(|error| {
                 graph_error::cursor_error_to_account_error(
                     error,
-                    graph_error::GraphErrorContext::graph(
+                    graph_error::CursorErrorContext::new(
                         bifrost_types::AccountOperation::EstablishCursor,
-                    )
-                    .with_scope(bifrost_types::ErrorScope::Cursor(scope.clone())),
+                        scope.clone(),
+                    ),
                 )
             })?;
             if let scope::GraphScope::PublicFolder { native: folder, .. } = &parsed
@@ -655,10 +655,10 @@ impl Account for GraphAccount {
             {
                 return Err(graph_error::cursor_error_to_account_error(
                     cursor::CursorError::Unsupported,
-                    graph_error::GraphErrorContext::graph(
+                    graph_error::CursorErrorContext::new(
                         bifrost_types::AccountOperation::EstablishCursor,
-                    )
-                    .with_scope(bifrost_types::ErrorScope::Cursor(scope)),
+                        scope,
+                    ),
                 ));
             }
             Ok(CursorEstablishment::EstablishViaInventory)

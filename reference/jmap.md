@@ -1870,7 +1870,10 @@ arrived) and, unless its primary cause already is one, the typed
   unavailability, 507 quota exhaustion and status-bearing server errors for
   other 5xx responses. 409/412 indicate state conflicts, 400/422 malformed
   requests and 413 a payload limit. Scope-less 404 remains
-  `Server(Error { 404 })`, and cursor-scoped 410 invalidates that cursor.
+  `Server(Error { 404 })`. A 410 invalidates the cursor only of a request
+  that presented one (`sinceState` or an anchor), on both the problem-details
+  and the bare transport-status path; a get or stateless query filed under a
+  cursor scope keeps the server-error classification.
   Enterprise users should get the same recovery when the server sends a
   throttle as plain text or as a problem document.
 - The transport reads a problem document from `Error::Status` or the final

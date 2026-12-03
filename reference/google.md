@@ -1774,7 +1774,11 @@ Mapping highlights:
   5xx retain net's status-bearing `Server(Error)` classification. Users receive
   the same recovery when only the response body format changes. The declared
   history-endpoint 400/404/410 overrides and resource hints reach generic net
-  failures too. Throttle scope and optional project budget are applied once
+  failures too. Only the `history.list` request itself carries the History
+  endpoint and the `CursorScope::Account` recovery target: the changes walk's
+  `getProfile` probe and an undecodable cursor use a separate prelude context,
+  and inventory contexts carry `Cursor(Account)` for diagnostics only, so a
+  404 or 410 from them never restarts the history cursor. Throttle scope and optional project budget are applied once
   from the resulting classification, including typed reason overrides.
 - Every `Error::Response` and every post-200 decode failure
   (`JsonDecode`, `Base64`) pushes

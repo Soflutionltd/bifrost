@@ -114,7 +114,7 @@ use super::cursor::{
 };
 use super::foreign::public_folder_id;
 use super::graph_error::{
-    GraphErrorContext, cursor_error_to_account_error, ews_shared_scope_error,
+    CursorErrorContext, GraphErrorContext, cursor_error_to_account_error, ews_shared_scope_error,
 };
 use super::inventory::batch;
 use crate::ews::{EwsClient, EwsError, EwsFolder, EwsItem};
@@ -1240,8 +1240,7 @@ pub(crate) fn public_folder_inventory_stream_admitted(
         let cursor = match encode_cursor(scope.clone(), GraphCursorPayload::public_folder(first)) {
             Ok(cursor) => cursor,
             Err(error) => {
-                let ctx = GraphErrorContext::graph(AccountOperation::SyncInventory)
-                    .with_scope(ErrorScope::Cursor(scope.clone()));
+                let ctx = CursorErrorContext::new(AccountOperation::SyncInventory, scope.clone());
                 yield bifrost_types::InventoryEvent::Terminated(cursor_error_to_account_error(error, ctx));
                 return;
             }
@@ -1509,8 +1508,7 @@ pub(crate) fn public_folder_changes_stream(
         let payload = match decode_cursor(&cursor) {
             Ok(payload) => payload,
             Err(error) => {
-                let ctx = GraphErrorContext::graph(AccountOperation::SyncChanges)
-                    .with_scope(ErrorScope::Cursor(scope.clone()));
+                let ctx = CursorErrorContext::new(AccountOperation::SyncChanges, scope.clone());
                 yield SyncEvent::Terminated(cursor_error_to_account_error(error, ctx));
                 return;
             }
@@ -1521,16 +1519,14 @@ pub(crate) fn public_folder_changes_stream(
         // checkpointing under the request's scope. The tagged public scope
         // must name the same folder as the persisted poll route.
         if !parsed.is_ok_and(|parsed| parsed.matches_payload(&payload)) {
-            let ctx = GraphErrorContext::graph(AccountOperation::SyncChanges)
-                .with_scope(ErrorScope::Cursor(scope.clone()));
+            let ctx = CursorErrorContext::new(AccountOperation::SyncChanges, scope.clone());
             yield SyncEvent::Terminated(cursor_error_to_account_error(
                 super::cursor::CursorError::ScopeMismatch, ctx));
             return;
         }
         let GraphCursorPayload::PublicFolder(pf) = payload else {
             // changes_stream routes only `PublicFolder` payloads here.
-            let ctx = GraphErrorContext::graph(AccountOperation::SyncChanges)
-                .with_scope(ErrorScope::Cursor(scope.clone()));
+            let ctx = CursorErrorContext::new(AccountOperation::SyncChanges, scope.clone());
             yield SyncEvent::Terminated(cursor_error_to_account_error(
                 super::cursor::CursorError::SchemaIncompatible, ctx));
             return;
@@ -1632,8 +1628,7 @@ pub(crate) fn public_folder_changes_stream(
                 ) {
                     Ok(cursor) => cursor,
                     Err(error) => {
-                        let ctx = GraphErrorContext::graph(AccountOperation::SyncChanges)
-                            .with_scope(ErrorScope::Cursor(scope.clone()));
+                        let ctx = CursorErrorContext::new(AccountOperation::SyncChanges, scope.clone());
                         yield SyncEvent::Terminated(cursor_error_to_account_error(error, ctx));
                         return;
                     }

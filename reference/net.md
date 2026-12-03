@@ -1657,7 +1657,7 @@ shared parser for both transport waits and structured error evidence.
 
 ### Shared HTTP status classification
 
-`http_status::classify_status(code, scope, retry_hint, StatusPolicy)` owns the
+`http_status::classify_status(code, scope, retry_hint, &StatusPolicy)` owns the
 HTTP table for net, DAV, Graph, Google and JMAP problem details. It returns a
 `PrimaryCause`, whose `kind()` projection supplies the classification. Typed provider body signals take
 precedence; provider fallback policies declare only exceptions and resource
@@ -1668,8 +1668,9 @@ The common table maps 400/422 to `Request(Malformed)` with a malformed
 request cause, 413 to `Request(PayloadTooLarge)` with a payload-too-large cause,
 401 to reauthorization, 403 to permission denied, 404 to
 `NotFound` when context names a resource (otherwise a status-bearing server
-error), 409/412 to a state conflict, and 410 to cursor invalid only on a cursor
-scope. 408/502/503/504 are unavailable, 429 is rate limited, and 507 is quota
+error), 409/412 to a state conflict, and 410 to cursor invalid only when the
+policy names a `cursor_recovery_target` (otherwise a status-bearing server
+error). 408/502/503/504 are unavailable, 429 is rate limited, and 507 is quota
 exhausted. Other statuses, including unlisted 4xx, 500 and unknown 5xx, use
 `PrimaryCause::Server(ServerCause::Error { status: Some(code) })`, retaining
 net's `Server(Error { status })` classification; shared recovery still retries HTTP
@@ -1680,9 +1681,18 @@ depends on the body format. Provider-typed transient failures still override
 the fallback.
 
 DAV declares 423 as a conflict and supplies its dialect's resource. Graph
-declares cursor-context 400 as cursor invalid. Google declares history-endpoint
-400/404/410 as cursor invalid and supplies its resource hint. Cursor overrides
-require a cursor scope. JMAP overrides only its typed problem types.
+declares 400 as cursor invalid. Google declares history-endpoint 400/404/410 as
+cursor invalid and supplies its resource hint. JMAP overrides only its typed
+problem types.
+
+Cursor invalidation reads `StatusPolicy::cursor_recovery_target`, never the
+diagnostic `scope` argument. The target is the cursor the request presented,
+set only by the producer that knows it: Graph on a delta-walk request, Google
+on `history.list` (always `CursorScope::Account`), JMAP on a `sinceState` or
+anchored request. A request filed under `ErrorScope::Cursor` only for support,
+such as a profile probe or a full scan, has no target, so the `CursorInvalid`
+override is inert and a 410 stays a server error: an enterprise user expects
+an unrelated refusal to leave sync progress alone.
 
 `HttpErrorPolicy::apply_throttle` refines the primary cause's typed `Throttle`
 payload with provider scope and an optional budget, including classifications

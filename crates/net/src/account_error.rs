@@ -566,8 +566,22 @@ fn status_error(
         status.as_u16(),
         ctx.scope.as_ref(),
         retry_hint_param,
-        policy.status,
+        &policy.status,
     );
+    // A request that presented a cursor is filed under that cursor. The
+    // builder's `.scope(Cursor(_))` retargets a cursor cause, so a different
+    // diagnostic cursor in `ctx` would otherwise restart the wrong one.
+    let retargeted;
+    let ctx = match &policy.status.cursor_recovery_target {
+        Some(target) => {
+            retargeted = NetErrorContext {
+                scope: Some(ErrorScope::Cursor(target.clone())),
+                ..ctx.clone()
+            };
+            &retargeted
+        }
+        None => ctx,
+    };
     let mut builder = base_builder(ctx, policy.apply_throttle(cause));
     builder = push_attempt(builder, TransmissionState::Acknowledged);
     builder = response_diagnostics(builder, status, headers, body);
@@ -898,7 +912,7 @@ fn server_cause_from_status(code: u16, retry_hint: Option<RetryHint>) -> Option<
         code,
         None,
         retry_hint,
-        StatusPolicy::default(),
+        &StatusPolicy::default(),
     )) {
         cause @ Cause::Server(_) => Some(cause),
         _ => None,

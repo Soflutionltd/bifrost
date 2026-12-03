@@ -288,19 +288,37 @@ fn status_404_with_message_scope_maps_not_found() {
     ));
 }
 
+fn gone() -> Error {
+    Error::Status {
+        code: StatusCode::GONE,
+        body: Bytes::new(),
+        headers: HeaderMap::new(),
+    }
+}
+
+fn cursor_ctx() -> NetErrorContext {
+    NetErrorContext {
+        provider: None,
+        protocol: Protocol::Jmap,
+        operation: AccountOperation::SyncChanges,
+        scope: Some(ErrorScope::Cursor(bifrost_types::CursorScope::Account)),
+    }
+}
+
 #[test]
-fn status_410_cursor_scope_restarts_scope() {
-    let err = convert(
-        Error::Status {
-            code: StatusCode::GONE,
-            body: Bytes::new(),
-            headers: HeaderMap::new(),
-        },
-        NetErrorContext {
-            provider: None,
-            protocol: Protocol::Jmap,
-            operation: AccountOperation::SyncChanges,
-            scope: Some(ErrorScope::Cursor(bifrost_types::CursorScope::Account)),
+fn status_410_with_recovery_target_restarts_scope() {
+    // The diagnostic scope names a different cursor on purpose: the restart
+    // must follow the cursor the request presented, not the support label.
+    let target = bifrost_types::CursorScope::Folder(bifrost_types::FolderId("f1".to_owned()));
+    let err = into_account_error_with_throttle_scope(
+        gone(),
+        cursor_ctx(),
+        bifrost_net::HttpErrorPolicy {
+            status: bifrost_net::StatusPolicy {
+                cursor_recovery_target: Some(target.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
         },
     );
 
@@ -308,7 +326,24 @@ fn status_410_cursor_scope_restarts_scope() {
         err.kind(),
         &AccountErrorKind::SyncState(bifrost_types::SyncStateErrorKind::CursorInvalid)
     );
-    assert!(err.recovery().requires_engine_action());
+    assert_eq!(
+        err.recovery(),
+        &RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(target))
+    );
+}
+
+#[test]
+fn status_410_with_diagnostic_cursor_scope_only_keeps_sync_progress() {
+    // A cursor scope filed for diagnostics does not prove the request
+    // presented that cursor: only the policy's recovery target does.
+    let err = convert(gone(), cursor_ctx());
+
+    assert!(
+        !matches!(err.kind(), AccountErrorKind::SyncState(_)),
+        "got {:?}",
+        err.kind()
+    );
+    assert!(!err.recovery().requires_engine_action());
 }
 
 #[test]
@@ -684,6 +719,7 @@ fn shared_http_status_policy_survives_attempt_history() {
         status: bifrost_net::StatusPolicy {
             resource: Some(ResourceKind::Calendar),
             overrides: &[(423, bifrost_net::StatusOverride::ConcurrencyConflict)],
+            cursor_recovery_target: None,
         },
         throttle_scope: Some(ThrottleScope::Account),
         throttle_budget: Some(budget.clone()),

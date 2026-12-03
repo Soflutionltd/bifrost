@@ -100,6 +100,40 @@ impl JmapErrorContext {
         }
     }
 
+    /// The cursor a state-based request presented (`sinceState` /
+    /// `sinceQueryState`), the target a state-expiry error restarts.
+    fn state_read_target(&self) -> Option<CursorScope> {
+        match &self.contract {
+            RequestContract::StateRead(scope) => Some(scope.clone()),
+            _ => None,
+        }
+    }
+
+    /// The cursor an anchored query presented, the target `anchorNotFound`
+    /// restarts.
+    fn anchored_target(&self) -> Option<CursorScope> {
+        match &self.contract {
+            RequestContract::AnchoredQuery(scope) => Some(scope.clone()),
+            _ => None,
+        }
+    }
+
+    /// HTTP status policy for this request. Only a request that presented a
+    /// cursor names a target for a status-level cursor refusal; a get or a
+    /// stateless query filed under a cursor scope for diagnostics does not,
+    /// whichever path (problem details or bare transport status) the
+    /// refusal arrives on.
+    fn http_error_policy(&self) -> bifrost_net::HttpErrorPolicy {
+        bifrost_net::HttpErrorPolicy {
+            status: bifrost_net::StatusPolicy {
+                cursor_recovery_target: self.state_read_target().or_else(|| self.anchored_target()),
+                ..Default::default()
+            },
+            throttle_scope: Some(ThrottleScope::Account),
+            throttle_budget: None,
+        }
+    }
+
     #[must_use]
     pub(crate) fn cursor(operation: AccountOperation, scope: CursorScope) -> Self {
         Self::new(operation).with_scope(ErrorScope::Cursor(scope))
@@ -1507,7 +1541,7 @@ fn convert_transport(
                 operation: ctx.operation,
                 scope: ctx.scope(),
             },
-            Some(ThrottleScope::Account),
+            ctx.http_error_policy(),
         ),
     }
 }
@@ -1523,13 +1557,9 @@ fn convert_problem(
         .as_ref()
         .and_then(|t| retry_after_from_net(t.net()));
 
+    let status_policy = ctx.http_error_policy().status;
     let classify_http = |status| {
-        bifrost_net::classify_status(
-            status,
-            ctx.scope().as_ref(),
-            retry_hint,
-            bifrost_net::StatusPolicy::default(),
-        )
+        bifrost_net::classify_status(status, ctx.scope().as_ref(), retry_hint, &status_policy)
     };
     // A consistent JMAP problem can explain a generic bad request. Keep
     // specific wire recovery (including 429 and Retry-After) even when an
@@ -1675,7 +1705,9 @@ fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<RetryHint>
 }
 
 fn state_expiry_error(wire: JmapMethod, ctx: &JmapErrorContext) -> (PrimaryCause, JmapMethod) {
-    if !matches!(ctx.contract, RequestContract::StateRead(_)) {
+    let Some(scope) = ctx.state_read_target() else {
+        // The request supplied no prior state, so the server answering that
+        // it cannot calculate changes from one contradicts the request.
         return (
             PrimaryCause::Protocol {
                 kind: ProtocolErrorKind::ContractViolation,
@@ -1689,21 +1721,10 @@ fn state_expiry_error(wire: JmapMethod, ctx: &JmapErrorContext) -> (PrimaryCause
             },
             wire,
         );
-    }
+    };
 
     (
-        PrimaryCause::State(StateCause::CursorInvalid {
-            scope: ctx
-                .scope()
-                .and_then(|s| {
-                    if let ErrorScope::Cursor(scope) = s {
-                        Some(scope)
-                    } else {
-                        None
-                    }
-                })
-                .expect("stateful request has cursor scope"),
-        }),
+        PrimaryCause::State(StateCause::CursorInvalid { scope }),
         wire,
     )
 }
@@ -1805,29 +1826,14 @@ fn convert_method(method: crate::core::error::MethodError, ctx: JmapErrorContext
             PrimaryCause::State(StateCause::ConcurrencyConflict),
             JmapMethod::AlreadyExists,
         ),
-        MethodErrorType::AnchorNotFound
-            if matches!(ctx.contract, RequestContract::AnchoredQuery(_)) =>
-        {
-            (
-                PrimaryCause::State(StateCause::CursorInvalid {
-                    scope: ctx
-                        .scope()
-                        .and_then(|s| {
-                            if let ErrorScope::Cursor(scope) = s {
-                                Some(scope)
-                            } else {
-                                None
-                            }
-                        })
-                        .expect("stateful request has cursor scope"),
-                }),
-                JmapMethod::AnchorNotFound,
-            )
-        }
         MethodErrorType::AnchorNotFound => (
-            PrimaryCause::Protocol {
-                kind: ProtocolErrorKind::ContractViolation,
-                wire: WireCause::Jmap(JmapMethod::AnchorNotFound),
+            match ctx.anchored_target() {
+                Some(scope) => PrimaryCause::State(StateCause::CursorInvalid { scope }),
+                // No anchor was sent, so its loss contradicts the request.
+                None => PrimaryCause::Protocol {
+                    kind: ProtocolErrorKind::ContractViolation,
+                    wire: WireCause::Jmap(JmapMethod::AnchorNotFound),
+                },
             },
             JmapMethod::AnchorNotFound,
         ),
@@ -2565,6 +2571,43 @@ mod tests {
                 plain.telemetry_fields().throttle_scope
             );
             assert!(problem.chain().iter().any(|cause| matches!(cause.wire(), Some(WireCause::Jmap(JmapMethod::Unknown { code })) if code == "about:blank")));
+        }
+    }
+
+    /// A 410 restarts a cursor only on a request that presented one, and
+    /// the problem-details and bare-status paths agree on that.
+    #[test]
+    fn http_410_restarts_only_a_request_that_presented_its_cursor() {
+        let translate = |body: &'static [u8], ctx: JmapErrorContext| {
+            into_account_error(
+                from_net(bifrost_net::Error::Status {
+                    code: reqwest::StatusCode::GONE,
+                    headers: reqwest::header::HeaderMap::new(),
+                    body: bytes::Bytes::from_static(body),
+                }),
+                ctx,
+            )
+        };
+        for body in [&br#"{"type":"about:blank"}"#[..], b"plain failure"] {
+            let stateful = translate(
+                body,
+                JmapErrorContext::state_cursor(AccountOperation::SyncChanges, CursorScope::Account),
+            );
+            assert!(matches!(
+                stateful.recovery(),
+                RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(
+                    CursorScope::Account
+                ))
+            ));
+            let diagnostic = translate(
+                body,
+                JmapErrorContext::cursor(AccountOperation::SyncInventory, CursorScope::Account),
+            );
+            assert!(
+                !matches!(diagnostic.kind(), AccountErrorKind::SyncState(_)),
+                "got {:?}",
+                diagnostic.kind()
+            );
         }
     }
 

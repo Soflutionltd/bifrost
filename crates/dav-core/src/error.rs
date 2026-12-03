@@ -332,7 +332,7 @@ fn status_error_for(
     let retry_hint =
         bifrost_net::request::parse_retry_after_hint(headers.get(reqwest::header::RETRY_AFTER));
     let policy = http_error_policy(resource);
-    let class = bifrost_net::classify_status(status.as_u16(), None, retry_hint, policy.status);
+    let class = bifrost_net::classify_status(status.as_u16(), None, retry_hint, &policy.status);
     let builder = AccountErrorBuilder::new(policy.apply_throttle(class))
         .push_cause(Cause::Attempt(AttemptCause::new(
             TransmissionState::Acknowledged,
@@ -1045,6 +1045,8 @@ fn http_error_policy(resource: ResourceKind) -> bifrost_net::HttpErrorPolicy {
             // An Outlook user expects a locked DAV write to refresh state just
             // like a failed validator, regardless of the response body format.
             overrides: &[(423, bifrost_net::StatusOverride::ConcurrencyConflict)],
+            // DAV sync-token loss is a typed body condition, not a status.
+            cursor_recovery_target: None,
         },
         throttle_scope: Some(bifrost_types::ThrottleScope::Account),
         throttle_budget: None,

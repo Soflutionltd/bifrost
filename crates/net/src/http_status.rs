@@ -1,8 +1,8 @@
 //! Shared HTTP status classification and provider-declared refinements.
 
 use bifrost_types::{
-    AccessCause, AuthCause, DiagnosticText, ErrorScope, PrimaryCause, RequestCause, ResourceKind,
-    RetryHint, ServerCause, StateCause, ThrottleBudget, ThrottleScope,
+    AccessCause, AuthCause, CursorScope, DiagnosticText, ErrorScope, PrimaryCause, RequestCause,
+    ResourceKind, RetryHint, ServerCause, StateCause, ThrottleBudget, ThrottleScope,
 };
 
 /// A provider exception to the common HTTP table. Typed response-body signals
@@ -16,10 +16,21 @@ pub enum StatusOverride {
 
 /// Provider facts needed by status fallback, including responses without a
 /// provider envelope. Resource hints take precedence over the diagnostic scope.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct StatusPolicy {
     pub resource: Option<ResourceKind>,
     pub overrides: &'static [(u16, StatusOverride)],
+    /// The cursor a status-level cursor refusal restarts: set only by a
+    /// request that presented (or started) that cursor's server position.
+    ///
+    /// Remote cursor loss is evidence about the request, never about the
+    /// error's diagnostic scope. A profile probe, label fetch or full scan
+    /// filed under a cursor scope for support has no server position to
+    /// lose, and an enterprise user expects its 404 or 410 to leave sync
+    /// progress alone rather than resync the mailbox. Without a target the
+    /// `CursorInvalid` override is inert and 410 keeps its server-error
+    /// classification.
+    pub cursor_recovery_target: Option<CursorScope>,
 }
 
 /// Status and throttle policy carried through the complete transport funnel.
@@ -65,24 +76,20 @@ pub fn classify_status(
     code: u16,
     scope: Option<&ErrorScope>,
     retry_hint: Option<RetryHint>,
-    policy: StatusPolicy,
+    policy: &StatusPolicy,
 ) -> PrimaryCause {
     let resource = policy
         .resource
         .or_else(|| scope.and_then(ErrorScope::resource));
+    let target = policy.cursor_recovery_target.as_ref();
     let override_class = policy.overrides.iter().find(|(status, _)| *status == code);
-    match override_class.map(|(_, class)| class) {
-        Some(StatusOverride::ConcurrencyConflict) => {
+    match (override_class.map(|(_, class)| class), target) {
+        (Some(StatusOverride::ConcurrencyConflict), _) => {
             PrimaryCause::State(StateCause::ConcurrencyConflict)
         }
-        Some(StatusOverride::CursorInvalid) if matches!(scope, Some(ErrorScope::Cursor(_))) => {
+        (Some(StatusOverride::CursorInvalid), Some(target)) => {
             PrimaryCause::State(StateCause::CursorInvalid {
-                scope: scope
-                    .and_then(|scope| match scope {
-                        ErrorScope::Cursor(scope) => Some(scope.clone()),
-                        _ => None,
-                    })
-                    .expect("cursor scope checked"),
+                scope: target.clone(),
             })
         }
         _ => match code {
@@ -104,16 +111,12 @@ pub fn classify_status(
             413 => PrimaryCause::Request(RequestCause::PayloadTooLarge {
                 detail: DiagnosticText::support_only("HTTP 413 payload too large"),
             }),
-            410 if matches!(scope, Some(ErrorScope::Cursor(_))) => {
-                PrimaryCause::State(StateCause::CursorInvalid {
-                    scope: scope
-                        .and_then(|scope| match scope {
-                            ErrorScope::Cursor(scope) => Some(scope.clone()),
-                            _ => None,
-                        })
-                        .expect("cursor scope checked"),
-                })
-            }
+            410 => match target {
+                Some(target) => PrimaryCause::State(StateCause::CursorInvalid {
+                    scope: target.clone(),
+                }),
+                None => PrimaryCause::Server(ServerCause::Error { status: Some(code) }),
+            },
             408 | 502 | 503 | 504 => PrimaryCause::Server(ServerCause::Unavailable { retry_hint }),
             429 => PrimaryCause::Server(ServerCause::RateLimited {
                 throttle: Default::default(),

@@ -501,9 +501,26 @@ engine cursor reports `SyncState(CursorInvalid)` with its cursor scope so the
 engine can restart it. A long-lived producer that owns its position locally
 may instead recover before exporting an error: JMAP mailbox lifecycle diffs
 a fresh name snapshot and resumes polling when change history expires.
-Missing client recovery context does not establish provider misconduct; the
-JMAP converter treats unhandled state expiry without a cursor scope as an
-`Internal(InvariantViolated)` client error.
+
+Remote cursor loss is evidence about the request, not about the error's
+diagnostic scope. Only a request that presented a cursor (a JMAP `sinceState`
+or anchored query, a Graph delta page, a Gmail `history.list`) names a
+recovery target, and the producer types that target into the request's
+context: JMAP's `RequestContract`, Graph's delta context, and
+`bifrost_net::StatusPolicy::cursor_recovery_target` for the shared HTTP status
+ladder. A request merely filed under `ErrorScope::Cursor` for support (a
+profile probe, a label fetch, a public-folder full scan) has no server position
+to lose: its 404 or 410 keeps the status classification, and an enterprise
+user sees a retry or a refusal rather than a mailbox resync. A typed cursor-loss
+signal (JMAP `cannotCalculateChanges` or `anchorNotFound`, Graph
+`ResyncRequired` / `InvalidDeltaToken` / `SyncStateNotFound`) sent to a
+request that presented no cursor contradicts the request and maps to
+`Protocol(ContractViolation)`; it is remote input, so it never panics. Local
+cursor failures (a cursor that does not decode, a scope mismatch) always know
+their cursor, and their converters take it as a required argument. IMAP is the
+one producer whose evidence is not a request: a mailbox-state response code
+without a known folder maps to `CapabilityChanged`, an account rediscovery,
+rather than inventing a folder to restart.
 
 For a non-idempotent PartialResponse input, reconciliation always includes
 CheckTarget. DedupeByClientId is added only when the operation table itself

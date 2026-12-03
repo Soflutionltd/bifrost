@@ -1,8 +1,8 @@
-use bifrost_types::{AccountOperation, AccountStream, Change, ChangeCursor, ErrorScope, SyncEvent};
+use bifrost_types::{AccountOperation, AccountStream, Change, ChangeCursor, SyncEvent};
 
 use super::GraphAccount;
 use super::cursor::{CursorError, decode_cursor};
-use super::graph_error::{GraphErrorContext, cursor_error_to_account_error};
+use super::graph_error::{CursorErrorContext, cursor_error_to_account_error};
 use super::inventory::batch;
 
 /// Refresh a calendarView delta link before its fixed horizon gets close.
@@ -34,8 +34,7 @@ pub(crate) fn changes_stream_admitted(
     parsed: Result<super::scope::GraphScope, CursorError>,
 ) -> AccountStream<SyncEvent<Change>> {
     Box::pin(async_stream::stream! {
-        let ctx = GraphErrorContext::graph(AccountOperation::SyncChanges)
-            .with_scope(ErrorScope::Cursor(cursor.scope.clone()));
+        let ctx = CursorErrorContext::new(AccountOperation::SyncChanges, cursor.scope.clone());
         let parsed = match parsed.and_then(|parsed| parsed.kind().map(|_| parsed)) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -505,7 +504,10 @@ mod tests {
         ));
         // Scope-bearing, so the engine disables just this cursor instead of
         // restarting the whole account.
-        assert_eq!(error.scope(), Some(&ErrorScope::Cursor(stale_scope)));
+        assert_eq!(
+            error.scope(),
+            Some(&bifrost_types::ErrorScope::Cursor(stale_scope))
+        );
         assert!(matches!(
             error.recovery(),
             bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::DisableScope(_))

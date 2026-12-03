@@ -9,7 +9,7 @@ use bifrost_types::{
 
 use super::GraphAccount;
 use super::cursor::{GraphCursorPayload, encode_cursor};
-use super::graph_error::{GraphErrorContext, cursor_error_to_account_error};
+use super::graph_error::{CursorErrorContext, GraphErrorContext, cursor_error_to_account_error};
 use super::inventory::{coverage_of, graph_etag, inventory_entry_from_parsed, page_marker};
 use super::scope::GraphScope;
 use super::wire_item::{DeltaState, GraphItem};
@@ -52,13 +52,14 @@ pub(super) fn walk(
             DeltaLane::Inventory { .. } => AccountOperation::SyncInventory,
             DeltaLane::Changes(_) => AccountOperation::SyncChanges,
         };
-        let ctx = GraphErrorContext::graph(operation)
-            .with_scope(ErrorScope::Cursor(scope.clone()));
+        let ctx = GraphErrorContext::delta(operation, scope.clone());
         let owner = parsed.owner().map(|owner| bifrost_types::PrincipalId(owner.to_string()));
         let kind = match parsed.kind() {
             Ok(kind) => kind,
             Err(error) => {
-                yield DeltaEvent::Terminated(cursor_error_to_account_error(error, ctx));
+                yield DeltaEvent::Terminated(cursor_error_to_account_error(
+                    error, CursorErrorContext::new(operation, scope.clone()),
+                ));
                 return;
             }
         };
@@ -222,7 +223,9 @@ pub(super) fn walk(
             let cursor = match encode_cursor(scope.clone(), payload) {
                 Ok(cursor) => cursor,
                 Err(error) => {
-                    yield DeltaEvent::Terminated(cursor_error_to_account_error(error, ctx.clone()));
+                    yield DeltaEvent::Terminated(cursor_error_to_account_error(
+                        error, CursorErrorContext::new(operation, scope.clone()),
+                    ));
                     return;
                 }
             };

@@ -40,6 +40,12 @@ pub(crate) struct GraphErrorContext {
     /// REST funnel tagged the failure (`GraphError::MailboxContext`).
     /// Stamped on the error only when it classifies as a throttle.
     pub(crate) budget: Option<bifrost_types::ThrottleBudget>,
+    /// The failing request is a delta-walk page, which presents (or starts)
+    /// the server position of the context's cursor scope. Only such a
+    /// request can lose that position remotely; a full scan or a local
+    /// cursor failure filed under the same scope cannot. The recovery
+    /// target is derived from `scope`, so the two cannot disagree.
+    delta_request: bool,
 }
 
 impl GraphErrorContext {
@@ -55,6 +61,7 @@ impl GraphErrorContext {
             scope: None,
             idempotency_override: None,
             budget: None,
+            delta_request: false,
         }
     }
 
@@ -70,6 +77,7 @@ impl GraphErrorContext {
             scope: None,
             idempotency_override: None,
             budget: None,
+            delta_request: false,
         }
     }
 
@@ -77,6 +85,23 @@ impl GraphErrorContext {
     pub(crate) fn with_scope(mut self, scope: ErrorScope) -> Self {
         self.scope = Some(scope);
         self
+    }
+
+    /// Context for a Graph delta-walk request on `scope`: the scope is both
+    /// the diagnostic scope and the cursor a remote cursor refusal restarts.
+    #[must_use]
+    pub(crate) fn delta(operation: AccountOperation, scope: CursorScope) -> Self {
+        let mut ctx = Self::graph(operation).with_scope(ErrorScope::Cursor(scope));
+        ctx.delta_request = true;
+        ctx
+    }
+
+    /// The cursor a remote cursor-loss signal on this request restarts.
+    fn cursor_recovery_target(&self) -> Option<CursorScope> {
+        match (&self.scope, self.delta_request) {
+            (Some(ErrorScope::Cursor(scope)), true) => Some(scope.clone()),
+            _ => None,
+        }
     }
 
     /// The mailbox budget the classified request was charged to.
@@ -283,8 +308,10 @@ fn http_error_policy(ctx: &GraphErrorContext) -> bifrost_net::HttpErrorPolicy {
     bifrost_net::HttpErrorPolicy {
         status: bifrost_net::StatusPolicy {
             resource: None,
-            // Unknown 400-coded Graph cursor signals follow delta expiry.
+            // Unknown 400-coded Graph cursor signals follow delta expiry, on
+            // a delta request only.
             overrides: &[(400, bifrost_net::StatusOverride::CursorInvalid)],
+            cursor_recovery_target: ctx.cursor_recovery_target(),
         },
         throttle_scope: throttle_scope_for(),
         throttle_budget: ctx.budget.clone(),
@@ -806,29 +833,22 @@ fn classify(
     }
 }
 
-/// Cursor expiry needs a cursor recovery target. Signals raised outside that
-/// context retain the existing protocol-contract classification and audit path.
+/// Cursor expiry needs a cursor recovery target, which only a delta request
+/// has. The server can send these codes to any request, so one arriving on a
+/// request that presented no delta position is the provider contradicting
+/// the request: a protocol contract violation, never a panic (this is remote
+/// input) and never a restart of a cursor the request did not use.
 fn cursor_invalid_or_protocol(ctx: &GraphErrorContext) -> PrimaryCause {
-    if let Some(ErrorScope::Cursor(scope)) = &ctx.scope {
-        PrimaryCause::State(StateCause::CursorInvalid {
-            scope: scope.clone(),
-        })
+    if let Some(scope) = ctx.cursor_recovery_target() {
+        PrimaryCause::State(StateCause::CursorInvalid { scope })
     } else {
-        // Should be unreachable in correctly-wired call sites. Keep
-        // the producer surface honest: classify as a contract
-        // violation so the engine routes terminal but the audit
-        // captures the missing scope through telemetry.
-        debug_assert!(
-            false,
-            "Graph CursorInvalid signal raised without ErrorScope::Cursor (op={:?})",
-            ctx.operation,
-        );
         PrimaryCause::Protocol {
             kind: ProtocolErrorKind::ContractViolation,
             wire: WireCause::MalformedResponse {
                 protocol: ctx.protocol,
                 detail: Some(DiagnosticText::support_only(
-                    "Graph CursorInvalid signal raised outside cursor scope".to_string(),
+                    "Graph cursor-loss signal on a request that presented no delta cursor"
+                        .to_string(),
                 )),
             },
         }
@@ -844,7 +864,7 @@ fn classify_by_status(
         code,
         ctx.scope.as_ref(),
         retry_hint,
-        http_error_policy(ctx).status,
+        &http_error_policy(ctx).status,
     )
 }
 
@@ -1306,6 +1326,23 @@ pub(crate) fn id_translation_refused(
         .expect("valid account error classification")
 }
 
+/// The operation and cursor a `CursorError` is filed against. The cursor is
+/// required: every cursor failure has one, and the scoped causes it maps to
+/// (`CursorInvalid`, `ScopeRevoked`, a decode `ScopeMismatch`) need it as
+/// their recovery target.
+#[derive(Clone, Debug)]
+pub(crate) struct CursorErrorContext {
+    pub(crate) operation: AccountOperation,
+    pub(crate) scope: CursorScope,
+}
+
+impl CursorErrorContext {
+    #[must_use]
+    pub(crate) fn new(operation: AccountOperation, scope: CursorScope) -> Self {
+        Self { operation, scope }
+    }
+}
+
 /// Translate a `CursorError` into the account-boundary `AccountError`.
 ///
 /// `CursorProtocolMismatch`, `CursorEnvelopeUnknown`, and
@@ -1318,9 +1355,14 @@ pub(crate) fn id_translation_refused(
 #[must_use]
 pub(crate) fn cursor_error_to_account_error(
     error: crate::account::cursor::CursorError,
-    ctx: GraphErrorContext,
+    cursor_ctx: CursorErrorContext,
 ) -> AccountError {
     use crate::account::cursor::CursorError;
+    // A cursor failure always names the cursor it failed on, so the scoped
+    // causes below take it from the typed context rather than unwrapping an
+    // optional diagnostic scope.
+    let CursorErrorContext { operation, scope } = cursor_ctx;
+    let ctx = GraphErrorContext::graph(operation).with_scope(ErrorScope::Cursor(scope.clone()));
     // Scoped state causes own their recovery target. Finish also retains
     // operation, provider and diagnostic scope on the other decode failures.
     // Keep decode reasons distinct even when they share a recovery policy.
@@ -1343,35 +1385,11 @@ pub(crate) fn cursor_error_to_account_error(
         }
         CursorError::Decode(_) => decode_builder(bifrost_types::CursorDecodeFault::Malformed),
         CursorError::ScopeMismatch => {
-            decode_builder(bifrost_types::CursorDecodeFault::ScopeMismatch {
-                scope: ctx
-                    .scope
-                    .as_ref()
-                    .and_then(|s| {
-                        if let ErrorScope::Cursor(scope) = s {
-                            Some(scope.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .expect("cursor error context"),
-            })
+            decode_builder(bifrost_types::CursorDecodeFault::ScopeMismatch { scope })
         }
         CursorError::CalendarWindowExpired | CursorError::InventoryInProgress => base_builder(
             &ctx,
-            PrimaryCause::State(StateCause::CursorInvalid {
-                scope: ctx
-                    .scope
-                    .as_ref()
-                    .and_then(|s| {
-                        if let ErrorScope::Cursor(scope) = s {
-                            Some(scope.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .expect("cursor error context"),
-            }),
+            PrimaryCause::State(StateCause::CursorInvalid { scope }),
         )
         .text(DiagnosticText::support_only(error.to_string())),
         CursorError::Unsupported => base_builder(
@@ -1382,19 +1400,7 @@ pub(crate) fn cursor_error_to_account_error(
         ),
         CursorError::Configuration(msg) => base_builder(
             &ctx,
-            PrimaryCause::State(StateCause::ScopeRevoked {
-                scope: ctx
-                    .scope
-                    .as_ref()
-                    .and_then(|s| {
-                        if let ErrorScope::Cursor(scope) = s {
-                            Some(scope.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .expect("cursor error context"),
-            }),
+            PrimaryCause::State(StateCause::ScopeRevoked { scope }),
         )
         .text(DiagnosticText::support_only(msg)),
         // A cursor this crate built would not serialize: the client's own
@@ -1636,8 +1642,7 @@ mod export_policy_tests {
                 cause.wire(), Some(WireCause::Graph(GraphSignal::Unknown { code })) if code.is_empty()
             )));
         }
-        let ctx = GraphErrorContext::graph(AccountOperation::SyncChanges)
-            .with_scope(ErrorScope::Cursor(CursorScope::Account));
+        let ctx = GraphErrorContext::delta(AccountOperation::SyncChanges, CursorScope::Account);
         for (code, restart) in [("InvalidDeltaToken", true), ("NewProviderCode", false)] {
             let body = serde_json::to_vec(&serde_json::json!({
                 "error": { "code": code, "innerError": { "code": "InnerDetail123" } }

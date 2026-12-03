@@ -2938,8 +2938,11 @@ Autodiscover leg into a terminal provider fault. `AuthLost` is never
 refined - it means a 401 survived a forced refresh, stronger evidence than
 the envelope, and Graph's own 401 arm derives the same recovery class.
 
-HTTP fallback uses `bifrost_net::classify_status` with an explicit
-cursor-context 400 override. The same policy reaches non-envelope transport
+HTTP fallback uses `bifrost_net::classify_status` with an explicit 400
+cursor override whose recovery target is set only on a delta-walk request
+(`GraphErrorContext::delta`). Public-folder scans, webhook preflights and local
+cursor failures carry `ErrorScope::Cursor` for diagnostics only, so their 400
+and 410 keep the status classification. The same policy reaches non-envelope transport
 failures, so 412 consistently refreshes state and 413 is
 `Request(PayloadTooLarge)` regardless of body format. Typed Graph codes still take precedence. The policy carries
 account throttle scope and the optional mailbox budget into net; the response,
@@ -3052,8 +3055,11 @@ scope quarantines via `ScopeRevoked` rather than escalating account-wide.
 
 Mapping highlights:
 
-- `Gone` / 410 / `InvalidDeltaToken` / `SyncStateNotFound` ->
-  `SyncState(CursorInvalid)` -> `Engine(RestartScope(scope))`.
+- `Gone` / 410 / `ResyncRequired` / `InvalidDeltaToken` / `SyncStateNotFound`
+  on a delta request -> `SyncState(CursorInvalid)` ->
+  `Engine(RestartScope(scope))`. The typed codes on any other request
+  contradict it and map to `Protocol(ContractViolation)`; a bare 410 there is
+  a status-bearing server error.
 - `TooManyRequests` / 429 -> `Server(RateLimited)`, `throttle_scope: Account`,
   `retry_hint: After(_)` from `Retry-After` (seconds + HTTP-date parsed as a
   `RetryHint` via `bifrost_net::request::parse_retry_after_hint`), plus the

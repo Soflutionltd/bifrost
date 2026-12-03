@@ -125,7 +125,7 @@ fn a_revoked_cursor_scope_disables_that_scope_rather_than_the_account() {
     };
     let error = cursor_error_to_account_error(
         crate::account::cursor::CursorError::Configuration("mailbox gone".to_string()),
-        graph_ctx(AccountOperation::SyncInventory).with_scope(ErrorScope::Cursor(scope.clone())),
+        CursorErrorContext::new(AccountOperation::SyncInventory, scope.clone()),
     );
     assert!(matches!(
         error.kind(),
@@ -150,7 +150,7 @@ fn a_cursor_schema_rejection_names_its_cursor() {
     };
     let error = cursor_error_to_account_error(
         crate::account::cursor::CursorError::SchemaIncompatible,
-        graph_ctx(AccountOperation::SyncChanges).with_scope(ErrorScope::Cursor(scope.clone())),
+        CursorErrorContext::new(AccountOperation::SyncChanges, scope.clone()),
     );
     assert!(matches!(
         error.kind(),
@@ -186,7 +186,7 @@ fn a_graph_internal_error_is_internal_not_a_network_retry() {
 fn a_cursor_encode_failure_is_internal_not_a_provider_fault() {
     let error = cursor_error_to_account_error(
         crate::account::cursor::CursorError::Encode("serializer refused".to_string()),
-        graph_ctx(AccountOperation::SyncChanges),
+        CursorErrorContext::new(AccountOperation::SyncChanges, CursorScope::Account),
     );
     assert_eq!(
         error.kind(),
@@ -442,11 +442,10 @@ fn mailbox_store_unavailable_is_transient() {
 
 #[test]
 fn resync_required_maps_to_cursor_invalid_with_engine_restart() {
-    let cursor_scope = ErrorScope::Cursor(CursorScope::Account);
     let err = classify(
         StatusCode::BAD_REQUEST,
         r#"{"error":{"code":"ResyncRequired"}}"#,
-        graph_ctx(AccountOperation::SyncChanges).with_scope(cursor_scope.clone()),
+        GraphErrorContext::delta(AccountOperation::SyncChanges, CursorScope::Account),
         &[],
     );
     assert!(matches!(
@@ -464,8 +463,7 @@ fn invalid_delta_token_maps_to_cursor_invalid() {
     let err = classify(
         StatusCode::BAD_REQUEST,
         r#"{"error":{"code":"InvalidDeltaToken"}}"#,
-        graph_ctx(AccountOperation::SyncChanges)
-            .with_scope(ErrorScope::Cursor(CursorScope::Account)),
+        GraphErrorContext::delta(AccountOperation::SyncChanges, CursorScope::Account),
         &[],
     );
     assert!(matches!(
@@ -480,8 +478,7 @@ fn sync_state_not_found_maps_to_cursor_invalid() {
         let err = classify(
             StatusCode::BAD_REQUEST,
             &format!(r#"{{"error":{{"code":"{code}"}}}}"#),
-            graph_ctx(AccountOperation::SyncChanges)
-                .with_scope(ErrorScope::Cursor(CursorScope::Account)),
+            GraphErrorContext::delta(AccountOperation::SyncChanges, CursorScope::Account),
             &[],
         );
         assert!(
@@ -505,8 +502,7 @@ fn novel_400_code_on_cursor_scope_restarts_not_terminal() {
     let err = classify(
         StatusCode::BAD_REQUEST,
         r#"{"error":{"code":"SomeFutureDeltaTokenSignal"}}"#,
-        graph_ctx(AccountOperation::SyncChanges)
-            .with_scope(ErrorScope::Cursor(CursorScope::Account)),
+        GraphErrorContext::delta(AccountOperation::SyncChanges, CursorScope::Account),
         &[],
     );
     assert!(
@@ -641,8 +637,7 @@ fn http_410_on_delta_maps_to_cursor_invalid() {
     let err = classify(
         StatusCode::GONE,
         "",
-        graph_ctx(AccountOperation::SyncChanges)
-            .with_scope(ErrorScope::Cursor(CursorScope::Account)),
+        GraphErrorContext::delta(AccountOperation::SyncChanges, CursorScope::Account),
         &[],
     );
     assert!(matches!(
@@ -667,6 +662,46 @@ fn http_410_outside_delta_maps_to_provider_server_error() {
         AccountErrorKind::Server(ServerErrorKind::Error { status: Some(410) }) => {}
         other => panic!("expected Server(Error 410), got {other:?}"),
     }
+}
+
+/// A cursor scope filed for diagnostics (a public-folder full scan, a local
+/// cursor failure) does not make a request a delta request: its 400 and 410
+/// must not restart the scope, and a typed cursor-loss code sent to it is the
+/// provider contradicting the request, not a panic.
+#[test]
+fn cursor_loss_on_a_non_delta_cursor_scoped_request_does_not_restart() {
+    let scoped = || {
+        graph_ctx(AccountOperation::SyncChanges)
+            .with_scope(ErrorScope::Cursor(CursorScope::Account))
+    };
+    for (status, json) in [
+        (StatusCode::GONE, ""),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"SomeFutureSignal"}}"#,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"ResyncRequired"}}"#,
+        ),
+    ] {
+        let err = classify(status, json, scoped(), &[]);
+        assert!(
+            !matches!(err.kind(), AccountErrorKind::SyncState(_)),
+            "{status} {json}: got {:?}",
+            err.kind()
+        );
+    }
+    let err = classify(
+        StatusCode::BAD_REQUEST,
+        r#"{"error":{"code":"InvalidDeltaToken"}}"#,
+        scoped(),
+        &[],
+    );
+    assert!(matches!(
+        err.kind(),
+        AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation)
+    ));
 }
 
 #[test]
@@ -784,8 +819,7 @@ fn a_transport_status_carrying_a_graph_envelope_classifies_on_its_signal() {
             body: body(r#"{"error":{"code":"InvalidDeltaToken","message":"expired"}}"#),
             headers: HeaderMap::new(),
         }),
-        graph_ctx(AccountOperation::SyncChanges)
-            .with_scope(ErrorScope::Cursor(CursorScope::Account)),
+        GraphErrorContext::delta(AccountOperation::SyncChanges, CursorScope::Account),
     );
     assert!(
         matches!(

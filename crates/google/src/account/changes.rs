@@ -100,7 +100,7 @@ fn stream_from_state(state: ChangeState) -> AccountStream<SyncEvent<Change>> {
                         state.phase = ChangePhase::Ended;
                         let account_error = account_error::into_account_error(
                             error,
-                            account_error::GmailErrorContext::changes(),
+                            account_error::GmailErrorContext::changes_prelude(),
                         );
                         return Some((SyncEvent::Terminated(account_error), state));
                     }
@@ -125,10 +125,12 @@ fn stream_from_state(state: ChangeState) -> AccountStream<SyncEvent<Change>> {
                 match verified {
                     Ok(()) => crate::types::HistoryId(decoded.history_id),
                     Err(error) => {
+                        // The profile probe presents no history id: its
+                        // failure is not evidence of history loss.
                         state.phase = ChangePhase::Ended;
                         let account_error = account_error::into_account_error(
                             error,
-                            account_error::GmailErrorContext::changes(),
+                            account_error::GmailErrorContext::changes_prelude(),
                         );
                         return Some((SyncEvent::Terminated(account_error), state));
                     }

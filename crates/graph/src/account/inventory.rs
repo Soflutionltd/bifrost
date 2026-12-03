@@ -13,7 +13,7 @@ use super::GraphAccount;
 use super::cursor::{GraphCursorPayload, GraphPageMarker};
 #[cfg(test)]
 use super::cursor::{encode_cursor, kind_for_scope};
-use super::graph_error::{GraphErrorContext, cursor_error_to_account_error};
+use super::graph_error::{CursorErrorContext, GraphErrorContext, cursor_error_to_account_error};
 #[cfg(test)]
 use bifrost_types::{FolderId, MembershipScope, ObjectType};
 
@@ -71,8 +71,7 @@ pub(crate) fn resume_inventory_stream(
     let (payload, parsed) = resumable_inventory(&cursor)?;
     if cursor.advanced_through.is_none() {
         return Some(Box::pin(async_stream::stream! {
-            let ctx = GraphErrorContext::graph(AccountOperation::SyncInventory)
-                .with_scope(ErrorScope::Cursor(cursor.scope));
+            let ctx = CursorErrorContext::new(AccountOperation::SyncInventory, cursor.scope);
             yield bifrost_types::InventoryEvent::Terminated(cursor_error_to_account_error(
                 super::cursor::CursorError::InventoryInProgress, ctx,
             ));
@@ -93,8 +92,7 @@ fn inventory_stream_from(
     resume: Option<GraphCursorPayload>,
 ) -> AccountStream<bifrost_types::InventoryEvent> {
     Box::pin(async_stream::stream! {
-        let sync_ctx = GraphErrorContext::graph(AccountOperation::SyncInventory)
-            .with_scope(ErrorScope::Cursor(scope.clone()));
+        let sync_ctx = CursorErrorContext::new(AccountOperation::SyncInventory, scope.clone());
         let parsed = match parsed.and_then(|parsed| parsed.kind().map(|_| parsed)) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -136,7 +134,11 @@ fn inventory_stream_from(
                 Ok((path, window_end)) => match client.api_url(&path) {
                     Ok(url) => Ok((url, window_end)),
                     Err(error) => {
-                        yield bifrost_types::InventoryEvent::Terminated(super::graph_error::into_account_error(error, sync_ctx));
+                        yield bifrost_types::InventoryEvent::Terminated(super::graph_error::into_account_error(
+                            error,
+                            GraphErrorContext::graph(AccountOperation::SyncInventory)
+                                .with_scope(ErrorScope::Cursor(scope.clone())),
+                        ));
                         return;
                     }
                 },
