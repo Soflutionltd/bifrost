@@ -7,6 +7,31 @@ debug = true
 # because a nextest CI lane cannot run them; bifrost has no such lane, so
 # leaving them off means the examples in ~24 source files are never compiled.
 doctests = true
+# Every sweep below runs through this profile so the plain libtest lanes run
+# tests concurrently inside each binary (`brokkr man test-lanes test_threads`).
+# Without it brokkr passes `--test-threads=1` and the whole suite runs one test
+# at a time. Plain lanes were chosen over `parallel` lanes because they keep
+# doctests inline under `doctests = true` (honouring each manifest's `doctest`
+# flag) and keep `brokkr check -p` and forwarded test selectors working;
+# a `doc_only` carrier or a complete profile gives up one of those.
+# `brokkr test` stays serial whatever this says.
+default_profile = "edit"
+
+# The sweep list must name every `[[check]]` entry: an entry missing here is
+# silently not run. scripts/check_profile_sweeps.py enforces that.
+[test.profiles.edit]
+description = "Every sweep, tests concurrent within each binary"
+sweeps = [
+    "workspace",
+    "smtp-dkim",
+    "jmap-calendars-off",
+    "jmap-contacts-off",
+    "no-default",
+    "jmap-sync",
+    "sync-pim-off-and-smtp-tokio",
+    "install-shape",
+]
+test_threads = 0
 
 # Declaring any [[check]] entry replaces brokkr's implicit single `--all-features`
 # sweep, so the entries below have to reconstruct that coverage between them. bifrost is a *virtual* workspace (no root package), so `features` is only
@@ -58,32 +83,19 @@ no_default_features = true
 features = ["websockets", "mail", "calendars", "blob", "quota", "sync"]
 feature_unification = "selected"
 
-# bifrost-jmap with NO features, resolved as `cargo install` would - per package,
-# so no sibling member can donate a feature back. Every default feature of this
-# crate is optional, and a consumer turning them off must still get a crate that
-# builds; before this sweep existed it never had.
+# bifrost-jmap and bifrost-smtp each with NO features, resolved as `cargo
+# install` would - one resolution per package, so no sibling member can donate
+# a feature back. Every default feature of jmap is optional, and a consumer
+# turning them off must still get a crate that builds; before this shape was
+# checked it never had. smtp's default `account-error` gates a large part of
+# the crate, and code exists that only compiles with it off. One entry instead
+# of two because brokkr runs entries strictly one after another, each paying
+# its own floor, while package mode already gives each package its own
+# resolution.
 [[check]]
-name = "jmap-no-default"
-packages = ["bifrost-jmap"]
+name = "no-default"
+packages = ["bifrost-jmap", "bifrost-smtp"]
 no_default_features = true
-feature_unification = "package"
-
-# bifrost-smtp with NO features, resolved per package. `account-error` is a
-# default feature gating a large part of the crate, and code exists that only
-# compiles with it off; no other sweep builds that shape.
-[[check]]
-name = "smtp-no-default"
-packages = ["bifrost-smtp"]
-no_default_features = true
-feature_unification = "package"
-
-# bifrost-smtp with no default features plus `tokio`: the async transport
-# without the account-error layer.
-[[check]]
-name = "smtp-no-default-tokio"
-packages = ["bifrost-smtp"]
-no_default_features = true
-features = ["tokio"]
 feature_unification = "package"
 
 # bifrost-jmap with its `sync` feature, resolved per package. The workspace sweep
@@ -98,15 +110,20 @@ packages = ["bifrost-jmap"]
 features = ["sync"]
 feature_unification = "package"
 
-# `sync` with neither `contacts` nor `calendars`: the Account impl built for a
-# mail-only consumer. `sync` does not enable the PIM features, so this shape is
-# reachable by any dependent that turns default features off; it did not
-# compile until this sweep existed.
+# Two no-default shapes folded into one package-mode entry, for the same reason
+# as `no-default`. bifrost-jmap with `sync` and neither `contacts` nor
+# `calendars`: the Account impl built for a mail-only consumer. `sync` does not
+# enable the PIM features, so this shape is reachable by any dependent that
+# turns default features off; it did not compile until it was checked.
+# bifrost-smtp with `tokio` alone: the async transport without the
+# account-error layer. The tokens are package-qualified so each routes to its
+# own package only (`brokkr man check feature-projection`); bare `sync` and
+# `tokio` would also reach jmap's implicit `tokio` feature.
 [[check]]
-name = "jmap-sync-pim-off"
-packages = ["bifrost-jmap"]
+name = "sync-pim-off-and-smtp-tokio"
+packages = ["bifrost-jmap", "bifrost-smtp"]
 no_default_features = true
-features = ["sync"]
+features = ["bifrost-jmap/sync", "bifrost-smtp/tokio"]
 feature_unification = "package"
 
 # Every published crate at its DEFAULT features, resolved per package the way
@@ -135,3 +152,12 @@ packages = [
     "bifrost-sync",
 ]
 feature_unification = "package"
+
+# The default profile's `sweeps` list is what `brokkr check` runs, so an entry
+# missing from it is silently skipped. Read-only, so it runs in the background
+# stage rather than in series ahead of clippy.
+[[script_check]]
+name = "profile-sweeps"
+command = "python3 scripts/check_profile_sweeps.py"
+expect = "profile sweeps ok"
+stage = "background"

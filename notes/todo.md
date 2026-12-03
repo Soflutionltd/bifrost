@@ -310,6 +310,24 @@ face.
   possibly-landed write still needs observation. Decide whether an
   engine-blocked campaign returns partial counters when a pause prevents
   observation.
+- **A retained `BackfillCheckpointWriter` makes every detach wait out its
+  writer budget.** The helper from `SyncEngine::backfill_checkpoint_writer`
+  owns a sender on the account's ack-writer request channel. The detach writer
+  phase (`crates/sync/src/engine/mod.rs`, `await_ack_writer_until` in
+  `crates/sync/src/engine/teardown.rs`) waits for that channel to close, so a
+  consumer still holding a helper costs every detach and `remove_account` a
+  full `detach_timeout` (5s by default) against an idle, healthy store, and
+  the writer is then aborted, forfeiting accepted but unpersisted checkpoints
+  (redelivery on the next attach, not loss). `teardown.rs` documents this as
+  accepted and bounded. The case against: an enterprise user removing an
+  account expects it gone at once, and nothing about a helper the consumer
+  forgot to drop should cost five seconds and a redelivery. A fix would give
+  the writer an explicit shutdown boundary at detach - settle the detach-owned
+  discards, stop admitting writes, drain accepted work, exit - so retained
+  helpers answer an error afterwards instead of pinning the channel. Found by
+  the 2026-12-03 check wall-time audit, where three `reattach_tests` waited
+  this budget because the tests held a `WriterHandle` across detach; those
+  tests now drop it, so nothing in the suite reproduces the consumer case.
 
 ### New capability
 
@@ -361,6 +379,15 @@ face.
   needs its own ruling. Surfaced by the link 4 mixed-move spar.
 
 ## 5. Low priority
+
+- **A scheduler admission test asserts "not started" after a real 50ms wait.**
+  `crates/sync/tests/scheduler_admission.rs` sleeps on the real clock, then
+  asserts the fusion task has not been admitted. That also passes when the
+  task has not been polled yet, so the assertion can hold for the wrong
+  reason, and since `brokkr check` runs tests concurrently inside each binary
+  a loaded run makes that more likely. Move it to a paused clock, or to an
+  observable admission point, as `reference/brokkr-check.md` asks of tests
+  that need tasks to meet in a window.
 
 - **Cursorless supervisor recovery can exhaust delivery retries before a reader joins.**
   In `crates/sync/src/engine/establish.rs` an inventory walk with no numbered

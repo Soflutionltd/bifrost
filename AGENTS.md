@@ -70,8 +70,12 @@ restatement, including this one.
 
 ### Sweeps
 
-`brokkr.toml` declares these `[[check]]` sweeps, and every `brokkr check` and
-`brokkr test` runs all of them:
+`brokkr.toml` declares these `[[check]]` sweeps. `[test] default_profile =
+"edit"` lists every one of them, and that profile is what `brokkr check` and
+`brokkr test` run; a `[[script_check]]` fails the check if an entry is missing
+from it. The profile also runs tests concurrently inside each test binary
+(`test_threads = 0`); `brokkr test` stays serial. Why the check is shaped this
+way, and what keeps it fast, is `reference/brokkr-check.md`.
 
 - `workspace` - every member, default features. Cargo unification across the
   workspace selection donates the non-default features in-workspace consumers
@@ -86,21 +90,18 @@ restatement, including this one.
   disabled calendar doors.
 - `jmap-contacts-off` - the mirror image: default features minus `contacts`,
   plus `sync`, `selected` unification.
-- `jmap-sync-pim-off` - `bifrost-jmap` with `sync` alone (neither PIM
-  feature), `package` unification: the mail-only Account build, which did not
-  compile before the sweep existed.
-- `jmap-no-default` - `bifrost-jmap` with no features at all, pinned to
-  `feature_unification = "package"`: resolved per package, the way
-  `cargo install` resolves, so no sibling member can donate a feature back.
-  Every default feature of this crate is optional, so the zero-feature build is
-  a promise to consumers.
-- `smtp-no-default` - `bifrost-smtp` with no features at all, pinned to
-  `feature_unification = "package"`. `account-error` is a default feature that
-  gates a large part of the crate, and the code that only compiles with it off
-  is typechecked nowhere else.
-- `smtp-no-default-tokio` - `bifrost-smtp` with no default features plus
-  `tokio`, pinned to `feature_unification = "package"`: the async transport
-  without the account-error layer.
+- `no-default` - `bifrost-jmap` and `bifrost-smtp` each with no features at
+  all, pinned to `feature_unification = "package"`: one resolution per package,
+  the way `cargo install` resolves, so no sibling member can donate a feature
+  back. Every default feature of jmap is optional, so its zero-feature build is
+  a promise to consumers; smtp's default `account-error` gates a large part of
+  the crate, and the code that only compiles with it off is typechecked nowhere
+  else.
+- `sync-pim-off-and-smtp-tokio` - two package-mode resolutions in one entry:
+  `bifrost-jmap` with `sync` alone (neither PIM feature), the mail-only Account
+  build, which did not compile before it was checked; and `bifrost-smtp` with
+  `tokio` alone, the async transport without the account-error layer. The
+  feature tokens are package-qualified so each reaches only its own package.
 - `jmap-sync` - `bifrost-jmap` with its non-default `sync` feature, pinned to
   `feature_unification = "package"`. A focused `brokkr test -p bifrost-jmap`
   otherwise never compiles `crates/jmap/src/sync/`, since only bifrost-sync
@@ -213,6 +214,7 @@ Per-crate architecture and conventions. Single source of truth for current code 
 - `reference/mime.md` - bifrost-mime: placement above bifrost-types, address-list parsing, header decoding bounds, Message-ID extraction, the submission-envelope resolver, the renderer and its current header-writer limits.
 - `reference/net.md` - bifrost-net shared HTTP transport: retry, rate-limiting, observability.
 - `reference/sasl.md` - bifrost-sasl published shared SASL crate: `Secret`, `SaslError`, `ScramHash`, the pure SCRAM/CRAM functions, and the error-mapping contract with the protocol crates.
+- `reference/brokkr-check.md` - where `brokkr check`'s wall time goes, why the test profile and sweeps are shaped as they are, and the rules that keep the check fast.
 - `reference/sync.md` - bifrost-sync engine: scheduler, multiplexer, partitioned backfill, push reconciler, mutation pipeline, checkpoint envelope versioning, scope lifecycle.
 
 ## Document folders

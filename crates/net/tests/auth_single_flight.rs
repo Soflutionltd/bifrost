@@ -71,8 +71,14 @@ impl TokenSource for CountingSource {
     }
 }
 
+// Both tests run on a paused clock. The source's delay holds the refresh open,
+// and paused time advances only once every task is parked, so all eight
+// callers have reached the refresher before the refresh can finish. On a real
+// clock the window was 50ms of wall time, and a task the scheduler polled late
+// under a loaded test run started a second refresh and failed the test.
+
 /// T1: eight concurrent `token()` calls collapse to one `refresh()`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn single_flight_collapses_concurrent_refreshes() {
     let source = CountingSource::new(Duration::from_millis(50), false);
     let refresher = Arc::new(OAuthRefresher::new(
@@ -96,7 +102,7 @@ async fn single_flight_collapses_concurrent_refreshes() {
 }
 
 /// T2: on failure, every waiter receives the SAME shared `Arc<Error>`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn single_flight_failure_shares_one_arc_across_waiters() {
     let source = CountingSource::new(Duration::from_millis(50), true);
     let refresher = Arc::new(OAuthRefresher::new(source as Arc<dyn TokenSource>));

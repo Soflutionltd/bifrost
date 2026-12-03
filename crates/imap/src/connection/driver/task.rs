@@ -261,8 +261,18 @@ mod tests {
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         driver.retain_until_exit(Box::new(ExitFlag(Arc::clone(&flag))));
         assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+        // Close both ends so the driver ends on its own. Awaiting the join and
+        // requiring `Ok` proves a normal exit: an abort would be a cancelled
+        // join. The bound sits well inside the LOGOUT drain budget, so a
+        // driver still waiting on a live command channel or running its drain
+        // to the timeout fails here instead of passing seconds late.
         drop(peer);
-        driver.finish_or_abort(LOGOUT_DRAIN_TIMEOUT).await;
+        drop(conn);
+        let join = driver.handle.lock().await.take().expect("join handle");
+        tokio::time::timeout(LOGOUT_DRAIN_TIMEOUT / 2, join)
+            .await
+            .expect("driver did not exit on its own")
+            .expect("driver exited normally");
         assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
         assert!(driver.has_exited());
     }

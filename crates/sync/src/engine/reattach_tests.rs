@@ -42,7 +42,27 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(factory: Arc<dyn AccountFactory>) -> Self {
-        let engine = SyncEngine::builder().build().expect("engine");
+        Self::with_config(factory, crate::EngineConfig::default()).await
+    }
+    /// A fixture whose detach phases each get an hour. A test that expects
+    /// detach to finish on its own uses this with [`Self::detach_promptly`]:
+    /// a teardown phase that waits out its budget then fails the test at once
+    /// instead of passing five seconds late.
+    async fn with_long_detach(factory: Arc<dyn AccountFactory>) -> Self {
+        Self::with_config(
+            factory,
+            crate::EngineConfig {
+                detach_timeout: Duration::from_secs(3600),
+                ..crate::EngineConfig::default()
+            },
+        )
+        .await
+    }
+    async fn with_config(factory: Arc<dyn AccountFactory>, config: crate::EngineConfig) -> Self {
+        let engine = SyncEngine::builder()
+            .config(config)
+            .build()
+            .expect("engine");
         let id = AccountId("repair".into());
         engine.attach(id.clone(), factory).await.expect("attach");
         let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
@@ -53,6 +73,16 @@ impl Fixture {
     }
     fn ctx<'a>(&'a self, writer: &'a WriterHandle) -> RecoveryContext<'a> {
         self.slot.recovery(writer)
+    }
+    /// Detach, failing if any teardown phase has to wait out its budget. The
+    /// caller must have dropped every `WriterHandle` it took: a live handle
+    /// keeps the ack writer's request channel open, so the writer phase cannot
+    /// finish until its budget aborts it.
+    async fn detach_promptly(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.engine.detach(&self.id))
+            .await
+            .expect("detach waited out a teardown budget")
+            .expect("detach");
     }
     fn hold(&self, seconds: u64) {
         self.slot.throttles.record(
@@ -1651,7 +1681,7 @@ async fn detach_closes_control_streams_with_a_retained_slot_and_control_clone() 
 
 #[tokio::test]
 async fn a_created_scope_classifies_a_preexisting_row_before_deleting_it() {
-    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::new(
+    let fixture = Fixture::with_long_detach(Arc::new(common::StubFactory::queue(vec![Arc::new(
         account(),
     )])))
     .await;
@@ -1690,12 +1720,13 @@ async fn a_created_scope_classifies_a_preexisting_row_before_deleting_it() {
     );
     assert!(ctx.cursors.snapshot(&SCOPE).is_some());
     drop(lock);
-    fixture.engine.detach(&fixture.id).await.expect("detach");
+    drop(writer);
+    fixture.detach_promptly().await;
 }
 
 #[tokio::test]
 async fn queued_schema_directives_share_one_account_reset() {
-    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::new(
+    let fixture = Fixture::with_long_detach(Arc::new(common::StubFactory::queue(vec![Arc::new(
         account(),
     )])))
     .await;
@@ -1727,14 +1758,15 @@ async fn queued_schema_directives_share_one_account_reset() {
             .expect("read")
             .is_some()
     );
-    fixture.engine.detach(&fixture.id).await.expect("detach");
+    drop(writer);
+    fixture.detach_promptly().await;
 }
 
 #[tokio::test]
 // The reset does not settle the old request; its pre-reset stamp is what makes
 // the detach drain's delivery of it a no-op against the new walk's rows.
 async fn account_reset_makes_old_discard_requests_harmless_at_detach() {
-    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::new(
+    let fixture = Fixture::with_long_detach(Arc::new(common::StubFactory::queue(vec![Arc::new(
         account(),
     )])))
     .await;
@@ -1760,7 +1792,8 @@ async fn account_reset_makes_old_discard_requests_harmless_at_detach() {
         .await
         .expect("new walk");
     drop(lock);
-    fixture.engine.detach(&fixture.id).await.expect("detach");
+    drop(writer);
+    fixture.detach_promptly().await;
     assert_eq!(
         fixture
             .engine

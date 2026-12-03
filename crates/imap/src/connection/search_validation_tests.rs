@@ -308,8 +308,21 @@ async fn queued_search_uses_capabilities_received_by_preceding_command() {
             &format!("* CAPABILITY IMAP4rev1\r\n{noop_tag} OK done\r\n"),
         )
         .await;
-        // Read until the client hangs up; any SEARCH means the stale command
-        // reached the wire.
+        // The refused SEARCH must never reach the wire: the next command is
+        // the LOGOUT the client sends when the handle drops. Answer it so the
+        // driver's drain ends on the reply rather than its timeout, then read
+        // until the client hangs up; any SEARCH means the stale command was
+        // written.
+        let logout = read_line(&mut server).await;
+        assert!(
+            logout.ends_with("LOGOUT\r\n"),
+            "expected LOGOUT, got {logout:?}"
+        );
+        respond(
+            &mut server,
+            &format!("* BYE logging out\r\n{} OK done\r\n", tag_of(&logout)),
+        )
+        .await;
         let mut rest = Vec::new();
         tokio::io::AsyncReadExt::read_to_end(&mut server, &mut rest)
             .await
@@ -333,7 +346,15 @@ async fn queued_search_uses_capabilities_received_by_preceding_command() {
         ),
         "{search:?}"
     );
+    // The driver must end on the LOGOUT reply, well inside the drain budget:
+    // a drain that runs to its timeout would pass this test seconds late.
+    let driver = conn.driver_task();
     drop(conn);
+    let join = driver.handle.lock().await.take().expect("join handle");
+    tokio::time::timeout(crate::connection::LOGOUT_DRAIN_TIMEOUT / 2, join)
+        .await
+        .expect("LOGOUT drain ran to its timeout")
+        .expect("driver exited normally");
     script.await.unwrap();
 }
 
