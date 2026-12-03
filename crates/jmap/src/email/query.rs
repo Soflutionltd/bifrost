@@ -110,7 +110,19 @@ pub(crate) enum Filter {
         #[serde(rename = "inThread")]
         value: ThreadId,
     },
+    /// Cyrus (Fastmail) extension: matches the search-indexed MIME names of
+    /// a message's parts (`Content-Disposition` filename and `Content-Type`
+    /// name parameters, RFC 2231 decoded) by index term, not substring.
+    /// Legal only with [`CYRUS_MAIL_CAPABILITY`] in `using`, which
+    /// `condition_capability` declares.
+    AttachmentName {
+        #[serde(rename = "attachmentName")]
+        value: String,
+    },
 }
+
+/// The Cyrus mail extension capability that unlocks `attachmentName`.
+pub(crate) const CYRUS_MAIL_CAPABILITY: &str = "https://cyrusimap.org/ns/jmap/mail";
 
 #[derive(Serialize, Debug, Clone)]
 #[serde(tag = "property")]
@@ -267,6 +279,12 @@ impl Filter {
         Filter::SentAfter { value }
     }
 
+    pub(crate) fn attachment_name(value: impl Into<String>) -> Self {
+        Filter::AttachmentName {
+            value: value.into(),
+        }
+    }
+
     pub(crate) fn in_thread(value: impl Into<ThreadId>) -> Self {
         Filter::InThread {
             value: value.into(),
@@ -322,6 +340,13 @@ impl QueryObject for Email {
     type Filter = Filter;
 
     type Sort = Comparator;
+
+    fn condition_capability(condition: &Filter) -> Option<&'static str> {
+        match condition {
+            Filter::AttachmentName { .. } => Some(CYRUS_MAIL_CAPABILITY),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

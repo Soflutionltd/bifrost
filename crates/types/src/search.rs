@@ -90,9 +90,12 @@ pub enum AttachmentFilter {
     /// provider's attachment-name search: Gmail `filename:`, Graph KQL
     /// `attachment:` (word matching, so a fragment inside a longer word can
     /// miss), and on IMAP a case-insensitive substring of the decoded
-    /// filename. JMAP has no attachment-name condition (RFC 8621 `text`
-    /// searches other fields), so it refuses this form as `Unsupported`;
-    /// the old JMAP behaviour of a full-text match among attachment-bearing
+    /// filename. On JMAP it is the server's `attachmentName` extension
+    /// where the session advertises it (Cyrus, so Fastmail: an index-term
+    /// match over the MIME names of every part, inline ones included);
+    /// RFC 8621 itself has no attachment-name condition (`text` searches
+    /// other fields), so any other JMAP server refuses this form as
+    /// `Unsupported`. The old JMAP behaviour of a full-text match among attachment-bearing
     /// messages is `And(Attachment(Any), ProviderQuery(text))`. An empty or
     /// whitespace-only name is `Request(Malformed)`.
     Name(String),

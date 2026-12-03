@@ -283,7 +283,13 @@ pub(super) async fn search_email_ids(
 ) -> Result<Page<EmailId>, AccountError> {
     let cursor = decode_position(request.page_cursor.as_deref(), owner, op)?;
     let limit = request.limit.unwrap_or(50).max(1);
-    let query_request = build_search_query(request, collapse_threads, cursor.position, limit)?;
+    // Read once from the session this account's next request will see. A
+    // refresh between here and the send can only turn into an error, never a
+    // different result set: a withdrawn capability is `unknownCapability`
+    // from the server, a newly advertised one is refused once.
+    let dialect = SearchDialect::of(mail.client().session_state().session());
+    let query_request =
+        build_search_query(request, collapse_threads, cursor.position, limit, dialect)?;
     let response = mail.call(query_request).await.map_err(to_acct_err(op))?;
 
     // The result set must not have moved between the page that minted the
@@ -462,6 +468,7 @@ pub(super) fn build_search_query(
     collapse_threads: bool,
     position: u64,
     limit: u32,
+    dialect: SearchDialect,
 ) -> Result<crate::email::EmailQuery, AccountError> {
     let mut query_request = crate::email::EmailQuery::new()
         .collapse_threads(collapse_threads)
@@ -472,7 +479,7 @@ pub(super) fn build_search_query(
         )
         .limit(usize::try_from(limit).unwrap_or(usize::MAX))
         .calculate_total(true);
-    if let Some(filter) = build_search_filter(request.filter, request.provider_query)? {
+    if let Some(filter) = build_search_filter(request.filter, request.provider_query, dialect)? {
         query_request = query_request.filter(filter);
     }
     Ok(query_request)
@@ -495,13 +502,30 @@ pub(super) fn decode_position(
     })
 }
 
+/// The server's non-standard search conditions, read from the session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct SearchDialect {
+    /// The session advertises the Cyrus mail extension, whose
+    /// `attachmentName` condition answers `AttachmentFilter::Name`.
+    pub(super) attachment_name: bool,
+}
+
+impl SearchDialect {
+    pub(super) fn of(session: &crate::core::session::Session) -> Self {
+        Self {
+            attachment_name: session.has_capability(crate::email::query::CYRUS_MAIL_CAPABILITY),
+        }
+    }
+}
+
 fn build_search_filter(
     filter: Option<SearchFilter>,
     provider_query: Option<String>,
+    dialect: SearchDialect,
 ) -> Result<Option<query::Filter<crate::email::query::Filter>>, AccountError> {
     let mut filters = Vec::new();
     if let Some(filter) = filter {
-        filters.push(search_filter_to_jmap(filter)?);
+        filters.push(search_filter_to_jmap(filter, dialect)?);
     }
     if let Some(provider_query) = provider_query
         && !provider_query.is_empty()
@@ -517,6 +541,7 @@ fn build_search_filter(
 
 fn search_filter_to_jmap(
     filter: SearchFilter,
+    dialect: SearchDialect,
 ) -> Result<query::Filter<crate::email::query::Filter>, AccountError> {
     Ok(match filter {
         SearchFilter::From(value) => crate::email::query::Filter::from(value).into(),
@@ -530,26 +555,42 @@ fn search_filter_to_jmap(
         SearchFilter::Attachment(AttachmentFilter::Any) => {
             crate::email::query::Filter::has_attachment(true).into()
         }
-        // RFC 8621 has no attachment-name or attachment-type condition, and
-        // `text` searches headers and body text rather than names, so
-        // sending `hasAttachment AND text(name)` would answer a different
-        // question (it once did: an Outlook user asking for attachments named
-        // "invoice" got every attachment-bearing message mentioning the
-        // word). Refused instead; that full-text search stays available as
-        // `And(Attachment(Any), ProviderQuery(text))`. A blank name is
-        // malformed on every provider, so it is reported as such here too.
+        // A blank name is malformed on every provider, so it is reported as
+        // such before any capability question.
         SearchFilter::Attachment(AttachmentFilter::Name(name)) if name.trim().is_empty() => {
             return Err(crate::sync::error::search_malformed(
                 AccountOperation::Search,
                 "attachment name search needs a name",
             ));
         }
+        // An Outlook user on a Cyrus (Fastmail) account searches attachment
+        // names through the server's own `attachmentName` index, sent only
+        // when the session advertises the extension; the condition declares
+        // its capability so `using` carries it. It is the bare leaf, not
+        // `hasAttachment AND attachmentName`: the extra predicate would drop
+        // valid hits and change what `Not` means. Unconditional sending is
+        // not an option: a server that ignores an unknown condition rather
+        // than answering `unsupportedFilter` would return a superset.
+        SearchFilter::Attachment(AttachmentFilter::Name(name)) if dialect.attachment_name => {
+            crate::email::query::Filter::attachment_name(name).into()
+        }
+        // RFC 8621 has no attachment-name or attachment-type condition, and
+        // `text` searches headers and body text rather than names, so
+        // sending `hasAttachment AND text(name)` would answer a different
+        // question (it once did: an Outlook user asking for attachments named
+        // "invoice" got every attachment-bearing message mentioning the
+        // word). Refused instead; that full-text search stays available as
+        // `And(Attachment(Any), ProviderQuery(text))`. Client verification
+        // against `bodyStructure` would serve RFC-only servers, but the
+        // search cursor is a bare server position, so local filtering needs
+        // its own paging contract and is not built.
         SearchFilter::Attachment(_) => {
             return Err(crate::sync::error::unsupported_error(
                 AccountOperation::Search,
                 None,
                 bifrost_types::UnsupportedReason::RequestShape,
-                "JMAP has no attachment-name or attachment-type search condition",
+                "this JMAP server has no attachment-name search extension, and JMAP has no \
+                 attachment-type search condition",
             ));
         }
         // The same `text` filter the request-level `provider_query` becomes,
@@ -603,16 +644,16 @@ fn search_filter_to_jmap(
         SearchFilter::And(filters) => query::Filter::and(
             filters
                 .into_iter()
-                .map(search_filter_to_jmap)
+                .map(|filter| search_filter_to_jmap(filter, dialect))
                 .collect::<Result<Vec<_>, _>>()?,
         ),
         SearchFilter::Or(filters) => query::Filter::or(
             filters
                 .into_iter()
-                .map(search_filter_to_jmap)
+                .map(|filter| search_filter_to_jmap(filter, dialect))
                 .collect::<Result<Vec<_>, _>>()?,
         ),
-        SearchFilter::Not(filter) => query::Filter::not([search_filter_to_jmap(*filter)?]),
+        SearchFilter::Not(filter) => query::Filter::not([search_filter_to_jmap(*filter, dialect)?]),
         _ => {
             return Err(crate::sync::error::unsupported_error(
                 AccountOperation::Search,

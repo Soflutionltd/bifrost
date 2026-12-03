@@ -338,6 +338,10 @@ macro_rules! define_query_method {
             fn set_account_id(&mut self, account_id: &$crate::core::id::AccountId) {
                 self.inner.account_id(account_id.clone());
             }
+
+            fn additional_capabilities(&self) -> Vec<&'static str> {
+                self.inner.filter_capabilities()
+            }
         }
 
         impl $name {

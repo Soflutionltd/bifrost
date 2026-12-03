@@ -26,6 +26,14 @@ pub(crate) trait QueryObject: Object {
     type QueryArguments: Default + Serialize;
     type Filter: Serialize;
     type Sort: Serialize;
+
+    /// The capability URI a single filter condition needs in the request's
+    /// `using`, beyond the object's own. Vendor conditions (Cyrus'
+    /// `attachmentName`) declare theirs here so `using` is derived from the
+    /// filter actually sent and cannot drift from it.
+    fn condition_capability(_condition: &Self::Filter) -> Option<&'static str> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,6 +157,32 @@ impl<O: QueryObject> QueryRequest<O> {
     pub(crate) fn account_id(&mut self, account_id: impl Into<AccountId>) -> &mut Self {
         self.account_id = account_id.into();
         self
+    }
+
+    /// Every capability URI a condition anywhere in the filter tree (under
+    /// any `AND`, `OR` or `NOT`) needs, deduplicated.
+    pub(crate) fn filter_capabilities(&self) -> Vec<&'static str> {
+        fn walk<O: QueryObject>(filter: &Filter<O::Filter>, out: &mut Vec<&'static str>) {
+            match filter {
+                Filter::FilterOperator(operator) => {
+                    for condition in &operator.conditions {
+                        walk::<O>(condition, out);
+                    }
+                }
+                Filter::FilterCondition(condition) => {
+                    if let Some(uri) = O::condition_capability(condition)
+                        && !out.contains(&uri)
+                    {
+                        out.push(uri);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(filter) = &self.filter {
+            walk::<O>(filter, &mut out);
+        }
+        out
     }
 
     pub(crate) fn filter(&mut self, filter: impl Into<Filter<O::Filter>>) -> &mut Self {

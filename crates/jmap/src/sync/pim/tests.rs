@@ -710,7 +710,8 @@ async fn a_thread_move_resolves_the_thread_once_for_both_legs() {
 fn a_search_query_pins_its_sort_order() {
     let mut request = SearchRequest::default();
     request.limit = Some(10);
-    let query = build_search_query(request, true, 20, 10).expect("filter is supported");
+    let query = build_search_query(request, true, 20, 10, SearchDialect::default())
+        .expect("filter is supported");
     let value = serde_json::to_value(&query).expect("query serializes");
 
     assert_eq!(
@@ -724,15 +725,111 @@ fn a_search_query_pins_its_sort_order() {
     assert_eq!(value.get("collapseThreads"), Some(&serde_json::json!(true)));
 }
 
-/// JMAP has no attachment-name or attachment-type condition, so those forms
-/// are refused rather than sent as a `text` search over other fields; the
-/// old full-text behaviour composes as `Attachment(Any)` plus a raw leaf.
+/// On a Cyrus session `Attachment(Name)` is the bare `attachmentName` leaf
+/// under any operator, and the query names the extension in `using` exactly
+/// when such a leaf is present. Attachment-type search stays refused.
+#[test]
+fn attachment_name_search_uses_the_cyrus_extension_when_advertised() {
+    use crate::core::method::JmapMethod;
+    use bifrost_types::{AccountErrorKind, AttachmentFilter, MediaTypePattern, RequestErrorKind};
+    let cyrus = SearchDialect {
+        attachment_name: true,
+    };
+    let query_of = |filter: SearchFilter| {
+        build_search_query(SearchRequest::filter(filter), false, 0, 10, cyrus)
+    };
+
+    let query = query_of(SearchFilter::Or(vec![
+        SearchFilter::Not(Box::new(SearchFilter::Attachment(AttachmentFilter::Name(
+            "invoice".into(),
+        )))),
+        SearchFilter::Subject("urgent".into()),
+    ]))
+    .expect("the extension answers a name search");
+    assert_eq!(
+        serde_json::to_value(&query).expect("serializes")["filter"],
+        serde_json::json!({"operator": "OR", "conditions": [
+            {"operator": "NOT", "conditions": [{"attachmentName": "invoice"}]},
+            {"subject": "urgent"},
+        ]})
+    );
+    assert_eq!(
+        query.additional_capabilities(),
+        vec![crate::email::query::CYRUS_MAIL_CAPABILITY]
+    );
+
+    let plain = query_of(SearchFilter::Attachment(AttachmentFilter::Any)).expect("presence");
+    assert!(plain.additional_capabilities().is_empty());
+
+    let err = query_of(SearchFilter::Attachment(AttachmentFilter::MediaType(
+        MediaTypePattern::parse("application/pdf").unwrap(),
+    )))
+    .expect_err("no attachment-type condition");
+    assert!(matches!(err.kind(), AccountErrorKind::Unsupported(_)));
+
+    let err = query_of(SearchFilter::Attachment(AttachmentFilter::Name(" ".into())))
+        .expect_err("blank name");
+    assert!(matches!(
+        err.kind(),
+        AccountErrorKind::Request(RequestErrorKind::Malformed)
+    ));
+}
+
+/// The dialect is read from the session's advertised capabilities.
+#[test]
+fn search_dialect_follows_the_cyrus_capability() {
+    let session = |extra: serde_json::Value| -> crate::core::session::Session {
+        let mut capabilities = serde_json::json!({"urn:ietf:params:jmap:core": {
+            "maxSizeUpload": 50_000_000,
+            "maxConcurrentUpload": 4,
+            "maxSizeRequest": 10_000_000,
+            "maxConcurrentRequests": 4,
+            "maxCallsInRequest": 16,
+            "maxObjectsInGet": 500,
+            "maxObjectsInSet": 500,
+            "collationAlgorithms": []
+        }});
+        if let serde_json::Value::Object(extra) = extra {
+            capabilities.as_object_mut().unwrap().extend(extra);
+        }
+        serde_json::from_value(serde_json::json!({
+            "capabilities": capabilities,
+            "accounts": {},
+            "primaryAccounts": {},
+            "username": "u",
+            "apiUrl": "https://example.test/api",
+            "downloadUrl": "https://example.test/d/{accountId}/{blobId}/{name}?type={type}",
+            "uploadUrl": "https://example.test/u/{accountId}",
+            "eventSourceUrl": "https://example.test/e?types={types}&closeafter={closeafter}&ping={ping}",
+            "state": "s",
+        }))
+        .expect("session parses")
+    };
+    assert!(
+        SearchDialect::of(&session(serde_json::json!({
+            "https://cyrusimap.org/ns/jmap/mail": {}
+        })))
+        .attachment_name
+    );
+    assert!(!SearchDialect::of(&session(serde_json::json!({}))).attachment_name);
+}
+
+/// Without a server extension JMAP has no attachment-name or attachment-type
+/// condition, so those forms are refused rather than sent as a `text` search
+/// over other fields; the old full-text behaviour composes as
+/// `Attachment(Any)` plus a raw leaf.
 #[test]
 fn attachment_search_maps_only_presence_and_the_raw_leaf_is_text() {
     use bifrost_types::{AccountErrorKind, AttachmentFilter, MediaTypePattern, RequestErrorKind};
     let filter_of = |filter: SearchFilter| {
-        build_search_query(SearchRequest::filter(filter), false, 0, 10)
-            .map(|query| serde_json::to_value(&query).expect("serializes")["filter"].clone())
+        build_search_query(
+            SearchRequest::filter(filter),
+            false,
+            0,
+            10,
+            SearchDialect::default(),
+        )
+        .map(|query| serde_json::to_value(&query).expect("serializes")["filter"].clone())
     };
 
     let composed = filter_of(SearchFilter::Or(vec![

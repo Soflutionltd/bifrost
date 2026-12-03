@@ -93,18 +93,44 @@ contract across bifrost-types (structured payload and its export tier),
 bifrost-net (do not silent-refresh a claims 401; keep the claims), the token
 source, and ratatoskr's MSAL call. Covers both the 401 and 403 paths.
 
-## BUG-200 - JMAP has no attachment-name search
+## BUG-200 - JMAP attachment-name search on servers without the Cyrus extension
 
 **Reported by:** the attachment-search contract fix (spar, lateral).
 
-`SearchFilter::Attachment(Name)` is refused `Unsupported` on JMAP because
-RFC 8621 has no attachment-name condition (`text` searches other fields). An
-Outlook user on a JMAP account therefore cannot search attachments by name.
-Candidates: a server extension condition when the session advertises one
-(Cyrus/Fastmail-style `attachmentName`), or client verification of a positive
-top-level conjunct against `bodyStructure` names. Verification is only exact
-in that position, and `hasAttachment` is not a proven candidate superset of
-named parts, so neither path is a drop-in.
+`SearchFilter::Attachment(Name)` now sends Cyrus' `attachmentName` when the
+session advertises `https://cyrusimap.org/ns/jmap/mail`. Every other JMAP
+server (Stalwart has no such condition) still refuses it `Unsupported`, so an
+Outlook user there cannot search attachments by name. The remaining candidate
+is client verification against `bodyStructure` names, which needs its own
+paging contract: the search cursor is a bare server position pinned to
+`queryState` and `total` is the server's, so local filtering cannot reuse
+either. A local evaluator can stay exact under `Or` and `Not` only by
+enumerating a safe superset (`hasAttachment` is not a proven one; a message
+with no attachment satisfies `Not(Name)`), and thread collapse must follow
+matching.
+
+## BUG-216 - JMAP date-range search sends non-standard `sentBefore` / `sentAfter`
+
+**Reported by:** the JMAP attachment-name search work (lateral).
+
+`SearchFilter::DateRange` in `crates/jmap/src/sync/pim/search.rs` becomes
+`sentBefore` / `sentAfter`, which are not RFC 8621 conditions (RFC 8621 has
+`before` / `after` on `receivedAt`) and are sent with no capability gate.
+Stalwart accepts them; whether Cyrus does, and whether a server that does not
+answers `unsupportedFilter` rather than ignoring them (returning every date),
+is unverified. Candidate: gate on a server dialect the way `attachmentName`
+is, or map to `before` / `after` and document that the range is on received
+time.
+
+## BUG-217 - JMAP search refusals name `Search` when the caller was `search_messages`
+
+**Reported by:** the JMAP attachment-name search work (lateral).
+
+`search_filter_to_jmap` and `build_search_query` hardcode
+`AccountOperation::Search` in every refusal (`Unsupported` leaves, blank
+operands, a bad label keyword, an out-of-range cursor position), so a
+`search_messages` call reports the wrong operation. Not checked whether a
+consumer keys on it. Fix: thread the caller's `op` through.
 
 ## BUG-209 - Graph contact reads never show the photo Graph now uploads
 
