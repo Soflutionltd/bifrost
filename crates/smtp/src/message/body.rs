@@ -5,7 +5,10 @@ use bifrost_mime::entity::{
     encoding_fits,
 };
 
-use crate::message::header::{ContentTransferEncoding, ContentType};
+use crate::{
+    error::Error,
+    message::header::{ContentTransferEncoding, ContentType, Headers},
+};
 
 /// The shared outbound encoding behind a header token.
 fn outbound(encoding: ContentTransferEncoding) -> OutboundEncoding {
@@ -89,7 +92,8 @@ impl Body {
     ///
     /// **Generally not you want.**
     ///
-    /// `buf` is emitted as is and never checked. Under `7bit` or `8bit` it
+    /// Builders check the declared encoding against the Content-Type and
+    /// emit `buf` as is. Under `7bit` or `8bit` it
     /// must already be legal on the wire: CRLF line endings, no line longer
     /// than 998 octets before its CRLF, no NUL, and ASCII only for `7bit`.
     #[inline]
@@ -219,48 +223,111 @@ impl MaybeString {
     }
 }
 
-/// What a builder does when the caller set a literal `7bit` or `8bit`
-/// `Content-Transfer-Encoding` the body cannot be carried in: a line past
-/// 998 octets, non-ASCII under `7bit`, a NUL or a bare CR.
+/// Media-type restrictions a builder passes to the body converter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LiteralFallback {
-    /// Re-encode through the shared chooser (`quoted-printable` or
-    /// `base64`) and publish that encoding instead. Servers mangle or bounce
-    /// an over-long line, which a user sees as a broken message, so a body
-    /// that is delivered encoded beats one that is refused.
+    /// Use the shared chooser automatically or when a literal request does
+    /// not fit. A recipient can decode the re-encoded body intact.
     Reencode,
-    /// Report the body as unusable: the media type allows only identity
-    /// encodings, so re-encoding would produce MIME a recipient must reject.
+    /// Only 7bit, 8bit and binary are permitted. Automatic selection tries
+    /// the line-oriented options, and an unrepresentable request is refused.
     Refuse,
+    /// Only 7bit is permitted.
+    SevenBitOnly,
+    /// 8bit, quoted-printable and base64 are permitted.
+    GlobalReport,
 }
 
 impl LiteralFallback {
-    /// The policy a part's declared `Content-Type` allows. `multipart/*`
-    /// may only be `7bit`, `8bit` or `binary` (RFC 2045 6.4); so may
-    /// `message/rfc822` and the other `message/*` types (RFC 2046 5.2), save
-    /// `message/global` and its `global-*` siblings (`global-headers`,
-    /// `global-delivery-status`, `global-disposition-notification`), which
-    /// RFC 6532 3.7 and RFC 6533 6.3 to 6.5 let carry quoted-printable or
-    /// base64.
-    pub(crate) fn for_content_type(content_type: Option<&ContentType>) -> Self {
+    fn for_content_type(content_type: Option<&ContentType>) -> Self {
         let Some(content_type) = content_type else {
             return Self::Reencode;
         };
         let mime = content_type.as_ref();
-        let identity_only = mime.type_() == mime::MULTIPART
-            || (mime.type_() == mime::MESSAGE
-                && !mime
-                    .subtype()
-                    .as_str()
-                    .to_ascii_lowercase()
-                    .starts_with("global"));
-        if identity_only {
-            Self::Refuse
-        } else {
-            Self::Reencode
+        if mime.type_() == mime::MULTIPART {
+            return Self::Refuse;
+        }
+        if mime.type_() != mime::MESSAGE {
+            return Self::Reencode;
+        }
+        // RFC 2046 sections 5.2.2 and 5.2.3, RFC 3464 section 2 and
+        // RFC 8098 section 3.1 require 7bit for these traditional types.
+        // RFC 6532 section 3.7 and RFC 6533 sections 6.3 to 6.5 define
+        // exceptions for the named internationalized types.
+        match mime.subtype().as_str() {
+            "partial" | "external-body" | "delivery-status" | "disposition-notification" => {
+                Self::SevenBitOnly
+            }
+            "global" | "global-headers" => Self::Reencode,
+            "global-delivery-status" | "global-disposition-notification" => Self::GlobalReport,
+            _ => Self::Refuse,
         }
     }
+
+    pub(super) fn allows(self, encoding: ContentTransferEncoding) -> bool {
+        use ContentTransferEncoding::{Base64, Binary, EightBit, QuotedPrintable, SevenBit};
+
+        match self {
+            Self::Reencode => true,
+            Self::Refuse => matches!(encoding, SevenBit | EightBit | Binary),
+            Self::SevenBitOnly => encoding == SevenBit,
+            Self::GlobalReport => matches!(encoding, EightBit | QuotedPrintable | Base64),
+        }
+    }
+
+    fn automatic_body(self, mut buf: MaybeString) -> Option<Body> {
+        use ContentTransferEncoding::{Base64, EightBit, SevenBit};
+
+        let encoding = match self {
+            Self::Reencode => return Some(Body::new(buf)),
+            Self::Refuse | Self::SevenBitOnly => {
+                [SevenBit, EightBit].into_iter().find(|&encoding| {
+                    self.allows(encoding) && encoding_fits(buf.encoding_input(), outbound(encoding))
+                })?
+            }
+            Self::GlobalReport => {
+                let chosen = buf.encoding(false);
+                if self.allows(chosen) { chosen } else { Base64 }
+            }
+        };
+        let default_content_type = buf.default_content_type();
+        buf.encode_crlf();
+        Some(Body::new_impl(buf.into(), encoding, default_content_type))
+    }
+}
+
+/// Build the payload once and publish its actual encoding. An enterprise
+/// send queue must report a media-type mismatch before submitting MIME a
+/// recipient cannot decode. For an already encoded body, the check compares
+/// metadata only, so it cannot change caller-supplied bytes.
+pub(super) fn build_body(headers: &mut Headers, body: impl IntoBody) -> Result<Body, Error> {
+    let content_type = headers.get::<ContentType>();
+    let requested = headers.get::<ContentTransferEncoding>();
+    let policy = LiteralFallback::for_content_type(content_type.as_ref());
+    let type_name = content_type
+        .as_ref()
+        .map_or("the default media type", |ct| ct.as_ref().as_ref());
+    let body = body.into_body(requested, policy).ok_or_else(|| {
+        let detail = requested.map_or_else(
+            || "any permitted Content-Transfer-Encoding".to_owned(),
+            |encoding| format!("the requested Content-Transfer-Encoding {encoding}"),
+        );
+        Error::InvalidInput(format!("the body cannot use {detail} with {type_name}"))
+    })?;
+    if !policy.allows(body.encoding()) {
+        return Err(Error::InvalidInput(format!(
+            "Content-Transfer-Encoding {} is invalid for {type_name}",
+            body.encoding(),
+        )));
+    }
+    if content_type.is_none()
+        && let Some(default) = body.default_content_type()
+    {
+        headers.set_known(default);
+    }
+    headers.set_known(body.encoding());
+    Ok(body)
 }
 
 /// A trait for something that takes an encoded [`Body`].
@@ -270,16 +337,13 @@ impl LiteralFallback {
 /// which can either take something that can be encoded into [`Body`]
 /// or a pre-encoded [`Body`].
 ///
-/// If `encoding` is `None` the best encoding between `7bit`, `quoted-printable`
-/// and `base64` is chosen based on the input body. **Best option.**
-///
-/// If `encoding` is `Some` the supplied encoding is used. A literal `7bit`
-/// or `8bit` request declares the payload line-oriented, so its line endings
-/// are canonicalized to CRLF (bytes included); when the body still cannot be
-/// carried literally, `fallback` decides between re-encoding and refusing.
+/// With no request, choose an encoding allowed by the media-type policy.
+/// A literal `7bit` or `8bit` request declares the payload line-oriented, so
+/// its line endings are canonicalized to CRLF (bytes included). The policy
+/// governs whether a request that does not fit can be re-encoded.
 pub trait IntoBody {
-    /// Encode as valid body. `None` when the requested literal encoding
-    /// cannot carry the body and `fallback` is [`LiteralFallback::Refuse`].
+    /// Encode as a valid body, or return `None` when the policy cannot
+    /// accommodate the request or payload.
     fn into_body(
         self,
         encoding: Option<ContentTransferEncoding>,
@@ -298,28 +362,29 @@ where
     ) -> Option<Body> {
         let mut buf: MaybeString = self.into();
         match encoding {
-            // The chooser only picks 7bit for input that is legal as it
-            // stands (its own line cutoff is 76 octets), so nothing here can
-            // need a fallback.
-            None => Some(Body::new(buf)),
+            None => fallback.automatic_body(buf),
             Some(
                 encoding @ (ContentTransferEncoding::SevenBit | ContentTransferEncoding::EightBit),
             ) => {
                 buf.canonicalize_lines();
+                if !fallback.allows(encoding) {
+                    return None;
+                }
                 if encoding_fits(buf.encoding_input(), outbound(encoding)) {
                     let default_content_type = buf.default_content_type();
                     return Some(Body::new_impl(buf.into(), encoding, default_content_type));
                 }
-                // The caller's literal encoding cannot carry this body. The
-                // product answer is to deliver it encoded rather than refuse
-                // it; the builder publishes the encoding actually used.
                 match fallback {
-                    LiteralFallback::Reencode => Some(Body::new(buf)),
-                    LiteralFallback::Refuse => None,
+                    LiteralFallback::Reencode | LiteralFallback::GlobalReport => {
+                        fallback.automatic_body(buf)
+                    }
+                    LiteralFallback::Refuse | LiteralFallback::SevenBitOnly => None,
                 }
             }
-            // quoted-printable, base64 and binary carry any payload.
-            Some(encoding) => Body::new_with_encoding(buf, encoding).ok(),
+            Some(encoding) if fallback.allows(encoding) => {
+                Body::new_with_encoding(buf, encoding).ok()
+            }
+            Some(_) => None,
         }
     }
 }
@@ -427,7 +492,7 @@ mod test {
         for case in cases {
             let body = case
                 .clone()
-                .into_body(None, LiteralFallback::Refuse)
+                .into_body(None, LiteralFallback::Reencode)
                 .expect("no requested encoding is never refused");
             if matches!(
                 body.encoding(),
@@ -524,7 +589,7 @@ mod test {
         use super::super::header::ContentType;
         for (content_type, expected) in [
             ("message/rfc822", LiteralFallback::Refuse),
-            ("message/delivery-status", LiteralFallback::Refuse),
+            ("message/delivery-status", LiteralFallback::SevenBitOnly),
             ("multipart/mixed; boundary=x", LiteralFallback::Refuse),
             ("message/global", LiteralFallback::Reencode),
             ("message/global-headers", LiteralFallback::Reencode),

@@ -318,3 +318,39 @@ in `crates/types` (the owner-qualified message id plus reason, with valid
 threads and the continuation kept), consumed by both crates, so a UI can show
 the hit as a lone message. Neither provider has been observed sending such a
 hit.
+
+
+## BUG-480 - multipart/digest can give an untyped child an illegal transfer encoding
+
+**Reported by:** SMTP builder CTE fix (lateral).
+
+RFC 2046 sections 5.1 and 5.1.5 default an untyped multipart/digest child to
+message/rfc822. In `crates/smtp/src/message/body.rs`, an untyped byte body
+containing 0xff chooses base64 before it has a parent and retains no
+Content-Type. The multipart assembly and `validate_for_message` in
+`crates/smtp/src/message/mimebody.rs` preserve that child as-is, so the
+recipient sees base64 on the implicit message/rfc822. Decide how to enforce
+the inherited default when the child is attached to a digest.
+
+## BUG-481 - Raw message header edits can invalidate the stored body's MIME metadata
+
+**Reported by:** SMTP builder CTE fix (lateral).
+
+In `crates/smtp/src/message/mod.rs`, `Message::edit_headers` checks root
+ownership, but `check_root_entity_owner` leaves Content-Type and
+Content-Transfer-Encoding editable for a raw body. A message built from
+a non-ASCII byte therefore keeps its base64 payload when an edit declares
+it 7bit, changes its type to message/rfc822, or removes MIME-Version.
+The transaction can succeed and publish headers inconsistent with the
+stored bytes.
+
+## BUG-482 - A differently cased CTE header is silently ignored
+
+**Reported by:** SMTP builder CTE fix (lateral).
+
+RFC 2045 section 6.1 makes Content-Transfer-Encoding values
+case-insensitive. `ContentTransferEncoding::from_str` in
+`crates/smtp/src/message/header/content.rs` matches lowercase only.
+`build_body` then treats a raw header such as `BASE64` like an absent
+request and overwrites it, so a short ASCII payload requested as base64
+goes out as 7bit.

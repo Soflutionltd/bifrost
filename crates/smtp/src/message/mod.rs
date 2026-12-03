@@ -203,15 +203,6 @@ pub use attachment::Attachment;
 // pub: users provide raw, string, or pre-encoded message bodies.
 pub use body::{Body, IntoBody, LiteralFallback, MaybeString};
 
-/// The error for a literal `7bit` / `8bit` request a body cannot be carried
-/// in, under a media type that forbids re-encoding it.
-pub(crate) fn literal_refused(encoding: Option<ContentTransferEncoding>) -> EmailError {
-    let token = encoding.map_or_else(String::new, |encoding| encoding.to_string());
-    EmailError::InvalidInput(format!(
-        "the body cannot be sent as Content-Transfer-Encoding {token} (a line past 998 octets, \
-         non-ASCII under 7bit, a NUL or a bare CR) and its Content-Type allows no other encoding"
-    ))
-}
 #[cfg(feature = "dkim")]
 // pub: users opt into DKIM signing types when the feature is enabled.
 pub use dkim::*;
@@ -559,33 +550,20 @@ impl MessageBuilder {
     /// and `binary` its bytes are preserved. A pre-encoded [`Body`] remains
     /// unchanged.
     ///
-    /// Automatically gets encoded with `7bit`, `quoted-printable` or `base64`
-    /// `Content-Transfer-Encoding`, based on the most efficient and valid encoding
-    /// for `body`. A `7bit` or `8bit` encoding set beforehand is honoured
-    /// when the body is legal under it; otherwise the body is re-encoded and
-    /// the header rewritten (see [`LiteralFallback`]).
+    /// Chooses an encoding allowed by the Content-Type when none is requested.
+    /// A literal request that cannot carry the body is re-encoded where the
+    /// media type permits it. A published encoding other than `7bit` adds
+    /// `MIME-Version: 1.0`.
     ///
     /// # Errors
     ///
-    /// `InvalidInput` when a `7bit` / `8bit` request cannot carry the body
-    /// and the `Content-Type` allows no other encoding (`multipart/*`,
-    /// `message/*` other than `message/global`).
+    /// `InvalidInput` when the Content-Type disallows the encoding or the
+    /// body cannot fit a permitted encoding.
     pub fn body<T: IntoBody>(mut self, body: T) -> Result<Message, EmailError> {
-        let maybe_encoding = self.headers.get::<ContentTransferEncoding>();
-        let content_type = self.headers.get::<header::ContentType>();
-        let body = body
-            .into_body(
-                maybe_encoding,
-                LiteralFallback::for_content_type(content_type.as_ref()),
-            )
-            .ok_or_else(|| literal_refused(maybe_encoding))?;
-
-        if self.headers.get::<header::ContentType>().is_none()
-            && let Some(content_type) = body.default_content_type()
-        {
-            self.headers.set_known(content_type);
+        let body = body::build_body(&mut self.headers, body)?;
+        if body.encoding() != ContentTransferEncoding::SevenBit {
+            self = self.mime_1_0();
         }
-        self.headers.set_known(body.encoding());
         self.build(MessageBody::Raw(body.into_vec()))
     }
 
@@ -1436,6 +1414,167 @@ mod test {
                 Err(crate::error::Error::InvalidInput(_))
             ));
         }
+    }
+
+    #[test]
+    fn body_mime_policy_declares_version_for_non_seven_bit() {
+        use header::ContentTransferEncoding::{self, *};
+
+        for (requested, payload, actual) in [
+            (None, vec![0xff], Base64),
+            (
+                Some(SevenBit),
+                format!("{}\nend", "a".repeat(999)).into_bytes(),
+                QuotedPrintable,
+            ),
+            (Some(EightBit), vec![0xff], EightBit),
+            (Some(Binary), vec![0], Binary),
+            (None, b"hello".to_vec(), SevenBit),
+        ] {
+            let mut builder = Message::builder()
+                .from("sender@example.com".parse().unwrap())
+                .to("recipient@example.com".parse().unwrap());
+            if let Some(encoding) = requested {
+                builder = builder.header(encoding);
+            }
+            let message = builder.body(payload).unwrap();
+            assert_eq!(
+                message.headers().get::<ContentTransferEncoding>(),
+                Some(actual)
+            );
+            let wire = message.formatted();
+            assert_eq!(
+                wire.windows(b"MIME-Version: 1.0\r\n".len())
+                    .any(|line| line == b"MIME-Version: 1.0\r\n"),
+                actual != SevenBit,
+                "{actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn body_mime_policy_limits_encodings_in_both_builders() {
+        use header::ContentTransferEncoding::{self, *};
+
+        let long_ascii = vec![b'a'; 998];
+        let long_line = vec![b'a'; 999];
+        let high_byte = [0xff];
+        let cases = [
+            (
+                "message/rfc822",
+                None,
+                long_ascii.as_slice(),
+                Some(SevenBit),
+            ),
+            ("message/rfc822", None, high_byte.as_slice(), Some(EightBit)),
+            ("message/rfc822", None, long_line.as_slice(), None),
+            ("message/rfc822", Some(QuotedPrintable), b"body", None),
+            ("multipart/mixed; boundary=x", Some(Base64), b"body", None),
+            ("message/delivery-status", None, high_byte.as_slice(), None),
+            ("message/delivery-status", Some(EightBit), b"body", None),
+            (
+                "message/disposition-notification",
+                Some(Binary),
+                b"body",
+                None,
+            ),
+            ("message/partial", Some(EightBit), b"body", None),
+            ("message/external-body", Some(EightBit), b"body", None),
+            ("message/global-example", Some(Base64), b"body", None),
+            ("message/global", Some(Base64), b"body", Some(Base64)),
+            (
+                "message/global-headers",
+                Some(QuotedPrintable),
+                b"body",
+                Some(QuotedPrintable),
+            ),
+            (
+                "message/global-delivery-status",
+                None,
+                b"body",
+                Some(Base64),
+            ),
+            (
+                "message/global-disposition-notification",
+                Some(EightBit),
+                b"body",
+                Some(EightBit),
+            ),
+            (
+                "message/global-disposition-notification",
+                Some(Binary),
+                b"body",
+                None,
+            ),
+        ];
+
+        for (media_type, requested, bytes, expected) in cases {
+            let content_type = header::ContentType::parse(media_type).unwrap();
+            let mut message = Message::builder()
+                .from("sender@example.com".parse().unwrap())
+                .to("recipient@example.com".parse().unwrap())
+                .header(content_type.clone());
+            let mut part = SinglePart::builder().header(content_type).unwrap();
+            if let Some(encoding) = requested {
+                message = message.header(encoding);
+                part = part.header(encoding).unwrap();
+            }
+            for result in [
+                message
+                    .body(bytes.to_vec())
+                    .map(|msg| msg.headers().get::<ContentTransferEncoding>()),
+                part.body(bytes.to_vec())
+                    .map(|part| part.headers().get::<ContentTransferEncoding>()),
+            ] {
+                match expected {
+                    Some(encoding) => assert_eq!(result.unwrap(), Some(encoding), "{media_type}"),
+                    None => assert!(
+                        matches!(result, Err(crate::error::Error::InvalidInput(_))),
+                        "{media_type}: {result:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn body_mime_policy_checks_pre_encoded_metadata_and_preserves_bytes() {
+        use super::Body;
+        use header::ContentTransferEncoding::{self, *};
+
+        let bytes = b"leave\nthese\nbytes".to_vec();
+        let content_type = header::ContentType::parse("message/rfc822").unwrap();
+        let message = || {
+            Message::builder()
+                .from("sender@example.com".parse().unwrap())
+                .to("recipient@example.com".parse().unwrap())
+                .header(content_type.clone())
+        };
+        let part = || SinglePart::builder().header(content_type.clone()).unwrap();
+
+        let body = Body::dangerous_pre_encoded(bytes.clone(), Base64);
+        assert!(matches!(
+            message().body(body.clone()),
+            Err(crate::error::Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            part().body(body),
+            Err(crate::error::Error::InvalidInput(_))
+        ));
+
+        let body = Body::dangerous_pre_encoded(bytes.clone(), SevenBit);
+        let msg = message().header(Base64).body(body.clone()).unwrap();
+        assert_eq!(
+            msg.headers().get::<ContentTransferEncoding>(),
+            Some(SevenBit)
+        );
+        assert!(msg.formatted().ends_with(&bytes));
+        let leaf = part().header(Base64).unwrap().body(body).unwrap();
+        assert_eq!(
+            leaf.headers().get::<ContentTransferEncoding>(),
+            Some(SevenBit)
+        );
+        assert_eq!(leaf.raw_body(), bytes);
     }
 
     /// A caller's `7bit` request on a body with a line past 998 octets is

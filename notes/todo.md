@@ -353,28 +353,6 @@ face.
 
 ## 5. Low priority
 
-- **`MessageBuilder::body` can emit a non-`7bit` body with no
-  `MIME-Version`.** Only `singlepart` and `multipart` add `MIME-Version:
-  1.0` (`crates/smtp/src/message/mod.rs`); `body` writes
-  `Content-Transfer-Encoding: quoted-printable` or `base64` whenever the
-  chooser picks one, or when a `7bit` / `8bit` request is re-encoded, and
-  RFC 2045 section 4 requires the version field for that. Surfaced by the
-  cold review of the over-long body line change; pre-existing on the
-  automatic path. Fix shape: set it in `body` when the published encoding
-  is not `7bit` (or always), and update the wire fixtures that pin its
-  absence.
-- **Media-type CTE legality is checked only on the literal fallback.** The
-  builders refuse to re-encode a `7bit` / `8bit` request under
-  `multipart/*` or a non-`global` `message/*` type, but with no request the
-  chooser still gives a `message/rfc822` part `quoted-printable` or
-  `base64`, an explicit `quoted-printable` / `base64` CTE on such a part is
-  accepted, and a pre-encoded `Body` is never checked against its type
-  (`crates/smtp/src/message/body.rs` `LiteralFallback`,
-  `SinglePartBuilder::body`). RFC 2046 5.2 allows only identity encodings
-  there; `message/delivery-status` requires `7bit` (RFC 3464 2); RFC 6533
-  gives the `global-*` subtypes their own rules. Wants a permitted-encodings
-  table per media type applied on every builder path, choosing `7bit` /
-  `8bit` when legal and `InvalidInput` otherwise.
 - **Coalesced acks can make an incomplete baseline durable.** A consumer that
   acknowledges a later change page without committing a walk's earlier pages
   can leave the store holding a cursor past rows it never committed, so the

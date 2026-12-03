@@ -7,9 +7,8 @@ use bifrost_mime::entity::{
 use mime::Mime;
 
 use crate::message::{
-    EmailFormat, IntoBody, LiteralFallback,
+    EmailFormat, IntoBody, LiteralFallback, body,
     header::{self, ContentTransferEncoding, ContentType, Header, Headers},
-    literal_refused,
 };
 
 /// MIME part variants
@@ -101,31 +100,17 @@ impl SinglePartBuilder {
 
     /// Build singlepart using body.
     ///
-    /// A `7bit` or `8bit` encoding set beforehand is honoured when the body
-    /// is legal under it; otherwise the body is re-encoded and the header
-    /// rewritten (see [`LiteralFallback`]).
+    /// Chooses an encoding allowed by the Content-Type when none is requested.
+    /// A literal request that cannot carry the body is re-encoded where the
+    /// media type permits it. A pre-encoded body's declared encoding is checked
+    /// against the Content-Type while its bytes are preserved.
     ///
     /// # Errors
     ///
-    /// `InvalidInput` when a `7bit` / `8bit` request cannot carry the body
-    /// and the `Content-Type` allows no other encoding (`multipart/*`,
-    /// `message/*` other than `message/global`).
+    /// `InvalidInput` when the Content-Type disallows the encoding or the
+    /// body cannot fit a permitted encoding.
     pub fn body<T: IntoBody>(mut self, body: T) -> Result<SinglePart, crate::error::Error> {
-        let maybe_encoding = self.headers.get::<ContentTransferEncoding>();
-        let content_type = self.headers.get::<ContentType>();
-        let body = body
-            .into_body(
-                maybe_encoding,
-                LiteralFallback::for_content_type(content_type.as_ref()),
-            )
-            .ok_or_else(|| literal_refused(maybe_encoding))?;
-
-        if self.headers.get::<ContentType>().is_none()
-            && let Some(content_type) = body.default_content_type()
-        {
-            self.headers.set_known(content_type);
-        }
-        self.headers.set_known(body.encoding());
+        let body = body::build_body(&mut self.headers, body)?;
 
         Ok(SinglePart {
             headers: self.headers,
@@ -428,11 +413,7 @@ fn validate_multipart_headers(
     let cte_name = ContentTransferEncoding::name();
     if headers.get_raw(&cte_name).is_some() {
         match headers.get::<ContentTransferEncoding>() {
-            Some(
-                encoding @ (ContentTransferEncoding::SevenBit
-                | ContentTransferEncoding::EightBit
-                | ContentTransferEncoding::Binary),
-            ) => headers.set(encoding)?,
+            Some(encoding) if LiteralFallback::Refuse.allows(encoding) => headers.set(encoding)?,
             _ => {
                 return Err(invalid(
                     "multipart Content-Transfer-Encoding must be 7bit, 8bit or binary",

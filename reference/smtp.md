@@ -1107,24 +1107,50 @@ quoted-printable for byte input, where a bare LF stays a line break.
 
 `SinglePartBuilder::body(String)` and `MessageBuilder::body(String)` infer `Content-Type: text/plain; charset=utf-8` when no content type is set.
 
-Both builders share one body path (`IntoBody::into_body`). `String` input always CRLF-normalizes bare LF. With no requested encoding, the chooser only picks a literal encoding for `Vec<u8>` input that already has CRLF line endings; bytes it re-encodes as base64 (and any requested base64 or `binary`) are passed through untouched, so `0x0A` inside a binary attachment survives the round trip, while bytes it re-encodes as quoted-printable get the builder's bare-LF-is-a-line-break canonicalization described above. A caller-set `Content-Transfer-Encoding: 7bit` or `8bit` declares the payload line-oriented, so byte input is CRLF-normalized too, and a byte body never reaches the DATA writer's defensive bare-LF dot-stuffing and gains a literal extra dot on a CRLF-strict relay. The DKIM signer and the DATA writer both read the formatted bytes, so they see the same normalized buffer. A pre-encoded `Body` is never rewritten or checked.
+Both builders share one body path (`IntoBody::into_body`). `String` input always CRLF-normalizes bare LF. With no requested encoding, the chooser only picks a literal encoding for `Vec<u8>` input that already has CRLF line endings; bytes it re-encodes as base64 (and any requested base64 or `binary`) are passed through untouched, so `0x0A` inside a binary attachment survives the round trip, while bytes it re-encodes as quoted-printable get the builder's bare-LF-is-a-line-break canonicalization described above. A caller-set `Content-Transfer-Encoding: 7bit` or `8bit` declares the payload line-oriented, so byte input is CRLF-normalized too, and a byte body never reaches the DATA writer's defensive bare-LF dot-stuffing and gains a literal extra dot on a CRLF-strict relay. The DKIM signer and the DATA writer both read the formatted bytes, so they see the same normalized buffer. A pre-encoded `Body` supplies the published encoding, overriding a requested
+CTE. The builders check that metadata against the media type and preserve
+the payload bytes without inspecting them.
 
 A literal `7bit` / `8bit` request is honoured when the normalized body is
 legal under it (`bifrost_mime::entity::encoding_fits`: no line past 998
 octets before its CRLF, no NUL, no bare CR, ASCII only for `7bit`). That is
 a legality check, not the chooser's preference, which re-encodes lines from
-76 octets. When the body is not legal, the builder re-encodes it through the
-chooser (`quoted-printable` or `base64`) and rewrites the header to the
-encoding used: servers silently mangle or bounce an over-long line, and an
-enterprise user expects the message delivered intact, not refused. The one
-exception is a `Content-Type` that allows only identity encodings:
-`multipart/*` (RFC 2045 6.4) and `message/*` other than `message/global`
-and its `global-*` siblings (RFC 2046 5.2, RFC 6532 3.7, RFC 6533). Re-encoding there would build MIME a recipient
-must reject, so `MessageBuilder::body` and `SinglePartBuilder::body` return
-`InvalidInput` instead (`LiteralFallback`). `Body::new_with_encoding` stays
-strict and returns the buffer instead. With no encoding requested, the
-builder does not yet check the media type: a `message/rfc822` part can
-still be given `quoted-printable` by the chooser.
+76 octets. When the body is too long for a literal request and the media
+type permits an encoded form, the builder re-encodes it as
+`quoted-printable` or `base64` and publishes the encoding it used. Servers
+can mangle or bounce an over-long line, and an enterprise user expects the
+message delivered intact.
+
+Both body builders enforce the declared media type's allowed encodings
+before returning an entity. A disallowed explicit or pre-encoded CTE, or a
+payload that cannot fit an allowed automatic encoding, returns
+`InvalidInput`. An enterprise send queue needs that failure before sending
+MIME a recipient cannot decode.
+
+- `multipart/*` and ordinary `message/*` allow 7bit, 8bit and binary
+  (RFC 2045 section 6.4, RFC 2046 section 5.2). Automatic selection prefers
+  7bit, then 8bit, using the 998-octet wire limit. Only a caller-supplied
+  encoding can select binary.
+- `message/partial`, `message/external-body`, `message/delivery-status`
+  and `message/disposition-notification` require 7bit (RFC 2046 sections
+  5.2.2 and 5.2.3, RFC 3464 section 2, RFC 8098 section 3.1).
+- `message/global` and `message/global-headers` also permit base64 and
+  quoted-printable (RFC 6532 section 3.7, RFC 6533 section 6.3).
+  `message/global-delivery-status` and
+  `message/global-disposition-notification` allow 8bit, quoted-printable
+  or base64 (RFC 6533 sections 6.4 and 6.5). Automatic selection for these
+  reports uses a 7bit-transport-safe encoding because the builder has no
+  negotiated transport. If the chooser yields 7bit, the report uses
+  base64 to preserve its bytes.
+- Other media types use the ordinary chooser. `Body::new_with_encoding`
+  checks payload fit without a media type and returns the buffer on failure.
+
+`MessageBuilder::body` writes `MIME-Version: 1.0` when the published CTE
+is non-7bit, including after a literal fallback or when supplied as an
+already encoded body. This lets recipients recognize the declared transfer
+encoding (RFC 2045 section 4). The 7bit body path preserves the caller's
+MIME-Version header or its absence. `singlepart` and `multipart` always
+declare MIME-Version 1.0.
 
 `Headers` cannot represent REPEATED header fields. `insert_raw` overwrites by
 name, so a second `Received`, `Comments` or other repeated trace header
