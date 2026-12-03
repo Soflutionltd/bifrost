@@ -73,27 +73,11 @@ pub(crate) async fn send_message(
     }]);
     let created = post_draft_message(client, &message)
         .await
-        .map_err(|error| {
-            let status = submission_status(&error);
-            let leaf = into_account_error(error, GraphErrorContext::graph(AccountOperation::Send));
-            if Application::from_http_submission(&leaf, status) == Application::Uncertain {
-                finish_partial(
-                    leaf,
-                    PartialCommitBuilder::new(PrimaryLeg::new(
-                        StepEffect::Created,
-                        lookup_targets(&lookup_handle),
-                        StepReplay::Blocking,
-                        Application::Uncertain,
-                    )),
-                )
-            } else {
-                leaf
-            }
-        })?;
+        .map_err(|error| draft_create_error(error, lookup_targets(&lookup_handle)))?;
     let draft = send_created_draft(
         &created,
         "Graph draft create did not return an id",
-        Some(&lookup_handle),
+        lookup_targets(&lookup_handle),
     )?;
     // The handle a failure names: a retry passes it to `draft_send`, which
     // routes a send-as draft back to the shared mailbox that owns it.
@@ -145,6 +129,9 @@ pub(crate) async fn send_raw_message(
     // that draft, so the created message has an id to report. Graph always files
     // the sent copy in Sent, so `save_to_sent` has no Graph-side toggle.
     let client = account.mailboxes.primary();
+    // The MIME import has no separate per-create token. Outlook users
+    // expect their MIME bytes preserved and an ambiguous import surfaced
+    // without another create that could leave a second draft.
     let base64_mime = base64::engine::general_purpose::STANDARD.encode(&raw);
     let path = format!("{}/messages", client.api_path_prefix());
     let created: Value = client
@@ -155,8 +142,12 @@ pub(crate) async fn send_raw_message(
             bifrost_net::ReplayPolicy::Never,
         )
         .await
-        .map_err(|e| into_account_error(e, GraphErrorContext::graph(AccountOperation::Send)))?;
-    let draft = send_created_draft(&created, "Graph MIME import did not return an id", None)?;
+        .map_err(|error| draft_create_error(error, StepTargets::unknown()))?;
+    let draft = send_created_draft(
+        &created,
+        "Graph MIME import did not return an id",
+        StepTargets::unknown(),
+    )?;
     send_draft_message(client, &draft, AccountOperation::Send)
         .await
         .map_err(|(error, application)| {
@@ -454,23 +445,34 @@ fn created_draft_id(created: &Value) -> Option<&str> {
         .filter(|id| !id.trim().is_empty())
 }
 
+fn draft_create_error(error: crate::error::GraphError, targets: StepTargets) -> AccountError {
+    let status = submission_status(&error);
+    let leaf = into_account_error(error, GraphErrorContext::graph(AccountOperation::Send));
+    if Application::from_http_submission(&leaf, status) != Application::Uncertain {
+        return leaf;
+    }
+    finish_partial(
+        leaf,
+        PartialCommitBuilder::new(PrimaryLeg::new(
+            StepEffect::Created,
+            targets,
+            StepReplay::Blocking,
+            Application::Uncertain,
+        )),
+    )
+}
+
 fn send_created_draft(
     created: &Value,
     detail: &'static str,
-    lookup: Option<&DraftHandle>,
+    targets: StepTargets,
 ) -> Result<DraftHandle, AccountError> {
     if let Some(id) = created_draft_id(created) {
         return Ok(DraftHandle(id.to_owned()));
     }
     let error = pim_protocol_error(AccountOperation::Send, None, acknowledged(), detail);
-    let targets = lookup.map_or_else(StepTargets::unknown, lookup_targets);
-    let replay = if lookup.is_some() {
-        StepReplay::Blocking
-    } else {
-        StepReplay::Repeatable
-    };
     let mut record = PartialCommitBuilder::new(PrimaryLeg::effectless(targets.clone()));
-    record.committed(StepEffect::Created, targets, replay);
+    record.committed(StepEffect::Created, targets, StepReplay::Blocking);
     Err(finish_partial(error, record))
 }
 /// The partial-commit record of a send that failed after its draft existed.
@@ -602,7 +604,8 @@ mod partial_commit_tests {
     }
     #[test]
     fn partial_commit_draft_create_without_id_in_send_names_the_orphan() {
-        let error = send_created_draft(&json!({}), "missing id", None).unwrap_err();
+        let error =
+            send_created_draft(&json!({}), "missing id", StepTargets::unknown()).unwrap_err();
         assert_eq!(error.operation(), Some(AccountOperation::Send));
         let record = error.partial_commit().unwrap();
         assert!(!record.steps()[0].targets().complete);

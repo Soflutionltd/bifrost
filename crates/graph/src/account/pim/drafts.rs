@@ -172,6 +172,11 @@ pub(super) fn message_from_send_request(
 ) -> Result<Value, AccountError> {
     let mut patch = DraftPatch::default();
     patch.from = request.from.clone().map(Some);
+    // Outlook users selecting a personal identity expect it to supply From.
+    // A shared send takes its default author from the mailbox instead.
+    if request.from.is_none() && request.send_as.is_none() {
+        patch.identity = request.identity.clone();
+    }
     patch.to = Some(request.to.clone());
     patch.cc = Some(request.cc.clone());
     patch.bcc = Some(request.bcc.clone());

@@ -3453,10 +3453,24 @@ draft is resolved, later write errors and scheduled receipts use its native
 owner-qualified id. Outlook users expect to resume the draft already created,
 without making another copy.
 
+For a personal structured send, an explicit `from` wins over the selected
+identity address. With neither, Graph supplies the default. `SendAs::As`
+sets both author and sender to the shared mailbox. `SendAs::OnBehalfOf`
+preserves an explicit `from` and otherwise uses the shared mailbox as author,
+with the authenticated user as sender when their address is configured.
+Outlook users expect choosing a personal identity to set From on a personal
+send and choosing a shared mailbox to set the default author on a shared send.
+
 `send_raw_message` names its imported draft when the import returns an id.
-The MIME import posts the original bytes and cannot add the JSON extended
-property to that write. An acknowledged import without an id records an
-unidentified Created step, and a lost import answer has no lookup handle.
+The [MIME create request][mime-create] carries the original bytes as base64.
+An acknowledged import without a usable id records an unidentified, blocking
+Created step. A lost or unreadable answer or HTTP 5xx records an uncertain
+Created primary without a subject handle. Preserve the caller's MIME, including
+signed content, and do not issue another import on that evidence. Message-ID
+can be absent or shared by multiple imports, so it cannot safely select the
+draft. A definite import refusal still returns its original error.
+
+[mime-create]: https://learn.microsoft.com/en-us/graph/api/user-post-messages?view=graph-rest-1.0
 
 `draft_send` routes by the handle's owner, as `draft_update` and `draft_discard`
 do; an owner no longer configured is refused before any request. With

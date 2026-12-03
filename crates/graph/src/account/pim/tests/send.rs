@@ -814,3 +814,117 @@ async fn graph_send_create_lookup_resumes_without_recreating() {
         );
     }
 }
+
+#[tokio::test]
+async fn structured_send_identity_respects_from_and_shared_mailbox() {
+    let mailbox = "shared@contoso.com";
+    for (send_as, from, expected) in [
+        (None, None, "identity@contoso.com"),
+        (None, Some("author@contoso.com"), "author@contoso.com"),
+        (
+            Some(SendAs::As(PrincipalId(mailbox.into()))),
+            Some("author@contoso.com"),
+            mailbox,
+        ),
+        (
+            Some(SendAs::OnBehalfOf(PrincipalId(mailbox.into()))),
+            None,
+            mailbox,
+        ),
+        (
+            Some(SendAs::OnBehalfOf(PrincipalId(mailbox.into()))),
+            Some("author@contoso.com"),
+            "author@contoso.com",
+        ),
+    ] {
+        let client = GraphClient::new("token");
+        client.script_rest([
+            ScriptedRestResponse::json(reqwest::StatusCode::CREATED, json!({"id": "draft"})),
+            ScriptedRestResponse::empty(reqwest::StatusCode::ACCEPTED),
+        ]);
+        let account = GraphAccount::new_for_tests_with_shared(
+            client.clone(),
+            PushMode::GraphSubscriptions,
+            &[mailbox.into()],
+        );
+        let mut request = bifrost_types::SendRequest::default();
+        request.identity = Some(bifrost_types::IdentityId("identity@contoso.com".into()));
+        request.from = from.map(bifrost_types::Address::bare);
+        request.send_as = send_as;
+        send_message(account, request).await.unwrap();
+        let requests = client.take_rest_requests();
+        assert_eq!(
+            mailbox_address(&requests[0].body.as_ref().unwrap()["from"]),
+            Some(expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn raw_mime_import_reports_unidentified_creation() {
+    use bifrost_net::test_support::Canned;
+    use bifrost_types::{Application, ReplaySafety, StepEffect, StepReplay, TransmissionState};
+    use reqwest::StatusCode;
+
+    let response = |status, body: &'static [u8]| Canned::Response {
+        status,
+        headers: Default::default(),
+        body: Bytes::from_static(body),
+    };
+    for (answer, expected) in [
+        (
+            response(StatusCode::CREATED, br#"{"id":""}"#),
+            Application::NotApplicable,
+        ),
+        (
+            response(StatusCode::CREATED, b"unreadable"),
+            Application::Uncertain,
+        ),
+        (
+            response(StatusCode::SERVICE_UNAVAILABLE, b""),
+            Application::Uncertain,
+        ),
+        (
+            Canned::Error(bifrost_net::Error::Network {
+                message: "response lost".into(),
+                transmission_state: TransmissionState::InFlight,
+                source: None,
+            }),
+            Application::Uncertain,
+        ),
+        (
+            response(StatusCode::BAD_REQUEST, b""),
+            Application::NotApplied,
+        ),
+    ] {
+        let client = GraphClient::new("token");
+        client.script_wire([answer], bifrost_net::RetryPolicy::disabled());
+        let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+        let error = send_raw_message(
+            account,
+            Bytes::from_static(b"Subject: test\r\n\r\nbody"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        match expected {
+            Application::NotApplied => assert!(error.partial_commit().is_none()),
+            Application::NotApplicable => {
+                let record = error.partial_commit().unwrap();
+                assert_eq!(record.primary().effect, None);
+                let created = &record.steps()[0];
+                assert_eq!(created.effect(), Some(StepEffect::Created));
+                assert_eq!(created.replay(), StepReplay::Blocking);
+                assert_eq!(record.plan().replay, ReplaySafety::Never);
+            }
+            _ => {
+                let record = error.partial_commit().unwrap();
+                assert_eq!(record.primary().application, Application::Uncertain);
+                assert_eq!(record.primary().effect, Some(StepEffect::Created));
+                assert!(!record.primary().targets.complete);
+                assert_ne!(record.plan().replay, ReplaySafety::Safe);
+            }
+        }
+        assert_eq!(client.take_rest_requests().len(), 1);
+    }
+}
