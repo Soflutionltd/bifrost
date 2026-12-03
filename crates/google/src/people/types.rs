@@ -101,7 +101,8 @@ pub(crate) struct EmailAddress {
     pub(crate) value: Option<String>,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub(crate) kind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // People returns this localized display value as output only.
+    #[serde(skip_serializing)]
     pub(crate) formatted_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<FieldMetadata>,
@@ -114,7 +115,8 @@ pub(crate) struct PhoneNumber {
     pub(crate) value: Option<String>,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub(crate) kind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // People returns this localized display value as output only.
+    #[serde(skip_serializing)]
     pub(crate) formatted_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<FieldMetadata>,
@@ -137,7 +139,8 @@ pub(crate) struct PeopleAddress {
     pub(crate) country: Option<String>,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub(crate) kind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // People returns this localized display value as output only.
+    #[serde(skip_serializing)]
     pub(crate) formatted_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<FieldMetadata>,

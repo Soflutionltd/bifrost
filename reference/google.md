@@ -609,15 +609,19 @@ base64url message through Gmail. `MailDocument` keeps Gmail
 orchestration (draft-patch apply, hydration) and emits `Bcc:` so Gmail
 learns blind recipients:
 
-- `Date:` is stamped (UTC) on `send_message` only, with
-  `SendRequest::origination_date` when given (resolved before any request)
-  or the send second. Draft MIME carries no
-  `Date`, so `draft_send` hands Gmail exactly what it received before
-  bifrost emitted one; whether Gmail refreshes a supplied `Date` at
-  drafts.send is unverified, and a save-time stamp could go out stale.
+- `send_message` stamps the requested origination instant, or the send
+  second, into the UTC Date header. An explicit `draft_send` origination
+  instant makes bifrost fetch raw MIME and replace the Date in the same
+  `drafts.send` call, preserving other message bytes and the thread id.
+  A DKIM-signed draft retains its header bytes. With no explicit instant,
+  `draft_send` hands Gmail the stored draft as-is. Gmail's Sent view uses
+  the server's `internalDate` on hydration.
 - `send_message` calls `users.messages.send`. Inline attachments are
   encoded into the MIME tree. Pre-uploaded attachment handles are
   unsupported (Gmail has no separate message-attachment upload).
+- An HTTP 5xx from `messages.send` or `drafts.send` records an uncertain
+  submission. Gmail may already have queued the message, so an outbox
+  observes the outcome before retrying.
 - `draft_create`, `draft_update`, `draft_discard`, `draft_send` call
   Gmail drafts endpoints. `draft_update` fetches the draft in `full`,
   projects editable fields into `MailDocument`, applies the patch, then
@@ -736,10 +740,12 @@ Update fetches the raw `Person`, preserves its CONTACT source identity and
 requires that source's ETag, and replaces only
 fields named by the shared `ContactPatch`. Display-name updates rewrite the
 first modeled name's given/family split while preserving unmodeled People name
-fields and additional name entries. Custom email and phone labels use People
-`type=custom` plus `formattedType`; postal addresses map through the shared
-`ContactAddress` model. Create and update encode preferred emails, phones and
-postal addresses with `metadata.sourcePrimary`, the People preference for
+fields and additional name entries. Create and update send email, phone and
+postal address labels verbatim in the writable People `type` field, so a
+custom label survives a save. People supplies `formattedType` as an output-only
+display value. Readers use it as a fallback when People returns the literal
+`custom` type with a nonempty display label. Create and update encode preferred
+emails, phones and postal addresses with `metadata.sourcePrimary`, the People preference for
 the contact source. Readers continue to use the merged `metadata.primary`
 from People responses. Contact search sends the People empty-query warmup
 before `searchContacts` so the cache is populated after mutations; a transient

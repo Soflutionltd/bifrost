@@ -967,14 +967,14 @@ fn person_from_create(contact: &ContactCreate) -> Person {
             .map(|display_name| vec![name_from_display_name(display_name)]),
         email_addresses: non_empty(contact.emails.iter().map(|email| EmailAddress {
             value: Some(email.value.clone()),
-            kind: people_type(email.kind.as_deref()).map(ToString::to_string),
-            formatted_type: people_formatted_type(email.kind.as_deref()).map(ToString::to_string),
+            kind: email.kind.clone(),
+            formatted_type: None,
             metadata: FieldMetadata::for_preference(email.is_primary),
         })),
         phone_numbers: non_empty(contact.phones.iter().map(|phone| PhoneNumber {
             value: Some(phone.value.clone()),
-            kind: people_type(phone.kind.as_deref()).map(ToString::to_string),
-            formatted_type: people_formatted_type(phone.kind.as_deref()).map(ToString::to_string),
+            kind: phone.kind.clone(),
+            formatted_type: None,
             metadata: FieldMetadata::for_preference(phone.is_primary),
         })),
         organizations: non_empty(contact.organizations.iter().map(|org| Organization {
@@ -1020,16 +1020,16 @@ fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) {
     if let Some(emails) = &patch.emails {
         person.email_addresses = non_empty(emails.iter().map(|email| EmailAddress {
             value: Some(email.value.clone()),
-            kind: people_type(email.kind.as_deref()).map(ToString::to_string),
-            formatted_type: people_formatted_type(email.kind.as_deref()).map(ToString::to_string),
+            kind: email.kind.clone(),
+            formatted_type: None,
             metadata: FieldMetadata::for_preference(email.is_primary),
         }));
     }
     if let Some(phones) = &patch.phones {
         person.phone_numbers = non_empty(phones.iter().map(|phone| PhoneNumber {
             value: Some(phone.value.clone()),
-            kind: people_type(phone.kind.as_deref()).map(ToString::to_string),
-            formatted_type: people_formatted_type(phone.kind.as_deref()).map(ToString::to_string),
+            kind: phone.kind.clone(),
+            formatted_type: None,
             metadata: FieldMetadata::for_preference(phone.is_primary),
         }));
     }
@@ -1163,22 +1163,13 @@ fn update_fields_for_patch(patch: &ContactPatch) -> String {
     fields.join(",")
 }
 
+// Preserve stored labels verbatim and accept responses that expose a custom
+// label only through the output-only display field.
 fn people_kind(kind: Option<String>, formatted_type: Option<String>) -> Option<String> {
     match (kind.as_deref(), formatted_type) {
         (Some("custom"), Some(label)) if !label.is_empty() => Some(label),
         _ => kind,
     }
-}
-
-fn people_type(kind: Option<&str>) -> Option<&str> {
-    kind.map(|kind| match kind {
-        "home" | "work" | "other" | "mobile" | "main" | "homeFax" | "workFax" | "pager" => kind,
-        _ => "custom",
-    })
-}
-
-fn people_formatted_type(kind: Option<&str>) -> Option<&str> {
-    kind.filter(|kind| people_type(Some(kind)) == Some("custom"))
 }
 
 fn address_from_people(address: PeopleAddress) -> bifrost_types::ContactAddress {
@@ -1208,8 +1199,8 @@ fn address_to_people(address: &bifrost_types::ContactAddress) -> PeopleAddress {
         region: address.region.clone(),
         postal_code: address.postal_code.clone(),
         country: address.country.clone(),
-        kind: people_type(address.kind.as_deref()).map(ToString::to_string),
-        formatted_type: people_formatted_type(address.kind.as_deref()).map(ToString::to_string),
+        kind: address.kind.clone(),
+        formatted_type: None,
         metadata: FieldMetadata::for_preference(address.is_primary),
     }
 }
@@ -1714,7 +1705,7 @@ mod tests {
             phone_numbers: Some(vec![PhoneNumber {
                 value: Some("+123".to_string()),
                 kind: Some("mobile".to_string()),
-                formatted_type: None,
+                formatted_type: Some("Mobile".to_string()),
                 metadata: None,
             }]),
             organizations: Some(vec![Organization {
@@ -1730,7 +1721,7 @@ mod tests {
                 postal_code: Some("N1".to_string()),
                 country: Some("UK".to_string()),
                 kind: Some("home".to_string()),
-                formatted_type: None,
+                formatted_type: Some("Home".to_string()),
                 metadata: Some(FieldMetadata {
                     primary: Some(true),
                     source_primary: None,
@@ -1745,6 +1736,11 @@ mod tests {
             }]),
             memberships: None,
         };
+
+        let body = serde_json::to_value(&person).unwrap();
+        for (field, index) in [("emailAddresses", 1), ("phoneNumbers", 0), ("addresses", 0)] {
+            assert!(body[field][index].get("formattedType").is_none());
+        }
 
         let card = contact_from_person(person, ContactCorpus::Main);
         assert_eq!(card.id.0, "people/c1");
@@ -1858,27 +1854,54 @@ mod tests {
     }
 
     #[test]
-    fn create_maps_custom_labels_to_formatted_type() {
-        let payload = person_from_create(&ContactCreate {
+    fn contact_writes_serialize_custom_labels_as_type() {
+        let contact = ContactCreate {
             emails: vec![ContactEmail {
-                value: "ada@example.test".to_string(),
-                kind: Some("lab".to_string()),
+                value: "ada@example.test".into(),
+                kind: Some("Research Lab".into()),
                 is_primary: false,
             }],
             phones: vec![ContactPhone {
-                value: "+123".to_string(),
-                kind: Some("radio".to_string()),
+                value: "+123".into(),
+                kind: Some("Radio".into()),
+                is_primary: false,
+            }],
+            addresses: vec![bifrost_types::ContactAddress {
+                kind: Some("Field Office".into()),
+                formatted: None,
+                street: vec!["1 Analytical Way".into()],
+                locality: None,
+                region: None,
+                postal_code: None,
+                country: None,
                 is_primary: false,
             }],
             ..ContactCreate::default()
-        });
-        let email = &payload.email_addresses.unwrap()[0];
-        let phone = &payload.phone_numbers.unwrap()[0];
+        };
+        let created = person_from_create(&contact);
+        let mut updated = person_from_create(&ContactCreate::default());
+        apply_patch_to_person(
+            &mut updated,
+            &ContactPatch {
+                emails: Some(contact.emails),
+                phones: Some(contact.phones),
+                addresses: Some(contact.addresses),
+                ..ContactPatch::default()
+            },
+        );
 
-        assert_eq!(email.kind.as_deref(), Some("custom"));
-        assert_eq!(email.formatted_type.as_deref(), Some("lab"));
-        assert_eq!(phone.kind.as_deref(), Some("custom"));
-        assert_eq!(phone.formatted_type.as_deref(), Some("radio"));
+        for person in [created, updated] {
+            let body = serde_json::to_value(person).unwrap();
+            for (field, label) in [
+                ("emailAddresses", "Research Lab"),
+                ("phoneNumbers", "Radio"),
+                ("addresses", "Field Office"),
+            ] {
+                let entry = &body[field][0];
+                assert_eq!(entry["type"], serde_json::json!(label));
+                assert!(entry.get("formattedType").is_none());
+            }
+        }
     }
 
     #[test]
