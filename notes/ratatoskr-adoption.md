@@ -328,10 +328,11 @@ at spec time.
     read-only; the false case reports `Unsupported(UpdateFlags)`). Rides the same
     `ConvenienceShape` dispatch as `mark_replied`/`mark_forwarded` - no new
     operation variant.
-  - **B-3 (draft-update new-id)** - confirmed uniform by construction:
-    `draft_update` returns `Result<(), _>` and surfaces no post-update id, so the
-    new-id contract is identical across all four mail crates (the consumer keeps
-    its `DraftHandle`; impls remap internally).
+  - **B-3 (draft-update new-id)** - reversed 2026-12-03: `draft_update` now
+    returns `DraftUpdated` with the draft's handle afterwards, and the consumer
+    adopts it. JMAP saves an edit as a replacement Email (RFC 8621 makes a
+    stored Email's content immutable) and has no durable id map to remap
+    through; Graph and Gmail return the same handle. See `reference/jmap.md`.
   - **A-3 / A-4 / A-5 dispatch** - verified (not rebuilt): the uniform
     `vacation_*` / `contact_*` / `event_*` trait surface already absorbs
     ratatoskr's `match source:&str` / `match CalendarProvider` / six-per-provider

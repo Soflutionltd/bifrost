@@ -3,7 +3,7 @@
 use super::{MailAccount, to_acct_err};
 use crate::core::SetCreate;
 use crate::email::{
-    DRAFT_KEYWORD, EmailAddress as JmapEmailAddress, EmailBodyPart, EmailBodyValue, EmailPatch,
+    DRAFT_KEYWORD, EmailAddress as JmapEmailAddress, EmailBodyPart, EmailBodyValue,
 };
 use crate::mailbox::MailboxId;
 use crate::sync::error::invalid_attachment_handle;
@@ -122,143 +122,31 @@ async fn apply_body_to_create(
         op,
     )
     .await?;
-    if let Some(structure) = body.body_structure {
-        create.body_structure(structure);
-    }
+    // RFC 8621 section 4.6: a create that gives bodyStructure must not also
+    // give textBody, htmlBody or attachments.
+    create.body_structure(body.body_structure);
     for (id, value) in body.body_values {
         create.body_value(id, value);
-    }
-    for part in body.text_body {
-        create.text_body(part);
-    }
-    for part in body.html_body {
-        create.html_body(part);
-    }
-    for part in body.attachments {
-        create.attachment(part);
-    }
-    Ok(())
-}
-
-pub(super) async fn apply_draft_patch_to_email_patch(
-    mail: &MailAccount,
-    email_patch: &mut EmailPatch,
-    patch: bifrost_types::DraftPatch,
-    op: AccountOperation,
-) -> Result<(), AccountError> {
-    if let Some(from) = patch.from {
-        match from {
-            Some(value) => {
-                email_patch
-                    .raw_property("from", &vec![address_to_jmap(value)])
-                    .map_err(crate::Error::RequestEncode)
-                    .map_err(to_acct_err(op))?;
-            }
-            None => {
-                email_patch.null_property("from");
-            }
-        }
-    }
-    if let Some(to) = patch.to {
-        let values = to.into_iter().map(address_to_jmap).collect::<Vec<_>>();
-        email_patch
-            .raw_property("to", &values)
-            .map_err(crate::Error::RequestEncode)
-            .map_err(to_acct_err(op))?;
-    }
-    if let Some(cc) = patch.cc {
-        let values = cc.into_iter().map(address_to_jmap).collect::<Vec<_>>();
-        email_patch
-            .raw_property("cc", &values)
-            .map_err(crate::Error::RequestEncode)
-            .map_err(to_acct_err(op))?;
-    }
-    if let Some(bcc) = patch.bcc {
-        let values = bcc.into_iter().map(address_to_jmap).collect::<Vec<_>>();
-        email_patch
-            .raw_property("bcc", &values)
-            .map_err(crate::Error::RequestEncode)
-            .map_err(to_acct_err(op))?;
-    }
-    if let Some(reply_to) = patch.reply_to {
-        let values = reply_to
-            .into_iter()
-            .map(address_to_jmap)
-            .collect::<Vec<_>>();
-        email_patch
-            .raw_property("replyTo", &values)
-            .map_err(crate::Error::RequestEncode)
-            .map_err(to_acct_err(op))?;
-    }
-    if let Some(subject) = patch.subject {
-        if let Some(subject) = subject {
-            email_patch.subject(subject);
-        } else {
-            email_patch.null_property("subject");
-        }
-    }
-    if let Some(in_reply_to) = patch.in_reply_to {
-        if let Some(in_reply_to) = in_reply_to {
-            email_patch
-                .raw_property("inReplyTo", &vec![in_reply_to])
-                .map_err(crate::Error::RequestEncode)
-                .map_err(to_acct_err(op))?;
-        } else {
-            email_patch.null_property("inReplyTo");
-        }
-    }
-    if let Some(references) = patch.references {
-        email_patch
-            .raw_property("references", &references)
-            .map_err(crate::Error::RequestEncode)
-            .map_err(to_acct_err(op))?;
-    }
-    if patch.body_text.is_some()
-        || patch.body_html.is_some()
-        || patch.attachments_inline.is_some()
-        || patch.attachments_uploaded.is_some()
-    {
-        let body = build_body(
-            mail,
-            patch.body_text.flatten(),
-            patch.body_html.flatten(),
-            patch.attachments_inline.unwrap_or_default(),
-            patch.attachments_uploaded.unwrap_or_default(),
-            op,
-        )
-        .await?;
-        if let Some(structure) = body.body_structure {
-            email_patch
-                .raw_property("bodyStructure", &structure)
-                .map_err(crate::Error::RequestEncode)
-                .map_err(to_acct_err(op))?;
-        }
-        email_patch
-            .raw_property("bodyValues", &body.body_values)
-            .map_err(crate::Error::RequestEncode)
-            .map_err(to_acct_err(op))?;
-        email_patch
-            .raw_property("textBody", &body.text_body)
-            .map_err(crate::Error::RequestEncode)
-            .map_err(to_acct_err(op))?;
-        email_patch
-            .raw_property("htmlBody", &body.html_body)
-            .map_err(crate::Error::RequestEncode)
-            .map_err(to_acct_err(op))?;
-        email_patch
-            .raw_property("attachments", &body.attachments)
-            .map_err(crate::Error::RequestEncode)
-            .map_err(to_acct_err(op))?;
     }
     Ok(())
 }
 
 pub(super) struct BuiltBody {
-    pub(super) body_structure: Option<EmailBodyPart>,
+    pub(super) body_structure: EmailBodyPart,
     pub(super) body_values: HashMap<String, EmailBodyValue>,
-    pub(super) text_body: Vec<EmailBodyPart>,
-    pub(super) html_body: Vec<EmailBodyPart>,
-    pub(super) attachments: Vec<EmailBodyPart>,
+}
+
+/// A new text leaf whose content travels in `bodyValues` under `part_id`.
+pub(super) fn text_leaf(
+    part_id: &str,
+    content_type: &str,
+    text: String,
+    body_values: &mut HashMap<String, EmailBodyValue>,
+) -> EmailBodyPart {
+    body_values.insert(part_id.to_string(), EmailBodyValue::from(text));
+    EmailBodyPart::new()
+        .with_part_id(part_id)
+        .with_content_type(content_type)
 }
 
 pub(super) async fn build_body(
@@ -270,35 +158,58 @@ pub(super) async fn build_body(
     op: AccountOperation,
 ) -> Result<BuiltBody, AccountError> {
     let mut body_values = HashMap::new();
-    let mut text_body = Vec::new();
-    let mut html_body = Vec::new();
     let mut body_parts = Vec::new();
 
     if let Some(text) = text {
-        let part = EmailBodyPart::new()
-            .with_part_id("text")
-            .with_content_type("text/plain");
-        body_values.insert("text".to_string(), EmailBodyValue::from(text));
-        text_body.push(part.clone());
-        body_parts.push(part);
+        body_parts.push(text_leaf("text", "text/plain", text, &mut body_values));
     }
     if let Some(html) = html {
-        let part = EmailBodyPart::new()
-            .with_part_id("html")
-            .with_content_type("text/html");
-        body_values.insert("html".to_string(), EmailBodyValue::from(html));
-        html_body.push(part.clone());
-        body_parts.push(part);
+        body_parts.push(text_leaf("html", "text/html", html, &mut body_values));
     }
     if body_parts.is_empty() {
-        let part = EmailBodyPart::new()
-            .with_part_id("text")
-            .with_content_type("text/plain");
-        body_values.insert("text".to_string(), EmailBodyValue::from(""));
-        text_body.push(part.clone());
-        body_parts.push(part);
+        body_parts.push(text_leaf(
+            "text",
+            "text/plain",
+            String::new(),
+            &mut body_values,
+        ));
     }
+    let attachments = attachment_parts(mail, inline, uploaded, op).await?;
 
+    let content = if body_parts.len() == 1 {
+        body_parts.remove(0)
+    } else {
+        body_parts.into_iter().fold(
+            EmailBodyPart::new().with_content_type("multipart/alternative"),
+            EmailBodyPart::with_sub_part,
+        )
+    };
+    let body_structure = if attachments.is_empty() {
+        content
+    } else {
+        attachments.into_iter().fold(
+            EmailBodyPart::new()
+                .with_content_type("multipart/mixed")
+                .with_sub_part(content),
+            EmailBodyPart::with_sub_part,
+        )
+    };
+
+    Ok(BuiltBody {
+        body_structure,
+        body_values,
+    })
+}
+
+/// The attachment leaves for caller-supplied attachments: inline bytes are
+/// uploaded, uploaded handles are copied into `mail`'s account when they
+/// belong to another.
+pub(super) async fn attachment_parts(
+    mail: &MailAccount,
+    inline: Vec<bifrost_types::AttachmentInline>,
+    uploaded: Vec<bifrost_types::AttachmentHandle>,
+    op: AccountOperation,
+) -> Result<Vec<EmailBodyPart>, AccountError> {
     let mut attachments = Vec::new();
     for attachment in inline {
         let blob = mail
@@ -319,6 +230,10 @@ pub(super) async fn build_body(
         }) && !cid.is_empty()
         {
             part = part.with_content_id(cid);
+        } else {
+            // Explicit, so a later draft edit reads the part as an attachment
+            // whatever its media type.
+            part = part.with_disposition("attachment");
         }
         attachments.push(part);
     }
@@ -327,40 +242,15 @@ pub(super) async fn build_body(
             return Err(invalid_attachment_handle(op));
         };
         let blob_id = copy_attachment_blob(mail, &source_account, blob_id, op).await?;
-        let mut part = EmailBodyPart::new().with_blob_id(blob_id);
+        let mut part = EmailBodyPart::new()
+            .with_blob_id(blob_id)
+            .with_disposition("attachment");
         if let Some(mime) = mime {
             part = part.with_content_type(mime);
         }
         attachments.push(part);
     }
-
-    let content = if body_parts.len() == 1 {
-        body_parts.remove(0)
-    } else {
-        body_parts.into_iter().fold(
-            EmailBodyPart::new().with_content_type("multipart/alternative"),
-            EmailBodyPart::with_sub_part,
-        )
-    };
-    let body_structure = if attachments.is_empty() {
-        Some(content)
-    } else {
-        let mut mixed = EmailBodyPart::new()
-            .with_content_type("multipart/mixed")
-            .with_sub_part(content);
-        for attachment in &attachments {
-            mixed = mixed.with_sub_part(attachment.clone());
-        }
-        Some(mixed)
-    };
-
-    Ok(BuiltBody {
-        body_structure,
-        body_values,
-        text_body,
-        html_body,
-        attachments,
-    })
+    Ok(attachments)
 }
 
 pub(super) fn encode_attachment_handle(

@@ -1297,8 +1297,8 @@ impl Account for ImapAccount {
         &self,
         _draft: DraftHandle,
         _patch: DraftPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
-        settings::unsupported_unit(AccountOperation::DraftUpdate)
+    ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
+        settings::unsupported_value(AccountOperation::DraftUpdate)
     }
 
     fn draft_discard(&self, draft: DraftHandle) -> AccountFuture<Result<(), AccountError>> {

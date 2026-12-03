@@ -141,28 +141,51 @@ here, and the reader would have to project the same property for a round
 trip. If they hold, the refusal could become a write. Needs a live probe
 before build.
 
-## BUG-221 - JMAP draft update ignores `DraftPatch::identity`
+## BUG-250 - An immediate JMAP `draft_send` submits without an `identityId`
 
-**Reported by:** the JMAP scheduled `draft_send` work (lateral).
+**Reported by:** the JMAP draft replacement work (lateral; found in spar).
 
-Draft create now resolves an identity-only patch to the identity's `From`.
-`draft_update` (`crates/jmap/src/sync/pim/drafts.rs`) still does not apply a
-changed `DraftPatch::identity`: RFC 8621 makes `From` immutable on an existing
-Email, so persisting it needs the replacement flow BUG-225 describes, returning
-a new draft handle and keeping the original until the replacement is confirmed.
+`draft_send` (`crates/jmap/src/sync/pim/submission.rs`) sets the
+`EmailSubmission` `identityId` only on the scheduled path, which resolves it
+from the draft's From. An immediate `draft_send` creates the submission
+without one, although RFC 8621 section 7 makes `identityId` a required
+property, so a conforming server can refuse every immediate send of a saved
+draft. The scheduled path's From-to-identity resolution
+(`draft_sending_identity`) is the likely fix for both.
 
-## BUG-225 - JMAP `draft_update` patches immutable Email properties in place
+## BUG-251 - Gmail `draft_update` and Graph draft saves ignore `DraftPatch::identity`
 
-**Reported by:** the JMAP draft identity work (lateral).
+**Reported by:** the JMAP draft replacement work (lateral).
 
-RFC 8621 makes `From`, the other header properties and the body immutable once
-an Email exists, but `draft_update` (`crates/jmap/src/sync/pim/drafts.rs`) sends
-in-place `Email/set` patches to them. A conforming server can reject every
-content edit of a saved draft. Fixing it needs a replacement flow: create the
-edited Email, return its new handle, and destroy the original only once the
-replacement is confirmed, with a partial-commit record for a failure between
-the legs. The `draft_update` signature returns no handle today, so this is a
-trait change.
+JMAP draft create and update, and Gmail draft create, save an identity-only
+patch's address as From. Gmail `draft_update`
+(`crates/google/src/account/pim/compose.rs`) records the identity but renders
+the stored From, so an identity-only edit keeps the old sender. Graph's
+`message_from_draft_patch` (`crates/graph/src/account/pim/drafts.rs`) never
+reads the field on create or update, and reports success for an identity-only
+edit. The `DraftPatch::identity` doc states the gap.
+
+## BUG-252 - JMAP draft replacement residuals
+
+**Reported by:** the JMAP draft replacement work (spar).
+
+Three limits of the JMAP `draft_update` replacement flow
+(`crates/jmap/src/sync/pim/draft_update.rs`, `draft_edit.rs`), each needing a
+ruling rather than a fix in place:
+
+- A named inline resource (a Content-ID or Content-Location, no attachment
+  disposition) cannot be removed. A full attachment list always keeps it,
+  because no reading of the HTML proves it unused, so an image the user
+  deleted from the body stays as a hidden part. Removal needs an explicit
+  per-part operation or a `DraftPatch` field naming the parts to drop.
+- An uncertain replacement create records a Blocking `Created` with unknown
+  targets. The Message-ID minted for the replacement is not in the evidence,
+  so a consumer cannot find a replacement that may have landed except by hand.
+- The write legs share `write_leg_error` with the reschedule legs, and so
+  inherit the misclassification filed in `notes/todo.md` ("JMAP reschedule leg
+  classifier misjudges two error shapes"). A plain acknowledged HTTP refusal of
+  the replacement create becomes an uncertain Blocking create, and of the
+  destroy becomes `OriginalDraft::Unconfirmed` instead of `Retained`.
 
 ## BUG-256 - A raw SMTP address header can emit a different recipient list than it parses as
 

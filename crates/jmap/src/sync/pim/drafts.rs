@@ -1,12 +1,10 @@
 //! Draft editing and attachment upload doors.
 
-use super::body::{
-    apply_draft_patch_to_email_patch, build_email_create_from_draft, encode_attachment_handle,
-};
+use super::body::{build_email_create_from_draft, encode_attachment_handle};
 use super::containers::role_mailbox;
-use super::mail_mutation::{destroy_emails, send_email_set};
+use super::mail_mutation::destroy_emails;
 use super::{MailAccount, to_acct_err};
-use crate::email::{EmailId, EmailPatch, EmailSet};
+use crate::email::{EmailId, EmailSet};
 use crate::sync::error::answer_error;
 use crate::sync::state_cache;
 use bifrost_types::{AccountError, AccountFuture, AccountOperation, AccountStream, FolderRole};
@@ -55,12 +53,14 @@ pub(crate) fn attachment_upload<C: crate::core::capability::Capability>(
 }
 
 // Preserve an explicitly supplied From (including a clear). For an
-// identity-only create, persist the sender the user chose.
-async fn apply_draft_identity(
+// identity-only save, persist the sender the user chose. Runs on the
+// caller's patch, before any merge with a stored draft, so a stored From
+// never masks the identity the caller asked for.
+pub(super) async fn apply_draft_identity(
     mail: &MailAccount,
     mut patch: bifrost_types::DraftPatch,
+    operation: AccountOperation,
 ) -> Result<bifrost_types::DraftPatch, AccountError> {
-    let operation = AccountOperation::DraftCreate;
     if let (None, Some(identity)) = (&patch.from, patch.identity.as_ref()) {
         let selected = super::settings::primary_sending_identity(mail, identity)
             .await
@@ -94,7 +94,7 @@ pub(crate) fn draft_create(
     let email_states = mail.email_states.clone();
 
     Box::pin(async move {
-        let patch = apply_draft_identity(&mail, patch).await?;
+        let patch = apply_draft_identity(&mail, patch, AccountOperation::DraftCreate).await?;
         let draft_mailbox =
             role_mailbox(&mail, FolderRole::Drafts, AccountOperation::DraftCreate).await?;
         let create = build_email_create_from_draft(
@@ -128,39 +128,6 @@ pub(crate) fn draft_create(
             "Email/set",
         )
         .map(bifrost_types::DraftHandle))
-    })
-}
-
-pub(crate) fn draft_update(
-    mail: MailAccount,
-    draft: bifrost_types::DraftHandle,
-    patch: bifrost_types::DraftPatch,
-) -> AccountFuture<Result<(), AccountError>> {
-    Box::pin(async move {
-        // RFC 8621 section 4.1.3 makes From immutable. Persisting an
-        // identity change on an existing draft requires a replacement Email.
-        let email_id = EmailId::new(draft.0);
-        let mut email_patch = EmailPatch::default();
-        apply_draft_patch_to_email_patch(
-            &mail,
-            &mut email_patch,
-            patch,
-            AccountOperation::DraftUpdate,
-        )
-        .await?;
-        let email_id_for_set = email_id.clone();
-        let mut response = send_email_set(&mail, AccountOperation::DraftUpdate, move || {
-            let mut set = EmailSet::new();
-            set.update_item(email_id_for_set.clone(), email_patch.clone());
-            set
-        })
-        .await?;
-        response
-            .updated(&email_id)
-            .map_err(crate::sync::error::answer_error(
-                AccountOperation::DraftUpdate,
-            ))?;
-        Ok(())
     })
 }
 

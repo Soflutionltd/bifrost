@@ -772,7 +772,7 @@ impl Account for FlagsAccount {
         &self,
         _draft: DraftHandle,
         _patch: DraftPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
         Box::pin(async { Err(unsupported(bifrost_types::AccountOperation::DraftUpdate)) })
     }
 
@@ -2801,7 +2801,7 @@ impl Account for ReassertAccount {
         &self,
         _draft: DraftHandle,
         _patch: DraftPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
         self.inner.draft_update(_draft, _patch)
     }
     fn draft_discard(&self, _draft: DraftHandle) -> AccountFuture<Result<(), AccountError>> {

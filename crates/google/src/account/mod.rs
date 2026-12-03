@@ -885,7 +885,7 @@ impl Account for GoogleAccount {
         &self,
         draft: DraftHandle,
         patch: DraftPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
         self.shutdown_future(
             AccountOperation::DraftUpdate,
             pim::draft_update(

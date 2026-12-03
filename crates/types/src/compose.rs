@@ -491,9 +491,23 @@ pub fn validate_scheduled(
 /// just the body and leave the recipient list alone. Empty `Vec`s
 /// in the optional collection fields (e.g. `to: Some(vec![])`)
 /// explicitly clear the collection; `None` leaves it unchanged.
+///
+/// On `draft_update`, `attachments_inline: Some(_)` is the draft's full
+/// attachment list: it replaces the attachments the draft already has, while
+/// `attachments_uploaded: Some(_)` adds to them. On JMAP, the full list
+/// replaces only visible attachments (an attachment disposition, or no
+/// Content-ID or Content-Location). A named inline resource the body may
+/// show is kept unless a new part with the same Content-ID takes its place,
+/// because no reading of the HTML can prove it unused. Two new parts with
+/// one Content-ID are refused.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct DraftPatch {
+    /// The sending identity the draft should use. When `from` is `None`,
+    /// JMAP `draft_create` and `draft_update` and Gmail `draft_create` save
+    /// this identity's address as From; an explicit `from` (including a
+    /// clear) takes precedence. Gmail `draft_update` and Graph draft saves do
+    /// not yet apply it, so a consumer there sets `from` itself.
     pub identity: Option<IdentityId>,
     pub from: Option<Option<Address>>,
     pub to: Option<Vec<Address>>,
@@ -507,6 +521,85 @@ pub struct DraftPatch {
     pub attachments_uploaded: Option<Vec<AttachmentHandle>>,
     pub in_reply_to: Option<Option<String>>,
     pub references: Option<Vec<String>>,
+}
+
+/// What `draft_update` returns once the edit was saved.
+///
+/// A provider either edits the draft in place (Graph, Gmail: the handle is
+/// unchanged) or saves the edit as a new draft and retires the old one (JMAP,
+/// whose stored Emails are immutable apart from keywords and mailboxes, RFC
+/// 8621 section 4.6). The consumer adopts [`Self::draft`] as the draft's
+/// handle before it saves, sends or discards the draft again: after a
+/// replacement the old handle names the previous version, or nothing.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+#[must_use]
+pub struct DraftUpdated {
+    /// The handle the edited draft now has. Unidentified when the server
+    /// acknowledged the replacement without naming it (see
+    /// [`crate::Created`]); the previous version is then always kept.
+    pub draft: crate::Created<DraftHandle>,
+    /// What became of the version the call was given.
+    pub original: OriginalDraft,
+    /// `false` when the server reported storing a different message than
+    /// the one written (a JMAP server may repair an imported message, RFC
+    /// 8621 section 4.8). The replacement exists and the original is kept,
+    /// but which parts of the patch survived the repair is unknown: show the
+    /// user the stored draft before sending it.
+    pub stored_as_written: bool,
+}
+
+impl DraftUpdated {
+    /// The draft was edited in place and keeps its handle.
+    pub fn in_place(draft: DraftHandle) -> Self {
+        Self {
+            draft: crate::Created::identified(draft),
+            original: OriginalDraft::EditedInPlace,
+            stored_as_written: true,
+        }
+    }
+
+    /// The edit was saved as a new draft; `original` says what became of the
+    /// version the call was given.
+    pub fn replaced(draft: crate::Created<DraftHandle>, original: OriginalDraft) -> Self {
+        Self {
+            draft,
+            original,
+            stored_as_written: true,
+        }
+    }
+
+    /// The replacement was stored in a form that differs from what was
+    /// written; see [`Self::stored_as_written`].
+    pub fn server_modified(mut self) -> Self {
+        self.stored_as_written = false;
+        self
+    }
+}
+
+/// The previous version of a draft after `draft_update`. Every variant other
+/// than `EditedInPlace` means the edit itself is saved: none of them asks the
+/// consumer to save it again, which would duplicate the draft.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum OriginalDraft {
+    /// The same object holds the edit; the handle did not change.
+    EditedInPlace,
+    /// The previous version was removed, or was observed already gone. This
+    /// says nothing about another save of the same version: two concurrent
+    /// edits of one draft can each leave a replacement, and both survive.
+    Replaced,
+    /// This call did not remove the previous version; the old handle is not
+    /// verified live. `error` is the removal leg's failure when it was tried
+    /// and refused. `None` means it was kept on purpose: the replacement is
+    /// unidentified, the server's stored copy could not be verified as the
+    /// edit that was written, or the previous version changed after it was
+    /// read (an enterprise user whose draft changed elsewhere expects to keep
+    /// both versions, never to lose one).
+    Retained { error: Option<crate::AccountError> },
+    /// The removal was sent but its outcome is unknown: the previous version
+    /// may or may not remain. The edit itself is saved; never save it again.
+    Unconfirmed { error: crate::AccountError },
 }
 
 /// Engine-facing identity id. Distinct from `ObjectId` because

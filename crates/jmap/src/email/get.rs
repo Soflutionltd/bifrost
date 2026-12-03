@@ -169,6 +169,12 @@ impl Email {
         self.preview.take()
     }
 
+    /// The raw top-level header fields, when the `headers` property was
+    /// requested.
+    pub(crate) fn header_list(&self) -> Option<&[EmailHeader]> {
+        self.header_list.as_deref()
+    }
+
     #[cfg(feature = "debug")]
     pub(crate) fn into_test(self) -> super::TestEmail {
         self.into()

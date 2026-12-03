@@ -976,12 +976,16 @@ impl Account for JmapAccount {
         &self,
         draft: DraftHandle,
         patch: DraftPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
         let draft_account = match self.draft_account(AccountOperation::DraftUpdate) {
             Ok(account) => account,
             Err(error) => return Box::pin(async move { Err(error) }),
         };
-        pim::draft_update(draft_account, draft, patch)
+        let submission = self
+            .registry
+            .family(&self.registry.families.submission)
+            .cloned();
+        pim::draft_update(draft_account, submission, draft, patch)
     }
 
     fn draft_discard(&self, draft: DraftHandle) -> AccountFuture<Result<(), AccountError>> {

@@ -177,7 +177,7 @@ macro_rules! dav_unsupported_account_methods {
         &self,
         _draft: DraftHandle,
         _patch: DraftPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
         $crate::collection_account::DavCollectionAccount::<$dialect>::unsupported_future(AccountOperation::DraftUpdate)
     }
 

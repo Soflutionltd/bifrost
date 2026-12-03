@@ -152,6 +152,12 @@ pub(crate) struct Email {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) preview: Option<String>,
 
+    /// The raw top-level header fields, in message order (the `headers`
+    /// property, RFC 8621 section 4.1.3).
+    #[serde(rename = "headers")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) header_list: Option<Vec<EmailHeader>>,
+
     #[serde(flatten)]
     #[serde(deserialize_with = "deserialize_headers")]
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]

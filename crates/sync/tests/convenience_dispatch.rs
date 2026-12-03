@@ -351,7 +351,7 @@ impl Account for RecorderAccount {
         &self,
         _draft: DraftHandle,
         _patch: DraftPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
         Box::pin(async { Err(unsupported(AccountOperation::DraftUpdate)) })
     }
 

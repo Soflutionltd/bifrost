@@ -379,18 +379,8 @@ async fn an_omitted_mail_set_answer_is_a_partial_response() {
         crate::sync::registry::Slot::new(client, "primary")
     };
     let states = send_state_map;
-    let mut patch = bifrost_types::DraftPatch::default();
-    patch.subject = Some(Some("s".into()));
-
-    let update = draft_update(
-        crate::sync::registry::Slot::from_test(mail(), states()),
-        bifrost_types::DraftHandle("d1".into()),
-        patch,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(update.kind(), &partial, "{update:?}");
-
+    // `draft_update` reads the stored draft before it writes; its omitted
+    // replacement answer is pinned with the draft-update tests.
     let discard = draft_discard(
         crate::sync::registry::Slot::from_test(mail(), states()),
         bifrost_types::DraftHandle("d1".into()),
@@ -2971,16 +2961,9 @@ async fn foreign_send_copies_uploaded_attachment_into_its_account() {
         Some("image/png"),
     ));
 
-    let body = build_body(
-        &shared,
-        None,
-        None,
-        Vec::new(),
-        vec![handle],
-        AccountOperation::Send,
-    )
-    .await
-    .expect("cross-account handle is copied before Email/set");
+    let attachments = attachment_parts(&shared, Vec::new(), vec![handle], AccountOperation::Send)
+        .await
+        .expect("cross-account handle is copied before Email/set");
 
     let copy = transport.calls("Blob/copy");
     assert_eq!(copy.len(), 1);
@@ -2988,12 +2971,12 @@ async fn foreign_send_copies_uploaded_attachment_into_its_account() {
     assert_eq!(copy[0]["accountId"], "shared");
     assert_eq!(copy[0]["blobIds"], serde_json::json!(["source-blob"]));
     assert_eq!(
-        body.attachments[0]
+        attachments[0]
             .blob_id()
             .map(crate::core::id::BlobId::as_str),
         Some("copy-source-blob")
     );
-    assert_eq!(body.attachments[0].content_type(), Some("image/png"));
+    assert_eq!(attachments[0].content_type(), Some("image/png"));
 }
 
 #[test]

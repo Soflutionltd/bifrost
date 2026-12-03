@@ -1284,15 +1284,93 @@ is decoded from its owner-qualified id, exactly like a message's (the
 thread-routing section below); other target shapes are left to
 `resolve_target`'s `Unsupported`.
 
-`attachment_upload` stores bytes through the upload URL in the same account selected for draft editing (Submission when present, otherwise Mail), and returns an opaque handle carrying both the blob id and its source account. Blob ids are account scoped: a send to another account uses `Blob/copy` and the destination id before constructing the Email body. Handles without a source account are refused because their owner cannot be established safely. `draft_create`/`update`/`discard` use `Email/set` against Drafts and route through the primary Submission account when it exists, matching `draft_send`'s bare Email id namespace; mail-only accounts retain draft editing on their primary Mail account. `draft_update` sends only its requested fields and omits account-wide `ifInState`, like the other field and path patches. `send_message` creates the draft `Email` + `EmailSubmission` in one result-referenced request, then `onSuccessUpdateEmail` to Sent (or `onSuccessDestroyEmail` when `save_to_sent == Some(false)`). All three sends read the per-item answer of the implicit `Email/set` that RFC 8621 s7.5 runs for the `onSuccess*` argument, keyed by the Email's native id, through one classifier (`take_implicit_email_set`). On the Sent move, `updated` is `SentCopy::Filed` with the Email's id (foreign-encoded for a send-as through a foreign account); `notUpdated`, or a method-level error other than `serverPartialFail` (RFC 8620 s3.6.2: no change made), is `NotFiled { MoveRefused }`; an absent, undecodable or `serverPartialFail` response, or one silent about the id, is `Uncertain`. Both carry a `Warning` saying the message may remain in Drafts, never an `AccountError`, so nothing invites a resend. The receipt id of an immediate send is `SubmissionRef::Message` of that Email (`submitted_email_ref`), unless the implicit answer established the Email is gone - an applied destroy, or `notFound` for either the move or the destroy - when it is `SubmissionRef::Correlation`; a refused or unconfirmed outcome stays `Message`, since the Email may still be there. On the destroy path the receipt is `NotRequested` whatever the answer, because nothing targeted Sent; an unconfirmed destroy is only logged, since no receipt field carries a routable handle for the surviving staging Email and `draft_discard` cannot route a foreign one. `send_raw_message` imports the uploaded blob before submitting it. The submission result is examined before the preceding Email create/import result, so a malformed Email result cannot hide an acknowledged submission. After email creation or import succeeds, only a submission `notCreated` entry or a method-level error correlated to the submission, excluding `serverPartialFail`, permits best-effort `Email/set destroy`. Missing, undecodable, or incomplete submission results retain the Email and the leaf classification, with an Uncertain Blocking Submitted primary and any readable committed Email identity, requiring reconciliation before another send; a missing or empty created Email id also cannot produce an empty `ObjectId`, and after an acknowledged submission reports a partial outcome. The email state cache advances before any cleanup. `draft_send` submits an existing draft and moves it to Sent, resolving Sent and Drafts from a single `Mailbox/get` via `role_mailboxes`. With `scheduled = Some(at)` and a positive `maxDelayedSend`, it validates the instant, reads the addressed draft's From and To/Cc/Bcc headers, and resolves a sending identity for that From address. An exact identity takes precedence over a same-domain wildcard. It stamps the explicit envelope with `holduntil` and submits the same Email id. Missing addressing or an unresolvable identity refuses before submission. A successful response returns the `EmailSubmission` id as `SubmissionRef::Scheduled` for cancel or reschedule. Acknowledged creation without an id records an unidentified committed submission. The envelope reflects the addressing read before the write. An Outlook user resuming a deferred send expects to keep the same draft and the requested schedule. Its per-call `save_to_sent = Some(false)` is a provider limit, as `SendRequest::save_to_sent` is for Gmail and Graph: the draft is still filed and the receipt's `SentCopy` reports the filing. Honouring the decline would mean destroying the caller's own Email, which may be filed in other mailboxes, be a stale handle to a message already sent, or change between read and submit, and JMAP has no conditional `onSuccessDestroyEmail`; an Outlook user who declines a copy keeps their sent mail rather than lose a message they filed elsewhere. Its post-submit email-state probe is best-effort because a cache refresh cannot reverse a committed send; a later Email mutation advances the cache from its response. Submission creates omit `undoStatus`, which is server-set by RFC 8621. A scheduled send with no explicit `from` can use the caller-selected `identity`'s concrete email for its envelope; when neither is supplied JMAP has no default Identity to choose, so the request needs `from` or `identity` plus at least one recipient. A `SendRequest::send_as` routes both sets to a successfully seeded foreign account that advertises Submission, resolves a concrete foreign `Identity/get` identity, and forces its `identityId`; `As` forces From to that identity and `OnBehalfOf` adds the authenticated user's Sender when known. Every id a send-as hands back is foreign-encoded with the object codec, never the foreign account's bare native id: `SendReceipt::id`, `SentCopy::Filed`, and the Email and Submission targets of a partial-commit record, so id-only readers route them to the owning account; the wire (the implicit `Email/set` lookup and the cleanup destroy) keeps the native id. Scheduled foreign sends are rejected because their bare submission handles cannot be safely routed through cancel/reschedule. The send-as branch runs BEFORE the primary account's Submission check, so a session whose primary lacks Submission while a seeded foreign account has it reports `pim_methods.send_message == false` with `send_as == true`, and a send-as request through it works. That is the documented contract rather than a mismatch: `send_message` describes the ordinary path only (a request with `send_as: None`), and `send_as` answers for routed sends on its own terms.
+`attachment_upload` stores bytes through the upload URL in the same account selected for draft editing (Submission when present, otherwise Mail), and returns an opaque handle carrying both the blob id and its source account. Blob ids are account scoped: a send to another account uses `Blob/copy` and the destination id before constructing the Email body. Handles without a source account are refused because their owner cannot be established safely. `draft_create`/`update`/`discard` work against Drafts and route through the primary Submission account when it exists, matching `draft_send`'s bare Email id namespace; mail-only accounts retain draft editing on their primary Mail account. `draft_update` is described below under "Draft update is a replacement Email". `send_message` creates the draft `Email` + `EmailSubmission` in one result-referenced request, then `onSuccessUpdateEmail` to Sent (or `onSuccessDestroyEmail` when `save_to_sent == Some(false)`). All three sends read the per-item answer of the implicit `Email/set` that RFC 8621 s7.5 runs for the `onSuccess*` argument, keyed by the Email's native id, through one classifier (`take_implicit_email_set`). On the Sent move, `updated` is `SentCopy::Filed` with the Email's id (foreign-encoded for a send-as through a foreign account); `notUpdated`, or a method-level error other than `serverPartialFail` (RFC 8620 s3.6.2: no change made), is `NotFiled { MoveRefused }`; an absent, undecodable or `serverPartialFail` response, or one silent about the id, is `Uncertain`. Both carry a `Warning` saying the message may remain in Drafts, never an `AccountError`, so nothing invites a resend. The receipt id of an immediate send is `SubmissionRef::Message` of that Email (`submitted_email_ref`), unless the implicit answer established the Email is gone - an applied destroy, or `notFound` for either the move or the destroy - when it is `SubmissionRef::Correlation`; a refused or unconfirmed outcome stays `Message`, since the Email may still be there. On the destroy path the receipt is `NotRequested` whatever the answer, because nothing targeted Sent; an unconfirmed destroy is only logged, since no receipt field carries a routable handle for the surviving staging Email and `draft_discard` cannot route a foreign one. `send_raw_message` imports the uploaded blob before submitting it. The submission result is examined before the preceding Email create/import result, so a malformed Email result cannot hide an acknowledged submission. After email creation or import succeeds, only a submission `notCreated` entry or a method-level error correlated to the submission, excluding `serverPartialFail`, permits best-effort `Email/set destroy`. Missing, undecodable, or incomplete submission results retain the Email and the leaf classification, with an Uncertain Blocking Submitted primary and any readable committed Email identity, requiring reconciliation before another send; a missing or empty created Email id also cannot produce an empty `ObjectId`, and after an acknowledged submission reports a partial outcome. The email state cache advances before any cleanup. `draft_send` submits an existing draft and moves it to Sent, resolving Sent and Drafts from a single `Mailbox/get` via `role_mailboxes`. With `scheduled = Some(at)` and a positive `maxDelayedSend`, it validates the instant, reads the addressed draft's From and To/Cc/Bcc headers, and resolves a sending identity for that From address. An exact identity takes precedence over a same-domain wildcard. It stamps the explicit envelope with `holduntil` and submits the same Email id. Missing addressing or an unresolvable identity refuses before submission. A successful response returns the `EmailSubmission` id as `SubmissionRef::Scheduled` for cancel or reschedule. Acknowledged creation without an id records an unidentified committed submission. The envelope reflects the addressing read before the write. An Outlook user resuming a deferred send expects to keep the same draft and the requested schedule. Its per-call `save_to_sent = Some(false)` is a provider limit, as `SendRequest::save_to_sent` is for Gmail and Graph: the draft is still filed and the receipt's `SentCopy` reports the filing. Honouring the decline would mean destroying the caller's own Email, which may be filed in other mailboxes, be a stale handle to a message already sent, or change between read and submit, and JMAP has no conditional `onSuccessDestroyEmail`; an Outlook user who declines a copy keeps their sent mail rather than lose a message they filed elsewhere. Its post-submit email-state probe is best-effort because a cache refresh cannot reverse a committed send; a later Email mutation advances the cache from its response. Submission creates omit `undoStatus`, which is server-set by RFC 8621. A scheduled send with no explicit `from` can use the caller-selected `identity`'s concrete email for its envelope; when neither is supplied JMAP has no default Identity to choose, so the request needs `from` or `identity` plus at least one recipient. A `SendRequest::send_as` routes both sets to a successfully seeded foreign account that advertises Submission, resolves a concrete foreign `Identity/get` identity, and forces its `identityId`; `As` forces From to that identity and `OnBehalfOf` adds the authenticated user's Sender when known. Every id a send-as hands back is foreign-encoded with the object codec, never the foreign account's bare native id: `SendReceipt::id`, `SentCopy::Filed`, and the Email and Submission targets of a partial-commit record, so id-only readers route them to the owning account; the wire (the implicit `Email/set` lookup and the cleanup destroy) keeps the native id. Scheduled foreign sends are rejected because their bare submission handles cannot be safely routed through cancel/reschedule. The send-as branch runs BEFORE the primary account's Submission check, so a session whose primary lacks Submission while a seeded foreign account has it reports `pim_methods.send_message == false` with `send_as == true`, and a send-as request through it works. That is the documented contract rather than a mismatch: `send_message` describes the ordinary path only (a request with `send_as: None`), and `send_as` answers for routed sends on its own terms.
 
-A draft create with an identity and an omitted From resolves the requested
-identity and saves its concrete address as From. An explicitly supplied From
-takes precedence. RFC 8621 section 4.1.3 makes From and sentAt immutable on
-an existing Email. An HTTP 5xx from a request that includes an
-`EmailSubmission/set` create leaves submission uncertain and requires
-observation before retry. A method-level or per-item refusal that proves
-the submission was rejected retains its existing handling.
+A draft create or update with an identity and an omitted From resolves the
+requested identity and saves its concrete address as From. An explicitly
+supplied From (including a clear) takes precedence. The identity is resolved
+on the caller's patch before any merge with the stored draft, so a stored From
+never masks the identity the caller asked for.
+
+An HTTP 5xx from a request that includes an `EmailSubmission/set` create
+leaves submission uncertain and requires observation before retry. A
+method-level or per-item refusal that proves the submission was rejected
+retains its existing handling.
+
+**Draft update is a replacement Email.** RFC 8621 section 4.6 lets a client change only `keywords` and `mailboxIds` on
+a stored Email, so `draft_update` (`sync/pim/draft_update.rs`, pure edits in
+`sync/pim/draft_edit.rs`) saves an edit as a new Email and retires the old
+one. It returns `DraftUpdated`: the replacement's handle, what became of the
+original (`OriginalDraft`), and whether the server stored what was written.
+The consumer adopts the returned handle before it saves, sends or discards the
+draft again. This reverses the earlier design in which `draft_update`
+returned `()` and the consumer kept its handle while implementations remapped
+internally. JMAP ids are server-assigned and bifrost holds no durable id map,
+so a replacement's id can only reach the consumer through the return value.
+Graph and Gmail edit in place and return the same handle.
+
+The flow:
+
+1. Read the stored draft and the Email state. Refuse a message that has lost
+   `$draft`, or that an `EmailSubmission` with `undoStatus` pending (a
+   scheduled send: cancel or reschedule it instead) or final (already sent)
+   references. A canceled submission leaves the draft editable. An empty
+   patch stops here and returns the same handle: it proves the handle is a
+   live, editable draft and writes nothing.
+2. Write the replacement with the stored keywords and mailboxes, a fresh
+   Message-ID (one per call, kept across re-reads) and `receivedAt` set to
+   the save time, guarded by `ifInState` of the read state. A header-only
+   patch splices the stored raw message's top-level header block and
+   `Email/import`s it, keeping every body octet. A body or attachment patch
+   rebuilds the body tree through `Email/set`, carrying untouched parts by
+   blob with their own header fields. Only a body with one reading is
+   rebuilt: a plain leaf, an HTML leaf or a two-branch
+   `multipart/alternative`, optionally the first child of a
+   `multipart/mixed` whose other children are attachments (an attachment
+   disposition, or a non-text leaf with a Content-ID or filename). A nested
+   multipart carrying any field beyond its boundary and transfer encoding, an
+   unknown transfer encoding or an ambiguous leaf refuses before any write.
+   An enterprise user who changed one part of a draft expects the rest of it
+   exactly as left. A rebuilt multipart's preamble and epilogue are not kept,
+   because JMAP does not expose them. A carried leaf that ends up as the
+   message root keeps only its Content-* fields, so no header field is stated
+   twice (RFC 8621 section 4.6). A nested leaf with fields of its own is kept
+   inside a one-child `multipart/mixed` rather than lose them. A full
+   attachment list (`attachments_inline`) replaces the visible attachments
+   (an attachment disposition, or unnamed) but keeps every named inline
+   resource (Content-ID or Content-Location). No reading of HTML, or of the
+   stylesheets it loads, can prove such a resource unused, and a stale hidden
+   image is harmless where a broken one is not. A part with an explicit
+   attachment disposition follows the list even when the HTML also uses it:
+   an Outlook user who removes an attachment expects it not to be sent, and
+   sending bytes the user excluded is worse than the broken reference their
+   own removal leaves. A new part with the same
+   Content-ID supersedes the stored one: the stored part goes, or stays under
+   its Content-Location alone with its Content-ID removed, so one part
+   answers each `cid:` reference. Two new parts claiming one Content-ID are
+   refused. A `stateMismatch` re-reads and re-checks, a bounded number of
+   times.
+3. Retire the original only when the replacement is identified, distinct
+   from the original, and stored as written (an import whose answered
+   `blobId` differs was repaired by the server, RFC 8621 section 4.8, and is
+   reported with `stored_as_written: false`). The destroy is guarded by the
+   state the write produced and is never retried: a mismatch reads whether
+   the original survives and reports it, because a stale copy left in Drafts
+   is a better outcome than deleting what another client just saved.
+
+A replacement write that may have landed carries a `Blocking` uncertain
+`Created` partial-commit record. Both write legs narrow their errors to
+non-idempotent, while `DraftUpdate` itself stays idempotent in the operation
+table for Graph and Gmail's in-place writes. A cleanup failure never fails
+the call: the edit is saved, and `OriginalDraft::Retained` or `Unconfirmed`
+carries the evidence.
+
+Known limits. The pending-submission check and the guarded write cover two
+object types with no joint precondition, so a submission another client
+creates between them is not seen. Two concurrent saves of one version can
+each leave a replacement. Both survive, so no version is lost. The minted
+Message-ID is not exposed in uncertain-create evidence, so finding a
+replacement that may have landed needs manual resolution.
 
 After a send with an `onSuccessUpdateEmail` or `onSuccessDestroyEmail`, the
 implicit `Email/set` response carries the post-move state. The send paths use

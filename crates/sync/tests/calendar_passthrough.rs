@@ -264,7 +264,7 @@ impl Account for CalendarAccount {
         &self,
         _draft: DraftHandle,
         _patch: DraftPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
         self.inner.draft_update(_draft, _patch)
     }
     fn draft_discard(&self, _draft: DraftHandle) -> AccountFuture<Result<(), AccountError>> {

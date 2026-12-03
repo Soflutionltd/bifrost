@@ -19,6 +19,7 @@ workspace = true
 [dependencies]
 async-stream = { workspace = true }
 base64 = { workspace = true }
+bifrost-mime = { path = "../mime", optional = true }
 bifrost-net = { path = "../net" }
 bifrost-types = { path = "../types", optional = true }
 bytes = { workspace = true }
@@ -52,6 +53,7 @@ contacts = []
 blob = []
 quota = []
 sync = [
+    "dep:bifrost-mime",
     "dep:bifrost-types",
     "dep:sha2",
     "dep:tokio-util",

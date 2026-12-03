@@ -968,9 +968,15 @@ impl Account for GraphAccount {
         &self,
         draft: DraftHandle,
         patch: DraftPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
         let account = self.clone();
-        Box::pin(async move { pim::draft_update(account, draft, patch).await })
+        Box::pin(async move {
+            // Graph PATCHes a draft in place: its handle does not change.
+            let handle = draft.clone();
+            pim::draft_update(account, draft, patch)
+                .await
+                .map(|()| bifrost_types::DraftUpdated::in_place(handle))
+        })
     }
 
     fn draft_discard(&self, draft: DraftHandle) -> AccountFuture<Result<(), AccountError>> {

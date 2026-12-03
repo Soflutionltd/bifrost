@@ -366,6 +366,11 @@ impl EmailBodyPart {
         self
     }
 
+    pub(crate) fn with_disposition(mut self, disposition: impl Into<String>) -> Self {
+        self.disposition = Some(disposition.into());
+        self
+    }
+
     pub(crate) fn with_content_language<T, U>(mut self, content_language: T) -> Self
     where
         T: IntoIterator<Item = U>,
@@ -387,6 +392,14 @@ impl EmailBodyPart {
 
     pub(crate) fn with_sub_part(mut self, sub_part: EmailBodyPart) -> Self {
         self.sub_parts.get_or_insert_with(Vec::new).push(sub_part);
+        self
+    }
+
+    /// A `header:` property on the part, such as a raw `Content-Type`.
+    pub(crate) fn with_header(mut self, header: Header, value: HeaderValue) -> Self {
+        self.header
+            .get_or_insert_with(HashMap::new)
+            .insert(header, value);
         self
     }
 }

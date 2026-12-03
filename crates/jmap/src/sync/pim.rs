@@ -2,6 +2,8 @@
 
 mod body;
 mod containers;
+mod draft_edit;
+mod draft_update;
 mod drafts;
 mod mail_mutation;
 mod message;
@@ -12,7 +14,8 @@ mod submission;
 pub(crate) use containers::{
     container_create, container_delete, container_move, container_rename, containers_list,
 };
-pub(crate) use drafts::{attachment_upload, draft_create, draft_discard, draft_update};
+pub(crate) use draft_update::draft_update;
+pub(crate) use drafts::{attachment_upload, draft_create, draft_discard};
 pub(crate) use mail_mutation::{
     add_to_container, delete_thread, move_thread, remove_from_container, set_importance,
     set_is_read, set_keyword,

@@ -700,13 +700,14 @@ impl SyncEngine {
             .await
     }
 
-    /// Update an existing draft. Forwards to [`Account::draft_update`].
+    /// Update an existing draft. Forwards to [`Account::draft_update`]; the
+    /// caller adopts the returned handle before touching the draft again.
     pub async fn draft_update(
         &self,
         account_id: &AccountId,
         draft: bifrost_types::DraftHandle,
         patch: bifrost_types::DraftPatch,
-    ) -> Result<(), Error> {
+    ) -> Result<bifrost_types::DraftUpdated, Error> {
         self.direct_call(account_id, |account| account.draft_update(draft, patch))
             .await
     }

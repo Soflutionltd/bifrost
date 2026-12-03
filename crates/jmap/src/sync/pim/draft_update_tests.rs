@@ -1,0 +1,622 @@
+use super::*;
+use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+const RAW: &str = "From: Me <me@example.test>\r\n\
+To: old@example.test\r\n\
+Subject: old subject\r\n\
+Date: Thu, 1 Jan 2026 00:00:00 +0000\r\n\
+Message-ID: <old@example.test>\r\n\
+X-Custom: keep me\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/related; type=\"text/html\"; boundary=\"r\"\r\n\
+\r\n\
+--r\r\nContent-Type: text/html\r\n\r\n<p>body</p>\r\n--r--\r\n";
+
+/// A JMAP server holding one draft, `d1`, scripted per test.
+#[derive(Clone)]
+struct DraftServer {
+    calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    uploads: Arc<Mutex<Vec<Vec<u8>>>>,
+    stored: serde_json::Value,
+    pending: bool,
+    /// Writes to answer `stateMismatch` before one is accepted.
+    mismatches: Arc<AtomicUsize>,
+    /// `"ok"`, `"unidentified"`, `"lost"` or `"refused"`.
+    write: &'static str,
+    /// The blobId the import reports for the replacement.
+    import_blob: &'static str,
+    /// `"ok"`, `"mismatch"`, `"lost"` or `"forbidden"`.
+    destroy: &'static str,
+    /// What the post-mismatch survival read finds.
+    survives: bool,
+    /// The survival read names the original in both `list` and `notFound`.
+    contradict: bool,
+    /// The id the server gives the replacement.
+    created_id: &'static str,
+}
+
+impl DraftServer {
+    fn new(stored: serde_json::Value) -> Self {
+        Self {
+            calls: Arc::default(),
+            uploads: Arc::default(),
+            stored,
+            pending: false,
+            mismatches: Arc::default(),
+            write: "ok",
+            import_blob: "up1",
+            destroy: "ok",
+            survives: true,
+            contradict: false,
+            created_id: "d2",
+        }
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, _)| method.clone())
+            .collect()
+    }
+
+    fn args(&self, method: &str) -> Vec<serde_json::Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == method)
+            .map(|(_, args)| args.clone())
+            .collect()
+    }
+
+    fn uploaded(&self) -> String {
+        String::from_utf8(self.uploads.lock().unwrap()[0].clone()).unwrap()
+    }
+
+    fn write_answer(
+        &self,
+        method: &str,
+        args: &serde_json::Value,
+        call: &serde_json::Value,
+    ) -> Result<serde_json::Value, crate::test_wire::Refused> {
+        if self.mismatches.load(Ordering::SeqCst) > 0 {
+            self.mismatches.fetch_sub(1, Ordering::SeqCst);
+            return Ok(json!(["error", {"type": "stateMismatch"}, call[2]]));
+        }
+        let key = if method == "Email/import" {
+            "emails"
+        } else {
+            "create"
+        };
+        let create_id = args[key]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let mut answer = json!({"accountId": "primary", "oldState": "s1", "newState": "s2"});
+        match self.write {
+            "lost" => return Err(crate::test_wire::Refused::lost("dropped mid-write")),
+            "refused" => {
+                answer["notCreated"] = json!({create_id: {"type": "invalidProperties"}});
+            }
+            "unidentified" => answer["created"] = json!({create_id: {}}),
+            "unnamed-repaired" => {
+                answer["created"] = json!({create_id: {"blobId": self.import_blob}});
+            }
+            _ => {
+                answer["created"] =
+                    json!({create_id: {"id": self.created_id, "blobId": self.import_blob}});
+            }
+        }
+        Ok(json!([method, answer, call[2]]))
+    }
+}
+
+#[allow(clippy::unwrap_in_result)]
+impl crate::test_wire::ServerDouble for DraftServer {
+    fn api_request(
+        &self,
+        _url: &str,
+        body: Vec<u8>,
+    ) -> Result<bytes::Bytes, crate::test_wire::Refused> {
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let mut responses = Vec::new();
+        for call in request["methodCalls"].as_array().unwrap() {
+            let method = call[0].as_str().unwrap().to_string();
+            let args = call[1].clone();
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.clone(), args.clone()));
+            let response = match method.as_str() {
+                "Identity/get" => json!([method, {
+                    "accountId": "primary", "state": "i1", "notFound": [],
+                    "list": [{"id": "identity-selected", "name": "Sender",
+                        "email": "selected@example.test"}]
+                }, call[2]]),
+                "EmailSubmission/query" => json!([method, {
+                    "accountId": "primary", "queryState": "q1", "canCalculateChanges": false,
+                    "position": 0, "ids": if self.pending { json!(["sub1"]) } else { json!([]) }
+                }, call[2]]),
+                "Email/get" if args["properties"] == json!(["id"]) => {
+                    let found = self.survives;
+                    let missing = !found || self.contradict;
+                    json!([method, {
+                        "accountId": "primary", "state": "s3",
+                        "list": if found { json!([{"id": "d1"}]) } else { json!([]) },
+                        "notFound": if missing { json!(["d1"]) } else { json!([]) }
+                    }, call[2]])
+                }
+                "Email/get" => json!([method, {
+                    "accountId": "primary", "state": "s1", "list": [self.stored.clone()],
+                    "notFound": []
+                }, call[2]]),
+                "Email/import" => self.write_answer(&method, &args, call)?,
+                "Email/set" if args["create"].is_object() => {
+                    self.write_answer(&method, &args, call)?
+                }
+                "Email/set" => match self.destroy {
+                    "mismatch" => json!(["error", {"type": "stateMismatch"}, call[2]]),
+                    "partial" => json!(["error", {"type": "serverPartialFail"}, call[2]]),
+                    "lost" => return Err(crate::test_wire::Refused::lost("dropped destroy")),
+                    "forbidden" => json!([method, {"accountId": "primary", "oldState": "s2",
+                        "newState": "s2", "notDestroyed": {"d1": {"type": "forbidden"}}}, call[2]]),
+                    _ => json!([method, {"accountId": "primary", "oldState": "s2",
+                        "newState": "s3", "destroyed": ["d1"]}, call[2]]),
+                },
+                other => panic!("unexpected method {other}"),
+            };
+            responses.push(response);
+        }
+        Ok(bytes::Bytes::from(
+            json!({"sessionState": "session-1", "methodResponses": responses}).to_string(),
+        ))
+    }
+
+    fn upload(
+        &self,
+        _url: &str,
+        body: Vec<u8>,
+        _content_type: Option<&str>,
+    ) -> Result<bytes::Bytes, crate::test_wire::Refused> {
+        self.uploads.lock().unwrap().push(body);
+        Ok(bytes::Bytes::from(
+            json!({"accountId": "primary", "blobId": "up1", "type": "message/rfc822", "size": 1})
+                .to_string(),
+        ))
+    }
+
+    fn download(&self, _url: &str) -> Result<bytes::Bytes, crate::test_wire::Refused> {
+        Ok(bytes::Bytes::from_static(RAW.as_bytes()))
+    }
+}
+
+fn session() -> crate::core::session::Session {
+    serde_json::from_value(json!({
+        "capabilities": {
+            "urn:ietf:params:jmap:core": {
+                "maxSizeUpload": 100_000, "maxConcurrentUpload": 2, "maxSizeRequest": 100_000,
+                "maxConcurrentRequests": 4, "maxCallsInRequest": 8, "maxObjectsInGet": 256,
+                "maxObjectsInSet": 256, "collationAlgorithms": []
+            },
+            "urn:ietf:params:jmap:mail": {},
+            "urn:ietf:params:jmap:submission": {}
+        },
+        "accounts": {"primary": {"name": "Primary", "isPersonal": true, "isReadOnly": false,
+            "accountCapabilities": {"urn:ietf:params:jmap:mail": {},
+                "urn:ietf:params:jmap:submission": {"maxDelayedSend": 0}}}},
+        "primaryAccounts": {"urn:ietf:params:jmap:mail": "primary",
+            "urn:ietf:params:jmap:submission": "primary"},
+        "username": "user@example.test",
+        "apiUrl": "https://example.test/jmap/api",
+        "downloadUrl": "https://example.test/download/{accountId}/{blobId}/{name}/{type}",
+        "uploadUrl": "https://example.test/upload/{accountId}",
+        "eventSourceUrl": "https://example.test/eventsource",
+        "state": "session-1"
+    }))
+    .unwrap()
+}
+
+fn stored_header_only() -> serde_json::Value {
+    json!({"id": "d1", "blobId": "b1", "mailboxIds": {"drafts": true},
+        "keywords": {"$draft": true, "$flagged": true},
+        "from": [{"email": "me@example.test"}]})
+}
+
+fn stored_with_body() -> serde_json::Value {
+    let mut stored = stored_header_only();
+    stored["headers"] = json!([
+        {"name": "From", "value": " Me <me@example.test>"},
+        {"name": "Subject", "value": " old subject"},
+        {"name": "X-Custom", "value": " keep me"},
+        {"name": "Date", "value": " Thu, 1 Jan 2026 00:00:00 +0000"},
+        {"name": "Message-ID", "value": " <old@example.test>"},
+        {"name": "Content-Type", "value": " text/html; charset=utf-8"}
+    ]);
+    // A single-part draft: the root leaf's header fields are the message's.
+    stored["bodyStructure"] = json!({"partId": "1", "blobId": "hblob", "type": "text/html",
+        "headers": stored["headers"].clone()});
+    stored["htmlBody"] = json!([{"partId": "1", "type": "text/html"}]);
+    stored["bodyValues"] = json!({"1": {"value": "<p>old</p>"}});
+    stored
+}
+
+async fn update(server: &DraftServer, patch: DraftPatch) -> Result<DraftUpdated, AccountError> {
+    let client = crate::client::Client::with_transport(
+        server.clone(),
+        session(),
+        "https://example.test/.well-known/jmap",
+    )
+    .unwrap();
+    let mail: MailAccount = crate::sync::registry::Slot::new(client, "primary");
+    let submission = mail.view::<crate::core::capability::Submission>().unwrap();
+    draft_update(mail, Some(submission), DraftHandle("d1".into()), patch).await
+}
+
+fn subject_only() -> DraftPatch {
+    let mut patch = DraftPatch::default();
+    patch.subject = Some(Some("edited".into()));
+    patch
+}
+
+fn recipients(patch: &mut DraftPatch) {
+    patch.to = Some(vec![bifrost_types::Address {
+        name: None,
+        address: "new@example.test".into(),
+    }]);
+    patch.subject = Some(Some("new subject".into()));
+}
+
+#[tokio::test]
+async fn a_header_edit_imports_the_spliced_message_and_retires_the_original() {
+    let server = DraftServer::new(stored_header_only());
+    let mut patch = DraftPatch::default();
+    recipients(&mut patch);
+    let updated = update(&server, patch).await.unwrap();
+
+    assert_eq!(updated.draft.id(), Some(&DraftHandle("d2".into())));
+    assert!(matches!(updated.original, OriginalDraft::Replaced));
+    assert!(updated.stored_as_written);
+    assert_eq!(
+        server.methods(),
+        [
+            "Email/get",
+            "EmailSubmission/query",
+            "Email/import",
+            "Email/set"
+        ]
+    );
+    let import = &server.args("Email/import")[0];
+    assert_eq!(import["ifInState"], "s1");
+    let entry = import["emails"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(entry["blobId"], "up1");
+    assert_eq!(entry["mailboxIds"], json!({"drafts": true}));
+    assert_eq!(entry["keywords"], json!({"$draft": true, "$flagged": true}));
+    assert!(
+        entry["receivedAt"].is_string(),
+        "save time, not a Received header"
+    );
+    let destroy = &server.args("Email/set")[0];
+    assert_eq!(destroy["ifInState"], "s2");
+    assert_eq!(destroy["destroy"], json!(["d1"]));
+
+    let uploaded = server.uploaded();
+    let (head, body) = uploaded.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        body,
+        RAW.split_once("\r\n\r\n").unwrap().1,
+        "body octets kept"
+    );
+    assert!(head.contains("From: Me <me@example.test>\r\n"));
+    assert!(head.contains("X-Custom: keep me\r\n"));
+    assert!(head.contains("Content-Type: multipart/related; type=\"text/html\"; boundary=\"r\""));
+    assert!(head.contains("To: new@example.test"));
+    assert!(head.contains("Subject: new subject"));
+    assert!(!head.contains("old@example.test"));
+    assert!(!head.contains("old subject"));
+    assert!(!head.contains("Thu, 1 Jan 2026"));
+    assert_eq!(head.matches("Message-ID: <bifrost.").count(), 1);
+}
+
+#[tokio::test]
+async fn an_identity_only_edit_saves_the_identity_as_from() {
+    let server = DraftServer::new(stored_header_only());
+    let mut patch = DraftPatch::default();
+    patch.identity = Some(bifrost_types::IdentityId("identity-selected".into()));
+    let _updated = update(&server, patch).await.unwrap();
+
+    assert_eq!(server.methods()[0], "Identity/get");
+    let uploaded = server.uploaded();
+    let head = uploaded.split_once("\r\n\r\n").unwrap().0;
+    assert!(
+        head.contains("From: Sender <selected@example.test>"),
+        "{head}"
+    );
+    assert!(!head.contains("me@example.test"), "{head}");
+    assert!(
+        head.contains("@example.test>"),
+        "Message-ID under the new From's domain"
+    );
+}
+
+#[tokio::test]
+async fn a_message_that_is_not_an_editable_draft_is_refused_before_any_write() {
+    let mut stored = stored_header_only();
+    stored["keywords"] = json!({"$seen": true});
+    let server = DraftServer::new(stored);
+    let error = update(&server, subject_only()).await.unwrap_err();
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(UnsupportedReason::RequestShape)
+    );
+    assert_eq!(server.methods(), ["Email/get"]);
+
+    let mut server = DraftServer::new(stored_header_only());
+    server.pending = true;
+    let error = update(&server, subject_only()).await.unwrap_err();
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(UnsupportedReason::RequestShape)
+    );
+    assert_eq!(server.methods(), ["Email/get", "EmailSubmission/query"]);
+    let query = &server.args("EmailSubmission/query")[0];
+    assert_eq!(
+        query["filter"],
+        json!({"operator": "AND", "conditions": [
+            {"emailIds": ["d1"]},
+            {"operator": "OR", "conditions": [
+                {"undoStatus": "pending"}, {"undoStatus": "final"}
+            ]}
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn an_empty_patch_proves_the_draft_editable_and_writes_nothing() {
+    let server = DraftServer::new(stored_header_only());
+    let updated = update(&server, DraftPatch::default()).await.unwrap();
+    assert_eq!(updated.draft.id(), Some(&DraftHandle("d1".into())));
+    assert!(matches!(updated.original, OriginalDraft::EditedInPlace));
+    assert_eq!(server.methods(), ["Email/get", "EmailSubmission/query"]);
+
+    let mut stored = stored_header_only();
+    stored["keywords"] = json!({"$seen": true});
+    let server = DraftServer::new(stored);
+    update(&server, DraftPatch::default()).await.unwrap_err();
+}
+
+#[tokio::test]
+async fn a_replacement_answered_with_the_originals_id_is_not_adopted() {
+    let mut server = DraftServer::new(stored_header_only());
+    server.created_id = "d1";
+    let updated = update(&server, subject_only()).await.unwrap();
+    assert!(updated.draft.id().is_none(), "{updated:?}");
+    assert!(matches!(
+        updated.original,
+        OriginalDraft::Retained { error: Some(_) }
+    ));
+    assert!(server.args("Email/set").is_empty(), "no destroy");
+}
+
+#[tokio::test]
+async fn a_survival_read_naming_the_original_in_both_lanes_is_not_a_removal() {
+    let mut server = DraftServer::new(stored_header_only());
+    server.destroy = "mismatch";
+    server.contradict = true;
+    let updated = update(&server, subject_only()).await.unwrap();
+    assert!(
+        matches!(updated.original, OriginalDraft::Retained { error: Some(_) }),
+        "{updated:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_moved_state_rereads_and_rechecks_before_writing_again() {
+    let server = DraftServer::new(stored_header_only());
+    server.mismatches.store(1, Ordering::SeqCst);
+    let _updated = update(&server, subject_only()).await.unwrap();
+    assert_eq!(
+        server.methods(),
+        [
+            "Email/get",
+            "EmailSubmission/query",
+            "Email/import",
+            "Email/get",
+            "EmailSubmission/query",
+            "Email/import",
+            "Email/set"
+        ]
+    );
+    // One logical edit keeps one Message-ID across its attempts.
+    let message_ids = server
+        .uploads
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|raw| {
+            String::from_utf8_lossy(raw)
+                .lines()
+                .find(|line| line.starts_with("Message-ID:"))
+                .map(str::to_string)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(message_ids.len(), 2);
+    assert_eq!(message_ids[0], message_ids[1]);
+
+    let server = DraftServer::new(stored_header_only());
+    server.mismatches.store(ATTEMPTS, Ordering::SeqCst);
+    update(&server, subject_only()).await.unwrap_err();
+    assert!(!server.methods().iter().any(|method| method == "Email/set"));
+}
+
+#[tokio::test]
+async fn a_cleanup_mismatch_reports_the_original_without_a_second_destroy() {
+    let mut server = DraftServer::new(stored_header_only());
+    server.destroy = "mismatch";
+    let updated = update(&server, subject_only()).await.unwrap();
+    assert!(matches!(
+        updated.original,
+        OriginalDraft::Retained { error: None }
+    ));
+    assert_eq!(server.args("Email/set").len(), 1);
+
+    server = DraftServer::new(stored_header_only());
+    server.destroy = "mismatch";
+    server.survives = false;
+    let updated = update(&server, subject_only()).await.unwrap();
+    assert!(matches!(updated.original, OriginalDraft::Replaced));
+}
+
+#[tokio::test]
+async fn cleanup_failures_keep_the_saved_edit() {
+    let mut server = DraftServer::new(stored_header_only());
+    server.destroy = "lost";
+    let updated = update(&server, subject_only()).await.unwrap();
+    assert_eq!(updated.draft.id(), Some(&DraftHandle("d2".into())));
+    assert!(matches!(
+        updated.original,
+        OriginalDraft::Unconfirmed { .. }
+    ));
+
+    // A partial answer to the destroy may have removed the original. The
+    // operation table calls a draft update idempotent (Graph and Gmail edit
+    // in place); the destroy leg must not inherit that and read as unapplied.
+    server = DraftServer::new(stored_header_only());
+    server.destroy = "partial";
+    let updated = update(&server, subject_only()).await.unwrap();
+    assert!(
+        matches!(updated.original, OriginalDraft::Unconfirmed { .. }),
+        "{updated:?}"
+    );
+
+    server = DraftServer::new(stored_header_only());
+    server.destroy = "forbidden";
+    let updated = update(&server, subject_only()).await.unwrap();
+    assert!(matches!(
+        updated.original,
+        OriginalDraft::Retained { error: Some(_) }
+    ));
+}
+
+#[tokio::test]
+async fn an_unverified_or_unnamed_replacement_keeps_the_original() {
+    let mut server = DraftServer::new(stored_header_only());
+    server.import_blob = "repaired";
+    let updated = update(&server, subject_only()).await.unwrap();
+    assert_eq!(updated.draft.id(), Some(&DraftHandle("d2".into())));
+    assert!(matches!(
+        updated.original,
+        OriginalDraft::Retained { error: None }
+    ));
+    assert!(!updated.stored_as_written, "a repair is reported");
+    assert!(server.args("Email/set").is_empty());
+
+    // The verdict stands even when the repaired replacement is unnamed.
+    server = DraftServer::new(stored_header_only());
+    server.import_blob = "repaired";
+    server.write = "unnamed-repaired";
+    let updated = update(&server, subject_only()).await.unwrap();
+    assert!(updated.draft.id().is_none());
+    assert!(!updated.stored_as_written, "{updated:?}");
+
+    server = DraftServer::new(stored_with_body());
+    server.write = "unidentified";
+    let mut patch = DraftPatch::default();
+    patch.body_text = Some(Some("text".into()));
+    let updated = update(&server, patch).await.unwrap();
+    assert!(updated.draft.id().is_none());
+    assert!(matches!(
+        updated.original,
+        OriginalDraft::Retained { error: None }
+    ));
+    assert_eq!(server.args("Email/set").len(), 1, "no destroy");
+}
+
+#[tokio::test]
+async fn a_body_edit_creates_from_the_stored_tree_and_carries_unpatched_fields() {
+    let server = DraftServer::new(stored_with_body());
+    let mut patch = DraftPatch::default();
+    patch.body_text = Some(Some("plain".into()));
+    patch.subject = Some(None);
+    let updated = update(&server, patch).await.unwrap();
+    assert!(matches!(updated.original, OriginalDraft::Replaced));
+
+    let sets = server.args("Email/set");
+    assert_eq!(sets.len(), 2);
+    assert_eq!(sets[0]["ifInState"], "s1");
+    let create = sets[0]["create"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(create["mailboxIds"], json!({"drafts": true}));
+    assert_eq!(
+        create["keywords"],
+        json!({"$draft": true, "$flagged": true})
+    );
+    assert!(create["receivedAt"].is_string());
+    assert_eq!(create["header:From"], " Me <me@example.test>");
+    assert_eq!(create["header:X-Custom"], " keep me");
+    // A cleared Subject is neither carried nor written.
+    assert!(create.get("header:Subject").is_none());
+    assert!(create.get("subject").is_none());
+    for regenerated in ["header:Date", "header:Message-ID", "header:Content-Type"] {
+        assert!(create.get(regenerated).is_none(), "{regenerated}");
+    }
+    assert!(
+        create["messageId"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("bifrost.")
+    );
+    for list in ["textBody", "htmlBody", "attachments"] {
+        assert!(create.get(list).is_none(), "{list} beside bodyStructure");
+    }
+    assert_eq!(create["bodyStructure"]["type"], "multipart/alternative");
+    let carried = &create["bodyStructure"]["subParts"][1];
+    assert_eq!(carried["blobId"], "hblob");
+    // The stored root leaf's own fields are the message's: only its
+    // Content-* fields travel with the part, never a second From.
+    assert_eq!(carried["header:Content-Type"], " text/html; charset=utf-8");
+    assert!(carried.get("header:From").is_none(), "{carried}");
+    assert!(carried.get("header:X-Custom").is_none(), "{carried}");
+    assert_eq!(create["bodyValues"]["text"]["value"], "plain");
+    assert_eq!(sets[1]["destroy"], json!(["d1"]));
+    assert_eq!(sets[1]["ifInState"], "s2");
+}
+
+#[tokio::test]
+async fn a_write_that_may_have_landed_blocks_replay_and_keeps_the_original() {
+    let mut server = DraftServer::new(stored_with_body());
+    server.write = "lost";
+    let mut patch = DraftPatch::default();
+    patch.body_text = Some(Some("plain".into()));
+    let error = update(&server, patch).await.unwrap_err();
+    let record = error
+        .partial_commit()
+        .expect("uncertain create is recorded");
+    assert_eq!(record.primary().effect, Some(StepEffect::Created));
+    assert_eq!(record.primary().application, Application::Uncertain);
+    assert_eq!(record.primary().replay, StepReplay::Blocking);
+    assert!(error.recovery().requires_reconciliation(), "{error:?}");
+    assert_eq!(server.args("Email/set").len(), 1, "no destroy");
+
+    server = DraftServer::new(stored_with_body());
+    server.write = "refused";
+    let mut patch = DraftPatch::default();
+    patch.body_text = Some(Some("plain".into()));
+    let error = update(&server, patch).await.unwrap_err();
+    assert!(error.partial_commit().is_none(), "{error:?}");
+}

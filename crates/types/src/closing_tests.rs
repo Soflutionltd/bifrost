@@ -218,7 +218,7 @@ impl Account for Stub {
         send_message(_r: crate::SendRequest) -> crate::SendReceipt;
         host_attachment(_b: Bytes, _m: crate::CloudUploadMeta) -> crate::HostedAttachment;
         draft_create(_p: crate::DraftPatch) -> crate::Created<crate::DraftHandle>;
-        draft_update(_d: crate::DraftHandle, _p: crate::DraftPatch) -> ();
+        draft_update(_d: crate::DraftHandle, _p: crate::DraftPatch) -> crate::DraftUpdated;
         draft_discard(_d: crate::DraftHandle) -> ();
         draft_send(_d: crate::DraftHandle, _s: Option<bool>, _t: Option<std::time::SystemTime>, _date: Option<std::time::SystemTime>) -> crate::SendReceipt;
         cancel_scheduled_send(_h: crate::ScheduledSendHandle) -> ();

@@ -67,6 +67,23 @@ fn submission_targets(id: Option<&str>) -> StepTargets {
 /// failure, and never over explicit `Unsent` evidence: a refused connection
 /// must not be declared uncertain.
 fn reschedule_leg_error(error: crate::Error) -> (AccountError, Application) {
+    write_leg_error(error, AccountOperation::RescheduleSend)
+}
+
+/// A single write leg's leaf and application under `op`: `from_leaf`, raised
+/// to `Uncertain` for an undecodable or missing result or a wire transport
+/// failure, never over explicit `Unsent` evidence. Shared by the reschedule
+/// legs and the draft-update replacement create and original destroy.
+///
+/// Every leg here is a create, cancel or destroy whose replay is not the
+/// same request, so the leaf is narrowed to non-idempotent before its
+/// application is read: an operation the table calls idempotent (a draft
+/// update, which is an in-place write on Graph and Gmail) must not let a
+/// leg's partial answer read as a retryable, unapplied failure.
+pub(super) fn write_leg_error(
+    error: crate::Error,
+    op: AccountOperation,
+) -> (AccountError, Application) {
     let raisable = matches!(
         &error,
         crate::Error::EnvelopeDecode(_)
@@ -75,7 +92,11 @@ fn reschedule_leg_error(error: crate::Error) -> (AccountError, Application) {
             | crate::Error::IdContradicted { .. }
             | crate::Error::CallNotFound(_)
     ) || matches!(&error, crate::Error::Transport(transport) if transport.local_failure().is_none());
-    let error = answer_error(AccountOperation::RescheduleSend)(error);
+    let error = answer_error(op)(error)
+        .into_builder()
+        .idempotency_override(false)
+        .try_build()
+        .expect("narrowing idempotency keeps a valid JMAP write-leg error");
     let unsent = error.chain().iter().any(|cause| {
         matches!(
             cause,

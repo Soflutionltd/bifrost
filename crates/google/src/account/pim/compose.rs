@@ -111,7 +111,7 @@ pub(crate) fn draft_update(
     default_address: String,
     draft: DraftHandle,
     patch: DraftPatch,
-) -> AccountFuture<Result<(), AccountError>> {
+) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
     Box::pin(async move {
         let ctx = error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftUpdate);
         let existing = client
@@ -125,7 +125,8 @@ pub(crate) fn draft_update(
             .update_draft(&draft.0, &raw, doc.thread_id.as_deref())
             .await
             .map_err(|e| account_error_for(e, ctx))?;
-        Ok(())
+        // Gmail replaces a draft's message under the same draft id.
+        Ok(bifrost_types::DraftUpdated::in_place(draft))
     })
 }
 

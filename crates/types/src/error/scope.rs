@@ -998,6 +998,9 @@ mod tests {
             AccountOperation::SetExtendedProperty,
             AccountOperation::SetImportance,
             AccountOperation::SetIsRead,
+            // An in-place write on Graph and Gmail. JMAP saves a draft edit
+            // as a replacement Email; its create and destroy legs narrow
+            // their own errors to non-idempotent rather than this table.
             AccountOperation::DraftUpdate,
             AccountOperation::ContactUpdate,
             AccountOperation::EventUpdate,

@@ -1028,7 +1028,8 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
 
     let mut patch = DraftPatch::default();
     patch.subject = Some(Some("d2".to_string()));
-    wire.arm(vec![forbidden("Email/set", PRIMARY)]);
+    // A draft edit is a replacement Email: it reads the stored draft first.
+    wire.arm(vec![forbidden("Email/get", PRIMARY)]);
     report.judge(
         "draft_update",
         wire,

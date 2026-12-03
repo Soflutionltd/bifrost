@@ -574,7 +574,7 @@ CardDAV directory-gateway leg is a named follow-up, not part of A9).
 |---|---|---|---|
 | B-1 | `LabelKind` provider-typed taxonomy; Graph importance is single-valued/exclusive so `actions/label.rs` **expands one add into two intents** | uniform `Importance` enum + `set_importance` primitive (exclusive overwrite inside each impl); consumer never expands. `Message.importance` read field populated by all four mail crates | RESOLVED (A8) |
 | B-2 | Graph `remove_from_container` move-only | `Unsupported(RemoveFromContainer)` + flag false (`graph-N1`); method behavior pinned by test | RESOLVED (A8) |
-| B-3 | Graph draft update = delete+recreate, "returns possibly-new id" | `draft_update` returns `Result<(), _>` - no post-update id is surfaced, so the new-id contract is uniform by construction across all four (the consumer keeps its `DraftHandle`; impls remap internally) | RESOLVED (A8) |
+| B-3 | Graph draft update = delete+recreate, "returns possibly-new id" | Reversed 2026-12-03: `draft_update` returns `DraftUpdated` carrying the draft's handle afterwards, and the consumer adopts it (JMAP saves an edit as a replacement Email; Graph and Gmail return the same handle) | RESOLVED |
 | B-4 | MDN `$MDNSent` - JMAP/IMAP only (Graph `isReadReceiptRequested` read-only) | `mark_mdn_sent` via `set_keyword` gated by `ConvenienceShape.mdn_sent_via_keyword`; JMAP/IMAP true, Gmail/Graph false (reports `Unsupported(UpdateFlags)`) | RESOLVED (A8) |
 | B-5 | replied/forwarded send-intent (`PR_LAST_VERB`) | `ConvenienceShape.replied_via_*`/`forwarded_via_*` | ALREADY |
 
