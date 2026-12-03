@@ -212,14 +212,15 @@ impl std::fmt::Display for PublicationNumber {
 ///
 /// Receipt-based ack replay is otherwise scoped to a single `PendingCoverage`
 /// instance per attachment, so across a detach and re-attach a late ack of a
-/// PRIOR incarnation's publication replays from its receipt. For a CHANGE cursor
-/// that is re-delivery and not loss - the consumer re-reads from an older
-/// position - which is the same class as the documented vanished-scope late-ack
-/// case. For BACKFILL it is not: a backfill row is a resume POSITION, so
-/// re-persisting one that a discard had removed hands the next walk a place to
-/// start beyond a hole, and the pages before it are never offered again. The ack
-/// writer therefore withholds a backfill row whose publication this ledger did
-/// not mint, exactly as it withholds an `Unvouchable` marker.
+/// PRIOR incarnation's publication replays from its receipt. The ack writer
+/// never writes such a replay's position, of either lane (an unfenced change
+/// receipt still contributes its debt; a backfill receipt imports nothing): the fresh attachment may already have made a later
+/// position of the scope durable, and nothing orders the two. A change cursor
+/// written back over it rewinds the scope, and a snapshot-diff provider then
+/// never reports the deletion of an object the consumer committed in between;
+/// a backfill row is a resume POSITION, so re-persisting one a discard removed
+/// hands the next walk a place to start beyond a hole. The replay answers
+/// `Withheld(Unvouchable)`.
 #[derive(Debug, Clone)]
 pub struct AckToken(
     pub(crate) PublicationNumber,
@@ -1157,6 +1158,19 @@ impl PendingCoverage {
             Ordering::Relaxed,
         );
         coverage
+    }
+
+    /// Keep the next walk's generation above `floor`. A prior attachment's
+    /// receipt can import debt stamped with a generation this attachment's
+    /// allocator, seeded from the durable ledger at attach, never reached; a
+    /// walk numbered below it could never discharge that debt, so the scope
+    /// would stay owed until a restart reseeded the allocator.
+    pub(crate) fn raise_generation_floor(&self, floor: WalkGeneration) {
+        let next = floor
+            .0
+            .checked_add(1)
+            .expect("coverage proof generation exhausted");
+        self.next_generation.fetch_max(next, Ordering::Relaxed);
     }
 
     fn guard(&self) -> std::sync::MutexGuard<'_, Ledger> {
@@ -2840,8 +2854,9 @@ impl PendingCoverage {
                 // `AlreadyPersisted` the moment this attachment had persisted
                 // anything at all on that stream. That is a durable boundary
                 // announced for a write this attachment never made: the replay's
-                // whole purpose is to reach the receipt fallback below and be
-                // persisted here. Segments are not a time order across instances,
+                // purpose is to reach the receipt fallback below, which hands the
+                // writer the receipt's debt (the writer persists that and withholds
+                // the position). Segments are not a time order across instances,
                 // so the only honest reading of a foreign id is "no watermark of
                 // mine describes it".
                 let mine = self.minted_here(&id);

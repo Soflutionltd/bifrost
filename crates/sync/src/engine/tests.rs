@@ -4195,6 +4195,75 @@ async fn a_replayed_ack_does_not_promote_a_replacement_row() {
     writer.await.expect("writer");
 }
 
+/// A prior attachment's change receipt, replayed after this attachment made a
+/// later position durable, must not write its older position back. Over a
+/// snapshot-diff provider the rewind hides a deletion: the consumer committed
+/// the later snapshot, the server then deleted an object only that snapshot
+/// holds, and a diff against the older one never reports it. The receipt's debt
+/// still reaches the ledger: it can be the only record of a repair obligation.
+#[tokio::test]
+async fn a_prior_attachments_change_receipt_does_not_rewind_the_durable_cursor() {
+    let older = bifrost_types::Checkpoint::Change(change_cursor(b"p1"));
+    let previous = crate::cursor::PendingCoverage::new();
+    // Stamped far above anything the fresh attachment's allocator starts at.
+    let replayed = previous.register(
+        older.clone(),
+        crate::cursor::CoverageClaim::new(
+            bifrost_types::InventoryCoverageReport::degraded(
+                bifrost_types::CoverageDomain::full(email_scope()),
+                vec![unrepresentable("unfetched")],
+            ),
+            crate::cursor::WalkGeneration::for_test(100),
+        ),
+    );
+
+    let (account, store, coverage, tx, writer) = writer_harness();
+    let newer = bifrost_types::Checkpoint::Change(change_cursor(b"p2"));
+    let own = register(
+        &coverage,
+        &newer,
+        crate::cursor::CoverageClaim {
+            reports: Vec::new(),
+            generation: crate::cursor::WalkGeneration::for_test(0),
+        },
+    );
+    assert_eq!(
+        ack(&tx, newer, own).await.expect("own ack"),
+        crate::AckOutcome::Durable,
+    );
+    assert_eq!(
+        ack(&tx, older, replayed).await.expect("replay honoured"),
+        crate::AckOutcome::Withheld(crate::CompletionRefusal::Unvouchable),
+    );
+    assert_eq!(
+        store
+            .get_change_cursor(&account, &email_scope())
+            .await
+            .expect("read")
+            .expect("the later cursor stays")
+            .server_state
+            .bytes,
+        b"p2",
+        "a prior attachment's receipt rewound the durable cursor"
+    );
+    assert_eq!(
+        store
+            .get_ledger(&account)
+            .await
+            .expect("ledger read")
+            .open_debt()
+            .count(),
+        1,
+        "withholding the position must not forgive the receipt's debt"
+    );
+    assert!(
+        coverage.next_generation() > crate::cursor::WalkGeneration::for_test(100),
+        "a walk numbered below the imported debt could never discharge it"
+    );
+    drop(tx);
+    writer.await.expect("writer");
+}
+
 #[tokio::test]
 async fn departed_writer_is_shutdown_for_reads_and_writes() {
     let (tx, rx) = tokio::sync::mpsc::channel(1);

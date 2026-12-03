@@ -364,11 +364,10 @@ impl SyncControl {
     /// writer order, with no comparison of publication tokens. The writer is
     /// serial and the store overwrites a lane's row on every committed write,
     /// so an older acknowledgement that really wrote (a superseded
-    /// publication's folded boundary, or a prior attachment's receipt) is what
-    /// the store now holds; keeping a "newer" token's checkpoint instead
-    /// reported a row the store no longer had. Token order could not have
-    /// decided it anyway: a receipt from another issuer has no order against
-    /// this ledger's ids.
+    /// publication's folded boundary) is what the store now holds; keeping a
+    /// "newer" token's checkpoint instead reported a row the store no longer
+    /// had. A prior attachment's receipt never writes a position, so it never
+    /// arrives here.
     ///
     /// Only the checkpoints field is written, so this never races a
     /// quiescence publication into an older generation or flag.

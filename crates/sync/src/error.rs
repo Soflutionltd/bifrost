@@ -229,7 +229,11 @@ pub enum CompletionRefusal {
     OpenDebt,
     /// Some pages were lost; restart the inventory walk.
     WalkNotWhole,
-    /// This attachment cannot vouch for the offered publication.
+    /// This attachment cannot vouch for the offered publication. Either it was
+    /// minted by a prior attachment (a token replayed across a detach or
+    /// restart), whose position, change cursor or backfill row, is not
+    /// written (an unfenced change token still contributes its debt); or it is a completion marker whose walk
+    /// this attachment can no longer judge. The stored position is unchanged.
     Unvouchable,
 }
 

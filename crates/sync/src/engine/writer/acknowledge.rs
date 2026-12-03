@@ -368,29 +368,14 @@ pub(super) async fn persist_ack_request(
     provisional: &mut ProvisionalMap,
 ) -> Result<AckPersistOutcome, AckFailure> {
     validate_ack_request(coverage, req).map_err(AckFailure::Rejected)?;
-    // A BACKFILL acknowledgement whose publication this ledger did not mint is
-    // withheld, and checked before the claim lookup so nothing of a prior
-    // attachment's evidence is ingested on the way past.
-    //
-    // The receipt travels with the id the consumer persisted, so an
-    // acknowledgement can replay across a detach - re-delivery rather than loss
-    // for a change cursor, which simply re-reads from an older position. A
-    // backfill row is not a position to re-read from but the position the next
-    // WALK starts at: replaying one that a discard removed hands the fresh walk a
-    // place to begin beyond a hole, after which an `OpenPages` plan takes its
-    // empty end probe, lands a marker, and never offers the stranded window
-    // again. The window is ordinary, not exotic: the orchestrator parks on the
-    // subscriber gate at attach, which is exactly when a returning consumer
-    // subscribes and flushes what it never got to acknowledge - before
-    // `get_backfill` has been read.
-    //
-    // Answered `Ok` with nothing durable, as `Unvouchable` is: the consumer did
-    // receive that batch, and the engine has nothing to reproach it with.
-    //
-    // Only for a receipt bound to this exact checkpoint of this account
-    // (`validate_ack_request` above): a receipt of another account, or of
-    // another lane presented with a backfill checkpoint, is evidence about
-    // the caller, not a replay, and was already rejected.
+    // A prior attachment's BACKFILL receipt is withheld before the claim
+    // lookup, so none of its evidence is imported. Debt merging is a
+    // rediscovery (`upsert_evidence`): it can replace a newer entry's target
+    // while keeping its generation, and a repair result already computed for
+    // the old target then discharges the replaced one. The change lane has
+    // always imported a foreign receipt's debt and keeps doing so below; this
+    // lane never did, and is not opened to that hazard. Why neither lane writes
+    // the position is at the withhold after the lookup.
     if matches!(&req.checkpoint, Checkpoint::Backfill(_)) && !coverage.minted_here(&req.publication)
     {
         tracing::warn!(
@@ -437,6 +422,13 @@ pub(super) async fn persist_ack_request(
         // reattach abort cannot delete an acknowledged cursor; but nothing
         // was written NOW, so a row that differs is not this acknowledgement's.
         ClaimLookup::AlreadyPersisted => return Ok(AckPersistOutcome::AlreadyPersisted),
+        // A receipt bound to this checkpoint of this account that another
+        // attachment minted resolves `Unknown` only behind a reset or discard
+        // fence. It is withheld like every other foreign receipt and imports
+        // nothing; debt held only in that receipt is not recovered.
+        ClaimLookup::Unknown if !coverage.minted_here(&req.publication) => {
+            return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
+        }
         ClaimLookup::Unknown => {
             // Emphatically NOT treated as complete coverage. An unknown
             // publication is a stale or buggy caller, and inventing a
@@ -446,6 +438,55 @@ pub(super) async fn persist_ack_request(
                 AckRejection::UnknownPublication,
             )));
         }
+    }
+
+    // A change acknowledgement whose publication this ledger did not mint
+    // writes no position. The receipt travels with the id the consumer
+    // persisted, so it can replay across a detach, and by then this attachment
+    // may already have made a LATER position of the same scope durable. The
+    // write carries no order against that row: a change cursor written back
+    // over it rewinds the scope, and a snapshot-diff provider (CardDAV, CalDAV
+    // without a sync token, the IMAP known-UID diff) then diffs the server
+    // against the older snapshot - an object the consumer committed in between
+    // and the server has since deleted is in neither, so its deletion is never
+    // reported. Comparing against the stored row cannot tell which is newer
+    // either: a snapshot cursor can return to the exact bytes of an earlier one.
+    // A backfill row is worse still (it is the position the next WALK begins
+    // at, so replaying one a discard removed resumes past a hole), and was
+    // withheld before the lookup. The window is ordinary: the orchestrator
+    // parks on the subscriber gate at attach, which is exactly when a
+    // returning consumer flushes what it never got to acknowledge.
+    //
+    // What a late acknowledgement loses is only progress: the fresh attachment
+    // re-reads from the row it holds, which an Outlook user sees as nothing at
+    // all, where a rewound cursor shows them a deleted contact that never goes
+    // away. Answered `Ok` with nothing durable, as `Unvouchable` is: the
+    // consumer did receive that batch, and the engine has nothing to reproach
+    // it with.
+    //
+    // For a change receipt, after the claim lookup, deliberately. The arms
+    // above already put the receipt's DEBT into the live ledger (never its proof, which stays in the
+    // dropped candidate): a receipt can be the only surviving record of a
+    // repair obligation - an object a reattach inventory could not fetch - and
+    // withholding the position must not forgive it. The imported debt can be
+    // stamped with a generation this attachment's walks have not reached, so
+    // the allocator is raised past it, or no walk of this attachment could
+    // discharge it. Only for a receipt bound to this exact checkpoint of this
+    // account (`validate_ack_request`): any other is evidence about the caller.
+    if !coverage.minted_here(&req.publication) {
+        coverage.raise_generation_floor(ledger.latest_generation());
+        tracing::warn!(
+            target: "bifrost.sync.changes",
+            account = ?account_id,
+            scope = ?req.scope,
+            "withholding a position acknowledged from a prior attachment's \
+             publication; this attachment cannot order it against what it \
+             has made durable since"
+        );
+        persist_ledger_only(account_id, store, ledger)
+            .await
+            .map_err(AckFailure::Store)?;
+        return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
     }
 
     // An owed deletion purge of this acknowledgement's lane is settled before
@@ -458,11 +499,9 @@ pub(super) async fn persist_ack_request(
     // match what settling made durable, or its write would put the mark back
     // over a fresh row. The other lane's mark is kept: it is still owed.
     //
-    // This keeps a surviving row of the deleted folder from being read; it
-    // does not stop a receipt the deleted folder's consumer retained from
-    // writing that folder's position back after the settle. Deletion does not
-    // move the scope's lineage, so such a replay is the same open hole as a
-    // prior attachment's receipt replayed within one lineage.
+    // Only this attachment's own publications reach here: a receipt the
+    // deleted folder's consumer retained from an earlier attachment was
+    // withheld above, so it cannot write that folder's position back.
     let lane = match &req.checkpoint {
         Checkpoint::Backfill(_) => PurgeLane::Backfill,
         _ => PurgeLane::Change,

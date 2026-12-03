@@ -1639,11 +1639,10 @@ and the accompanying warning is what tells the consumer to reconcile.
   surviving row. Settling is driven only by a request for the lane, so a
   recreated folder whose establishment exhausts its bounded retries while the
   store refuses the settle stays unestablished until the next scope recovery
-  or reattach. And the mark keeps a surviving row from being read; it does
-  not stop a change receipt the deleted folder's consumer retained from being
-  replayed into a later attachment and writing the deleted folder's position
-  back. Deletion does not move the scope's lineage, so that replay is the
-  same open hole as any prior-attachment receipt replayed within one lineage.
+  or reattach. A change receipt the deleted folder's consumer retained cannot
+  write that folder's position back after the settle: a receipt replayed
+  into a later attachment writes no position at all (see the writer's
+  prior-attachment rule below).
   A ledger written by envelope version 20 owed the backfill lane only; its
   marks are read as owing both lanes, since they were written by a deletion
   that owed both. A version-20 writer could persist a replacement cursor
@@ -2449,16 +2448,33 @@ issuer (`minted_here`): a random identity drawn per `PendingCoverage`, which
 token equality and hashing also include. The id's instance segment cannot do
 this job. It counts ledgers from zero in each process, so a receipt the
 consumer saved before a process restart can carry the new process's segment
-and even a live publication's exact number. The arm that actually runs for one is the backfill
-withhold BEFORE the claim lookup, which matches any backfill checkpoint whose
-receipt names the same scope and partition - the completion partition included -
-so a marker replayed across a detach is withheld there, with nothing of the
-prior attachment's evidence ingested on the way past. `CompletionRefusal::
-Unvouchable` covers what is left: a marker whose receipt names some other
-partition, and the no-publication case above. Either way nothing is touched,
-since writing it would land a completion no ledger can vouch for and discarding
-on it would delete one an earlier attachment earned. All of these ride
-`AckOutcome::Withheld(CompletionRefusal)`: the consumer's acknowledgement succeeds, and only
+and even a live publication's exact number. Such a receipt never writes a
+position, of either lane, and answers
+`AckOutcome::Withheld(CompletionRefusal::Unvouchable)` with no row touched. A
+backfill receipt is withheld BEFORE the claim lookup and imports nothing. A
+change receipt is withheld right AFTER it: its debt reaches the live ledger and
+is persisted (its proof does not, staying in the dropped candidate), because a
+receipt can be the only surviving record of a repair obligation. The two lanes
+differ because debt import is a rediscovery that can replace a newer entry's
+target while keeping its generation, letting a repair result computed for the
+old target discharge it; the change lane always imported foreign debt, and the
+backfill lane is not opened to that. A foreign change receipt behind a reset or
+discard fence resolves `Unknown` in the lookup and is withheld importing nothing, so
+debt held only in it is not recovered. The position is withheld because nothing orders it
+against what this attachment made durable since: a change cursor written back
+over a later one rewinds the scope, and a snapshot-diff provider (CardDAV,
+CalDAV without a sync token, the IMAP known-UID diff) then diffs the server
+against the older snapshot, so an object the consumer committed in between and
+the server deleted since is in neither and its deletion is never reported. The
+stored row cannot order them either, since a snapshot cursor can return to the
+exact bytes of an earlier one. A backfill row is the position the next walk
+begins at, so replaying one a discard removed would resume past a hole; a
+marker would land a completion no ledger can vouch for, and discarding on one
+would delete a completion an earlier attachment earned. What a late
+acknowledgement loses beyond that debt is progress only: the fresh attachment
+re-reads from the row it holds, which an enterprise user does not see, where a rewound cursor
+shows a deleted contact that never goes away. `Unvouchable` also covers the
+no-publication case above. The consumer's acknowledgement succeeds, and only
 the durable row is refused.
 
 The same issuer test bounds the ledger's own watermarks. `claim_checkpoint`
@@ -2467,13 +2483,17 @@ this instance's ids and both compare by raw id, so a foreign id from an earlier
 instance sits under them and a replay was reported `AlreadyPersisted` the moment
 this attachment had persisted anything on that lane - a durable boundary
 announced for a write nobody made. A foreign id goes to the receipt fallback,
-which is what the replay is for. The test bounds what WRITES the watermarks
-too: settling a foreign receipt's write leaves `persisted` alone, since a later
-ledger's id outranks every local one by number and would answer a local retry
-whose write failed `AlreadyPersisted`. Number comparisons elsewhere follow the
-same rule. A raised backfill fence refuses every foreign receipt, as the scope
-and account fences do, and a bounded backfill discard takes its ceiling as an
-`OwnPublication`, constructible only from an id this ledger minted.
+which yields the debt the writer imports before withholding the position; no
+foreign receipt is ever settled into `persisted`, since a later ledger's id
+outranks every local one by number and would answer a local retry whose write
+failed `AlreadyPersisted`. Number comparisons elsewhere follow the same rule. A
+raised backfill fence refuses every foreign receipt, as the scope and account
+fences do; the writer answers such a fenced foreign receipt `Withheld(
+Unvouchable)` too, importing nothing. Importing change debt also raises this
+attachment's walk-generation allocator past the imported generation, or no walk
+of this attachment could discharge it. A bounded backfill discard takes its
+ceiling as an `OwnPublication`, constructible only from an id this ledger
+minted.
 
 **A walk that lost pages forfeits its resume position, durably.** Withholding
 the marker is not enough for `BackfillPlan::OpenPages`, whose resume starts
@@ -3684,8 +3704,9 @@ when an idle account has never produced one. A lane's snapshot is its latest
 COMMITTED acknowledgement write in writer order, with no comparison of
 publication tokens: the writer is serial and the store overwrites a lane's row
 on every committed write, so an older publication whose acknowledgement really
-wrote (a superseded publication's folded boundary, a prior attachment's
-receipt) is what the store holds, and token order across issuers means nothing.
+wrote (a superseded publication's folded boundary) is what the store holds. A
+prior attachment's receipt never writes a position, so it never reaches the
+snapshot.
 An acknowledgement answered `AlreadyPersisted` wrote nothing and releases its
 broadcast without touching the snapshot. The snapshot moves before the
 broadcast is released, and quiescence publication writes only the generation
@@ -4078,9 +4099,11 @@ promised to identify a publication:
 `MultiplexerEvent::ack_token()` therefore exposes a restart-safe token to the consumer.
 The token contains the immutable checkpoint lane and coverage receipt as well as
 its compact numeric identity. A consumer persists the whole token beside the
-batch. If the writer restarts before the acknowledgement, the new writer can
-apply the exact original claim; accepting the number with an empty claim would
-advance the cursor while silently discarding degraded coverage.
+batch. If the writer restarts before the acknowledgement of a change
+publication, the new writer ingests the original claim's debt from the receipt
+unless a fence refuses it, so degraded coverage is not silently discarded, but
+it writes no position from it (the prior-attachment rule in the writer
+section). A prior attachment's backfill receipt imports nothing.
 `SyncEngine::ack(account, token)` accepts both checkpoint and repair tokens;
 repair tokens intentionally carry no checkpoint because they advance no cursor.
 The token's receipt and claim fields,
@@ -4090,8 +4113,8 @@ The event's public scope and checkpoint remain diagnostic views; acknowledging
 never takes them as input. Account writers bind the receipt to their account id
 before any publication. A caller must supply that same account when
 acknowledging; a foreign account token is refused before live claim lookup or
-receipt replay, including after process restart. Backfill still conservatively
-withholds resume rows issued by a prior attachment.
+receipt replay, including after process restart. A position issued by a prior
+attachment, change cursor or backfill row, is withheld.
 
 `encode_ack_token(token, keys)` and `decode_ack_token(bytes, keys)` live beside
 `encode_envelope` and `encode_ledger`. The application supplies an `AckKeyring`
@@ -4120,10 +4143,11 @@ It does not reconstruct an operational `AccountError`: acknowledgement stores
 diagnostics, not recovery advice. Barriers remain the walk's responsibility and
 are not ingested by acknowledgement. Restored debt preserves existing operator
 policy and retry history; restored proof stays on the staged ledger until the
-checkpoint store succeeds. Backfill replay from a prior attachment is still
-withheld, including completion markers whose walk watermark cannot be vouched
-for. Encoding does not grant permission to resume beyond an unreceived page. A repeated acknowledgement of the same
-publication is idempotent. A token whose receipt names the wrong lane is refused
+checkpoint store succeeds, and a replay from a prior attachment never reaches
+that write: at most its change debt is kept. Encoding does not grant permission to resume beyond an unreceived page. A repeated acknowledgement of the same
+publication this attachment minted and settled is idempotent (one withheld or
+whose write failed is re-evaluated); a prior attachment's change
+token re-imports its debt each time it is replayed. A token whose receipt names the wrong lane is refused
 without consuming any live claim. It is never defaulted to complete coverage.
 
 Idempotency is carried by a per-lane watermark of the highest PERSISTED

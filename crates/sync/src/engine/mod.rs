@@ -1109,6 +1109,10 @@ impl SyncEngine {
     /// Acknowledge a publication after committing its items to the consumer store.
     /// Persist the token with that transaction using `encode_ack_token` when
     /// acknowledgement may need to replay after a writer restart.
+    /// A checkpoint token from a prior attachment of the current lineage writes
+    /// no position (a change token not behind a reset fence still contributes
+    /// its debt): it answers `Withheld(Unvouchable)`, and the store keeps
+    /// whatever position the current attachment holds.
     /// The result distinguishes a durable checkpoint, a withheld checkpoint
     /// with its refusal reason, and a checkpoint-free repair acceptance.
     /// Rejected tokens and failed persistence have distinct error variants.
