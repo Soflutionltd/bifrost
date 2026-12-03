@@ -1432,6 +1432,25 @@ fn streaming_subscription_response_codes_reconnect() {
 }
 
 #[test]
+fn ews_endpoint_404_does_not_name_the_requested_message() {
+    let error = ews_error_to_account_error(
+        EwsError::Transport(bifrost_net::Error::Status {
+            code: StatusCode::NOT_FOUND,
+            body: bytes::Bytes::new(),
+            headers: HeaderMap::new(),
+        }),
+        GraphErrorContext::ews(AccountOperation::HydrateMessage).with_scope(ErrorScope::Message {
+            id: "message".into(),
+        }),
+    );
+    assert_eq!(error.scope(), Some(&ErrorScope::Account));
+    assert_ne!(
+        error.kind(),
+        &AccountErrorKind::NotFound(ResourceKind::Message)
+    );
+}
+
+#[test]
 fn ews_item_not_found_is_a_scoped_not_found_not_a_contract_violation() {
     // The classified EWS codes must keep their typed mapping: a
     // missing public-folder item is a per-item NotFound, so a hydration

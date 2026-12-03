@@ -337,6 +337,19 @@ fn apply_idempotency_override(error: AccountError, ctx: &GraphErrorContext) -> A
         .expect("valid account error classification")
 }
 
+fn ews_transport_is_endpoint_missing(error: &bifrost_net::Error) -> bool {
+    match error {
+        bifrost_net::Error::AttemptHistory { source, .. } => {
+            ews_transport_is_endpoint_missing(source)
+        }
+        bifrost_net::Error::Status { code, .. } => *code == reqwest::StatusCode::NOT_FOUND,
+        bifrost_net::Error::UnexpectedResponse { response } => {
+            response.status == reqwest::StatusCode::NOT_FOUND
+        }
+        _ => false,
+    }
+}
+
 /// Convert a structured `EwsError` into the opaque `AccountError`.
 /// Stamps `Protocol::Ews` on every produced error and delegates
 /// transport variants to `bifrost_net::into_account_error_with_throttle_scope`
@@ -345,6 +358,17 @@ fn apply_idempotency_override(error: AccountError, ctx: &GraphErrorContext) -> A
 #[must_use]
 pub(crate) fn ews_error_to_account_error(error: EwsError, ctx: GraphErrorContext) -> AccountError {
     debug_assert!(matches!(ctx.protocol, Protocol::Ews));
+    let endpoint_missing = match &error {
+        EwsError::Transport(error) => ews_transport_is_endpoint_missing(error),
+        EwsError::HttpStatus { status, .. } => *status == reqwest::StatusCode::NOT_FOUND,
+        _ => false,
+    };
+    // HTTP addresses the EWS endpoint. GetItem's SOAP reply owns item absence.
+    let ctx = if endpoint_missing {
+        ctx.with_scope(ErrorScope::Account)
+    } else {
+        ctx
+    };
     match error {
         EwsError::Transport(net) => {
             apply_idempotency_override(net_transport_error(net, &ctx), &ctx)

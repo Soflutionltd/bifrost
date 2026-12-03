@@ -19,6 +19,32 @@ async fn setup(
 }
 
 #[tokio::test]
+async fn withdrawing_ews_scope_filters_registration_and_notification_routing() {
+    use bifrost_types::Account;
+
+    let account = GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::EwsStreaming);
+    let first = ews_scope("rest-a", "folder-1");
+    let second = ews_scope("rest-b", "folder-2");
+    register(&account, "handle", vec![first.clone(), second.clone()]).await;
+    let mut topology = account.ews.topology();
+    account.push_withdraw_scope(&first.scope);
+    assert!(topology.has_changed().unwrap());
+    topology.borrow_and_update();
+    let active = account.ews.active_scopes().await;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].scope, second.scope);
+    assert!(account.ews.scopes_for_folder("folder-1").await.is_empty());
+
+    account.push_restore_scope(&first.scope);
+    assert!(topology.has_changed().unwrap());
+    assert_eq!(account.ews.active_scopes().await.len(), 2);
+    assert_eq!(
+        account.ews.scopes_for_folder("folder-1").await,
+        vec![first.scope]
+    );
+}
+
+#[tokio::test]
 async fn an_uncertain_subscribe_is_forwarded_for_reconciliation() {
     let (_, mut session, mut requests) = setup(vec![ScriptStep::Fail(EwsError::Transport(
         bifrost_net::Error::Network {
@@ -271,6 +297,26 @@ async fn a_failed_ews_release_keeps_its_obligation_without_hiding_a_newer_subscr
         EwsEntryState::Orphaned
     ));
     assert!(matches!(ledger.entries["new"].state, EwsEntryState::Live));
+}
+
+#[tokio::test]
+async fn denied_ews_release_is_retired() {
+    let registry = EwsRegistry::default();
+    let tasks = crate::account::push_tasks::PushTasks::default();
+    use futures::FutureExt;
+    let denied: EwsReleaser = Arc::new(|_| {
+        async {
+            Err::<(), _>(EwsError::SoapFault {
+                code: crate::ews::SoapFaultCode::ErrorSubscriptionAccessDenied,
+                detail: bifrost_types::DiagnosticText::support_only("denied"),
+            })
+        }
+        .boxed()
+    });
+    assert!(!registry.record("id".into(), denied));
+    registry.release(&tasks, "id").await;
+    assert!(registry.orphans().is_empty());
+    assert!(registry.ledger.lock().unwrap().entries.is_empty());
 }
 
 #[tokio::test]

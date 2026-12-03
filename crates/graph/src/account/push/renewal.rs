@@ -65,8 +65,25 @@ pub(crate) fn renewal_session(
             // attempted once regardless (a failing row must not starve its
             // siblings); the pass then ends `Incomplete` instead of `Healthy`.
             let mut had_error = false;
-            for snapshot in due {
-                tokio::select! { () = stop.stopped() => { yield E::Ended(End::Stopped); return; }, () = account.shutdown.cancelled() => { yield E::Ended(End::Stopped); return; }, () = gate.clear() => {} }
+            let mut gate_topology = topology.clone();
+            'rows: for snapshot in due {
+                let store = account.webhooks.store();
+                let instance = account.webhooks.instance();
+                let resource = snapshot.resource.clone();
+                loop {
+                    // A withdrawn row may be obsolete before its turn or
+                    // while it is waiting for the maintenance gate.
+                    if store.scopes_of(instance, &resource).is_empty() {
+                        continue 'rows;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = stop.stopped() => { yield E::Ended(End::Stopped); return; },
+                        () = account.shutdown.cancelled() => { yield E::Ended(End::Stopped); return; },
+                        _ = gate_topology.changed() => {}
+                        () = gate.clear() => break,
+                    }
+                }
                 let outcome = tokio::select! {
                     biased;
                     () = account.shutdown.cancelled() => { yield E::Ended(End::Stopped); return; },
@@ -75,7 +92,9 @@ pub(crate) fn renewal_session(
                 };
                 // A terminal verdict reaches every holder through its queue,
                 // this session included, and is delivered by the drain below.
-                if let RowOutcome::Failed(error) = outcome {
+                if let RowOutcome::Failed(error) = outcome
+                    && !store.scopes_of(instance, &resource).is_empty()
+                {
                     had_error = true;
                     yield E::UnitFailed(error);
                 }
@@ -97,7 +116,11 @@ fn deliverable(account: &GraphAccount) -> Option<bifrost_types::PushSessionEvent
     use bifrost_types::PushSessionEvent as E;
     loop {
         match account.webhooks.pop_event()? {
-            InstanceEvent::Gap(scope) => return Some(E::Invalidated(gap_hint(scope))),
+            InstanceEvent::Gap(scope) => {
+                if !account.webhooks.is_withdrawn(&scope) {
+                    return Some(E::Invalidated(gap_hint(scope)));
+                }
+            }
             InstanceEvent::Terminal {
                 resource,
                 generation,
@@ -258,10 +281,11 @@ async fn maintain_locked(
         store.terminate(exchange, snapshot, &account_error);
         return RowOutcome::Settled;
     }
-    RowOutcome::Failed(attribute(
-        account_error,
-        &store.scopes_of(instance, &snapshot.resource),
-    ))
+    let scopes = store.scopes_of(instance, &snapshot.resource);
+    if scopes.is_empty() {
+        return RowOutcome::Settled;
+    }
+    RowOutcome::Failed(attribute(account_error, &scopes))
 }
 
 /// What happened to a row a renewal step had to recreate.
@@ -321,8 +345,8 @@ async fn recreate_locked(
     }
     // Every holder left while the create was in flight (a lease whose
     // account was dropped stops counting). Installing would keep
-    // notifications flowing for coverage nobody wants. Best effort: there may
-    // be nobody left to report a cleanup failure to.
+    // notifications flowing for coverage nobody wants. If DELETE fails,
+    // preserve the current server id so withdrawal or close can retry it.
     if let Err(cleanup_error) = delete_subscription(account.mailboxes.primary(), &response.id).await
     {
         tracing::warn!(
@@ -330,6 +354,12 @@ async fn recreate_locked(
             server_id = %response.id,
             error = ?cleanup_error,
             "failed to delete a Graph webhook subscription recreated for a row nobody holds"
+        );
+        store.recover(
+            exchange,
+            &snapshot.resource,
+            Some(response.id),
+            response.expiration_date_time,
         );
     }
     Ok(Replacement::Unwanted)

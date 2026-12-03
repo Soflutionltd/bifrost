@@ -9,7 +9,9 @@
 //! `DateTimeReceived` restriction, distinguished-vs-opaque folder id) is
 //! unit-pinnable without a live request.
 
-use super::xml_helpers::{is_distinguished_folder_id, xml_escape};
+use super::xml_helpers::{
+    check_response_error, check_soap_fault, is_distinguished_folder_id, xml_escape,
+};
 use super::{
     EwsAttachmentContent, EwsClient, EwsError, EwsFolder, EwsHeaders, EwsItem, FindItemsResult,
 };
@@ -17,6 +19,26 @@ use super::{
     parse_find_folder_response, parse_find_items_response, parse_get_attachment_response,
     parse_get_folder_response, parse_get_item_response,
 };
+
+fn parse_single_get_item(xml: &str, item_id: &str) -> Result<EwsItem, EwsError> {
+    let response_error = check_soap_fault(xml).and_then(|()| check_response_error(xml));
+    if matches!(
+        &response_error,
+        Err(EwsError::SoapFault {
+            code: super::SoapFaultCode::ErrorItemNotFound,
+            ..
+        })
+    ) && !crate::account::get_item_reply_proves_absence(xml, item_id)
+    {
+        // An Outlook user expects destroy read-back to prove their item is
+        // gone. An unrelated error in the envelope cannot supply that proof.
+        return Err(EwsError::MalformedXml(
+            bifrost_types::DiagnosticText::support_only("uncorrelated GetItem absence"),
+        ));
+    }
+    response_error?;
+    parse_get_item_response(xml)
+}
 
 impl EwsClient {
     /// Browse child folders under a parent. Pass `"publicfoldersroot"`
@@ -86,9 +108,9 @@ impl EwsClient {
     ) -> Result<EwsItem, EwsError> {
         let body = get_item_body(item_id, shape);
         let xml = self
-            .execute(&body, headers, bifrost_net::ReplayPolicy::Idempotent)
+            .execute_correlated(&body, headers, bifrost_net::ReplayPolicy::Idempotent)
             .await?;
-        let item = parse_get_item_response(&xml)?;
+        let item = parse_single_get_item(&xml, item_id)?;
         // The caller wraps the answer in the id it ASKED for, so a read-back
         // that checks the wrapper cannot notice a different item coming
         // back. The native identity is checked here, once, for every door.
@@ -264,6 +286,27 @@ fn get_attachment_body(attachment_id: &str) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_get_item_needs_a_correlated_absence_reply() {
+        let reply = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"><s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Error"><m:ResponseCode>ErrorItemNotFound</m:ResponseCode></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#;
+        assert!(matches!(
+            parse_single_get_item(reply, "message"),
+            Err(EwsError::SoapFault {
+                code: super::super::SoapFaultCode::ErrorItemNotFound,
+                ..
+            })
+        ));
+        for unrelated in [
+            reply.replace("GetItemResponse", "UpdateItemResponse"),
+            reply.replace("</m:ResponseMessages>", r#"<m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode></m:GetItemResponseMessage></m:ResponseMessages>"#),
+        ] {
+            assert!(matches!(
+                parse_single_get_item(&unrelated, "message"),
+                Err(EwsError::MalformedXml(_))
+            ));
+        }
+    }
 
     #[test]
     fn nc2a_subclass_boundaries_and_domains() {

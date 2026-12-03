@@ -98,14 +98,29 @@ pub(crate) enum InstanceEvent {
     },
 }
 
+#[derive(Default)]
+struct ScopeControl {
+    withdrawn: HashSet<CursorScope>,
+    // A handle keeps its accepted intent even if withdrawal deletes its row.
+    intents: HashMap<SubscriptionHandle, BTreeMap<String, Vec<CursorScope>>>,
+    revision: u64,
+}
+
 /// Per-instance delivery state, shared by every clone of one opened account.
 pub(crate) struct InstanceSink {
     id: InstanceId,
     events: Mutex<VecDeque<InstanceEvent>>,
     topology: watch::Sender<u64>,
+    scopes: Mutex<ScopeControl>,
+    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
+    scope_revision: watch::Sender<u64>,
 }
 
 impl InstanceSink {
+    fn scopes(&self) -> MutexGuard<'_, ScopeControl> {
+        self.scopes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn push(&self, event: InstanceEvent) {
         self.events
             .lock()
@@ -131,14 +146,15 @@ impl StoreState {
         self.next_generation
     }
 
-    fn instance_alive(&self, instance: InstanceId) -> bool {
-        self.instances
-            .get(&instance)
-            .is_some_and(|sink| sink.strong_count() > 0)
-    }
-
     fn lease_live(&self, lease: &Lease) -> bool {
-        !lease.condemned && self.instance_alive(lease.instance)
+        !lease.condemned
+            && self.sink(lease.instance).is_some_and(|sink| {
+                let control = sink.scopes();
+                lease
+                    .scopes
+                    .iter()
+                    .any(|scope| !control.withdrawn.contains(scope))
+            })
     }
 
     fn row_has_live_lease(&self, row: &Row) -> bool {
@@ -238,6 +254,9 @@ impl WebhookStore {
             id,
             events: Mutex::default(),
             topology: watch::Sender::new(0),
+            scopes: Mutex::default(),
+            runtime: std::sync::OnceLock::new(),
+            scope_revision: watch::Sender::new(0),
         });
         let mut state = self.state();
         state.instances.retain(|_, sink| sink.strong_count() > 0);
@@ -314,7 +333,16 @@ impl WebhookStore {
                 if state.lease_live(lease)
                     && let Some(sink) = state.sink(lease.instance)
                 {
-                    owed.push((sink, lease.scopes.clone()));
+                    let scopes = {
+                        let control = sink.scopes();
+                        lease
+                            .scopes
+                            .iter()
+                            .filter(|scope| !control.withdrawn.contains(*scope))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    };
+                    owed.push((sink, scopes));
                 }
             }
         }
@@ -347,7 +375,13 @@ impl WebhookStore {
         leases: Vec<(String, Vec<CursorScope>, bool)>,
     ) {
         let mut state = self.state();
+        let mut control = sink.scopes();
         for (resource, scopes, recovered) in leases {
+            control
+                .intents
+                .entry(handle.clone())
+                .or_default()
+                .insert(resource.clone(), scopes.clone());
             let Some(row) = state.rows.get_mut(&resource) else {
                 continue;
             };
@@ -365,7 +399,46 @@ impl WebhookStore {
                 },
             );
         }
+        drop(control);
         drop(state);
+        sink.poke();
+    }
+
+    pub(super) fn lease(
+        &self,
+        _exchange: &Exchange,
+        resource: &str,
+        handle: &SubscriptionHandle,
+    ) -> Option<Lease> {
+        self.state().rows.get(resource)?.leases.get(handle).cloned()
+    }
+
+    pub(super) fn set_live_scopes(
+        &self,
+        _exchange: &Exchange,
+        sink: &InstanceSink,
+        handle: &SubscriptionHandle,
+        resource: &str,
+        scopes: Vec<CursorScope>,
+    ) {
+        if let Some(row) = self.state().rows.get_mut(resource) {
+            let previous = row.leases.insert(
+                handle.clone(),
+                Lease {
+                    instance: sink.id,
+                    scopes: scopes.clone(),
+                    condemned: false,
+                },
+            );
+            for scope in scopes {
+                if previous
+                    .as_ref()
+                    .is_none_or(|lease| lease.condemned || !lease.scopes.contains(&scope))
+                {
+                    sink.push(InstanceEvent::Gap(scope));
+                }
+            }
+        }
         sink.poke();
     }
 
@@ -440,6 +513,7 @@ impl WebhookStore {
             .and_then(|row| row.leases.get_mut(handle))
         {
             lease.condemned = true;
+            lease.scopes.clear();
         }
     }
 
@@ -595,12 +669,17 @@ impl WebhookStore {
     /// The distinct union: two leases covering one scope still name one
     /// scope, so a failure stays attributed to it.
     fn scopes_in(state: &StoreState, row: &Row, instance: InstanceId) -> Vec<CursorScope> {
+        let Some(sink) = state.sink(instance) else {
+            return Vec::new();
+        };
+        let control = sink.scopes();
         let mut scopes: Vec<CursorScope> = Vec::new();
         for scope in row
             .leases
             .values()
-            .filter(|lease| lease.instance == instance && state.lease_live(lease))
+            .filter(|lease| lease.instance == instance && !lease.condemned)
             .flat_map(|lease| lease.scopes.iter())
+            .filter(|scope| !control.withdrawn.contains(*scope))
         {
             if !scopes.contains(scope) {
                 scopes.push(scope.clone());
@@ -707,7 +786,108 @@ impl WebhookRegistry {
     }
 
     pub(super) fn handles(&self) -> Vec<SubscriptionHandle> {
-        self.store.handles_of(self.instance())
+        let mut handles: HashSet<_> = self.store.handles_of(self.instance()).into_iter().collect();
+        handles.extend(self.sink.scopes().intents.keys().cloned());
+        let mut handles: Vec<_> = handles.into_iter().collect();
+        handles.sort_by(|a, b| a.0.cmp(&b.0));
+        handles
+    }
+
+    pub(super) fn forget_intent(&self, handle: &SubscriptionHandle) -> bool {
+        let state = self.store.state();
+        let mut managed = false;
+        for sink in state.instances.values().filter_map(Weak::upgrade) {
+            managed |= sink.scopes().intents.remove(handle).is_some();
+        }
+        managed
+    }
+
+    pub(super) fn remember_runtime(&self) {
+        let _ = self
+            .sink
+            .runtime
+            .get_or_init(tokio::runtime::Handle::current);
+    }
+
+    pub(super) fn runtime(&self) -> Option<tokio::runtime::Handle> {
+        self.sink
+            .runtime
+            .get()
+            .cloned()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+    }
+
+    pub(super) fn set_scope_withdrawn(&self, scope: &CursorScope, withdrawn: bool) -> Option<u64> {
+        let mut control = self.sink.scopes();
+        let changed = if withdrawn {
+            control.withdrawn.insert(scope.clone())
+        } else {
+            control.withdrawn.remove(scope)
+        };
+        if !changed {
+            return None;
+        }
+        control.revision = control.revision.wrapping_add(1);
+        self.sink.scope_revision.send_replace(control.revision);
+        self.changed();
+        Some(control.revision)
+    }
+
+    pub(super) fn refresh_withdrawn_revision(&self) -> Option<u64> {
+        let mut control = self.sink.scopes();
+        if control.withdrawn.is_empty() {
+            return None;
+        }
+        control.revision = control.revision.wrapping_add(1);
+        self.sink.scope_revision.send_replace(control.revision);
+        Some(control.revision)
+    }
+
+    pub(super) fn scope_revision(&self) -> watch::Receiver<u64> {
+        self.sink.scope_revision.subscribe()
+    }
+
+    pub(super) fn weak_sink(&self) -> Weak<InstanceSink> {
+        Arc::downgrade(&self.sink)
+    }
+
+    pub(super) fn with_sink(store: Arc<WebhookStore>, sink: Arc<InstanceSink>) -> Self {
+        Self { store, sink }
+    }
+
+    pub(super) fn is_current_revision(&self, revision: u64) -> bool {
+        self.sink.scopes().revision == revision
+    }
+
+    pub(super) fn is_withdrawn(&self, scope: &CursorScope) -> bool {
+        self.sink.scopes().withdrawn.contains(scope)
+    }
+
+    pub(super) fn scope_intents(&self) -> Vec<(SubscriptionHandle, String)> {
+        self.sink
+            .scopes()
+            .intents
+            .iter()
+            .flat_map(|(handle, resources)| resources.keys().map(|r| (handle.clone(), r.clone())))
+            .collect()
+    }
+
+    pub(super) fn wanted_scopes(
+        &self,
+        handle: &SubscriptionHandle,
+        resource: &str,
+    ) -> Option<Vec<CursorScope>> {
+        let control = self.sink.scopes();
+        Some(
+            control
+                .intents
+                .get(handle)?
+                .get(resource)?
+                .iter()
+                .filter(|scope| !control.withdrawn.contains(*scope))
+                .cloned()
+                .collect(),
+        )
     }
 
     #[cfg(test)]
@@ -730,6 +910,12 @@ impl WebhookRegistry {
         scopes: Vec<CursorScope>,
     ) {
         let instance = self.instance();
+        self.sink
+            .scopes()
+            .intents
+            .entry(handle.clone())
+            .or_default()
+            .insert(resource.to_owned(), scopes.clone());
         self.store.edit_for_tests(|rows| {
             let row = rows.entry(resource.to_string()).or_insert_with(|| Row {
                 server_id: server_id.to_string(),

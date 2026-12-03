@@ -1631,15 +1631,14 @@ fn contact_from_graph(contact: GraphContact) -> ContactCard {
             })
             .collect(),
         phones,
-        organizations: contact
-            .company_name
-            .map(|name| {
-                vec![ContactOrganization {
-                    name,
-                    title: contact.job_title,
-                }]
-            })
-            .unwrap_or_default(),
+        // Outlook cards can carry a title independently of their company.
+        organizations: match (contact.company_name, contact.job_title) {
+            (None, None) => Vec::new(),
+            (name, title) => vec![ContactOrganization {
+                name: name.unwrap_or_default(),
+                title,
+            }],
+        },
         addresses,
         notes: contact.personal_notes,
         photo_url: None,
@@ -1970,7 +1969,10 @@ fn graph_contact_from_create(
         home_address,
         business_address,
         other_address,
-        company_name: organization.as_ref().map(|org| org.name.clone()),
+        company_name: organization
+            .as_ref()
+            .filter(|org| !org.name.is_empty())
+            .map(|org| org.name.clone()),
         job_title: organization.and_then(|org| org.title),
         personal_notes: contact.notes.clone(),
     })
@@ -2093,7 +2095,10 @@ fn graph_contact_from_patch(
     }
     if let Some(organization) = organization {
         body.company_name = Some(scalar_or_null(
-            organization.as_ref().map(|org| org.name.clone()),
+            organization
+                .as_ref()
+                .filter(|org| !org.name.is_empty())
+                .map(|org| org.name.clone()),
         ));
         body.job_title = Some(scalar_or_null(organization.and_then(|org| org.title)));
     }
@@ -2764,8 +2769,7 @@ mod tests {
 
     /// A card read from Graph passes the write validator: the reader emits
     /// only labels the slots accept, one value per slot, and no primary
-    /// flag. (Whether every value survives the trip is a separate question;
-    /// a title without a company does not, which is filed on its own.)
+    /// flag.
     #[test]
     fn a_graph_card_round_trips_through_the_patch_encoder() {
         let card = contact_from_graph(GraphContact {
@@ -2804,6 +2808,22 @@ mod tests {
         let value = serde_json::to_value(&body).expect("patch json");
         assert_eq!(value["mobilePhone"], "+456");
         assert!(value["otherAddress"].is_object());
+    }
+
+    #[test]
+    fn a_title_without_a_company_survives_card_write_back() {
+        let wire = serde_json::from_value(json!({"id": "contact-1", "jobTitle": "Programmer"}))
+            .expect("Graph contact");
+        let card = contact_from_graph(wire);
+        assert_eq!(card.organizations[0].name, "");
+        let (body, _) = graph_contact_from_patch(&ContactPatch {
+            organizations: Some(card.organizations),
+            ..ContactPatch::default()
+        })
+        .expect("storable organization");
+        let value = serde_json::to_value(body).expect("patch json");
+        assert_eq!(value["companyName"], Value::Null);
+        assert_eq!(value["jobTitle"], "Programmer");
     }
 
     #[tokio::test]

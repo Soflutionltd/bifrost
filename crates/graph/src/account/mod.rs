@@ -30,6 +30,7 @@ mod pim;
 mod public_folder;
 mod public_folders;
 mod public_write;
+pub(crate) use public_write::get_item_reply_proves_absence;
 mod push;
 mod push_stream;
 mod push_tasks;
@@ -744,6 +745,14 @@ impl Account for GraphAccount {
         let account = self.clone();
         let scopes = scopes.to_vec();
         Box::pin(async move { push::push_subscribe(account, scopes).await })
+    }
+
+    fn push_withdraw_scope(&self, scope: &CursorScope) {
+        push::set_scope_withdrawn(self, scope, true);
+    }
+
+    fn push_restore_scope(&self, scope: &CursorScope) {
+        push::set_scope_withdrawn(self, scope, false);
     }
 
     fn push_unsubscribe(

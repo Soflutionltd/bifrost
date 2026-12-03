@@ -52,6 +52,7 @@ pub(crate) struct EwsRegistry {
     registrations: std::sync::Arc<tokio::sync::RwLock<EwsRegistrations>>,
     topology: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     ledger: std::sync::Arc<std::sync::Mutex<EwsLedger>>,
+    withdrawn: std::sync::Arc<std::sync::Mutex<HashSet<CursorScope>>>,
 }
 impl Default for EwsRegistry {
     fn default() -> Self {
@@ -59,6 +60,7 @@ impl Default for EwsRegistry {
             registrations: std::sync::Arc::default(),
             topology: std::sync::Arc::new(tokio::sync::watch::Sender::new(0)),
             ledger: std::sync::Arc::default(),
+            withdrawn: std::sync::Arc::default(),
         }
     }
 }
@@ -89,13 +91,38 @@ impl EwsRegistry {
     fn topology(&self) -> tokio::sync::watch::Receiver<u64> {
         self.topology.subscribe()
     }
+    pub(crate) fn set_scope_withdrawn(&self, scope: &CursorScope, withdrawn: bool) {
+        let mut scopes = self.withdrawn.lock().expect("EWS withdrawn scopes lock");
+        let changed = if withdrawn {
+            scopes.insert(scope.clone())
+        } else {
+            scopes.remove(scope)
+        };
+        if changed {
+            self.topology.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
     async fn active_scopes(&self) -> Vec<EwsSubscriptionScope> {
         let states = self.registrations.read().await;
-        dedupe_by_ews_folder(states.values().flat_map(|s| s.scopes.iter()))
+        let withdrawn = self.withdrawn.lock().expect("EWS withdrawn scopes lock");
+        dedupe_by_ews_folder(
+            states
+                .values()
+                .flat_map(|s| s.scopes.iter())
+                .filter(|s| !withdrawn.contains(&s.scope)),
+        )
     }
     async fn scopes_for_folder(&self, folder: &str) -> Vec<CursorScope> {
         let states = self.registrations.read().await;
-        unique_scopes_for_folder(states.values().flat_map(|s| s.scopes.iter()), folder)
+        let withdrawn = self.withdrawn.lock().expect("EWS withdrawn scopes lock");
+        unique_scopes_for_folder(
+            states
+                .values()
+                .flat_map(|s| s.scopes.iter())
+                .filter(|s| !withdrawn.contains(&s.scope)),
+            folder,
+        )
     }
     fn record(&self, id: String, releaser: EwsReleaser) -> bool {
         let mut ledger = self.ledger.lock().expect("EWS ledger lock");
@@ -156,7 +183,16 @@ impl EwsRegistry {
         let task = tokio::spawn(async move {
             let result = releaser(id.clone()).await;
             let mut ledger = owner.ledger.lock().expect("EWS ledger lock");
-            if result.is_ok() || ledger.retired {
+            // A subscription ownership denial is terminal for this account.
+            // A later session must not keep retrying the same release.
+            let denied = matches!(
+                &result,
+                Err(EwsError::SoapFault {
+                    code: crate::ews::SoapFaultCode::ErrorSubscriptionAccessDenied,
+                    ..
+                })
+            );
+            if result.is_ok() || denied || ledger.retired {
                 ledger.entries.remove(&id);
             } else if let Some(entry) = ledger.entries.get_mut(&id) {
                 entry.state = EwsEntryState::Orphaned;

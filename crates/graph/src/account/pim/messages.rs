@@ -968,12 +968,17 @@ async fn submit_write_batch_resource(
                 .await
                 .observe(&id.0, super::super::EtagObservation::Invalidated);
         }
+        let absent_source = if let Some(id) = &target {
+            crate::account::mutate::confirm_move_source_absence(account, id, operation, &item).await
+        } else {
+            false
+        };
         let outcome = mutation_item_outcome(
             item.status,
             headers,
             body,
             if operation.skips_absent_target()
-                && !crate::account::mutate::skips_absent_write(operation, item.body.as_ref())
+                && !crate::account::mutate::skips_absent_write(operation, absent_source)
             {
                 crate::account::batch::AbsentMeans::Failure
             } else {
@@ -1072,6 +1077,39 @@ async fn submit_write_batch_resource(
 mod tests {
     use super::*;
     use crate::account::PushMode;
+
+    #[tokio::test]
+    async fn typed_move_404_fails_if_the_source_remains() {
+        use crate::client::ScriptedRestResponse;
+        use reqwest::StatusCode;
+
+        let client = GraphClient::new("token");
+        let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+        client.script_rest([
+            ScriptedRestResponse::json(
+                StatusCode::OK,
+                serde_json::json!({"id": "m1", "@odata.etag": "v1"}),
+            ),
+            ScriptedRestResponse::json(
+                StatusCode::OK,
+                serde_json::json!({"responses": [
+                    {"id": "0", "status": 404, "body": {"error": {"code": "ErrorItemNotFound"}}}
+                ]}),
+            ),
+            ScriptedRestResponse::json(StatusCode::OK, serde_json::json!({"id": "m1"})),
+        ]);
+        move_admitted(
+            &account,
+            &[ObjectId("m1".into())],
+            bifrost_types::FolderId("archive".into()),
+            AccountOperation::AddToContainer,
+        )
+        .await
+        .expect_err("source still exists");
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].url.contains("/messages/m1?"));
+    }
 
     /// A move whose destination is in a different mailbox than the message
     /// is refused from the ids alone, before the etag GET, as the caller's

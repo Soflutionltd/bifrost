@@ -12,16 +12,17 @@ use bifrost_types::{AccountError, AccountOperation, CursorScope, ErrorScope, Sub
 
 use crate::account::GraphAccount;
 use crate::account::graph_error::{GraphErrorContext, into_account_error};
+use crate::client::GraphClient;
 use crate::webhooks::{
     create_subscription, delete_subscription, renew_subscription, subscription_is_gone,
 };
 
 use super::common::{
-    DecodedHandle, account_closed_error, decode_handle, graph_handle, new_handle_token,
-    unsupported_push_error, unsupported_push_scope_error,
+    DecodedHandle, PushEndpoint, account_closed_error, decode_handle, graph_handle,
+    new_handle_token, unsupported_push_error, unsupported_push_scope_error,
 };
 use super::dispatch::{ArmOutcome, finalize_push_outcomes};
-use super::registry::{Exchange, RowStatus};
+use super::registry::{Exchange, RowStatus, WebhookRegistry, WebhookStore};
 
 type Grouped = BTreeMap<String, Vec<(bifrost_types::SubmissionIndex, CursorScope)>>;
 
@@ -254,7 +255,15 @@ async fn create_and_register(
     let mut created: Vec<String> = Vec::new();
     let mut leased: Vec<Leased> = Vec::new();
     for (resource, covered) in grouped {
-        match lease_row(account, &exchange, &endpoint, &resource).await {
+        match lease_row(
+            &store,
+            account.mailboxes.primary(),
+            &exchange,
+            &endpoint,
+            &resource,
+        )
+        .await
+        {
             Ok(step) => {
                 if step == RowStep::Created {
                     created.push(resource.clone());
@@ -353,7 +362,11 @@ async fn create_and_register(
             recovered,
         ));
     }
+    account.webhooks.remember_runtime();
     store.commit_leases(&exchange, account.webhooks.sink(), &handle, leases);
+    if let Some(revision) = account.webhooks.refresh_withdrawn_revision() {
+        reconcile_scopes_in_background(account, revision);
+    }
     drop(exchange);
     Ok((Some(handle), outcomes))
 }
@@ -394,13 +407,12 @@ fn release_error(error: crate::error::GraphError) -> AccountError {
 /// exist on Graph, so it is DELETEd before a fresh create; creating beside it
 /// would answer 409.
 async fn lease_row(
-    account: &GraphAccount,
+    store: &WebhookStore,
+    client: &GraphClient,
     exchange: &Exchange,
     endpoint: &super::common::PushEndpoint,
     resource: &str,
 ) -> Result<RowStep, StepError> {
-    let store = account.webhooks.store();
-    let client = account.mailboxes.primary();
     match store.status(exchange, resource) {
         RowStatus::Live => Ok(RowStep::Attached),
         RowStatus::Terminated { server_id } => {
@@ -435,20 +447,21 @@ async fn lease_row(
                 .await
                 .map_err(|error| StepError::Prerequisite(release_error(error)))?;
             store.remove_row(exchange, resource);
-            create_row(account, exchange, endpoint, resource).await
+            create_row(store, client, exchange, endpoint, resource).await
         }
-        RowStatus::Absent => create_row(account, exchange, endpoint, resource).await,
+        RowStatus::Absent => create_row(store, client, exchange, endpoint, resource).await,
     }
 }
 
 async fn create_row(
-    account: &GraphAccount,
+    store: &WebhookStore,
+    client: &GraphClient,
     exchange: &Exchange,
     endpoint: &super::common::PushEndpoint,
     resource: &str,
 ) -> Result<RowStep, StepError> {
     let response = create_subscription(
-        account.mailboxes.primary(),
+        client,
         resource,
         &endpoint.webhook_url,
         &endpoint.client_state,
@@ -456,7 +469,7 @@ async fn create_row(
     )
     .await
     .map_err(|error| StepError::Create(push_error(error)))?;
-    account.webhooks.store().insert_row(
+    store.insert_row(
         exchange,
         resource.to_string(),
         response.id,
@@ -529,6 +542,98 @@ fn own_binding(account: &GraphAccount) -> Option<String> {
         .map(|net| super::common::account_binding(net.account()))
 }
 
+pub(super) fn set_scope_withdrawn(account: &GraphAccount, scope: &CursorScope, withdrawn: bool) {
+    if let Some(revision) = account.webhooks.set_scope_withdrawn(scope, withdrawn) {
+        reconcile_scopes_in_background(account, revision);
+    }
+}
+
+fn reconcile_scopes_in_background(account: &GraphAccount, revision: u64) {
+    let Some(runtime) = account.webhooks.runtime() else {
+        // No subscribe has committed. A later commit reconciles the mask.
+        return;
+    };
+    let Some(endpoint) = account.push_config.endpoint().cloned() else {
+        return;
+    };
+    let shutdown = account.shutdown.clone();
+    let client = account.mailboxes.primary().clone();
+    let sink = account.webhooks.weak_sink();
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    let mut revisions = account.webhooks.scope_revision();
+    let task = runtime.spawn(async move {
+        loop {
+            if *revisions.borrow_and_update() != revision {
+                return;
+            }
+            {
+                let Some(sink) = sink.upgrade() else {
+                    return;
+                };
+                let registry = WebhookRegistry::with_sink(std::sync::Arc::clone(&store), sink);
+                if !reconcile_scopes(&registry, &client, &endpoint, &shutdown, revision).await {
+                    return;
+                }
+            }
+            // Sleeping cleanup must not keep a dropped account's other
+            // leases alive. A newer scope change owns the next pass.
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                _ = revisions.changed() => return,
+                () = tokio::time::sleep(super::renewal::RENEWAL_CHECK_INTERVAL) => {}
+            }
+        }
+    });
+    account.push_tasks.track(task);
+}
+
+async fn reconcile_scopes(
+    registry: &WebhookRegistry,
+    client: &GraphClient,
+    endpoint: &PushEndpoint,
+    shutdown: &tokio_util::sync::CancellationToken,
+    revision: u64,
+) -> bool {
+    let store = registry.store();
+    let mut retry = false;
+    for (handle, resource) in registry.scope_intents() {
+        // Release the exchange between resources. Cleanup has its own retry
+        // pass and never produces a renewal-lane failure or waits on its gate.
+        let exchange = store.exchange().await;
+        if shutdown.is_cancelled() || !registry.is_current_revision(revision) {
+            return false;
+        }
+        let Some(scopes) = registry.wanted_scopes(&handle, &resource) else {
+            continue;
+        };
+        let lease = store.lease(&exchange, &resource, &handle);
+        if scopes.is_empty() {
+            if lease.is_some() {
+                retry |= release_resource(store, client, &exchange, &handle, &resource)
+                    .await
+                    .is_err();
+            }
+        } else if let Some(lease) = &lease
+            && !lease.condemned
+            && scopes.iter().all(|scope| lease.scopes.contains(scope))
+        {
+            if lease.scopes != scopes {
+                store.set_live_scopes(&exchange, registry.sink(), &handle, &resource, scopes);
+            }
+        } else {
+            // Existing healthy siblings let us restore without a request.
+            // A deleted row must be reacquired before the handle covers it.
+            match lease_row(store, client, &exchange, endpoint, &resource).await {
+                Ok(_) => {
+                    store.set_live_scopes(&exchange, registry.sink(), &handle, &resource, scopes);
+                }
+                Err(_) => retry = true,
+            }
+        }
+    }
+    retry
+}
+
 /// `push_unsubscribe` for a webhook handle: release its leases.
 ///
 /// Runs in an owned task holding the exchange through every DELETE and its
@@ -585,9 +690,13 @@ async fn release_locked(
     }
     let store = account.webhooks.store();
     let client = account.mailboxes.primary();
+    let managed = account.webhooks.forget_intent(handle);
     let resources = store.leased_by(handle);
     let mut first_error = None;
     if resources.is_empty() {
+        if managed {
+            return Ok(());
+        }
         let DecodedHandle::Graph { ids, .. } = decoded else {
             return Ok(());
         };
@@ -602,23 +711,38 @@ async fn release_locked(
         return first_error.map_or(Ok(()), Err);
     }
     for resource in resources {
-        if store.shared_with_others(exchange, &resource, handle) {
-            store.remove_lease(exchange, &resource, handle);
-            continue;
-        }
-        let Some(server_id) = store.server_id(exchange, &resource) else {
-            continue;
-        };
-        match delete_subscription(client, &server_id).await {
-            Ok(()) => store.remove_row(exchange, &resource),
-            Err(error) => {
-                store.condemn(exchange, &resource, handle);
-                first_error.get_or_insert_with(|| release_error(error));
-            }
+        if let Err(error) = release_resource(store, client, exchange, handle, &resource).await {
+            first_error.get_or_insert(error);
         }
     }
     account.webhooks.changed();
     first_error.map_or(Ok(()), Err)
+}
+
+async fn release_resource(
+    store: &WebhookStore,
+    client: &GraphClient,
+    exchange: &Exchange,
+    handle: &SubscriptionHandle,
+    resource: &str,
+) -> Result<(), AccountError> {
+    if store.shared_with_others(exchange, resource, handle) {
+        store.remove_lease(exchange, resource, handle);
+        return Ok(());
+    }
+    let Some(server_id) = store.server_id(exchange, resource) else {
+        return Ok(());
+    };
+    match delete_subscription(client, &server_id).await {
+        Ok(()) => {
+            store.remove_row(exchange, resource);
+            Ok(())
+        }
+        Err(error) => {
+            store.condemn(exchange, resource, handle);
+            Err(release_error(error))
+        }
+    }
 }
 
 /// Best-effort release of every lease this account holds, for `close()`.
@@ -663,6 +787,9 @@ pub(crate) async fn retire_all_graph_subscriptions(account: &GraphAccount) {
             }
         }
         for resource in unowned {
+            if store.wanted(&exchange, &resource) {
+                continue;
+            }
             let Some(server_id) = store.server_id(&exchange, &resource) else {
                 continue;
             };

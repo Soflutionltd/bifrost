@@ -513,6 +513,15 @@ async fn submit_batch_with_version(
                 // Cache and outcome lanes must consume the same validated responses.
                 let resolved = resolve_batch_responses(&request_ids, response.responses);
                 update_etag_cache_from_responses(account, &request_ids, &resolved, kind).await;
+                let operation = operation_for_kind(kind);
+                let mut absent_sources = HashSet::new();
+                for (index, item) in &resolved {
+                    if confirm_move_source_absence(account, &request_ids[*index], operation, item)
+                        .await
+                    {
+                        absent_sources.insert(*index);
+                    }
+                }
                 reconcile_mutation_responses(
                     &request_ids,
                     resolved,
@@ -520,6 +529,7 @@ async fn submit_batch_with_version(
                     &mut item_outcomes,
                     &|id| account.mailboxes.budget_for_object(id),
                     &replayable,
+                    &absent_sources,
                 );
             }
             Err(error) => append_batch_failure(&request_ids, kind, error, &mut item_outcomes),
@@ -679,6 +689,7 @@ fn reconcile_mutation_responses(
     // (`GraphAccount::budget_for_object`), stamped on a throttled item.
     budget_for: &dyn Fn(&ObjectId) -> Option<bifrost_types::ThrottleBudget>,
     replayable: &[bool],
+    absent_sources: &HashSet<usize>,
 ) {
     let mut seen_indices: HashSet<usize> = HashSet::new();
     for (index, item) in responses {
@@ -692,7 +703,7 @@ fn reconcile_mutation_responses(
             item.status,
             headers,
             body,
-            if skips_absent_write(operation_for_kind(kind), item.body.as_ref()) {
+            if skips_absent_write(operation_for_kind(kind), absent_sources.contains(&index)) {
                 crate::account::batch::AbsentMeans::Success
             } else {
                 crate::account::batch::AbsentMeans::Failure
@@ -795,26 +806,40 @@ async fn refresh_missing_etags(
     failed
 }
 
-/// Move URLs name both a source and destination. A bare 404 cannot prove
-/// which vanished; only Graph's item-not-found answer establishes subject
-/// absence. An Outlook user still needs an error for a missing destination.
-pub(crate) fn skips_absent_write(operation: AccountOperation, body: Option<&Value>) -> bool {
-    if !operation.skips_absent_target() {
-        return false;
-    }
-    if matches!(
+fn is_move_operation(operation: AccountOperation) -> bool {
+    matches!(
         operation,
         AccountOperation::BulkMove
             | AccountOperation::MoveThread
             | AccountOperation::AddToContainer
-    ) {
-        return body
-            .and_then(|body| body.get("error"))
-            .and_then(|error| error.get("code"))
-            .and_then(Value::as_str)
-            == Some("ErrorItemNotFound");
+    )
+}
+
+pub(crate) fn skips_absent_write(operation: AccountOperation, absent_source: bool) -> bool {
+    operation.skips_absent_target() && (!is_move_operation(operation) || absent_source)
+}
+
+pub(crate) async fn confirm_move_source_absence(
+    account: &GraphAccount,
+    source: &ObjectId,
+    operation: AccountOperation,
+    item: &crate::types::BatchResponseItem,
+) -> bool {
+    // ErrorItemNotFound can name either end of the move. Outlook users
+    // expect an error when the destination vanished and their mail remains.
+    if !is_move_operation(operation) || item.status != 404 {
+        return false;
     }
-    true
+    let code = item
+        .body
+        .as_ref()
+        .and_then(|body| body["error"]["code"].as_str());
+    if code.is_some_and(|code| code != "ErrorItemNotFound") {
+        return false;
+    }
+    fetch_message_observation(account, source, "id", operation)
+        .await
+        .is_err_and(|error| skips_absent_message(&error, operation))
 }
 
 /// Apply subject absence policy to a by-message observation, never a folder
@@ -1593,6 +1618,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bulk_move_404_checks_the_source_before_skipping() {
+        use crate::client::ScriptedRestResponse;
+        use reqwest::StatusCode;
+
+        for source_missing in [false, true] {
+            let account = shared_account();
+            let client = account.mailboxes.primary();
+            let missing = json!({"error": {"code": "ErrorItemNotFound"}});
+            client.script_rest([
+                ScriptedRestResponse::json(StatusCode::OK, json!({"id": "archive"})),
+                ScriptedRestResponse::json(
+                    StatusCode::OK,
+                    json!({"id": "m1", "@odata.etag": "v1"}),
+                ),
+                ScriptedRestResponse::json(
+                    StatusCode::OK,
+                    json!({"responses": [{"id": "0", "status": 404, "body": missing.clone()}]}),
+                ),
+                if source_missing {
+                    ScriptedRestResponse::json(StatusCode::NOT_FOUND, missing)
+                } else {
+                    ScriptedRestResponse::json(StatusCode::OK, json!({"id": "m1"}))
+                },
+            ]);
+            let events = bulk_move_stream(
+                account.clone(),
+                Box::pin(futures::stream::iter([ObjectId("m1".into())])),
+                MembershipScope::Folder(FolderId("archive".into())),
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
+                panic!("{events:?}");
+            };
+            if source_missing {
+                assert!(matches!(&batch.items[..], [ItemOutcome::Succeeded(success)]
+                    if matches!(success.output, MutationSuccess::Skipped)));
+            } else {
+                assert!(matches!(&batch.items[..], [ItemOutcome::Failed(_)]));
+            }
+            let requests = client.take_rest_requests();
+            assert_eq!(requests.len(), 4);
+            assert!(requests[3].url.contains("/messages/m1?"));
+        }
+    }
+
+    #[tokio::test]
     async fn tagged_move_destination_without_routing_fails_before_rest() {
         let account = shared_account();
         account.mailboxes.primary().script_rest([]);
@@ -2032,6 +2104,7 @@ mod tests {
             &mut outcomes,
             &|_| None,
             &[],
+            &HashSet::new(),
         );
 
         assert_eq!(outcomes.len(), 2);
@@ -2065,6 +2138,7 @@ mod tests {
             &mut outcomes,
             &|_| None,
             &[false],
+            &HashSet::new(),
         );
 
         let ItemOutcome::Uncertain(uncertain) = &outcomes[0] else {
@@ -2098,6 +2172,7 @@ mod tests {
             &mut outcomes,
             &|_| None,
             &[],
+            &HashSet::new(),
         );
 
         assert_eq!(outcomes.len(), 1);
@@ -2107,10 +2182,11 @@ mod tests {
 
     #[test]
     fn vanished_flags_and_move_subjects_skip_but_missing_destinations_fail() {
-        for (kind, body, skipped) in [
+        for (kind, body, absent_sources, skipped) in [
             (
                 MutationKind::SetFlags(FlagOp::Set(FlagSet::new())),
                 None,
+                HashSet::new(),
                 true,
             ),
             (
@@ -2118,13 +2194,23 @@ mod tests {
                     "folder".into(),
                 ))),
                 Some(json!({"error": {"code": "ErrorItemNotFound"}})),
+                HashSet::from([0]),
                 true,
             ),
             (
                 MutationKind::Move(MembershipScope::Mailbox(bifrost_types::MailboxId(
                     "folder".into(),
                 ))),
+                Some(json!({"error": {"code": "ErrorItemNotFound"}})),
+                HashSet::new(),
+                false,
+            ),
+            (
+                MutationKind::Move(MembershipScope::Mailbox(bifrost_types::MailboxId(
+                    "folder".into(),
+                ))),
                 Some(json!({"error": {"code": "ErrorFolderNotFound"}})),
+                HashSet::new(),
                 false,
             ),
             (
@@ -2132,6 +2218,7 @@ mod tests {
                     "folder".into(),
                 ))),
                 None,
+                HashSet::new(),
                 false,
             ),
         ] {
@@ -2152,6 +2239,7 @@ mod tests {
                 &mut outcomes,
                 &|_| None,
                 &[false],
+                &absent_sources,
             );
             assert_eq!(outcomes.len(), 1);
             if skipped {
@@ -2275,6 +2363,7 @@ mod tests {
             &mut outcomes,
             &|_| None,
             &vec![true; ids.len()],
+            &HashSet::new(),
         );
 
         assert_eq!(

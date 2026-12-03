@@ -161,6 +161,51 @@ async fn a_recreate_for_a_row_nobody_holds_any_more_deletes_what_it_created() {
     );
 }
 
+#[tokio::test]
+async fn withdrawal_during_recreate_keeps_the_replacement_id_if_cleanup_fails() {
+    use super::fixtures::resource_scope;
+
+    let client = GraphClient::new("token");
+    client.script_rest([
+        not_found(),
+        created("fresh"),
+        ScriptedRestResponse::empty(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+        deleted(),
+    ]);
+    let account = webhook_account(&client);
+    lease_expiring(&account, "h", RESOURCE, "stale");
+    let snapshot = due(&account).remove(0);
+
+    let blocked = account.webhooks.store().commit_gate.write().await;
+    let owner = account.clone();
+    let caller = tokio::spawn(async move { maintain_row(&owner, snapshot).await });
+    assert!(settle(|| client.wire_attempts() == 2).await);
+    // Commit only the local mask here. Close will own the retry.
+    assert!(
+        account
+            .webhooks
+            .set_scope_withdrawn(&resource_scope(RESOURCE), true)
+            .is_some()
+    );
+    drop(blocked);
+    assert!(matches!(caller.await.unwrap(), RowOutcome::Settled));
+    assert!(due(&account).is_empty());
+    assert_eq!(
+        row_ids(&account),
+        [(RESOURCE.to_owned(), "fresh".to_owned())]
+    );
+
+    crate::account::push::retire_all_graph_subscriptions(&account).await;
+    let requests = client.take_rest_requests();
+    assert_eq!(requests.len(), 4);
+    assert!(
+        requests[2..]
+            .iter()
+            .all(|r| r.url.ends_with("/subscriptions/fresh"))
+    );
+    assert!(row_ids(&account).is_empty());
+}
+
 /// A recreate's admission is current demand, not the initiating account's
 /// shutdown: begun by the old account of a reopen that then closes, it still
 /// installs for the replacement that holds the row, and the replacement is

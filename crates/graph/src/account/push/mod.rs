@@ -20,3 +20,18 @@ pub(crate) use common::PushEndpoint;
 pub(crate) use dispatch::{push_subscribe, push_unsubscribe};
 pub(crate) use ews::{EwsSubscriptionScope, EwsSubscriptionState};
 pub(crate) use webhook::retire_all_graph_subscriptions;
+
+pub(crate) fn set_scope_withdrawn(
+    account: &super::GraphAccount,
+    scope: &bifrost_types::CursorScope,
+    withdrawn: bool,
+) {
+    if account.shutdown.is_cancelled() {
+        return;
+    }
+    match &account.push_config {
+        super::PushConfig::Webhook(_) => webhook::set_scope_withdrawn(account, scope, withdrawn),
+        super::PushConfig::EwsStreaming => account.ews.set_scope_withdrawn(scope, withdrawn),
+        super::PushConfig::None => {}
+    }
+}

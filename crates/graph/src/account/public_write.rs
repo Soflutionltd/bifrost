@@ -785,6 +785,10 @@ fn parse_verdict(xml: &str, write: &Write, native: &str) -> Option<Verdict> {
     parse_reply(xml, Some(write), native)
 }
 
+pub(crate) fn get_item_reply_proves_absence(xml: &str, native: &str) -> bool {
+    matches!(parse_reply(xml, None, native), Some(Verdict::Absent))
+}
+
 fn parse_reply(xml: &str, write: Option<&Write>, native: &str) -> Option<Verdict> {
     let (response, message) = write.map_or(
         ("GetItemResponse", "GetItemResponseMessage"),

@@ -36,6 +36,83 @@ fn calendar_scope(id: &str) -> CursorScope {
     }
 }
 
+#[tokio::test]
+async fn webhook_withdrawal_keeps_siblings_and_restores_on_the_original_handle() {
+    use super::fixtures::resource_scope;
+    use bifrost_types::Account;
+
+    let client = GraphClient::new("token");
+    let account = webhook_account(&client);
+    let resource = "/me/mailFolders/inbox/messages";
+    let sibling = "/me/mailFolders/other/messages";
+    lease(&account, "h", resource, "old");
+    lease(&account, "h", sibling, "sibling");
+    client.script_rest([deleted(), created("new"), deleted(), deleted()]);
+
+    let scope = resource_scope(resource);
+    account.push_withdraw_scope(&scope);
+    let renewable = account
+        .webhooks
+        .store()
+        .renewable(account.webhooks.instance(), |_| true);
+    assert_eq!(renewable.len(), 1);
+    assert_eq!(renewable[0].resource, sibling);
+    assert!(settle(|| row_ids(&account) == vec![(sibling.to_owned(), "sibling".to_owned())]).await);
+
+    account.push_restore_scope(&scope);
+    assert!(
+        settle(|| {
+            account
+                .webhooks
+                .store()
+                .scopes_of(account.webhooks.instance(), resource)
+                == vec![scope.clone()]
+        })
+        .await
+    );
+    unsubscribe_graph(account.clone(), SubscriptionHandle("h".into()))
+        .await
+        .expect("release both leases");
+    assert!(rows_empty(&account));
+    let requests = client.take_rest_requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[0].url.ends_with("/subscriptions/old"));
+    assert_eq!(requests[1].method, "POST");
+    assert!(requests[2].url.ends_with("/subscriptions/new"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_withdrawal_delete_is_retried_as_condemned_debt() {
+    use super::fixtures::resource_scope;
+    use bifrost_types::Account;
+
+    let client = GraphClient::new("token");
+    let account = webhook_account(&client);
+    let resource = "/me/mailFolders/inbox/messages";
+    let handle = SubscriptionHandle("h".into());
+    lease(&account, "h", resource, "old");
+    client.script_rest([server_error(), deleted()]);
+    account.push_withdraw_scope(&resource_scope(resource));
+    assert!(
+        settle(|| {
+            account.webhooks.store().rows_for_tests()[resource].leases[&handle].condemned
+        })
+        .await
+    );
+    assert!(
+        account
+            .webhooks
+            .store()
+            .renewable(account.webhooks.instance(), |_| true)
+            .is_empty()
+    );
+    tokio::time::advance(crate::account::push::renewal::RENEWAL_CHECK_INTERVAL).await;
+    assert!(settle(|| rows_empty(&account)).await);
+    let requests = client.take_rest_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r.method == "DELETE"));
+}
+
 #[test]
 fn graph_subscription_resource_uses_folder_messages() {
     let account =

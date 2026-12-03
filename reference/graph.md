@@ -589,6 +589,11 @@ writes back cleanly: the reader emits only accepted labels, one value per slot
 and no primary flag (it used to mark a lone mobile primary; a card cached from
 then is refused on write until re-read). Emails keep the accepted `kind` <->
 `name` conflation documented at `contact_from_graph`.
+A Graph contact with a job title and no company projects one organization
+with an empty name. Writing it back leaves the company unset and preserves
+the title. Outlook users expect an unrelated card edit to preserve their
+job title.
+
 Contact reads never project a photo (`photo_url` is always `None`).
 `photo_url` has no Graph carrier, so a create or update carrying it, set or
 clear, is refused with a `PhotoUrl` / `Unwritable` violation. A raw
@@ -1937,8 +1942,18 @@ covered scopes, condemned}`. The rules:
   DELETE condemns this lease, keeping it reachable for a retry and `close()`.
   Every row is attempted and the first failure returned.
 - A lease is live only while it is not condemned AND its account is still
-  alive (the store holds accounts weakly), so an account dropped without
-  `close()` cannot pin a shared row: the last real holder's release deletes it.
+  alive (the store holds accounts weakly), and while it covers at least one
+  scope that the account has not withdrawn. The last live holder's release
+  deletes the row.
+- Withdrawal masks the scope immediately for this incarnation. An account-owned
+  exchange pass removes it from the live lease and deletes the current server
+  subscription if no other live lease covers the row. A failed DELETE remains
+  condemned cleanup debt and retries outside the renewal pass. Restoration
+  reuses the original handle's accepted intent, attaches to a live row or
+  acquires a new one, and queues a gap when it reinstates the lease coverage.
+  Unsubscribe
+  clears that intent. Outlook users expect a disabled folder to stop burdening
+  push for their other folders.
 - Every row-lifecycle network effect - a subscribe's whole multi-resource
   transaction, a release, a renewal step, a recreate - runs in a task the
   account owns, holding the store's exchange lock through its local commit.
@@ -2180,11 +2195,16 @@ classification, parse/truncation losses end `Lost`, topology ends `Reconfigure`,
 and stop ends `Stopped`. Every terminal item follows release of the known ID.
 The engine handles handoff reconciliation at the next establishment.
 Connection sessions do not consult the maintenance gate after setup.
+Withdraw and restore synchronously update the incarnation's scope mask and
+bump topology. The next session subscribes to the filtered folder union, and
+notification routing uses the same filter while the current session winds down.
+Original translated ids remain with their handles for restoration.
 
 Each known subscription ID lives in `EwsLedger` with the transport that created
 it. Release atomically claims Live or Orphaned into Releasing with one shared
 completion. Concurrent close/session release waits on that same completion;
-success removes the ID, failure retains an orphan unless the ledger is retired.
+Success or an explicit subscription ownership denial retires the ID. Other
+failures retain an orphan unless the ledger is retired.
 Dropping a live session leaves its ID orphaned for the next session or close.
 Subscribe is not raced against stop, so a response received after stop/close is
 recorded and released. A response that never arrives can leave an unknowable
@@ -2805,7 +2825,10 @@ passthrough - stripped the id down to its native EWS `ItemId` and asked
 id. The EWS projection keeps the folder-qualified id, maps `BodyPreview` /
 HTML body onto `body_text` / `body_html`, tags the containing folder as the
 only `MembershipScope::Folder`, and carries `Importance::Normal` and no
-`thread_id` (EWS's message shape reports neither).
+`thread_id` (EWS's message shape reports neither). EWS mail hydration accepts
+item absence only from a single, structurally correlated GetItem response.
+An endpoint HTTP 404 is account-scoped. An unrelated SOAP error cannot make
+destroy read-back conclude that an Outlook message disappeared.
 
 The EWS domain kind (`EwsItemKind`) is separate from request shape
 (`EwsItemShape`). Class matching requires the exact class or a dot-separated
@@ -3724,9 +3747,11 @@ and JMAP's current transport hook refuse ranges independently of handle hints.
 
 `AccountOperation::skips_absent_target` owns the absent-subject ruling described
 in `reference/types.md`. Bulk flags/moves/destroy and PIM message PATCH/move apply
-it to 404 answers, including message-scoped NotFound during validator preflight. A move response
-needs native ErrorItemNotFound to establish subject absence: a bare 404 or
-folder-not-found answer may instead name its destination and retains its error.
+it to 404 answers, including message-scoped NotFound during validator preflight.
+After an ambiguous REST move 404, the routed by-id source read must confirm
+message absence before the move is filed as skipped. An explicit folder
+refusal, an extant source or a failed probe preserves the original move error.
+An Outlook user expects to see a failed move when their mail is still present.
 Unsupported public-folder routes are refused before those observations.
 Public EWS move refusals use the separate EWS verdict rules above. Missing
 destinations are errors. PIM read-modify-write resolution skips vanished subjects
