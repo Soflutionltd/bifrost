@@ -645,15 +645,159 @@ async fn a_hierarchy_barrier_does_not_wait_for_a_busy_lease() {
     // so its slot is not free for another folder: taking it would leave
     // ordinary work no session while this one waits on that work.
     let archive = crate::types::MailboxName::new("Archive").unwrap();
-    assert!(!account.retained.may_establish(&archive));
+    assert!(!account.retained.may_establish(&archive, None));
     drop(barrier);
     drop(busy);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !account.retained.may_establish(&archive) {
+        while !account.retained.may_establish(&archive, None) {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("the slot frees once the released session is back");
+    account.close().await.unwrap();
+}
+
+fn name(folder: &str) -> crate::types::MailboxName {
+    crate::types::MailboxName::new(folder).unwrap()
+}
+
+fn retained(account: &ImapAccount, folder: &str) -> bool {
+    let folder = name(folder);
+    account
+        .retained
+        .current(&folder, account.folders.get(&folder).as_ref())
+        .is_some()
+}
+
+/// Wait until every expired selection is back in the pool.
+async fn settle(account: &ImapAccount) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while account.retained.releasing() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expired selections are released");
+}
+
+/// More renumbering folders than slots take turns: the holder keeps its slot
+/// for its readable turn after its walk, then gives it to the folder that
+/// waited, whose next walk mints ids that open; the holder's own next poll
+/// restarts it, and it waits in turn rather than taking the slot straight
+/// back.
+#[tokio::test]
+async fn a_waiting_folder_gets_the_slot_once_the_holder_has_had_its_turn() {
+    use crate::account::retained::MIN_RESIDENCY;
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "INBOX"], &server).await;
+    let (_, inbox_cursor) = inventory(&account, "INBOX").await;
+    let _ = inventory(&account, "Archive").await;
+    assert!(!retained(&account, "Archive"), "one slot, INBOX has it");
+
+    account
+        .retained
+        .advance(MIN_RESIDENCY - Duration::from_secs(60));
+    let _ = inventory(&account, "Archive").await;
+    assert!(
+        retained(&account, "INBOX") && !retained(&account, "Archive"),
+        "the holder's turn is not over yet"
+    );
+
+    account.retained.advance(Duration::from_secs(120));
+    assert!(!retained(&account, "INBOX"), "the holder's turn is over");
+    settle(&account).await;
+    let (ids, cursor) = inventory(&account, "Archive").await;
+    assert!(retained(&account, "Archive"), "the waiter claims the slot");
+    let generation = account.cursor_identity(&cursor);
+    assert!(generation.is_some());
+    assert!(
+        ids.iter()
+            .all(|id| account.identity_generation(id).map(|(_, g)| g) == generation),
+        "the walk mints under the retained generation: {ids:?}"
+    );
+
+    let events = changes(&account, inbox_cursor).await;
+    assert!(
+        matches!(events.as_slice(), [SyncEvent::Terminated(_)]),
+        "the rotated-out folder restarts: {events:?}"
+    );
+    let _ = inventory(&account, "INBOX").await;
+    assert!(
+        retained(&account, "Archive") && !retained(&account, "INBOX"),
+        "the new holder keeps its turn"
+    );
+    account.close().await.unwrap();
+}
+
+/// A lane minting from the holder's selection (a walk, a search) keeps it
+/// from being rotated out under it, however long the turn has run.
+#[tokio::test]
+async fn rotation_never_expires_a_selection_a_minting_lane_is_using() {
+    use crate::account::retained::MIN_RESIDENCY;
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "INBOX"], &server).await;
+    let _ = inventory(&account, "INBOX").await;
+    let _ = inventory(&account, "Archive").await;
+    let entry = account.folders.get(&inbox());
+    let minting = account
+        .retained
+        .lease(&inbox(), entry.as_ref(), None)
+        .await
+        .expect("a live retained selection");
+    account.retained.advance(MIN_RESIDENCY * 2);
+    assert!(retained(&account, "INBOX"), "a minting lane holds the turn");
+    drop(minting);
+    assert!(
+        !retained(&account, "INBOX"),
+        "rotation follows once it ends"
+    );
+    account.close().await.unwrap();
+}
+
+/// Waiters are served in the order they first asked: a later waiter that
+/// asks first after a vacancy does not take the slot granted to an earlier
+/// one, which claims it whenever it next asks.
+#[tokio::test]
+async fn a_rotated_slot_goes_to_the_oldest_waiter() {
+    use crate::account::retained::MIN_RESIDENCY;
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "INBOX", "Sent"], &server).await;
+    let _ = inventory(&account, "INBOX").await;
+    let _ = inventory(&account, "Archive").await;
+    let _ = inventory(&account, "Sent").await;
+    account.retained.advance(MIN_RESIDENCY * 2);
+    assert!(!retained(&account, "INBOX"));
+    settle(&account).await;
+    let _ = inventory(&account, "Sent").await;
+    assert!(
+        !retained(&account, "Sent"),
+        "the slot is Archive's, which asked first"
+    );
+    let _ = inventory(&account, "Archive").await;
+    assert!(retained(&account, "Archive"));
+    account.close().await.unwrap();
+}
+
+/// A hierarchy edit over a waiting folder takes it out of the queue at once,
+/// even when the edit is refused and its barrier gone before any sweep: the
+/// next waiter gets the turn instead.
+#[tokio::test]
+async fn a_barrier_takes_the_folders_it_covers_out_of_the_queue() {
+    use crate::account::retained::MIN_RESIDENCY;
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "INBOX", "Sent"], &server).await;
+    let _ = inventory(&account, "INBOX").await;
+    let _ = inventory(&account, "Archive").await;
+    let _ = inventory(&account, "Sent").await;
+    drop(account.retained.barrier(&name("Archive"), Some('/')).await);
+    account.retained.advance(MIN_RESIDENCY * 2);
+    assert!(!retained(&account, "INBOX"));
+    settle(&account).await;
+    let _ = inventory(&account, "Sent").await;
+    assert!(
+        retained(&account, "Sent"),
+        "Archive left the queue under the barrier; Sent is next"
+    );
     account.close().await.unwrap();
 }

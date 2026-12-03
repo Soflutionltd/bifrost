@@ -1121,24 +1121,51 @@ session of its own and serves every lane of that folder from it.
   also published only while another session (a free permit or a parked
   member) would still serve ordinary work, since instances of one account can
   share a session budget while each counts its own slots; otherwise the lane
-  runs on its ordinary selection. Slots are granted first come and never taken
-  from a live entry for another folder: evicting would let two folders
-  invalidate each other's handles on every poll. An entry stays counted
-  against the slots until its session is back, so a release still waiting on
-  a lease never lets a new establishment take the session ordinary work needs.
-  Every lookup sweeps, and a background sweeper (running while anything is
-  retained) does the same every 15 minutes: an entry with no lease for 30
-  minutes (longer than any poll interval), an unusable one, and one whose
-  folder incarnation the registry no longer lists are released. A not-sticky
-  folder that finds no free slot is served as before retention: a fresh
+  runs on its ordinary selection. An entry stays counted against the slots
+  until its session is back, so a release still waiting on a lease never lets
+  a new establishment take the session ordinary work needs; a removed entry
+  stays findable by name until then, and a hierarchy barrier covering it
+  waits for its UNSELECT unless a lane still holds it. Every lookup sweeps,
+  and a background sweeper (running while anything is retained) does the same
+  every 5 minutes: an entry with no lease for 60 minutes (twice the engine's
+  default longest poll interval), an unusable one, and one whose folder
+  incarnation the registry no longer lists are released. A not-sticky folder
+  that finds no slot it may take is served as before retention: a fresh
   selection per operation and a re-walk with a new lineage each poll. Its
   minting lanes (inventory, search, thread expansion) mint under a one-shot
   generation (`Opened::minting_generation`) that no selection ever owns, so
   their ids and cursors are refused everywhere as stale: wire ids would be
   admitted by a later selection of the folder that turned sticky under an
-  equal UIDVALIDITY and name whatever then holds the UID. Fair rotation of
-  more not-sticky folders than slots needs an engine park-and-requeue outcome
-  and is not built.
+  equal UIDVALIDITY and name whatever then holds the UID. Its rows are listed
+  at once nonetheless, at zero slots too: an enterprise Outlook user expects
+  a folder to show its mail, and an item that opens as no longer available
+  until the folder's turn beats an empty folder.
+- Rotation. More not-sticky folders than slots take turns, so each becomes
+  openable in bounded time instead of the first ones holding their slots for
+  as long as they stay in sync. A folder that asks for a slot (an
+  establishment, or a minting lane discovering UIDNOTSTICKY) and cannot take
+  one joins a waiter queue in first-asked order. Every vacancy is granted to
+  the oldest waiter without a grant, and no other folder may take a granted
+  slot: the waiter claims it at its next establishment, normally its next
+  poll (a one-shot cursor restarts at every poll), so the opportunity is never
+  lost to whichever folder happens to ask first. While a waiter has no grant
+  and the slots are full, the owner expires the least recently used entry
+  whose turn is served: 10 minutes after the first inventory walk on its
+  generation completed, or 30 minutes after establishment when no walk ever
+  completed (a search-established or cancelled entry). An entry with a
+  minting lane on it is never chosen, so a walk is never cut off while it
+  publishes ids. The residency floor is what keeps two folders from
+  invalidating each other's handles on every poll. The rotated-out folder's
+  next poll gets the stale-generation error, restarts, and queues in turn. A
+  waiter that has not asked for 60 minutes, whose registry incarnation was
+  replaced, or that a barrier covers leaves the queue; one whose claim's
+  SELECT fails goes to the back without its grant; one found sticky leaves
+  it; one whose claim met no spare session keeps its place and grant. The
+  guarantee is conditional: a holder's minting lanes must end (the consumer
+  drains them), the pool must admit a retained session, and a residency
+  counts from the walk's terminal send, so a consumer lagging behind it
+  spends part of the turn. There is no wake: a grant waits for its waiter's
+  next attempt.
 - Caches. A retained selection never reads or writes the MODSEQ cache
   (`FolderWalk::without_modseq_cache`): it is keyed by wire UIDVALIDITY, which
   such a folder can repeat over renumbered mail. Push keeps its own session

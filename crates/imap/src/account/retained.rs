@@ -35,14 +35,33 @@
 //! Capacity. Each retained folder holds one physical session, drawn from the
 //! account's session cap. Slots are `pool_cap` minus the push carve-out minus
 //! one, so ordinary work always keeps a session; zero slots disables
-//! retention. Slots are granted first come at establishment and never taken
-//! from a live entry for another folder: evicting a folder to serve another
-//! would make two folders invalidate each other's handles on every poll. A
-//! not-sticky folder that finds no free slot is served the way it was before
-//! retention existed (a fresh selection per operation, whose ids the
-//! admission guard refuses once a later selection reports UIDNOTSTICKY), and
-//! takes a slot at its next establishment after one frees. Idle release frees
-//! a slot whose entry has had no lease for `IDLE_RELEASE`, so a folder that
+//! retention. A not-sticky folder that finds no slot it may take is served
+//! the way it was before retention existed (a fresh selection per operation
+//! minting under a one-shot generation, so its rows are listed at once but
+//! open as no longer available), and joins the waiter queue.
+//!
+//! Rotation. When more folders renumber than there are slots, slots take
+//! turns, so every such folder becomes readable in bounded time rather than
+//! the first ones holding their slots for as long as they stay in sync. An
+//! enterprise Outlook user expects every folder to list its mail at once and
+//! each to become openable soon, not some folders never. Waiters are served
+//! in the order they first asked: every vacancy is granted to the oldest
+//! waiter without a grant, and a grant is claimed by that folder's next
+//! establishment, however late, so no other folder can take the opportunity
+//! first. While a waiter has no grant and the slots are full, the owner
+//! expires a live entry that has had its turn: `MIN_RESIDENCY` after the
+//! first completed inventory walk on its generation, or `MAX_HOLD` after
+//! establishment when no walk ever completed. An entry with a minting lane
+//! running on it (an inventory walk, a search) is never chosen, so a walk is
+//! not cut off while it publishes ids. Without the residency floor two
+//! folders would invalidate each other's handles on every poll. The guarantee
+//! is conditional on the holder's minting lanes ending (the consumer drains
+//! them) and on the pool admitting a retained session (see `establish`); a
+//! grant becomes claimable when its waiter next establishes, normally its
+//! next poll, since a one-shot cursor restarts at every poll. A waiter that
+//! stops asking for `WAITER_TTL` leaves the queue; one whose claim's SELECT
+//! fails goes to its back; one found sticky leaves it. Idle release frees a
+//! slot whose entry has had no lease for `IDLE_RELEASE`, so a folder that
 //! left sync does not keep its session forever.
 
 use std::collections::HashMap;
@@ -57,10 +76,78 @@ use super::envelope::HeldGeneration;
 use super::folder_registry::FolderEntry;
 use super::pool::{Pool, PooledConn};
 
-/// How long an entry with no lease keeps its slot. Longer than any engine
-/// poll interval, so a folder still being synced is never released between
-/// polls; a release costs that folder one re-walk at its next poll.
-pub(crate) const IDLE_RELEASE: Duration = Duration::from_secs(30 * 60);
+/// How long an entry with no lease keeps its slot. Twice the engine's
+/// default longest poll interval, so a quiet folder still being synced is
+/// not released between its polls; a release costs that folder one re-walk
+/// at its next poll.
+pub(crate) const IDLE_RELEASE: Duration = Duration::from_secs(60 * 60);
+
+/// The readable turn rotation guarantees an entry: it is not expired for
+/// another folder until this long after the first inventory walk on its
+/// generation completed.
+pub(crate) const MIN_RESIDENCY: Duration = Duration::from_secs(10 * 60);
+
+/// How long an entry on which no inventory walk ever completed (it was
+/// established by a search, or its walks were cancelled) may hold its slot
+/// while others wait.
+pub(crate) const MAX_HOLD: Duration = Duration::from_secs(30 * 60);
+
+/// How long a waiter stays queued without asking again. Twice the engine's
+/// default longest poll interval: a folder still in sync asks at least once
+/// per poll, and a departed one blocks the queue no longer than this.
+pub(crate) const WAITER_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// The owner's clock: the monotonic clock, which tests may move forward.
+#[derive(Default)]
+struct Clock {
+    #[cfg(test)]
+    skew: Mutex<Duration>,
+}
+
+impl Clock {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            Instant::now()
+                + *self
+                    .skew
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
+        }
+    }
+
+    #[cfg(test)]
+    fn advance(&self, by: Duration) {
+        *self
+            .skew
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += by;
+    }
+}
+
+/// One folder waiting for a slot.
+struct Waiter {
+    folder: MailboxName,
+    /// The registry incarnation it asked for; a replaced one leaves the queue.
+    registry: Option<Arc<FolderEntry>>,
+    last_asked: Instant,
+    /// A slot is reserved for this waiter: no other folder may take it.
+    granted: bool,
+}
+
+/// An entry removed but whose session is not back yet.
+struct Teardown {
+    folder: MailboxName,
+    held: Arc<Held>,
+    /// Set once the release holds the gate: no lane is left on the session
+    /// and its UNSELECT (or retirement) is under way.
+    unselecting: bool,
+    done: Arc<tokio::sync::Notify>,
+}
 
 /// The account's retained selections.
 pub(crate) struct RetainedSelections {
@@ -76,7 +163,14 @@ pub(crate) struct RetainedSelections {
     /// against `slots`: otherwise a new establishment could take the session
     /// ordinary work needs while the old one is still held, and a lane
     /// waiting for an ordinary checkout could wait on a walk that waits on it.
-    retiring: std::sync::atomic::AtomicUsize,
+    /// Kept by folder name, so a hierarchy barrier can wait for a teardown
+    /// still selected on a mailbox it is about to rename or delete. Locked
+    /// after `state` when both are held.
+    retiring: Mutex<HashMap<u64, Teardown>>,
+    next_teardown: std::sync::atomic::AtomicU64,
+    /// Every residency, hold, idle and waiter stamp and deadline is read from
+    /// this clock, shared with the entries.
+    clock: Arc<Clock>,
     /// Whether the background sweeper runs; changed only under the state
     /// lock, so a publication never misses a sweeper that is just stopping.
     sweeper: std::sync::atomic::AtomicBool,
@@ -100,6 +194,8 @@ struct State {
     /// Folder names under a hierarchy barrier, with their delimiter so the
     /// barrier covers the subtree.
     barriers: Vec<(u64, MailboxName, Option<char>)>,
+    /// Folders waiting for a slot, oldest first.
+    waiters: Vec<Waiter>,
     closed: bool,
 }
 
@@ -121,7 +217,17 @@ pub(crate) struct Held {
     /// takes the write guard and clears it.
     gate: Arc<tokio::sync::RwLock<bool>>,
     /// Leases plus establishment pins, and when the count last fell to zero.
-    pins: Mutex<(usize, Instant)>,
+    pins: Mutex<Pins>,
+    /// Leases granted and not yet dropped: lanes that hold, or are about to
+    /// hold, the gate's read guard on a published grant. Counted under the
+    /// state lock at the grant.
+    leases: std::sync::atomic::AtomicUsize,
+    /// When the selection was published.
+    established: Instant,
+    clock: Arc<Clock>,
+    /// When the first inventory walk on this generation completed: the
+    /// start of its readable turn.
+    walked: Mutex<Option<Instant>>,
     /// One mutation at a time on this selection. Leases share the session,
     /// and a destroy's `UID SEARCH DELETED` and plain EXPUNGE (no UIDPLUS)
     /// are two commands: another lane's `\Deleted` between them would be
@@ -150,32 +256,55 @@ impl Held {
             && self.conn.selected_mailbox().as_ref() == Some(&self.folder)
     }
 
-    fn pin(&self) {
-        let mut pins = self
-            .pins
+    fn pins(&self) -> std::sync::MutexGuard<'_, Pins> {
+        self.pins
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pins.0 += 1;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn unpin(&self) {
-        let mut pins = self
-            .pins
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pins.0 = pins.0.saturating_sub(1);
-        if pins.0 == 0 {
-            pins.1 = Instant::now();
+    fn pin(&self, minting: bool) {
+        let mut pins = self.pins();
+        pins.count += 1;
+        pins.minting += usize::from(minting);
+    }
+
+    fn unpin(&self, minting: bool) {
+        let mut pins = self.pins();
+        pins.count = pins.count.saturating_sub(1);
+        pins.minting = pins.minting.saturating_sub(usize::from(minting));
+        if pins.count == 0 {
+            pins.idle_since = self.clock.now();
         }
     }
 
     fn idle_since(&self) -> Option<Instant> {
-        let pins = self
-            .pins
+        let pins = self.pins();
+        (pins.count == 0).then_some(pins.idle_since)
+    }
+
+    /// Whether rotation may expire this entry for a waiting folder at `now`:
+    /// no minting lane on it, and its turn served.
+    fn turn_served(&self, now: Instant) -> bool {
+        if self.pins().minting > 0 {
+            return false;
+        }
+        let walked = *self
+            .walked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (pins.0 == 0).then_some(pins.1)
+        match walked {
+            Some(walked) => now.saturating_duration_since(walked) >= MIN_RESIDENCY,
+            None => now.saturating_duration_since(self.established) >= MAX_HOLD,
+        }
     }
+}
+
+/// An entry's pins: every lease or lease being acquired, how many of them
+/// mint ids, and when the count last fell to zero.
+struct Pins {
+    count: usize,
+    minting: usize,
+    idle_since: Instant,
 }
 
 /// A borrow of one retained selection. While it lives the selection is not
@@ -194,6 +323,12 @@ impl Drop for HeldLease {
     /// here: otherwise the entry would keep the stalled session and its
     /// permit until some later establishment happened to sweep it.
     fn drop(&mut self) {
+        // Uncounted just before the guard itself drops (fields drop after
+        // this body), so a barrier that waits on an uncounted teardown waits
+        // at most for that.
+        self.held
+            .leases
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         if !self.held.usable() {
             self.owner.expire(&self.held);
         }
@@ -203,18 +338,20 @@ impl Drop for HeldLease {
 /// One pin on an entry, released on drop: a lease or a lease being
 /// acquired, so a cancelled acquisition cannot leave the entry pinned
 /// against idle release forever.
-struct Pinned(Arc<Held>);
+/// A minting pin (a lane that may hand out ids from this selection) keeps
+/// rotation from expiring the entry under it.
+struct Pinned(Arc<Held>, bool);
 
 impl Pinned {
-    fn new(held: Arc<Held>) -> Self {
-        held.pin();
-        Self(held)
+    fn new(held: Arc<Held>, minting: bool) -> Self {
+        held.pin(minting);
+        Self(held, minting)
     }
 }
 
 impl Drop for Pinned {
     fn drop(&mut self) {
-        self.0.unpin();
+        self.0.unpin(self.1);
     }
 }
 
@@ -334,9 +471,48 @@ impl RetainedSelections {
             folders,
             timeout,
             state: Mutex::new(State::default()),
-            retiring: std::sync::atomic::AtomicUsize::new(0),
+            retiring: Mutex::default(),
+            next_teardown: std::sync::atomic::AtomicU64::new(0),
+            clock: Arc::default(),
             sweeper: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance(&self, by: Duration) {
+        self.clock.advance(by);
+    }
+
+    /// Teardowns not yet finished.
+    #[cfg(test)]
+    pub(crate) fn releasing(&self) -> usize {
+        self.teardowns().len()
+    }
+
+    fn teardowns(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Teardown>> {
+        self.retiring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Record that the first inventory walk on `generation` completed: its
+    /// readable turn starts now.
+    pub(crate) fn walk_completed(&self, folder: &MailboxName, generation: HeldGeneration) {
+        let state = self.lock();
+        if let Some(held) = state
+            .entries
+            .get(folder)
+            .filter(|held| held.generation == generation)
+        {
+            held.walked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(|| self.now());
+        }
     }
 
     /// Start the background sweeper if it is not running. Called under the
@@ -356,7 +532,9 @@ impl RetainedSelections {
         let owner = Arc::downgrade(self);
         handle.spawn(async move {
             loop {
-                tokio::time::sleep(IDLE_RELEASE / 2).await;
+                // Often enough that a turn served is rotated soon after,
+                // even when no lane touches the owner.
+                tokio::time::sleep(MIN_RESIDENCY / 2).await;
                 let Some(owner) = owner.upgrade() else {
                     return;
                 };
@@ -379,9 +557,7 @@ impl RetainedSelections {
     /// Sessions held by retained selections, live, being established, or
     /// still releasing.
     fn occupied(&self, state: &State) -> usize {
-        state.entries.len()
-            + state.establishing.len()
-            + self.retiring.load(std::sync::atomic::Ordering::Acquire)
+        state.entries.len() + state.establishing.len() + self.teardowns().len()
     }
 
     #[cfg(test)]
@@ -389,18 +565,90 @@ impl RetainedSelections {
         self.slots
     }
 
+    /// Record that `folder` wants a slot: it joins the back of the queue, or
+    /// renews its place.
+    fn want(&self, state: &mut State, folder: &MailboxName, registry: Option<&Arc<FolderEntry>>) {
+        // A walk on an incarnation the registry has replaced records no
+        // demand, and never touches the current incarnation's place.
+        if !same_incarnation(self.folders.get(folder).as_ref(), registry) {
+            return;
+        }
+        let now = self.now();
+        let at = state.waiters.iter().position(|w| &w.folder == folder);
+        if let Some(at) = at {
+            let waiter = &mut state.waiters[at];
+            if same_incarnation(waiter.registry.as_ref(), registry)
+                && now.saturating_duration_since(waiter.last_asked) < WAITER_TTL
+            {
+                waiter.last_asked = now;
+                return;
+            }
+            // Another incarnation's place, or one that lapsed: not inherited.
+            state.waiters.remove(at);
+        }
+        state.waiters.push(Waiter {
+            folder: folder.clone(),
+            registry: registry.cloned(),
+            last_asked: now,
+            granted: false,
+        });
+    }
+
+    /// Take `folder` out of the queue; its grant, if any, passes on at the
+    /// next rotation.
+    fn unwant(state: &mut State, folder: &MailboxName) {
+        state.waiters.retain(|waiter| &waiter.folder != folder);
+    }
+
+    /// Send `folder` to the back of the queue without a grant: its claim
+    /// failed, and a folder that cannot be served must not hold the queue.
+    fn requeue(&self, folder: &MailboxName) {
+        let mut state = self.lock();
+        if let Some(at) = state.waiters.iter().position(|w| &w.folder == folder) {
+            let mut waiter = state.waiters.remove(at);
+            waiter.granted = false;
+            state.waiters.push(waiter);
+        }
+    }
+
+    /// Whether `folder` may take a slot now: its grant is backed by a free
+    /// slot (grants are served oldest first), or, holding none, a slot is
+    /// free beyond every grant.
+    fn admits(&self, state: &State, folder: &MailboxName) -> bool {
+        let occupied = self.occupied(state);
+        let mut ahead = 0;
+        for waiter in state
+            .waiters
+            .iter()
+            .filter(|waiter| waiter.granted && !state.establishing.contains_key(&waiter.folder))
+        {
+            if &waiter.folder == folder {
+                return occupied + ahead < self.slots;
+            }
+            ahead += 1;
+        }
+        occupied + ahead < self.slots
+    }
+
     /// Whether an establishment for `folder` could get a slot now. A hint
     /// for a lane deciding whether to give up the selection it holds; the
-    /// establishment itself decides under the lock.
-    pub(crate) fn may_establish(self: &Arc<Self>, folder: &MailboxName) -> bool {
+    /// establishment itself decides under the lock. A folder that cannot is
+    /// queued for a turn.
+    pub(crate) fn may_establish(
+        self: &Arc<Self>,
+        folder: &MailboxName,
+        registry: Option<&Arc<FolderEntry>>,
+    ) -> bool {
         let mut state = self.lock();
         if state.closed || self.slots == 0 {
             return false;
         }
+        if state.establishing.contains_key(folder) || state.entries.contains_key(folder) {
+            return true;
+        }
+        self.want(&mut state, folder, registry);
         self.sweep_idle(&mut state);
-        state.establishing.contains_key(folder)
-            || state.entries.contains_key(folder)
-            || self.occupied(&state) < self.slots
+        self.admits(&state, folder)
     }
 
     /// The live generation retained for this folder incarnation, if any.
@@ -445,8 +693,10 @@ impl RetainedSelections {
                 return None;
             }
             // Pinned under the map lock, so the idle sweep never releases an
-            // entry between this lookup and the lease.
-            Pinned::new(held)
+            // entry between this lookup and the lease, and rotation never
+            // expires one a minting lane (any lease not naming the
+            // generation it redeems) is about to mint from.
+            Pinned::new(held, generation.is_none())
         };
         let guard = Arc::clone(&pinned.gate).read_owned().await;
         if !*guard {
@@ -456,16 +706,28 @@ impl RetainedSelections {
         // held it) removes the entry and leaves closing the gate to its
         // release task, which may not have queued yet; the removal alone ends
         // the generation.
-        let published = self
-            .lock()
-            .entries
-            .get(folder)
-            .is_some_and(|current| Arc::ptr_eq(current, &pinned))
-            && same_incarnation(self.folders.get(folder).as_ref(), pinned.registry.as_ref());
+        // The lease is counted under the lock that removes entries, so a
+        // barrier that finds the entry's teardown without a counted lease
+        // knows no lane will hold the gate for long.
+        let (published, usable) = {
+            let state = self.lock();
+            let published = state
+                .entries
+                .get(folder)
+                .is_some_and(|current| Arc::ptr_eq(current, &pinned))
+                && same_incarnation(self.folders.get(folder).as_ref(), pinned.registry.as_ref());
+            let usable = pinned.usable();
+            if published && usable {
+                pinned
+                    .leases
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            (published, usable)
+        };
         if !published {
             return None;
         }
-        if !pinned.usable() {
+        if !usable {
             let held = Arc::clone(&pinned);
             drop(guard);
             drop(pinned);
@@ -527,8 +789,12 @@ impl RetainedSelections {
                     self.retire(taken);
                 }
             }
+            // Queued (or its place renewed) before the sweep, so a vacancy
+            // or a turn served is granted in queue order, this folder
+            // included; a covered or replaced incarnation is pruned again.
+            self.want(&mut state, &key, walk.entry.as_ref());
             self.sweep_idle(&mut state);
-            if self.occupied(&state) >= self.slots
+            if !self.admits(&state, &key)
                 || state
                     .barriers
                     .iter()
@@ -575,10 +841,22 @@ impl RetainedSelections {
                     selected.mailbox.read_only = true;
                     selected
                 }
-                Err(_) => return Ok(Established::Unavailable),
+                Err(_) => {
+                    self.requeue(&key);
+                    return Ok(Established::Unavailable);
+                }
             },
-            Err(_) => return Ok(Established::Unavailable),
+            Err(_) => {
+                self.requeue(&key);
+                return Ok(Established::Unavailable);
+            }
         };
+        if !selected.mailbox.uid_not_sticky {
+            // Sticky again: it no longer wants a slot.
+            Self::unwant(&mut self.lock(), &key);
+        }
+        // With no spare session the folder keeps its place and its grant:
+        // the miss is the pool's, not the folder's.
         // A folder now sticky needs no retention; and a selection is retained
         // only while another session still serves ordinary work (the budget
         // may be shared with other instances of this account, each with its
@@ -623,16 +901,28 @@ impl RetainedSelections {
             mailbox: selected.mailbox,
             conn: conn.detach(),
             gate: Arc::new(tokio::sync::RwLock::new(true)),
-            pins: Mutex::new((0, Instant::now())),
+            pins: Mutex::new(Pins {
+                count: 0,
+                minting: 0,
+                idle_since: self.now(),
+            }),
+            // The establishing lane's own lease, counted before publication.
+            leases: std::sync::atomic::AtomicUsize::new(1),
+            established: self.now(),
+            clock: Arc::clone(&self.clock),
+            walked: Mutex::new(None),
             mutations: Arc::default(),
         });
         // The lease is taken before the entry is visible, so no release can
-        // hold the gate first.
-        let pinned = Pinned::new(Arc::clone(&held));
+        // hold the gate first; it is a minting lease (establishment serves
+        // minting lanes), so rotation cannot expire the entry before its
+        // first walk is under way.
+        let pinned = Pinned::new(Arc::clone(&held), true);
         let guard = Arc::clone(&pinned.gate)
             .try_read_owned()
             .expect("an unpublished gate has no writer");
         state.establishing.remove(&key);
+        Self::unwant(&mut state, &key);
         state.entries.insert(key, held);
         self.ensure_sweeper();
         drop(state);
@@ -706,7 +996,44 @@ impl RetainedSelections {
         folder: &MailboxName,
     ) -> Option<(Arc<Held>, Retiring)> {
         let held = state.entries.remove(folder)?;
-        Some((held, Retiring::new(self)))
+        let retiring = Retiring::new(self, &held);
+        Some((held, retiring))
+    }
+
+    /// Teardowns under `root` that must finish before a hierarchy edit goes
+    /// out: those whose release already holds the gate, and those with no
+    /// granted lease (their release takes the gate at once: a lane still
+    /// acquiring finds the entry unpublished and lets go). One a granted
+    /// lease still holds is left to finish on its own, the busy-lease rule
+    /// below.
+    fn covered_teardowns(
+        &self,
+        root: &MailboxName,
+        delimiter: Option<char>,
+    ) -> Vec<(u64, Arc<tokio::sync::Notify>)> {
+        self.teardowns()
+            .iter()
+            .filter(|(_, teardown)| {
+                covers(root, delimiter, &teardown.folder)
+                    && (teardown.unselecting
+                        || teardown
+                            .held
+                            .leases
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            == 0)
+            })
+            .map(|(id, teardown)| (*id, Arc::clone(&teardown.done)))
+            .collect()
+    }
+
+    /// Wait until teardown `id` has ended.
+    async fn wait_for_teardown(&self, id: u64, done: Arc<tokio::sync::Notify>) {
+        let notified = done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.teardowns().contains_key(&id) {
+            notified.await;
+        }
     }
 
     /// Install a hierarchy barrier over `root` (and its subtree when
@@ -728,11 +1055,20 @@ impl RetainedSelections {
         root: &MailboxName,
         delimiter: Option<char>,
     ) -> HierarchyBarrier {
-        let (id, covered, establishing) = {
+        let (id, covered, establishing, earlier) = {
             let mut state = self.lock();
             state.barrier_epoch = state.barrier_epoch.wrapping_add(1);
             let id = state.barrier_epoch;
             state.barriers.push((id, root.clone(), delimiter));
+            // Covered waiters leave the queue now, not at a sweep that may
+            // only run after this barrier is gone (a refused edit), so their
+            // grants pass on.
+            state
+                .waiters
+                .retain(|waiter| !covers(root, delimiter, &waiter.folder));
+            // Entries removed before this barrier (idle release, rotation,
+            // expiry) whose session may still be selected on a covered name.
+            let earlier = self.covered_teardowns(root, delimiter);
             // Establishments under the root are already doomed by the epoch
             // bump; they are waited for below, so the edit never goes out
             // while one of them still holds its SELECT on a covered name.
@@ -752,7 +1088,7 @@ impl RetainedSelections {
                 .iter()
                 .filter_map(|key| self.take(&mut state, key))
                 .collect();
-            (id, covered, establishing)
+            (id, covered, establishing, earlier)
         };
         let barrier = HierarchyBarrier {
             owner: Arc::clone(self),
@@ -766,6 +1102,7 @@ impl RetainedSelections {
                     // that drops this barrier before the future runs must
                     // not hand the gate back open to a pending lease.
                     *gate = false;
+                    retiring.unselecting();
                     idle.push(async move {
                         self.release_closed(held, gate).await;
                         drop(retiring);
@@ -775,6 +1112,9 @@ impl RetainedSelections {
             }
         }
         futures::future::join_all(idle).await;
+        for (teardown, done) in earlier {
+            self.wait_for_teardown(teardown, done).await;
+        }
         for name in &establishing {
             self.wait_for_establishment(name).await;
         }
@@ -795,7 +1135,7 @@ impl RetainedSelections {
     /// the registry no longer lists (LIST or NOTIFY dropped or replaced it),
     /// or which has had no lease for `IDLE_RELEASE`.
     fn sweep_idle(self: &Arc<Self>, state: &mut State) {
-        let now = Instant::now();
+        let now = self.now();
         let stale: Vec<MailboxName> = state
             .entries
             .iter()
@@ -807,7 +1147,7 @@ impl RetainedSelections {
                     )
                     || held
                         .idle_since()
-                        .is_some_and(|since| now.duration_since(since) >= IDLE_RELEASE)
+                        .is_some_and(|since| now.saturating_duration_since(since) >= IDLE_RELEASE)
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -815,6 +1155,74 @@ impl RetainedSelections {
             if let Some(taken) = self.take(state, &key) {
                 self.retire(taken);
             }
+        }
+        self.rotate(state, now);
+    }
+
+    /// Serve the waiter queue: prune waiters that left, grant every slot
+    /// that is free or being released to the oldest waiters without a
+    /// grant, and while one is still left without a grant, expire a live
+    /// entry whose turn is served (least recently used first) and grant its
+    /// slot. A grant is a slot nobody else may take until its waiter claims
+    /// it (see `admits`).
+    fn rotate(self: &Arc<Self>, state: &mut State, now: Instant) {
+        let folders = &self.folders;
+        let barriers = state.barriers.clone();
+        state.waiters.retain(|waiter| {
+            // A folder whose last selection (on any path) reported it sticky
+            // no longer wants a slot, and must not hold a grant others wait
+            // for.
+            let sticky = waiter.registry.as_ref().is_some_and(|entry| {
+                entry.uid_stickiness() == super::folder_registry::UidStickiness::Sticky
+            });
+            !sticky
+                && now.saturating_duration_since(waiter.last_asked) < WAITER_TTL
+                && same_incarnation(
+                    folders.get(&waiter.folder).as_ref(),
+                    waiter.registry.as_ref(),
+                )
+                && !barriers
+                    .iter()
+                    .any(|(_, root, delimiter)| covers(root, *delimiter, &waiter.folder))
+        });
+        // A waiter already retained (another lane published it) needs none.
+        let entries = &state.entries;
+        state
+            .waiters
+            .retain(|waiter| !entries.contains_key(&waiter.folder));
+        loop {
+            let Some(next) = state.waiters.iter().position(|waiter| !waiter.granted) else {
+                return;
+            };
+            // A granted waiter whose establishment is under way already
+            // counts as that establishment.
+            let granted = state
+                .waiters
+                .iter()
+                .filter(|waiter| waiter.granted && !state.establishing.contains_key(&waiter.folder))
+                .count();
+            // Slots not held by a live entry or an establishment: free now,
+            // or free once their release ends.
+            let coming = self
+                .slots
+                .saturating_sub(state.entries.len() + state.establishing.len());
+            if granted < coming {
+                state.waiters[next].granted = true;
+                continue;
+            }
+            let victim = state
+                .entries
+                .iter()
+                .filter(|(_, held)| held.turn_served(now))
+                .min_by_key(|(_, held)| held.idle_since().unwrap_or(now))
+                .map(|(key, _)| key.clone());
+            let Some(victim) = victim else {
+                return;
+            };
+            if let Some(taken) = self.take(state, &victim) {
+                self.retire(taken);
+            }
+            state.waiters[next].granted = true;
         }
     }
 
@@ -825,7 +1233,7 @@ impl RetainedSelections {
         let owner = Arc::clone(self);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                owner.release(held).await;
+                owner.release(held, &retiring).await;
                 drop(retiring);
             });
         }
@@ -835,8 +1243,9 @@ impl RetainedSelections {
     /// the folder and back to the pool, or retire it when UNSELECT is not
     /// available or fails: retirement is the one outcome that proves the
     /// session no longer has the folder selected.
-    async fn release(&self, held: Arc<Held>) {
+    async fn release(&self, held: Arc<Held>, retiring: &Retiring) {
         let gate = Arc::clone(&held.gate).write_owned().await;
+        retiring.unselecting();
         self.release_closed(held, gate).await;
     }
 
@@ -864,22 +1273,39 @@ impl RetainedSelections {
 
 /// One removed entry whose session is still being released, counted against
 /// the slots until the release ends (or is dropped).
-struct Retiring(Arc<RetainedSelections>);
+struct Retiring(Arc<RetainedSelections>, u64);
 
 impl Retiring {
-    fn new(owner: &Arc<RetainedSelections>) -> Self {
-        owner
-            .retiring
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Self(Arc::clone(owner))
+    fn new(owner: &Arc<RetainedSelections>, held: &Arc<Held>) -> Self {
+        let id = owner
+            .next_teardown
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        owner.teardowns().insert(
+            id,
+            Teardown {
+                folder: held.folder.clone(),
+                held: Arc::clone(held),
+                unselecting: false,
+                done: Arc::default(),
+            },
+        );
+        Self(Arc::clone(owner), id)
+    }
+
+    /// The release holds the gate: no lane is left on the session.
+    fn unselecting(&self) {
+        if let Some(teardown) = self.0.teardowns().get_mut(&self.1) {
+            teardown.unselecting = true;
+        }
     }
 }
 
 impl Drop for Retiring {
     fn drop(&mut self) {
-        self.0
-            .retiring
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        let removed = self.0.teardowns().remove(&self.1);
+        if let Some(teardown) = removed {
+            teardown.done.notify_waiters();
+        }
     }
 }
 

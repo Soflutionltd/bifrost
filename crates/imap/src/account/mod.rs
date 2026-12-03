@@ -206,7 +206,9 @@ pub(crate) async fn retain_discovered(
 ) -> Result<Opened, Error> {
     if opened.held.is_some()
         || !opened.selected.mailbox.uid_not_sticky
-        || !account.retained.may_establish(&walk.name)
+        || !account
+            .retained
+            .may_establish(&walk.name, walk.entry.as_ref())
     {
         return Ok(opened);
     }

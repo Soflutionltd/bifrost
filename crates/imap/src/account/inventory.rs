@@ -403,6 +403,7 @@ async fn run_inventory(
     } else {
         opened.held
     };
+    let retained = opened.held;
     let super::Opened {
         conn,
         selected,
@@ -453,6 +454,11 @@ async fn run_inventory(
         };
         let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
         finish_inventory(&walk, cursor, walked.last_page, &tx, bytes_in).await?;
+        // The folder's readable turn starts once its baseline is out; slot
+        // rotation counts its residency from here.
+        if let Some(generation) = retained {
+            account.retained.walk_completed(&walk.name, generation);
+        }
         return Ok(());
     }
     // Freeze enumeration at this selection's ceiling. Enterprise users expect

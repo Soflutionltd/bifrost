@@ -482,7 +482,23 @@ Narrow edge cases, audits with no known defect, and design work.
   checked out at that instant an establishment runs on an ordinary selection
   and mints one-shot ids; the folder is retained at a later walk. A
   per-account count of sessions outside retention would be exact. Reported by
-  the final cold review of retained selections.
+  the final cold review of retained selections. Slot rotation inherits it: a
+  granted waiter whose claim meets no spare session keeps its grant and
+  falls back again, so a pool that is always busy at claim time gives that
+  folder no readable turn.
+- **Two slot-rotation rules have no test that tells them apart from a
+  plausible wrong version.** In `crates/imap/src/account/scripted/retained.rs`,
+  `a_waiting_folder_gets_the_slot_once_the_holder_has_had_its_turn` completes
+  the first walk before advancing the clock, so it would also pass if
+  residency counted from establishment rather than from the walk's
+  completion; and `rotation_never_expires_a_selection_a_minting_lane_is_using`
+  takes its minting lease after the walk, so marking the establishing lease
+  in `RetainedSelections::establish` as non-minting (a stalled first walk
+  expired at `MAX_HOLD` mid-publication) passes every test. Holding a first
+  walk short of its terminal send while advancing the clock would pin both.
+  Also unpinned: a barrier's wait for an earlier uncounted teardown, waiter
+  expiry after `WAITER_TTL`, and requeue on a failed claim. Reported by the
+  cold review of slot rotation.
 - **Account instances sharing one session budget each reserve their own push
   and retention headroom.** `ImapAccountFactory` shares the physical session
   semaphore by account id (`crates/imap/src/account/factory.rs`), while each

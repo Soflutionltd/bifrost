@@ -1,11 +1,12 @@
 # IMAP UIDNOTSTICKY folders: design chain
 
-Status: links 0, 1, 2a (both halves), 2b and 2c built, plus the admission
-guard (below). The engine emits `MembershipGeneration` under a durable scope
-lineage ("Durable lineage ruling"); a not-sticky folder is served from a
-retained selection whose generation is stable across polls ("Link 2b/2c
-ruling"). Link 3 (fair rotation when not-sticky folders outnumber slots)
-remains, with the smaller gaps listed in that section.
+Status: links 0, 1, 2a (both halves), 2b, 2c and 3a built, plus the
+admission guard (below). The engine emits `MembershipGeneration` under a
+durable scope lineage ("Durable lineage ruling"); a not-sticky folder is
+served from a retained selection whose generation is stable across polls
+("Link 2b/2c ruling"), and slots rotate fairly when such folders outnumber
+them ("Link 3 ruling"). Links 3b to 3d remain, with the smaller gaps listed
+under "Not built".
 Owner of the item: BUG-048 in
 `notes/bugs.md`.
 
@@ -151,6 +152,158 @@ collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
    more folders renumber than there are retained slots needs a
    park-and-requeue outcome outside scoped recovery (the 300 s cumulative
    repair wait budget defeats a timed retry; see "Link 2b/2c ruling").
+   Handed back for a capacity and visibility ruling (see "Link 3
+   handback"), then ruled and split (see "Link 3 ruling"): fair rotation
+   needs no engine outcome, because a folder without a slot falls back
+   rather than being refused.
+   3a. **Fair rotation inside `RetainedSelections`. Built 2026-12-03.**
+   3b. **Provider-raised wake for a granted waiter.** Latency only: a grant
+       waits for its waiter's next poll today. An `Account`-to-engine signal
+       asking for the scope's next establishment now. Not built.
+   3c. **Park a waiting folder that already had a turn.** A churn
+       optimization: instead of a one-shot re-walk (new lineage, consumer
+       sweep and redelivery) every poll while it waits, keep its last
+       committed rows and skip the walk until its grant. Needs the engine
+       park-and-requeue outcome and every requirement the handback lists
+       (lifecycle and incarnation checks, no owner or admission held while
+       parked, wakes for grants and pool pressure). Not built.
+   3d. **Foreground priority.** A folder the user is viewing gets no
+       earlier grant. Not built.
+
+## Link 3 ruling (2026-12-03)
+
+Sparred to consensus with codex (session
+01a23b2c-7a01-7943-a447-7b5a2df2d9f6, four exchanges with a drift check).
+Binding description: `reference/imap.md` "Retained selections" (Capacity,
+Rotation); the reasons are here.
+
+**Shapes considered.** (A) the handback's engine park-and-requeue: a
+capacity miss parks a scope obligation outside recovery and wakes it. (B,
+chosen) rotation inside `RetainedSelections` with today's fallback: a folder
+without a slot is never refused, so no repair budget is spent and the 2b/2c
+reason for rejecting timed rotation (losers refused with a throttle exhaust
+the 300 s budget) does not apply; the residency floor answers the other
+reason (LRU ping-pong). (C) B plus later engine parking, as a churn
+optimization: written back as 3c.
+
+**Rulings.**
+- First visibility: keep the one-shot listing, at zero slots and at positive
+  capacity. Parking before the first walk shows a populated folder empty and,
+  at zero slots, forever. An Outlook user expects the folder to list its
+  mail; an item that opens as no longer available until the folder's turn
+  beats an empty folder. Zero slots is unchanged.
+- The readable turn counts from delivery, not SELECT: 10 minutes after the
+  first completed inventory walk on the generation (never reset by later
+  walks, which could hold the slot indefinitely), or 30 minutes after
+  establishment for an entry no walk completed on. An entry with a minting
+  lease (any lease not naming a generation: inventory, search, thread
+  expansion) is never a victim, registered under the lock that pins it, so
+  a walk is never cut off mid-publication (its ids would be unredeemable
+  while it still sends them).
+- Rotation is decided by the owner on every lookup and sweep, never timed by
+  the claimant: claimant-timed eviction starved a waiter whose polls kept
+  colliding with the holder's short leases. A vacancy becomes a grant for the
+  oldest ungranted waiter, held until that waiter claims it, so the
+  opportunity cannot be taken by another folder. A grant whose waiter's
+  establishment is under way counts once.
+- Unserviceable heads cannot block the queue: a failed claim SELECT sends
+  the waiter to the back; sticky removes it; 60 minutes without asking,
+  incarnation replacement, or barrier coverage removes it. A physical miss
+  (no spare session) keeps place and grant; fairness is promised only when
+  the pool admits a retained session (the filed busy-session dependency).
+- Teardowns are findable by folder name until their session is back, and a
+  barrier covering one waits for it unless a lane still holds it (codex found
+  that rotation, like the existing idle sweep, otherwise lets a rename go out
+  while the evicted session is still selected on the name). This also closes
+  the idle-sweep interleaving.
+- `IDLE_RELEASE` raised from 30 to 60 minutes: it equalled the engine's
+  default `poll_max`, so a quiet held folder backed off to 30 minutes could
+  be released between its polls, contrary to the comment claiming "longer
+  than any poll interval".
+- No wake: with a durable grant a missing wake is latency, bounded by the
+  waiter's poll interval (3b). Direct-call `RestartScope` is best effort, so
+  a click on a one-shot row is not a reliable wake either.
+
+**Built.** `retained.rs`: `Clock` (test skew), waiter queue with grants,
+`rotate` in `sweep_idle`, `admits`, minting pins, `walk_completed` (called by
+the retained inventory walk after its terminal send), teardown registry and
+the barrier wait. Sweeper tick 5 minutes. Tests (hermetic, each ablated and
+biting): `a_waiting_folder_gets_the_slot_once_the_holder_has_had_its_turn`
+(residency floor removed fails it),
+`rotation_never_expires_a_selection_a_minting_lane_is_using` (minting guard
+removed), `a_rotated_slot_goes_to_the_oldest_waiter` (grants not reserved),
+`a_barrier_takes_the_folders_it_covers_out_of_the_queue` (barrier dequeue
+removed). Not pinned by a test (filed): the barrier's wait for an earlier
+teardown, the waiter TTL and requeue-on-failure paths.
+
+**Cold review** (codex session 01a23b3a-5d10-7fa2-94f8-8741560aeea9), one
+round, stopping rule set up front (P1 and P2 fixed if verified, the rest
+filed, loop ends). One P1 and three P2, all fixed: a barrier judged a
+teardown busy by pins, but a lane can be pinned without holding the gate (it
+is still acquiring, or has dropped its guard), so a rename could go out over
+a session still selected on the name; granted leases are now counted under
+the state lock at the grant and the barrier waits unless one is counted. A
+walk on a replaced incarnation overwrote the current waiter's incarnation
+(losing its place or inheriting the old one's), and a lapsed waiter renewed
+its place before the prune: a stale asker now records nothing, and another
+incarnation's or a lapsed place is not inherited. A folder found sticky on
+the ordinary path kept its grant: waiters whose incarnation was last
+observed sticky are pruned. A refused edit's barrier left covered waiters
+queued: the barrier dequeues them at once. Two P3 test gaps are filed.
+
+## Link 3 handback (2026-12-03, answered by the ruling above)
+
+Decide when sync may delay first inventory for a folder waiting for a slot,
+and what it should do when the account has no possible slot.
+
+- The retained owner uses the session cap minus push capacity minus one
+  ordinary session. Zero is a supported configuration. A slot-availability
+  wait there has no producer. Parking all discovered not-sticky folders
+  would hide their mail on first attach, contrary to the settled visibility
+  ruling. Keeping the documented one-shot walk at zero preserves visibility
+  but leaves its current per-poll re-walk and unredeemable ids. Making even
+  zero-slot folders readable would require revisiting the session reservation
+  and the ordinary-work dependency documented under "Retained selections" in
+  `reference/imap.md`.
+- At positive capacity, on a first attach with one slot and folders A and B,
+  holding A for a useful reading interval means B could initially have no
+  rows. Publishing B's existing one-shot baseline before parking preserves
+  immediate visibility, but publishes handles the user can never redeem
+  and requires a second lineage and baseline when B gets its turn. Parking
+  before the walk avoids publishing those handles but delays B's first
+  rows. After a folder has had a turn, the existing lineage can leave its
+  last committed rows visible while it waits. Reads of retired handles
+  still get the settled stale-generation error.
+- A capacity miss can also happen with a nominally free slot:
+  `RetainedSelections::establish` checks actual spare sessions before
+  publishing. Busy ordinary sessions and another instance sharing the
+  budget can prevent publication. An engine wait keyed only to release of
+  a retained entry can miss all progress in that case. The existing busy
+  session finding in `notes/todo.md` already records that dependency.
+
+Suggested ruling for spar: keep the existing zero-slot fallback and scope
+rotation to positive capacity. Decide explicitly whether the first queued
+turn may delay visibility or owes a one-shot baseline, and what residency
+condition gives each folder a meaningful readable turn under sustained
+contention. Require a wake for physical pool pressure as well as retained
+slot turnover, or a bounded readiness recheck outside the recovery budget.
+Keep direct read and mutation failure semantics for expired ids.
+
+Implementation constraints for the next attempt:
+
+- The existing deferred-inventory worker has scope-local requeue machinery,
+  but runs from the initial attach set and can finish. A rotated-out scope
+  can first need a turn from changes, paused or running recovery, or
+  reattach. Waiting inside those establishment calls can hold the reopen
+  lock or a scope owner and stall sibling scopes or account replacement.
+  Park a scope obligation with lifecycle and account-incarnation checks,
+  release ownership and admission before waiting, and reuse the ordinary
+  establishment and lineage path when it wakes.
+- Test A and B on a single slot with repeated A polls and foreground
+  requests, a lease still draining at turnover, a free logical slot with
+  busy physical sessions, a parked scope deleted or superseded before it
+  wakes, and zero slots. Check the first-visibility choice as well as
+  readable turns and the absence of recovery exhaustion under contention.
 
 ## Link 2b/2c ruling (2026-12-03)
 
@@ -350,7 +503,8 @@ ordinary selection before failing; busy sessions keeping a folder from being
 retained while a slot is free).
 
 **Not built (later links or filed).**
-- Fair rotation across more not-sticky folders than slots (link 3).
+- Fair rotation across more not-sticky folders than slots: built as link
+  3a; its wake, parking and foreground pieces are 3b to 3d.
 - Part handles carry no generation; when a per-part reader is wired, minting
   them on a not-sticky folder needs a held spelling (comment at `parts.rs`).
 - UID-watermark polling (`observe`, `list_uids`) of a retained selection.
