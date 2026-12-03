@@ -1613,12 +1613,23 @@ pub(crate) async fn send_streaming_inner(
                                 .min(policy.honor_retry_after_cap)
                         })
                         .unwrap_or_else(|| backoff_for(&policy, attempt));
-                    prior_attempts.push(status_evidence(&evidence));
                     pending_response = None;
                     if let Some(debit) = rate_debit.as_ref() {
                         debit.refund_acknowledged();
                     }
-                    deadline.sleep(wait).await?;
+                    let slept = deadline.sleep(wait).await;
+                    // If backoff uses the last of the deadline, callers still
+                    // need the server's retry advice to pace the next request.
+                    if status == StatusCode::TOO_MANY_REQUESTS
+                        && (slept.is_err() || deadline.remaining().is_err())
+                    {
+                        return Err(Error::RateLimited {
+                            retry_after,
+                            final_response: evidence,
+                        });
+                    }
+                    prior_attempts.push(status_evidence(&evidence));
+                    slept?;
                     continue;
                 }
                 pending_response = None;
@@ -3484,6 +3495,72 @@ mod tests {
         assert!(matches!(error.terminal(), Error::Timeout { .. }));
         assert_eq!(started.elapsed(), Duration::from_secs(5));
         assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn total_deadline_during_429_backoff_preserves_throttle() {
+        use bifrost_types::{AccountOperation, RecoveryClass, RetryHint};
+
+        for redirected in [false, true] {
+            let mut responses = Vec::new();
+            if redirected {
+                let mut headers = HeaderMap::new();
+                headers.insert(LOCATION, hv("/after-write"));
+                responses.push(canned_with_headers(
+                    StatusCode::SEE_OTHER,
+                    headers,
+                    b"committed",
+                ));
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, hv("30"));
+            responses.push(canned_with_headers(
+                StatusCode::TOO_MANY_REQUESTS,
+                headers,
+                b"refused",
+            ));
+            let script = ScriptedDispatch::new(responses);
+            let account =
+                scripted_account(&script, NetConfig::default(), Vec::new(), two_attempts());
+            let started = tokio::time::Instant::now();
+
+            let error = account
+                .post("https://deadline.test/mutate")
+                .replay(ReplayPolicy::Never)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .err()
+                .expect("the total deadline must interrupt retry backoff");
+
+            let hint = Some(RetryHint::After(Duration::from_secs(30)));
+            assert!(
+                matches!(
+                    error.terminal(),
+                    Error::RateLimited { retry_after, final_response }
+                        if *retry_after == hint && final_response.body.as_ref() == b"refused"
+                ),
+                "{error:?}"
+            );
+            assert_eq!(started.elapsed(), Duration::from_secs(5));
+            assert_eq!(script.requests().len(), 1 + usize::from(redirected));
+
+            if redirected {
+                assert!(matches!(&error, Error::AttemptHistory { evidence, .. }
+                    if evidence.verdict() == crate::CommitEvidence::MayHaveCommitted
+                        && evidence.ledger().outcomes().len() == 2
+                        && evidence.attempts().len() == 1));
+            } else {
+                assert!(error.proves_refusal(), "{error:?}");
+            }
+            let error = classify_replay_error(error, AccountOperation::Send);
+            if redirected {
+                assert!(matches!(error.recovery(), RecoveryClass::Reconcile(_)));
+            } else {
+                assert!(matches!(error.recovery(), RecoveryClass::Retry(advice)
+                    if advice.retry_hint == hint));
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

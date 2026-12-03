@@ -257,18 +257,3 @@ provisional row now in place. A replay that lands after a reattach has
 installed a different provisional cursor promotes the replacement, and the
 abort can no longer delete it. Promotion on the no-write path needs evidence
 that ties the ack to that row.
-
-## BUG-319 - An expired 429 retry wait loses the throttle advice
-
-**Reported by:** the diagnostic-drain deadline fix (lateral; verified from
-source).
-
-In `crates/net/src/request.rs`, a fully drained 429 eligible for retry is
-saved in earlier attempt evidence before `deadline.sleep(wait)`. If the
-remaining request deadline is shorter than the wait, the terminal error is an
-`Unsent` timeout even though the original attempt received a 429. The net
-account translator uses that timeout for recovery and keeps the 429 as an
-earlier cause, so the terminal retry advice loses the server's `Retry-After`.
-A typical case is a five-second deadline and a completed 429 with a
-30-second retry hint. Preserve the throttle advice when the deadline expires
-in this wait, while retaining earlier possible-commit evidence.

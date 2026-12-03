@@ -557,7 +557,10 @@ feeds the per-account meter and the bandwidth-cap throttle.
   `policy.max_backoff`. Jitter entropy comes from the workspace
   UUID RNG (`Uuid::new_v4`), not `SystemTime::now`, so a clock jump
   cannot influence the wait.
-- 429 -> same retry path; `Retry-After` honored.
+- 429 -> same retry path with `Retry-After` honored. If the overall deadline
+  expires during backoff, the drained 429 becomes the terminal
+  `Error::RateLimited` with its uncapped hint. No retry is dispatched, and
+  earlier possible-commit evidence still requires reconciliation.
 - Network / timeout / decode errors -> retry if
   `policy.network_errors && attempt < max_attempts` **and the failure
   is replayable**. See "Replay safety" below.
@@ -1579,8 +1582,8 @@ variants:
   replay policy forbids another attempt (the latter can happen with budget
   left). `final_response` preserves the last status, headers, and capped body
   when a response was received.
-- `RateLimited { retry_after, final_response }` - 429 past the retry
-  budget with preserved response evidence.
+- `RateLimited { retry_after, final_response }` - 429 stopped by the retry
+  budget or the overall deadline, with preserved response evidence.
 - `AuthLost { transmission_state, final_response }` - irrecoverable
   token failure. Local token-source loss has no final response;
   repeated target 401 after forced refresh preserves the 401 status,
