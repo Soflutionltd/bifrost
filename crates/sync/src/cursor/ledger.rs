@@ -496,9 +496,75 @@ pub struct LedgerEntry {
     pub parent: Option<ObligationKey>,
     pub first_seen_unix_seconds: i64,
     pub last_error: ErrorDigest,
+    /// Which evidence write this entry currently reflects. See
+    /// [`EntryRevision`].
+    pub(crate) revision: EntryRevision,
+}
+
+/// Identity of one evidence write to one ledger entry: what a repair result is
+/// bound to.
+///
+/// A repair pass plans against an entry and its result arrives later. The
+/// walk generation cannot tell whether the entry it lands on is still the one
+/// planned against: rediscovery keeps the MAXIMUM generation while replacing
+/// the target, a prior attachment's receipt can carry a generation this
+/// attachment's walks have not reached (so a genuinely newer observation from
+/// an already issued walk lands UNDER it and changes nothing the generation
+/// shows), and a byte-identical replay is indistinguishable from a fresh
+/// observation. So every write that can change what an entry owes - insert,
+/// rediscovery, replayed or imported receipt evidence, a split's children, a
+/// crossed barrier - stamps a fresh revision, and a repair result applies only
+/// to the exact revision it read. A refused result leaves the entry open, and
+/// the next pass plans against what the entry now holds: a redundant repair at
+/// worst, never a discharge of debt the repair did not address.
+///
+/// Process-unique, never encoded. A decoded entry gets a fresh one, so a
+/// result planned against one writer's ledger can never match an entry of
+/// another, even of the same account after a reattach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryRevision(u64);
+
+impl EntryRevision {
+    pub(crate) fn fresh() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// What a repair result was planned against: the entry's revision, and the
+/// walk generation a split stamps its residual children and proofs with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepairBinding {
+    pub(crate) revision: EntryRevision,
+    pub(crate) generation: crate::cursor::WalkGeneration,
+}
+
+impl RepairBinding {
+    #[must_use]
+    pub fn generation(&self) -> crate::cursor::WalkGeneration {
+        self.generation
+    }
+
+    /// A binding no ledger entry holds.
+    #[cfg(test)]
+    pub(crate) fn for_test(generation: u64) -> Self {
+        Self {
+            revision: EntryRevision::fresh(),
+            generation: crate::cursor::WalkGeneration::for_test(generation),
+        }
+    }
 }
 
 impl LedgerEntry {
+    /// The binding a repair planned against this entry carries.
+    #[must_use]
+    pub fn repair_binding(&self) -> RepairBinding {
+        RepairBinding {
+            revision: self.revision,
+            generation: self.generation,
+        }
+    }
+
     /// Whether this entry still blocks a backfill completion sentinel.
     ///
     /// Waived entries do not block: an operator accepted the loss, and the
@@ -1070,6 +1136,7 @@ impl DebtLedger {
                         parent: None,
                         first_seen_unix_seconds: now,
                         last_error: ErrorDigest::from(obligation.error()),
+                        revision: EntryRevision::fresh(),
                     },
                 );
             } else if let Some(entry) = self.entries.get_mut(&key) {
@@ -1082,6 +1149,7 @@ impl DebtLedger {
                 entry.proof = ProofStatus::Unresolved;
                 entry.target = None;
                 entry.last_error = ErrorDigest::from(obligation.error());
+                entry.revision = EntryRevision::fresh();
             }
         }
         self.settle_lineages();
@@ -1360,6 +1428,7 @@ impl DebtLedger {
                 parent: None,
                 first_seen_unix_seconds: now,
                 last_error: ErrorDigest::from(obligation.error()),
+                revision: EntryRevision::fresh(),
             },
             now,
         );
@@ -1375,8 +1444,12 @@ impl DebtLedger {
     /// does not cross unrecorded debt. So it inserts an obligation the ledger
     /// does not hold, and reopens a discharged one only on strictly newer
     /// evidence. An OPEN entry is left alone: it is already owed, and
-    /// replacing its target with this older receipt's would break the binding
-    /// between that target and a repair result already computed against it.
+    /// rebinding it to this receipt's target would only invalidate a repair
+    /// already planned against it (`EntryRevision`) for no gain. The strictly
+    /// newer test trusts the RETAINED entry's generation, which a prior
+    /// attachment's imported receipt can have raised above walks this
+    /// attachment had already issued; a folded page of such a walk is then
+    /// ignored against an entry repaired since. A known gap.
     pub(crate) fn admit_folded_debt(&mut self, report: &Self, now: i64) {
         for restored in report.entries.values() {
             match self.entries.get(&restored.key) {
@@ -1391,6 +1464,20 @@ impl DebtLedger {
 
     // Ordinary reports and decoded acknowledgement reports share rediscovery's
     // policy and history preservation. Only fresh keys start a new lineage.
+    //
+    // The generation is not an order here, and nothing is gated on it: it keeps
+    // the maximum, and the evidence always wins. That is deliberate. A prior
+    // attachment's receipt has no order against this ledger (its generation can
+    // be one this attachment's walks have not reached, or reissue one they
+    // have), so a replay cannot be told from a new observation of the same gap,
+    // and refusing it can drop a gap the receipt alone records - an obligation
+    // discharged before the old attachment saw it missing again. A split's
+    // residual child may also legitimately reuse a discharged sibling's key at
+    // the very same generation. Reopening costs a redundant repair; refusing
+    // loses mail. Rebinding the target is safe because a key names one gap
+    // whatever token describes it (`ObligationKey`), and because the fresh
+    // revision stamped here stops any repair result planned against the old
+    // target from discharging the new one (see `EntryRevision`).
     fn upsert_evidence(&mut self, mut restored: LedgerEntry, now: i64) {
         match self.entries.get_mut(&restored.key) {
             Some(existing) => {
@@ -1399,9 +1486,11 @@ impl DebtLedger {
                 existing.last_error = restored.last_error;
                 existing.target = restored.target;
                 existing.proof = ProofStatus::Unresolved;
+                existing.revision = EntryRevision::fresh();
             }
             None => {
                 restored.first_seen_unix_seconds = now;
+                restored.revision = EntryRevision::fresh();
                 self.entries.insert(restored.key.clone(), restored);
             }
         }
@@ -1627,6 +1716,20 @@ impl DebtLedger {
             .get(key)
             .filter(|entry| entry.is_open())
             .map(|entry| lineage_id(entry).clone())
+    }
+
+    /// Whether a repair result planned with `binding` still answers `key`: the
+    /// entry is open and holds exactly the revision the pass read.
+    ///
+    /// The writer checks this before applying ANY repair result - discharge,
+    /// split or attempt charge - so a result computed against evidence that
+    /// has since been replaced neither closes nor charges the entry now under
+    /// the key. See [`EntryRevision`] for why the generation cannot decide it.
+    #[must_use]
+    pub fn binds(&self, key: &ObligationKey, binding: RepairBinding) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.is_open() && entry.revision == binding.revision)
     }
 
     /// Record one COMPLETED repair attempt against `key`'s lineage.
@@ -3437,6 +3540,7 @@ mod tests {
             parent: parent.map(|key| ObligationKey(key.as_bytes().to_vec())),
             first_seen_unix_seconds: 100,
             last_error: error().into(),
+            revision: super::EntryRevision::fresh(),
         }
     }
 

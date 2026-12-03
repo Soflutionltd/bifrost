@@ -13,7 +13,7 @@ use std::sync::Arc;
 use super::{WriterHandle, WriterRequest};
 use crate::MultiplexerEvent;
 use crate::cursor::{DebtLedger, PendingCoverage};
-use crate::run_repair_pass;
+use crate::repair::run_repair_pass_observed;
 use bifrost_types::{
     AccountErrorBuilder, CoverageDomain, CursorScope, DiagnosticText, FolderId,
     InventoryCoverageReport, InventoryEntry, InventoryObligation, InventoryRepairEvent,
@@ -118,13 +118,17 @@ async fn recovered_ids_are_published_under_their_own_scope() {
         applied
     });
 
-    let resolved = run_repair_pass(
+    // Planned from a ledger this stub writer never answers for, which the
+    // public door no longer accepts (it reads the writer's own); the stub
+    // records requests rather than applying them, so no binding is checked.
+    let resolved = run_repair_pass_observed(
         &account,
         &bifrost_types::AccountId("acct".into()),
         &two_scope_ledger(),
         Some(&delivery),
         &WriterHandle::new(writer_tx.clone()),
         8,
+        None,
     )
     .await
     .expect("repair pass runs");

@@ -544,6 +544,9 @@ fn decode_entry(reader: &mut Reader<'_>) -> Result<(LedgerEntry, Option<u32>), E
             parent,
             first_seen_unix_seconds,
             last_error,
+            // Never encoded: a decoded entry is a new incarnation to any repair
+            // result, which binds within one loaded ledger only.
+            revision: super::EntryRevision::fresh(),
         },
         legacy_attempts,
     ))

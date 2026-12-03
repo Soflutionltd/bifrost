@@ -369,13 +369,17 @@ pub(super) async fn persist_ack_request(
 ) -> Result<AckPersistOutcome, AckFailure> {
     validate_ack_request(coverage, req).map_err(AckFailure::Rejected)?;
     // A prior attachment's BACKFILL receipt is withheld before the claim
-    // lookup, so none of its evidence is imported. Debt merging is a
-    // rediscovery (`upsert_evidence`): it can replace a newer entry's target
-    // while keeping its generation, and a repair result already computed for
-    // the old target then discharges the replaced one. The change lane has
-    // always imported a foreign receipt's debt and keeps doing so below; this
-    // lane never did, and is not opened to that hazard. Why neither lane writes
-    // the position is at the withhold after the lookup.
+    // lookup, so none of its evidence is imported. Not for the repair binding
+    // (a repair result binds to the entry revision it was planned against, see
+    // `EntryRevision`, so an import can no longer let a stale result close
+    // newer debt) but for what imported backfill debt meets on this lane: a
+    // completion marker already stored reads the scope back as complete and
+    // the scanner skips it, so reopened debt there would wait on nothing; and
+    // the receipt's walk generation, raised into the ledger, can sit above
+    // walks already issued, whose later folded pages `admit_folded_debt` then
+    // ignores against an entry repaired meanwhile. Opening this lane needs
+    // both answered first. Why neither lane writes the position is at the
+    // withhold after the lookup.
     if matches!(&req.checkpoint, Checkpoint::Backfill(_)) && !coverage.minted_here(&req.publication)
     {
         tracing::warn!(
@@ -414,13 +418,6 @@ pub(super) async fn persist_ack_request(
                 candidate.replay_ack_report(report, now, true);
             }
         }
-        // Already persisted by an earlier acknowledgement of this exact
-        // publication. Re-applying would double-ingest; reporting failure would
-        // make a successful ack non-idempotent. Answered durable to the
-        // consumer, and the caller promotes a provisional change row on this
-        // path too when that row is byte-equal to this cursor, so a delayed
-        // reattach abort cannot delete an acknowledged cursor; but nothing
-        // was written NOW, so a row that differs is not this acknowledgement's.
         ClaimLookup::Folded(reports) => {
             let now = jiff::Timestamp::now().as_second();
             for report in &reports {
@@ -428,13 +425,30 @@ pub(super) async fn persist_ack_request(
                 candidate.admit_folded_debt(report, now);
             }
         }
+        // Already persisted by an earlier acknowledgement of this exact
+        // publication. Re-applying would double-ingest; reporting failure would
+        // make a successful ack non-idempotent. Answered durable to the
+        // consumer, and the caller promotes a provisional change row on this
+        // path too when that row is byte-equal to this cursor, so a delayed
+        // reattach abort cannot delete an acknowledged cursor; but nothing
+        // was written NOW, so a row that differs is not this acknowledgement's.
         ClaimLookup::AlreadyPersisted => return Ok(AckPersistOutcome::AlreadyPersisted),
         // A receipt bound to this checkpoint of this account that another
         // attachment minted resolves `Unknown` only behind a reset or discard
-        // fence. It is withheld like every other foreign receipt and imports
-        // nothing; debt held only in that receipt is not recovered.
+        // fence. Its DEBT is imported all the same, as for an unfenced one, and
+        // it is withheld below like every other foreign receipt. The fence
+        // exists to stop a pre-reset position, and debt is not a position:
+        // this attachment's own pending debt crosses the same reset (the
+        // invalidation carries it), and an object the departed attachment
+        // could not fetch is a message an enterprise user never sees if the
+        // receipt is the only record and it is dropped. A receipt of a retired
+        // lineage was refused before the lookup, so no key read here names an
+        // object of a different identity epoch.
         ClaimLookup::Unknown if !coverage.minted_here(&req.publication) => {
-            return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
+            let now = jiff::Timestamp::now().as_second();
+            for report in &crate::cursor::coverage::receipt_debt(&req.publication) {
+                ledger.accrue().replay_ack_debt(report, now);
+            }
         }
         ClaimLookup::Unknown => {
             // Emphatically NOT treated as complete coverage. An unknown
@@ -472,8 +486,8 @@ pub(super) async fn persist_ack_request(
     // it with.
     //
     // For a change receipt, after the claim lookup, deliberately. The arms
-    // above already put the receipt's DEBT into the live ledger (never its proof, which stays in the
-    // dropped candidate): a receipt can be the only surviving record of a
+    // above already put the receipt's DEBT into the live ledger, fenced or not
+    // (never its proof, which stays in the dropped candidate): a receipt can be the only surviving record of a
     // repair obligation - an object a reattach inventory could not fetch - and
     // withholding the position must not forgive it. The imported debt can be
     // stamped with a generation this attachment's walks have not reached, so

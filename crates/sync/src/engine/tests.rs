@@ -2351,6 +2351,24 @@ async fn seed_debt(
     );
 }
 
+/// The binding a repair pass planned now against `key` would carry: read from
+/// the writer's own ledger, the only one whose revisions it honours.
+async fn binding_of(
+    tx: &mpsc::Sender<WriterRequest>,
+    key: &bifrost_types::ObligationKey,
+) -> crate::cursor::RepairBinding {
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::GetLedger { done })
+        .await
+        .expect("writer alive");
+    wait.await
+        .expect("writer answered")
+        .expect("ledger read")
+        .entry(key)
+        .expect("entry")
+        .repair_binding()
+}
+
 async fn apply_repair(
     tx: &mpsc::Sender<WriterRequest>,
     resolutions: Vec<crate::repair::RepairResolution>,
@@ -2387,7 +2405,7 @@ async fn a_recovery_discharges_only_after_the_consumer_acknowledges() {
         vec![crate::repair::RepairResolution::Recovered {
             key: key.clone(),
             attempt: bifrost_types::RepairAttemptId(1),
-            generation: crate::cursor::WalkGeneration::for_test(1),
+            binding: binding_of(&tx, &key).await,
         }],
         None,
     )
@@ -2413,7 +2431,7 @@ async fn a_recovery_discharges_only_after_the_consumer_acknowledges() {
         vec![crate::repair::RepairResolution::Recovered {
             key: key.clone(),
             attempt: bifrost_types::RepairAttemptId(2),
-            generation: crate::cursor::WalkGeneration::for_test(1),
+            binding: binding_of(&tx, &key).await,
         }],
         Some(crate::repair::RepairPublication {
             delivery: Arc::clone(&delivery),
@@ -2550,7 +2568,7 @@ async fn definitive_irrelevance_discharges_without_publishing() {
         vec![crate::repair::RepairResolution::Irrelevant {
             key: key.clone(),
             detail: "absent under cursor bridge".into(),
-            generation: crate::cursor::WalkGeneration::for_test(1),
+            binding: binding_of(&tx, &key).await,
         }],
         None,
     )
@@ -2576,7 +2594,10 @@ async fn repeated_deferrals_block_rather_than_abandon() {
     for _ in 0..crate::repair::DEFAULT_REPAIR_BUDGET {
         apply_repair(
             &tx,
-            vec![crate::repair::RepairResolution::Deferred { key: key.clone() }],
+            vec![crate::repair::RepairResolution::Deferred {
+                key: key.clone(),
+                binding: binding_of(&tx, &key).await,
+            }],
             None,
         )
         .await;
@@ -2628,7 +2649,7 @@ async fn repeated_stalled_splits_exhaust_the_lineage() {
                     }],
                     authority: "test".into(),
                 }),
-                generation: crate::cursor::WalkGeneration::for_test(1),
+                binding: binding_of(&tx, &current).await,
             }],
             None,
         )

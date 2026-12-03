@@ -902,16 +902,35 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
     assert_eq!(ledger.open_debt().count(), 0);
 }
 
+/// The binding a repair planned now against `key` carries, read from the
+/// writer's own ledger.
+async fn binding_of(
+    tx: &mpsc::Sender<WriterRequest>,
+    key: &bifrost_types::ObligationKey,
+) -> crate::cursor::RepairBinding {
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::GetLedger { done })
+        .await
+        .expect("writer alive");
+    wait.await
+        .expect("writer answered")
+        .expect("ledger read")
+        .entry(key)
+        .expect("entry")
+        .repair_binding()
+}
+
 #[tokio::test]
 async fn failed_repair_resolutions_do_not_leak_into_later_writes() {
     let store = seeded_store().await;
     let account = AccountId("acct".into());
     let key = bifrost_types::ObligationKey(b"owed".to_vec());
     let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let binding = binding_of(&tx, &key).await;
     let resolution = || crate::repair::RepairResolution::Irrelevant {
         key: key.clone(),
         detail: "the object is no longer owed".into(),
-        generation: crate::cursor::WalkGeneration::for_test(1),
+        binding,
     };
 
     store
@@ -1000,7 +1019,7 @@ async fn a_failed_repair_acknowledgement_reapplies_on_retry() {
         vec![crate::repair::RepairResolution::Irrelevant {
             key: key.clone(),
             detail: "the object is no longer owed".into(),
-            generation: crate::cursor::WalkGeneration::for_test(1),
+            binding: binding_of(&tx, &key).await,
         }],
     )
     .await;
@@ -1934,4 +1953,154 @@ async fn a_consumer_completion_over_open_debt_is_withheld() {
     );
     drop(writer);
     task.await.expect("writer drained");
+}
+
+/// A repair result answers only the evidence it was planned against. New
+/// evidence for the key that lands while the pass is out - here carrying the
+/// SAME walk generation, as a prior attachment's receipt or an already issued
+/// walk can under an inflated stamp - leaves the generation unchanged, so only
+/// the entry revision can tell the result is stale. Applied anyway, it would
+/// close an obligation the repair never looked at.
+#[tokio::test]
+async fn a_repair_result_never_closes_evidence_it_was_not_planned_against() {
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let key = bifrost_types::ObligationKey(b"owed".to_vec());
+    let erased: Arc<DynCheckpointStore> = Arc::clone(&store) as Arc<DynCheckpointStore>;
+    let mut ledger = store.inner.get_ledger(&account).await.expect("seeded");
+    let planned = ledger.entry(&key).expect("owed").repair_binding();
+    let generation = ledger.entry(&key).expect("owed").generation;
+
+    let report = bifrost_types::InventoryCoverageReport::degraded(
+        bifrost_types::CoverageDomain::full(email_scope()),
+        vec![unrepresentable("owed")],
+    );
+    ledger
+        .accrue()
+        .ingest_debt_only(&report, crate::cursor::WalkGeneration::for_test(1), 2);
+    assert_eq!(
+        ledger.entry(&key).expect("owed").generation,
+        generation,
+        "the generation cannot show the evidence moved"
+    );
+
+    let irrelevant = |binding| crate::repair::RepairResolution::Irrelevant {
+        key: key.clone(),
+        detail: "absent".into(),
+        binding,
+    };
+    super::repair::apply_repair_resolutions(
+        &account,
+        &erased,
+        &mut ledger,
+        vec![
+            irrelevant(planned),
+            crate::repair::RepairResolution::Deferred {
+                key: key.clone(),
+                binding: planned,
+            },
+        ],
+        false,
+    )
+    .await
+    .expect("applied");
+    assert!(
+        ledger.entry(&key).expect("owed").is_open(),
+        "a stale result must not close the re-raised obligation"
+    );
+    assert_eq!(
+        ledger.lineage_budget(&key).map(|budget| budget.attempts),
+        Some(0),
+        "nor charge it"
+    );
+
+    let current = ledger.entry(&key).expect("owed").repair_binding();
+    super::repair::apply_repair_resolutions(
+        &account,
+        &erased,
+        &mut ledger,
+        vec![irrelevant(current)],
+        false,
+    )
+    .await
+    .expect("applied");
+    assert!(
+        !ledger.entry(&key).expect("owed").is_open(),
+        "a result planned against the current evidence still applies"
+    );
+}
+
+/// A prior attachment's change receipt behind a scope reset's fence still
+/// hands over its debt. The fence refuses the POSITION; the reset carried only
+/// this attachment's claims, so an obligation recorded only in the departed
+/// attachment's receipt would otherwise be lost.
+#[tokio::test]
+async fn a_fenced_prior_attachment_receipt_still_imports_its_debt() {
+    use crate::cursor::LedgerEntry;
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let erased: Arc<DynCheckpointStore> = Arc::clone(&store) as Arc<DynCheckpointStore>;
+    let mut ledger = store.inner.get_ledger(&account).await.expect("seeded");
+
+    let prior = PendingCoverage::new();
+    let checkpoint = Checkpoint::Change(change_cursor(b"before-reset"));
+    let publication = prior.register(
+        checkpoint.clone(),
+        crate::cursor::CoverageClaim::new(
+            bifrost_types::InventoryCoverageReport::degraded(
+                bifrost_types::CoverageDomain::full(email_scope()),
+                vec![unrepresentable("lost")],
+            ),
+            crate::cursor::WalkGeneration::for_test(1),
+        ),
+    );
+    let current = PendingCoverage::new();
+    let _ = current.invalidate_scope(&email_scope());
+    assert!(matches!(
+        current.claim_checkpoint(publication.clone(), &checkpoint),
+        ClaimLookup::Unknown
+    ));
+
+    let outcome = persist_ack_request(
+        &account,
+        &erased,
+        &current,
+        &mut ledger,
+        &AckRequest {
+            scope: email_scope(),
+            checkpoint,
+            publication,
+            complete: None,
+        },
+        &mut HashSet::new(),
+        &mut super::BackfillPermits::default(),
+        &mut HashMap::new(),
+    )
+    .await
+    .expect("answered");
+    assert_eq!(
+        outcome,
+        super::acknowledge::AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable)
+    );
+    let lost = bifrost_types::ObligationKey(b"lost".to_vec());
+    assert!(ledger.entry(&lost).is_some_and(LedgerEntry::is_open));
+    assert!(
+        store
+            .inner
+            .get_ledger(&account)
+            .await
+            .expect("read")
+            .entry(&lost)
+            .is_some_and(LedgerEntry::is_open),
+        "and it is persisted, not only held in writer memory"
+    );
+    assert!(
+        store
+            .inner
+            .get_change_cursor(&account, &email_scope())
+            .await
+            .expect("read")
+            .is_none(),
+        "the position stays withheld"
+    );
 }

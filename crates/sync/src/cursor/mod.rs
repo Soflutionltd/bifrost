@@ -38,8 +38,8 @@ pub use envelope::{
 };
 pub use ledger::{
     BarrierIncident, BarrierPolicy, DebtLedger, DischargeAudit, DischargeEvidence, EntryPolicy,
-    ErrorDigest, LedgerEntry, LineageBudget, OperatorId, ProofStatus, PurgeLane,
-    ReplacementProgress, ReplacementRefusal, UnixSeconds, discharge_fingerprint,
+    EntryRevision, ErrorDigest, LedgerEntry, LineageBudget, OperatorId, ProofStatus, PurgeLane,
+    RepairBinding, ReplacementProgress, ReplacementRefusal, UnixSeconds, discharge_fingerprint,
 };
 pub use ledger_envelope::{
     LEDGER_ENVELOPE_VERSION, MIN_MIGRATABLE_LEDGER, decode_ledger, encode_ledger,

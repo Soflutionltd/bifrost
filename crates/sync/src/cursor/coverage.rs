@@ -213,8 +213,9 @@ impl std::fmt::Display for PublicationNumber {
 /// Receipt-based ack replay is otherwise scoped to a single `PendingCoverage`
 /// instance per attachment, so across a detach and re-attach a late ack of a
 /// PRIOR incarnation's publication replays from its receipt. The ack writer
-/// never writes such a replay's position, of either lane (an unfenced change
-/// receipt still contributes its debt; a backfill receipt imports nothing): the fresh attachment may already have made a later
+/// never writes such a replay's position, of either lane (a change receipt
+/// still contributes its debt, behind a reset fence or not; a backfill receipt
+/// imports nothing): the fresh attachment may already have made a later
 /// position of the scope durable, and nothing orders the two. A change cursor
 /// written back over it rewinds the scope, and a snapshot-diff provider then
 /// never reports the deletion of an object the consumer committed in between;
@@ -2835,7 +2836,10 @@ impl PendingCoverage {
             // Nothing is dropped here: `invalidate_scope` runs twice around the
             // deletes and has already retired these publications and carried
             // their degraded debt into the persisted ledger. This arm only
-            // refuses the acknowledgement.
+            // refuses the acknowledgement. That carry reaches only THIS
+            // attachment's claims; a prior attachment's receipt refused here
+            // has its debt imported by the writer (`receipt_debt`), which
+            // still writes no position from it.
             return ClaimLookup::Unknown;
         }
         match ledger.claims.pending.get(&id) {
@@ -2894,7 +2898,7 @@ impl PendingCoverage {
                     // arrives. The receipt was frozen after folding, so it holds
                     // exactly this prefix's evidence; `Folded` admits it without
                     // overwriting a newer open entry's repair binding.
-                    ClaimLookup::Folded(folded_debt(&id))
+                    ClaimLookup::Folded(receipt_debt(&id))
                 } else if id
                     .1
                     .checkpoint
@@ -3028,11 +3032,12 @@ fn record_reader(
     true
 }
 
-/// The debt a folded publication's receipt holds, one ledger per report, in
-/// either representation: a live token carries its claim, a decoded one its
-/// normalized replay. Proof a replay carries is never read from these:
-/// [`super::DebtLedger::admit_folded_debt`] admits entries only.
-fn folded_debt(id: &AckToken) -> Vec<super::DebtLedger> {
+/// The debt a receipt holds, one ledger per report, in either representation:
+/// a live token carries its claim, a decoded one its normalized replay. Read
+/// for a folded publication's prefix and for a prior attachment's receipt the
+/// lookup refused behind a fence. Proof a replay carries is never read from
+/// these: both callers admit entries only.
+pub(crate) fn receipt_debt(id: &AckToken) -> Vec<super::DebtLedger> {
     match &id.1.replay {
         Some(reports) => reports.clone(),
         None => {

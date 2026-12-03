@@ -208,11 +208,31 @@ pub(super) async fn apply_repair_resolutions(
     let mut candidate = ledger.stage();
 
     for resolution in resolutions {
+        // Every result, whatever it says, answers only the exact entry it was
+        // planned against. Evidence ingested while the pass was out - a walk,
+        // a replayed or imported receipt, a split - stamps a fresh revision,
+        // and a result for the replaced evidence must neither close nor charge
+        // what the key owes now: the next pass plans against that instead. A
+        // closed entry is refused the same way, so a covering proof that landed
+        // first leaves nothing to charge, which cannot uncap anything because a
+        // closed key is never planned again.
+        let (crate::repair::RepairResolution::Recovered { key, binding, .. }
+        | crate::repair::RepairResolution::Irrelevant { key, binding, .. }
+        | crate::repair::RepairResolution::Replaced { key, binding, .. }
+        | crate::repair::RepairResolution::Deferred { key, binding }) = &resolution;
+        if !candidate.binds(key, *binding) {
+            tracing::debug!(
+                target: "bifrost.sync.repair",
+                account = ?account_id,
+                "repair result refused: the obligation moved on since it was read"
+            );
+            continue;
+        }
         match resolution {
             crate::repair::RepairResolution::Recovered {
                 key,
                 attempt,
-                generation,
+                binding,
             } => {
                 if !published_and_acknowledged {
                     // Recovered but never delivered. Costs an attempt and stays
@@ -220,46 +240,34 @@ pub(super) async fn apply_repair_resolutions(
                     candidate.record_attempt(&key, crate::repair::DEFAULT_REPAIR_BUDGET);
                     continue;
                 }
-                if !candidate.discharge_repaired(
+                candidate.discharge_repaired(
                     &key,
-                    generation,
+                    binding.generation(),
                     crate::cursor::DischargeEvidence::RepairedAndPublished { attempt },
-                ) {
-                    tracing::debug!(
-                        target: "bifrost.sync.repair",
-                        account = ?account_id,
-                        "repair result refused: the obligation moved on since it was read"
-                    );
-                }
+                );
             }
             crate::repair::RepairResolution::Irrelevant {
                 key,
                 detail,
-                generation,
+                binding,
             } => {
                 // Nothing was published and nothing needs to be: absence from
                 // an old inventory snapshot is not a deletion to apply against
                 // current consumer state.
                 candidate.discharge_repaired(
                     &key,
-                    generation,
+                    binding.generation(),
                     crate::cursor::DischargeEvidence::ProvedIrrelevant { detail },
                 );
             }
             crate::repair::RepairResolution::Replaced {
                 key,
                 proof,
-                generation,
+                binding,
             } => {
-                apply_replacement(&mut candidate, &key, &proof, generation, now);
+                apply_replacement(&mut candidate, &key, &proof, binding.generation(), now);
             }
-            crate::repair::RepairResolution::Deferred { key } => {
-                // Charges `key`'s lineage only while `key` is still open. A
-                // pass plans against a ledger snapshot, so a covering proof
-                // acknowledged while it is out can discharge the obligation
-                // first; that result then charges nothing, which cannot uncap
-                // anything because a closed key is never planned again. See
-                // `DebtLedger::record_attempt`.
+            crate::repair::RepairResolution::Deferred { key, .. } => {
                 candidate.record_attempt(&key, crate::repair::DEFAULT_REPAIR_BUDGET);
             }
         }

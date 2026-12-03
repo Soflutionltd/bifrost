@@ -63,7 +63,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::cursor::DebtLedger;
+use crate::cursor::{DebtLedger, RepairBinding};
 use crate::delivery::{ChangeDelivery, EventScope, MultiplexerEvent};
 use crate::error::Error;
 use bifrost_types::{
@@ -81,28 +81,37 @@ use futures::stream::StreamExt;
 pub const DEFAULT_REPAIR_BUDGET: u32 = 5;
 
 /// One resolved repair, ready for the writer.
+///
+/// Every variant carries the [`RepairBinding`] of the entry it was planned
+/// against, and the writer applies none of them - discharge, split or attempt
+/// charge - unless the entry still holds that binding
+/// ([`DebtLedger::binds`]).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum RepairResolution {
     /// Recovered and published. Discharge once the consumer acknowledges.
     Recovered {
         key: ObligationKey,
         attempt: RepairAttemptId,
-        generation: crate::cursor::WalkGeneration,
+        binding: RepairBinding,
     },
     /// Proved not owed. Nothing was published, so nothing is awaited.
     Irrelevant {
         key: ObligationKey,
         detail: String,
-        generation: crate::cursor::WalkGeneration,
+        binding: RepairBinding,
     },
     /// Split into children. Atomic parent-to-children swap.
     Replaced {
         key: ObligationKey,
         proof: Box<RegionRepairProof>,
-        generation: crate::cursor::WalkGeneration,
+        binding: RepairBinding,
     },
     /// This attempt did not resolve it. Costs one attempt against the lineage.
-    Deferred { key: ObligationKey },
+    Deferred {
+        key: ObligationKey,
+        binding: RepairBinding,
+    },
 }
 
 /// Drive one repair pass for `account`.
@@ -122,18 +131,24 @@ pub enum RepairResolution {
 /// pass with [`crate::Error::DeliveryLedgerMismatch`] at the first scope with
 /// recovered ids, which applies nothing and charges no attempt for that scope;
 /// scopes the pass handled before it keep what they applied.
+///
+/// The pass plans against the writer's own ledger, read through `writer_tx`,
+/// never against a copy the caller holds: every result binds to the entry
+/// revision it was planned from ([`DebtLedger::binds`]), and a revision exists
+/// only in the writer that stamped it, so a ledger read back from the store
+/// or from another writer would have every result refused.
 pub async fn run_repair_pass(
     account: &dyn Account,
     account_id: &AccountId,
-    ledger: &DebtLedger,
     delivery: Option<&Arc<ChangeDelivery>>,
     writer_tx: &crate::engine::writer::WriterHandle,
     max_requests: usize,
 ) -> Result<usize, Error> {
+    let ledger = writer_tx.get_ledger().await?;
     run_repair_pass_observed(
         account,
         account_id,
-        ledger,
+        &ledger,
         delivery,
         writer_tx,
         max_requests,
@@ -218,7 +233,7 @@ pub(crate) async fn run_repair_pass_observed(
                             RepairResolution::Recovered {
                                 key: planned.request.key.clone(),
                                 attempt,
-                                generation: planned.generation,
+                                binding: planned.binding,
                             },
                         ));
                     }
@@ -230,12 +245,7 @@ pub(crate) async fn run_repair_pass_observed(
                             reason,
                             "rejecting an object recovery that does not match its request"
                         );
-                        resolutions.push((
-                            planned.scope.clone(),
-                            RepairResolution::Deferred {
-                                key: planned.request.key.clone(),
-                            },
-                        ));
+                        resolutions.push((planned.scope.clone(), planned.deferred()));
                     }
                 }
             }
@@ -247,12 +257,7 @@ pub(crate) async fn run_repair_pass_observed(
                         attempt = attempt.0,
                         "region recovery returned for an object request"
                     );
-                    resolutions.push((
-                        planned.scope.clone(),
-                        RepairResolution::Deferred {
-                            key: planned.request.key.clone(),
-                        },
-                    ));
+                    resolutions.push((planned.scope.clone(), planned.deferred()));
                     continue;
                 }
                 for entry in &entries {
@@ -266,7 +271,7 @@ pub(crate) async fn run_repair_pass_observed(
                     RepairResolution::Replaced {
                         key: planned.request.key.clone(),
                         proof: Box::new(proof),
-                        generation: planned.generation,
+                        binding: planned.binding,
                     },
                 ));
             }
@@ -276,7 +281,7 @@ pub(crate) async fn run_repair_pass_observed(
                     RepairResolution::Irrelevant {
                         key: planned.request.key.clone(),
                         detail: evidence.detail().to_owned(),
-                        generation: planned.generation,
+                        binding: planned.binding,
                     },
                 ));
             }
@@ -288,12 +293,7 @@ pub(crate) async fn run_repair_pass_observed(
                     error = %error,
                     "repair attempt deferred"
                 );
-                resolutions.push((
-                    planned.scope.clone(),
-                    RepairResolution::Deferred {
-                        key: planned.request.key.clone(),
-                    },
-                ));
+                resolutions.push((planned.scope.clone(), planned.deferred()));
             }
             InventoryRepairOutcome::Replaced { proof, .. } => {
                 resolutions.push((
@@ -301,17 +301,12 @@ pub(crate) async fn run_repair_pass_observed(
                     RepairResolution::Replaced {
                         key: planned.request.key.clone(),
                         proof: Box::new(proof),
-                        generation: planned.generation,
+                        binding: planned.binding,
                     },
                 ));
             }
             _ => {
-                resolutions.push((
-                    planned.scope.clone(),
-                    RepairResolution::Deferred {
-                        key: planned.request.key.clone(),
-                    },
-                ));
+                resolutions.push((planned.scope.clone(), planned.deferred()));
             }
         }
     }
@@ -320,12 +315,7 @@ pub(crate) async fn run_repair_pass_observed(
     // that an attempt happened and produced nothing, without claiming the
     // account reached any conclusion about it.
     for planned in outstanding.into_values() {
-        resolutions.push((
-            planned.scope.clone(),
-            RepairResolution::Deferred {
-                key: planned.request.key.clone(),
-            },
-        ));
+        resolutions.push((planned.scope.clone(), planned.deferred()));
     }
 
     // A deferred attempt leaves the obligation owed. Reporting it as progress
@@ -381,7 +371,16 @@ pub(crate) async fn run_repair_pass_observed(
 struct PlannedRequest {
     request: InventoryRepairRequest,
     scope: CursorScope,
-    generation: crate::cursor::WalkGeneration,
+    binding: RepairBinding,
+}
+
+impl PlannedRequest {
+    fn deferred(&self) -> RepairResolution {
+        RepairResolution::Deferred {
+            key: self.request.key.clone(),
+            binding: self.binding,
+        }
+    }
 }
 
 // Repair correlation is independent of proof order. A repair can issue many
@@ -409,7 +408,7 @@ fn plan_requests(ledger: &DebtLedger, max_requests: usize) -> Vec<PlannedRequest
                     target,
                 },
                 scope: entry.domain.scope.clone(),
-                generation: entry.generation,
+                binding: entry.repair_binding(),
             })
         })
         .collect()
@@ -529,7 +528,7 @@ mod tests {
                 target,
             },
             scope: scope(),
-            generation: crate::cursor::WalkGeneration::for_test(1),
+            binding: crate::cursor::RepairBinding::for_test(1),
         }
     }
 
@@ -577,10 +576,11 @@ mod tests {
 
     #[test]
     fn a_deferred_resolution_names_its_obligation() {
-        let resolution = RepairResolution::Deferred {
-            key: ObligationKey(b"k".to_vec()),
-        };
-        let RepairResolution::Deferred { key } = resolution else {
+        let resolution = planned(InventoryRepairTarget::Region {
+            replay: b"tok".to_vec(),
+        })
+        .deferred();
+        let RepairResolution::Deferred { key, .. } = resolution else {
             panic!("shape");
         };
         assert_eq!(key.0, b"k".to_vec());
