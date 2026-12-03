@@ -1191,7 +1191,7 @@ pub(super) fn invalid_attachment_handle(op: AccountOperation) -> AccountError {
 /// the hold parameter. A caller-selected Identity can supply mailFrom when
 /// `from` is absent; without either, JMAP defines no default identity to use.
 /// Maps to `Request(Malformed)`.
-pub(super) fn scheduled_requires_envelope() -> AccountError {
+pub(super) fn scheduled_requires_envelope(operation: AccountOperation) -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::Malformed {
             detail: DiagnosticText::user_safe(
                 "Scheduled send requires a from address or selected identity and at least one recipient.",
@@ -1199,7 +1199,7 @@ pub(super) fn scheduled_requires_envelope() -> AccountError {
         }),
     )
     .context(ERROR_CONTEXT)
-    .operation(AccountOperation::Send)
+    .operation(operation)
     .try_build()
     .expect("valid account error classification")
 }

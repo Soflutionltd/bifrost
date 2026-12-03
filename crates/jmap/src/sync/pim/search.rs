@@ -283,14 +283,22 @@ pub(super) async fn search_email_ids(
 ) -> Result<Page<EmailId>, AccountError> {
     let cursor = decode_position(request.page_cursor.as_deref(), owner, op)?;
     let limit = request.limit.unwrap_or(50).max(1);
-    // Read once from the session this account's next request will see. A
-    // refresh between here and the send can only turn into an error, never a
-    // different result set: a withdrawn capability is `unknownCapability`
-    // from the server, a newly advertised one is refused once.
-    let dialect = SearchDialect::of(mail.client().session_state().session());
-    let query_request =
-        build_search_query(request, collapse_threads, cursor.position, limit, dialect)?;
-    let response = mail.call(query_request).await.map_err(to_acct_err(op))?;
+    // Inspect the same session snapshot that will carry the request.
+    let mut envelope = mail.build();
+    let dialect = SearchDialect::of(envelope.session_state().session());
+    let query_request = build_search_query(
+        request,
+        collapse_threads,
+        cursor.position,
+        limit,
+        dialect,
+        op,
+    )?;
+    let query = envelope.call(query_request).map_err(to_acct_err(op))?;
+    let response = envelope
+        .send_single(&query)
+        .await
+        .map_err(to_acct_err(op))?;
 
     // The result set must not have moved between the page that minted the
     // cursor and this one. `Email/query` positions index an order the server
@@ -469,17 +477,16 @@ pub(super) fn build_search_query(
     position: u64,
     limit: u32,
     dialect: SearchDialect,
+    op: AccountOperation,
 ) -> Result<crate::email::EmailQuery, AccountError> {
     let mut query_request = crate::email::EmailQuery::new()
         .collapse_threads(collapse_threads)
         .sort([query::Comparator::new(crate::email::query::Comparator::ReceivedAt).descending()])
-        .position(
-            query::QueryPosition::try_from(position)
-                .map_err(|_| invalid_search_cursor(AccountOperation::Search))?,
-        )
+        .position(query::QueryPosition::try_from(position).map_err(|_| invalid_search_cursor(op))?)
         .limit(usize::try_from(limit).unwrap_or(usize::MAX))
         .calculate_total(true);
-    if let Some(filter) = build_search_filter(request.filter, request.provider_query, dialect)? {
+    if let Some(filter) = build_search_filter(request.filter, request.provider_query, dialect, op)?
+    {
         query_request = query_request.filter(filter);
     }
     Ok(query_request)
@@ -508,12 +515,14 @@ pub(super) struct SearchDialect {
     /// The session advertises the Cyrus mail extension, whose
     /// `attachmentName` condition answers `AttachmentFilter::Name`.
     pub(super) attachment_name: bool,
+    pub(super) sent_range: bool,
 }
 
 impl SearchDialect {
     pub(super) fn of(session: &crate::core::session::Session) -> Self {
         Self {
             attachment_name: session.has_capability(crate::email::query::CYRUS_MAIL_CAPABILITY),
+            sent_range: session.has_capability(crate::email::query::STALWART_CAPABILITY),
         }
     }
 }
@@ -522,10 +531,11 @@ fn build_search_filter(
     filter: Option<SearchFilter>,
     provider_query: Option<String>,
     dialect: SearchDialect,
+    op: AccountOperation,
 ) -> Result<Option<query::Filter<crate::email::query::Filter>>, AccountError> {
     let mut filters = Vec::new();
     if let Some(filter) = filter {
-        filters.push(search_filter_to_jmap(filter, dialect)?);
+        filters.push(search_filter_to_jmap(filter, dialect, op)?);
     }
     if let Some(provider_query) = provider_query
         && !provider_query.is_empty()
@@ -542,6 +552,7 @@ fn build_search_filter(
 fn search_filter_to_jmap(
     filter: SearchFilter,
     dialect: SearchDialect,
+    op: AccountOperation,
 ) -> Result<query::Filter<crate::email::query::Filter>, AccountError> {
     Ok(match filter {
         SearchFilter::From(value) => crate::email::query::Filter::from(value).into(),
@@ -559,7 +570,7 @@ fn search_filter_to_jmap(
         // such before any capability question.
         SearchFilter::Attachment(AttachmentFilter::Name(name)) if name.trim().is_empty() => {
             return Err(crate::sync::error::search_malformed(
-                AccountOperation::Search,
+                op,
                 "attachment name search needs a name",
             ));
         }
@@ -586,7 +597,7 @@ fn search_filter_to_jmap(
         // its own paging contract and is not built.
         SearchFilter::Attachment(_) => {
             return Err(crate::sync::error::unsupported_error(
-                AccountOperation::Search,
+                op,
                 None,
                 bifrost_types::UnsupportedReason::RequestShape,
                 "this JMAP server has no attachment-name search extension, and JMAP has no \
@@ -598,7 +609,7 @@ fn search_filter_to_jmap(
         SearchFilter::ProviderQuery(value) => {
             if value.trim().is_empty() {
                 return Err(crate::sync::error::search_malformed(
-                    AccountOperation::Search,
+                    op,
                     "provider query leaf is empty",
                 ));
             }
@@ -615,28 +626,32 @@ fn search_filter_to_jmap(
         ))
         .into(),
         SearchFilter::Labeled(LabelId(label)) => crate::email::query::Filter::has_keyword(
-            crate::email::keyword::Keyword::parse(label)
-                .map_err(to_acct_err(AccountOperation::Search))?,
+            crate::email::keyword::Keyword::parse(label).map_err(to_acct_err(op))?,
         )
         .into(),
         SearchFilter::DateRange { after, before } => {
+            // RFC 8621 before/after filter receivedAt. An Outlook user
+            // searching by send date expects delayed deliveries and imports
+            // to match their original send time.
+            if (after.is_some() || before.is_some()) && !dialect.sent_range {
+                return Err(crate::sync::error::unsupported_error(
+                    op,
+                    None,
+                    bifrost_types::UnsupportedReason::RequestShape,
+                    "this JMAP server does not advertise sent-date search",
+                ));
+            }
             let mut filters: Vec<query::Filter<crate::email::query::Filter>> = Vec::new();
             if let Some(after) = after {
                 filters.push(
-                    crate::email::query::Filter::sent_after(checked_timestamp(
-                        after,
-                        AccountOperation::Search,
-                    )?)
-                    .into(),
+                    crate::email::query::Filter::sent_after(sent_date_bound(after, true, op)?)
+                        .into(),
                 );
             }
             if let Some(before) = before {
                 filters.push(
-                    crate::email::query::Filter::sent_before(checked_timestamp(
-                        before,
-                        AccountOperation::Search,
-                    )?)
-                    .into(),
+                    crate::email::query::Filter::sent_before(sent_date_bound(before, false, op)?)
+                        .into(),
                 );
             }
             query::Filter::and(filters)
@@ -644,25 +659,43 @@ fn search_filter_to_jmap(
         SearchFilter::And(filters) => query::Filter::and(
             filters
                 .into_iter()
-                .map(|filter| search_filter_to_jmap(filter, dialect))
+                .map(|filter| search_filter_to_jmap(filter, dialect, op))
                 .collect::<Result<Vec<_>, _>>()?,
         ),
         SearchFilter::Or(filters) => query::Filter::or(
             filters
                 .into_iter()
-                .map(|filter| search_filter_to_jmap(filter, dialect))
+                .map(|filter| search_filter_to_jmap(filter, dialect, op))
                 .collect::<Result<Vec<_>, _>>()?,
         ),
-        SearchFilter::Not(filter) => query::Filter::not([search_filter_to_jmap(*filter, dialect)?]),
+        SearchFilter::Not(filter) => {
+            query::Filter::not([search_filter_to_jmap(*filter, dialect, op)?])
+        }
         _ => {
             return Err(crate::sync::error::unsupported_error(
-                AccountOperation::Search,
+                op,
                 None,
                 bifrost_types::UnsupportedReason::RequestShape,
                 "JMAP does not support this SearchFilter variant",
             ));
         }
     })
+}
+
+// Stalwart compares whole-second sent times using strict bounds. Use the
+// second preceding the inclusive lower edge and round the exclusive upper
+// edge up to the next integral second when it has a fractional part.
+fn sent_date_bound(
+    time: std::time::SystemTime,
+    lower: bool,
+    op: AccountOperation,
+) -> Result<jiff::Timestamp, AccountError> {
+    const NANOS_PER_SECOND: i128 = 1_000_000_000;
+    let nanos = checked_timestamp(time, op)?.as_nanosecond();
+    let second = (nanos - 1).div_euclid(NANOS_PER_SECOND);
+    let second = if lower { second } else { second + 1 };
+    jiff::Timestamp::from_nanosecond(second * NANOS_PER_SECOND)
+        .map_err(|error| crate::sync::error::invalid_timestamp(op, error.to_string()))
 }
 
 /// Page cursors belong to the caller, never the engine's durable sync state.

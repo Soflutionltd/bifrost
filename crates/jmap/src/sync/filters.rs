@@ -263,7 +263,12 @@ pub(crate) fn update(
         // automatic retry would silently authorize those edits against a newer
         // ruleset. The caller can refresh and explicitly retry the whole patch.
         // Do not retry only the deactivation leg and split this atomic set.
-        let deactivate = if patch.is_active == Some(false) {
+        // An activation-only set silently ignores a missing id. An Outlook
+        // user enabling a vanished rule expects it to be reported as missing.
+        // The observed state guards the activation against concurrent deletion.
+        let activate_only =
+            patch.is_active == Some(true) && patch.name.is_none() && patch.body.is_none();
+        let deactivate = if patch.is_active == Some(false) || activate_only {
             let response = account
                 .call(
                     SieveScriptGet::new()
@@ -281,12 +286,13 @@ pub(crate) fn update(
                     .into_result(id.as_str(), response.answer_context)
                     .map_err(|error| super::error::into_account_error(error, context))?,
             };
-            if target.is_active() {
-                set = set.if_in_state(response.state());
-                true
-            } else {
-                false
+            if activate_only && target.reported_active() == Some(true) {
+                return Ok(bifrost_types::Updated::new());
             }
+            if activate_only || target.is_active() {
+                set = set.if_in_state(response.state());
+            }
+            patch.is_active == Some(false) && target.is_active()
         } else {
             false
         };
@@ -345,6 +351,18 @@ pub(crate) fn update(
                         "activation-only SieveScript/set returned notUpdated: {}",
                         unexpected.join(", ")
                     ),
+                ));
+            }
+        }
+        if activate_only {
+            let updated = response
+                .updated(&id)
+                .map_err(super::error::answer_error(AccountOperation::FilterUpdate))?;
+            if updated.and_then(|script| script.reported_active()) != Some(true) {
+                return Err(super::error::contract_violation(
+                    AccountOperation::FilterUpdate,
+                    None,
+                    "SieveScript/set did not confirm activating the target script",
                 ));
             }
         }
@@ -689,6 +707,77 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn activation_only_reports_a_missing_script_before_sending_a_set() {
+        let meter = std::sync::Arc::new(DownloadMeter::default());
+        let requests = Recorder::default();
+        let read = serde_json::json!({
+            "sessionState": "session-1",
+            "methodResponses": [["SieveScript/get", {
+                "accountId": "primary", "state": "s1", "list": [], "notFound": ["B"]
+            }, "s0"]]
+        })
+        .to_string();
+        let account = sieve_account_with_session([read], &meter, sieve_session(), &requests);
+        let error = update(
+            Some(account),
+            ServerFilterId("B".into()),
+            ServerFilterPatch::Script(bifrost_types::FilterScriptPatch {
+                name: None,
+                body: None,
+                is_active: Some(true),
+            }),
+        )
+        .await
+        .expect_err("the script has vanished");
+        assert!(matches!(error.kind(), AccountErrorKind::NotFound(_)));
+        let requests = requests.lock().expect("requests");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["methodCalls"][0][0], "SieveScript/get");
+    }
+
+    #[tokio::test]
+    async fn activation_only_requires_confirmation_for_the_observed_script() {
+        for confirmed in [true, false] {
+            let meter = std::sync::Arc::new(DownloadMeter::default());
+            let requests = Recorder::default();
+            let read = serde_json::json!({
+                "sessionState": "session-1",
+                "methodResponses": [["SieveScript/get", {
+                    "accountId": "primary", "state": "s1",
+                    "list": [{"id": "B", "isActive": false}], "notFound": []
+                }, "s0"]]
+            })
+            .to_string();
+            let write = serde_json::json!({
+                "sessionState": "session-1",
+                "methodResponses": [["SieveScript/set", {
+                    "accountId": "primary", "oldState": "s1", "newState": "s2",
+                    "updated": {"B": {"isActive": confirmed}}
+                }, "s0"]]
+            })
+            .to_string();
+            let account =
+                sieve_account_with_session([read, write], &meter, sieve_session(), &requests);
+            let result = update(
+                Some(account),
+                ServerFilterId("B".into()),
+                ServerFilterPatch::Script(bifrost_types::FilterScriptPatch {
+                    name: None,
+                    body: None,
+                    is_active: Some(true),
+                }),
+            )
+            .await;
+            assert_eq!(result.is_ok(), confirmed, "{result:?}");
+            let requests = requests.lock().expect("requests");
+            assert_eq!(requests.len(), 2);
+            let args = &requests[1]["methodCalls"][0][1];
+            assert_eq!(args["ifInState"], "s1");
+            assert_eq!(args["onSuccessActivateScript"], "B");
         }
     }
 

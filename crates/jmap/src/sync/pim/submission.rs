@@ -1,6 +1,6 @@
 //! Immediate and scheduled submission workflows and commit evidence.
 
-use super::body::{address_to_jmap, build_email_create_from_send};
+use super::body::{address_from_jmap, address_to_jmap, build_email_create_from_send};
 use super::containers::{missing_role_mailbox, role_mailboxes};
 use super::mail_mutation::destroy_emails;
 use super::settings::{foreign_sending_identity, primary_sending_identity};
@@ -465,7 +465,7 @@ pub(crate) fn send_message(
                     address: selected.email,
                 });
             } else {
-                return Err(scheduled_requires_envelope());
+                return Err(scheduled_requires_envelope(AccountOperation::Send));
             }
         }
         let envelope_from = request.from.clone();
@@ -473,7 +473,7 @@ pub(crate) fn send_message(
             // JMAP has no default Identity: only an explicit identity id can
             // supply From when the caller omits it. Do not choose an
             // arbitrary Identity/get row, whose order is server-defined.
-            return Err(scheduled_requires_envelope());
+            return Err(scheduled_requires_envelope(AccountOperation::Send));
         }
         // One batched Mailbox/get for both roles: `fetch_mailboxes` is an
         // uncached full listing, so resolving Drafts and Sent separately
@@ -872,18 +872,109 @@ async fn discard_created_send_email(mail: &MailAccount, email_id: &EmailId) -> C
 }
 
 pub(crate) fn draft_send(
-    mail: SubmissionAccount,
+    submission: SubmissionAccount,
     draft: bifrost_types::DraftHandle,
     save_to_sent: Option<bool>,
+    scheduled: Option<SystemTime>,
+    max_delayed_send: usize,
 ) -> AccountFuture<Result<bifrost_types::SendReceipt, AccountError>> {
-    let email_states = mail.email_states.clone();
+    let email_states = submission.email_states.clone();
 
     Box::pin(async move {
-        let mail = mail
+        let mail = submission
             .view::<crate::core::capability::Mail>()
             .map_err(to_acct_err(AccountOperation::DraftSend))?;
 
-        let draft_id = EmailId::new(draft.0.clone());
+        let draft_id = EmailId::new(draft.0);
+        let mut submission_set = EmailSubmissionSet::new();
+        let submit = submission_set
+            .create_with_id(SUBMISSION_CREATE_ID)
+            .email_id(draft_id.clone());
+        if let Some(at) = scheduled {
+            let op = AccountOperation::DraftSend;
+            if max_delayed_send == 0 {
+                return Err(crate::sync::error::unsupported_error(
+                    op,
+                    None,
+                    bifrost_types::UnsupportedReason::ScheduledSendUnavailable,
+                    "JMAP relay advertises no scheduled-send window",
+                ));
+            }
+            let window = std::time::Duration::from_secs(max_delayed_send as u64);
+            bifrost_types::validate_scheduled(at, Some(window)).map_err(|error| {
+                error
+                    .into_builder()
+                    .operation(op)
+                    .protocol(bifrost_types::Protocol::Jmap)
+                    .try_build()
+                    .expect("valid scheduled draft refusal")
+            })?;
+            let hold_until = checked_timestamp(at, op)?.to_string();
+            let response = mail
+                .call(EmailGet::new().ids([draft_id.clone()]).properties([
+                    EmailProperty::Id,
+                    EmailProperty::From,
+                    EmailProperty::To,
+                    EmailProperty::Cc,
+                    EmailProperty::Bcc,
+                ]))
+                .await
+                .map_err(to_acct_err(op))?;
+            let not_found = response.not_found().contains(&draft_id);
+            let answer_context = response.answer_context;
+            let draft = crate::sync::single_get::require_one(
+                response.into_list(),
+                |email| email.id() == Some(&draft_id),
+                not_found,
+                answer_context,
+                draft_id.as_str(),
+                op,
+                ErrorScope::Message {
+                    id: ObjectId(draft_id.as_str().to_owned()),
+                },
+            )?;
+            // Keep the saved draft's sender and recipients on a resume.
+            // An Outlook user scheduling an existing draft expects it held
+            // with the same addressing, or refused before it can be sent.
+            let from = draft
+                .from()
+                .and_then(|addresses| match addresses {
+                    [address] => Some(address_from_jmap(address)),
+                    _ => None,
+                })
+                .filter(|address| !address.address.trim().is_empty())
+                .ok_or_else(|| scheduled_requires_envelope(op))?;
+            let recipients = [draft.to(), draft.cc(), draft.bcc()]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(address_from_jmap)
+                .collect::<Vec<_>>();
+            if recipients.is_empty()
+                || recipients
+                    .iter()
+                    .any(|address| address.address.trim().is_empty())
+            {
+                return Err(scheduled_requires_envelope(op));
+            }
+            let identities = submission
+                .call(crate::identity::IdentityGet::new().properties([
+                    crate::identity::Property::Id,
+                    crate::identity::Property::Email,
+                ]))
+                .await
+                .map_err(to_acct_err(op))?;
+            let identity = draft_sending_identity(identities.into_list(), &from.address)?;
+            submit.identity_id(identity);
+            let mut seen = std::collections::HashSet::new();
+            submit.envelope(
+                SubmissionAddress::new(from.address).with_parameter("holduntil", Some(hold_until)),
+                recipients
+                    .iter()
+                    .filter(|&address| seen.insert(address.address.as_str()))
+                    .map(submission_address_from_compose),
+            );
+        }
         // A per-call `save_to_sent = Some(false)` is a JMAP provider limit on
         // this door, as it is for Gmail and Graph on every send: the draft is
         // still filed to Sent and the receipt reports what happened to it.
@@ -907,10 +998,6 @@ pub(crate) fn draft_send(
             .remove(&FolderRole::Sent)
             .ok_or_else(|| missing_role_mailbox(AccountOperation::DraftSend))?;
         let draft_mailbox = roles.remove(&FolderRole::Drafts);
-        let mut submission_set = EmailSubmissionSet::new();
-        submission_set
-            .create_with_id(SUBMISSION_CREATE_ID)
-            .email_id(draft_id.clone());
         submission_set
             .on_success_update_email(SUBMISSION_CREATE_ID)
             .submitted_to_sent(&sent_mailbox, draft_mailbox.as_ref());
@@ -926,7 +1013,7 @@ pub(crate) fn draft_send(
         // A proven refusal is the plain leaf (a lone `NotApplied` primary);
         // anything else is an uncertain submission of the caller's draft,
         // which `draft_send` never compensates.
-        response
+        let submission = response
             .get(&submission_handle)
             .and_then(|mut result| result.created(SUBMISSION_CREATE_ID))
             .map_err(|error| {
@@ -954,7 +1041,24 @@ pub(crate) fn draft_send(
                 .await;
         }
         let email = ObjectId(draft_id.into_string());
-        let id = submitted_email_ref(Some(&implicit), OnSuccess::File, &email);
+        let id = if scheduled.is_some() {
+            let id = require_created_submission_id(&submission, AccountOperation::DraftSend)
+                .map_err(|error| {
+                    let mut record =
+                        PartialCommitBuilder::new(PrimaryLeg::effectless(StepTargets::unknown()));
+                    record.committed(
+                        StepEffect::Submitted,
+                        submission_targets(None),
+                        StepReplay::Blocking,
+                    );
+                    finish_partial(error, record)
+                })?;
+            bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(
+                id.into_string(),
+            ))
+        } else {
+            submitted_email_ref(Some(&implicit), OnSuccess::File, &email)
+        };
         let sent_copy = implicit_sent_copy(implicit, OnSuccess::File, email);
         // deliveryStatus is asynchronous delivery evidence, not the SMTP
         // acceptance transcript for this submission. Even delivered=no can
@@ -963,6 +1067,36 @@ pub(crate) fn draft_send(
         // recipients_not_accepted empty rather than reinterpret delivery as
         // submission refusal. This applies to scheduled submissions too.
         Ok(bifrost_types::SendReceipt::new(id, sent_copy))
+    })
+}
+
+// The draft records its From address. Resolve an exact identity, or a
+// permitted wildcard for its domain, without switching to another sender.
+fn draft_sending_identity(
+    identities: Vec<crate::identity::Identity>,
+    from: &str,
+) -> Result<JmapIdentityId, AccountError> {
+    let mailbox = from.rsplit_once('@');
+    let matched = identities
+        .into_iter()
+        .filter_map(|mut identity| {
+            let id = identity.take_id();
+            let (from_local, from_domain) = mailbox?;
+            let (local, domain) = identity.email()?.rsplit_once('@')?;
+            let wildcard = local == "*" && from_local != "*";
+            (!id.as_str().is_empty()
+                && domain.eq_ignore_ascii_case(from_domain)
+                && (wildcard || local == from_local))
+                .then_some((wildcard, id))
+        })
+        .min_by(|(a, a_id), (b, b_id)| a.cmp(b).then_with(|| a_id.as_str().cmp(b_id.as_str())));
+    matched.map(|(_, id)| id).ok_or_else(|| {
+        crate::sync::error::unsupported_error(
+            AccountOperation::DraftSend,
+            None,
+            bifrost_types::UnsupportedReason::IdentitySelection,
+            "the draft From address has no sending identity on this account",
+        )
     })
 }
 

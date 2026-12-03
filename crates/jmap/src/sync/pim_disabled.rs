@@ -173,7 +173,6 @@ pub(super) mod calendar_ops {
 
     pub(crate) fn rsvp(
         _calendars: CalendarRoute,
-        _self_emails: Vec<String>,
         _event: EventId,
         _status: RsvpStatus,
     ) -> AccountFuture<Result<(), AccountError>> {
@@ -182,7 +181,6 @@ pub(super) mod calendar_ops {
 
     pub(crate) fn rsvp_if_version(
         _calendars: CalendarRoute,
-        _self_emails: Vec<String>,
         _event: EventId,
         _status: RsvpStatus,
         _expected_version: Option<ServerVersion>,

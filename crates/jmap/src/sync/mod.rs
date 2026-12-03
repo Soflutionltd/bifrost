@@ -39,7 +39,6 @@ use pim_disabled::contacts;
 mod pim_route;
 mod push;
 mod registry;
-#[cfg(any(feature = "contacts", feature = "calendars"))]
 mod single_get;
 mod state;
 mod state_cache;

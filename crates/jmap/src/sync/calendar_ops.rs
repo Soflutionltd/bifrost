@@ -324,20 +324,16 @@ fn event_answer_error(
 
 pub(crate) fn rsvp(
     calendars: CalendarRoute,
-    self_emails: Vec<String>,
     event: EventId,
     status: RsvpStatus,
 ) -> AccountFuture<Result<(), AccountError>> {
-    rsvp_if_version(calendars, self_emails, event, status, None)
+    rsvp_if_version(calendars, event, status, None)
 }
 
 /// Answer an invitation.
 ///
-/// On the user's own calendar the participant answered for is the
-/// signed-in user (`self_emails`). On a colleague's calendar it is the
-/// calendar owner, as an Outlook delegate answers on a manager's calendar:
-/// the participant whose `calendarAddress` is one of the shared account's
-/// `ParticipantIdentity` addresses (see [`RsvpAs`]).
+/// Match the calendar account's ParticipantIdentity scheduling addresses
+/// on both personal and shared calendars.
 ///
 /// The participant is chosen from a read, so the write is guarded by the
 /// state that read observed: a concurrent edit that changed which
@@ -345,14 +341,12 @@ pub(crate) fn rsvp(
 /// wrong person. A caller version is the guard instead when given, and one
 /// that differs from the read's state is refused before the write. The
 /// answer is sent to the organizer (`sendSchedulingMessages`) only for a
-/// participant identified by address (never the sole-attendee guess, who may
-/// be someone else), on an invitation the user's server did not originate
+/// matched participant on an invitation the user's server did not originate
 /// (`isOrigin` false), and for a real answer: on the organizer's own copy a
 /// status change would send a meeting update to the attendees instead, and
 /// draft-26 s5.9.2 sends no REPLY for a change back to `needs-action`.
 pub(crate) fn rsvp_if_version(
     calendars: CalendarRoute,
-    self_emails: Vec<String>,
     event: EventId,
     status: RsvpStatus,
     expected_version: Option<bifrost_types::ServerVersion>,
@@ -366,11 +360,6 @@ pub(crate) fn rsvp_if_version(
         )?
         .map(str::to_owned);
         let id = CalendarEventId::new(event.0);
-        let delegate_addresses = if calendars.is_shared() {
-            Some(participant_identity_addresses(&calendars, operation).await?)
-        } else {
-            None
-        };
         let (current, version) = get_raw_event(&calendars, id.clone(), operation).await?;
         let read_state = version.expected_jmap_state(calendars.id().as_str(), operation)?;
         if read_state.is_empty() {
@@ -389,14 +378,10 @@ pub(crate) fn rsvp_if_version(
                     .into(),
             ));
         }
-        let answer_as = match &delegate_addresses {
-            Some(addresses) => RsvpAs::Delegate(addresses),
-            None => RsvpAs::SignedIn(&self_emails),
-        };
-        let (patch, identified) =
-            jmap_rsvp_patch_from_participants(current.participants(), answer_as, status)
-                .map_err(|message| unsupported(operation, message))?;
-        let reply = identified && !current.is_origin() && status != RsvpStatus::NeedsAction;
+        let addresses = participant_identity_addresses(&calendars, operation).await?;
+        let patch = jmap_rsvp_patch_from_participants(current.participants(), &addresses, status)
+            .map_err(|message| unsupported(operation, message))?;
+        let reply = !current.is_origin() && status != RsvpStatus::NeedsAction;
         let mut set = CalendarEventSet::new()
             .if_in_state(read_state.to_owned())
             .send_scheduling_messages(reply);
@@ -409,7 +394,7 @@ pub(crate) fn rsvp_if_version(
     })
 }
 
-/// The scheduling addresses a shared calendar account answers as: its
+/// The scheduling addresses a calendar account answers as: its
 /// `ParticipantIdentity` objects (draft-26 s3).
 async fn participant_identity_addresses(
     calendars: &CalendarRoute,

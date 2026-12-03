@@ -489,32 +489,14 @@ pub(super) fn merge_owner_participants(
     participants
 }
 
-/// Who an RSVP answers as.
-pub(super) enum RsvpAs<'a> {
-    /// The user's own calendar: the participant matching the signed-in
-    /// user's addresses.
-    SignedIn(&'a [String]),
-    /// A colleague's calendar: the participant whose `calendarAddress` is one
-    /// of that account's `ParticipantIdentity` addresses. An Outlook delegate
-    /// answering on a manager's calendar answers for the manager, and
-    /// draft-26 scopes `mayRSVP` to exactly those identities.
-    Delegate(&'a [String]),
-}
-
-/// The participation patch, and whether the participant it answers for was
-/// identified (an address match) rather than guessed (the sole-attendee
-/// fallback on the user's own calendar). Only an identified participant's
-/// answer is ever sent to the organizer: a guess may be someone else, and
-/// replying in their name is worse than a silent local status.
+/// Build a status patch for exactly one scheduling identity. An Outlook
+/// user answering an invitation must never change a different attendee's status.
 pub(super) fn jmap_rsvp_patch_from_participants(
     participants: Option<&Map<String, Value>>,
-    answer_as: RsvpAs<'_>,
+    addresses: &[String],
     status: RsvpStatus,
-) -> Result<(CalendarEventPatch, bool), &'static str> {
-    let (participant_id, identified) = match answer_as {
-        RsvpAs::SignedIn(self_emails) => rsvp_participant_id(participants, self_emails)?,
-        RsvpAs::Delegate(addresses) => (delegate_participant_id(participants, addresses)?, true),
-    };
+) -> Result<CalendarEventPatch, &'static str> {
+    let participant_id = rsvp_participant_id(participants, addresses)?;
     let mut patch = CalendarEventPatch::default();
     patch.set_property(
         format!(
@@ -523,71 +505,15 @@ pub(super) fn jmap_rsvp_patch_from_participants(
         ),
         json!(rsvp_value(status)),
     );
-    Ok((patch, identified))
+    Ok(patch)
 }
 
-/// The participant the signed-in user answers as, and whether it was
-/// identified by one of `self_emails` (`true`) or is the sole-attendee guess
-/// (`false`).
-pub(super) fn rsvp_participant_id<'a>(
-    participants: Option<&'a Map<String, Value>>,
-    self_emails: &[String],
-) -> Result<(&'a str, bool), &'static str> {
-    let Some(participants) = participants else {
-        return Err("JMAP event has no participants to RSVP");
-    };
-    let candidates = participants
-        .iter()
-        .filter_map(|(id, value)| {
-            let object = value.as_object()?;
-            let has_email = object.get("email").and_then(Value::as_str).is_some();
-            let is_owner = object
-                .get("roles")
-                .and_then(Value::as_object)
-                .is_some_and(|roles| role_enabled(roles, "owner"));
-            (has_email && !is_owner).then_some((id.as_str(), object))
-        })
-        .collect::<Vec<_>>();
-    if !self_emails.is_empty() {
-        let matches = candidates
-            .iter()
-            .filter_map(|(id, object)| {
-                let email = object.get("email")?.as_str()?;
-                self_emails
-                    .iter()
-                    .any(|self_email| email.eq_ignore_ascii_case(self_email))
-                    .then_some(*id)
-            })
-            .collect::<Vec<_>>();
-        match matches.as_slice() {
-            [id] => return Ok((id, true)),
-            [] => {}
-            _ => {
-                return Err("JMAP event has multiple participants matching the authenticated user");
-            }
-        }
-    }
-    match candidates.as_slice() {
-        [(id, _)] => Ok((id, false)),
-        [] => Err("JMAP event has no attendee participant to RSVP"),
-        _ => Err(
-            "JMAP event has multiple attendee participants; authenticated attendee lookup is unavailable",
-        ),
-    }
-}
-
-/// The one participant a delegate answers for. Matched on `calendarAddress`
-/// alone, as draft-26 s4.2 ties a participant to an identity: a participant
-/// whose `email` names the owner's mailbox but whose scheduling address is
-/// another endpoint is not the owner. No candidate, several, or no identity
-/// at all is a refusal, never a guess: there is no sole-attendee fallback
-/// here, because the one attendee on a colleague's event may be anyone.
-fn delegate_participant_id<'a>(
+fn rsvp_participant_id<'a>(
     participants: Option<&'a Map<String, Value>>,
     addresses: &[String],
 ) -> Result<&'a str, &'static str> {
     if addresses.is_empty() {
-        return Err("shared JMAP calendar account lists no participant identity to answer as");
+        return Err("JMAP calendar account lists no participant identity to answer as");
     }
     let Some(participants) = participants else {
         return Err("JMAP event has no participants to RSVP");
@@ -604,8 +530,8 @@ fn delegate_participant_id<'a>(
         .collect::<Vec<_>>();
     match matches.as_slice() {
         [id] => Ok(id),
-        [] => Err("no participant of this JMAP event is an identity of the shared calendar owner"),
-        _ => Err("several participants of this JMAP event match the shared calendar owner"),
+        [] => Err("no participant of this JMAP event is an identity of the calendar account"),
+        _ => Err("several participants of this JMAP event match the calendar account"),
     }
 }
 

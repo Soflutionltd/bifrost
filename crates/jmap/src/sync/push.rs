@@ -13,7 +13,7 @@ use bifrost_types::{
     InvalidationHint, ObjectType, PushCapability, PushSource, SubscriptionHandle,
 };
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::Client;
@@ -21,10 +21,36 @@ use crate::{DataType, PushBlock, PushObject};
 
 pub(crate) type DataTypeSet = HashSet<DataType>;
 
+pub(crate) struct PushSubscriptions {
+    scopes: Mutex<HashMap<SubscriptionHandle, HashSet<CursorScope>>>,
+    withdrawn: watch::Sender<HashSet<CursorScope>>,
+}
+
+impl PushSubscriptions {
+    pub(crate) fn new() -> Self {
+        Self {
+            scopes: Mutex::new(HashMap::new()),
+            withdrawn: watch::Sender::new(HashSet::new()),
+        }
+    }
+
+    // Keep consumer intent so restoring a cursor brings back its coverage.
+    // A synchronous eligibility change wakes the push lane to update the wire.
+    pub(crate) fn set_withdrawn(&self, scope: &CursorScope, withdraw: bool) {
+        self.withdrawn.send_if_modified(|scopes| {
+            if withdraw {
+                scopes.insert(scope.clone())
+            } else {
+                scopes.remove(scope)
+            }
+        });
+    }
+}
+
 /// State handles held while a subscription transaction applies and commits a
 /// new union. The values retain their independent locks and lifetimes.
 pub(crate) struct SubscribeState {
-    pub(crate) subscriptions: Arc<Mutex<HashMap<SubscriptionHandle, DataTypeSet>>>,
+    pub(crate) subscriptions: Arc<PushSubscriptions>,
     pub(crate) enabled: Arc<Mutex<DataTypeSet>>,
     pub(crate) push_state: Arc<Mutex<Option<PushState>>>,
     pub(crate) closed: Arc<AtomicBool>,
@@ -247,12 +273,13 @@ pub(crate) fn subscribe<T: PushTransport>(
             .iter()
             .map(|scope| data_type_for_scope(scope).is_some())
             .collect::<Vec<_>>();
-        let data_types = scopes
-            .iter()
-            .filter_map(data_type_for_scope)
-            .collect::<DataTypeSet>();
+        let accepted_scopes = scopes
+            .into_iter()
+            .zip(accepted.iter())
+            .filter_map(|(scope, &accepted)| accepted.then_some(scope))
+            .collect::<HashSet<_>>();
 
-        if data_types.is_empty() {
+        if accepted_scopes.is_empty() {
             return Err(super::error::no_mappable_push_scopes());
         }
 
@@ -260,7 +287,7 @@ pub(crate) fn subscribe<T: PushTransport>(
         // takes more than one, and every commit happens after the frame send
         // succeeds. Holding all three across the send is what makes a
         // cancelled subscribe future commit nothing at all.
-        let mut subscriptions_guard = state.subscriptions.lock().await;
+        let mut subscriptions_guard = state.subscriptions.scopes.lock().await;
         let mut enabled_guard = state.enabled.lock().await;
         let mut push_state_guard = state.push_state.lock().await;
         if state.closed.load(Ordering::Acquire) {
@@ -269,8 +296,8 @@ pub(crate) fn subscribe<T: PushTransport>(
             ));
         }
         let mut prospective = subscriptions_guard.clone();
-        prospective.insert(handle.clone(), data_types.clone());
-        let union = union_data_types(&prospective);
+        prospective.insert(handle.clone(), accepted_scopes.clone());
+        let union = union_data_types(&prospective, &state.subscriptions.withdrawn.borrow());
         match client
             .set_push_data_types(&union, push_state_guard.clone())
             .await
@@ -305,7 +332,7 @@ pub(crate) fn subscribe<T: PushTransport>(
             Err(crate::Error::WebSocketNotConnected | crate::Error::WebSocketSend(_)) => {}
             Err(err) => return Err(push_set_error(err)),
         }
-        subscriptions_guard.insert(handle.clone(), data_types);
+        subscriptions_guard.insert(handle.clone(), accepted_scopes);
         commit_push_set(&mut enabled_guard, &mut push_state_guard, union);
         Ok((handle, accepted))
     })
@@ -317,11 +344,11 @@ pub(crate) fn subscribe<T: PushTransport>(
 /// disabled; one waiting behind close observes `closed` and cannot re-enable.
 pub(crate) async fn disable_for_close<T: PushTransport>(
     client: T,
-    subscriptions: Arc<Mutex<HashMap<SubscriptionHandle, DataTypeSet>>>,
+    subscriptions: Arc<PushSubscriptions>,
     enabled: Arc<Mutex<DataTypeSet>>,
     push_state: Arc<Mutex<Option<PushState>>>,
 ) -> crate::Result<()> {
-    let mut subscriptions_guard = subscriptions.lock().await;
+    let mut subscriptions_guard = subscriptions.scopes.lock().await;
     let mut enabled_guard = enabled.lock().await;
     let mut push_state_guard = push_state.lock().await;
     let empty = DataTypeSet::new();
@@ -356,17 +383,17 @@ pub(crate) async fn disable_for_close<T: PushTransport>(
 pub(crate) fn unsubscribe<T: PushTransport>(
     client: T,
     handle: SubscriptionHandle,
-    subscriptions: Arc<Mutex<HashMap<SubscriptionHandle, DataTypeSet>>>,
+    subscriptions: Arc<PushSubscriptions>,
     enabled: Arc<Mutex<DataTypeSet>>,
     push_state: Arc<Mutex<Option<PushState>>>,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
-        let mut subscriptions_guard = subscriptions.lock().await;
+        let mut subscriptions_guard = subscriptions.scopes.lock().await;
         let mut enabled_guard = enabled.lock().await;
         let mut push_state_guard = push_state.lock().await;
         let mut prospective = subscriptions_guard.clone();
         prospective.remove(&handle);
-        let union = union_data_types(&prospective);
+        let union = union_data_types(&prospective, &subscriptions.withdrawn.borrow());
         match client
             .set_push_data_types(&union, push_state_guard.clone())
             .await
@@ -442,14 +469,16 @@ fn scope_for_data_type(data_type: &DataType) -> Option<CursorScope> {
     }
 }
 
-fn union_data_types(subscriptions: &HashMap<SubscriptionHandle, DataTypeSet>) -> DataTypeSet {
-    let mut union = HashSet::new();
-    for values in subscriptions.values() {
-        for value in values {
-            union.insert(value.clone());
-        }
-    }
-    union
+fn union_data_types(
+    subscriptions: &HashMap<SubscriptionHandle, HashSet<CursorScope>>,
+    withdrawn: &HashSet<CursorScope>,
+) -> DataTypeSet {
+    subscriptions
+        .values()
+        .flatten()
+        .filter(|scope| !withdrawn.contains(*scope))
+        .filter_map(data_type_for_scope)
+        .collect()
 }
 
 /// An empty set maps to a disable frame, including on the FIRST reader pass,
@@ -527,6 +556,7 @@ impl<T: PushTransport> PushTransport for Arc<T> {
 )]
 pub(crate) fn session<T: PushTransport>(
     transport: T,
+    subscriptions: Arc<PushSubscriptions>,
     enabled: Arc<Mutex<DataTypeSet>>,
     push_state: Arc<Mutex<Option<PushState>>>,
     shutdown: CancellationToken,
@@ -539,10 +569,11 @@ pub(crate) fn session<T: PushTransport>(
     Box::pin(async_stream::stream! {
         let Some(_lease) = lease.try_claim() else { yield E::Failed(bifrost_types::push_lane_contract_error(bifrost_types::Protocol::Jmap, bifrost_types::PushLane(0), "already driven")); return; };
         let cancel = shutdown.child_token();
+        let mut withdrawn = subscriptions.withdrawn.subscribe();
         let setup = async {
             let ws = bounded(&cancel, policy.connect_timeout, transport.connect_push()).await;
             match ws {
-                Some(Ok(ws)) => match bounded(&cancel, policy.connect_timeout, reenable_current_push_set(&transport, &enabled, &push_state)).await {
+                Some(Ok(ws)) => match bounded(&cancel, policy.connect_timeout, reconcile_push_set(&transport, &subscriptions, &enabled, &push_state, true)).await {
                     Some(Ok(())) => Ok(Some(ws)), Some(Err(e)) => Err(e), None => Ok(None),
                 },
                 Some(Err(e)) => Err(e), None => Ok(None),
@@ -561,6 +592,18 @@ pub(crate) fn session<T: PushTransport>(
             let message = tokio::select! {
                 () = stop.stopped() => { yield E::Ended(End::Stopped); return; },
                 () = shutdown.cancelled() => { yield E::Ended(End::Stopped); return; },
+                _ = withdrawn.changed() => {
+                    let apply = reconcile_push_set(&transport, &subscriptions, &enabled, &push_state, false);
+                    let result = tokio::select! {
+                        () = stop.stopped() => { yield E::Ended(End::Stopped); return; },
+                        result = bounded(&shutdown, policy.connect_timeout, apply) => result,
+                    };
+                    match result {
+                        Some(Ok(())) => continue,
+                        Some(Err(error)) => { yield E::Failed(classify_session_error(error)); return; },
+                        None => { yield E::Ended(if shutdown.is_cancelled() { End::Stopped } else { End::Lost }); return; },
+                    }
+                },
                 () = tokio::time::sleep(silence) => {
                     if awaiting_pong { yield E::Ended(End::Lost); return; }
                     let ping = tokio::select! { () = stop.stopped() => { yield E::Ended(End::Stopped); return; }, ping = bounded(&shutdown, policy.connect_timeout, transport.ping_push()) => ping };
@@ -578,8 +621,20 @@ pub(crate) fn session<T: PushTransport>(
                 Ok(crate::client_ws::WebSocketMessage::PushNotification(push)) => {
                     let block = push.decompose();
                     let hints = collect_push(&block, &routing);
-                    remember_push_state(&block, &push_state).await;
-                    for hint in hints { yield E::Invalidated(hint); }
+                    {
+                        let enabled = enabled.lock().await;
+                        if !enabled.is_empty() {
+                            remember_push_state(&block, &push_state).await;
+                        }
+                    }
+                    for hint in hints {
+                        if let HintPayload::SpecificCursorScope(scope) = &hint.payload
+                            && subscriptions.withdrawn.borrow().contains(scope)
+                        {
+                            continue;
+                        }
+                        yield E::Invalidated(hint);
+                    }
                 },
                 Ok(crate::client_ws::WebSocketMessage::UnknownFrame) => yield E::Invalidated(InvalidationHint { source: PushSource::JmapStateChange, payload: HintPayload::Unknown }),
                 Ok(_) => {},
@@ -596,38 +651,26 @@ fn classify_session_error(e: crate::Error) -> AccountError {
     )
 }
 
-/// The `enabled` and `push_state` guards are taken in SEPARATE critical
-/// sections here, and that is a known, examined residual rather than an
-/// oversight. Do not "fix" it by holding the first guard across the
-/// `set_push_data_types` await.
-///
-/// The mutators (subscribe, unsubscribe) hold the registry, enabled-set and
-/// push-position guards across their sole apply await and commit all three
-/// only on success, in one lock order, so a cancelled mutator mutates nothing.
-/// The reader is the only non-atomic pair, and its worst case is bounded: if a
-/// mutator commits between the two reads, the replay can re-apply a union the
-/// mutators have already superseded - after a racing final unsubscribe, the
-/// wire briefly carries a subscription the state says is empty, with a `None`
-/// position. That costs extra push frames and spurious invalidation hints and
-/// nothing else. It can never MISS a change, because hints are
-/// over-approximate by contract and the sync reconciler treats every reconnect
-/// as a full `Unknown` reconcile regardless; and it self-heals on the next
-/// reconnect or reconfigure, whose frames go out under all three guards.
-///
-/// Closing it means a lock held across an await in teardown-adjacent code,
-/// which is the exact shape that has opened a new hole every time it has been
-/// attempted here. The cost of the fix exceeds the cost of the residual.
-async fn reenable_current_push_set<T: PushTransport>(
+/// Apply the current eligibility under the same lock order as subscribe,
+/// unsubscribe and close. A cancelled write leaves the cached union unchanged.
+async fn reconcile_push_set<T: PushTransport>(
     transport: &T,
-    enabled: &Arc<Mutex<DataTypeSet>>,
-    push_state: &Arc<Mutex<Option<PushState>>>,
+    subscriptions: &PushSubscriptions,
+    enabled: &Mutex<DataTypeSet>,
+    push_state: &Mutex<Option<PushState>>,
+    new_connection: bool,
 ) -> crate::Result<()> {
-    let current = {
-        let guard = enabled.lock().await;
-        guard.clone()
-    };
-    let push_state = push_state.lock().await.clone();
-    transport.set_push_data_types(&current, push_state).await
+    let scopes = subscriptions.scopes.lock().await;
+    let mut enabled = enabled.lock().await;
+    let mut push_state = push_state.lock().await;
+    let union = union_data_types(&scopes, &subscriptions.withdrawn.borrow());
+    if new_connection || *enabled != union {
+        transport
+            .set_push_data_types(&union, push_state.clone())
+            .await?;
+        commit_push_set(&mut enabled, &mut push_state, union);
+    }
+    Ok(())
 }
 
 /// Keep the last present `pushState` of the block. `decompose` already
@@ -764,6 +807,15 @@ mod tests {
         }
     }
 
+    fn test_subscriptions(
+        scopes: HashMap<SubscriptionHandle, HashSet<CursorScope>>,
+    ) -> Arc<PushSubscriptions> {
+        Arc::new(PushSubscriptions {
+            scopes: Mutex::new(scopes),
+            ..PushSubscriptions::new()
+        })
+    }
+
     /// A session over `transport` with empty push state.
     fn session_over<T: PushTransport>(
         transport: T,
@@ -773,6 +825,7 @@ mod tests {
     ) -> AccountStream<E> {
         session(
             transport,
+            Arc::new(PushSubscriptions::new()),
             Arc::new(Mutex::new(HashSet::new())),
             Arc::new(Mutex::new(None)),
             shutdown,
@@ -800,7 +853,7 @@ mod tests {
         push: PushCapability,
         handle: SubscriptionHandle,
         scopes: Vec<CursorScope>,
-        subscriptions: Arc<Mutex<HashMap<SubscriptionHandle, DataTypeSet>>>,
+        subscriptions: Arc<PushSubscriptions>,
         enabled: Arc<Mutex<DataTypeSet>>,
         push_state: Arc<Mutex<Option<PushState>>>,
     ) -> Result<(SubscriptionHandle, Vec<bool>), AccountError> {
@@ -1442,7 +1495,7 @@ mod tests {
     #[tokio::test]
     async fn a_subscribe_on_a_dead_sink_commits_and_the_next_connection_applies_it() {
         for error in [sink_refused as fn() -> crate::Error, sink_failed_mid_flush] {
-            let subscriptions = Arc::new(Mutex::new(HashMap::new()));
+            let subscriptions = Arc::new(PushSubscriptions::new());
             let enabled = Arc::new(Mutex::new(HashSet::new()));
             let push_state = Arc::new(Mutex::new(None));
             let handle = SubscriptionHandle("dead".to_string());
@@ -1457,16 +1510,18 @@ mod tests {
             )
             .await
             .expect("a dead sink defers the subscription to the next connection");
-            assert!(subscriptions.lock().await.contains_key(&handle));
+            assert!(subscriptions.scopes.lock().await.contains_key(&handle));
 
             let applied = Arc::new(StdMutex::new(Vec::new()));
-            reenable_current_push_set(
+            reconcile_push_set(
                 &RecordingPushTransport {
                     fail: false,
                     applied: Arc::clone(&applied),
                 },
+                &subscriptions,
                 &enabled,
                 &push_state,
+                true,
             )
             .await
             .expect("re-enable succeeds");
@@ -1480,7 +1535,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_serializes_after_an_inflight_subscribe_and_blocks_waiters() {
-        let subscriptions = Arc::new(Mutex::new(HashMap::new()));
+        let subscriptions = Arc::new(PushSubscriptions::new());
         let enabled = Arc::new(Mutex::new(HashSet::new()));
         let push_state = Arc::new(Mutex::new(None));
         let closed = Arc::new(AtomicBool::new(false));
@@ -1538,7 +1593,7 @@ mod tests {
                 (DataTypeSet::new(), None),
             ]
         );
-        assert!(subscriptions.lock().await.is_empty());
+        assert!(subscriptions.scopes.lock().await.is_empty());
         assert!(enabled.lock().await.is_empty());
         assert_eq!(push_state.lock().await.as_deref(), None);
 
@@ -1577,16 +1632,18 @@ mod tests {
         for error in [sink_refused as fn() -> crate::Error, sink_failed_mid_flush] {
             let kept = SubscriptionHandle("kept".to_string());
             let dropped = SubscriptionHandle("dropped".to_string());
-            let subscriptions = Arc::new(Mutex::new(HashMap::from([
+            let subscriptions = test_subscriptions(HashMap::from([
                 (
                     kept.clone(),
-                    [DataType::Email].into_iter().collect::<DataTypeSet>(),
+                    [CursorScope::Type(ObjectType::Email)].into_iter().collect(),
                 ),
                 (
                     dropped.clone(),
-                    [DataType::Mailbox].into_iter().collect::<DataTypeSet>(),
+                    [CursorScope::Type(ObjectType::Mailbox)]
+                        .into_iter()
+                        .collect(),
                 ),
-            ])));
+            ]));
             let enabled = Arc::new(Mutex::new(
                 [DataType::Email, DataType::Mailbox].into_iter().collect(),
             ));
@@ -1602,17 +1659,19 @@ mod tests {
             .await
             .expect("the dead connection's subscription is already gone");
 
-            assert!(!subscriptions.lock().await.contains_key(&dropped));
-            assert!(subscriptions.lock().await.contains_key(&kept));
+            assert!(!subscriptions.scopes.lock().await.contains_key(&dropped));
+            assert!(subscriptions.scopes.lock().await.contains_key(&kept));
 
             let applied = Arc::new(StdMutex::new(Vec::new()));
-            reenable_current_push_set(
+            reconcile_push_set(
                 &RecordingPushTransport {
                     fail: false,
                     applied: Arc::clone(&applied),
                 },
+                &subscriptions,
                 &enabled,
                 &push_state,
+                true,
             )
             .await
             .expect("re-enable succeeds");
@@ -1633,10 +1692,10 @@ mod tests {
     #[tokio::test]
     async fn an_unsubscribe_that_fails_otherwise_still_fails_and_commits_nothing() {
         let handle = SubscriptionHandle("only".to_string());
-        let subscriptions = Arc::new(Mutex::new(HashMap::from([(
+        let subscriptions = test_subscriptions(HashMap::from([(
             handle.clone(),
-            [DataType::Email].into_iter().collect::<DataTypeSet>(),
-        )])));
+            [CursorScope::Type(ObjectType::Email)].into_iter().collect(),
+        )]));
         let enabled = Arc::new(Mutex::new([DataType::Email].into_iter().collect()));
 
         unsubscribe(
@@ -1651,7 +1710,7 @@ mod tests {
         .await
         .expect_err("only a failed sink write proves the connection finished");
 
-        assert!(subscriptions.lock().await.contains_key(&handle));
+        assert!(subscriptions.scopes.lock().await.contains_key(&handle));
         assert_eq!(
             *enabled.lock().await,
             [DataType::Email].into_iter().collect::<DataTypeSet>()
@@ -1660,7 +1719,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_subscribe_commits_neither_handle_nor_enabled_union() {
-        let subscriptions = Arc::new(Mutex::new(HashMap::new()));
+        let subscriptions = Arc::new(PushSubscriptions::new());
         let enabled = Arc::new(Mutex::new(HashSet::new()));
         let result = subscribe(
             RecordingPushTransport {
@@ -1677,7 +1736,7 @@ mod tests {
         .await;
 
         assert!(result.is_err());
-        assert!(subscriptions.lock().await.is_empty());
+        assert!(subscriptions.scopes.lock().await.is_empty());
         assert!(enabled.lock().await.is_empty());
     }
 
@@ -1689,7 +1748,7 @@ mod tests {
     /// first connection's re-enable applies it.
     #[tokio::test]
     async fn a_subscribe_before_the_first_connect_is_a_deferred_success() {
-        let subscriptions = Arc::new(Mutex::new(HashMap::new()));
+        let subscriptions = Arc::new(PushSubscriptions::new());
         let enabled = Arc::new(Mutex::new(HashSet::new()));
         let push_state = Arc::new(Mutex::new(None));
         let handle = SubscriptionHandle("early".to_string());
@@ -1708,16 +1767,18 @@ mod tests {
         .expect("no connection yet is a deferred success, not a refusal");
         assert_eq!(returned, handle);
         assert_eq!(accepted, vec![true]);
-        assert!(subscriptions.lock().await.contains_key(&handle));
+        assert!(subscriptions.scopes.lock().await.contains_key(&handle));
 
         let applied = Arc::new(StdMutex::new(Vec::new()));
-        reenable_current_push_set(
+        reconcile_push_set(
             &RecordingPushTransport {
                 fail: false,
                 applied: Arc::clone(&applied),
             },
+            &subscriptions,
             &enabled,
             &push_state,
+            true,
         )
         .await
         .expect("re-enable succeeds");
@@ -1740,7 +1801,7 @@ mod tests {
         )
         .await
         .expect("no connection yet has nothing to tear down");
-        assert!(subscriptions.lock().await.is_empty());
+        assert!(subscriptions.scopes.lock().await.is_empty());
         assert!(enabled.lock().await.is_empty());
     }
 
@@ -1758,7 +1819,7 @@ mod tests {
                 CursorScope::Query(bifrost_types::QueryId("q1".to_string())),
                 CursorScope::Type(ObjectType::Email),
             ],
-            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(PushSubscriptions::new()),
             Arc::new(Mutex::new(HashSet::new())),
             Arc::new(Mutex::new(None)),
         )
@@ -1784,7 +1845,7 @@ mod tests {
             PushCapability::InProcess,
             SubscriptionHandle("none".to_string()),
             vec![CursorScope::Query(bifrost_types::QueryId("q1".to_string()))],
-            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(PushSubscriptions::new()),
             Arc::new(Mutex::new(HashSet::new())),
             Arc::new(Mutex::new(None)),
         )
@@ -1804,7 +1865,7 @@ mod tests {
     #[tokio::test]
     async fn reconfiguring_the_data_type_set_preserves_the_push_position() {
         let applied = Arc::new(StdMutex::new(Vec::new()));
-        let subscriptions = Arc::new(Mutex::new(HashMap::new()));
+        let subscriptions = Arc::new(PushSubscriptions::new());
         let enabled = Arc::new(Mutex::new([DataType::Email].into_iter().collect()));
         let push_state = Arc::new(Mutex::new(Some("push-7".into())));
 
@@ -1839,10 +1900,10 @@ mod tests {
     async fn a_reconnect_after_the_last_unsubscribe_replays_no_stale_position() {
         let applied = Arc::new(StdMutex::new(Vec::new()));
         let handle = SubscriptionHandle("only".to_string());
-        let subscriptions = Arc::new(Mutex::new(HashMap::from([(
+        let subscriptions = test_subscriptions(HashMap::from([(
             handle.clone(),
-            [DataType::Email].into_iter().collect::<DataTypeSet>(),
-        )])));
+            [CursorScope::Type(ObjectType::Email)].into_iter().collect(),
+        )]));
         let enabled = Arc::new(Mutex::new([DataType::Email].into_iter().collect()));
         let push_state = Arc::new(Mutex::new(Some("push-7".into())));
 
@@ -1865,7 +1926,7 @@ mod tests {
             fail: false,
             applied: Arc::clone(&applied),
         };
-        reenable_current_push_set(&transport, &enabled, &push_state)
+        reconcile_push_set(&transport, &subscriptions, &enabled, &push_state, true)
             .await
             .expect("re-enable succeeds");
         assert_eq!(
@@ -1883,7 +1944,10 @@ mod tests {
         let applied = Arc::new(StdMutex::new(Vec::new()));
         let live = SubscriptionHandle("live".to_string());
         let email: DataTypeSet = [DataType::Email].into_iter().collect();
-        let subscriptions = Arc::new(Mutex::new(HashMap::from([(live.clone(), email.clone())])));
+        let subscriptions = test_subscriptions(HashMap::from([(
+            live.clone(),
+            [CursorScope::Type(ObjectType::Email)].into_iter().collect(),
+        )]));
         let enabled = Arc::new(Mutex::new(email.clone()));
         let push_state = Arc::new(Mutex::new(Some("push-3".into())));
 
@@ -1900,7 +1964,7 @@ mod tests {
         .await
         .expect("unknown handle unsubscribes cleanly");
 
-        assert!(subscriptions.lock().await.contains_key(&live));
+        assert!(subscriptions.scopes.lock().await.contains_key(&live));
         assert_eq!(*enabled.lock().await, email);
         assert_eq!(push_state.lock().await.as_deref(), Some("push-3"));
         let frames = applied.lock().expect("apply log");
@@ -1967,7 +2031,11 @@ mod tests {
         let enabled = Arc::new(Mutex::new([DataType::Email].into_iter().collect()));
         let state = Arc::new(Mutex::new(Some("push-7".into())));
 
-        reenable_current_push_set(&transport, &enabled, &state)
+        let subscriptions = test_subscriptions(HashMap::from([(
+            SubscriptionHandle("live".into()),
+            [CursorScope::Type(ObjectType::Email)].into_iter().collect(),
+        )]));
+        reconcile_push_set(&transport, &subscriptions, &enabled, &state, true)
             .await
             .expect("re-enable succeeds");
 
@@ -1977,19 +2045,74 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_live_push_lane_changes_the_union_only_for_the_last_scope_of_a_type() {
+        let primary = CursorScope::Type(ObjectType::Email);
+        let mailbox = CursorScope::Type(ObjectType::Mailbox);
+        let shared = foreign_scope("acct-foreign");
+        let subscriptions = test_subscriptions(HashMap::from([
+            (
+                SubscriptionHandle("primary".into()),
+                [primary.clone(), mailbox].into_iter().collect(),
+            ),
+            (
+                SubscriptionHandle("shared".into()),
+                [shared.clone()].into_iter().collect(),
+            ),
+        ]));
+        let applied = Arc::new(StdMutex::new(Vec::new()));
+        let mut lane = session(
+            RecordingPushTransport {
+                fail: false,
+                applied: Arc::clone(&applied),
+            },
+            Arc::clone(&subscriptions),
+            Arc::new(Mutex::new(HashSet::new())),
+            Arc::new(Mutex::new(None)),
+            CancellationToken::new(),
+            ReconnectPolicy::default(),
+            Arc::new(routing()),
+            bifrost_types::LaneLease::new(),
+            bifrost_types::SessionStop::never(),
+        );
+        assert!(matches!(lane.next().await, Some(E::Established)));
+        subscriptions.set_withdrawn(&shared, true);
+        assert!(futures::poll!(lane.next()).is_pending());
+        assert_eq!(applied.lock().expect("apply log").len(), 1);
+
+        subscriptions.set_withdrawn(&primary, true);
+        assert!(futures::poll!(lane.next()).is_pending());
+        assert_eq!(
+            applied.lock().expect("apply log")[1].0,
+            [DataType::Mailbox].into_iter().collect(),
+        );
+
+        subscriptions.set_withdrawn(&shared, false);
+        assert!(futures::poll!(lane.next()).is_pending());
+        assert_eq!(
+            applied.lock().expect("apply log")[2].0,
+            [DataType::Email, DataType::Mailbox].into_iter().collect(),
+        );
+    }
+
     #[test]
     fn the_enabled_data_type_union_spans_every_live_subscription() {
-        let mut subscriptions: HashMap<SubscriptionHandle, DataTypeSet> = HashMap::new();
+        let mut subscriptions: HashMap<SubscriptionHandle, HashSet<CursorScope>> = HashMap::new();
         subscriptions.insert(
             SubscriptionHandle("a".to_string()),
-            [DataType::Email].into_iter().collect(),
+            [CursorScope::Type(ObjectType::Email)].into_iter().collect(),
         );
         subscriptions.insert(
             SubscriptionHandle("b".to_string()),
-            [DataType::Email, DataType::Mailbox].into_iter().collect(),
+            [
+                CursorScope::Type(ObjectType::Email),
+                CursorScope::Type(ObjectType::Mailbox),
+            ]
+            .into_iter()
+            .collect(),
         );
 
-        let union = union_data_types(&subscriptions);
+        let union = union_data_types(&subscriptions, &HashSet::new());
         assert_eq!(union.len(), 2);
         assert!(union.contains(&DataType::Email));
         assert!(union.contains(&DataType::Mailbox));
@@ -1997,7 +2120,7 @@ mod tests {
         // Dropping one handle leaves only the other's types, which is what
         // drives `apply_push_set` back down to a narrower subscription.
         subscriptions.remove(&SubscriptionHandle("b".to_string()));
-        let union = union_data_types(&subscriptions);
+        let union = union_data_types(&subscriptions, &HashSet::new());
         assert_eq!(union.len(), 1);
         assert!(union.contains(&DataType::Email));
     }

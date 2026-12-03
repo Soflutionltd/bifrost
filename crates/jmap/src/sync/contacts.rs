@@ -11,7 +11,8 @@ use bifrost_types::AddressBookId as SharedAddressBookId;
 use bifrost_types::{
     AccountError, AccountFuture, AccountOperation, AddressBook, ContactAddress, ContactCard,
     ContactCorpus, ContactCreate, ContactEmail, ContactId, ContactOrganization, ContactPatch,
-    ContactPhone, ContactProvenance, ContactSearchRequest, Page, ProtocolKind,
+    ContactPhone, ContactProvenance, ContactSearchRequest, FieldConstraint, FieldViolation, Page,
+    PayloadField, ProtocolKind,
 };
 use serde_json::{Map, Value, json};
 
@@ -190,6 +191,13 @@ pub(crate) fn create(
     contact: ContactCreate,
 ) -> AccountFuture<Result<bifrost_types::Created<ContactId>, AccountError>> {
     Box::pin(async move {
+        validate_contact_fields(
+            AccountOperation::ContactCreate,
+            &contact.emails,
+            &contact.phones,
+            &contact.addresses,
+            false,
+        )?;
         let mut set = ContactCardSet::new();
         let create_id = set.create_item(jmap_create_from_contact(&contact));
         let mut response = contacts
@@ -223,12 +231,13 @@ pub(crate) fn update(
             AccountOperation::ContactUpdate,
             contacts.id().as_str(),
         )?;
-        if patch.photo.is_some() {
-            return Err(unsupported(
-                AccountOperation::ContactUpdate,
-                "JMAP contact raw photo updates are unsupported; use photo_url media instead",
-            ));
-        }
+        validate_contact_fields(
+            AccountOperation::ContactUpdate,
+            patch.emails.as_deref().unwrap_or_default(),
+            patch.phones.as_deref().unwrap_or_default(),
+            patch.addresses.as_deref().unwrap_or_default(),
+            patch.photo.is_some(),
+        )?;
         let id = ContactCardId::new(contact.0);
         let mut set = ContactCardSet::new();
         if let Some(state) = expected {
@@ -575,6 +584,87 @@ fn contact_from_jmap(
     })
 }
 
+// A contact copied into JMAP must keep the submitted labels, formatted
+// address and preference. Refuse the whole write if the shared read model
+// would lose a requested primary, or JSContact has no carrier for a field.
+fn validate_contact_fields(
+    operation: AccountOperation,
+    emails: &[ContactEmail],
+    phones: &[ContactPhone],
+    addresses: &[ContactAddress],
+    raw_photo: bool,
+) -> Result<(), AccountError> {
+    let mut violations = Vec::new();
+    if raw_photo {
+        violations.push(FieldViolation::field(
+            PayloadField::Photo,
+            FieldConstraint::Unwritable,
+        ));
+    }
+    let unsupported_labels = addresses
+        .iter()
+        .enumerate()
+        .filter_map(|(index, address)| {
+            address
+                .kind
+                .as_deref()
+                .is_some_and(|kind| !matches!(kind, "private" | "work" | "billing" | "delivery"))
+                .then_some(index)
+        })
+        .collect::<Vec<_>>();
+    if !unsupported_labels.is_empty() {
+        violations.push(FieldViolation::items(
+            PayloadField::Addresses,
+            unsupported_labels,
+            FieldConstraint::LabelUnsupported,
+        ));
+    }
+    for (field, primaries) in [
+        (
+            PayloadField::Emails,
+            primary_indices(emails.iter().map(|email| email.is_primary)),
+        ),
+        (
+            PayloadField::Phones,
+            primary_indices(phones.iter().map(|phone| phone.is_primary)),
+        ),
+        (
+            PayloadField::Addresses,
+            primary_indices(addresses.iter().map(|address| address.is_primary)),
+        ),
+    ] {
+        if primaries.len() > 1 {
+            violations.push(FieldViolation::items(
+                field,
+                primaries,
+                FieldConstraint::PrimaryUnsupported,
+            ));
+        }
+    }
+    if violations.is_empty() {
+        return Ok(());
+    }
+    Err(unstorable_contact_fields(operation, violations))
+}
+
+fn unstorable_contact_fields(
+    operation: AccountOperation,
+    violations: Vec<FieldViolation>,
+) -> AccountError {
+    unsupported(operation, "JMAP cannot store the full contact payload")
+        .into_builder()
+        .field_violations(violations)
+        .try_build()
+        .expect("valid contact field refusal")
+}
+
+fn primary_indices(values: impl Iterator<Item = bool>) -> Vec<usize> {
+    values
+        .enumerate()
+        .filter_map(|(index, primary)| primary.then_some(index))
+        .collect()
+}
+
 fn jmap_create_from_contact(contact: &ContactCreate) -> ContactCardCreate {
     let mut create = ContactCardCreate::new(None);
     write_contact_create(&mut create.properties, contact);
@@ -708,15 +798,12 @@ fn email_object(emails: &[ContactEmail]) -> Map<String, Value> {
         .iter()
         .enumerate()
         .map(|(idx, email)| {
-            (
-                format!("e{idx}"),
-                json!({
-                    "@type": "EmailAddress",
-                    "address": email.value,
-                    "contexts": context_object(email.kind.as_deref()),
-                    "pref": email.is_primary.then_some(1),
-                }),
-            )
+            let mut object = json!({"@type": "EmailAddress", "address": email.value});
+            write_contact_kind(&mut object, email.kind.as_deref(), false);
+            if email.is_primary {
+                object["pref"] = json!(1);
+            }
+            (format!("e{idx}"), object)
         })
         .collect()
 }
@@ -726,19 +813,26 @@ fn phone_object(phones: &[ContactPhone]) -> Map<String, Value> {
         .iter()
         .enumerate()
         .map(|(idx, phone)| {
-            let (contexts, features) = phone_kind_fields(phone.kind.as_deref());
-            (
-                format!("p{idx}"),
-                json!({
-                    "@type": "Phone",
-                    "number": phone.value,
-                    "contexts": contexts,
-                    "features": features,
-                    "pref": phone.is_primary.then_some(1),
-                }),
-            )
+            let mut object = json!({"@type": "Phone", "number": phone.value});
+            write_contact_kind(&mut object, phone.kind.as_deref(), true);
+            if phone.is_primary {
+                object["pref"] = json!(1);
+            }
+            (format!("p{idx}"), object)
         })
         .collect()
+}
+
+fn write_contact_kind(object: &mut Value, kind: Option<&str>, phone: bool) {
+    match kind {
+        Some(kind @ ("private" | "work")) => object["contexts"] = json!({ kind: true }),
+        Some(
+            kind @ ("mobile" | "voice" | "text" | "video" | "main-number" | "textphone" | "fax"
+            | "pager"),
+        ) if phone => object["features"] = json!({ kind: true }),
+        Some(kind) => object["label"] = json!(kind),
+        None => {}
+    }
 }
 
 fn organization_object(orgs: &[ContactOrganization]) -> Map<String, Value> {
@@ -800,17 +894,21 @@ fn address_object(addresses: &[ContactAddress]) -> Map<String, Value> {
                     }));
                 }
             }
-            (
-                format!("a{idx}"),
-                json!({
-                    "@type": "Address",
-                    "contexts": context_object(address.kind.as_deref()),
-                    "pref": address.is_primary.then_some(1),
-                    "full": address.formatted.clone(),
-                    "components": components,
-                    "isOrdered": false,
-                }),
-            )
+            let mut object = json!({"@type": "Address"});
+            if let Some(kind) = &address.kind {
+                object["contexts"] = json!({ kind: true });
+            }
+            if address.is_primary {
+                object["pref"] = json!(1);
+            }
+            if let Some(full) = &address.formatted {
+                object["full"] = json!(full);
+            }
+            if !components.is_empty() {
+                object["components"] = json!(components);
+                object["isOrdered"] = json!(false);
+            }
+            (format!("a{idx}"), object)
         })
         .collect()
 }
@@ -819,21 +917,6 @@ fn notes_object(notes: &str) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("n0".to_string(), json!({"@type": "Note", "note": notes}));
     out
-}
-
-fn context_object(kind: Option<&str>) -> Value {
-    match kind {
-        Some(kind) => json!({ kind: true }),
-        None => Value::Null,
-    }
-}
-
-fn phone_kind_fields(kind: Option<&str>) -> (Value, Value) {
-    match kind {
-        Some("home" | "work") => (context_object(kind), Value::Null),
-        Some(kind) => (Value::Null, json!({ kind: true })),
-        None => (Value::Null, Value::Null),
-    }
 }
 
 fn display_name(name: Option<&Map<String, Value>>) -> Option<String> {
@@ -892,7 +975,7 @@ fn emails(values: Option<&Map<String, Value>>) -> Vec<ContactEmail> {
                         .or_else(|| object.get("email"))
                         .and_then(Value::as_str)?
                         .to_string(),
-                    kind: first_context(object.get("contexts")),
+                    kind: contact_label(object).or_else(|| first_context(object.get("contexts"))),
                     is_primary: false,
                 },
             ))
@@ -1058,8 +1141,14 @@ fn first_context(value: Option<&Value>) -> Option<String> {
         .find_map(|(key, value)| value.as_bool().unwrap_or(false).then(|| key.clone()))
 }
 
+fn contact_label(object: &Map<String, Value>) -> Option<String> {
+    object.get("label")?.as_str().map(str::to_owned)
+}
+
 fn phone_kind(object: &Map<String, Value>) -> Option<String> {
-    first_feature(object.get("features")).or_else(|| first_context(object.get("contexts")))
+    contact_label(object)
+        .or_else(|| first_feature(object.get("features")))
+        .or_else(|| first_context(object.get("contexts")))
 }
 
 fn first_feature(value: Option<&Value>) -> Option<String> {
@@ -2270,6 +2359,95 @@ mod tests {
         assert_eq!(next.get("anchor"), Some(&json!("c2")));
         assert_eq!(next.get("anchorOffset"), Some(&json!(1)));
         assert_eq!(next.get("position"), None);
+    }
+
+    #[tokio::test]
+    async fn contact_update_reports_all_unstorable_fields_before_io() {
+        let transport = ScriptedQueryTransport::new(Vec::new());
+        let error = update(
+            transport.route(),
+            ContactId("c1".into()),
+            ContactPatch {
+                photo: Some(None),
+                addresses: Some(vec![ContactAddress {
+                    kind: Some("vacation".into()),
+                    formatted: Some("1 Main Street".into()),
+                    street: Vec::new(),
+                    locality: None,
+                    region: None,
+                    postal_code: None,
+                    country: None,
+                    is_primary: false,
+                }]),
+                emails: Some(
+                    ["one@example.test", "two@example.test"]
+                        .map(|value| ContactEmail {
+                            value: value.into(),
+                            kind: None,
+                            is_primary: true,
+                        })
+                        .to_vec(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("every value must be representable");
+        assert_eq!(
+            error.field_violations(),
+            [
+                FieldViolation::field(PayloadField::Photo, FieldConstraint::Unwritable),
+                FieldViolation::items(
+                    PayloadField::Addresses,
+                    vec![0],
+                    FieldConstraint::LabelUnsupported
+                ),
+                FieldViolation::items(
+                    PayloadField::Emails,
+                    vec![0, 1],
+                    FieldConstraint::PrimaryUnsupported
+                ),
+            ]
+        );
+        assert!(transport.calls().is_empty());
+    }
+
+    #[test]
+    fn jscontact_round_trips_custom_labels_and_a_formatted_only_address() {
+        let contact = ContactCreate {
+            emails: vec![ContactEmail {
+                value: "one@example.test".into(),
+                kind: Some("personal project".into()),
+                is_primary: true,
+            }],
+            phones: vec![ContactPhone {
+                value: "+123".into(),
+                kind: Some("evening".into()),
+                is_primary: false,
+            }],
+            addresses: vec![ContactAddress {
+                kind: Some("delivery".into()),
+                formatted: Some("1 Main Street".into()),
+                street: Vec::new(),
+                locality: None,
+                region: None,
+                postal_code: None,
+                country: None,
+                is_primary: true,
+            }],
+            ..Default::default()
+        };
+        let card = jmap_create_from_contact(&contact);
+        let fields = &card.properties;
+        assert_eq!(fields["emails"]["e0"]["label"], json!("personal project"));
+        assert_eq!(fields["phones"]["p0"]["label"], json!("evening"));
+        assert!(fields["addresses"]["a0"].get("components").is_none());
+        assert_eq!(emails(fields["emails"].as_object()), contact.emails);
+        assert_eq!(phones(fields["phones"].as_object()), contact.phones);
+        assert_eq!(
+            addresses(fields["addresses"].as_object()).unwrap(),
+            contact.addresses
+        );
     }
 
     #[test]

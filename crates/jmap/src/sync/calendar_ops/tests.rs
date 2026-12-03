@@ -227,7 +227,6 @@ async fn read_minted_event_versions_round_trip_through_writes() {
             .unwrap();
         rsvp_if_version(
             transport.account(),
-            vec!["attendee@example.test".into()],
             event.id,
             RsvpStatus::Accepted,
             Some(version),
@@ -266,16 +265,11 @@ fn a_calendar_without_a_usable_id_fails_the_listing() {
 /// guarded by the state its participant was chosen from.
 #[tokio::test]
 async fn an_rsvp_is_sent_as_a_reply_unless_it_resets_to_needs_action() {
-    // The organizer's own copy (`isOrigin`) never sends: a status change
-    // there would go out as a meeting update to every attendee. Nor does a
-    // participant who was only guessed (no `self_emails` match, the sole
-    // attendee): replying in a stranger's name is worse than not replying.
-    let me = || vec!["attendee@example.test".to_string()];
-    for (status, origin, self_emails, send) in [
-        (RsvpStatus::Accepted, false, me(), true),
-        (RsvpStatus::NeedsAction, false, me(), false),
-        (RsvpStatus::Accepted, true, me(), false),
-        (RsvpStatus::Accepted, false, Vec::new(), false),
+    // A status change on the organizer's copy would send a meeting update.
+    for (status, origin, send) in [
+        (RsvpStatus::Accepted, false, true),
+        (RsvpStatus::NeedsAction, false, false),
+        (RsvpStatus::Accepted, true, false),
     ] {
         let transport = ScriptedQueryTransport::new(Vec::new());
         let transport = if origin {
@@ -283,14 +277,9 @@ async fn an_rsvp_is_sent_as_a_reply_unless_it_resets_to_needs_action() {
         } else {
             transport
         };
-        rsvp(
-            transport.account(),
-            self_emails,
-            EventId("one".into()),
-            status,
-        )
-        .await
-        .expect("rsvp");
+        rsvp(transport.account(), EventId("one".into()), status)
+            .await
+            .expect("rsvp");
         let sets: Vec<Value> = transport
             .calls()
             .into_iter()
@@ -304,20 +293,14 @@ async fn an_rsvp_is_sent_as_a_reply_unless_it_resets_to_needs_action() {
 }
 
 /// BITES the delegate wiring. On a colleague's calendar the participant is
-/// chosen from that account's `ParticipantIdentity` addresses, so the
-/// signed-in user's own addresses (here none match anyone) play no part.
+/// chosen from that account's `ParticipantIdentity` addresses.
 #[tokio::test]
 async fn a_shared_calendar_rsvp_answers_for_the_owners_identity() {
     let transport = ScriptedQueryTransport::new(Vec::new());
     let shared = CalendarRoute::shared((*transport.account()).clone());
-    rsvp(
-        shared,
-        vec!["me@example.test".into()],
-        EventId("one".into()),
-        RsvpStatus::Declined,
-    )
-    .await
-    .expect("rsvp");
+    rsvp(shared, EventId("one".into()), RsvpStatus::Declined)
+        .await
+        .expect("rsvp");
     let calls = transport.calls();
     assert_eq!(
         calls
@@ -325,8 +308,8 @@ async fn a_shared_calendar_rsvp_answers_for_the_owners_identity() {
             .map(|(method, _)| method.as_str())
             .collect::<Vec<_>>(),
         [
-            "ParticipantIdentity/get",
             "CalendarEvent/get",
+            "ParticipantIdentity/get",
             "CalendarEvent/set"
         ]
     );
@@ -335,20 +318,13 @@ async fn a_shared_calendar_rsvp_answers_for_the_owners_identity() {
         json!("declined")
     );
 
-    // The owner is not among the participants: refused before any write,
-    // even though the event's sole attendee would be the signed-in user's
-    // fallback guess.
+    // The owner is absent from the invitation. Refuse before the write.
     let transport =
         ScriptedQueryTransport::new(Vec::new()).with_identity("mailto:boss@example.test");
     let shared = CalendarRoute::shared((*transport.account()).clone());
-    let error = rsvp(
-        shared,
-        vec!["me@example.test".into()],
-        EventId("one".into()),
-        RsvpStatus::Declined,
-    )
-    .await
-    .expect_err("no participant is the owner");
+    let error = rsvp(shared, EventId("one".into()), RsvpStatus::Declined)
+        .await
+        .expect_err("no participant is the owner");
     assert_eq!(
         error.kind(),
         &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventRsvp)
@@ -403,7 +379,6 @@ async fn caller_event_state_is_enforced_without_replacing_it() {
 
         let result = rsvp_if_version(
             transport.account(),
-            Vec::new(),
             EventId("one".into()),
             RsvpStatus::Accepted,
             expected.clone(),
@@ -473,7 +448,6 @@ async fn an_omitted_event_set_answer_is_a_partial_response() {
         assert_eq!(update.kind(), &partial, "{update:?}");
         let rsvp = rsvp_if_version(
             transport.account(),
-            Vec::new(),
             EventId("two".into()),
             RsvpStatus::Accepted,
             expected.clone(),
@@ -2643,93 +2617,27 @@ fn create_payload_writes_organizer_as_owner_participant() {
     );
 }
 
-#[test]
-fn rsvp_patch_updates_single_participant_status_path() {
-    let participants = serde_json::from_value(json!({
-        "owner": {
-            "email": "owner@example.test",
-            "roles": {"owner": true}
-        },
-        "p1": {
-            "email": "attendee@example.test",
-            "roles": {"attendee": true},
-            "participationStatus": "needs-action"
-        }
-    }))
-    .expect("participants");
-
-    let (patch, identified) = jmap_rsvp_patch_from_participants(
-        Some(&participants),
-        RsvpAs::SignedIn(&[]),
+#[tokio::test]
+async fn a_personal_calendar_rsvp_refuses_an_unmatched_sole_attendee() {
+    let transport =
+        ScriptedQueryTransport::new(Vec::new()).with_identity("mailto:other@example.test");
+    let error = rsvp(
+        transport.account(),
+        EventId("one".into()),
         RsvpStatus::Accepted,
     )
-    .expect("single attendee should patch");
-    assert!(!identified, "the sole attendee is a guess");
-
+    .await
+    .expect_err("the sole attendee is somebody else");
     assert_eq!(
-        patch
-            .properties
-            .get("participants/p1/participationStatus")
-            .and_then(Value::as_str),
-        Some("accepted")
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventRsvp)
     );
-    assert!(!patch.properties.contains_key("participants"));
-}
-
-#[test]
-fn rsvp_patch_uses_authenticated_email_for_multi_attendee_event() {
-    let participants = serde_json::from_value(json!({
-        "p1": {
-            "email": "one@example.test",
-            "roles": {"attendee": true}
-        },
-        "p2": {
-            "email": "Two@Example.Test",
-            "roles": {"attendee": true}
-        }
-    }))
-    .expect("participants");
-
-    let (patch, identified) = jmap_rsvp_patch_from_participants(
-        Some(&participants),
-        RsvpAs::SignedIn(&["two@example.test".to_string()]),
-        RsvpStatus::Declined,
-    )
-    .expect("authenticated attendee should patch");
-    assert!(identified);
-
-    assert_eq!(
-        patch
-            .properties
-            .get("participants/p2/participationStatus")
-            .and_then(Value::as_str),
-        Some("declined")
+    assert!(
+        transport
+            .calls()
+            .iter()
+            .all(|(method, _)| method != "CalendarEvent/set")
     );
-}
-
-#[test]
-fn rsvp_patch_refuses_ambiguous_participants_without_authenticated_email() {
-    let participants = serde_json::from_value(json!({
-        "p1": {
-            "email": "one@example.test",
-            "roles": {"attendee": true}
-        },
-        "p2": {
-            "email": "two@example.test",
-            "roles": {"attendee": true}
-        }
-    }))
-    .expect("participants");
-
-    let error = jmap_rsvp_patch_from_participants(
-        Some(&participants),
-        RsvpAs::SignedIn(&[]),
-        RsvpStatus::Accepted,
-    )
-    .map(|_| ())
-    .expect_err("ambiguous attendees should fail");
-
-    assert!(error.contains("multiple attendee participants"));
 }
 
 /// BITES delegate selection. On a colleague's calendar the participant
@@ -2757,13 +2665,9 @@ fn a_delegate_rsvp_answers_for_the_identity_matched_by_calendar_address() {
     }))
     .expect("participants");
     let identities = ["mailto:Boss@example.test".to_string()];
-    let (patch, identified) = jmap_rsvp_patch_from_participants(
-        Some(&participants),
-        RsvpAs::Delegate(&identities),
-        RsvpStatus::Accepted,
-    )
-    .expect("the owner's participant");
-    assert!(identified);
+    let patch =
+        jmap_rsvp_patch_from_participants(Some(&participants), &identities, RsvpStatus::Accepted)
+            .expect("the owner's participant");
     assert_eq!(
         patch
             .properties
@@ -2783,7 +2687,7 @@ fn a_delegate_rsvp_answers_for_the_identity_matched_by_calendar_address() {
     // The local part keeps its case: `boss@` is another mailbox.
     let error = jmap_rsvp_patch_from_participants(
         Some(&participants),
-        RsvpAs::Delegate(&["mailto:boss@example.test".to_string()]),
+        &["mailto:boss@example.test".to_string()],
         RsvpStatus::Accepted,
     )
     .expect_err("no participant is that identity");
@@ -2794,10 +2698,7 @@ fn a_delegate_rsvp_answers_for_the_identity_matched_by_calendar_address() {
         "p1": {"email": "x@example.test", "calendarAddress": "mailto:x@example.test"}
     }))
     .expect("participants");
-    assert!(
-        jmap_rsvp_patch_from_participants(Some(&sole), RsvpAs::Delegate(&[]), RsvpStatus::Accepted)
-            .is_err()
-    );
+    assert!(jmap_rsvp_patch_from_participants(Some(&sole), &[], RsvpStatus::Accepted).is_err());
 }
 
 #[test]

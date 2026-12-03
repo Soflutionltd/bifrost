@@ -1,6 +1,6 @@
 // Direct pull-session checks complement subscription transaction tests.
 fn pull_session<T: PushTransport>(transport: T, policy: ReconnectPolicy, lease: bifrost_types::LaneLease, stop: bifrost_types::SessionStop) -> AccountStream<bifrost_types::PushSessionEvent> {
-    session(transport, Arc::new(Mutex::new(HashSet::new())), Arc::new(Mutex::new(None)), CancellationToken::new(), policy, Arc::new(routing()), lease, stop)
+    session(transport, Arc::new(PushSubscriptions::new()), Arc::new(Mutex::new(HashSet::new())), Arc::new(Mutex::new(None)), CancellationToken::new(), policy, Arc::new(routing()), lease, stop)
 }
 #[tokio::test]
 async fn a_bad_ws_frame_close_fails_the_session_retryably() {

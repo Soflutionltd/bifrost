@@ -198,9 +198,7 @@ pub(crate) fn build(
             draft_discard: true,
             draft_send: support.submission,
             scheduled_send: support.submission && support.max_delayed_send > 0,
-            // A scheduled JMAP submission needs an explicit envelope built from
-            // the identity, which `draft_send` does not assemble yet.
-            scheduled_draft_send: false,
+            scheduled_draft_send: support.submission && support.max_delayed_send > 0,
             send_as: support.foreign_submission,
             origination_date: true,
             search: true,

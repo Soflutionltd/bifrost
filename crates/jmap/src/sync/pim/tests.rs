@@ -710,8 +710,15 @@ async fn a_thread_move_resolves_the_thread_once_for_both_legs() {
 fn a_search_query_pins_its_sort_order() {
     let mut request = SearchRequest::default();
     request.limit = Some(10);
-    let query = build_search_query(request, true, 20, 10, SearchDialect::default())
-        .expect("filter is supported");
+    let query = build_search_query(
+        request,
+        true,
+        20,
+        10,
+        SearchDialect::default(),
+        AccountOperation::Search,
+    )
+    .expect("filter is supported");
     let value = serde_json::to_value(&query).expect("query serializes");
 
     assert_eq!(
@@ -734,9 +741,17 @@ fn attachment_name_search_uses_the_cyrus_extension_when_advertised() {
     use bifrost_types::{AccountErrorKind, AttachmentFilter, MediaTypePattern, RequestErrorKind};
     let cyrus = SearchDialect {
         attachment_name: true,
+        ..SearchDialect::default()
     };
     let query_of = |filter: SearchFilter| {
-        build_search_query(SearchRequest::filter(filter), false, 0, 10, cyrus)
+        build_search_query(
+            SearchRequest::filter(filter),
+            false,
+            0,
+            10,
+            cyrus,
+            AccountOperation::Search,
+        )
     };
 
     let query = query_of(SearchFilter::Or(vec![
@@ -773,6 +788,49 @@ fn attachment_name_search_uses_the_cyrus_extension_when_advertised() {
         err.kind(),
         AccountErrorKind::Request(RequestErrorKind::Malformed)
     ));
+}
+
+#[test]
+fn sent_date_search_requires_the_stalwart_capability_and_preserves_bounds() {
+    use crate::core::method::JmapMethod;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let filter = SearchFilter::DateRange {
+        after: Some(UNIX_EPOCH + Duration::from_secs(10)),
+        before: Some(UNIX_EPOCH + Duration::from_millis(20_500)),
+    };
+    let build = |dialect| {
+        build_search_query(
+            SearchRequest::filter(filter.clone()),
+            false,
+            0,
+            10,
+            dialect,
+            AccountOperation::SearchMessages,
+        )
+    };
+    let error = build(SearchDialect::default()).expect_err("extension must be advertised");
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::SearchMessages)
+    );
+
+    let mut session = serde_json::to_value(search_session()).unwrap();
+    let capability = crate::email::query::STALWART_CAPABILITY;
+    session["capabilities"][capability] = serde_json::json!({});
+    let session = serde_json::from_value(session).unwrap();
+    let query = build(SearchDialect::of(&session)).unwrap();
+    assert_eq!(query.additional_capabilities(), [capability]);
+    assert_eq!(
+        serde_json::to_value(query).unwrap()["filter"],
+        serde_json::json!({
+            "operator": "AND",
+            "conditions": [
+                {"sentAfter":"1970-01-01T00:00:09Z"},
+                {"sentBefore":"1970-01-01T00:00:21Z"}
+            ]
+        })
+    );
 }
 
 /// The dialect is read from the session's advertised capabilities.
@@ -828,6 +886,7 @@ fn attachment_search_maps_only_presence_and_the_raw_leaf_is_text() {
             0,
             10,
             SearchDialect::default(),
+            AccountOperation::Search,
         )
         .map(|query| serde_json::to_value(&query).expect("serializes")["filter"].clone())
     };
@@ -1073,6 +1132,21 @@ async fn a_foreign_thread_search_qualifies_its_thread_ids() {
             "shared", "T1"
         ))]
     );
+}
+
+#[tokio::test]
+async fn search_messages_retains_its_operation_on_local_filter_refusal() {
+    let (primary, foreign, transport) = search_handles();
+    let error = search_messages(
+        Arc::new(crate::sync::registry::Registry::from_test(primary, foreign)),
+        SearchRequest::filter(SearchFilter::Not(Box::new(SearchFilter::ProviderQuery(
+            " ".into(),
+        )))),
+    )
+    .await
+    .expect_err("blank operands are malformed");
+    assert_eq!(error.operation(), Some(AccountOperation::SearchMessages));
+    assert!(transport.calls("Email/query").is_empty());
 }
 
 /// An `In` naming a share this session cannot reach must fail
@@ -2552,10 +2626,25 @@ impl crate::test_wire::ServerDouble for SendTransport {
                             "notFound": ids
                         })
                     } else {
+                        let list =
+                            ids.iter()
+                                .map(|id| {
+                                    let mut email = serde_json::json!({"id": id});
+                                    if args["properties"].as_array().is_some_and(|names| {
+                                        names.iter().any(|name| name == "from")
+                                    }) {
+                                        email["from"] =
+                                            serde_json::json!([{"email": "identity@example.test"}]);
+                                        email["to"] =
+                                            serde_json::json!([{"email": "rcpt@example.test"}]);
+                                    }
+                                    email
+                                })
+                                .collect::<Vec<_>>();
                         serde_json::json!({
                             "accountId": account_id,
                             "state": "email-state",
-                            "list": ids.iter().map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>(),
+                            "list": list,
                             "notFound": []
                         })
                     }
@@ -3054,6 +3143,38 @@ async fn raw_send_advances_email_state_from_implicit_email_set_response() {
 }
 
 #[tokio::test]
+async fn scheduled_draft_returns_the_existing_drafts_submission_handle() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.implicit_email_state = Some("email-after-draft-send");
+    let receipt = draft_send(
+        crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::DraftHandle("email-old".into()),
+        None,
+        Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800)),
+        u32::MAX as usize,
+    )
+    .await
+    .expect("the draft was held");
+    assert_eq!(
+        receipt.id,
+        bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(
+            "new-submission".into(),
+        )),
+    );
+    assert_eq!(
+        transport.method_sequence(),
+        [
+            "Email/get",
+            "Identity/get",
+            "Mailbox/get",
+            "EmailSubmission/set"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn draft_send_uses_implicit_email_set_state_without_a_probe() {
     let mut transport = SendTransport::new(false, false, true, false);
     transport.implicit_email_state = Some("email-after-draft-send");
@@ -3069,6 +3190,8 @@ async fn draft_send_uses_implicit_email_set_state_without_a_probe() {
         .unwrap(),
         bifrost_types::DraftHandle("email-old".to_string()),
         None,
+        None,
+        0,
     )
     .await
     .expect("submission succeeds without a post-send probe");
@@ -3132,6 +3255,8 @@ async fn draft_send_files_to_sent_even_when_the_copy_is_declined() {
             .unwrap(),
         bifrost_types::DraftHandle("email-old".to_string()),
         Some(false),
+        None,
+        0,
     )
     .await
     .expect("submission succeeds");
@@ -3249,6 +3374,8 @@ async fn raw_and_draft_sends_report_a_refused_sent_move() {
             .unwrap(),
         bifrost_types::DraftHandle("email-old".to_string()),
         None,
+        None,
+        0,
     )
     .await
     .expect("submission succeeds");
@@ -3371,6 +3498,8 @@ async fn draft_send_keeps_success_when_the_post_send_state_probe_fails() {
         .unwrap(),
         bifrost_types::DraftHandle("email-old".to_string()),
         None,
+        None,
+        0,
     )
     .await;
 
@@ -4439,6 +4568,8 @@ async fn partial_commit_draft_send_missing_submission_result_requires_a_check() 
             .unwrap(),
         bifrost_types::DraftHandle("draft".into()),
         None,
+        None,
+        0,
     )
     .await
     .unwrap_err();

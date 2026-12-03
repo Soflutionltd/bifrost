@@ -1,5 +1,4 @@
 use futures::{FutureExt as _, StreamExt as _};
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -79,7 +78,7 @@ pub(crate) struct JmapAccount {
     pub(crate) self_emails: Vec<String>,
     pub(crate) caps: AccountCapabilities,
     pub(crate) ws: push::WsState,
-    pub(crate) subscriptions: Arc<Mutex<HashMap<SubscriptionHandle, push::DataTypeSet>>>,
+    pub(crate) subscriptions: Arc<push::PushSubscriptions>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) closed: Arc<AtomicBool>,
     /// Shared teardown result. The first polled `close()` starts one
@@ -107,7 +106,7 @@ impl JmapAccount {
             self_emails,
             caps,
             ws,
-            subscriptions: Arc::new(Mutex::new(HashMap::new())),
+            subscriptions: Arc::new(push::PushSubscriptions::new()),
             shutdown,
             closed: Arc::new(AtomicBool::new(false)),
             close_completion: Arc::new(std::sync::OnceLock::new()),
@@ -607,6 +606,14 @@ impl Account for JmapAccount {
         )
     }
 
+    fn push_withdraw_scope(&self, scope: &CursorScope) {
+        self.subscriptions.set_withdrawn(scope, true);
+    }
+
+    fn push_restore_scope(&self, scope: &CursorScope) {
+        self.subscriptions.set_withdrawn(scope, false);
+    }
+
     fn push_lanes(&self) -> Vec<bifrost_types::PushLaneSpec> {
         if !self.ws.available {
             return Vec::new();
@@ -638,6 +645,7 @@ impl Account for JmapAccount {
         }
         push::session(
             self.client.clone(),
+            Arc::clone(&self.subscriptions),
             Arc::clone(&self.ws.enabled),
             Arc::clone(&self.ws.push_state),
             self.shutdown.clone(),
@@ -990,19 +998,6 @@ impl Account for JmapAccount {
         save_to_sent: Option<bool>,
         scheduled: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
-        // `scheduled_draft_send` is false here: a held JMAP submission needs
-        // an explicit envelope built from the sending identity, which this
-        // door does not assemble. Refused before anything is submitted, so a
-        // caller never gets an immediate send it asked to defer.
-        if scheduled.is_some() {
-            let err = super::error::unsupported_error(
-                AccountOperation::DraftSend,
-                None,
-                bifrost_types::UnsupportedReason::ScheduledSendUnavailable,
-                "JMAP draft_send does not schedule an existing draft",
-            );
-            return Box::pin(async move { Err(err) });
-        }
         let Some(submission) = self
             .registry
             .family(&self.registry.families.submission)
@@ -1018,7 +1013,13 @@ impl Account for JmapAccount {
         };
         // The `EmailSubmission/set` and the Sent-folder move both target
         // the resolved submission account, not necessarily `self.registry.primary.mail`.
-        pim::draft_send(submission, draft, save_to_sent)
+        pim::draft_send(
+            submission,
+            draft,
+            save_to_sent,
+            scheduled,
+            self.registry.families.max_delayed_send,
+        )
     }
 
     fn cancel_scheduled_send(
@@ -1511,9 +1512,7 @@ impl Account for JmapAccount {
             .calendars_family()
             .route(&event.0, Operand::Event, AccountOperation::EventRsvp)
         {
-            Ok((route, native)) => {
-                calendar_ops::rsvp(route, self.self_emails.clone(), EventId(native), status)
-            }
+            Ok((route, native)) => calendar_ops::rsvp(route, EventId(native), status),
             Err(error) => refused(error),
         }
     }
@@ -1528,13 +1527,9 @@ impl Account for JmapAccount {
             .calendars_family()
             .route(&event.0, Operand::Event, AccountOperation::EventRsvp)
         {
-            Ok((route, native)) => calendar_ops::rsvp_if_version(
-                route,
-                self.self_emails.clone(),
-                EventId(native),
-                status,
-                expected_version,
-            ),
+            Ok((route, native)) => {
+                calendar_ops::rsvp_if_version(route, EventId(native), status, expected_version)
+            }
             Err(error) => refused(error),
         }
     }

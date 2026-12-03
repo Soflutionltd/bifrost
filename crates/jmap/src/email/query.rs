@@ -124,6 +124,8 @@ pub(crate) enum Filter {
 /// The Cyrus mail extension capability that unlocks `attachmentName`.
 pub(crate) const CYRUS_MAIL_CAPABILITY: &str = "https://cyrusimap.org/ns/jmap/mail";
 
+pub(crate) const STALWART_CAPABILITY: &str = "urn:stalwart:jmap";
+
 #[derive(Serialize, Debug, Clone)]
 #[serde(tag = "property")]
 #[non_exhaustive]
@@ -344,6 +346,7 @@ impl QueryObject for Email {
     fn condition_capability(condition: &Filter) -> Option<&'static str> {
         match condition {
             Filter::AttachmentName { .. } => Some(CYRUS_MAIL_CAPABILITY),
+            Filter::SentBefore { .. } | Filter::SentAfter { .. } => Some(STALWART_CAPABILITY),
             _ => None,
         }
     }

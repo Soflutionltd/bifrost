@@ -642,9 +642,6 @@ async fn every_true_pim_flag_reaches_its_milestone() {
         ("set_extended_property", set_extended_property),
         // Drive and OneDrive hosting: Gmail and Graph only.
         ("host_attachment", host_attachment),
-        // A scheduled JMAP submission needs an envelope `draft_send` does not
-        // assemble.
-        ("scheduled_draft_send", scheduled_draft_send),
         // No JMAP directory surface is modelled.
         ("directory_search", directory_search),
         ("directory_enumerate", directory_enumerate),
@@ -675,6 +672,7 @@ async fn every_true_pim_flag_reaches_its_milestone() {
         ("draft_discard", draft_discard),
         ("draft_send", draft_send),
         ("scheduled_send", scheduled_send),
+        ("scheduled_draft_send", scheduled_draft_send),
         ("send_as", send_as),
         ("origination_date", origination_date),
         ("search", search),
@@ -1057,6 +1055,48 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
             .draft_send(DraftHandle("d1".to_string()), None, None)
             .await,
     );
+
+    wire.arm(vec![
+        ok(
+            "Email/get",
+            PRIMARY,
+            json!({"list": [{
+                "id": "d1",
+                "from": [{"email": "user@example.test"}],
+                "to": [{"email": "to@example.test"}],
+                "cc": [{"email": "cc@example.test"}],
+                "bcc": [{"email": "bcc@example.test"}]
+            }]}),
+        ),
+        ok(
+            "Identity/get",
+            PRIMARY,
+            json!({"list": identity_rows("user@example.test")}),
+        ),
+        mailboxes(PRIMARY),
+        forbidden("EmailSubmission/set", PRIMARY),
+    ]);
+    let (at, at_wire) = far_future();
+    let seen = report.judge(
+        "scheduled_draft_send",
+        wire,
+        account
+            .draft_send(DraftHandle("d1".to_string()), None, Some(at))
+            .await,
+    );
+    report.check(
+        "scheduled_draft_send",
+        last(&seen, "EmailSubmission/set").is_some_and(|call| {
+            let create = &call.args["create"]["submit0"];
+            create["emailId"] == json!("d1")
+                && create["envelope"]["mailFrom"]["email"] == json!("user@example.test")
+                && create["envelope"]["mailFrom"]["parameters"]["holduntil"] == json!(at_wire)
+                && create["envelope"]["rcptTo"]
+                    .as_array()
+                    .is_some_and(|to| to.len() == 3)
+        }),
+        format!("scheduled draft must submit the existing id with a held envelope: {seen:?}"),
+    );
 }
 
 async fn mail_reads(account: &dyn bifrost_types::Account, wire: &Wire, report: &mut Report) {
@@ -1405,9 +1445,15 @@ async fn calendar_doors(account: &dyn bifrost_types::Account, wire: &Wire, repor
                     "org": {"@type": "Participant", "email": "boss@example.test",
                             "roles": {"owner": true}, "participationStatus": "accepted"},
                     "me": {"@type": "Participant", "email": "user@example.test",
+                           "calendarAddress": "mailto:user@example.test",
                            "roles": {"attendee": true}, "participationStatus": "needs-action"}
                 }
             }], "notFound": []}),
+        ),
+        ok(
+            "ParticipantIdentity/get",
+            CALENDARS,
+            json!({"list": [{"id": "pi1", "calendarAddress": "mailto:user@example.test"}]}),
         ),
         forbidden("CalendarEvent/set", CALENDARS),
     ]);
@@ -1530,7 +1576,7 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
     .await;
     let pim = account.capabilities().pim_methods;
     assert!(pim.send_message && pim.draft_send && pim.identities_list && pim.send_as);
-    assert!(!pim.scheduled_send);
+    assert!(!pim.scheduled_send && !pim.scheduled_draft_send);
 
     let mut report = Report::default();
     wire.arm(vec![
@@ -1553,6 +1599,19 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
     assert_eq!(
         error.kind(),
         &AccountErrorKind::Unsupported(bifrost_types::AccountOperation::CancelScheduledSend)
+    );
+    let (at, _) = far_future();
+    let error = account
+        .draft_send(DraftHandle("d1".into()), None, Some(at))
+        .await
+        .expect_err("draft scheduling is off");
+    assert_eq!(
+        error.kind(),
+        &AccountErrorKind::Unsupported(bifrost_types::AccountOperation::DraftSend)
+    );
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(bifrost_types::UnsupportedReason::ScheduledSendUnavailable)
     );
     let (seen, problems) = wire.take();
     assert!(
