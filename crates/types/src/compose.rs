@@ -72,7 +72,7 @@ pub struct DraftHandle(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ScheduledSendHandle(pub String);
 
-/// Opaque, provider-minted token for a submission that names no object this
+/// Opaque token for a submission that names no object this
 /// account can address. Comparable and persistable, never an `ObjectId`.
 /// What it correlates with is provider-specific: IMAP's
 /// `imapmsgid1:<Message-ID>` carries the message's `Message-ID` (or, for a
@@ -80,7 +80,7 @@ pub struct ScheduledSendHandle(pub String);
 /// transmitted bytes do not carry, so it matches nothing); Graph's is
 /// the pre-send draft id, which is not guaranteed to match anything sync
 /// later reports for the Sent copy; JMAP's is the id of an Email the response
-/// proved gone.
+/// proved gone; Gmail generates a local token when the response id is empty.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CorrelationToken(pub String);
 
@@ -101,7 +101,8 @@ pub enum SubmissionRef {
     Scheduled(ScheduledSendHandle),
     /// No addressable object: IMAP without an APPENDUID-identified Sent copy,
     /// Graph's immediate sends, JMAP's Email once its `save_to_sent = false`
-    /// destroy applied or the server answered it `notFound`.
+    /// destroy applied or the server answered it `notFound`, and Gmail's
+    /// acknowledged sends with an empty message id.
     Correlation(CorrelationToken),
 }
 

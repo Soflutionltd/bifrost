@@ -332,8 +332,17 @@ fn provider_managed(
     send: AccountFuture<Result<ObjectId, AccountError>>,
 ) -> AccountFuture<Result<SendReceipt, AccountError>> {
     Box::pin(async move {
-        send.await
-            .map(|id| SendReceipt::provider_managed(bifrost_types::SubmissionRef::Message(id)))
+        let id = send.await?;
+        let submission = if id.0.is_empty() {
+            // The user expects an acknowledged send to appear sent. Reporting
+            // failure here would invite a duplicate send.
+            bifrost_types::SubmissionRef::Correlation(bifrost_types::CorrelationToken(
+                uuid::Uuid::new_v4().to_string(),
+            ))
+        } else {
+            bifrost_types::SubmissionRef::Message(id)
+        };
+        Ok(SendReceipt::provider_managed(submission))
     })
 }
 
@@ -1440,6 +1449,49 @@ mod tests {
     use bifrost_net::{AccountSpec, NetConfig, RateLimit, RetryPolicy, StaticTokenSource};
 
     use super::*;
+
+    #[tokio::test]
+    async fn gmail_send_receipts_use_correlation_for_empty_message_ids() {
+        use bifrost_net::test_support::canned;
+        use bifrost_types::SubmissionRef;
+
+        let empty_id = br#"{"id":"","threadId":"thread"}"#;
+        let script = ScriptedDispatch::new([
+            canned(reqwest::StatusCode::OK, empty_id),
+            canned(reqwest::StatusCode::OK, empty_id),
+            canned(reqwest::StatusCode::OK, br#"{"id":"draft","message":{"id":"draft-message","threadId":"thread","payload":{"mimeType":"text/plain","headers":[{"name":"To","value":"recipient@example.test"}]}}}"#),
+            canned(reqwest::StatusCode::OK, empty_id),
+            canned(reqwest::StatusCode::OK, br#"{"id":"sent","threadId":"thread"}"#),
+        ]);
+        let (account, _net) = scripted_account(&script);
+        let raw = Bytes::from_static(b"To: recipient@example.test\r\n\r\nbody");
+        let mut request = SendRequest::default();
+        request.to = vec![bifrost_types::Address::bare("recipient@example.test")];
+
+        let receipts = [
+            account.send_message(request).await.unwrap(),
+            account.send_raw_message(raw.clone(), None).await.unwrap(),
+            account
+                .draft_send(DraftHandle("draft".into()), None, None, None)
+                .await
+                .unwrap(),
+        ];
+        let mut tokens = std::collections::HashSet::new();
+        for receipt in receipts {
+            assert!(matches!(
+                receipt.sent_copy,
+                bifrost_types::SentCopy::ProviderManaged
+            ));
+            let SubmissionRef::Correlation(token) = receipt.id else {
+                panic!("expected a correlation token, got {:?}", receipt.id);
+            };
+            assert!(!token.0.is_empty());
+            assert!(tokens.insert(token.0));
+        }
+        let receipt = account.send_raw_message(raw, None).await.unwrap();
+        assert!(matches!(receipt.id, SubmissionRef::Message(id) if id.0 == "sent"));
+        assert_eq!(script.requests().len(), 5);
+    }
 
     #[test]
     fn project_hold_factory_rejects_empty_and_preserves_project_through_overrides() {
