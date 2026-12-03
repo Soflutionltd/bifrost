@@ -614,6 +614,9 @@ learns blind recipients:
   second, into the UTC Date header. An explicit `draft_send` origination
   instant makes bifrost fetch raw MIME and replace the Date in the same
   `drafts.send` call, preserving other message bytes and the thread id.
+  Replacement removes all existing Date fields and their continuations,
+  including obsolete spellings with whitespace before the colon, so
+  recipients see only the requested origination date.
   A DKIM-signed draft retains its header bytes. With no explicit instant,
   `draft_send` hands Gmail the stored draft as-is. Gmail's Sent view uses
   the server's `internalDate` on hydration.

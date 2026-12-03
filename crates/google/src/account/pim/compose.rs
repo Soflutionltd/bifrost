@@ -237,10 +237,12 @@ fn restamp_draft_date(raw: &[u8], date: &str) -> Result<Vec<u8>, AccountError> {
     let mut skip = false;
     for line in header.split_inclusive(|byte| *byte == b'\n') {
         if !matches!(line.first(), Some(b' ' | b'\t')) {
+            // Older clients can leave whitespace before the colon. Remove those
+            // Date fields too so recipients see only the requested send date.
             skip = line
                 .iter()
                 .position(|byte| *byte == b':')
-                .is_some_and(|colon| line[..colon].eq_ignore_ascii_case(b"date"));
+                .is_some_and(|colon| line[..colon].trim_ascii_end().eq_ignore_ascii_case(b"date"));
         }
         if !skip {
             result.extend_from_slice(line);
@@ -702,6 +704,20 @@ mod tests {
     use super::super::test_support::scripted_client;
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn restamp_draft_date_replaces_obsolete_date_fields() {
+        let raw = b"To: recipient@example.test\r\n\
+                    Date : stale\r\n\tfolded date\r\n\
+                    dAtE\t : also stale\r\n\
+                    X-Date: keep\r\n\r\nDate : body";
+        let date = "Thu, 01 Jan 1970 00:00:00 +0000";
+        let expected = b"Date: Thu, 01 Jan 1970 00:00:00 +0000\r\n\
+                         To: recipient@example.test\r\n\
+                         X-Date: keep\r\n\r\nDate : body";
+
+        assert_eq!(restamp_draft_date(raw, date).unwrap(), expected);
+    }
 
     #[tokio::test]
     async fn decoded_http_5xx_gates_raw_send_replay_on_observation() {
