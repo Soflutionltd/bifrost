@@ -16,7 +16,7 @@ use crate::{
 
 /// Latest ledger version that introduced a shared vocabulary tag.
 /// Advance beyond the current sync ledger version when adding new tags.
-pub const VOCABULARY_VERSION: u32 = 18;
+pub const VOCABULARY_VERSION: u32 = 19;
 
 /// First ledger version that knows `TransportErrorKind::ProxyAuthentication`
 /// (transport subtag 3).
@@ -27,6 +27,9 @@ pub const MANAGE_SIEVE_PROTOCOL_VERSION: u32 = 16;
 
 /// First ledger version that knows `ErrorScope::Recipient` (tag 16).
 pub const RECIPIENT_SCOPE_VERSION: u32 = 17;
+
+/// First ledger version with the Filter error-scope tag.
+pub const FILTER_SCOPE_VERSION: u32 = 19;
 
 /// Append a coverage domain, including its scope and snapshot identity.
 pub fn encode_domain(out: &mut Vec<u8>, domain: &CoverageDomain) {
@@ -471,6 +474,10 @@ pub fn encode_error_scope(out: &mut Vec<u8>, scope: &ErrorScope) {
             out.push(9);
             write_string(out, &id.0);
         }
+        ErrorScope::Filter { id } => {
+            out.push(17);
+            write_string(out, &id.0);
+        }
         ErrorScope::Recipient { address } => {
             out.push(16);
             write_string(out, address);
@@ -521,6 +528,9 @@ pub fn decode_error_scope(reader: &mut Reader<'_>) -> Result<ErrorScope, Error> 
         },
         16 if reader.version >= RECIPIENT_SCOPE_VERSION => ErrorScope::Recipient {
             address: reader.string()?,
+        },
+        17 if reader.version >= FILTER_SCOPE_VERSION => ErrorScope::Filter {
+            id: crate::ServerFilterId(reader.string()?),
         },
         other => return Err(unknown_tag("error scope", other)),
     })
@@ -810,6 +820,24 @@ fn read_opt_string(reader: &mut Reader<'_>) -> Result<Option<String>, Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn filter_scope_round_trips_at_its_introduction_version() {
+        let scope = crate::ErrorScope::Filter {
+            id: crate::ServerFilterId("staging".into()),
+        };
+        let mut encoded = Vec::new();
+        super::encode_error_scope(&mut encoded, &scope);
+        assert_eq!(
+            super::decode_error_scope(&mut super::Reader::new(&encoded, 19)).unwrap(),
+            scope,
+        );
+        assert!(super::decode_error_scope(&mut super::Reader::new(&encoded, 18)).is_err());
+        assert_eq!(
+            serde_json::to_value(scope).unwrap(),
+            serde_json::json!({"kind": "filter", "id": "staging"}),
+        );
+    }
+
     #[test]
     fn owner_scope_wire_identity_is_distinct_and_versioned() {
         let owner = crate::ErrorScope::Owner {

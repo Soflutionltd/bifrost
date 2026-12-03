@@ -9,8 +9,10 @@ use crate::headers::references_from_header;
 use crate::types::{GmailHeader, GmailMessage, GmailPayload};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bifrost_types::{
-    AccountError, AccountFuture, AccountStream, Address, AttachmentHandle, AttachmentInline,
-    DraftHandle, DraftPatch, IdentityId, ObjectId, SendRequest,
+    AccountError, AccountFuture, AccountStream, Address, Application, AttachmentHandle,
+    AttachmentInline, DraftHandle, DraftPatch, ErrorScope, IdentityId, ObjectId,
+    PartialCommitBuilder, PrimaryLeg, SendRequest, StepEffect, StepReplay, StepTargets, TargetRef,
+    TargetRole,
 };
 use bytes::Bytes;
 use std::sync::Arc;
@@ -40,7 +42,7 @@ pub(crate) fn send_message(
         let message = client
             .send_message(&raw, doc.thread_id.as_deref())
             .await
-            .map_err(|e| account_error_for(e, error::GmailErrorContext::send()))?;
+            .map_err(|e| submission_error(e, error::GmailErrorContext::send(), None))?;
         Ok(ObjectId(message.id))
     })
 }
@@ -61,7 +63,7 @@ pub(crate) fn send_raw_message(
         let message = client
             .send_message(&encoded, None)
             .await
-            .map_err(|e| account_error_for(e, error::GmailErrorContext::send()))?;
+            .map_err(|e| submission_error(e, error::GmailErrorContext::send(), None))?;
         Ok(ObjectId(message.id))
     })
 }
@@ -144,35 +146,154 @@ pub(crate) fn draft_discard(
 pub(crate) fn draft_send(
     client: Arc<GmailClient>,
     draft: DraftHandle,
+    origination_date: Option<std::time::SystemTime>,
 ) -> AccountFuture<Result<ObjectId, AccountError>> {
     Box::pin(async move {
         let operation = bifrost_types::AccountOperation::DraftSend;
+        let ctx = error::GmailErrorContext::draft(operation);
+        let date = origination_date
+            .map(|at| {
+                bifrost_types::compose::validate_origination_date(
+                    at,
+                    bifrost_types::Protocol::Gmail,
+                    operation,
+                )
+            })
+            .transpose()?;
+        let format = if date.is_some() { "raw" } else { "full" };
         let existing = client
-            .get_draft(&draft.0, "full")
+            .get_draft(&draft.0, format)
             .await
-            .map_err(|e| account_error_for(e, error::GmailErrorContext::draft(operation)))?;
-        let headers = message_headers(&existing.message);
-        let to = checked_address_list(headers, "To", operation)?;
-        let cc = checked_address_list(headers, "Cc", operation)?;
-        let bcc = checked_address_list(headers, "Bcc", operation)?;
-        bifrost_types::compose::validate_send_recipients(
-            &to,
-            &cc,
-            &bcc,
-            bifrost_types::Protocol::Gmail,
-        )?;
-        // Validate the stored recipient snapshot without rewriting the draft.
-        // Users expect empty or unrepresentable recipients to fail before send.
-        // Gmail has no conditional drafts.send: a concurrent editor can still
-        // replace the draft between this read and submission.
-        let message = client.send_draft(&draft.0).await.map_err(|e| {
-            account_error_for(
-                e,
-                error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftSend),
+            .map_err(|e| account_error_for(e, ctx.clone()))?;
+        let replacement = if let Some(date) = date {
+            let raw = existing.message.raw.as_deref().ok_or_else(|| {
+                account_error_for(
+                    crate::Error::missing_field("raw", "Gmail draft omitted the raw message"),
+                    ctx.clone(),
+                )
+            })?;
+            let raw = decode_base64url_nopad(raw).map_err(|e| account_error_for(e, ctx.clone()))?;
+            let date = bifrost_mime::format_rfc5322_date(date)?;
+            Some(URL_SAFE_NO_PAD.encode(restamp_draft_date(&raw, &date)?))
+        } else {
+            let headers = message_headers(&existing.message);
+            let to = checked_address_list(headers, "To", operation)?;
+            let cc = checked_address_list(headers, "Cc", operation)?;
+            let bcc = checked_address_list(headers, "Bcc", operation)?;
+            bifrost_types::compose::validate_send_recipients(
+                &to,
+                &cc,
+                &bcc,
+                bifrost_types::Protocol::Gmail,
+            )?;
+            None
+        };
+        // A queued send keeps the user's press-Send time. Supply the edited
+        // MIME in this POST, so a failed send needs no separate draft update.
+        let message = client
+            .send_draft(
+                &draft.0,
+                replacement
+                    .as_deref()
+                    .map(|raw| (raw, existing.message.thread_id.as_str())),
             )
-        })?;
+            .await
+            .map_err(|e| submission_error(e, ctx, Some(ObjectId(existing.message.id))))?;
         Ok(ObjectId(message.id))
     })
+}
+
+fn restamp_draft_date(raw: &[u8], date: &str) -> Result<Vec<u8>, AccountError> {
+    let operation = bifrost_types::AccountOperation::DraftSend;
+    let malformed = || {
+        account_error_for(
+            crate::Error::invalid_request(operation, "malformed raw draft header block"),
+            error::GmailErrorContext::draft(operation),
+        )
+    };
+    let mut header_len = 0;
+    for line in raw.split_inclusive(|byte| *byte == b'\n') {
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
+        header_len += line.len();
+    }
+    let (header, tail) = raw.split_at(header_len);
+    let headers = bifrost_mime::HeaderMap::parse(header);
+    validate_header_recipients(&headers, operation)?;
+    if headers.get("DKIM-Signature").is_some() {
+        return Ok(raw.to_vec());
+    }
+    if tail.is_empty() || matches!(header.first(), Some(b' ' | b'\t')) {
+        return Err(malformed());
+    }
+    let newline = if tail.starts_with(b"\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut result = format!("Date: {date}{newline}").into_bytes();
+    let mut skip = false;
+    for line in header.split_inclusive(|byte| *byte == b'\n') {
+        if !matches!(line.first(), Some(b' ' | b'\t')) {
+            skip = line
+                .iter()
+                .position(|byte| *byte == b':')
+                .is_some_and(|colon| line[..colon].eq_ignore_ascii_case(b"date"));
+        }
+        if !skip {
+            result.extend_from_slice(line);
+        }
+    }
+    result.extend_from_slice(tail);
+    Ok(result)
+}
+
+fn submission_error(
+    error: crate::error::Error,
+    context: error::GmailErrorContext,
+    message: Option<ObjectId>,
+) -> AccountError {
+    fn net_status(error: &bifrost_net::Error) -> Option<u16> {
+        match error.terminal() {
+            bifrost_net::Error::Status { code, .. } => Some(code.as_u16()),
+            bifrost_net::Error::RetryBudgetExhausted { final_response, .. } => final_response
+                .as_ref()
+                .map(|response| response.status.as_u16()),
+            _ => None,
+        }
+    }
+    let status = match &error {
+        crate::error::Error::Response(response) => Some(response.status),
+        crate::error::Error::Net(error) => net_status(error),
+        crate::error::Error::ObservedNet(error) => net_status(&error.error),
+        _ => None,
+    };
+    let error = account_error_for(error, context);
+    let application = Application::from_http_submission(&error, status);
+    if !status.is_some_and(|status| (500..600).contains(&status))
+        || application != Application::Uncertain
+    {
+        return error;
+    }
+    // This is the message from the draft snapshot. A concurrent edit can
+    // replace it before the POST, so it is only an observation starting point.
+    let targets = message.map_or_else(StepTargets::unknown, |id| {
+        StepTargets::at_least(vec![TargetRef::new(
+            TargetRole::Subject,
+            ErrorScope::Message { id },
+        )])
+    });
+    error
+        .into_builder()
+        .partial_commit(PartialCommitBuilder::new(PrimaryLeg::new(
+            StepEffect::Submitted,
+            targets,
+            StepReplay::Blocking,
+            application,
+        )))
+        .try_build()
+        .expect("valid uncertain Gmail submission")
 }
 
 async fn document_from_message(
@@ -581,6 +702,25 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
+    async fn decoded_http_5xx_gates_raw_send_replay_on_observation() {
+        let (client, script) = scripted_client(vec![bifrost_net::test_support::Canned::Response {
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            headers: reqwest::header::HeaderMap::new(),
+            body: Bytes::from_static(br#"{"error":{"code":500,"message":"backend error"}}"#),
+        }]);
+        let raw = Bytes::from_static(b"To: recipient@example.test\r\n\r\nbody");
+        let error = send_raw_message(client, raw, None).await.unwrap_err();
+        let record = error.partial_commit().unwrap();
+        assert_eq!(record.primary().effect, Some(StepEffect::Submitted));
+        assert_eq!(record.primary().application, Application::Uncertain);
+        assert_eq!(
+            record.plan().replay,
+            bifrost_types::ReplaySafety::AfterObservation
+        );
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test]
     async fn raw_send_rejects_empty_or_lossy_recipients_before_dispatch() {
         for raw in [
             "From: sender@example.test\r\n\r\nbody",
@@ -656,13 +796,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn draft_send_supplies_the_queued_date_with_replacement_mime() {
+        use bifrost_net::test_support::Canned;
+
+        let raw = b"To: recipient@example.test\r\nDate: old\r\n continued\r\n\r\nbody\r\n";
+        let (client, script) = scripted_client(vec![
+            Canned::Response {
+                status: reqwest::StatusCode::OK,
+                headers: reqwest::header::HeaderMap::new(),
+                body: Bytes::from(
+                    serde_json::json!({
+                        "id": "draft",
+                        "message": {"id": "message", "threadId": "thread", "raw": URL_SAFE_NO_PAD.encode(raw)}
+                    })
+                    .to_string(),
+                ),
+            },
+            ok_json(br#"{"id":"sent","threadId":"thread"}"#),
+        ]);
+        draft_send(
+            client,
+            DraftHandle("draft".into()),
+            Some(std::time::UNIX_EPOCH),
+        )
+        .await
+        .unwrap();
+
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        let body: serde_json::Value =
+            serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["id"], "draft");
+        assert_eq!(body["message"]["threadId"], "thread");
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(body["message"]["raw"].as_str().unwrap())
+                .unwrap(),
+            b"Date: Thu, 1 Jan 1970 00:00:00 +0000\r\nTo: recipient@example.test\r\n\r\nbody\r\n"
+        );
+    }
+
+    #[tokio::test]
     async fn stored_draft_send_rejects_empty_or_lossy_recipients_before_post() {
         for body in [
             br#"{"id":"draft","message":{"id":"message","threadId":"thread","payload":{"mimeType":"text/plain","headers":[]}}}"#.as_slice(),
             br#"{"id":"draft","message":{"id":"message","threadId":"thread","payload":{"mimeType":"text/plain","headers":[{"name":"To","value":"kept@example.test, rejected-item"}]}}}"#.as_slice(),
         ] {
             let (client, script) = scripted_client(vec![ok_json(body)]);
-            let error = draft_send(client, DraftHandle("draft".into())).await.unwrap_err();
+            let error = draft_send(client, DraftHandle("draft".into()), None).await.unwrap_err();
             assert_eq!(error.kind(), &bifrost_types::AccountErrorKind::Request(
                 bifrost_types::RequestErrorKind::Malformed,
             ));
@@ -679,7 +860,7 @@ mod tests {
             ok_json(br#"{"id":"sent","threadId":"thread"}"#),
         ]);
         assert_eq!(
-            draft_send(client, DraftHandle("draft".into()))
+            draft_send(client, DraftHandle("draft".into()), None)
                 .await
                 .unwrap()
                 .0,

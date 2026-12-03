@@ -364,6 +364,7 @@ impl Account for RecorderAccount {
         _draft: DraftHandle,
         _save_to_sent: Option<bool>,
         _scheduled: Option<std::time::SystemTime>,
+        _origination_date: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
         Box::pin(async { Err(unsupported(AccountOperation::DraftSend)) })
     }

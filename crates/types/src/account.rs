@@ -1089,6 +1089,11 @@ pub trait Account: Send + Sync {
     /// time the draft already carries, so such a draft can still be deferred
     /// by the server, and the receipt then holds no cancel handle.
     ///
+    /// `origination_date` carries the instant the user pressed Send for
+    /// an outbox replay. IMAP and Gmail use it for the submitted Date,
+    /// preserving the bytes of a DKIM-signed draft. Graph leaves the
+    /// date to Exchange. The instant is independent of the delivery schedule.
+    ///
     /// This is also the retry door for a `send_message` whose draft leg
     /// committed and whose later leg failed (Graph): the failure's
     /// partial-commit record names the created draft as its subject target,
@@ -1100,6 +1105,7 @@ pub trait Account: Send + Sync {
         draft: DraftHandle,
         save_to_sent: Option<bool>,
         scheduled: Option<std::time::SystemTime>,
+        origination_date: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>>;
 
     /// Cancel a previously scheduled (not yet delivered) send. `handle`

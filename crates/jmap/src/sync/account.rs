@@ -997,7 +997,22 @@ impl Account for JmapAccount {
         draft: DraftHandle,
         save_to_sent: Option<bool>,
         scheduled: Option<std::time::SystemTime>,
+        origination_date: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
+        // RFC 8621 makes an existing Email's `sentAt` immutable, so a stored
+        // draft cannot be restamped in place. Honouring the instant needs a
+        // replacement Email; until then refuse rather than send a Date the
+        // user did not ask for. `pim_methods.origination_date` stays true
+        // because it describes `send_message`, which writes `sentAt` at create.
+        if origination_date.is_some() {
+            let err = super::error::unsupported_error(
+                AccountOperation::DraftSend,
+                None,
+                bifrost_types::UnsupportedReason::RequestShape,
+                "JMAP cannot restamp a stored draft's origination date",
+            );
+            return Box::pin(async move { Err(err) });
+        }
         let Some(submission) = self
             .registry
             .family(&self.registry.families.submission)

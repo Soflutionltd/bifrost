@@ -3417,7 +3417,7 @@ subject target, by its retry handle: the native id for a primary-mailbox draft,
 owner-qualified (the scheduled-send handle codec) for a send-as draft in a shared
 mailbox. The draft is kept, not compensated: an Outlook user whose send failed
 expects the message to still be there, once. A retry of that send is
-`draft_send(handle, save_to_sent, scheduled)`, never `send_message` again, so
+`draft_send(handle, save_to_sent, scheduled, origination_date)`, never `send_message` again, so
 however many attempts fail exactly one draft remains. How to resume follows the
 failed leg. After a failed `/send` (primary `Submitted`) any requested stamp is
 already committed, so the retry passes `scheduled = None` and issues only
@@ -3443,6 +3443,10 @@ definite failure with nothing committed in the call is the bare leaf, since the
 draft is untouched and the same call is the retry; a stamp committed before a
 failed `/send` is a committed `Updated` step; an uncertain leg is an uncertain
 primary.
+An HTTP 5xx from `/send` records an uncertain `Submitted` primary because
+Exchange may already have queued the message. The caller observes the draft
+or Sent state before retrying. Graph's `origination_date` capability is false.
+Exchange owns the date for structured sends and draft submissions.
 
 The batch write transport drains every response and the missing-id sweep into
 BatchProgress. Public write owners choose Updated Repeatable, Deleted Repeatable

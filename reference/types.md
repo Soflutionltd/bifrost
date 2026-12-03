@@ -900,6 +900,16 @@ whose overlap cannot be established locally.
 
 ## Submission validation and reverse paths
 
+`Account::draft_send` takes an optional origination instant after its
+schedule. It carries the time the user pressed Send independently of deferred
+delivery. IMAP and Gmail use it to finalize the Date for unsigned drafts. Exchange
+owns the date for Graph draft submissions, which ignore the instant. JMAP
+refuses a supplied instant as `Unsupported(DraftSend)` with
+`UnsupportedReason::RequestShape` before any request, because a stored
+Email's `sentAt` is immutable; its `pim_methods.origination_date` stays true
+because that flag describes `send_message`. Dav-only accounts refuse
+`draft_send` outright.
+
 `SendRequest::validate_recipients` and `compose::validate_send_recipients`
 own the requirement for at least one To, Cc or Bcc recipient. Draft patches
 are partial updates, so validate the resolved draft rather than a patch alone.

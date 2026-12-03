@@ -900,6 +900,7 @@ impl Account for GoogleAccount {
         draft: DraftHandle,
         _save_to_sent: Option<bool>,
         scheduled: Option<std::time::SystemTime>,
+        origination_date: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
         if scheduled.is_some() {
             return self.shutdown_future(
@@ -911,7 +912,11 @@ impl Account for GoogleAccount {
         // `send_message` documents for `SendRequest::save_to_sent`.
         self.shutdown_future(
             AccountOperation::DraftSend,
-            provider_managed(pim::draft_send(Arc::clone(&self.client), draft)),
+            provider_managed(pim::draft_send(
+                Arc::clone(&self.client),
+                draft,
+                origination_date,
+            )),
         )
     }
 

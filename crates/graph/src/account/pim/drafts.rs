@@ -112,8 +112,14 @@ pub(crate) async fn draft_send(
     }
     send_draft_message(client, &native, operation)
         .await
-        .map_err(|e| {
-            super::send::send_progress_error(e, &draft, false, deferred.is_some(), true)
+        .map_err(|(error, application)| {
+            super::send::submission_progress_error(
+                error,
+                &draft,
+                false,
+                deferred.is_some(),
+                application,
+            )
         })?;
     evict_draft_etag(&account, owner, &native).await;
     if deferred.is_some() {
@@ -396,7 +402,7 @@ pub(super) async fn send_draft_message(
     client: &GraphClient,
     draft: &DraftHandle,
     operation: AccountOperation,
-) -> Result<(), AccountError> {
+) -> Result<(), (AccountError, bifrost_types::Application)> {
     let path = format!(
         "{}/messages/{}/send",
         client.api_path_prefix(),
@@ -405,5 +411,26 @@ pub(super) async fn send_draft_message(
     client
         .post_empty(Resource::Outlook, &path, bifrost_net::ReplayPolicy::Never)
         .await
-        .map_err(|e| into_account_error(e, GraphErrorContext::graph(operation)))
+        .map_err(|error| {
+            let status = submission_status(&error);
+            let leaf = into_account_error(error, GraphErrorContext::graph(operation));
+            let application = bifrost_types::Application::from_http_submission(&leaf, status);
+            (leaf, application)
+        })
+}
+
+fn submission_status(error: &crate::error::GraphError) -> Option<u16> {
+    use crate::error::GraphError;
+    match error {
+        GraphError::Response(response) => Some(response.status.as_u16()),
+        GraphError::MailboxContext { source, .. } => submission_status(source),
+        GraphError::Net(error) => match error.terminal() {
+            bifrost_net::Error::Status { code, .. } => Some(code.as_u16()),
+            bifrost_net::Error::RetryBudgetExhausted { final_response, .. } => final_response
+                .as_ref()
+                .map(|response| response.status.as_u16()),
+            _ => None,
+        },
+        _ => None,
+    }
 }

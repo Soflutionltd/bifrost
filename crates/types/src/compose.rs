@@ -348,30 +348,10 @@ impl SendRequest {
         &self,
         protocol: crate::Protocol,
     ) -> Result<jiff::Timestamp, crate::AccountError> {
-        let Some(at) = self.origination_date else {
-            return Ok(floor_to_second(jiff::Timestamp::now()));
-        };
-        let reject = || {
-            crate::AccountErrorBuilder::new(crate::PrimaryCause::Request(
-                crate::RequestCause::InvalidArgument {
-                    field: Some("origination_date"),
-                    message: Some(crate::DiagnosticText::user_safe(
-                        "origination date must fall in the years 1900 to 9999",
-                    )),
-                },
-            ))
-            .operation(crate::AccountOperation::Send)
-            .protocol(protocol)
-            .try_build()
-            .expect("valid origination-date rejection")
-        };
-        let at = jiff::Timestamp::try_from(at).map_err(|_| reject())?;
-        let at = floor_to_second(at);
-        let year = at.to_zoned_datetime(jiff::tz::TimeZone::UTC).year();
-        if !(1900..=9999).contains(&year) {
-            return Err(reject());
-        }
-        Ok(at)
+        self.origination_date.map_or_else(
+            || Ok(floor_to_second(jiff::Timestamp::now())),
+            |at| validate_origination_date(at, protocol, crate::AccountOperation::Send),
+        )
     }
 
     /// Reject a send with no To, Cc or Bcc recipients before provider I/O,
@@ -382,6 +362,40 @@ impl SendRequest {
     ) -> Result<(), crate::AccountError> {
         validate_send_recipients(&self.to, &self.cc, &self.bcc, protocol)
     }
+}
+
+/// Validate and floor an explicit origination instant before provider I/O.
+///
+/// # Errors
+///
+/// Returns `Request(InvalidArgument)` for an instant outside the RFC 5322
+/// year range `1900..=9999` or an unrepresentable timestamp.
+pub fn validate_origination_date(
+    at: std::time::SystemTime,
+    protocol: crate::Protocol,
+    operation: crate::AccountOperation,
+) -> Result<jiff::Timestamp, crate::AccountError> {
+    let reject = || {
+        crate::AccountErrorBuilder::new(crate::PrimaryCause::Request(
+            crate::RequestCause::InvalidArgument {
+                field: Some("origination_date"),
+                message: Some(crate::DiagnosticText::user_safe(
+                    "origination date must fall in the years 1900 to 9999",
+                )),
+            },
+        ))
+        .operation(operation)
+        .protocol(protocol)
+        .try_build()
+        .expect("valid origination-date rejection")
+    };
+    let at = jiff::Timestamp::try_from(at).map_err(|_| reject())?;
+    let at = floor_to_second(at);
+    let year = at.to_zoned_datetime(jiff::tz::TimeZone::UTC).year();
+    if !(1900..=9999).contains(&year) {
+        return Err(reject());
+    }
+    Ok(at)
 }
 
 /// Floor to the containing whole second. `as_second` truncates toward the

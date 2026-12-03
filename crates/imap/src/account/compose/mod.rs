@@ -244,8 +244,15 @@ pub(crate) fn draft_send(
     account: ImapAccount,
     draft: DraftHandle,
     save_to_sent: Option<bool>,
+    origination_date: Option<std::time::SystemTime>,
 ) -> AccountFuture<Result<SendReceipt, AccountError>> {
-    draft_send_with_clock(account, draft, save_to_sent, jiff::Timestamp::now)
+    draft_send_with_clock(
+        account,
+        draft,
+        save_to_sent,
+        origination_date,
+        jiff::Timestamp::now,
+    )
 }
 
 /// `draft_send` with the send-time clock injected, so a scripted test can
@@ -256,6 +263,7 @@ pub(super) fn draft_send_with_clock(
     account: ImapAccount,
     draft: DraftHandle,
     save_to_sent: Option<bool>,
+    origination_date: Option<std::time::SystemTime>,
     now: fn() -> jiff::Timestamp,
 ) -> AccountFuture<Result<SendReceipt, AccountError>> {
     Box::pin(async move {
@@ -270,14 +278,22 @@ pub(super) fn draft_send_with_clock(
             return Err(super::error::unsupported(AccountOperation::DraftSend));
         };
 
+        let origination_date = origination_date
+            .map(|at| {
+                bifrost_types::compose::validate_origination_date(
+                    at,
+                    bifrost_types::Protocol::Imap,
+                    AccountOperation::DraftSend,
+                )
+            })
+            .transpose()?;
         let decoded = decode_object_id(&ObjectId(draft.0.clone()), AccountOperation::DraftSend)?;
         require_draft_folder(&account, &decoded, AccountOperation::DraftSend).await?;
         let raw = fetch_full_message(&account, &decoded).await?;
-        // Finalize: the saved `Date` is the save time; the message is ready
-        // for delivery now. Both the transmitted body and the Sent copy
-        // below derive from these restamped bytes, so they agree.
-        let raw: bytes::Bytes =
-            restamp_draft_date(&raw, now(), AccountOperation::DraftSend)?.into();
+        // An outbox replay keeps the time the user pressed Send. Both
+        // the transmitted body and the Sent copy derive from these bytes.
+        let date = origination_date.unwrap_or_else(now);
+        let raw: bytes::Bytes = restamp_draft_date(&raw, date, AccountOperation::DraftSend)?.into();
 
         // Parse the draft headers to build the envelope: To/Cc/Bcc drive
         // RCPT TO, From/Sender drive MAIL FROM. The Bcc header is folded

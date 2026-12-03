@@ -76,7 +76,9 @@ pub(crate) async fn send_message(
     }
     send_draft_message(client, &draft, AccountOperation::Send)
         .await
-        .map_err(|e| send_progress_error(e, &retry_handle, true, scheduled.is_some(), true))?;
+        .map_err(|(error, application)| {
+            submission_progress_error(error, &retry_handle, true, scheduled.is_some(), application)
+        })?;
     evict_draft_etag(&account, owner, &draft).await;
     // For a scheduled send-as, the draft lives in the shared mailbox, not
     // `/me`; the cancel/reschedule handle must carry the owning mailbox so
@@ -124,7 +126,9 @@ pub(crate) async fn send_raw_message(
     let draft = send_created_draft(&created, "Graph MIME import did not return an id")?;
     send_draft_message(client, &draft, AccountOperation::Send)
         .await
-        .map_err(|e| send_progress_error(e, &draft, true, false, true))?;
+        .map_err(|(error, application)| {
+            submission_progress_error(error, &draft, true, false, application)
+        })?;
     evict_draft_etag(&account, None, &draft).await;
     Ok(sent_draft_correlation(&draft))
 }
@@ -388,7 +392,29 @@ pub(super) fn send_progress_error(
     stamped: bool,
     submission: bool,
 ) -> AccountError {
-    if !created && !stamped && Application::from_leaf(&error) != Application::Uncertain {
+    let application = Application::from_leaf(&error);
+    progress_error(error, draft, created, stamped, submission, application)
+}
+
+pub(super) fn submission_progress_error(
+    error: AccountError,
+    draft: &DraftHandle,
+    created: bool,
+    stamped: bool,
+    application: Application,
+) -> AccountError {
+    progress_error(error, draft, created, stamped, true, application)
+}
+
+fn progress_error(
+    error: AccountError,
+    draft: &DraftHandle,
+    created: bool,
+    stamped: bool,
+    submission: bool,
+    application: Application,
+) -> AccountError {
+    if !created && !stamped && application != Application::Uncertain {
         return error;
     }
     let targets = StepTargets::complete(vec![TargetRef::new(
@@ -409,7 +435,7 @@ pub(super) fn send_progress_error(
         } else {
             StepReplay::Repeatable
         },
-        Application::from_leaf(&error),
+        application,
     ));
     if created {
         record.committed(StepEffect::Created, targets.clone(), StepReplay::Repeatable);

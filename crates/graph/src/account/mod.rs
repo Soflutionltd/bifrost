@@ -983,7 +983,10 @@ impl Account for GraphAccount {
         draft: DraftHandle,
         _save_to_sent: Option<bool>,
         scheduled: Option<std::time::SystemTime>,
+        _origination_date: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
+        // `pim_methods.origination_date` is false: Exchange stamps the Date
+        // itself, and the instant is ignored as for `send_message`.
         let account = self.clone();
         // Graph files the Sent copy server-side and has no toggle for it,
         // exactly as `send_message` documents for `SendRequest::save_to_sent`.

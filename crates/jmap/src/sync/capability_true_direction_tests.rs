@@ -1052,7 +1052,7 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
         "draft_send",
         wire,
         account
-            .draft_send(DraftHandle("d1".to_string()), None, None)
+            .draft_send(DraftHandle("d1".to_string()), None, None, None)
             .await,
     );
 
@@ -1081,7 +1081,7 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
         "scheduled_draft_send",
         wire,
         account
-            .draft_send(DraftHandle("d1".to_string()), None, Some(at))
+            .draft_send(DraftHandle("d1".to_string()), None, Some(at), None)
             .await,
     );
     report.check(
@@ -1602,7 +1602,7 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
     );
     let (at, _) = far_future();
     let error = account
-        .draft_send(DraftHandle("d1".into()), None, Some(at))
+        .draft_send(DraftHandle("d1".into()), None, Some(at), None)
         .await
         .expect_err("draft scheduling is off");
     assert_eq!(
@@ -1612,6 +1612,25 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
     assert_eq!(
         error.unsupported_reason(),
         Some(bifrost_types::UnsupportedReason::ScheduledSendUnavailable)
+    );
+    // A stored draft's `sentAt` is immutable, so a queued origination
+    // instant is refused before any wire contact rather than dropped.
+    let error = account
+        .draft_send(
+            DraftHandle("d1".into()),
+            None,
+            None,
+            Some(std::time::UNIX_EPOCH),
+        )
+        .await
+        .expect_err("draft origination date cannot be honoured");
+    assert_eq!(
+        error.kind(),
+        &AccountErrorKind::Unsupported(bifrost_types::AccountOperation::DraftSend)
+    );
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(bifrost_types::UnsupportedReason::RequestShape)
     );
     let (seen, problems) = wire.take();
     assert!(

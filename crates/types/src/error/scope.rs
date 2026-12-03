@@ -46,6 +46,10 @@ pub enum ErrorScope {
         id: ContactId,
     },
     ContactCollection,
+    /// A provider-native server filter or script.
+    Filter {
+        id: crate::ServerFilterId,
+    },
     /// A read-only directory gateway, identified by its resolved URL.
     DirectoryGateway {
         url: String,
@@ -74,6 +78,7 @@ impl ErrorScope {
             Self::Calendar { .. } | Self::CalendarCollection => Some(ResourceKind::Calendar),
             Self::Event { .. } => Some(ResourceKind::Event),
             Self::Contact { .. } | Self::ContactCollection => Some(ResourceKind::Contact),
+            Self::Filter { .. } => Some(ResourceKind::Filter),
             Self::Owner { .. }
             | Self::Submission { .. }
             | Self::CloudFile { .. }
@@ -101,6 +106,7 @@ impl ErrorScope {
             Self::Calendar { id } => Some(&id.0),
             Self::Event { id } => Some(&id.0),
             Self::Contact { id } => Some(&id.0),
+            Self::Filter { id } => Some(&id.0),
             Self::UploadSession
             | Self::Account
             | Self::Namespace { .. }
@@ -167,6 +173,7 @@ fn scope_fields(scope: &ErrorScope) -> ScopeFields<'_> {
         ErrorScope::Event { id } => fields.push("kind", "event").push("id", &id.0),
         ErrorScope::CalendarCollection => fields.push("kind", "calendar_collection"),
         ErrorScope::Contact { id } => fields.push("kind", "contact").push("id", &id.0),
+        ErrorScope::Filter { id } => fields.push("kind", "filter").push("id", &id.0),
         ErrorScope::ContactCollection => fields.push("kind", "contact_collection"),
         ErrorScope::DirectoryGateway { url } => {
             fields.push("kind", "directory_gateway").push("url", url)
@@ -774,6 +781,13 @@ mod tests {
             ),
             (ErrorScope::Submission { id: "s".into() }, None, Some("s")),
             (ErrorScope::CloudFile { id: "f".into() }, None, Some("f")),
+            (
+                ErrorScope::Filter {
+                    id: crate::ServerFilterId("staging".into()),
+                },
+                Some(ResourceKind::Filter),
+                Some("staging"),
+            ),
             (ErrorScope::UploadSession, None, None),
             (ErrorScope::Account, None, None),
             (ErrorScope::Cursor(CursorScope::Account), None, None),

@@ -296,13 +296,17 @@ impl GmailApi {
         .await
     }
 
-    pub(crate) async fn send_draft(&self, draft_id: &str) -> Result<GmailMessage> {
-        self.post(
-            "/drafts/send",
-            &json!({ "id": draft_id }),
-            bifrost_net::ReplayPolicy::Never,
-        )
-        .await
+    pub(crate) async fn send_draft(
+        &self,
+        draft_id: &str,
+        replacement: Option<(&str, &str)>,
+    ) -> Result<GmailMessage> {
+        let mut body = json!({ "id": draft_id });
+        if let Some((raw, thread_id)) = replacement {
+            body["message"] = json!({ "raw": raw, "threadId": thread_id });
+        }
+        self.post("/drafts/send", &body, bifrost_net::ReplayPolicy::Never)
+            .await
     }
 
     pub(crate) async fn list_send_as(&self) -> Result<Vec<GmailSendAs>> {

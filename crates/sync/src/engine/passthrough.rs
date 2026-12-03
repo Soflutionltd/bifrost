@@ -730,9 +730,10 @@ impl SyncEngine {
         draft: bifrost_types::DraftHandle,
         save_to_sent: Option<bool>,
         scheduled: Option<std::time::SystemTime>,
+        origination_date: Option<std::time::SystemTime>,
     ) -> Result<bifrost_types::SendReceipt, Error> {
         self.direct_call(account_id, |account| {
-            account.draft_send(draft, save_to_sent, scheduled)
+            account.draft_send(draft, save_to_sent, scheduled, origination_date)
         })
         .await
     }

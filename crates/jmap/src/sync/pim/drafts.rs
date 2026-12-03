@@ -54,6 +54,39 @@ pub(crate) fn attachment_upload<C: crate::core::capability::Capability>(
     })
 }
 
+// Preserve an explicitly supplied From (including a clear). For an
+// identity-only create, persist the sender the user chose.
+async fn apply_draft_identity(
+    mail: &MailAccount,
+    mut patch: bifrost_types::DraftPatch,
+) -> Result<bifrost_types::DraftPatch, AccountError> {
+    let operation = AccountOperation::DraftCreate;
+    if let (None, Some(identity)) = (&patch.from, patch.identity.as_ref()) {
+        let selected = super::settings::primary_sending_identity(mail, identity)
+            .await
+            .map_err(|error| {
+                error
+                    .into_builder()
+                    .operation(operation)
+                    .try_build()
+                    .expect("valid JMAP draft identity error")
+            })?;
+        if selected.id != identity.0 {
+            return Err(crate::sync::error::unsupported_error(
+                operation,
+                None,
+                bifrost_types::UnsupportedReason::IdentitySelection,
+                "JMAP did not return the requested sending identity",
+            ));
+        }
+        patch.from = Some(Some(bifrost_types::Address {
+            name: selected.name,
+            address: selected.email,
+        }));
+    }
+    Ok(patch)
+}
+
 pub(crate) fn draft_create(
     mail: MailAccount,
     patch: bifrost_types::DraftPatch,
@@ -61,6 +94,7 @@ pub(crate) fn draft_create(
     let email_states = mail.email_states.clone();
 
     Box::pin(async move {
+        let patch = apply_draft_identity(&mail, patch).await?;
         let draft_mailbox =
             role_mailbox(&mail, FolderRole::Drafts, AccountOperation::DraftCreate).await?;
         let create = build_email_create_from_draft(
@@ -103,6 +137,8 @@ pub(crate) fn draft_update(
     patch: bifrost_types::DraftPatch,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
+        // RFC 8621 section 4.1.3 makes From immutable. Persisting an
+        // identity change on an existing draft requires a replacement Email.
         let email_id = EmailId::new(draft.0);
         let mut email_patch = EmailPatch::default();
         apply_draft_patch_to_email_patch(

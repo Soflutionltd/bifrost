@@ -69,6 +69,40 @@ async fn raw_mime_import_posts_the_base64_octets_as_text_plain() {
     assert_eq!(requests[1].raw_body, None);
 }
 
+#[tokio::test]
+async fn decoded_http_5xx_on_draft_send_requires_observation() {
+    // A 500 already classifies as uncertain; a 501 classifies as a definite
+    // refusal and is the status the submission rule changes.
+    for status in [
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        reqwest::StatusCode::NOT_IMPLEMENTED,
+    ] {
+        let client = GraphClient::new("token");
+        client.script_rest([ScriptedRestResponse::json(
+            status,
+            json!({"error": {"code": "ErrorInternalServerError", "message": "backend error"}}),
+        )]);
+        let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+        let error = draft_send(account, bifrost_types::DraftHandle("draft".into()), None)
+            .await
+            .unwrap_err();
+        let record = error.partial_commit().unwrap();
+        assert_eq!(
+            record.primary().effect,
+            Some(bifrost_types::StepEffect::Submitted)
+        );
+        assert_eq!(
+            record.primary().application,
+            bifrost_types::Application::Uncertain
+        );
+        assert_eq!(
+            record.plan().replay,
+            bifrost_types::ReplaySafety::AfterObservation
+        );
+        assert_eq!(client.take_rest_requests().len(), 1);
+    }
+}
+
 #[test]
 fn scheduled_send_deferred_body_shape() {
     // 1970-01-01T00:00:00Z plus one day -> a stable ISO-8601 UTC value.

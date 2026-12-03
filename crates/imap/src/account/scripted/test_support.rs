@@ -182,7 +182,7 @@ pub(super) async fn draft_send_scripted(
     store_reply: &'static str,
     tail: DiscardTail,
 ) -> Result<bifrost_types::SendReceipt, bifrost_types::AccountError> {
-    draft_send_scripted_saving(greeting_caps, store_reply, tail, false, None).await
+    draft_send_scripted_saving(greeting_caps, store_reply, tail, false, None, None).await
 }
 
 /// `draft_send_scripted` with the account's Sent-copy default and the call's
@@ -195,6 +195,7 @@ pub(super) async fn draft_send_scripted_saving(
     tail: DiscardTail,
     save_default: bool,
     save_to_sent: Option<bool>,
+    origination_date: Option<std::time::SystemTime>,
 ) -> Result<bifrost_types::SendReceipt, bifrost_types::AccountError> {
     use bifrost_smtp::transport::smtp::extension::ClientId;
     use bifrost_smtp::transport::smtp::{ScriptedConnector, Transcript};
@@ -203,6 +204,15 @@ pub(super) async fn draft_send_scripted_saving(
     let dialed = Arc::clone(&transcripts);
     let connector = ScriptedConnector::new(move || {
         let hello = format!("EHLO {}\r\n", ClientId::default());
+        let wire = if origination_date.is_some() {
+            SENT_DRAFT.replacen(
+                "Sun, 9 Sep 2001 01:46:40 +0000",
+                "Thu, 1 Jan 1970 00:00:00 +0000",
+                1,
+            )
+        } else {
+            SENT_DRAFT.to_owned()
+        };
         let transcript = Transcript::new("220 peer\r\n")
             .expect(&hello, "250-peer\r\n250 AUTH PLAIN\r\n")
             .expect("AUTH PLAIN AHVzZXIAcGFzcw==\r\n", "235 authenticated\r\n")
@@ -210,7 +220,7 @@ pub(super) async fn draft_send_scripted_saving(
             .expect("MAIL FROM:<user@example.com>\r\n", "250 sender\r\n")
             .expect("RCPT TO:<to@example.com>\r\n", "250 recipient\r\n")
             .expect("DATA\r\n", "354 send\r\n")
-            .expect(SENT_DRAFT, "")
+            .expect(wire.as_bytes(), "")
             .expect(".\r\n", "250 delivered\r\n");
         dialed.lock().unwrap().push(transcript.clone());
         transcript
@@ -313,6 +323,7 @@ pub(super) async fn draft_send_scripted_saving(
             account,
             bifrost_types::DraftHandle(draft.0),
             save_to_sent,
+            origination_date,
             draft_send_clock,
         ),
     )

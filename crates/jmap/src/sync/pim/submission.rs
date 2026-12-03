@@ -183,8 +183,9 @@ fn acknowledged_send_error(
 }
 /// Map a whole-request failure at a send boundary. An evidence-less custom
 /// transport failure is stamped `InFlight` (a single-leg leaf that already
-/// reconciles); an unreadable envelope is stamped `Acknowledged` and recorded
-/// as an `Uncertain` submission over `subject`.
+/// reconciles). An unreadable envelope or a 5xx after sending the request
+/// records an uncertain submission over `subject`. The server may already
+/// have accepted the submission, so the outbox observes before it retries.
 fn send_boundary_error(
     op: AccountOperation,
     subject: Option<EmailId>,
@@ -194,14 +195,41 @@ fn send_boundary_error(
             error,
             crate::Error::EnvelopeDecode(_) | crate::Error::ResultDecode { .. }
         );
+        let status = submission_http_status(&error);
         let ctx = crate::sync::error::JmapErrorContext::send(op);
         let error = crate::sync::error::into_account_error(error, ctx);
-        if unreadable {
+        if unreadable
+            || status.is_some_and(|status| (500..600).contains(&status))
+                && Application::from_http_submission(&error, status) == Application::Uncertain
+        {
             uncertain_submission(error, subject.as_ref())
         } else {
             error
         }
     }
+}
+
+fn submission_http_status(error: &crate::Error) -> Option<u16> {
+    let (transport, reported_status) = match error {
+        crate::Error::Transport(transport) => (Some(transport), None),
+        crate::Error::Problem { details, transport } => (
+            transport.as_ref(),
+            details
+                .status()
+                .and_then(|status| u16::try_from(status).ok()),
+        ),
+        _ => return None,
+    };
+    transport
+        .and_then(crate::core::transport::TransportError::net)
+        .and_then(|error| match error.terminal() {
+            bifrost_net::Error::Status { code, .. } => Some(code.as_u16()),
+            bifrost_net::Error::RetryBudgetExhausted { final_response, .. } => final_response
+                .as_ref()
+                .map(|response| response.status.as_u16()),
+            _ => None,
+        })
+        .or(reported_status)
 }
 
 pub(super) fn require_created_email_id(
@@ -1255,7 +1283,11 @@ pub(crate) fn reschedule_send(
         // (a `notCreated` refusal is `NotApplied`); the confirmed cancel is
         // a committed `Cancelled` step.
         let replacement_error = |error: crate::Error| {
-            let (error, application) = reschedule_leg_error(error);
+            let status = submission_http_status(&error);
+            let (error, mut application) = reschedule_leg_error(error);
+            if Application::from_http_submission(&error, status) == Application::Uncertain {
+                application = Application::Uncertain;
+            }
             let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
                 StepEffect::Submitted,
                 submission_targets(None),
@@ -1302,4 +1334,39 @@ pub(crate) fn reschedule_send(
 pub(crate) struct ForeignSubmission {
     pub(crate) mode: bifrost_types::SendAs,
     pub(crate) self_address: Option<bifrost_types::Address>,
+}
+
+#[cfg(test)]
+mod submission_status_tests {
+    use super::*;
+
+    #[test]
+    fn decoded_http_5xx_leaves_submission_uncertain() {
+        for (status, uncertain) in [
+            (reqwest::StatusCode::INTERNAL_SERVER_ERROR, true),
+            (reqwest::StatusCode::FORBIDDEN, false),
+        ] {
+            let details = serde_json::json!({
+                "type": "about:blank",
+                "status": status.as_u16(),
+            });
+            let transport = crate::core::transport::TransportError::with_body(
+                status,
+                serde_json::to_vec(&details).unwrap(),
+            );
+            let failure = crate::Error::from(transport);
+            assert!(matches!(failure, crate::Error::Problem { .. }));
+            let error = send_boundary_error(
+                AccountOperation::DraftSend,
+                Some(EmailId::new("draft")),
+            )(failure);
+            if uncertain {
+                let record = error.partial_commit().unwrap();
+                assert_eq!(record.primary().effect, Some(StepEffect::Submitted));
+                assert_eq!(record.primary().application, Application::Uncertain);
+            } else {
+                assert!(error.partial_commit().is_none());
+            }
+        }
+    }
 }

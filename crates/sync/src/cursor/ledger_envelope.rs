@@ -128,7 +128,8 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // Version 16 adds the ManageSieve protocol tag (13).
 // Version 17 adds the Recipient error-scope tag (16).
 // Version 18 adds the ProxyAuthentication transport error subtag (3).
-pub const LEDGER_ENVELOPE_VERSION: u32 = 18;
+// Version 19 adds the Filter error-scope tag (17), carrying ServerFilterId.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 19;
 const _: () = assert!(LEDGER_ENVELOPE_VERSION >= bifrost_types::wire::ledger::VOCABULARY_VERSION);
 
 /// Lowest ledger envelope version still readable by this engine.

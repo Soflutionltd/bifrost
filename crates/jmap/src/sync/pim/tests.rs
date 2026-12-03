@@ -3902,6 +3902,26 @@ async fn acknowledged_scheduled_send_with_missing_submission_id_is_partial() {
 }
 
 #[tokio::test]
+async fn draft_create_stores_the_selected_identity_as_from() {
+    let transport = SendTransport::new(false, false, false, false);
+    let mail =
+        crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map());
+    let mut patch = bifrost_types::DraftPatch::default();
+    patch.identity = Some(bifrost_types::IdentityId("identity-selected".into()));
+
+    let _created = draft_create(mail, patch).await.unwrap();
+
+    let calls = transport.calls("Email/set");
+    let create = calls[0]["create"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(create["from"][0]["email"], "selected@example.test");
+}
+
+#[tokio::test]
 async fn scheduled_send_uses_the_selected_identity_when_from_is_absent() {
     let transport = SendTransport::new(false, false, false, false);
     let mut request = basic_send_request();

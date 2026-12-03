@@ -53,6 +53,19 @@ impl Application {
     pub fn from_leaf(leaf: &AccountError) -> Self {
         application(leaf.leg_recovery(), leaf.classification_attempt_cause())
     }
+
+    /// Application of an HTTP message submission. A 5xx response can
+    /// follow queueing, so users need to observe the outcome before retrying.
+    /// Call only on the submission request itself, after any preparation.
+    pub fn from_http_submission(leaf: &AccountError, status: Option<u16>) -> Self {
+        if leaf.classification_attempt() != Some(TransmissionState::Unsent)
+            && status.is_some_and(|status| (500..600).contains(&status))
+        {
+            Self::Uncertain
+        } else {
+            Self::from_leaf(leaf)
+        }
+    }
 }
 /// The first attempt cause of a classification prefix.
 pub(crate) fn first_attempt<'a>(

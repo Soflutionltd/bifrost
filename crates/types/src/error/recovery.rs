@@ -150,8 +150,8 @@ pub enum EngineDirective {
     /// the account: an admin revoked access to one shared/other-user
     /// folder mid-sync. The engine deletes the scope's in-memory and
     /// durable cursor, drops it from the membership index, and broadcasts
-    /// a scoped `Warning::OperatorAttentionNeeded`. Siblings keep syncing;
-    /// the account is NOT paused and auth is NOT treated as lost.
+    /// a scoped `WarningKind::Engine(EngineNotice::ScopeDisabled)`. Siblings
+    /// keep syncing under the current account session.
     DisableScope(CursorScope),
 }
 

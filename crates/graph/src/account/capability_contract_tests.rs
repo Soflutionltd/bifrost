@@ -402,7 +402,7 @@ async fn every_false_pim_flag_refuses_without_touching_the_wire() {
         caps,
         draft_send,
         AccountOperation::DraftSend,
-        account.draft_send(DraftHandle("d1".to_string()), None, None)
+        account.draft_send(DraftHandle("d1".to_string()), None, None, None)
     );
     // `scheduled_send` gates two primitives outright (it also gates
     // `SendRequest::scheduled`, which is a request-field rejection this file

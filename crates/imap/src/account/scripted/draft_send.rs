@@ -61,6 +61,7 @@ async fn draft_send_save_to_sent_overrides_the_account_default() {
             DiscardTail::UidExpunge("OK expunged"),
             default,
             save_to_sent,
+            None,
         )
         .await
         .expect("the message was sent");
@@ -75,6 +76,20 @@ async fn draft_send_save_to_sent_overrides_the_account_default() {
             bifrost_types::SubmissionRef::Correlation(_)
         ));
     }
+}
+
+#[tokio::test]
+async fn draft_send_stamps_the_queued_origination_instant() {
+    draft_send_scripted_saving(
+        "IMAP4rev1 UIDPLUS",
+        "OK stored",
+        DiscardTail::UidExpunge("OK expunged"),
+        false,
+        None,
+        Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(750)),
+    )
+    .await
+    .expect("the SMTP transcript contains the queued instant, floored to seconds");
 }
 
 /// Without UIDPLUS, `draft_send` still discards: `UID SEARCH DELETED` finds

@@ -2,9 +2,10 @@
 
 use bifrost_types::{
     AccountError, AccountFuture, AccountOperation, Application, CompensationOutcome, Created,
-    DiagnosticText, FilterScript, FilterValidation, PartialCommitBuilder, PrimaryLeg,
+    DiagnosticText, ErrorScope, FilterScript, FilterValidation, PartialCommitBuilder, PrimaryLeg,
     ScriptLanguage, ServerFilter, ServerFilterCreate, ServerFilterId, ServerFilterPatch,
-    StepEffect, StepReplay, StepTargets, TransmissionState, Updated, Warning, WarningKind,
+    StepEffect, StepReplay, StepTargets, TargetRef, TargetRole, TransmissionState, Updated,
+    Warning, WarningKind,
 };
 
 use super::error::ImapErrorContext;
@@ -145,7 +146,7 @@ async fn staged_put(
             let leaf = unconfirmed_err(OP)(error);
             let record = PartialCommitBuilder::new(PrimaryLeg::new(
                 StepEffect::Created,
-                StepTargets::unknown(),
+                script_targets(&[(TargetRole::Subject, staging)]),
                 StepReplay::Repeatable,
                 Application::from_leaf(&leaf),
             ));
@@ -164,13 +165,16 @@ async fn staged_put(
     // after a rename that did land meets the name this create took.
     let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
         StepEffect::Created,
-        StepTargets::unknown(),
+        script_targets(&[
+            (TargetRole::Source, staging),
+            (TargetRole::Destination, name),
+        ]),
         StepReplay::Blocking,
         Application::from_leaf(&leaf),
     ));
     let staged = record.committed(
         StepEffect::Created,
-        StepTargets::unknown(),
+        script_targets(&[(TargetRole::Subject, staging)]),
         StepReplay::Repeatable,
     );
     // Only a definite refusal leaves the staging script where it was. After
@@ -185,12 +189,30 @@ async fn staged_put(
         };
         record.compensation(
             StepEffect::Deleted,
-            StepTargets::unknown(),
+            script_targets(&[(TargetRole::Subject, staging)]),
             vec![staged],
             outcome,
         );
     }
     Err(super::error::finish_partial(leaf, record))
+}
+
+/// The scripts a staged-create leg touched, by name. A ManageSieve script
+/// name is its filter id, so each leg's identity is exactly known.
+fn script_targets(scripts: &[(TargetRole, &str)]) -> StepTargets {
+    StepTargets::complete(
+        scripts
+            .iter()
+            .map(|(role, name)| {
+                TargetRef::new(
+                    *role,
+                    ErrorScope::Filter {
+                        id: ServerFilterId((*name).to_owned()),
+                    },
+                )
+            })
+            .collect(),
+    )
 }
 
 /// The refusal for a create whose name is already taken: the same
@@ -621,6 +643,15 @@ mod tests {
 
     const STAGING: &str = "bifrost-staging-test";
 
+    fn filter_ref(role: TargetRole, name: &str) -> TargetRef {
+        TargetRef::new(
+            role,
+            ErrorScope::Filter {
+                id: ServerFilterId(name.into()),
+            },
+        )
+    }
+
     async fn create(
         renames: bool,
         replies: &str,
@@ -682,6 +713,16 @@ mod tests {
             record.compensations()[0].outcome(),
             CompensationOutcome::Succeeded
         ));
+        assert_eq!(
+            record.primary().targets,
+            StepTargets::complete(vec![
+                filter_ref(TargetRole::Source, STAGING),
+                filter_ref(TargetRole::Destination, "main"),
+            ])
+        );
+        let staging = StepTargets::complete(vec![filter_ref(TargetRole::Subject, STAGING)]);
+        assert_eq!(record.steps()[0].targets(), &staging);
+        assert_eq!(record.compensations()[0].targets(), &staging);
         assert!(
             sent.contains(&format!("DELETESCRIPT \"{STAGING}\"\r\n")),
             "{sent}"
@@ -705,6 +746,10 @@ mod tests {
         let record = error.partial_commit().expect("staging upload recorded");
         assert_eq!(record.primary().application, Application::Uncertain);
         assert_eq!(record.primary().replay, StepReplay::Repeatable);
+        assert_eq!(
+            record.primary().targets,
+            StepTargets::complete(vec![filter_ref(TargetRole::Subject, STAGING)])
+        );
         assert!(!sent.contains("RENAMESCRIPT"), "{sent}");
     }
 

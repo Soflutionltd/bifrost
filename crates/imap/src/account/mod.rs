@@ -920,6 +920,7 @@ impl Account for ImapAccount {
         draft: DraftHandle,
         save_to_sent: Option<bool>,
         scheduled: Option<std::time::SystemTime>,
+        origination_date: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
         // `scheduled_draft_send` is false: no relay deferral is modeled here.
         if scheduled.is_some() {
@@ -930,7 +931,7 @@ impl Account for ImapAccount {
                 ))
             });
         }
-        compose::draft_send(self.clone(), draft, save_to_sent)
+        compose::draft_send(self.clone(), draft, save_to_sent, origination_date)
     }
 
     fn cancel_scheduled_send(

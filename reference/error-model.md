@@ -714,8 +714,11 @@ owns whole-submission failure attribution. It uses the partial record's primary
 application when present, otherwise `Application::from_leaf`: classification-prefix
 InFlight, unreadable-success evidence or reconciling leaf recovery is Uncertain;
 other errors are Failed. Retry advice alone cannot decide application: an
-idempotent in-flight write can retry while still being uncertain. Earlier committed
-legs do not make an explicitly refused primary uncertain. Producers retain per-id
+idempotent in-flight write can retry while still being uncertain. An HTTP 5xx
+on a message submission can follow queueing, so providers record an uncertain
+submission and require observation before retry. A primary with explicit
+refusal evidence retains its classification when earlier legs committed.
+Producers retain per-id
 progress outside the helper when it proves earlier accepted bodies or non-dispatch.
 Enterprise mail users expect ambiguous writes checked and explicit refusals reported
 without losing known earlier effects.
@@ -840,11 +843,12 @@ inspection tier.
 `scope.rs`. `ErrorScope` (`#[non_exhaustive]`, custom `Serialize`)
 locates the failure: `Account`, `Cursor(CursorScope)`, and id-bearing
 `Mailbox` / `Owner` / `Message` / `Thread` / `Calendar` / `Event` / `Contact` plus the
-collection variants, `Submission`, `CloudFile`, `UploadSession`, `Namespace { prefix }` for an IMAP namespace prefix that is
-not itself a selectable mailbox, plus `DirectoryGateway { url }` for a
+collection variants, `Filter { id: ServerFilterId }` for a native filter or
+script, `Submission`, `CloudFile`, `UploadSession`, `Namespace { prefix }`
+for an IMAP namespace prefix, plus `DirectoryGateway { url }` for a
 read-only directory endpoint that a multi-gateway lookup skipped. The id-bearing variants use the same typed ids as
 the account surface (`MailboxId`, `PrincipalId`, `ObjectId`, `ThreadId`, `CalendarId`,
-`EventId`, `ContactId`) and serialize their inner strings for support exports.
+`EventId`, `ContactId`, `ServerFilterId`) and serialize their inner strings for support exports.
 `Mailbox` names a native container; `Owner` names a principal whose shared
 surface failed. Owner scopes serialize as `kind = owner` and have no resource
 kind, so a missing principal is never mistaken for a missing mail folder.

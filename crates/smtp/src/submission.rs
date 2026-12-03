@@ -137,6 +137,8 @@ impl Submission {
             SubmissionStatus::AcceptanceUncertain(_) => {
                 return Err(uncertain_submission_error(&outcome, locally_failed));
             }
+            // SMTP explicitly leaves delivery with the client after a
+            // final DATA 5yz (RFC 5321 section 4.2.5).
             // Every reported recipient definitively failed. The first
             // failure is returned unchanged: with nothing applied there is
             // no duplicate risk to plan, and no record shape summarises
