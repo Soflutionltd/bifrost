@@ -279,11 +279,12 @@ its scope and action.
   `item1.X-ABLabel`) are carried onto rewritten EMAIL/TEL/ADR lines so an
   Apple-Contacts label stays bound. ADR po-box/extended components are
   preserved as leading entries of the ordered `street` vector rather than
-  zeroed; A TITLE line with no ORG above it maps to an organization with an
-  EMPTY name (the shared model has no title-only slot) and writes back as a
-  bare TITLE with no invented `ORG:` line - dropped on read, it was also
-  deleted by the next `organizations` patch, which strips every ORG/TITLE line
-  and re-emits only what the model holds. ORG `;`-structure is preserved (the shared model lacks dedicated
+  zeroed. The first non-empty TITLE in the same vCard group as the current
+  ORG fills that organization's title. Ungrouped lines share the same default
+  group. Additional titles and titles without a matching current ORG become
+  organizations with empty names, preserving each job title when a user edits
+  the contact. The writer emits those entries as TITLE lines, adding a vCard
+  group when they follow a named organization with no title. ORG `;`-structure is preserved (the shared model lacks dedicated
   po-box/extended and ORG-component slots - a types change, out of scope
   here, would make these fully structural). The create path emits a minimal
   `N` (mandatory in 3.0). A present-but-empty value is still
@@ -640,10 +641,8 @@ Directory projection is dedicated to `DirectoryCard` with provider CardDav.
 The preferred non-empty email is the key (lowest valid v4 PREF, or v3 preferred
 flag, with provider order breaking ties); extra non-empty emails and phones
 remain in provider order. Title is the first non-empty parsed TITLE in wire
-order; later TITLE lines in the same organization do not replace it. Personal
-contacts retain their existing last-TITLE selection per organization: their
-single-title field has no first-title contract, so the directory lookup policy
-does not change that established projection.
+order, independently of how the personal contact projection associates titles
+with organizations.
 Company is the first structured ORG component;
 department joins later non-empty components with `; `. Escaped semicolons stay
 inside their original component. The personal `ContactOrganization.name`
@@ -667,7 +666,10 @@ CardDAV maps ADR postal addresses through the shared `ContactAddress`
 model and inline PHOTO data through shared `ContactPhoto`, accepting both
 the vCard 3.0 `PHOTO;ENCODING=b` form and the vCard 4.0 `PHOTO:data:` URI
 form on read and emitting the form matching the card's version on write.
-CardDAV preserves inline PHOTO data on unrelated updates.
+A patch to `photo` replaces or clears the inline representation, while a
+patch to `photo_url` replaces or clears the URI representation. Untouched
+PHOTO lines retain their original parameters and folding, so editing one
+representation preserves the other.
 
 Cursor support is contact-only. `discover_cursor_scopes` returns one
 `CursorScope::FolderType { folder: FolderId(collection_href), ty: ObjectType::Contact }` per discovered address book,

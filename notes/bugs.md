@@ -160,72 +160,46 @@ here, and the reader would have to project the same property for a round
 trip. If they hold, the refusal could become a write. Needs a live probe
 before build.
 
-## BUG-218 - Google custom contact labels are written to an output-only field
-
-**Reported by:** the Google `sourcePrimary` work (lateral).
-
-The Google create and update encoders (`crates/google/src/account/contacts.rs`)
-write a custom email, phone or address label as `type: "custom"` with the label
-in `formattedType`. People documents `formattedType` as output only, so the
-submitted label can be dropped while the write reports success. Which
-writable field carries a custom label needs checking against the People
-documentation; unverified against a live account.
-
-## BUG-219 - CardDAV patching one photo representation erases the other
-
-**Reported by:** the CardDAV field-violation work (lateral).
-
-The CardDAV patch writer (`crates/carddav/src/vcard.rs`) replaces every `PHOTO`
-line when either `ContactPatch::photo` or `ContactPatch::photo_url` is patched.
-A card carrying both an inline photo and a URI photo loses the untouched one
-when the caller updates or clears only the other.
-
-## BUG-220 - CardDAV organization reader can attach a standalone title to the wrong organization
-
-**Reported by:** the CardDAV field-violation work (lateral).
-
-The vCard organization reader (`crates/carddav/src/vcard.rs`) can attach a
-standalone title to the preceding named organization, overwriting that
-organization's own title in the read projection; a read-modify-write then
-persists the merge. Not reproduced by a test yet.
-
-## BUG-221 - JMAP draft create and update ignore `DraftPatch::identity`
+## BUG-221 - JMAP draft update ignores `DraftPatch::identity`
 
 **Reported by:** the JMAP scheduled `draft_send` work (lateral).
 
-The JMAP draft writers (`crates/jmap/src/sync/pim/`) do not apply
-`DraftPatch::identity`. A caller that saves a draft choosing only a sending
-identity (no explicit `from`) gets a draft with no usable `From`, which
-scheduled `draft_send` now refuses because it resolves the identity from the
-draft's own `From`. Applying the identity's address as `From` on save would
-close it.
+Draft create now resolves an identity-only patch to the identity's `From`.
+`draft_update` (`crates/jmap/src/sync/pim/drafts.rs`) still does not apply a
+changed `DraftPatch::identity`: RFC 8621 makes `From` immutable on an existing
+Email, so persisting it needs the replacement flow BUG-225 describes, returning
+a new draft handle and keeping the original until the replacement is confirmed.
 
-## BUG-222 - IMAP account-wide search reads a stale folder registry
+## BUG-225 - JMAP `draft_update` patches immutable Email properties in place
 
-**Reported by:** the IMAP stale-registry-reader work (lateral).
+**Reported by:** the JMAP draft identity work (lateral).
 
-Container doors, scope discovery and Sent / Drafts / Trash resolution now
-re-LIST first when a committed hierarchy write left `FolderRegistry` stale.
-Account-wide search (`crates/imap/src/account/`) still reads the registry
-directly, so after a failed post-write refresh it can search the pre-edit
-folder set, including a renamed folder's old name, or miss a new folder.
+RFC 8621 makes `From`, the other header properties and the body immutable once
+an Email exists, but `draft_update` (`crates/jmap/src/sync/pim/drafts.rs`) sends
+in-place `Email/set` patches to them. A conforming server can reject every
+content edit of a saved draft. Fixing it needs a replacement flow: create the
+edited Email, return its new handle, and destroy the original only once the
+replacement is confirmed, with a partial-commit record for a failure between
+the legs. The `draft_update` signature returns no handle today, so this is a
+trait change.
 
-## BUG-223 - Renaming a shared IMAP parent can leave cached descendants under old paths
+## BUG-226 - A malformed inline vCard PHOTO after a valid one clears the photo
 
-**Reported by:** the IMAP shared-row refresh work (lateral).
+**Reported by:** the CardDAV photo-preservation work (lateral).
 
-A shared-folder edit now re-LISTs the exact shared names it touched
-(`crates/imap/src/account/containers.rs`, `refresh_folders`). Renaming a shared
-parent moves its descendants too, and when the server omits that namespace from
-the personal LIST, their cached rows keep the old paths until reopen.
+The vCard reader (`crates/carddav/src/vcard.rs`) assigns each inline `PHOTO`
+decode result directly to `parsed.photo`, so a card whose valid inline photo is
+followed by an undecodable one reads with no photo. A later patch of other
+fields can then write the card back without the photo the user saw elsewhere.
 
-## BUG-224 - An IMAP NOTIFY partial registration reads as full coverage
+## BUG-227 - IMAP NOTIFY overflow on registration reports coverage it does not have
 
-**Reported by:** the IMAP NOTIFY refusal attribution work (lateral).
+**Reported by:** the IMAP NOTIFY partial-registration work (lateral).
 
-RFC 5465 lets a server answer `NOTIFY SET` with a tagged OK while reporting
-`\NoAccess` LIST rows for mailboxes it will not watch. The push path
-(`crates/imap/src/account/push.rs`, `register_notify`) attributes `\NoAccess`
-rows only on a tagged refusal; on OK it treats the registration as covering
-every watched folder, so those folders get no push and no warning.
+`notify_set` (`crates/imap/src/connection/extensions.rs`) logs a
+`NOTIFICATIONOVERFLOW` on the registration's own answer and returns success.
+The push loop (`crates/imap/src/account/push.rs`) then announces coverage for
+every watched folder before it processes the queued overflow event that ends
+the session, so a consumer can briefly believe push covers folders whose
+changes were already dropped.
 

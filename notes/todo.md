@@ -332,12 +332,6 @@ face.
   `Application::from_leaf`, reading as `NotApplied` although the write may
   have landed. Both predate the cancel leg's record; found in its spar.
 
-- **Partial-commit records on ManageSieve writes cannot name the script.**
-  `ErrorScope` has no filter or script variant, so the staged-create records
-  in `crates/imap/src/account/sieve.rs` use `StepTargets::unknown()`: a
-  caller learns a staging script may be left but not which one. A
-  `ErrorScope::Filter` variant would let the record carry the staging and
-  destination names. Also a ledger wire-tag addition.
 - **A Graph send whose draft create lost its id still has no resume handle.**
   A refused Graph send now names its draft by a handle `draft_send` takes
   back, so retries leave one draft (reference/graph.md, "Partial commitment
@@ -348,14 +342,6 @@ face.
   single-value extended property carrying a client token) that a retry can
   look up before creating again; `send_raw_message`'s MIME import path would
   need its own check.
-- **Submission legs read `NotApplied` on a decoded failure that does not prove
-  refusal.** `Application::from_leaf` classifies anything without InFlight,
-  unreadable-success or Reconcile evidence as `NotApplied`, so a decoded 5xx
-  answer to Graph `/send` (and the equivalent leg on every provider) records
-  a `Submitted` primary as definitely not applied, although the server may
-  have queued the message. A consumer that resumes on that evidence can
-  submit twice. The question is cross-provider: should a submission leg read
-  `Uncertain` unless the answer proves refusal (a 4xx naming the request)?
 
 ### Engine behaviour
 
@@ -390,16 +376,13 @@ face.
 
 ### New capability
 
-- **`draft_send` carries no origination date.** `send_message` now honors
-  `SendRequest::origination_date`, but an outbox that queues a `DraftHandle`
-  has no door for it: IMAP `draft_send` restamps `Date` with the replay time
-  (and keeps a DKIM-signed draft's `Date` verbatim), JMAP submits the stored
-  Email whose immutable `sentAt` was fixed at draft creation (honoring it
-  would mean creating a replacement Email), and Gmail sends the stored draft
-  as-is. Decide whether `draft_send` gains a per-call origination instant.
-  **Recommendation (yardstick, not a ruling):** build it alongside the
-  per-call `save_to_sent`; Outlook keeps the press-Send time whichever way the
-  message was queued.
+- **JMAP `draft_send` refuses an origination instant.** `Account::draft_send`
+  takes one and IMAP and Gmail honour it, but JMAP refuses a `Some` as
+  `Unsupported(RequestShape)` because the stored Email's `sentAt` is
+  immutable. Honouring it needs a replacement-Email design: create a copy
+  with the queued `sentAt`, submit that, and decide what happens to the
+  original draft (destroy after a confirmed submission, or keep it until
+  then) and how a failure between the legs is recorded and recovered.
 - **Gmail Sent view may show the server's clock, not the `Date`.** Gmail
   hydration maps `Message::date` from `internalDate`
   (`crates/google/src/account/pim/hydrate.rs`), while IMAP reads the `Date`
@@ -528,28 +511,12 @@ Narrow edge cases, audits with no known defect, and design work.
   snapshot after H acknowledges. Reported by a cold review of the lineage
   change; drop the scope's entries when a begin commits.
 
-- **IMAP `PartSpec::verify_uidvalidity` has only test callers.**
-  `crates/imap/src/account/parts.rs` keeps a stale-generation check that no
-  production lane calls (live part reads go through `message.rs`
-  `valid_uids`), and it compares by equality alone, so it does not follow the
-  UIDNOTSTICKY admission rule (`admits_earlier_handle`). Either route it
-  through the rule or delete it with its `parts_tests.rs` cases.
-- **No test drives the windowless IMAP inventory walk on a UIDNOTSTICKY
-  folder.** `run_inventory` in `crates/imap/src/account/inventory.rs` takes
-  `ceiling = None` and one `1:*` FETCH loop for a not-sticky selection without
-  a partition window, as `reference/imap.md` documents; only the windowed
-  refusal is pinned (`scripted/inventory.rs` partition tests).
-- **A bare `[UIDNOTSTICKY]` code in a failure classifies as cursor state.**
-  `crates/imap/src/account/error.rs` maps `ResponseCode::UidNotSticky` to
-  `cursor_state(true)`. The code is selection metadata, not a failure reason;
-  check whether any server attaches it to a tagged NO and what recovery that
-  would wrongly request.
-
-- **The `DisableScope` doc names a retired warning.**
-  `crates/types/src/error/recovery.rs` documents the `DisableScope` advisory as
-  a scoped `Warning::OperatorAttentionNeeded`; bifrost-sync emits
-  `WarningKind::Engine(EngineNotice::ScopeDisabled)`. Reword the doc to the
-  kind sync emits.
+- **Two submission-uncertainty paths have no test.** The JMAP
+  `reschedule_send` replacement-create leg in
+  `crates/jmap/src/sync/pim/submission.rs` raises a 5xx to `Uncertain`, and
+  the IMAP shared-rename refresh in `crates/imap/src/account/folder_registry.rs`
+  keeps a queued descendant probe across a failed LIST; neither is pinned by a
+  test that fails when the change is reverted.
 - **`HydratedObjectKind::FlagsOnly` has no carrier for a server version.**
   A flags-only hydration (`crates/jmap/src/sync/hydrate.rs`) cannot return the
   `Email/get` state its flags came from, because the shared

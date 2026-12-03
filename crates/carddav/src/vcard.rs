@@ -31,6 +31,7 @@ pub(crate) struct ParsedVCard {
     pub(crate) organizations: Vec<ContactOrganization>,
     /// Raw structured ORG components, before personal-contact flattening.
     organization_components: Vec<Vec<String>>,
+    first_title: Option<String>,
     pub(crate) addresses: Vec<ContactAddress>,
     pub(crate) notes: Option<String>,
     pub(crate) photo_url: Option<String>,
@@ -122,7 +123,7 @@ pub(crate) fn directory_from_vcard(
         phones: parsed.phones.into_iter().map(|p| p.value).collect(),
         company,
         department,
-        title: parsed.organizations.iter().find_map(|o| o.title.clone()),
+        title: parsed.first_title,
         provider: ProtocolKind::CardDav,
     }))
 }
@@ -261,7 +262,11 @@ pub(crate) fn vcard_from_patch(
         if property.as_deref() == Some("FN") {
             saw_fn = true;
         }
-        if should_replace_property(property.as_deref(), patch) {
+        let replace_photo = (patch.photo_url.is_some() || patch.photo.is_some())
+            && (property.as_deref() == Some("PHOTO")
+                || (group.physical.len() > 1 && !head.contains([';', ':'])))
+            && should_replace_photo(&group, patch);
+        if replace_photo || should_replace_property(property.as_deref(), patch) {
             if let Some(prefix) = line_group_prefix(head) {
                 match property.as_deref() {
                     Some("EMAIL") => carry_group(&mut email_groups, prefix),
@@ -436,6 +441,7 @@ fn append_organizations(
     lines: &mut Vec<String>,
     organizations: &[ContactOrganization],
 ) -> Result<(), VCardWriteError> {
+    let mut follows_titleless_org = false;
     for organization in organizations {
         // ORG is a structured (`;`-delimited) value; the model carries only a
         // single name, but encoding it as components rather than escaping the
@@ -452,10 +458,18 @@ fn append_organizations(
         // organization the card never had.
         if !value.is_empty() {
             lines.push(format!("ORG:{value}"));
+            follows_titleless_org = organization.title.is_none();
         }
         if let Some(title) = organization.title.as_deref() {
+            // A group distinguishes a standalone TITLE from the first title
+            // of the preceding organization when that organization has none.
+            let prefix = if value.is_empty() && follows_titleless_org {
+                "standalone."
+            } else {
+                ""
+            };
             lines.push(format!(
-                "TITLE:{}",
+                "{prefix}TITLE:{}",
                 text_value("organization title", title)?
             ));
         }
@@ -606,8 +620,28 @@ fn should_replace_property(property: Option<&str>, patch: &ContactPatch) -> bool
         Some("ORG" | "TITLE") => patch.organizations.is_some(),
         Some("ADR") => patch.addresses.is_some(),
         Some("NOTE") => patch.notes.is_some(),
-        Some("PHOTO") => patch.photo_url.is_some() || patch.photo.is_some(),
         _ => false,
+    }
+}
+
+fn should_replace_photo(group: &LineGroup<'_>, patch: &ContactPatch) -> bool {
+    let mut unfolded = group.logical_head().to_string();
+    for continuation in group.physical.iter().skip(1) {
+        unfolded.push_str(&continuation[1..]);
+    }
+    let Ok(content) = split_content_line(&unfolded) else {
+        return false;
+    };
+    if content.name != "PHOTO" {
+        return false;
+    }
+    // Updating one photo field should leave the other representation's
+    // original lines intact, including their parameters and folding.
+    if photo_url(&content.value, &content.params).is_some() {
+        patch.photo_url.is_some()
+    } else {
+        patch.photo.is_some()
+            && (content.value.starts_with("data:") || has_inline_photo_encoding(&content.params))
     }
 }
 
@@ -655,12 +689,13 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
         phones: Vec::new(),
         organizations: Vec::new(),
         organization_components: Vec::new(),
+        first_title: None,
         addresses: Vec::new(),
         notes: None,
         photo_url: None,
         photo: None,
     };
-    let mut pending_org: Option<ContactOrganization> = None;
+    let mut current_org: Option<(usize, Option<String>)> = None;
     let mut structured_name: Option<String> = None;
     let mut email_preferences = Vec::new();
     let mut phone_preferences = Vec::new();
@@ -699,48 +734,51 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
                 });
                 phone_preferences.push(preference_ordinal(&content.params));
             }
-            "ORG" if !value.is_empty() => {
-                parsed
-                    .organization_components
-                    .push(split_components(raw_value));
-                if let Some(org) = pending_org.take() {
-                    parsed.organizations.push(org);
+            "ORG" => {
+                current_org = None;
+                if value.is_empty() {
+                    continue;
                 }
-                pending_org = Some(ContactOrganization {
+                let components = split_components(raw_value);
+                let org_group = line_group_prefix(line.as_str()).map(str::to_owned);
+                current_org = Some((parsed.organizations.len(), org_group));
+                parsed.organizations.push(ContactOrganization {
                     // Preserve the ORG `;`-structure: join non-empty components
                     // with `;` so the original unit/department layering can be
                     // reconstructed on re-serialize, rather than flattening to a
                     // space-joined blob.
-                    name: split_components(raw_value)
-                        .into_iter()
-                        .filter(|part| !part.is_empty())
+                    name: components
+                        .iter()
+                        .filter_map(|part| (!part.is_empty()).then_some(part.as_str()))
                         .collect::<Vec<_>>()
                         .join(";"),
                     title: None,
                 });
+                parsed.organization_components.push(components);
             }
             "TITLE" if !value.is_empty() => {
-                // A TITLE with no ORG above it is a job title the card really
-                // carries, and the shared model has no title-only slot - so it
-                // becomes an organization with an empty name rather than being
-                // dropped. Dropped, it was invisible to the consumer AND
-                // deleted by the next `organizations` patch, which strips
-                // every ORG/TITLE line and re-emits only what the model holds.
-                match pending_org.as_mut() {
-                    Some(org) => {
-                        // Directory projection promises the first title. Personal
-                        // contacts retain their existing last-title selection in
-                        // the shared single-title organization slot.
-                        if !directory || org.title.is_none() {
-                            org.title = Some(value);
+                if directory && parsed.first_title.is_none() {
+                    parsed.first_title = Some(value.clone());
+                }
+                let title_group = line_group_prefix(line.as_str());
+                if let Some((index, org_group)) = &current_org
+                    && parsed.organizations[*index].title.is_none()
+                    && match (org_group.as_deref(), title_group) {
+                        (Some(org_group), Some(title_group)) => {
+                            org_group.eq_ignore_ascii_case(title_group)
                         }
+                        (None, None) => true,
+                        _ => false,
                     }
-                    None => {
-                        pending_org = Some(ContactOrganization {
-                            name: String::new(),
-                            title: Some(value),
-                        });
-                    }
+                {
+                    parsed.organizations[*index].title = Some(value);
+                } else {
+                    // Keep unmatched and additional job titles separately so
+                    // editing a contact preserves each title.
+                    parsed.organizations.push(ContactOrganization {
+                        name: String::new(),
+                        title: Some(value),
+                    });
                 }
             }
             "ADR" if !raw_value.is_empty() => {
@@ -763,9 +801,6 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
         }
     }
 
-    if let Some(org) = pending_org {
-        parsed.organizations.push(org);
-    }
     if parsed.display_name.is_none() {
         parsed.display_name = structured_name.filter(|name| !name.is_empty());
     }
@@ -1116,13 +1151,7 @@ fn inline_photo(value: &str, params: &[(String, Vec<String>)]) -> Option<Contact
         return Some(ContactPhoto { data, media_type });
     }
     // 3.0 inline form: PHOTO;ENCODING=b;TYPE=PNG:<base64>
-    let has_inline_encoding = params.iter().any(|(key, values)| {
-        let first = values.first().map(String::as_str).unwrap_or_default();
-        (key == "ENCODING"
-            && (first.eq_ignore_ascii_case("b") || first.eq_ignore_ascii_case("BASE64")))
-            || (key == "VALUE" && first.eq_ignore_ascii_case("BINARY"))
-    });
-    if !has_inline_encoding {
+    if !has_inline_photo_encoding(params) {
         return None;
     }
     let compact = value.split_whitespace().collect::<String>();
@@ -1132,6 +1161,15 @@ fn inline_photo(value: &str, params: &[(String, Vec<String>)]) -> Option<Contact
     Some(ContactPhoto {
         data,
         media_type: photo_media_type(params),
+    })
+}
+
+fn has_inline_photo_encoding(params: &[(String, Vec<String>)]) -> bool {
+    params.iter().any(|(key, values)| {
+        let first = values.first().map(String::as_str).unwrap_or_default();
+        (key == "ENCODING"
+            && (first.eq_ignore_ascii_case("b") || first.eq_ignore_ascii_case("BASE64")))
+            || (key == "VALUE" && first.eq_ignore_ascii_case("BINARY"))
     })
 }
 
@@ -1231,6 +1269,42 @@ mod tests {
             !written.lines().any(|line| line.trim_end() == "ORG:"),
             "a title-only organization must not invent an empty ORG line: {written}"
         );
+    }
+
+    #[test]
+    fn standalone_titles_stay_separate_from_named_organizations() {
+        let source = concat!(
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\n",
+            "ORG:Acme\r\nTITLE:Engineer\r\nTITLE:Independent researcher\r\n",
+            "ORG:Society\r\nother.TITLE:Lecturer\r\nother.TITLE:Author\r\nEND:VCARD\r\n"
+        );
+        let current = parse_contact("/ab/1.vcf".to_string(), None, None, source);
+        let organizations = current
+            .organizations
+            .iter()
+            .map(|org| (org.name.as_str(), org.title.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            organizations,
+            vec![
+                ("Acme", Some("Engineer")),
+                ("", Some("Independent researcher")),
+                ("Society", None),
+                ("", Some("Lecturer")),
+                ("", Some("Author")),
+            ]
+        );
+
+        let written = vcard_from_patch(
+            &current,
+            source,
+            &ContactPatch {
+                organizations: Some(current.organizations.clone()),
+                ..ContactPatch::default()
+            },
+        );
+        let reparsed = parse_contact("/ab/1.vcf".to_string(), None, None, &written);
+        assert_eq!(reparsed.organizations, current.organizations);
     }
 
     #[test]
@@ -1891,11 +1965,74 @@ mod tests {
             &current,
             source,
             &ContactPatch {
-                photo_url: Some(None),
+                photo: Some(None),
                 ..ContactPatch::default()
             },
         );
         assert!(!cleared.contains("PHOTO;ENCODING=b;TYPE=JPEG"));
+    }
+
+    #[test]
+    fn photo_patches_preserve_the_other_representation() {
+        let url_line = "item1.PHOTO;VALUE=\"URI\";X-META=\"a:b\":content://photos/\r\n 1\r\n";
+        for (version, inline_line) in [
+            ("3.0", "item2.PHOTO;ENCODING=b;TYPE=PNG:AQID\r\n\tBA==\r\n"),
+            (
+                "4.0",
+                "item2.PHO\r\n TO;VALUE=URI:da\r\n ta:image/png;base64,AQIDBA==\r\n",
+            ),
+        ] {
+            let source = format!(
+                "BEGIN:VCARD\r\nVERSION:{version}\r\nFN:Ada\r\n{url_line}{inline_line}END:VCARD\r\n"
+            );
+            let current = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+            assert_eq!(current.photo_url.as_deref(), Some("content://photos/1"));
+            assert_eq!(
+                current.photo.as_ref().map(|photo| photo.data.as_slice()),
+                Some(&[1, 2, 3, 4][..])
+            );
+
+            let new_photo = ContactPhoto {
+                data: vec![5, 6, 7],
+                media_type: None,
+            };
+            let new_url = "https://example.test/new.png".to_string();
+            let inline_patches = [None, Some(new_photo)].map(|photo| {
+                (
+                    ContactPatch {
+                        photo: Some(photo),
+                        ..ContactPatch::default()
+                    },
+                    inline_line,
+                    url_line,
+                )
+            });
+            let url_patches = [None, Some(new_url)].map(|photo_url| {
+                (
+                    ContactPatch {
+                        photo_url: Some(photo_url),
+                        ..ContactPatch::default()
+                    },
+                    url_line,
+                    inline_line,
+                )
+            });
+            for (patch, removed, kept) in inline_patches.into_iter().chain(url_patches) {
+                let written = vcard_from_patch(&current, &source, &patch);
+                assert!(written.contains(kept), "{written}");
+                assert!(!written.contains(removed), "{written}");
+                let reparsed = parse_contact("/ab/1.vcf".to_string(), None, None, &written);
+                assert_eq!(
+                    &reparsed.photo_url,
+                    patch.photo_url.as_ref().unwrap_or(&current.photo_url)
+                );
+                let expected_photo = patch.photo.as_ref().unwrap_or(&current.photo);
+                assert_eq!(
+                    reparsed.photo.as_ref().map(|photo| photo.data.as_slice()),
+                    expected_photo.as_ref().map(|photo| photo.data.as_slice())
+                );
+            }
+        }
     }
 
     #[test]

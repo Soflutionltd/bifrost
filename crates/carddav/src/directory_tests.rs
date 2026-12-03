@@ -992,7 +992,7 @@ async fn directory_review_redirected_writes_to_siblings_still_work() {
 }
 
 #[test]
-fn directory_round_two_projection_keeps_first_title_without_changing_personal_policy() {
+fn directory_and_personal_reads_both_put_the_first_title_on_the_organization() {
     for fields in [
         "ORG:Acme\nTITLE:Engineer\nTITLE:Manager",
         "TITLE:Engineer\nTITLE:Manager",
@@ -1011,7 +1011,11 @@ fn directory_round_two_projection_keeps_first_title_without_changing_personal_po
             &data,
         )
         .expect("personal");
-        assert_eq!(personal.organizations[0].title.as_deref(), Some("Manager"));
+        // The first title fills the organization; a later one is kept as its
+        // own title-only entry so an organizations patch does not drop it.
+        assert_eq!(personal.organizations[0].title.as_deref(), Some("Engineer"));
+        assert_eq!(personal.organizations[1].name, "");
+        assert_eq!(personal.organizations[1].title.as_deref(), Some("Manager"));
     }
 }
 
