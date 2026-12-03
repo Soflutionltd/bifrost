@@ -96,7 +96,7 @@ canonicalized to CRLF line endings and a nonempty text ends in CRLF, both
 before encoding, then take the shared chooser (7bit, quoted-printable or
 base64; never 8bit, since no composition path has negotiated 8BITMIME), so
 the decoded text does not depend on the chosen encoding. Attachments are
-opaque: always base64, never canonicalized. Root termination: one CRLF is
+opaque: always base64, never canonicalized. Root termination (shared `terminate_root`): one CRLF is
 appended only when the serialized entity does not already end in one (after
 a multipart close delimiter or a base64 payload), where it is wire framing
 and never decoded content. The send path strips `Bcc:` from the wire body
@@ -180,8 +180,12 @@ Three layers, each with one owner:
   ending with `--boundary--` and NO trailing CRLF. The CRLF before a
   delimiter belongs to the parent and is never merged with a CRLF a child
   payload ends in (that one is content); nesting therefore adds no blank
-  line. Root termination is the composer's policy, never the serializer's,
+  line. Root termination is applied after `write_entity`, never by it,
   because a CRLF after a 7bit or quoted-printable leaf is decoded content.
+  Both composers terminate a line-oriented root through the shared
+  `terminate_root` (one CRLF, only when the output does not already end in
+  one), and an opaque `binary` root is left unterminated: BDAT delivers it
+  length-delimited, so an added CRLF would be two bytes of the payload.
 - Boundaries. `mint_boundary` gives 40 hex characters from the OS random
   source. `contains_delimiter(entity, boundary)` scans exactly what
   `write_entity` emits for an entity (start of buffer or after CRLF, prefix

@@ -32,7 +32,8 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::entity::{
     EncodingInput, EntityBody, MimeEntity, OutboundEncoding, canonicalize_text_crlf,
-    choose_encoding, contains_delimiter, encode_payload, mint_boundary, write_entity,
+    choose_encoding, contains_delimiter, encode_payload, mint_boundary, terminate_root,
+    write_entity,
 };
 #[cfg(test)]
 use crate::writer::{ENCODED_WORD_MAX, encode_header_value, encode_phrase};
@@ -226,12 +227,11 @@ pub fn render_rfc5322(msg: &ComposedMessage<'_>) -> Result<Vec<u8>, AccountError
     Ok(serialize(&headers, &build_entity(msg)?))
 }
 
-/// Message header block followed by the shared entity serializer. Root
-/// termination is this composer's policy: a final CRLF is added only when
-/// the serialized entity does not already end in one, which happens only
-/// after a multipart close delimiter or a base64 payload, where it is wire
-/// framing and never decoded content (text payloads already end in CRLF,
-/// see `text_entity`).
+/// Message header block followed by the shared entity serializer and the
+/// shared line-oriented root termination. A final CRLF is added only after
+/// a multipart close delimiter or a base64 payload, where it is wire framing
+/// and never decoded content (text payloads already end in CRLF, see
+/// `text_entity`). This renderer never emits a `binary` root.
 fn serialize(headers: &[String], entity: &RenderEntity) -> Vec<u8> {
     let mut out = Vec::new();
     for header in headers {
@@ -239,9 +239,7 @@ fn serialize(headers: &[String], entity: &RenderEntity) -> Vec<u8> {
         out.extend_from_slice(b"\r\n");
     }
     write_entity(entity, &mut out);
-    if !out.ends_with(b"\r\n") {
-        out.extend_from_slice(b"\r\n");
-    }
+    terminate_root(&mut out);
     out
 }
 

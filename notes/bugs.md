@@ -139,3 +139,18 @@ create-then-patch photo two-step therefore works on Google and not on Graph.
 Candidate: build the upload on the update door, with the move-then-field
 ordering the Graph update already uses.
 
+## BUG-208 - Graph contact create drops contact values its single-valued fields cannot hold
+
+**Reported by:** the contact create photo-URL refusal work (scout lateral).
+
+`graph_contact_from_create` (`crates/graph/src/account/contacts.rs`) maps a
+`ContactCreate` onto Graph's single-valued `companyName`, `jobTitle`,
+`mobilePhone` and `otherAddress`: it takes only the first organization, the
+first `mobile` phone and the first address that is neither home nor work, and
+it never reads `is_primary` on emails or phones. Every further value is dropped
+and the create is acknowledged, so a copied card silently loses data - the same
+acknowledged-but-unwritten shape the `photo_url` refusal closed. Whether the
+patch encoder drops the same values on update is unchecked. Needs a ruling:
+refuse a create carrying values Graph cannot hold, or accept and document the
+loss.
+

@@ -1,7 +1,8 @@
 use std::io::Write;
 
 use bifrost_mime::entity::{
-    EntityBody, MimeEntity, contains_delimiter, mint_boundary, write_entity, write_multipart_body,
+    EntityBody, MimeEntity, contains_delimiter, mint_boundary, terminate_root, write_entity,
+    write_multipart_body,
 };
 use mime::Mime;
 
@@ -43,13 +44,14 @@ impl MimeEntity for Part {
     }
 }
 
-/// This builder's root termination: one CRLF after the root entity,
-/// unconditionally. That is the byte layout it has always emitted (and DKIM
-/// tests pin), for a multipart root and a single-part root alike.
+/// A root entity: each variant frames itself through the shared walk and
+/// terminates itself (see `EmailFormat for SinglePart` and `for MultiPart`).
 impl EmailFormat for Part {
     fn format(&self, out: &mut Vec<u8>) {
-        write_entity(self, out);
-        out.extend_from_slice(b"\r\n");
+        match self {
+            Part::Single(part) => part.format(out),
+            Part::Multi(part) => part.format(out),
+        }
     }
 }
 
@@ -176,15 +178,30 @@ impl SinglePart {
     }
 }
 
-/// The shared leaf framing (header block, separator, the encoded payload
-/// verbatim) plus this builder's root CRLF; see `EmailFormat for Part`.
-impl EmailFormat for SinglePart {
-    fn format(&self, out: &mut Vec<u8>) {
+impl MimeEntity for SinglePart {
+    fn write_header_fields(&self, out: &mut Vec<u8>) {
         write!(out, "{}", self.headers)
             .expect("A Write implementation panicked while formatting headers");
-        out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(&self.body);
-        out.extend_from_slice(b"\r\n");
+    }
+
+    fn body(&self) -> EntityBody<'_, Self> {
+        EntityBody::Encoded(&self.body)
+    }
+}
+
+/// The shared leaf framing as a root. A line-oriented payload (7bit, 8bit,
+/// quoted-printable, base64) gets the shared conditional CRLF: a text body
+/// the sender ended in CRLF arrives as written, with no blank line added,
+/// which is what a user reading the sent message expects. A `binary` root is
+/// left exactly as encoded: BDAT delivers it length-delimited, so any CRLF
+/// added here would be two extra bytes in the recipient's attachment. The
+/// DATA path still supplies a missing final CRLF in its terminator.
+impl EmailFormat for SinglePart {
+    fn format(&self, out: &mut Vec<u8>) {
+        write_entity(self, out);
+        if self.headers.get::<ContentTransferEncoding>() != Some(ContentTransferEncoding::Binary) {
+            terminate_root(out);
+        }
     }
 }
 
@@ -874,7 +891,7 @@ impl EmailFormat for MultiPart {
             .expect("A Write implementation panicked while formatting headers");
         out.extend_from_slice(b"\r\n");
         write_multipart_body(&self.boundary(), &self.parts, out);
-        out.extend_from_slice(b"\r\n");
+        terminate_root(out);
     }
 }
 
@@ -896,9 +913,40 @@ mod test {
                 "Content-Type: text/plain; charset=utf-8\r\n",
                 "Content-Transfer-Encoding: binary\r\n",
                 "\r\n",
-                "Текст письма в уникоде\r\n"
+                "Текст письма в уникоде"
             )
         );
+    }
+
+    #[test]
+    fn a_binary_root_is_never_terminated() {
+        let part = SinglePart::builder()
+            .header(header::ContentType::parse("application/octet-stream").unwrap())
+            .header(header::ContentTransferEncoding::Binary)
+            .body(vec![0x00, 0xff, b'\r']);
+        assert!(part.formatted().ends_with(b"\r\n\x00\xff\r"));
+    }
+
+    #[test]
+    fn a_text_root_ending_in_crlf_gains_no_blank_line() {
+        for encoding in [
+            header::ContentTransferEncoding::SevenBit,
+            header::ContentTransferEncoding::EightBit,
+            header::ContentTransferEncoding::QuotedPrintable,
+        ] {
+            let part = SinglePart::builder()
+                .header(header::ContentType::TEXT_PLAIN)
+                .header(encoding)
+                .body(String::from("hello\r\n"));
+            let formatted = part.formatted();
+            assert!(formatted.ends_with(b"\r\n\r\nhello\r\n"), "{encoding:?}");
+            assert!(!formatted.ends_with(b"hello\r\n\r\n"), "{encoding:?}");
+        }
+        let empty = SinglePart::builder()
+            .header(header::ContentType::TEXT_PLAIN)
+            .body(String::new());
+        assert!(empty.formatted().ends_with(b"\r\n\r\n"));
+        assert!(!empty.formatted().ends_with(b"\r\n\r\n\r\n"));
     }
 
     #[test]

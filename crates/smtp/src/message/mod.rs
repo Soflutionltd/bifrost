@@ -1062,6 +1062,18 @@ mod test {
     }
 
     #[test]
+    fn a_singlepart_message_ending_in_crlf_gains_no_blank_line() {
+        let m = Message::builder()
+            .from("NoBody <nobody@domain.tld>".parse().unwrap())
+            .to("Hei <hei@domain.tld>".parse().unwrap())
+            .singlepart(SinglePart::plain(String::from("hello\r\n")))
+            .unwrap();
+        let output = m.formatted();
+        assert!(output.ends_with(b"\r\n\r\nhello\r\n"));
+        assert!(!output.ends_with(b"hello\r\n\r\n"));
+    }
+
+    #[test]
     fn generated_id_resolves_author_at_build_time() {
         let message = Message::builder()
             .message_id(None)

@@ -633,14 +633,6 @@ Narrow edge cases, audits with no known defect, and design work.
   one; split the parent proving `[5,10)` with an object child observed in
   `[0,5)`; record an unrelated proof.
 
-- **SMTP builder: a single-part root whose payload ends in CRLF gains a blank
-  line** (small). `Message` with a `SinglePart` body, `SinglePart::formatted`
-  and `MultiPart::formatted` append one CRLF after the root entity
-  unconditionally, so a 7bit or quoted-printable text payload `hello\r\n`
-  decodes as `hello\r\n\r\n`. Pre-existing, kept byte-identical when the
-  shared entity serializer landed (DKIM tests pin these bytes). The renderer
-  already uses the decode-safe rule (append only when the serialized entity
-  does not end in CRLF); adopting it here changes wire bytes, so rule on it.
 - **Two outbound-relevant address-list parsers remain** (medium).
   `bifrost-mime`'s tolerant `parse_address_list(_checked)` and smtp's nom
   `Mailbox` / `Mailboxes` `FromStr` (all-or-nothing, validated through

@@ -1047,9 +1047,15 @@ header edit does.
 Parts serialize through the shared `bifrost_mime::entity` walk (see
 `reference/mime.md`), and the boundary collision scan uses its
 `contains_delimiter`, so the scan, DKIM and delivery read the same bytes.
-This builder's root termination is one CRLF after the root entity,
-unconditionally (`Message`, `SinglePart::formatted`,
-`MultiPart::formatted`), which is the byte layout it has always emitted. Body
+Root termination (`Message` with a MIME body, `SinglePart::formatted`,
+`MultiPart::formatted`) is the shared `terminate_root`: one CRLF after the
+root entity only when it does not already end in one, so a text body the
+sender ended in CRLF reaches the recipient without an added blank line. A
+single-part root whose Content-Transfer-Encoding is `binary` is never
+terminated, because BDAT delivers it byte-exact and an added CRLF would
+corrupt the payload; DATA still supplies the missing CRLF in its
+terminator. A `Message` built with `MessageBuilder::body` appends nothing
+after the body. Body
 encoding delegates to the shared chooser and encoder: `String` input is
 `Text`, `Vec<u8>` is `Bytes`, and this builder's own canonicalization
 policy (below) runs before the pure shared encoder, including
@@ -1084,7 +1090,7 @@ Batch builders: `MultiPart::multiparts(...)` and `.singleparts(...)`.
 
 Default canonicalization is `relaxed/relaxed`. `DkimSigningKey` implements `From<rsa::RsaPrivateKey>` and `From<ed25519_compact::KeyPair>`; `new` also parses an RSA PKCS#1 PEM or a base64-encoded Ed25519 seed. RSA signing passes `sha2::Sha256` to `rsa::pkcs1v15::Pkcs1v15Sign::new`, so compatibility follows the digest traits required by that API rather than a fixed pair of crate versions.
 
-Canonicalization follows RFC 6376 for empty bodies and missing final CRLFs. Relaxed headers are normalized iteratively. The signer intentionally does not support the `l=` body-length tag because it enables content-append attacks.
+Canonicalization follows RFC 6376 for empty bodies and missing final CRLFs; relaxed body canonicalization treats end of body as a line end, so trailing whitespace on an unterminated last line is stripped exactly as it is once DATA supplies the CRLF. Relaxed headers are normalized iteratively. The signer intentionally does not support the `l=` body-length tag because it enables content-append attacks.
 
 The signer reads the final bytes, not the header model. It serializes the
 message once (with any existing message-level `DKIM-Signature` removed, since

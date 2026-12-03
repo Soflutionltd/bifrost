@@ -394,6 +394,16 @@ fn dkim_canonicalize_body(
                 }
                 body = &body[1..];
             }
+            // An unterminated last line ends at end of body (RFC 6376
+            // 3.4.4 anticipates a missing final CRLF), so its trailing
+            // whitespace, already collapsed to one space, is end-of-line
+            // whitespace too. Without this, a body like `x \t` hashed as
+            // `x \r\n` while the delivered `x \t\r\n` (DATA supplies the
+            // CRLF) verifies as `x\r\n`. An opaque binary root is sent
+            // without a final CRLF, so this case is reachable.
+            if out.ends_with(b" ") {
+                out.pop();
+            }
             // Remove empty lines at end
             while out.ends_with(b"\r\n") {
                 out.truncate(out.len() - 2);
@@ -806,6 +816,17 @@ cJ5Ku0OTwRtSMaseRPX+T4EfG1Caa/eunPPN4rh+CSup2BVVarOT
             dkim_canonicalize_body(b"abc", DkimCanonicalizationType::Relaxed).into_owned(),
             b"abc\r\n"
         );
+    }
+
+    #[test]
+    fn relaxed_body_treats_end_of_body_as_a_line_end() {
+        let relaxed = |body: &[u8]| {
+            dkim_canonicalize_body(body, DkimCanonicalizationType::Relaxed).into_owned()
+        };
+        assert_eq!(relaxed(b"x \t"), relaxed(b"x \t\r\n"));
+        assert_eq!(relaxed(b"x \t"), b"x\r\n");
+        assert_eq!(relaxed(b"x\r\n \t"), b"x\r\n");
+        assert_eq!(relaxed(b" \t"), b"");
     }
 
     #[test]

@@ -21,9 +21,10 @@
 //! child, then CRLF; and finally `--boundary--` with NO trailing CRLF. The
 //! CRLF before each delimiter therefore belongs to the parent and is never
 //! merged with a CRLF the child payload already ends in (that one is
-//! content). Root termination is the composer's policy, applied after
-//! [`write_entity`]: it is not something the serializer may decide, because
-//! a CRLF after a 7bit or quoted-printable leaf is decoded content.
+//! content). Root termination is applied after [`write_entity`], never by
+//! it, because a CRLF after a 7bit or quoted-printable leaf is decoded
+//! content: every composer terminates a line-oriented root through
+//! [`terminate_root`], and leaves an opaque `binary` root unterminated.
 
 use std::borrow::Cow;
 
@@ -202,6 +203,20 @@ pub fn write_entity<E: MimeEntity>(entity: &E, out: &mut Vec<u8>) {
         EntityBody::Multipart { boundary, children } => {
             write_multipart_body(&boundary, children, out);
         }
+    }
+}
+
+/// Terminate a line-oriented root entity: append one CRLF only when `out`
+/// does not already end in one. The CRLF a 7bit, 8bit or quoted-printable
+/// payload ends in is decoded content, so adding a second would give the
+/// recipient a blank line the sender never wrote; after a multipart close
+/// delimiter or a base64 payload the appended CRLF is wire framing that no
+/// decoder reads. Not for an opaque `binary` root, whose bytes are delivered
+/// length-delimited (BDAT) and must be left exactly as encoded: a composer
+/// holding one skips termination.
+pub fn terminate_root(out: &mut Vec<u8>) {
+    if !out.ends_with(b"\r\n") {
+        out.extend_from_slice(b"\r\n");
     }
 }
 
