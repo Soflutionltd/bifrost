@@ -985,9 +985,11 @@ touching its punctuation (`Équipe : alice@example.com;`) keeps the word
 encoder; one that cannot (`Équipe:alice@example.com;`) is refused.
 
 `MessageBuilder::to`, `cc` and their siblings append to an existing field.
-When the field holds a value the mailbox grammar cannot read (a raw group or
-comment), the build fails instead of the field being replaced, which would
-silently drop its recipients.
+Typed address headers expose group members as mailboxes and retain the field
+spelling for groups, comments and folded values when writing the header back.
+Appending preserves that spelling and adds the new mailboxes to the list.
+An unreadable field fails the build so that adding an address cannot drop
+recipients.
 
 Display-name encoding emits RFC 5322 phrase text when the name is atom-shaped, quotes and escapes ASCII names that need it, and uses RFC 2047 encoded words for long or non-ASCII names or names holding control octets.
 
@@ -1042,7 +1044,12 @@ owns the root Content-Type and Content-Transfer-Encoding (it writes them in
 the same header block as the message headers), so a message-level copy is
 refused at build and by `Message::edit_headers`, the transactional
 replacement for `Message::headers_mut`; a raw `body` keeps them on the
-message.
+message. Root MIME address fields (From, Sender, Reply-To, To, Cc and Bcc)
+move into the message headers before originator validation, envelope
+derivation and Bcc removal. A field set in both places fails locally so an
+enterprise sender sees one unambiguous address list per role. Root Bcc
+follows the message's usual default removal and explicit `keep_bcc` policy.
+Nested part headers stay on their parts.
 
 `Message::edit_headers` also keeps the originator rule the build step
 enforces (one shared validator): a present, parseable From with at least one
@@ -1058,13 +1065,12 @@ display names, folding and order may change; adding, removing or
 moving an address between roles is refused (moving a Bcc address into To
 would disclose a blind recipient even though the recipient set is
 unchanged). Identity is the addr-spec as written, no case folding or alias
-inference; a header that does not parse is an error. Address headers parse
-through `Mailbox` / `Mailboxes` `FromStr`, which is `bifrost-mime`'s address
-grammar in its strict form (see `reference/mime.md`, "Address parsing")
-followed by `Address` validation of each addr-spec: groups, comments,
-control characters and whitespace inside an addr-spec do not parse, so an
-originator or frozen header holding one is an error. The header-derived
-envelope reads the same grammar in its checked form. Adding a Bcc after it
+inference; a header that does not parse is an error. Typed reads, originator
+validation, the edit freeze and envelope derivation use the checked MIME
+address grammar and validate the resulting SMTP addresses. Standalone
+`Mailbox` and `Mailboxes` `FromStr` still use the strict grammar for
+constructing mailbox lists (see `reference/mime.md`, "Address parsing").
+Adding a Bcc after it
 was stripped is refused like any other change. The user expectation that
 settled it: mail reaches exactly the people the message shows, so a header
 that silently disagrees with delivery may not arise after build;

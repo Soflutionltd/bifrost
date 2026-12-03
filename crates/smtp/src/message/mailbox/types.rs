@@ -128,7 +128,11 @@ impl From<Address> for Mailbox {
 ///
 /// **NOTE**: Enable feature "serde" to be able to serialize/deserialize it using [serde](https://serde.rs/).
 #[derive(Debug, Clone, PartialOrd, Ord, PartialEq, Eq, Hash)]
-pub struct Mailboxes(Vec<Mailbox>);
+pub struct Mailboxes(
+    Vec<Mailbox>,
+    // A typed header read keeps syntax outside the flat mailbox view.
+    Option<String>,
+);
 
 impl Mailboxes {
     /// Creates a new list of [`Mailbox`] instances.
@@ -140,7 +144,62 @@ impl Mailboxes {
     /// let mailboxes = Mailboxes::new();
     /// ```
     pub fn new() -> Self {
-        Mailboxes(Vec::new())
+        Mailboxes(Vec::new(), None)
+    }
+
+    pub(crate) fn parse_header(raw: &str) -> Result<Self, AddressError> {
+        if let Ok(mailboxes) = raw.parse() {
+            return Ok(mailboxes);
+        }
+        let mut lines = raw.split("\r\n");
+        let mut unfolded = lines.next().unwrap_or_default().to_owned();
+        for line in lines {
+            if !line.starts_with([' ', '\t']) {
+                return Err(AddressError::InvalidInput);
+            }
+            unfolded.push_str(line);
+        }
+        if unfolded.contains(['\r', '\n']) {
+            return Err(AddressError::InvalidInput);
+        }
+        let parsed = bifrost_mime::parse_address_list_checked(&unfolded)
+            .map_err(|_| AddressError::InvalidInput)?;
+        let mailboxes = parsed
+            .into_iter()
+            .map(|address| Ok(Mailbox::new(address.name, address.address.parse()?)))
+            .collect::<Result<_, AddressError>>()?;
+        Ok(Self(mailboxes, Some(raw.to_owned())))
+    }
+
+    pub(crate) fn header_spelling(&self) -> Option<&str> {
+        self.1.as_deref()
+    }
+
+    pub(crate) fn append_header(&mut self, mut other: Self) {
+        if self.1.is_some() || other.1.is_some() {
+            // Keep group and comment syntax while exposing members through
+            // the existing mailbox iteration and conversion APIs.
+            let left = self.1.take().unwrap_or_else(|| self.wire_spelling());
+            let right = other.1.take().unwrap_or_else(|| other.wire_spelling());
+            self.1 = Some(match (left.trim().is_empty(), right.trim().is_empty()) {
+                (true, _) => right,
+                (_, true) => left,
+                _ => format!("{left}, {right}"),
+            });
+        }
+        self.0.extend(other.0);
+    }
+
+    fn wire_spelling(&self) -> String {
+        self.iter()
+            .map(|mailbox| {
+                bifrost_mime::format_address(&bifrost_types::compose::Address {
+                    name: mailbox.name.clone(),
+                    address: mailbox.email.to_string(),
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Adds a new [`Mailbox`] to the list, in a builder style pattern.
@@ -161,7 +220,7 @@ impl Mailboxes {
     /// # }
     /// ```
     pub fn with(mut self, mbox: Mailbox) -> Self {
-        self.0.push(mbox);
+        self.push(mbox);
         self
     }
 
@@ -184,7 +243,11 @@ impl Mailboxes {
     /// # }
     /// ```
     pub fn push(&mut self, mbox: Mailbox) {
-        self.0.push(mbox);
+        if self.1.is_some() {
+            self.append_header(Self::from(mbox));
+        } else {
+            self.0.push(mbox);
+        }
     }
 
     /// Extracts the first [`Mailbox`] if it exists.
@@ -256,7 +319,7 @@ impl Default for Mailboxes {
 
 impl From<Mailbox> for Mailboxes {
     fn from(mailbox: Mailbox) -> Self {
-        Mailboxes(vec![mailbox])
+        Mailboxes(vec![mailbox], None)
     }
 }
 
@@ -268,7 +331,7 @@ impl From<Mailboxes> for Option<Mailbox> {
 
 impl From<Vec<Mailbox>> for Mailboxes {
     fn from(vec: Vec<Mailbox>) -> Self {
-        Mailboxes(vec)
+        Mailboxes(vec, None)
     }
 }
 
@@ -280,13 +343,17 @@ impl From<Mailboxes> for Vec<Mailbox> {
 
 impl FromIterator<Mailbox> for Mailboxes {
     fn from_iter<T: IntoIterator<Item = Mailbox>>(iter: T) -> Self {
-        Self(Vec::from_iter(iter))
+        Self(Vec::from_iter(iter), None)
     }
 }
 
 impl Extend<Mailbox> for Mailboxes {
     fn extend<T: IntoIterator<Item = Mailbox>>(&mut self, iter: T) {
-        self.0.extend(iter);
+        if self.1.is_some() {
+            self.append_header(iter.into_iter().collect());
+        } else {
+            self.0.extend(iter);
+        }
     }
 }
 
@@ -320,7 +387,7 @@ impl FromStr for Mailboxes {
     type Err = AddressError;
 
     fn from_str(src: &str) -> Result<Self, Self::Err> {
-        parse_strict(src).map(Mailboxes)
+        parse_strict(src).map(Self::from)
     }
 }
 

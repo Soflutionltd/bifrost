@@ -61,12 +61,18 @@ fn colon_after_an_addr_spec_is_a_rejection() {
     assert!(parse_mailbox_list_strict("a@example.com: b@example.com").is_err());
 }
 
+#[test]
+fn unclosed_group_is_rejected_for_submission_but_read_inbound() {
+    let value = "Team: a@example.com";
+    assert_eq!(parse_address_list_checked(value).unwrap_err(), [value]);
+    assert_eq!(specs(&parse_address_list(value)), ["a@example.com"]);
+}
+
 /// Recovery that keeps every mailbox is not a checked rejection, but strict
 /// parsing refuses each of these shapes.
 #[test]
 fn lossless_recovery_passes_checked_and_fails_strict() {
     for (value, expected) in [
-        ("Team: a@example.com", vec!["a@example.com"]),
         (
             "Team: a@example.com; b@example.com",
             vec!["a@example.com", "b@example.com"],

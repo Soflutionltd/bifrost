@@ -13,7 +13,7 @@ macro_rules! mailbox_header {
     ($(#[$doc:meta])*($type_name: ident, $header_name: expr)) => {
         $(#[$doc])*
         #[derive(Debug, Clone, PartialEq, Eq)]
-        pub struct $type_name(Mailbox);
+        pub struct $type_name(Mailbox, Option<String>);
 
         impl Header for $type_name {
             fn name() -> HeaderName {
@@ -21,19 +21,27 @@ macro_rules! mailbox_header {
             }
 
             fn parse(s: &str) -> Result<Self, BoxError> {
-                let mailbox: Mailbox = s.parse()?;
-                Ok(Self(mailbox))
+                let mailboxes = Mailboxes::parse_header(s)?;
+                let spelling = mailboxes.header_spelling().map(str::to_owned);
+                let mut mailboxes = mailboxes.into_iter();
+                match (mailboxes.next(), mailboxes.next()) {
+                    (Some(mailbox), None) => Ok(Self(mailbox, spelling)),
+                    _ => Err(crate::address::AddressError::InvalidInput.into()),
+                }
             }
 
             fn display(&self) -> HeaderValue {
-                HeaderValue::mailboxes(Self::name(), &Mailboxes::from(self.0.clone()))
+                match &self.1 {
+                    Some(raw) => HeaderValue::new(Self::name(), raw.clone()),
+                    None => HeaderValue::mailboxes(Self::name(), &Mailboxes::from(self.0.clone())),
+                }
             }
         }
 
         impl std::convert::From<Mailbox> for $type_name {
             #[inline]
             fn from(mailbox: Mailbox) -> Self {
-                Self(mailbox)
+                Self(mailbox, None)
             }
         }
 
@@ -54,7 +62,7 @@ macro_rules! mailboxes_header {
 
         impl MailboxesHeader for $type_name {
             fn join_mailboxes(&mut self, other: Self) {
-                self.0.extend(other.0);
+                self.0.append_header(other.0);
             }
         }
 
@@ -64,12 +72,15 @@ macro_rules! mailboxes_header {
             }
 
             fn parse(s: &str) -> Result<Self, BoxError> {
-                let mailbox: Mailboxes = s.parse()?;
+                let mailbox = Mailboxes::parse_header(s)?;
                 Ok(Self(mailbox))
             }
 
             fn display(&self) -> HeaderValue {
-                HeaderValue::mailboxes(Self::name(), &self.0)
+                match self.0.header_spelling() {
+                    Some(raw) => HeaderValue::new(Self::name(), raw.to_owned()),
+                    None => HeaderValue::mailboxes(Self::name(), &self.0),
+                }
             }
         }
 

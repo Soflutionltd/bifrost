@@ -21,6 +21,15 @@ pub(super) enum Part {
     Multi(MultiPart),
 }
 
+impl Part {
+    pub(super) fn root_headers_mut(&mut self) -> &mut Headers {
+        match self {
+            Self::Single(part) => &mut part.headers,
+            Self::Multi(part) => &mut part.headers,
+        }
+    }
+}
+
 /// Parts serialize through the shared `bifrost_mime::entity` walk, so the
 /// boundary collision scan, DKIM signing and delivery read one definition
 /// of nested framing.

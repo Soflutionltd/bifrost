@@ -170,6 +170,26 @@ impl Headers {
             .map(|i| self.headers.remove(i).value)
     }
 
+    pub(super) fn take_root_addresses(
+        &mut self,
+        root: &mut Self,
+    ) -> Result<(), crate::error::Error> {
+        // A root part shares the message header block. Outlook users expect
+        // one address field per role and blind recipients to stay private.
+        for name in ADDRESS_FIELDS {
+            if root.get_raw(name).is_some() && self.get_raw(name).is_some() {
+                return Err(crate::error::Error::InvalidInput(format!(
+                    "{name} is declared on both the message and its root MIME part"
+                )));
+            }
+        }
+        self.headers.extend(
+            root.headers
+                .extract_if(.., |entry| is_address_field(&entry.value.name)),
+        );
+        Ok(())
+    }
+
     fn find_header(&self, name: &str) -> Option<&HeaderValue> {
         self.headers
             .iter()

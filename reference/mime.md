@@ -45,10 +45,10 @@ Three policies apply to that one parse:
   mailbox makes the whole result an error holding the original rejected
   items, never a partial recipient list. Empty lists and empty groups
   succeed. Recovery that keeps every mailbox and its multiplicity is not a
-  rejection: a group missing its `;`, a closed group not followed by a
-  comma, a `;` that closes no group, an empty list element, a comment around
-  an addr-spec. A colon after a complete addr-spec opens no group and is a
-  rejection, because accepting it would drop the addr-spec before it.
+  rejection: a closed group missing a following comma, a `;` that closes no
+  group, an empty list element, or a comment around an addr-spec. An unclosed
+  group and a colon after a complete addr-spec are rejected. The send queue
+  needs incomplete address syntax to surface as a local correction.
   Unsupported syntax must be treated as a rejection, not evidence that the
   mailbox is invalid.
 - **Strict** (`parse_mailbox_list_strict`): the grammar for a field that is
@@ -70,9 +70,13 @@ block, unfolding continuations and preserving repeated fields in wire order.
 Unfolding follows RFC 5322 section 2.2.3: only the CRLF is removed, and the
 continuation line's whitespace stays in the value, so a quoted local part or
 a quoted MIME boundary folded before a run of spaces reads back with every
-space. Only the first line's leading whitespace is trimmed.
-Its caller bounds the input; unlike full MIME parsing, it applies no
-header-size limit itself.
+space. Only the first line's leading whitespace is trimmed. A skipped
+malformed line ends the current field, and orphan continuation lines are
+skipped. Full MIME parsing reports a `MalformedHeaderLine` defect in either
+case. Invalid UTF-8 octets in field values map individually to Unicode
+U+0080 through U+00FF for display alongside valid UTF-8. Checked address
+reads refuse a field containing such octets. The caller of `HeaderMap::parse`
+bounds the input, since it applies no header-size limit itself.
 
 ## Header decoding bounds
 
@@ -107,6 +111,8 @@ Without From, Sender wins; without either the caller chooses its default or
 SMTP's null reverse path. Multiple authors require one Sender and use it as
 the only unambiguous reverse path. Multiple Senders are refused. Unsupported
 addresses and missing recipients are refused without dropping any address.
+A malformed physical header line also fails submission. An enterprise user
+expects the send queue to surface ambiguous routing before delivery.
 SMTP header conversion and IMAP raw/draft submission share this owner. The
 recipient rule itself is `bifrost_types::compose::validate_send_recipients`.
 `generate_message_id` owns fresh sender-domain correlation ids for both

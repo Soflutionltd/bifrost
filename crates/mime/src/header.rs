@@ -12,6 +12,7 @@ use super::words::decode_encoded_words;
 #[derive(Debug, Clone, Default)]
 pub struct HeaderMap {
     entries: Vec<HeaderEntry>,
+    malformed_lines: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -19,6 +20,7 @@ struct HeaderEntry {
     name: String,
     lower: String,
     value: String,
+    non_utf8: bool,
 }
 
 impl HeaderMap {
@@ -66,8 +68,16 @@ impl HeaderMap {
     pub fn addresses_checked(&self, name: &str) -> Result<Vec<Address>, Vec<String>> {
         let mut addresses = Vec::new();
         let mut rejected = Vec::new();
-        for value in self.get_all(name) {
-            let (accepted, failures) = parse_addresses(value);
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.lower.eq_ignore_ascii_case(name))
+        {
+            if entry.non_utf8 {
+                rejected.push(entry.value.clone());
+                continue;
+            }
+            let (accepted, failures) = parse_addresses(&entry.value);
             addresses.extend(accepted);
             rejected.extend(failures);
         }
@@ -86,6 +96,9 @@ impl HeaderMap {
     /// fallback; the caller supplies any final default.
     /// A missing reverse path remains available for SMTP's null reverse path.
     pub fn submission_envelope(&self) -> Result<(Option<Address>, Vec<Address>), &'static str> {
+        if self.malformed_lines {
+            return Err("malformed header block");
+        }
         let from = self
             .addresses_checked("from")
             .map_err(|_| "unsupported From address")?;
@@ -265,7 +278,11 @@ pub(super) fn split_headers(
     } else {
         header_bytes
     };
-    (parse_header_block(header_bytes), body)
+    let headers = parse_header_block(header_bytes);
+    if headers.malformed_lines {
+        defects.push(Defect::MalformedHeaderLine);
+    }
+    (headers, body)
 }
 
 fn find_separator(raw: &[u8]) -> Option<(usize, usize)> {
@@ -297,38 +314,70 @@ fn looks_like_header(raw: &[u8]) -> bool {
 
 fn parse_header_block(raw: &[u8]) -> HeaderMap {
     let mut map = HeaderMap::default();
+    let mut can_continue = false;
     for line in raw.split(|byte| *byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
         if line
             .first()
             .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
         {
-            // RFC 5322 section 2.2.3: unfolding removes the CRLF only. The
-            // continuation whitespace is part of the value, so a quoted local
-            // part folded before a run of spaces keeps every one of them and
-            // the envelope reads the same addr-spec the wire carries.
-            if let Some(previous) = map.entries.last_mut() {
-                previous.value.push_str(&String::from_utf8_lossy(line));
+            // Unfold only CRLF. Whitespace inside a folded quoted value is
+            // part of the value, and a skipped line breaks the association.
+            if let Some(previous) = map.entries.last_mut().filter(|_| can_continue) {
+                append_header_text(previous, line);
+            } else {
+                map.malformed_lines = true;
             }
             continue;
         }
+        can_continue = false;
         let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            map.malformed_lines = true;
             continue;
         };
-        let name = String::from_utf8_lossy(&line[..colon]).trim().to_owned();
-        if name.is_empty() {
+        let name = std::str::from_utf8(&line[..colon])
+            .ok()
+            .map(|name| name.trim_end_matches([' ', '\t']))
+            .filter(|name| {
+                !name.is_empty() && name.bytes().all(|byte| matches!(byte, 33..=57 | 59..=126))
+            });
+        let Some(name) = name else {
+            map.malformed_lines = true;
             continue;
-        }
-        let value = String::from_utf8_lossy(&line[colon + 1..])
-            .trim_start()
-            .to_owned();
-        map.entries.push(HeaderEntry {
+        };
+        let mut entry = HeaderEntry {
             lower: name.to_ascii_lowercase(),
-            name,
-            value,
-        });
+            name: name.to_owned(),
+            value: String::new(),
+            non_utf8: false,
+        };
+        let value = &line[colon + 1..];
+        let leading = value
+            .iter()
+            .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        append_header_text(&mut entry, &value[leading..]);
+        map.entries.push(entry);
+        can_continue = true;
     }
     map
+}
+
+fn append_header_text(entry: &mut HeaderEntry, bytes: &[u8]) {
+    for chunk in bytes.utf8_chunks() {
+        entry.value.push_str(chunk.valid());
+        let invalid = chunk.invalid();
+        if !invalid.is_empty() {
+            // Keep a display character for each legacy byte. An enterprise
+            // sender needs a local error if routing would depend on guessing
+            // how an address field's octets should be decoded.
+            entry.non_utf8 = true;
+            entry.value.extend(invalid.iter().copied().map(char::from));
+        }
+    }
 }
 
 fn parse_date(value: &str) -> Option<SystemTime> {
@@ -421,6 +470,29 @@ mod tests;
 #[cfg(test)]
 mod submission_tests {
     use super::HeaderMap;
+
+    #[test]
+    fn skipped_line_breaks_header_continuation() {
+        let headers = HeaderMap::parse(b"To: alice@example.org\r\nbroken\r\n , bob@example.org");
+        assert_eq!(headers.get("To"), Some("alice@example.org"));
+        assert!(headers.submission_envelope().is_err());
+
+        let mut defects = Vec::new();
+        let (headers, _) = super::split_headers(
+            b" orphan\r\nTo: alice@example.org\r\n\r\n",
+            &super::MimeLimits::default(),
+            &mut defects,
+        );
+        assert_eq!(headers.get("To"), Some("alice@example.org"));
+        assert_eq!(defects, [super::Defect::MalformedHeaderLine]);
+    }
+
+    #[test]
+    fn invalid_utf8_header_octets_are_never_used_for_submission() {
+        let headers = HeaderMap::parse(b"To: al\xffce@example.org\r\nSubject: caf\xe9");
+        assert!(headers.submission_envelope().is_err());
+        assert_eq!(headers.get("Subject"), Some("caf\u{e9}"));
+    }
 
     #[test]
     fn shared_mailbox_is_reverse_path_and_bcc_is_a_recipient() {

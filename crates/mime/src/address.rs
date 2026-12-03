@@ -7,10 +7,8 @@
 //! - tolerant ([`parse_address_list`]): accepted mailboxes only;
 //! - checked ([`parse_address_list_checked`]): fails, with the original
 //!   rejected items, as soon as any mailbox cannot be represented. Structural
-//!   recovery that loses no mailbox (a group without its terminating `;`, a
-//!   group closed without a following comma, a stray `;` between mailboxes,
-//!   an empty list element) is not a rejection, because nothing was lost: the
-//!   callers ask "did I drop a recipient";
+//!   recovery from a missing comma after a closed group, a stray semicolon,
+//!   or an empty element retains all mailboxes. An unclosed group is rejected.
 //! - strict ([`parse_mailbox_list_strict`]): the grammar for a field this
 //!   workspace constructs and then emits verbatim (bifrost-smtp's `Mailbox`
 //!   and `Mailboxes`). Any recovery, group, comment, control character or
@@ -305,7 +303,7 @@ fn parse(value: &str, mode: Mode) -> Parsed {
 
     let mut segment_start = 0usize;
     let mut angle = false;
-    let mut in_group = false;
+    let mut group_start = None;
     // The segment began right after a group's `:`, so an empty one ended by
     // `;` is an empty group, not an empty list element.
     let mut after_colon = false;
@@ -346,9 +344,9 @@ fn parse(value: &str, mode: Mode) -> Parsed {
             }
             Kind::Special(';') => {
                 let segment = &tokens[segment_start..index];
-                if in_group {
+                if group_start.is_some() {
                     finish(value, segment, mode, after_colon, &mut parsed);
-                    in_group = false;
+                    group_start = None;
                     after_group = true;
                 } else {
                     // Recovery: a semicolon that closes no group separates.
@@ -367,9 +365,9 @@ fn parse(value: &str, mode: Mode) -> Parsed {
                             Kind::Atom { .. } | Kind::Quoted { .. } | Kind::Comment
                         )
                     });
-                if is_phrase && !in_group {
+                if is_phrase && group_start.is_none() {
                     parsed.strict("groups are not allowed here");
-                    in_group = true;
+                    group_start = segment.first().map(|first| first.start);
                     after_colon = true;
                 } else {
                     // A colon after an addr-spec, or a second group opener,
@@ -394,9 +392,10 @@ fn parse(value: &str, mode: Mode) -> Parsed {
         after_colon,
         &mut parsed,
     );
-    if in_group {
-        // Recovery: a group without its terminating semicolon still names
-        // every member it holds.
+    if let Some(start) = group_start {
+        // Inbound display can still show the members. A send queue should
+        // flag incomplete recipient syntax so the sender can correct it.
+        parsed.rejected.push(value[start..].trim_end().to_owned());
         parsed.strict("a group must end with a semicolon");
     }
     parsed

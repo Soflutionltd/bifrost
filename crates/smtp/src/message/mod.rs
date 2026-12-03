@@ -415,10 +415,8 @@ impl MessageBuilder {
 
     /// Add mailbox to header
     ///
-    /// A field already present that the mailbox grammar cannot read (a raw
-    /// group, a comment) is reported by the build step instead of being
-    /// replaced: replacing it would silently drop its recipients, and a
-    /// sender adding one address expects the others to stay addressed.
+    /// Existing groups and comments stay in the field. An unreadable field
+    /// fails the build so that adding an address cannot drop recipients.
     pub fn mailbox<H: Header + MailboxesHeader>(self, header: H) -> Self {
         match self.headers.get::<H>() {
             Some(mut header_) => {
@@ -457,12 +455,13 @@ impl MessageBuilder {
     }
 
     /// Create message from body
-    fn build(mut self, body: MessageBody) -> Result<Message, EmailError> {
+    fn build(mut self, mut body: MessageBody) -> Result<Message, EmailError> {
         if let Some(invalid) = self.invalid.take() {
             return Err(EmailError::InvalidInput(invalid));
         }
-        if let MessageBody::Mime(part) = &body {
-            check_root_entity_owner(&self.headers, &body)?;
+        check_root_entity_owner(&self.headers, &body)?;
+        if let MessageBody::Mime(part) = &mut body {
+            self.headers.take_root_addresses(part.root_headers_mut())?;
             mimebody::validate_for_message(part)?;
         }
         // Check for missing required headers
@@ -819,16 +818,15 @@ fn validate_originators(headers: &Headers) -> Result<(), EmailError> {
 
 /// The addr-specs in one address header, sorted, with display names ignored
 /// and duplicates kept (so `From: a, a` still counts two authors). Read
-/// through `Mailboxes`, so the strict shared grammar applies: a group or a
-/// comment does not parse. Identity is the addr-spec exactly as written: no
+/// through the checked grammar used for typed address fields. Identity is
+/// the addr-spec exactly as written: no
 /// case folding or alias equivalence is inferred. `None` when the header is
 /// absent; a header that does not parse is an error, never "absent".
 fn address_identities(headers: &Headers, name: &str) -> Result<Option<Vec<String>>, EmailError> {
     let Some(raw) = headers.get_raw(name) else {
         return Ok(None);
     };
-    let mailboxes: Mailboxes = raw
-        .parse()
+    let mailboxes = Mailboxes::parse_header(raw)
         .map_err(|_| EmailError::InvalidInput(format!("the {name} header does not parse")))?;
     let mut identities: Vec<String> = mailboxes
         .iter()
@@ -885,11 +883,89 @@ mod test {
             .from("Me <me@example.org>".parse().unwrap())
             .raw_header(header::HeaderValue::new(
                 header::HeaderName::new_from_ascii_str("To"),
-                String::from("Team: alice@example.org;"),
+                String::from("alice@example.org, broken"),
             ))
             .to("bob@example.org".parse().unwrap())
             .body(String::from("hi"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn root_address_headers_follow_message_routing_and_bcc_policy() {
+        let part = SinglePart::builder()
+            .header(header::To::from(Mailboxes::from(
+                "alice@example.org".parse::<Mailbox>().unwrap(),
+            )))
+            .unwrap()
+            .body(String::from("hi"));
+        let part = MultiPart::mixed()
+            .header(header::Bcc::from(Mailboxes::from(
+                "hidden@example.org".parse::<Mailbox>().unwrap(),
+            )))
+            .unwrap()
+            .singlepart(part);
+        let message = Message::builder()
+            .from("me@example.org".parse().unwrap())
+            .to("bob@example.org".parse().unwrap())
+            .multipart(part)
+            .unwrap();
+        let recipients: Vec<_> = message
+            .envelope()
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(recipients, ["bob@example.org", "hidden@example.org"]);
+        let wire = String::from_utf8(message.formatted()).unwrap();
+        assert!(!wire.contains("Bcc:"));
+        assert!(wire.contains("To: alice@example.org"));
+
+        let part = SinglePart::builder()
+            .header(header::To::from(Mailboxes::from(
+                "alice@example.org".parse::<Mailbox>().unwrap(),
+            )))
+            .unwrap()
+            .body(String::from("hi"));
+        let message = Message::builder()
+            .from("me@example.org".parse().unwrap())
+            .singlepart(part)
+            .unwrap();
+        assert_eq!(message.envelope().to()[0].to_string(), "alice@example.org");
+    }
+
+    #[test]
+    fn checked_group_is_readable_editable_and_appendable() {
+        let mut message = Message::builder()
+            .from("me@example.org".parse().unwrap())
+            .raw_header(header::HeaderValue::new(
+                header::HeaderName::new_from_ascii_str("To"),
+                String::from("Team: alice@example.org;"),
+            ))
+            .body(String::from("hi"))
+            .unwrap();
+        let to = Mailboxes::from(message.headers().get::<header::To>().unwrap());
+        assert_eq!(
+            to.iter().next().unwrap().email.to_string(),
+            "alice@example.org"
+        );
+        message
+            .edit_headers(|h| h.set(header::Subject::from(String::from("s"))))
+            .unwrap();
+
+        let message = Message::builder()
+            .from("me@example.org".parse().unwrap())
+            .raw_header(header::HeaderValue::new(
+                header::HeaderName::new_from_ascii_str("To"),
+                String::from("Team: alice@example.org;"),
+            ))
+            .to("bob@example.org".parse().unwrap())
+            .body(String::from("hi"))
+            .unwrap();
+        assert_eq!(message.envelope().to().len(), 2);
+        assert_eq!(
+            message.headers().get_raw("To"),
+            Some("Team: alice@example.org;, bob@example.org")
+        );
     }
 
     #[test]

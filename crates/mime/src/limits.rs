@@ -35,6 +35,7 @@ pub enum Defect {
     MalformedQuotedPrintable,
     UnknownCharset,
     MissingHeaderSeparator,
+    MalformedHeaderLine,
 }
 
 #[cfg(test)]
