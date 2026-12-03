@@ -139,6 +139,16 @@ pub async fn drive_changes_stream(
     //
     // "The registry's cursor" is checked, not assumed from the generation: a
     // caller could pair a current drive generation with a cursor it kept.
+    // A drive of scope A handed scope B's cursor would ask the provider for
+    // B's changes and publish them as A's; only a caller can build that pair,
+    // so it is the wiring error, before the provider stream opens.
+    if cursor.scope != scope {
+        tracing::error!("refusing a live drive whose input cursor names another scope");
+        return Err(Error::CursorScopeMismatch {
+            expected: scope,
+            actual: cursor.scope,
+        });
+    }
     let from_registry = cursors.snapshot(&scope).as_ref() == Some(&cursor);
     let request = boundary.peek();
     if matches!(request, BoundaryRequest::Pause | BoundaryRequest::Stop) {
@@ -292,6 +302,27 @@ pub async fn drive_changes_stream(
             }
             return Err(Error::Account(error));
         }
+        // Registration keys by the checkpoint's own scope, the registry
+        // installs under it, and an acknowledgement routes by it: a provider
+        // answering this scope's drive with another scope's cursor would let
+        // this drive advance that scope. A contract violation like the rest.
+        if crate::engine_errors::names_foreign_scope(checkpoint.as_ref(), &scope) {
+            let error = crate::engine_errors::foreign_scope_checkpoint_error(
+                checkpoint.as_ref(),
+                bifrost_types::AccountOperation::SyncChanges,
+                &scope,
+            );
+            if !publish_contract_termination(
+                &cursors,
+                &delivery,
+                &scope,
+                registry_generation,
+                &error,
+            ) {
+                return Ok(ChangesEvent::Done);
+            }
+            return Ok(ChangesEvent::Terminated(error));
+        }
         // The position this drive installs must stay in the generation it
         // announces; a provider answering with a cursor of another generation
         // is contradicting the selection it was handed.
@@ -326,18 +357,13 @@ pub async fn drive_changes_stream(
             batch.items.insert(0, head.clone());
         }
         // A checkpoint-bearing `Done` carries no items, so its announcement
-        // travels on a checkpoint-free page of its own just before it.
+        // travels on a checkpoint-free page of its own just before it, sent in
+        // the same fenced send under the same delivery lock so the pair has one
+        // admission and one reach answer (`publish_inventory_if_fence`). Only an
+        // announcing drive has a head, and only a drive with a control
+        // announces, so the control-less send never has a lead.
         let lead = match (&head, &event) {
-            (Some(head), SyncEvent::Done(Some(_))) => Some(MultiplexerEvent::unacked(
-                EventScope::Cursor(scope.clone()),
-                Arc::new(SyncEvent::Batch(bifrost_types::Batch {
-                    items: vec![head.clone()],
-                    page_boundary: bifrost_types::PageBoundary::Page,
-                    server_latency: std::time::Duration::ZERO,
-                    bytes_in: 0,
-                    checkpoint: None,
-                })),
-            )),
+            (Some(head), SyncEvent::Done(Some(_))) => Some(head.clone()),
             _ => None,
         };
         let is_done = matches!(&event, SyncEvent::Done(_));
@@ -383,9 +409,7 @@ pub async fn drive_changes_stream(
         let closed = std::cell::Cell::new(false);
         let mut publish = || {
             let Some((coverage, fence)) = &gate else {
-                if let Some(lead) = &lead {
-                    let _ = delivery.publish_unacked(lead.clone());
-                }
+                debug_assert!(lead.is_none(), "only a drive with a control announces");
                 return Some((delivery.publish_acknowledgeable(me.clone()), None));
             };
             // The claim before the stream opened already bound the pair, so
@@ -395,25 +419,14 @@ pub async fn drive_changes_stream(
                 mismatch.set(true);
                 return None;
             }
-            if let Some(lead) = &lead {
-                match delivery.publish_inventory_if_fence(
-                    lead.clone(),
-                    coverage,
-                    &scope,
-                    *fence,
-                    &lineage,
-                ) {
-                    FencedSend::Sent(_) => {}
-                    FencedSend::Closed => {
-                        closed.set(true);
-                        return None;
-                    }
-                    FencedSend::Refused => return None,
-                    FencedSend::LedgerMismatch => {
-                        mismatch.set(true);
-                        return None;
-                    }
-                }
+            // Minting can fold an earlier delivered checkpoint of this scope
+            // into the new token, and retiring an unsent token does not undo
+            // the fold, so a drive whose delivery is already closed mints
+            // nothing. A close landing after this read is still answered by
+            // the fenced send's `Closed`, as before the announcement shared it.
+            if delivery.is_closed() {
+                closed.set(true);
+                return None;
             }
             let expected = match (&control, &checkpoint) {
                 (Some(control), Some(checkpoint)) => {
@@ -430,6 +443,7 @@ pub async fn drive_changes_stream(
                 &scope,
                 *fence,
                 &lineage,
+                lead.clone(),
             ) {
                 FencedSend::Sent(reached) => Some((reached, expected)),
                 refused @ (FencedSend::Refused

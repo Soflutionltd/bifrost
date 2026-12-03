@@ -703,6 +703,7 @@ async fn the_public_page_door_refuses_a_caller_built_retirement() {
     assert!(
         publisher
             .publish_page(
+                &plain,
                 event,
                 crate::cursor::CoverageClaim {
                     reports: Vec::new(),
@@ -898,6 +899,229 @@ async fn a_page_checkpoint_of_another_generation_is_refused_at_the_page() {
         h.drain().iter().all(|event| event.checkpoint.is_none()),
         "the G position was never published"
     );
+}
+
+fn other_scope() -> CursorScope {
+    CursorScope::Folder(bifrost_types::FolderId("archive".into()))
+}
+
+/// Registration keys by a checkpoint's own scope and an acknowledgement routes
+/// by it, so a walk of inbox answered with an archive position could make the
+/// archive cursor durable. Both fusion arms refuse it as a contract failure
+/// before the lineage decision: the H stamp here would otherwise begin a new
+/// lineage over inbox's G rows.
+#[tokio::test]
+async fn a_fusion_checkpoint_naming_another_scope_is_refused_before_anything() {
+    for terminal in [false, true] {
+        let (mut h, l1) = Harness::seeded().await;
+        let foreign = Some(Checkpoint::Change(crate::test_common::cursor_for(
+            &other_scope(),
+            b"H1",
+        )));
+        let event = if terminal {
+            let mut completion = bifrost_types::InventoryCompletion::complete(
+                bifrost_types::CoverageDomain::full(scope()),
+                foreign,
+                bifrost_types::PartitionEnd::Exhausted,
+            );
+            completion.identity = Some(generation(H));
+            InventoryEvent::Done(completion)
+        } else {
+            let mut page = bifrost_types::InventoryBatch::try_new(
+                Vec::new(),
+                bifrost_types::PageBoundary::Page,
+                std::time::Duration::ZERO,
+                0,
+                foreign,
+                bifrost_types::InventoryCoverageReport::complete(
+                    bifrost_types::CoverageDomain::full(scope()),
+                ),
+            )
+            .expect("page");
+            page.identity = Some(generation(H));
+            InventoryEvent::Batch(page)
+        };
+        let outcome = h
+            .fusion()
+            .run_stream(scope(), Box::pin(futures::stream::iter(vec![event])))
+            .await
+            .expect("walk");
+        let FusionOutcome::Terminated(error) = outcome else {
+            panic!("terminal {terminal}: a foreign position must stop the walk: {outcome:?}");
+        };
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Internal(
+                bifrost_types::InternalErrorKind::AccountContract
+            )
+        );
+        assert!(
+            h.drain().iter().all(|event| event.checkpoint.is_none()),
+            "terminal {terminal}: the archive position was never published"
+        );
+        assert_eq!(h.coverage.pending_checkpoints(), 0);
+        assert_eq!(h.lineage().await, Some(l1), "no lineage began");
+    }
+}
+
+/// The live twin: a drive of inbox answered with an archive cursor installs
+/// nothing for either scope, mints nothing and forwards nothing of the batch.
+#[tokio::test]
+async fn a_live_checkpoint_naming_another_scope_is_refused() {
+    let (mut h, _) = Harness::seeded().await;
+    h.writer.load_lineage(scope()).await.expect("lineage read");
+    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+    account.cursor_identity = Some(classify);
+    account.changes_hook = Some(Arc::new(|_| {
+        vec![SyncEvent::Batch(bifrost_types::Batch {
+            items: Vec::new(),
+            page_boundary: bifrost_types::PageBoundary::Final,
+            server_latency: std::time::Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: Some(Checkpoint::Change(crate::test_common::cursor_for(
+                &other_scope(),
+                b"G2",
+            ))),
+        })]
+    }));
+    let (_boundary, view) = crate::cancel::Boundary::new();
+    let registry = Arc::new(CursorRegistry::new());
+    registry.put(cursor(b"G1"));
+    let outcome = crate::multiplexer::changes::drive_changes_stream(
+        &account,
+        scope(),
+        cursor(b"G1"),
+        Arc::clone(&registry),
+        Arc::clone(&h.delivery),
+        view,
+        Some(h.control.clone()),
+        Some(registry.drive_generation(&scope())),
+    )
+    .await
+    .expect("drive");
+    let crate::multiplexer::changes::ChangesEvent::Terminated(error) = outcome else {
+        panic!("a foreign live position must stop the drive: {outcome:?}");
+    };
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Internal(
+            bifrost_types::InternalErrorKind::AccountContract
+        )
+    );
+    assert_eq!(registry.snapshot(&other_scope()), None);
+    assert_eq!(registry.snapshot(&scope()), Some(cursor(b"G1")));
+    assert_eq!(h.coverage.pending_checkpoints(), 0);
+    assert!(
+        h.drain()
+            .iter()
+            .all(|event| !matches!(event.event.as_ref(), SyncEvent::Batch(_)))
+    );
+}
+
+/// A drive of one scope handed another scope's cursor is a caller's wiring
+/// fault, refused before the provider stream opens.
+#[tokio::test]
+async fn a_live_drive_of_another_scopes_cursor_is_refused() {
+    let (h, _) = Harness::seeded().await;
+    let account = crate::test_common::StubAccount::new(vec![scope()]);
+    let (_boundary, view) = crate::cancel::Boundary::new();
+    let result = crate::multiplexer::changes::drive_changes_stream(
+        &account,
+        scope(),
+        crate::test_common::cursor_for(&other_scope(), b"G1"),
+        Arc::new(CursorRegistry::new()),
+        Arc::clone(&h.delivery),
+        view,
+        Some(h.control.clone()),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(Error::CursorScopeMismatch { .. })),
+        "{result:?}"
+    );
+    assert_eq!(h.coverage.pending_checkpoints(), 0);
+}
+
+/// The public page door is told the page's scope and refuses, before minting
+/// anything, a checkpoint naming another scope, and an event labelled with
+/// another scope than the one it is published under (a page shown as A that
+/// carries B's position would advance B once acknowledged).
+#[tokio::test]
+async fn the_public_page_door_refuses_a_checkpoint_of_another_scope() {
+    let (mut h, _) = Harness::seeded().await;
+    let plain = CursorScope::Type(bifrost_types::ObjectType::Email);
+    let foreign = CursorScope::Type(bifrost_types::ObjectType::Contact);
+    let checkpoint = Checkpoint::Change(crate::test_common::cursor_for(&foreign, b"p1"));
+    let publisher = crate::delivery::PagePublisher::new(
+        Arc::clone(&h.delivery),
+        h.control.clone(),
+        h.writer.clone(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    // (published under, labelled as): the checkpoint names `foreign` in both.
+    for (under, label) in [(&plain, &plain), (&foreign, &plain)] {
+        let event = MultiplexerEvent {
+            scope: EventScope::Cursor(label.clone()),
+            event: Arc::new(SyncEvent::Done(Some(checkpoint.clone()))),
+            checkpoint: Some(checkpoint.clone()),
+            publication: None,
+        };
+        assert!(
+            publisher
+                .publish_page(
+                    under,
+                    event,
+                    crate::cursor::CoverageClaim {
+                        reports: Vec::new(),
+                        generation: h.coverage.next_generation(),
+                    },
+                    h.coverage.scope_fence(under),
+                )
+                .is_err(),
+            "{under:?} labelled {label:?}"
+        );
+        assert_eq!(h.coverage.pending_checkpoints(), 0);
+        assert!(h.drain().is_empty());
+    }
+}
+
+/// A checkpoint-bearing live `Done` is preceded by its announcement-only page,
+/// in that order, and the pair installs the cursor. This pins the shape the
+/// shared send produces, not the shared lock itself: a subscription between
+/// the two sends cannot be staged from a test, since a hook there would have
+/// to take the delivery lock the send holds.
+#[tokio::test]
+async fn a_live_done_checkpoint_follows_its_announcement() {
+    let (mut h, _) = Harness::seeded().await;
+    h.writer.load_lineage(scope()).await.expect("lineage read");
+    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+    account.cursor_identity = Some(classify);
+    account.changes_hook = Some(Arc::new(|_| {
+        vec![SyncEvent::Done(Some(Checkpoint::Change(cursor(b"G2"))))]
+    }));
+    let (_boundary, view) = crate::cancel::Boundary::new();
+    let registry = Arc::new(CursorRegistry::new());
+    registry.put(cursor(b"G1"));
+    crate::multiplexer::changes::drive_changes_stream(
+        &account,
+        scope(),
+        cursor(b"G1"),
+        Arc::clone(&registry),
+        Arc::clone(&h.delivery),
+        view,
+        Some(h.control.clone()),
+        Some(registry.drive_generation(&scope())),
+    )
+    .await
+    .expect("drive");
+    let events = h.drain();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(announced(&events[0]), Some(generation(G)));
+    assert!(events[0].checkpoint.is_none());
+    assert!(matches!(events[1].event.as_ref(), SyncEvent::Done(Some(_))));
+    assert!(events[1].publication.is_some());
+    assert_eq!(registry.snapshot(&scope()), Some(cursor(b"G2")));
 }
 
 /// The writer mirrors what it reads and begins into the coverage ledger,

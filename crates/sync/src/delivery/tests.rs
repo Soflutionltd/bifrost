@@ -196,6 +196,7 @@ fn an_unreachable_page_is_retired_and_records_the_walk_loss() {
     assert!(
         !publisher
             .publish_page(
+                &CursorScope::Account,
                 event,
                 crate::cursor::CoverageClaim::new(
                     bifrost_types::InventoryCoverageReport::complete(
@@ -253,6 +254,7 @@ fn closed_delivery_records_page_and_marker_loss_without_reentering_coverage() {
         } else {
             publisher
                 .publish_page(
+                    &scope,
                     event,
                     crate::cursor::CoverageClaim::new(
                         bifrost_types::InventoryCoverageReport::complete(
@@ -407,7 +409,11 @@ fn page_marker_inventory_and_backfill_doors_refuse_a_gate_bound_to_another_ledge
         )),
         h.coverage.next_generation(),
     );
-    assert!(publisher.publish_page(page("page"), claim, fence).is_err());
+    assert!(
+        publisher
+            .publish_page(&scope, page("page"), claim, fence)
+            .is_err()
+    );
     assert_nothing_sent(&mut receiver);
     assert_eq!(h.coverage.pending_checkpoints(), 0, "nothing minted on A");
 
@@ -501,6 +507,7 @@ fn a_second_gate_on_a_delivering_ledger_refuses_before_superseding() {
     );
     assert!(
         on_h.publish_page(
+            &CursorScope::Account,
             backfill_page_event("page:0:10"),
             full_account_claim(&h.coverage),
             fence
@@ -519,6 +526,7 @@ fn a_second_gate_on_a_delivering_ledger_refuses_before_superseding() {
     );
     assert!(
         on_g.publish_page(
+            &CursorScope::Account,
             backfill_page_event("page:0:10"),
             full_account_claim(&h.coverage),
             fence
@@ -556,6 +564,7 @@ fn a_closed_unbound_gate_claims_the_ledger_it_publishes_on() {
     assert!(
         !publisher
             .publish_page(
+                &CursorScope::Account,
                 backfill_page_event("page:0:10"),
                 full_account_claim(&h.coverage),
                 h.coverage.scope_fence(&CursorScope::Account),
@@ -597,11 +606,40 @@ fn publish_backfill_refuses_a_token_minted_by_another_ledger() {
         checkpoint: Some(checkpoint),
         publication: Some(id.clone()),
     };
-    assert!(!h.delivery.publish_backfill(event, &h.coverage, Some(&id)));
+    assert!(!h.delivery.publish_backfill(event, &h.coverage));
     assert!(matches!(
         receiver.try_recv(),
         Err(broadcast::error::TryRecvError::Empty)
     ));
+}
+
+/// The ledgerless door refuses an event carrying a token: here a token minted
+/// on a foreign ledger, replayed through a gate whose numbered receiver
+/// belongs to this one, which would otherwise be answered as delivered on the
+/// wrong ledger's receivers. A token-free event still goes out.
+///
+/// Ablation: dropping the token refusal sends the event and reports it reached.
+#[test]
+fn the_ledgerless_door_refuses_a_token_bearing_event() {
+    let h = delivery_harness(4);
+    let mut receiver = h.subscribe();
+    let foreign = Arc::new(crate::cursor::PendingCoverage::new());
+    let foreign_control = lag_test_control_over(Arc::clone(&foreign));
+    let checkpoint = account_change_checkpoint(b"foreign");
+    let id = foreign_control.expect_checkpoint(checkpoint.clone());
+    let event = |publication| MultiplexerEvent {
+        scope: EventScope::Cursor(CursorScope::Account),
+        event: Arc::new(SyncEvent::Done(Some(checkpoint.clone()))),
+        checkpoint: Some(checkpoint.clone()),
+        publication,
+    };
+    assert!(!h.delivery.publish_acknowledgeable(event(Some(id))));
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    assert!(h.delivery.publish_acknowledgeable(event(None)));
+    assert!(receiver.try_recv().is_ok());
 }
 
 impl Delivery {
@@ -637,9 +675,7 @@ impl Delivery {
             checkpoint: Some(checkpoint),
             publication: Some(id.clone()),
         };
-        let reached = self
-            .delivery
-            .publish_backfill(event, &self.coverage, Some(&id));
+        let reached = self.delivery.publish_backfill(event, &self.coverage);
         (id, reached)
     }
 
@@ -1262,6 +1298,7 @@ fn registered_pages_and_markers_are_not_sent_after_invalidation() {
                     &scope,
                     fence,
                     &crate::cursor::coverage::LineageClaim::Announcing(None),
+                    None,
                 ),
                 super::FencedSend::Refused
             );
@@ -1326,6 +1363,7 @@ fn a_superseded_change_inventory_page_is_still_sent() {
             &scope,
             fence,
             &crate::cursor::coverage::LineageClaim::Announcing(None),
+            None,
         ),
         super::FencedSend::Sent(true)
     );

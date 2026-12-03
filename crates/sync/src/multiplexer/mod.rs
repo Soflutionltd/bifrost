@@ -368,7 +368,7 @@ impl Multiplexer {
                 self.cursors.put(c);
                 Ok(())
             }
-            Some(Checkpoint::Change(cursor)) => Err(Error::InventoryScopeMismatch {
+            Some(Checkpoint::Change(cursor)) => Err(Error::CursorScopeMismatch {
                 expected: scope.clone(),
                 actual: cursor.scope,
             }),

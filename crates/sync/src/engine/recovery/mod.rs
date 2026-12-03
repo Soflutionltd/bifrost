@@ -7,6 +7,8 @@ pub(super) mod pacing;
 mod parked;
 mod schema;
 mod scoped;
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 pub(super) use schema::handle_schema_incompatible;
@@ -14,7 +16,7 @@ pub(super) use schema::handle_schema_incompatible;
 pub(super) use scoped::{disable_scope, re_establish_scope_with_backoff};
 
 pub(crate) use dispatch::handle_account_error;
-pub(super) use dispatch::stale_generation;
+pub(super) use dispatch::{stale_attribution, stale_generation};
 pub(super) use parked::CAPACITY_RECHECK;
 pub(crate) use parked::ResetCount;
 pub(super) use parked::ScopeRepair;
@@ -31,6 +33,10 @@ pub(crate) struct RecoveryContext<'a> {
     pub slot: &'a AccountSlot,
     pub writer: &'a WriterHandle,
     pub expected_generation: Option<crate::types::AccountGeneration>,
+    /// The scope and lifecycle epoch the failure is about, when the producer
+    /// knows them (a deferred inventory walk): the dispatch declines it once
+    /// that lifecycle has ended, and a scoped directive naming another scope.
+    pub attributed: Option<(CursorScope, crate::cursor::LifecycleEpoch)>,
     /// Reset count active while this directive queued for recovery.
     pub observed_schema_reset: Option<ResetCount>,
 }

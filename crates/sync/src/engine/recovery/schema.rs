@@ -84,6 +84,21 @@ pub(in crate::engine) async fn handle_schema_incompatible(
     let admitted = ctx.control.admitted_by(&activity);
     ctx.coverage.raise_account_fence();
     let mut owed = extra;
+    // Parked cursorless obligations of this incarnation join the owed set as
+    // establishment only. Left parked, a pre-clear `Restart` would replay its
+    // reset after the clear's re-establishment earned progress, discarding
+    // what the user had already been shown. Every follow-up is parked under
+    // the reopen lock this clear holds, so nothing parks behind this take.
+    // Taken here, on the path that actually clears: an exhausted clear hands
+    // them to the parked reset with the rest of `owed`, and the purge records
+    // stay until a clear commits.
+    for (scope, epoch) in ctx
+        .deferred_repairs
+        .take_for_clear(ctx.current.load().generation())
+    {
+        let entry = owed.entry(scope).or_insert(epoch);
+        *entry = (*entry).max(epoch);
+    }
     for scope in ctx.cursors.all_scopes() {
         let epoch = ctx.cursors.lifecycle_epoch(&scope);
         let entry = owed.entry(scope.clone()).or_insert(epoch);
@@ -102,6 +117,7 @@ pub(in crate::engine) async fn handle_schema_incompatible(
         match ctx.writer.reset_account_for_schema_recovery().await {
             Ok(()) => {
                 ctx.deferred_schema_reset.reset_completed();
+                ctx.deferred_repairs.discharge_all_purges();
                 for (scope, epoch) in owed {
                     // Fence BEFORE the epoch, for the reason `establish_if_absent`
                     // gives: a deletion bumps the epoch before it raises the

@@ -211,7 +211,9 @@ impl Drop for ChangesReceiver {
 /// consume no capacity and are never swept, so they are never stamped. A live
 /// publication sent by `PagePublisher` uses the coverage-guarded inventory
 /// send, including checkpoint-free pages whose prefix Done will certify.
-/// Other acknowledgeable publications use [`Self::publish_acknowledgeable`].
+/// So does a live drive with a control, and a repair batch uses the
+/// ledger-checked repair send; only token-free publications (a live drive
+/// without a control) use [`Self::publish_acknowledgeable`].
 /// Events nobody acknowledges - warnings, terminations -
 /// send on [`Self::publish_unacked`] directly and share the delivery lock.
 ///
@@ -362,6 +364,7 @@ impl PagePublisher {
         };
         let reached = if checkpoint.is_some() {
             match self.publish_page_claimed(
+                scope,
                 event,
                 crate::cursor::CoverageClaim::new(batch.coverage.clone(), generation),
                 fence,
@@ -386,6 +389,7 @@ impl PagePublisher {
                 scope,
                 fence,
                 &lineage,
+                None,
             ) {
                 FencedSend::Sent(reached) => reached,
                 FencedSend::Closed => false,
@@ -477,6 +481,7 @@ impl PagePublisher {
                 &scope,
                 fence,
                 &crate::cursor::coverage::LineageClaim::Current,
+                None,
             ),
             FencedSend::Sent(true)
         );
@@ -501,8 +506,14 @@ impl PagePublisher {
     /// ledger than this publisher's control is refused the same way (logged
     /// as a wiring fault): counting B's receivers for a token A minted would
     /// leave A waiting for an acknowledgement nobody can send.
+    ///
+    /// `scope` is the scope the page belongs to, and a checkpoint naming any
+    /// other is refused before anything is minted: registration keys by the
+    /// checkpoint's own scope and an acknowledgement routes by it, so a page of
+    /// one scope carrying another's position could make that position durable.
     pub fn publish_page(
         &self,
+        scope: &CursorScope,
         event: MultiplexerEvent,
         claim: crate::cursor::CoverageClaim,
         fence: crate::cursor::ScopeFence,
@@ -511,6 +522,7 @@ impl PagePublisher {
             return Err(claim);
         }
         match self.publish_page_claimed(
+            scope,
             event,
             claim,
             fence,
@@ -525,6 +537,7 @@ impl PagePublisher {
     /// and send are both admitted against it.
     pub(crate) fn publish_page_claimed(
         &self,
+        scope: &CursorScope,
         mut event: MultiplexerEvent,
         claim: crate::cursor::CoverageClaim,
         fence: crate::cursor::ScopeFence,
@@ -535,14 +548,21 @@ impl PagePublisher {
             return PagePublish::Refused(claim);
         };
         let backfill = matches!(checkpoint, bifrost_types::Checkpoint::Backfill(_));
-        let scope = match &checkpoint {
-            bifrost_types::Checkpoint::Backfill(cursor) => cursor.scope.clone(),
-            bifrost_types::Checkpoint::Change(cursor) => cursor.scope.clone(),
-            _ => {
-                tracing::error!("refusing unsupported page checkpoint");
-                return PagePublish::Refused(claim);
-            }
-        };
+        if !matches!(
+            checkpoint,
+            bifrost_types::Checkpoint::Backfill(_) | bifrost_types::Checkpoint::Change(_)
+        ) {
+            tracing::error!("refusing unsupported page checkpoint");
+            return PagePublish::Refused(claim);
+        }
+        // The event's own label must name the scope too, or a page published
+        // as A could carry (and, once acknowledged, advance) B's position.
+        if crate::engine_errors::names_foreign_scope(Some(&checkpoint), scope)
+            || event.scope != EventScope::Cursor(scope.clone())
+        {
+            tracing::error!("refusing a page checkpoint naming another scope");
+            return PagePublish::Refused(claim);
+        }
         // Claim the pairing before minting: registration can supersede an
         // entry already outstanding on this ledger, and retiring the new token
         // afterwards would not restore it. Once claimed, the gate cannot bind
@@ -559,9 +579,14 @@ impl PagePublisher {
             Err(claim) => return PagePublish::Refused(claim),
         };
         event.publication = Some(id.clone());
-        let sent =
-            self.delivery
-                .publish_inventory_if_fence(event, &self.coverage, &scope, fence, lineage);
+        let sent = self.delivery.publish_inventory_if_fence(
+            event,
+            &self.coverage,
+            scope,
+            fence,
+            lineage,
+            None,
+        );
         let reached = sent == FencedSend::Sent(true);
         if !reached {
             // Keep the discard even if detach just closed delivery. Closing
@@ -673,6 +698,12 @@ impl ChangeDelivery {
     /// Call synchronously when detach removes the slot, before worker teardown.
     pub fn close(&self) {
         self.guard().tx.take();
+    }
+
+    /// Whether [`Self::close`] has run. A point-in-time read: the fenced send
+    /// still answers `Closed` for a close landing after it.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.guard().tx.is_none()
     }
 
     fn receiver(state: &SubscriberState) -> broadcast::Receiver<MultiplexerEvent> {
@@ -802,21 +833,26 @@ impl ChangeDelivery {
     /// own count, is the answer a publisher needs.
     ///
     /// Sends nothing and returns `false` when this gate numbers its receivers
-    /// against a ledger other than `coverage`, or when `publication` was not
-    /// minted by `coverage`: either pairing would stamp a token with receiver
-    /// numbers no ledger that holds it can sweep, so the token's checkpoint
-    /// would wait for an acknowledgement nobody can send. On any `false` the
-    /// caller retires `publication` on the ledger that minted it.
+    /// against a ledger other than `coverage`, or when the event's own token
+    /// was not minted by `coverage`: either pairing would stamp a token with
+    /// receiver numbers no ledger that holds it can sweep, so the token's
+    /// checkpoint would wait for an acknowledgement nobody can send. On any
+    /// `false` the caller retires the token on the ledger that minted it.
+    ///
+    /// The token judged is the one the event carries, not one supplied beside
+    /// it: a separate argument let a replayed event forward a foreign token
+    /// past a check made on a different (or absent) one.
     pub fn publish_backfill(
         &self,
         event: MultiplexerEvent,
         coverage: &crate::cursor::PendingCoverage,
-        publication: Option<&crate::cursor::AckToken>,
     ) -> bool {
         // An unadmitted retirement is refused (answered as reaching nobody).
         if carries_retirement(&event) {
             return false;
         }
+        let publication = event.publication.clone();
+        let publication = publication.as_ref();
         if publication.is_some_and(|id| !coverage.minted_here(id)) {
             tracing::error!("refusing a backfill publication not minted by the supplied ledger");
             return false;
@@ -849,9 +885,13 @@ impl ChangeDelivery {
         reached
     }
 
-    /// Broadcast a publication that consumes no backfill capacity but expects
-    /// an acknowledgement - a live change checkpoint, an inventory fusion page,
-    /// a repair batch - and say whether a NUMBERED receiver took delivery.
+    /// Broadcast a token-free publication that consumes no backfill capacity -
+    /// a live change batch from a drive without a control - and say whether a
+    /// NUMBERED receiver took delivery. Every token-bearing publication goes
+    /// through a door that names its minting ledger instead: inventory pages,
+    /// markers and controlled live drives through the fenced send, repair
+    /// batches through the repair send, backfill through
+    /// [`Self::publish_backfill`].
     ///
     /// The broadcast's own delivery count cannot answer that. It counts the
     /// slot's sentinel and every observer alongside the receivers that may
@@ -864,14 +904,28 @@ impl ChangeDelivery {
     /// non-empty reached one of them - and a send made while it is empty
     /// reached nobody who can acknowledge, whatever else it reached.
     ///
-    /// Checkpoint-free inventory pages, barrier pages included, come here from
-    /// [`PagePublisher::publish_inventory`]: Done certifies their prefix, so a
-    /// page nobody numbered received must read as undelivered. Events that
-    /// expect no acknowledgement - warnings, terminations - go on
+    /// Events that expect no acknowledgement - warnings, terminations - go on
     /// [`Self::publish_unacked`] directly and share the delivery lock.
+    ///
+    /// This door names no ledger, so it refuses (sends nothing, answers
+    /// `false`) an event that carries an acknowledgement token. A token is
+    /// the only thing a ledger can be charged or answered through: the writer
+    /// acknowledges nothing without one and receipt marking reads it. With no
+    /// token to misattribute, a gate bound to another ledger is harmless here;
+    /// with one, it could report a token ledger A minted as delivered on gate
+    /// B's receivers, which is why every token-bearing door
+    /// ([`Self::publish_backfill`], the crate's fenced and repair sends) takes
+    /// the minting ledger and refuses a gate bound elsewhere. Its in-crate
+    /// caller, a live drive without a control, never mints a token; a token
+    /// reaches an outside caller only on an event it received, and replaying
+    /// that through another gate is exactly what is refused.
     pub fn publish_acknowledgeable(&self, event: MultiplexerEvent) -> bool {
         // An unadmitted retirement is refused (answered as reaching nobody).
         if carries_retirement(&event) {
+            return false;
+        }
+        if event.publication.is_some() {
+            tracing::error!("refusing a token-bearing publication on a door that names no ledger");
             return false;
         }
         let state = self.guard();
@@ -928,6 +982,17 @@ impl ChangeDelivery {
     /// A gate bound to a ledger other than `coverage` is refused before the
     /// fence is consulted, under the same lock as the send, so a first
     /// subscription cannot bind it between the check and the send.
+    ///
+    /// `announcement`, when present, is sent on a checkpoint-free page of its
+    /// own just before `event`, inside the same fence admission and the same
+    /// delivery lock: the pair is one decision, so no gate-managed receiver can
+    /// subscribe between them and receive the event without the announcement
+    /// that precedes it, and a fence move cannot admit one and refuse the
+    /// other. Only the event's send answers whether a numbered receiver took
+    /// delivery; a numbered receiver live for the first send is live for the
+    /// second, since departure needs this lock. It is a `Change`, not an
+    /// event, so a caller cannot slip a second checkpoint or token past the
+    /// admission that describes only `event`.
     pub(crate) fn publish_inventory_if_fence(
         &self,
         event: MultiplexerEvent,
@@ -935,7 +1000,20 @@ impl ChangeDelivery {
         scope: &CursorScope,
         fence: crate::cursor::ScopeFence,
         lineage: &crate::cursor::coverage::LineageClaim,
+        announcement: Option<bifrost_types::Change>,
     ) -> FencedSend {
+        let lead = announcement.map(|head| {
+            MultiplexerEvent::unacked(
+                EventScope::Cursor(scope.clone()),
+                Arc::new(SyncEvent::Batch(bifrost_types::Batch {
+                    items: vec![head],
+                    page_boundary: bifrost_types::PageBoundary::Page,
+                    server_latency: std::time::Duration::ZERO,
+                    bytes_in: 0,
+                    checkpoint: None,
+                })),
+            )
+        });
         // Membership always precedes coverage. The callback only sends: it
         // neither re-enters coverage nor calls the writer. A reset that wins
         // first refuses this old page; otherwise the send precedes the reset.
@@ -958,7 +1036,12 @@ impl ChangeDelivery {
         let receipt = publication.as_ref().filter(|_| backfill);
         let result =
             coverage.with_scope_fence(scope, fence, receipt, lineage, || match &state.tx {
-                Some(tx) => FencedSend::Sent(tx.send(event).is_ok() && reached),
+                Some(tx) => {
+                    if let Some(lead) = lead {
+                        let _ = tx.send(lead);
+                    }
+                    FencedSend::Sent(tx.send(event).is_ok() && reached)
+                }
                 None => FencedSend::Closed,
             });
         if result == Some(FencedSend::Sent(true))

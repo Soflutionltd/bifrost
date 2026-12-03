@@ -289,6 +289,31 @@ impl InventoryFusion {
         FusionOutcome::Terminated(error)
     }
 
+    /// A walk of one scope answered with a checkpoint naming another. Judged on
+    /// the OFFERED position, before the lineage decision, the barrier judgment
+    /// and any registration: registration keys by the checkpoint's own scope
+    /// and an acknowledgement routes by it, so publishing it would let this
+    /// walk make another scope's cursor durable. A withheld position is judged
+    /// too, since a waived barrier could admit it later.
+    fn foreign_scope(
+        &self,
+        scope: &CursorScope,
+        offered: Option<&Checkpoint>,
+    ) -> Option<FusionOutcome> {
+        if !crate::engine_errors::names_foreign_scope(offered, scope) {
+            return None;
+        }
+        let error = crate::engine_errors::foreign_scope_checkpoint_error(
+            offered,
+            bifrost_types::AccountOperation::SyncInventory,
+            scope,
+        );
+        self.publisher
+            .delivery
+            .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
+        Some(FusionOutcome::Terminated(error))
+    }
+
     async fn run_stream_with(
         &self,
         account: Option<&dyn Account>,
@@ -348,6 +373,11 @@ impl InventoryFusion {
                         delivery
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
                         return Ok(FusionOutcome::Terminated(error));
+                    }
+                    if let Some(outcome) =
+                        self.foreign_scope(&scope, completion.checkpoint.offered())
+                    {
+                        return Ok(outcome);
                     }
                     if decided.is_none() {
                         match self
@@ -450,6 +480,7 @@ impl InventoryFusion {
                             publication: None,
                         };
                         match self.publisher.publish_page_claimed(
+                            &scope,
                             me,
                             crate::cursor::CoverageClaim::new(
                                 completion.coverage.clone(),
@@ -507,6 +538,9 @@ impl InventoryFusion {
                         delivery
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
                         return Ok(FusionOutcome::Terminated(error));
+                    }
+                    if let Some(outcome) = self.foreign_scope(&scope, batch.checkpoint.offered()) {
+                        return Ok(outcome);
                     }
                     if decided.is_none() {
                         match self
@@ -719,8 +753,10 @@ impl InventoryFusion {
         let Some(Checkpoint::Change(cursor)) = checkpoint else {
             return Ok(FusionOutcome::NoCursor);
         };
+        // Both stream arms refuse a foreign-scope checkpoint before it is
+        // published; this stays as the install's own backstop.
         if cursor.scope != expected_scope {
-            return Err(Error::InventoryScopeMismatch {
+            return Err(Error::CursorScopeMismatch {
                 expected: expected_scope,
                 actual: cursor.scope,
             });

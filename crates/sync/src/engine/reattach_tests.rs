@@ -581,6 +581,7 @@ async fn writer_boundary_case(stored_inventory: bool, exhaust: bool) {
     let ctx = fixture.ctx(&writer);
     let mut pacing = RepairPacing::default();
     let mut walk_fence = PendingCoverage::initial_fence();
+    let mut purge = crate::engine::establish::PurgeEvidence::None;
     if exhaust {
         fixture.hold(100);
     }
@@ -599,6 +600,7 @@ async fn writer_boundary_case(stored_inventory: bool, exhaust: bool) {
         &ctx,
         &mut pacing,
         &mut walk_fence,
+        &mut purge,
     );
     tokio::pin!(establish);
     if exhaust {
@@ -658,6 +660,7 @@ async fn unreadable_stored_envelope_returns_error_without_reset_request() {
     invalid.envelope_version = bifrost_types::TraitEnvelopeVersion::new(u32::MAX);
     let mut pacing = RepairPacing::default();
     let mut walk_fence = PendingCoverage::initial_fence();
+    let mut purge = crate::engine::establish::PurgeEvidence::None;
     let establish = run_establish(
         &fixture.id,
         account.as_ref(),
@@ -673,6 +676,7 @@ async fn unreadable_stored_envelope_returns_error_without_reset_request() {
         &ctx,
         &mut pacing,
         &mut walk_fence,
+        &mut purge,
     );
     tokio::pin!(establish);
 
@@ -1383,6 +1387,7 @@ async fn run_establish_judges_its_installs_against_the_fence_it_was_given() {
             &ctx,
             &mut RepairPacing::default(),
             &mut stale,
+            &mut crate::engine::establish::PurgeEvidence::None,
         )
         .await;
         assert!(matches!(result, Err(Error::Superseded)));
@@ -1899,6 +1904,7 @@ async fn an_establishment_waits_for_the_scope_owner_before_it_reads_or_walks() {
         .await;
     let mut pacing = RepairPacing::default();
     let mut walk_fence = PendingCoverage::initial_fence();
+    let mut purge = crate::engine::establish::PurgeEvidence::None;
     let establish = run_establish(
         &fixture.id,
         account.as_ref(),
@@ -1914,6 +1920,7 @@ async fn an_establishment_waits_for_the_scope_owner_before_it_reads_or_walks() {
         &ctx,
         &mut pacing,
         &mut walk_fence,
+        &mut purge,
     );
     tokio::pin!(establish);
     tokio::select! {
@@ -2099,7 +2106,10 @@ async fn cursorless_capacity_waits_retry_without_repair_and_respect_scope_and_ac
         .scope(ErrorScope::Cursor(scope.clone()))
         .try_build()
         .expect("cursor-invalid read");
-        fixture.slot.recover(Some(scope.clone()), error, None).await;
+        fixture
+            .slot
+            .recover(Some(scope.clone()), error, None, None)
+            .await;
     }
     assert_eq!(
         calls(&initial),
@@ -2204,8 +2214,8 @@ async fn an_undelivered_establishment_waits_for_a_reader_without_spending_retrie
     fixture.engine.detach(&fixture.id).await.expect("detach");
 }
 
-/// A quarantine moves no lifecycle epoch, so the reader-gated obligation it
-/// supersedes must be revoked explicitly, including a wake already queued.
+/// A quarantine revokes the reader-gated obligation it supersedes, including a
+/// wake already queued.
 #[tokio::test(start_paused = true)]
 async fn a_quarantine_revokes_a_reader_wait_and_its_queued_wake() {
     let account = inventory_account();

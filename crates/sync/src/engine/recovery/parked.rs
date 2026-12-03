@@ -28,6 +28,10 @@ pub(crate) struct DeferredScopeRepairs {
 struct ParkedRepairs {
     next_revision: u64,
     parked: HashMap<CursorScope, Parked>,
+    /// Scopes whose durable row a restart condemned and no purge has
+    /// committed for, at the lifecycle epoch of the condemnation. See
+    /// [`DeferredScopeRepairs::owe_purge`].
+    purges: HashMap<CursorScope, crate::cursor::LifecycleEpoch>,
 }
 
 struct Parked {
@@ -291,6 +295,132 @@ impl DeferredScopeRepairs {
             parked.cancel.cancel();
         }
     }
+
+    /// Record that `scope`'s durable row at `epoch` is condemned and its purge
+    /// did not commit, and park the `Restart` that retries it on the capacity
+    /// recheck under the current incarnation.
+    ///
+    /// A restart whose reset fails used to walk anyway and could resume or
+    /// install as Ready the very row it condemned. An enterprise user whose
+    /// folder was restarted because its stored position was wrong expects the
+    /// wrong position to be gone, not served back. The record is what every
+    /// establishment path that would READ the row consults first
+    /// ([`Self::owes_purge`]): no-reset establishment resets instead, reattach
+    /// stages a restart instead of resuming, and deferred attach hands the
+    /// scope to recovery instead of walking its resume cursor. It is
+    /// discharged only by a committed purge of the scope or a committed
+    /// account clear; a provider deletion or quarantine moves the epoch and
+    /// makes it inert. It lives on the slot, not in any one wake, so a wake
+    /// claimed by a path that then fails, a reattach that aborts, or a schema
+    /// clear that exhausts does not lose it. It is not durable: a detach
+    /// before the purge commits forgets it.
+    pub(in crate::engine) fn owe_purge(
+        &self,
+        scope: CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+        slot: &AccountSlot,
+    ) {
+        {
+            let mut state = self.guard();
+            let entry = state.purges.entry(scope.clone()).or_insert(epoch);
+            *entry = (*entry).max(epoch);
+        }
+        self.park_capacity(
+            scope,
+            epoch,
+            slot.current.load().generation(),
+            ScopeRepair::Restart,
+            slot,
+        );
+    }
+
+    /// Record a condemnation found by a reattach without parking a wake: the
+    /// replacement publishes its own wake after its cutover, and an aborted
+    /// replacement leaves the record for the next one.
+    pub(in crate::engine) fn record_purge(
+        &self,
+        scope: CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+    ) {
+        let mut state = self.guard();
+        let entry = state.purges.entry(scope).or_insert(epoch);
+        *entry = (*entry).max(epoch);
+    }
+
+    /// Whether `scope`'s row is condemned at its current lifecycle `epoch`. A
+    /// record from an earlier epoch is inert (its folder was deleted or
+    /// quarantined since) and is pruned here.
+    pub(in crate::engine) fn owes_purge(
+        &self,
+        scope: &CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+    ) -> bool {
+        let mut state = self.guard();
+        match state.purges.get(scope) {
+            Some(recorded) if *recorded == epoch => true,
+            Some(recorded) if *recorded < epoch => {
+                state.purges.remove(scope);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// A purge of `scope` committed at `epoch`: drop its record, and retire
+    /// the parked `Restart` wake that existed only to retry it. A newer
+    /// obligation (another epoch, another repair) is left alone.
+    pub(in crate::engine) fn discharge_purge(
+        &self,
+        scope: &CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+    ) {
+        let mut state = self.guard();
+        if state
+            .purges
+            .get(scope)
+            .is_some_and(|recorded| *recorded <= epoch)
+        {
+            state.purges.remove(scope);
+        }
+        if state.parked.get(scope).is_some_and(|parked| {
+            parked.stamp.repair == ScopeRepair::Restart && parked.stamp.epoch == epoch
+        }) && let Some(parked) = state.parked.remove(scope)
+        {
+            parked.cancel.cancel();
+        }
+    }
+
+    /// An account clear committed: every row is gone, so every recorded
+    /// condemnation is served.
+    pub(in crate::engine) fn discharge_all_purges(&self) {
+        self.guard().purges.clear();
+    }
+
+    /// Take every parked obligation an account clear about to run can serve:
+    /// those of the current incarnation or of none (an older incarnation's are
+    /// declined at dispatch anyway). Their revisions go with them, so a wake
+    /// already queued claims nothing. The clear owes each scope establishment
+    /// only; the purge records stay until the clear commits.
+    pub(in crate::engine) fn take_for_clear(
+        &self,
+        generation: crate::types::AccountGeneration,
+    ) -> HashMap<CursorScope, crate::cursor::LifecycleEpoch> {
+        let mut state = self.guard();
+        let taken: Vec<CursorScope> = state
+            .parked
+            .iter()
+            .filter(|(_, parked)| parked.stamp.generation.is_none_or(|g| g == generation))
+            .map(|(scope, _)| scope.clone())
+            .collect();
+        let mut owed = HashMap::new();
+        for scope in taken {
+            if let Some(parked) = state.parked.remove(&scope) {
+                parked.cancel.cancel();
+                owed.insert(scope, parked.stamp.epoch);
+            }
+        }
+        owed
+    }
 }
 
 /// An account-wide schema reset owed after a decline, plus the reset
@@ -381,8 +511,9 @@ impl DeferredSchemaReset {
         self.guard().completed.committed();
     }
 
-    /// Drop one deleted scope from the owed set. An optimisation only: the
-    /// execution re-checks every owed scope's lifecycle epoch.
+    /// Drop one deleted or quarantined scope from the owed set. An
+    /// optimisation only: both move the scope's lifecycle epoch, and the
+    /// execution re-checks every owed scope's epoch.
     pub(crate) fn unpark_scope(&self, scope: &CursorScope) {
         if let Some(owed) = &mut self.guard().owed {
             owed.remove(scope);
@@ -453,6 +584,23 @@ mod tests {
         assert_eq!(repairs.claim(&SCOPE, 1), None);
         assert_eq!(repairs.claim(&SCOPE, 2), Some(stamp));
         assert_eq!(repairs.claim(&SCOPE, 2), None);
+    }
+
+    #[test]
+    fn a_purge_record_is_owed_only_at_its_epoch_and_until_discharged() {
+        let repairs = DeferredScopeRepairs::new();
+        let epoch = crate::cursor::LifecycleEpoch::for_test(3);
+        repairs.record_purge(SCOPE, epoch);
+        assert!(repairs.owes_purge(&SCOPE, epoch));
+        repairs.discharge_purge(&SCOPE, epoch);
+        assert!(!repairs.owes_purge(&SCOPE, epoch));
+        repairs.record_purge(SCOPE, epoch);
+        // A deletion or quarantine since makes it inert, and it is pruned.
+        assert!(!repairs.owes_purge(&SCOPE, epoch.after_deletion()));
+        assert!(!repairs.owes_purge(&SCOPE, epoch));
+        repairs.record_purge(SCOPE, epoch);
+        repairs.discharge_all_purges();
+        assert!(!repairs.owes_purge(&SCOPE, epoch));
     }
 
     #[test]

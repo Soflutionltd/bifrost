@@ -1,7 +1,9 @@
 //! Staged account replacement and its cancellation guard.
 
-use super::establish::{EstablishOrigin, run_establish};
-use super::recovery::{broadcast_terminated, engine_pause, pacing::*, stale_generation};
+use super::establish::{EstablishOrigin, PurgeEvidence, run_establish};
+use super::recovery::{
+    broadcast_terminated, engine_pause, pacing::*, stale_attribution, stale_generation,
+};
 use super::*;
 
 mod guard;

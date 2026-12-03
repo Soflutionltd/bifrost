@@ -193,7 +193,13 @@ pub(in crate::engine) async fn reattach_account_paced(
         // on, including scopes left without a cursor below.
         staged.note_discovered(&discovered);
         let mut newly_established = Vec::new();
-        let mut waiting_for_capacity = Vec::new();
+        // Cursorless scopes this replacement owes a parked obligation, each
+        // with the establishment owner held until the swap: a capacity miss,
+        // a walk that reached no reader, or a condemned row whose purge has
+        // not committed. Published after the cutover under the installed
+        // generation; an abort drops them and leaves the live attachment's
+        // own obligations (and the slot's purge records) alone.
+        let mut staged_waits = Vec::new();
         // The establishment owner of every scope this reattach established,
         // held until the attempt ends - past the cutover that makes its staged
         // cursors live, or past the abort that discards them. Released between
@@ -230,7 +236,21 @@ pub(in crate::engine) async fn reattach_account_paced(
                 if let Some(existing) = ctx.cursors.snapshot(scope) {
                     staged.put(existing);
                 } else if ctx.cursors.lifecycle_epoch(scope) == epoch {
-                    waiting_for_capacity.push((scope.clone(), epoch, owner));
+                    staged_waits.push((scope.clone(), epoch, owner, StagedWait::Capacity));
+                }
+                continue;
+            }
+            // A row a restart condemned and could not purge must not be read
+            // as this replacement's resume position. Stage the restart instead.
+            if ctx.deferred_repairs.owes_purge(scope, epoch) {
+                let owner = ctx.coverage.establishment_owner(scope);
+                let owner = tokio::select! {
+                    biased;
+                    () = ctx.shutdown.cancelled() => return Err(Error::ShuttingDown),
+                    owner = owner.acquire_preempting() => owner,
+                };
+                if ctx.cursors.lifecycle_epoch(scope) == epoch {
+                    staged_waits.push((scope.clone(), epoch, owner, StagedWait::Purge));
                 }
                 continue;
             }
@@ -255,6 +275,7 @@ pub(in crate::engine) async fn reattach_account_paced(
             guard.rollback_owed = true;
             let mut walk_fence = ctx.coverage.scope_fence(scope);
             let mut result = Err(Error::Superseded);
+            let mut purge = PurgeEvidence::None;
             // Twice at most. This attempt holds the reopen lock, so no reset
             // or provider deletion can move the scope's fence meanwhile; what
             // can is a lineage begin by the deferred-attach walk this
@@ -279,6 +300,7 @@ pub(in crate::engine) async fn reattach_account_paced(
                     ctx,
                     pacing,
                     &mut walk_fence,
+                    &mut purge,
                 )
                 .await;
                 if !matches!(result, Err(Error::Superseded))
@@ -287,6 +309,48 @@ pub(in crate::engine) async fn reattach_account_paced(
                     break;
                 }
                 walk_fence = ctx.coverage.scope_fence(scope);
+            }
+            // The walk's own condemnation of the row it read. A committed
+            // purge settles any record; a failed one is recorded on the slot at
+            // once, so an abort of this attempt does not lose it, and the
+            // scope is staged for its restart rather than failing the attempt.
+            match purge {
+                PurgeEvidence::None => {}
+                PurgeEvidence::Committed => ctx.deferred_repairs.discharge_purge(scope, epoch),
+                PurgeEvidence::Failed => {
+                    if ctx.cursors.lifecycle_epoch(scope) == epoch {
+                        ctx.deferred_repairs.record_purge(scope.clone(), epoch);
+                    }
+                    result = Err(Error::InventoryUndelivered);
+                }
+            }
+            // A walk that reached no reader, or whose row awaits its purge, is
+            // not a failed replacement: stage its obligation with the scope's
+            // owner, as a capacity miss is staged. Failing the attempt would
+            // spend the account restart budget and could pause the account
+            // with `RetryBudgetExhausted` because no consumer had subscribed
+            // yet, and skipping it would leave the scope with no owner.
+            if matches!(result, Err(Error::InventoryUndelivered)) {
+                let owner = ctx.coverage.establishment_owner(scope);
+                let owner = tokio::select! {
+                    biased;
+                    () = ctx.shutdown.cancelled() => return Err(Error::ShuttingDown),
+                    owner = owner.acquire_preempting() => owner,
+                };
+                if ctx.cursors.lifecycle_epoch(scope) != epoch {
+                    continue;
+                }
+                if purge == PurgeEvidence::Failed {
+                    staged_waits.push((scope.clone(), epoch, owner, StagedWait::Purge));
+                } else if let Some(existing) = ctx.cursors.snapshot(scope) {
+                    // The old deferred-attach worker installed the scope while
+                    // the owner was free: carry its cursor through the swap.
+                    staged.put(existing);
+                    held_owners.push(owner);
+                } else {
+                    staged_waits.push((scope.clone(), epoch, owner, StagedWait::Reader));
+                }
+                continue;
             }
             match (reattach_scope_step(&result), result) {
                 (_, Ok(established)) => {
@@ -642,15 +706,40 @@ pub(in crate::engine) async fn reattach_account_paced(
         // The replacement now owns these scopes. Users keep their last
         // committed listing while capacity is scarce. The retry can resume
         // a stored position and owns no establishment resources while parked.
-        for (scope, epoch, owner) in waiting_for_capacity {
+        // A reader wait resumes the walk's row (inheriting an unserved
+        // restart still pending for the scope), and a purge wait is the
+        // restart its record owes. Each is published only while the scope is
+        // still at the epoch it was staged under and still cursorless.
+        for (scope, epoch, owner, wait) in staged_waits {
             drop(owner);
-            ctx.deferred_repairs.park_capacity(
-                scope,
-                epoch,
-                installed_generation,
-                crate::engine::recovery::ScopeRepair::Resume,
-                ctx.slot,
-            );
+            if ctx.cursors.lifecycle_epoch(&scope) != epoch
+                || ctx.cursors.snapshot(&scope).is_some()
+            {
+                continue;
+            }
+            match wait {
+                StagedWait::Capacity => ctx.deferred_repairs.park_capacity(
+                    scope,
+                    epoch,
+                    installed_generation,
+                    crate::engine::recovery::ScopeRepair::Resume,
+                    ctx.slot,
+                ),
+                StagedWait::Reader => ctx.deferred_repairs.park_reader(
+                    scope,
+                    epoch,
+                    crate::engine::recovery::ScopeRepair::Resume,
+                    true,
+                    ctx.slot,
+                ),
+                StagedWait::Purge => ctx.deferred_repairs.park_capacity(
+                    scope,
+                    epoch,
+                    installed_generation,
+                    crate::engine::recovery::ScopeRepair::Restart,
+                    ctx.slot,
+                ),
+            }
         }
 
         // Past the last abort point, so the rows this reattach inserted are now
@@ -812,7 +901,12 @@ pub(in crate::engine) async fn restart_account(ctx: &RecoveryContext<'_>) -> boo
             _ = boundary.changed() => continue 'restart,
             guard = Arc::clone(&ctx.reopen_lock).lock_owned() => guard,
         };
-        if stale_generation(ctx) {
+        // A failure attributed to a scope lifecycle that has since ended (a
+        // deferred walk whose scope was deleted or quarantined) must not
+        // replace the account: the replacement would rediscover the scope.
+        if stale_generation(ctx)
+            || stale_attribution(ctx, &bifrost_types::EngineDirective::RestartAccount)
+        {
             return false;
         }
         let gate = crate::engine::drive_start::DriveStart {
@@ -933,6 +1027,18 @@ pub(in crate::engine) async fn restart_account(ctx: &RecoveryContext<'_>) -> boo
     }
     engine_pause(ctx, PauseReason::RetryBudgetExhausted);
     false
+}
+
+/// The obligation a reattach stages for a cursorless scope, published after
+/// its cutover under the installed generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagedWait {
+    /// The replacement declined establishment for capacity.
+    Capacity,
+    /// The replacement's walk reached no numbered receiver.
+    Reader,
+    /// The scope's row is condemned and its purge has not committed.
+    Purge,
 }
 
 /// What a reattach does with one scope's establishment result.

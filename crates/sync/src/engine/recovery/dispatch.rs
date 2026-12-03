@@ -18,6 +18,8 @@ use crate::engine::reattach::restart_account;
 /// account schema reset that was declined under a pause or exhausted its retry
 /// budget, with the scopes it owes re-establishment (see
 /// [`DeferredSchemaReset`]). Every other outcome is [`RecoveryFollowUp::None`].
+/// A directive dispatched under the reopen lock parks its own follow-up before
+/// releasing it, and returns `None`.
 pub(crate) async fn handle_account_error(
     ctx: &RecoveryContext<'_>,
     scope: Option<CursorScope>,
@@ -83,10 +85,20 @@ pub(crate) async fn handle_account_error(
                 EngineDirective::RestartAccount | EngineDirective::DowngradeStrategy(_) => None,
                 _ => Some(ctx.reopen_lock.lock().await),
             };
-            if _reopen_guard.is_some() && stale_generation(ctx) {
+            if _reopen_guard.is_some()
+                && (stale_generation(ctx) || stale_attribution(ctx, &directive))
+            {
                 return RecoveryFollowUp::None;
             }
-            deferred = handle_engine_directive(ctx, scope, directive, error).await;
+            let followup = handle_engine_directive(ctx, scope, directive, error).await;
+            if _reopen_guard.is_some() {
+                // Parked while the lock is still held, so a schema clear that
+                // takes parked obligations under the same lock cannot run
+                // between this decision and its parking and miss it.
+                ctx.park_followup(followup);
+            } else {
+                deferred = followup;
+            }
         }
         RecoveryPlan::Terminal(fatal) => {
             // Deferred inventory returns FusionOutcome::Terminated only after
@@ -171,7 +183,10 @@ async fn handle_engine_directive(
             // cursor exists - has no failing cursor to re-raise it after
             // resume, so it is handed back for the listener to re-offer. A
             // scope WITH a cursor needs nothing: the poll raises it again.
-            let epoch = ctx.cursors.lifecycle_epoch(&directive_scope);
+            let epoch = ctx.attributed.as_ref().map_or_else(
+                || ctx.cursors.lifecycle_epoch(&directive_scope),
+                |(_, e)| *e,
+            );
             if defer_scope_establishment(ctx, &directive_scope, epoch, ScopeRepair::Restart) {
                 return RecoveryFollowUp::None;
             }
@@ -179,7 +194,7 @@ async fn handle_engine_directive(
                 && ctx.cursors.snapshot(&directive_scope).is_none()
             {
                 deferred = RecoveryFollowUp::ParkScope {
-                    epoch: ctx.cursors.lifecycle_epoch(&directive_scope),
+                    epoch,
                     scope: directive_scope,
                 };
             }
@@ -213,7 +228,7 @@ async fn handle_engine_directive(
             // Fence even the warning before releasing the lock for restart's
             // independently admitted loop.
             let warning_guard = ctx.reopen_lock.lock().await;
-            if stale_generation(ctx) {
+            if stale_generation(ctx) || stale_attribution(ctx, &EngineDirective::RestartAccount) {
                 return RecoveryFollowUp::None;
             }
             // Route the warning to the scope the downgrade is actually
@@ -261,6 +276,7 @@ async fn handle_engine_directive(
                 if ctx
                     .expected_generation
                     .is_some_and(|g| ctx.current.load().generation() != g.successor())
+                    || stale_attribution(ctx, &EngineDirective::RestartScope(scoped.clone()))
                 {
                     tracing::debug!(
                         target: "bifrost.sync.recovery",
@@ -274,7 +290,9 @@ async fn handle_engine_directive(
         }
         EngineDirective::SchemaIncompatible => {
             let mut extra = HashMap::new();
-            if let Some(scope) = fallback_scope {
+            if let Some((scope, epoch)) = ctx.attributed.clone() {
+                extra.insert(scope, epoch);
+            } else if let Some(scope) = fallback_scope {
                 extra.insert(scope.clone(), ctx.cursors.lifecycle_epoch(&scope));
             }
             deferred = if let Some(observed) = ctx.observed_schema_reset {
@@ -331,6 +349,40 @@ pub(in crate::engine) fn stale_generation(ctx: &RecoveryContext<'_>) -> bool {
             target: "bifrost.sync.recovery",
             account = ?&ctx.account_id,
             "declining stale recovery raised against a replaced account"
+        );
+    }
+    stale
+}
+
+/// True when this request is attributed to a scope lifecycle (a deferred
+/// inventory walk's failure carries the scope it walked and the epoch it was
+/// recorded at) that has ended, or when its scoped directive targets another
+/// scope. Called under the reopen lock, before any effect. A walk that crossed
+/// a provider deletion or a quarantine reports about the retired lifecycle: it
+/// must not restart, disable or schema-clear on its behalf, and in particular
+/// must not establish a quarantined scope again. The walk's epoch describes
+/// only the scope walked, so it cannot authorize an action on another one.
+pub(in crate::engine) fn stale_attribution(
+    ctx: &RecoveryContext<'_>,
+    directive: &EngineDirective,
+) -> bool {
+    let Some((walked, epoch)) = &ctx.attributed else {
+        return false;
+    };
+    let target = match directive {
+        EngineDirective::RestartScope(scope)
+        | EngineDirective::DisableScope(scope)
+        | EngineDirective::DowngradeCapabilityForScope(scope) => Some(scope),
+        _ => None,
+    };
+    let stale = ctx.cursors.lifecycle_epoch(walked) != *epoch
+        || target.is_some_and(|target| target != walked);
+    if stale {
+        tracing::debug!(
+            target: "bifrost.sync.recovery",
+            account = ?&ctx.account_id,
+            scope = ?walked,
+            "declining recovery attributed to an ended scope lifecycle or naming another scope"
         );
     }
     stale

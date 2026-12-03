@@ -880,6 +880,16 @@ pub(super) async fn run_deferred_inventory_establishment(
         // absent and was not deleted since (`epoch`). A reset this worker's own
         // `ctx.recover` triggered has committed before the next item is
         // popped, so this sees it. Re-checked after admission below.
+        //
+        // The request is a `Restart` even when an account schema clear is
+        // what moved the fence and the reset is therefore redundant. A moved
+        // fence does not say which operation moved it or whether its purge
+        // committed, and no counter of completed clears proves that nothing
+        // condemned the row after the clear (an item can adopt a fence after
+        // one and then be invalidated by a scoped restart). The redundant
+        // reset costs one re-walk of one folder after a rare schema clear; a
+        // wrong resume would serve the user a condemned position. Considered
+        // and refused on that asymmetry.
         if coverage.scope_fence(&scope) != inventory.fence {
             let request = SupervisorRequest::EstablishIfAbsent {
                 scope,
@@ -983,6 +993,15 @@ pub(super) async fn run_deferred_inventory_establishment(
             // Admission is released first: the follow-up `EstablishIfAbsent`
             // must not be sent while holding it.
             if coverage.scope_fence(&scope) != inventory.fence {
+                drop(admitted);
+                break Ok(crate::multiplexer::FusionOutcome::Invalidated);
+            }
+            // A restart condemned this scope's row and its purge has not
+            // committed: a `Resume` item holds a cursor of that row, and a
+            // `Start` walk could install over it unpurged. Hand the scope to
+            // recovery, which resets before it walks. Checked here, holding
+            // the scope's establishment owner, after every wait.
+            if ctx.deferred_repairs.owes_purge(&scope, inventory.epoch) {
                 drop(admitted);
                 break Ok(crate::multiplexer::FusionOutcome::Invalidated);
             }
@@ -1091,8 +1110,13 @@ pub(super) async fn run_deferred_inventory_establishment(
                     &ctx.throttles,
                     &account_id,
                 );
-                ctx.recover(Some(scope.clone()), error, Some(walked_generation))
-                    .await;
+                ctx.recover(
+                    Some(scope.clone()),
+                    error,
+                    Some(walked_generation),
+                    Some((scope, inventory.epoch)),
+                )
+                .await;
             }
             Err(err) => {
                 tracing::warn!(
@@ -1110,10 +1134,11 @@ pub(super) async fn run_deferred_inventory_establishment(
                 ctx.recover(
                     Some(scope.clone()),
                     crate::engine_errors::restart_scope_error(
-                        scope,
+                        scope.clone(),
                         bifrost_types::AccountOperation::EstablishCursor,
                     ),
                     Some(walked_generation),
+                    Some((scope, inventory.epoch)),
                 )
                 .await;
             }

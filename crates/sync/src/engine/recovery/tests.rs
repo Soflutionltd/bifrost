@@ -1,0 +1,329 @@
+//! Ownership of scope repair obligations across quarantine, failed purges,
+//! schema clears and reattach.
+
+use super::*;
+use crate::cursor::{CheckpointStore, InMemoryCheckpointStore};
+use crate::test_common as common;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+type StoreFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+fn folder(name: &str) -> CursorScope {
+    CursorScope::Folder(bifrost_types::FolderId(name.into()))
+}
+
+async fn turns() {
+    for _ in 0..30 {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn step(seconds: u64) {
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    turns().await;
+}
+
+/// An in-memory store whose change-cursor delete fails while `fail` is set,
+/// which is what makes a restart's durable reset fail.
+struct RefusingPurgeStore {
+    inner: Arc<InMemoryCheckpointStore>,
+    fail: Arc<AtomicBool>,
+}
+
+impl CheckpointStore for RefusingPurgeStore {
+    crate::delegate_scope_lineage!(inner);
+
+    fn clear_account_checkpoints<'a>(
+        &'a self,
+        account: &'a AccountId,
+        ledger: crate::cursor::DebtLedger,
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        self.inner.clear_account_checkpoints(account, ledger)
+    }
+
+    fn apply_transition<'a>(
+        &'a self,
+        account: &'a AccountId,
+        transition: crate::cursor::store::CheckpointTransition,
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        self.inner.apply_transition(account, transition)
+    }
+
+    fn get_change_cursor<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> StoreFuture<'a, Result<Option<ChangeCursor>, Error>> {
+        self.inner.get_change_cursor(account, scope)
+    }
+
+    fn get_backfill<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> StoreFuture<'a, Result<Option<bifrost_types::BackfillCheckpoint>, Error>> {
+        self.inner.get_backfill(account, scope)
+    }
+
+    fn put_ledger<'a>(
+        &'a self,
+        account: &'a AccountId,
+        ledger: crate::cursor::DebtLedger,
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        self.inner.put_ledger(account, ledger)
+    }
+
+    fn get_ledger<'a>(
+        &'a self,
+        account: &'a AccountId,
+    ) -> StoreFuture<'a, Result<crate::cursor::DebtLedger, Error>> {
+        self.inner.get_ledger(account)
+    }
+
+    fn delete_change_cursor<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(Error::CheckpointStore("delete refused".into())) });
+        }
+        self.inner.delete_change_cursor(account, scope)
+    }
+
+    fn delete_backfill<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        self.inner.delete_backfill(account, scope)
+    }
+}
+
+/// An account that establishes every scope by an inventory walk and resumes
+/// a stored cursor as an inventory position.
+fn inventory_account(scopes: Vec<CursorScope>) -> common::StubAccount {
+    let mut account = common::StubAccount::new(scopes);
+    account.establishment = |_| CursorEstablishment::EstablishViaInventory;
+    account.inventory_hook = Some(common::establishing_inventory());
+    account.resume_inventory = true;
+    account
+}
+
+struct Harness {
+    engine: SyncEngine,
+    slot: Arc<AccountSlot>,
+    id: AccountId,
+}
+
+impl Harness {
+    async fn new(
+        store: Option<Arc<DynCheckpointStore>>,
+        accounts: Vec<Arc<common::StubAccount>>,
+    ) -> Self {
+        let mut builder = SyncEngine::builder();
+        if let Some(store) = store {
+            builder = builder.checkpoints(store);
+        }
+        let engine = builder.build().expect("engine");
+        let id = AccountId("obligations".into());
+        engine
+            .attach(id.clone(), Arc::new(common::StubFactory::queue(accounts)))
+            .await
+            .expect("attach");
+        let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+        Self { engine, slot, id }
+    }
+}
+
+fn revoked(scope: &CursorScope) -> AccountError {
+    bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
+        bifrost_types::StateCause::ScopeRevoked {
+            scope: scope.clone(),
+        },
+    ))
+    .operation(bifrost_types::AccountOperation::SyncChanges)
+    .try_build()
+    .expect("valid revocation")
+}
+
+/// A quarantine moves the scope's lifecycle epoch, so an obligation recorded
+/// before it (here the establish-if-absent a superseded deferred attach item
+/// sends) cannot establish the scope again; a provider `Created` read at
+/// dispatch still re-enables it.
+#[tokio::test(start_paused = true)]
+async fn a_quarantine_revokes_an_establishment_recorded_before_it() {
+    let account = Arc::new(inventory_account(vec![]));
+    let harness = Harness::new(None, vec![Arc::clone(&account)]).await;
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    let scope = folder("revoked");
+    let recorded = harness.slot.cursors.lifecycle_epoch(&scope);
+    {
+        let writer = harness.slot.writer();
+        let ctx = harness.slot.recovery(&writer);
+        let _lock = harness.slot.reopen_lock.lock().await;
+        scoped::disable_scope(&ctx, scope.clone(), revoked(&scope)).await;
+    }
+    crate::engine::supervisor::dispatch(
+        &harness.slot,
+        SupervisorRequest::EstablishIfAbsent {
+            scope: scope.clone(),
+            epoch: recorded,
+            generation: None,
+            repair: ScopeRepair::Restart,
+        },
+        harness.slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    turns().await;
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 0);
+    assert!(harness.slot.cursors.snapshot(&scope).is_none());
+
+    crate::engine::supervisor::dispatch(
+        &harness.slot,
+        ReopenRequest::ScopeCreated {
+            scope: scope.clone(),
+        }
+        .into(),
+        harness.slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    turns().await;
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 1);
+    assert!(harness.slot.cursors.snapshot(&scope).is_some());
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+/// A restart whose durable reset fails does not walk the condemned row. The
+/// purge stays owed on the slot, and a later establishment that would resume
+/// the row without a reset resets it first.
+#[tokio::test(start_paused = true)]
+async fn a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed() {
+    let inner = Arc::new(InMemoryCheckpointStore::new());
+    let fail = Arc::new(AtomicBool::new(true));
+    let store: Arc<DynCheckpointStore> = Arc::new(RefusingPurgeStore {
+        inner: Arc::clone(&inner),
+        fail: Arc::clone(&fail),
+    });
+    let scope = folder("condemned");
+    let id = AccountId("obligations".into());
+    inner
+        .put_change_cursor(&id, common::cursor_for(&scope, b"condemned"))
+        .await
+        .expect("seed row");
+    let account = Arc::new(inventory_account(vec![]));
+    let harness = Harness::new(Some(store), vec![Arc::clone(&account)]).await;
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    let epoch = harness.slot.cursors.lifecycle_epoch(&scope);
+    {
+        let writer = harness.slot.writer();
+        let ctx = harness.slot.recovery(&writer);
+        let _lock = harness.slot.reopen_lock.lock().await;
+        establish_if_absent(&ctx, scope.clone(), epoch).await;
+        assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 0);
+        assert!(ctx.deferred_repairs.owes_purge(&scope, epoch));
+
+        // A resume reaching the scope first must still not read the row.
+        fail.store(false, Ordering::SeqCst);
+        establish_without_reset(&ctx, scope.clone(), epoch, ScopeRepair::Resume).await;
+        assert!(!ctx.deferred_repairs.owes_purge(&scope, epoch));
+    }
+    assert_eq!(account.inventory_resume_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 1);
+    assert!(harness.slot.cursors.snapshot(&scope).is_some());
+    // The committed purge retired the wake that existed to retry it.
+    let fence = harness.slot.coverage.scope_fence(&scope);
+    step(60).await;
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.slot.coverage.scope_fence(&scope), fence);
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+/// A schema clear takes the parked cursorless obligations of its incarnation:
+/// a `Restart` parked before the clear does not wake after it and reset the
+/// scope the clear re-established.
+#[tokio::test(start_paused = true)]
+async fn a_schema_clear_absorbs_a_parked_restart() {
+    let waiting = folder("waiting");
+    let available = Arc::new(AtomicBool::new(false));
+    let mut account = inventory_account(vec![]);
+    account.defer_establishment_hook = Some({
+        let available = Arc::clone(&available);
+        let waiting = waiting.clone();
+        Arc::new(move |scope| scope == &waiting && !available.load(Ordering::SeqCst))
+    });
+    let account = Arc::new(account);
+    let harness = Harness::new(None, vec![Arc::clone(&account)]).await;
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    let epoch = harness.slot.cursors.lifecycle_epoch(&waiting);
+    let generation = harness.slot.current.load().generation();
+    {
+        let writer = harness.slot.writer();
+        let ctx = harness.slot.recovery(&writer);
+        let _lock = harness.slot.reopen_lock.lock().await;
+        ctx.deferred_repairs.park_capacity(
+            waiting.clone(),
+            epoch,
+            generation,
+            ScopeRepair::Restart,
+            ctx.slot,
+        );
+        let followup = handle_schema_incompatible(&ctx, HashMap::new()).await;
+        ctx.park_followup(followup);
+    }
+    assert!(harness.slot.cursors.snapshot(&waiting).is_none());
+    let fence = harness.slot.coverage.scope_fence(&waiting);
+    available.store(true, Ordering::SeqCst);
+    for _ in 0..4 {
+        step(30).await;
+    }
+    assert!(
+        harness.slot.cursors.snapshot(&waiting).is_some(),
+        "walks: {}",
+        account.inventory_calls.load(Ordering::SeqCst)
+    );
+    // Establishment only: no second reset raised the scope fence.
+    assert_eq!(harness.slot.coverage.scope_fence(&waiting), fence);
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+/// A replacement whose walk of a discovered scope reaches no reader commits
+/// instead of failing the reattach (and spending the account restart budget);
+/// the scope fills in once a reader subscribes.
+#[tokio::test(start_paused = true)]
+async fn a_reattach_stages_a_walk_that_reached_no_reader() {
+    let scope = folder("unread");
+    let next = Arc::new(inventory_account(vec![scope.clone()]));
+    let harness = Harness::new(
+        None,
+        vec![
+            Arc::new(common::StubAccount::new(vec![])),
+            Arc::clone(&next),
+        ],
+    )
+    .await;
+    harness
+        .engine
+        .reattach(&harness.id)
+        .await
+        .expect("an unread walk does not fail the replacement");
+    assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 1);
+    assert!(harness.slot.cursors.snapshot(&scope).is_none());
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    turns().await;
+    assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 2);
+    assert!(harness.slot.cursors.snapshot(&scope).is_some());
+    harness.engine.detach(&harness.id).await.expect("detach");
+}

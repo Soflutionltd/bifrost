@@ -162,15 +162,19 @@ impl AccountSlot {
     /// engine-directive arm declines a stamped request as stale, under the
     /// reopen lock and before any effect, once that incarnation has been
     /// replaced. `None` acts on whichever incarnation is current.
+    /// `attributed` names the scope lifecycle the failure is about; see
+    /// [`RecoveryContext::attributed`].
     pub(super) async fn recover(
         &self,
         scope: Option<CursorScope>,
         error: AccountError,
         expected_generation: Option<crate::types::AccountGeneration>,
+        attributed: Option<(CursorScope, crate::cursor::LifecycleEpoch)>,
     ) {
         let writer = self.writer();
         let mut recovery = self.recovery(&writer);
         recovery.expected_generation = expected_generation;
+        recovery.attributed = attributed;
         recovery.observed_schema_reset = Some(self.deferred_schema_reset.completed());
         let followup = handle_account_error(&recovery, scope, error).await;
         self.park_followup(followup);
@@ -245,6 +249,7 @@ impl AccountSlot {
             slot: self,
             writer,
             expected_generation: None,
+            attributed: None,
         }
     }
 }

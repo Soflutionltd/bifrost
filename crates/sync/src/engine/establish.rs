@@ -52,6 +52,14 @@ pub(in crate::engine) async fn establishment(
             scope,
         )
         .map_err(Error::Account)?;
+        // A row read under this scope's key naming another scope is a store
+        // fault: resuming it would walk and install the other scope's position.
+        if &cursor.scope != scope {
+            return Err(Error::CursorScopeMismatch {
+                expected: scope.clone(),
+                actual: cursor.scope,
+            });
+        }
         // Either positive answer stays out of changes_stream. Fusion owns the
         // disagreement check; a malformed inventory contract must not skip mail.
         let classified_as_inventory = account.is_inventory_cursor(&cursor);
@@ -79,6 +87,20 @@ pub(in crate::engine) async fn establishment(
                 scope,
             )
             .map_err(Error::Account)?;
+            // The install keys by the cursor's own scope while the fence is
+            // read on this one, and the lineage judgment and persistence are
+            // this scope's: a provider answering with another scope's cursor
+            // breaks its contract, refused before any of them.
+            let checkpoint = Some(bifrost_types::Checkpoint::Change(cursor.clone()));
+            if crate::engine_errors::names_foreign_scope(checkpoint.as_ref(), scope) {
+                return Err(Error::Account(
+                    crate::engine_errors::foreign_scope_checkpoint_error(
+                        checkpoint.as_ref(),
+                        AccountOperation::EstablishCursor,
+                        scope,
+                    ),
+                ));
+            }
             Ok(Establishment::Ready(cursor))
         }
         CursorEstablishment::EstablishViaInventory => Ok(Establishment::Inventory),
@@ -202,6 +224,11 @@ pub(in crate::engine) async fn ready_lineage(
 /// read while this establishment still owns the scope: read after, another
 /// establishment's begin could pair a staged cursor with a lineage it does not
 /// belong to.
+///
+/// `purge` reports what this call's own restart resets did, the latest one
+/// winning: the caller initialises it to [`PurgeEvidence::None`]. A moved
+/// fence is not that evidence, since the reset raises it before its store
+/// write and it is adopted whether or not the write succeeded.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine) async fn run_establish(
     account_id: &AccountId,
@@ -218,6 +245,7 @@ pub(in crate::engine) async fn run_establish(
     ctx: &RecoveryContext<'_>,
     pacing: &mut RepairPacing,
     walk_fence: &mut crate::cursor::ScopeFence,
+    purge: &mut PurgeEvidence,
 ) -> Result<Established, Error> {
     let owned_scope = scope.clone();
     let lineage_of = move |coverage: &PendingCoverage| match coverage.lineage(&owned_scope) {
@@ -310,6 +338,7 @@ pub(in crate::engine) async fn run_establish(
                         // is adopted whether or not that write succeeded.
                         let reset = writer.reset_scope_for_restart(scope.clone()).await;
                         *walk_fence = coverage.scope_fence(&scope);
+                        *purge = PurgeEvidence::of(&reset);
                         reset?;
                         return Err(Error::Account(crate::engine_errors::restart_scope_error(
                             scope.clone(),
@@ -405,6 +434,7 @@ pub(in crate::engine) async fn run_establish(
                 {
                     let reset = writer.reset_scope_for_restart(scope.clone()).await;
                     *walk_fence = coverage.scope_fence(&scope);
+                    *purge = PurgeEvidence::of(&reset);
                     reset?;
                 }
                 Err(Error::EstablishCursorTerminated(error))
@@ -416,6 +446,28 @@ pub(in crate::engine) async fn run_establish(
         pacing.observe(ctx, error);
     }
     result
+}
+
+/// What an establishment's own restart resets did to the scope's durable row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) enum PurgeEvidence {
+    /// No reset ran.
+    None,
+    /// The latest reset committed: the condemned row is gone.
+    Committed,
+    /// The latest reset failed: the condemned row may still be there, and
+    /// nothing may read it before a purge commits.
+    Failed,
+}
+
+impl PurgeEvidence {
+    fn of(reset: &Result<(), Error>) -> Self {
+        if reset.is_ok() {
+            Self::Committed
+        } else {
+            Self::Failed
+        }
+    }
 }
 
 #[cfg(test)]
@@ -471,6 +523,40 @@ mod ready_lineage_tests {
 
     fn account_id() -> AccountId {
         AccountId("ready".into())
+    }
+
+    /// A fresh cursor or a stored row naming another scope is refused at
+    /// establishment ingress, before the lineage judgment, persistence or the
+    /// install (which keys by the cursor's own scope) can act on it.
+    #[tokio::test]
+    async fn an_establishment_cursor_of_another_scope_is_refused() {
+        let mut account = stub();
+        account.establishment = |_| {
+            CursorEstablishment::Ready(crate::test_common::cursor_for(
+                &CursorScope::Folder(bifrost_types::FolderId("archive".into())),
+                b"G1",
+            ))
+        };
+        let fresh = establishment(&account, &scope(), None).await;
+        let Err(Error::Account(error)) = fresh else {
+            panic!("a foreign fresh cursor must be a contract failure");
+        };
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Internal(
+                bifrost_types::InternalErrorKind::AccountContract
+            )
+        );
+        let stored = establishment(
+            &account,
+            &scope(),
+            Some(crate::test_common::cursor_for(
+                &CursorScope::Folder(bifrost_types::FolderId("archive".into())),
+                b"G1",
+            )),
+        )
+        .await;
+        assert!(matches!(stored, Err(Error::CursorScopeMismatch { .. })));
     }
 
     async fn seed(store: &InMemoryCheckpointStore, lineage: Option<u8>) {

@@ -42,9 +42,8 @@ pub enum Error {
     EstablishCursorTerminated(#[source] AccountError),
     /// Cursor-establishing inventory reached no numbered receiver. The walk
     /// remains unfinished and is replayed once a reader exists: the deferred
-    /// attach worker and supervisor recovery both wait for a numbered
-    /// subscriber rather than spending retries on it. Reattach still counts it
-    /// as a failed attempt.
+    /// attach worker, supervisor recovery and reattach all wait for a numbered
+    /// subscriber rather than spending retries on it.
     #[error("inventory publication reached no numbered receiver")]
     InventoryUndelivered,
     /// A publication was refused because the delivery gate counts its
@@ -73,8 +72,10 @@ pub enum Error {
     Admission(#[from] AdmissionFailure),
     #[error("mutation target {0:?} has conflicting caller versions")]
     ConflictingCallerVersions(ObjectId),
-    #[error("inventory Done cursor has scope {actual:?}; expected {expected:?}")]
-    InventoryScopeMismatch {
+    /// A cursor handed to or produced for one scope names another: an
+    /// inventory `Done` cursor, or a live drive's input cursor.
+    #[error("cursor has scope {actual:?}; expected {expected:?}")]
+    CursorScopeMismatch {
         expected: CursorScope,
         actual: CursorScope,
     },

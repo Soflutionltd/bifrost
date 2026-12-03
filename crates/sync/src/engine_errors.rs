@@ -203,6 +203,35 @@ pub(crate) fn fresh_cursor_contract_error(
     )
 }
 
+/// The account answered a walk or drive of one scope with a checkpoint naming
+/// another. The checkpoint is well formed, so the envelope diagnostic would be
+/// false; the error is attributed to the scope the engine asked about.
+pub(crate) fn foreign_scope_checkpoint_error(
+    checkpoint: Option<&bifrost_types::Checkpoint>,
+    operation: AccountOperation,
+    scope: &CursorScope,
+) -> AccountError {
+    contract_violation(
+        checkpoint,
+        operation,
+        scope,
+        "account emitted a checkpoint naming another cursor scope",
+    )
+}
+
+/// Whether `checkpoint` names a cursor scope other than `scope`. A backfill
+/// checkpoint is judged by its own scope too, so the answer is shape-neutral.
+pub(crate) fn names_foreign_scope(
+    checkpoint: Option<&bifrost_types::Checkpoint>,
+    scope: &CursorScope,
+) -> bool {
+    match checkpoint {
+        Some(bifrost_types::Checkpoint::Change(cursor)) => &cursor.scope != scope,
+        Some(bifrost_types::Checkpoint::Backfill(cursor)) => &cursor.scope != scope,
+        _ => false,
+    }
+}
+
 fn contract_violation(
     checkpoint: Option<&bifrost_types::Checkpoint>,
     operation: AccountOperation,

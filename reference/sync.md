@@ -1014,8 +1014,43 @@ follows a deletion sees "the deletion's epoch plus one". Lifecycle epochs are
 not the registry's `scope_generations` and must not be unified with them:
 `CursorRegistry::delete` bumps a drive generation on EVERY registry delete -
 restart, disable, account reset - so an obligation keyed to it would be voided
-by the very repair that owes it. Only provider deletion moves an epoch. The
-epoch map holds one entry per scope deleted during this attachment.
+by the very repair that owes it. Only provider deletion and quarantine move an
+epoch: `disable_scope` retires the scope through `retire_deleted_scope` too,
+because a quarantine must revoke every obligation recorded for the scope before
+it (a deferred attach item, a queued establish-if-absent, a parked repair or
+schema-reset entry, an establishment about to park for a reader), and each of
+those is checked against its recorded epoch under the reopen lock. Re-enabling
+reads the epoch afresh (a provider `Created` at dispatch, reattach discovery).
+The epoch map holds one entry per scope deleted or quarantined during this
+attachment. Pinned by
+`a_quarantine_revokes_an_establishment_recorded_before_it`.
+
+A deferred inventory walk's failure is dispatched with its scope and recorded
+epoch (`RecoveryContext::attributed`). Under the reopen lock, before any
+effect, it is declined once that epoch has moved, and a scoped directive is
+declined unless it targets the walked scope; the account-restart and
+strategy-downgrade paths apply the same check where they take the lock.
+Inline, a scoped establishment acts on `DisableScope` only for its own scope,
+and a failure from an attempt whose entry epoch has moved is dropped before
+any disable, schema clear or exhaustion warning.
+
+**A condemned row is purged before anything reads it.** A restart's durable
+reset (`establish_if_absent`, `restart_scope_admitted`, or one of
+`run_establish`'s own resets, reported through `PurgeEvidence`) that fails
+does not walk: the condemned row may still be there, and a walk would resume it
+or install it as Ready. The failure is recorded on the slot as an owed purge at
+the scope's lifecycle epoch, and a `Restart` is parked on the capacity recheck
+to retry it (`DeferredScopeRepairs::owe_purge`). Every path that would read
+the row consults the record first: no-reset establishment resets instead,
+reattach stages a restart for after its cutover instead of resuming, deferred
+attach hands the scope to recovery. The record is discharged only by a
+committed restart reset of the scope (which also retires its retry wake) or a
+committed account clear; deletion or quarantine makes it inert. The restart
+paths hold the scope's establishment owner from the absence check through the
+reset, so a deferred walk cannot install the row in between. The record is
+not durable: a detach before the purge commits forgets it. Pinned by
+`a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed` and
+`a_purge_record_is_owed_only_at_its_epoch_and_until_discharged`.
 
 `reset_scope_for_restart` and `reset_scope_for_disable` preserve backfill;
 `reset_scope_for_deletion` deletes it. `reset_account_for_schema_recovery`
@@ -1243,11 +1278,18 @@ wider scope is evidence and nothing more. For a folder scope:
   so no begin can retire a staged cursor's lineage before its cutover; should
   one be retired anyway, its first live publication is refused by the gate and
   restarts the scope, so nothing of it reaches the consumer.
-- The announcement before a terminal checkpoint rides its own page, so a
-  receiver that joins between the two can acknowledge the checkpoint without
-  having received the announcement (the same prefix gap any checkpoint-free
-  page has across a receiver replacement). Every later live publication of the
-  scope repeats the announcement, which is what closes it.
+- The announcement before a terminal checkpoint rides its own page. On a live
+  drive the two go out in one fenced send under one delivery lock
+  (`ChangeDelivery::publish_inventory_if_fence` with an announcement), so they
+  share one admission and one reach answer and no gate-managed receiver can
+  subscribe between them. Two records remain separable all the same: a
+  receiver that lags can lose the announcement off the ring and still read the
+  checkpoint, and fusion's terminal pair is still two sends, so a receiver
+  joining between them can acknowledge the checkpoint without the
+  announcement (the same prefix gap any checkpoint-free page has across a
+  receiver replacement). Every later live publication of the scope repeats the
+  announcement, which is what closes it. Only a terminal record that carries
+  items would make the pair indivisible.
 - Only an engine-owned live drive announces: `drive_changes_stream` with a
   control and a registry generation, whose input is the registry's current
   cursor (checked, not inferred from the generation). A drive without a
@@ -1352,6 +1394,29 @@ Fusion also refuses any checkpoint variant it does not recognize, before
 publication. Fence-guarded registration independently refuses an unkeyed lane
 without minting a publication and returns the coverage claim to its producer:
 without a scope there is no fence it can safely compare.
+
+**A checkpoint naming another scope is refused before anything acts on it.**
+Registration keys by a checkpoint's own scope, the registry installs a cursor
+under its own scope, and `WriterHandle::ack` routes by the receipt's checkpoint
+scope, so a walk or drive of scope A that published B's position could make B's
+cursor durable from A's stream. Fusion judges the OFFERED checkpoint of every
+page and of its `Done` right after boundary validation, before the lineage
+decision, the barrier judgment and any registration (a withheld position too,
+since a waived barrier could admit it later); the live driver judges every
+output checkpoint beside its envelope check; establishment judges a fresh
+`Ready` cursor at ingress. Each is an `Internal(AccountContract)` failure
+attributed to the scope the engine asked about, published as `Terminated` on
+the stream paths. The scope a caller supplies is checked as well:
+`drive_changes_stream` refuses an input cursor of another scope, and
+establishment a stored row of another scope, with `Error::CursorScopeMismatch`
+(a wiring or store fault, not the provider's); `PagePublisher::publish_page`
+takes the page's scope and refuses a checkpoint naming another before minting.
+`finalize` keeps its own check as the install's backstop. Pinned by
+`a_fusion_checkpoint_naming_another_scope_is_refused_before_anything`,
+`a_live_checkpoint_naming_another_scope_is_refused`,
+`a_live_drive_of_another_scopes_cursor_is_refused`,
+`the_public_page_door_refuses_a_checkpoint_of_another_scope` and
+`an_establishment_cursor_of_another_scope_is_refused`.
 
 ### Broadcast
 
@@ -2076,8 +2141,9 @@ pages the acknowledger - joining at the ring's tail - can never see; that was
 the failure shape before the bound existed, when a walk ran into the observer
 and settled, and it is why the acknowledger once had to subscribe first, which
 it no longer must. A publication that expects an acknowledgement is sent
-through `ChangeDelivery::publish_backfill` or
-`ChangeDelivery::publish_acknowledgeable`, both of which answer "did a NUMBERED
+through `ChangeDelivery::publish_backfill` or the crate's fenced send
+(`PagePublisher` pages, markers, a live drive with a control) or the repair
+send, all of which answer "did a NUMBERED
 receiver take delivery" from the live set under the gate's own lock - a page
 that reached only observers reached nobody, and is retired at once rather than
 staying registered for an acknowledgement that can never come. And an observer
@@ -2282,7 +2348,7 @@ it. One mutex orders a send with its stamp, a subscribe with its number, and a
 receiver's destruction with its unregister and sweep; the lock order is
 delivery then coverage, never the reverse. Live-lane publications are never
 stamped or swept, but one that expects an acknowledgement still goes through
-the gate (`publish_acknowledgeable`), which takes the same lock only to answer
+the gate (the fenced send), which takes the same lock only to answer
 whether a numbered receiver was live at the send; only events nobody
 acknowledges - warnings, terminations, barrier pages - use `publish_unacked`.
 The receiver holds a weak handle to the gate,
@@ -2454,13 +2520,21 @@ position, of either lane, and answers
 backfill receipt is withheld BEFORE the claim lookup and imports nothing. A
 change receipt is withheld right AFTER it: its debt reaches the live ledger and
 is persisted (its proof does not, staying in the dropped candidate), because a
-receipt can be the only surviving record of a repair obligation. The two lanes
-differ because debt import is a rediscovery that can replace a newer entry's
-target while keeping its generation, letting a repair result computed for the
-old target discharge it; the change lane always imported foreign debt, and the
-backfill lane is not opened to that. A foreign change receipt behind a reset or
-discard fence resolves `Unknown` in the lookup and is withheld importing nothing, so
-debt held only in it is not recovered. The position is withheld because nothing orders it
+receipt can be the only surviving record of a repair obligation. That holds
+behind a reset or discard fence too: the lookup answers `Unknown` there, and
+the writer reads the receipt's debt itself (`receipt_debt`). The fence refuses
+a pre-reset POSITION; this attachment's own pending debt crosses the same
+reset, so a departed attachment's debt crosses it as well. Import is a
+rediscovery (rebind and reopen, keeping the maximum generation), because no
+order relates a prior attachment's receipt to this ledger and refusing a
+replay can drop a gap the receipt alone records; the accepted costs are a
+redundant repair per replay, and a delayed receipt's expired token spending
+the lineage budget into an operator-visible block. A repair result cannot
+discharge what an import rebound, because results bind to an entry revision
+(see "Repair and lineage budgets"). The backfill lane stays closed for other
+reasons: a stored completion marker reads the scope back as complete so
+reopened debt would wait on nothing, and an imported generation above walks
+already issued makes `admit_folded_debt` ignore their later folded pages. The position is withheld because nothing orders it
 against what this attachment made durable since: a change cursor written back
 over a later one rewinds the scope, and a snapshot-diff provider (CardDAV,
 CalDAV without a sync token, the IMAP known-UID diff) then diffs the server
@@ -3058,13 +3132,31 @@ the lifecycle epoch read before the repair's reset, and behind the fence the
 walk last held; a provider deletion moves one of them and is settled by its own
 `ScopeDeleted`. The re-offered repair resumes the durable row rather than
 resetting it again, so pages a consumer acknowledged before the gate closed
-are kept; a restart whose own reset failed, or a resume that finds an unserved
-`Restart` pending from this incarnation and schema-clear era, still owes the
-reset, and one owed by a schema clear stays establishment-only. The reader
-park replaces whatever older obligation is pending for the scope. Pinned by
+are kept; a resume that finds an unserved `Restart` pending from this
+incarnation and schema-clear era still owes the reset, and one owed by a schema
+clear stays establishment-only. A walk whose own in-loop reset committed
+resumes its row and inherits nothing. The reader park replaces whatever older
+obligation is pending for the scope. Pinned by
 `an_undelivered_establishment_waits_for_a_reader_without_spending_retries`.
-Reattach does not yet use this: a replacement's staged establishment that goes
-undelivered still fails the whole reattach attempt.
+Reattach stages it like a capacity miss: a replacement walk that reaches no
+reader does not fail the attempt (which would spend the account restart budget
+and could pause the account). Holding the scope's establishment owner, the
+reattach carries a cursor the old deferred-attach worker installed meanwhile,
+or stages a reader wait, published after the cutover under the installed
+generation if the scope is still cursorless at its epoch; an abort drops it.
+Pinned by `a_reattach_stages_a_walk_that_reached_no_reader`.
+
+**A schema clear takes the parked obligations it serves.** On the path that
+actually clears, `handle_schema_incompatible` takes every `DeferredScopeRepairs`
+entry of the current incarnation (or of none) into its owed set as
+establishment only, revoking their queued wakes. Left parked, a pre-clear
+`Restart` would replay its reset after the clear re-established the scope. An
+exhausted clear hands them to the parked schema reset with the rest of its
+owed set; purge records stay until a clear commits. Every recovery follow-up is
+parked while the dispatch still holds the reopen lock, so nothing parks behind
+the take. A taken reader wait is walked once after the clear and parks for a
+reader again if it still reaches nobody. Pinned by
+`a_schema_clear_absorbs_a_parked_restart`.
 
 Two entry points sit one layer apart and their names read as near
 anagrams of each other, so it is worth naming the difference:
@@ -4209,9 +4301,9 @@ superseded token's own receipt, frozen after its registration's fold, in
 either representation (a live claim or a decoded replay).
 `DebtLedger::admit_folded_debt` admits it more narrowly than rediscovery:
 it inserts an obligation the ledger does not hold and reopens a discharged one
-only on strictly newer evidence, but leaves an OPEN entry untouched, so the
-older receipt cannot rebind the target a repair may already be computed
-against. The survivor's acknowledgement later ingests the same reports through
+only on strictly newer evidence, but leaves an OPEN entry untouched, since it
+is already owed and a rebind would only invalidate a repair already planned
+against it. The survivor's acknowledgement later ingests the same reports through
 the ordinary path. Cumulative reports within one walk make this harmless
 duplication; across partitions it is the only thing keeping partition A's debt
 alive when B supersedes it.
@@ -4316,7 +4408,24 @@ The public low-level `repair::run_repair_pass` remains available for callers
 that own their own admission; `SyncEngine::repair_debt` supplies these gates.
 It takes no coverage ledger: the writer publishes the recovered ids against
 its own ledger, so the delivery gate passed in must be bound to that same
-ledger.
+ledger. It takes no debt ledger either: it plans from the writer's own,
+read through the handle.
+
+**A repair result answers only the evidence it was planned against.** Every
+evidence write to a ledger entry (insert, rediscovery, a replayed or imported
+receipt, a split's children, a crossed barrier) stamps a fresh
+`EntryRevision`, and every `RepairResolution` carries the `RepairBinding`
+(revision plus the walk generation a split stamps its residue with) of the
+entry it was planned from. The writer applies a result - discharge, split or
+attempt charge - only while the entry is open and still holds that revision
+(`DebtLedger::binds`); anything else is refused and the next pass plans
+against what the entry now holds. The walk generation cannot decide this:
+rediscovery keeps the maximum generation while replacing the target, a prior
+attachment's receipt can carry a generation this attachment's walks have not
+reached so a fresh observation lands under it unseen, and a replay is
+indistinguishable from a new observation. Revisions are process-unique and
+never encoded, so a decoded entry is a fresh incarnation and a result planned
+against another writer's ledger matches nothing.
 
 `Account::repair_inventory` takes a stream of `InventoryRepairRequest` and
 yields correlated outcomes. Not `get_stream`, which hydrates known ids at a
@@ -5129,8 +5238,10 @@ text remains diagnostic evidence, never a new dispatch input.
 `downgrade-capability` / `schema-clear` / `operator-override` /
 `disable-scope` flows. `DisableScope` quarantines a single cursor scope,
 for example after a shared IMAP folder becomes inaccessible. The engine
-deletes the scope's in-memory and durable cursor, drops it from the
-membership index, calls `Account::push_withdraw_scope` on the current
+retires the scope as a provider deletion does (lifecycle epoch, fence, then
+registry), which revokes every obligation recorded for it before the
+quarantine, drops its parked repairs, deletes its durable cursor, drops it
+from the membership index, calls `Account::push_withdraw_scope` on the current
 instance, and broadcasts a scoped `WarningKind::Engine(EngineNotice::ScopeDisabled)`
 warning with neutral text and the original error attached. The poll loop
 self-drains on the next iteration and siblings keep syncing without an
@@ -5506,7 +5617,8 @@ engine directives. `engine/supervisor.rs` owns the serial listener and its
 queue. The queue item is the crate-private `SupervisorRequest`: a public
 worker's `ReopenRequest` (`Recovery` with its `Stamp`, `ScopeCreated`,
 `ScopeDeleted`), or one of the engine's parked obligations
-(`EstablishIfAbsent` at a recorded lifecycle epoch, a parked `SchemaReset`),
+(`EstablishIfAbsent` at a recorded lifecycle epoch, a `ParkedRepair` wake
+naming the revision it claims, a parked `SchemaReset`),
 which no public worker raises and whose epochs and reset counts mean nothing
 outside the engine. All of them share one channel so the listener drives them
 in a single FIFO. Public workers (multiplexer, push reconciler, push sink
@@ -6148,7 +6260,8 @@ waits for a numbered subscriber without spending retries or polling the provider
 A subscriber joining after attach returns can therefore establish the scope,
 and no consumer means no inventory churn. A reset or deletion still supersedes
 the queued item through its fence and lifecycle epoch. Invalidated walks go to
-establishment-if-absent; recovery-originated walks use their bounded retry policy. It is distinct from a successfully completed `NoCursor`
+establishment-if-absent; supervisor and reattach walks park for a reader instead
+(see "Undelivered establishment waits for a reader"). It is distinct from a successfully completed `NoCursor`
 walk. A subsequent walk must replay that prefix. PagePublisher refuses missing or unsupported checkpoints;
 unregistered checkpoint events are refused with a diagnostic. A mismatched
 backfill lane ledger returns a runner error or withholds the completion marker,
@@ -6260,8 +6373,18 @@ that debt, send no invalidation warning through the foreign gate, and fail the
 walk with `Error::DeliveryLedgerMismatch`. A live drive returns the same error,
 installs no cursor and sends no `Terminated`. `ChangeDelivery::publish_backfill`
 sends nothing and answers `false` when the gate is bound elsewhere or the token
-was not minted by the ledger passed with it; its caller retires the token on
-the ledger that minted it.
+the event itself carries was not minted by the ledger passed with it (judging a
+token supplied beside the event let a replayed event forward a foreign token);
+its caller retires the token on the ledger that minted it.
+
+`ChangeDelivery::publish_acknowledgeable` is the one door that names no ledger,
+and it holds the line by refusing (sending nothing, answering `false`) any
+event that carries a token. A token is the only thing a ledger is charged or
+answered through: the writer acknowledges nothing without one, and receipt
+marking reads it. A token-free send through a gate bound to another ledger
+misattributes nothing. Its in-crate caller, a live drive without a control,
+never mints one; a token reaches an outside caller only on an event it
+received, and replaying that through another gate is what is refused.
 
 ### Close and publication outcomes
 
@@ -6294,8 +6417,8 @@ Unfinished inventory establishment that reaches no numbered receiver returns
 `Error::InventoryUndelivered`, rather than a string-valued `Other`. It is not an
 account recovery classification and the walk is not complete. The supervisor's
 scoped establishment parks the scope for a reader instead of retrying (see
-"Undelivered establishment waits for a reader"); reattach's staged
-establishment still treats it as a failed attempt. Other error variants retain
+"Undelivered establishment waits for a reader"), and reattach stages that park
+for after its cutover. Other error variants retain
 their existing shapes.
 
 Push lane failures return `LaneDisposition`, pairing a named delay with an
