@@ -265,6 +265,9 @@ pub(crate) fn into_account_error(error: crate::Error, ctx: JmapErrorContext) -> 
             write,
             &ctx,
         ),
+        crate::Error::CallContradicted { call_id, context } => {
+            call_contradicted(call_id, context, &ctx)
+        }
         crate::Error::ResponseAccountMismatch {
             call_id,
             expected,
@@ -2092,6 +2095,50 @@ fn mismatched_answer(detail: String, write: bool, ctx: &JmapErrorContext) -> Acc
         builder.push_cause(Cause::Attempt(AttemptCause::unreadable_success()))
     } else {
         builder
+    };
+    builder
+        .try_build()
+        .expect("valid account error classification")
+}
+
+/// A call the server answered more than once (`Error::CallContradicted`).
+///
+/// The answers disagree or cannot be told apart, so none is the outcome. A
+/// read is a retryable partial answer. A write may have landed whatever the
+/// first answer said, so the leaf carries [`AttemptCause::unreadable_success`]
+/// and every reader of it, `Application::from_leaf` included, sees an
+/// uncertain write rather than a same-request retry of an unapplied one; a
+/// guarded write is narrowed to non-idempotent, as its per-id twin is.
+fn call_contradicted(
+    call_id: String,
+    context: crate::core::answer::AnswerContext,
+    ctx: &JmapErrorContext,
+) -> AccountError {
+    let detail = format!(
+        "call {call_id} was answered more than once for {}",
+        context.method
+    );
+    let builder = build(
+        PrimaryCause::Protocol {
+            kind: ProtocolErrorKind::PartialResponse,
+            wire: WireCause::MalformedResponse {
+                protocol: Protocol::Jmap,
+                detail: Some(DiagnosticText::support_only(detail)),
+            },
+        },
+        ctx,
+    );
+    let builder = if context.write {
+        let builder = builder.push_cause(Cause::Attempt(AttemptCause::unreadable_success()));
+        if context.guarded {
+            builder.idempotency_override(false)
+        } else {
+            builder
+        }
+    } else {
+        builder.push_cause(Cause::Attempt(AttemptCause::new(
+            TransmissionState::Acknowledged,
+        )))
     };
     builder
         .try_build()
@@ -4178,6 +4225,51 @@ mod replay_tests {
         assert_eq!(read.kind(), &partial);
         assert!(
             !matches!(read.recovery(), bifrost_types::RecoveryClass::Reconcile(_)),
+            "{read:?}"
+        );
+    }
+
+    /// BITES the whole-call contradiction's evidence. A write the server
+    /// answered twice reaches `SetProgress::call_failure`, which reads the
+    /// leaf alone: an unguarded keyword patch must read `Uncertain` there,
+    /// not a same-request retry of an unapplied write. A guarded one
+    /// reconciles; a read retries.
+    #[test]
+    fn a_call_answered_twice_is_an_uncertain_write_and_a_retryable_read() {
+        let contradicted = |method, guarded, write| crate::Error::CallContradicted {
+            call_id: "s0".into(),
+            context: crate::core::answer::AnswerContext {
+                method,
+                guarded,
+                write,
+            },
+        };
+        let partial = AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse);
+        for guarded in [false, true] {
+            let write = into_account_error(
+                contradicted("Email/set", guarded, true),
+                JmapErrorContext::new(AccountOperation::UpdateFlags),
+            );
+            assert_eq!(write.kind(), &partial);
+            assert_eq!(
+                bifrost_types::Application::from_leaf(&write),
+                bifrost_types::Application::Uncertain,
+                "guarded {guarded}: {write:?}"
+            );
+            if guarded {
+                assert!(
+                    matches!(write.recovery(), bifrost_types::RecoveryClass::Reconcile(_)),
+                    "{write:?}"
+                );
+            }
+        }
+        let read = into_account_error(
+            contradicted("Email/get", false, false),
+            JmapErrorContext::new(AccountOperation::OpenRawRfc822),
+        );
+        assert_eq!(read.kind(), &partial);
+        assert!(
+            matches!(read.recovery(), bifrost_types::RecoveryClass::Retry(_)),
             "{read:?}"
         );
     }

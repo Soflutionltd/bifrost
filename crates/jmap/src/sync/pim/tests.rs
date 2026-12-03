@@ -515,13 +515,7 @@ fn search_emails_without_a_thread_ride_failed_ids() {
         serde_json::from_value(value).expect("email deserializes")
     };
     let (items, failed_ids) = reconcile_search_threads(
-        vec![
-            "M0".to_string(),
-            "M1".to_string(),
-            "M2".to_string(),
-            "M3".to_string(),
-            "M4".to_string(),
-        ],
+        &["M0", "M1", "M2", "M3", "M4"].map(EmailId::new),
         &[EmailId::new("M0")],
         vec![
             email(serde_json::json!({"id": "M1", "threadId": "T1"})),
@@ -538,6 +532,37 @@ fn search_emails_without_a_thread_ride_failed_ids() {
     assert_eq!(
         failed_ids,
         vec!["M0".to_string(), "M3".to_string(), "M4".to_string()]
+    );
+}
+
+/// BITES the per-id correlation of the thread projection. A row for an
+/// email nobody asked for answers nothing, two rows for one email (here
+/// naming different threads) and a row beside a `notFound` entry are
+/// contradicted, and none of them may put a conversation in the results;
+/// a failure does not withdraw a thread another email established.
+#[test]
+fn search_thread_projection_correlates_rows_with_the_requested_ids() {
+    let email = |value: serde_json::Value| -> Email {
+        serde_json::from_value(value).expect("email deserializes")
+    };
+    let (items, failed_ids) = reconcile_search_threads(
+        &["M1", "M2", "M3", "M4", "M1", ""].map(EmailId::new),
+        &[EmailId::new("M3"), EmailId::new("UNASKED-GONE")],
+        vec![
+            email(serde_json::json!({"id": "M1", "threadId": "T1"})),
+            email(serde_json::json!({"id": "UNASKED", "threadId": "T-foreign"})),
+            email(serde_json::json!({"id": "M2", "threadId": "T2"})),
+            email(serde_json::json!({"id": "M2", "threadId": "T-other"})),
+            email(serde_json::json!({"id": "M3", "threadId": "T3"})),
+            email(serde_json::json!({"id": "M4", "threadId": "T1"})),
+            // An empty id names no email.
+            email(serde_json::json!({"id": "", "threadId": "T-empty"})),
+        ],
+    );
+    assert_eq!(items, vec![ThreadId("T1".to_string())]);
+    assert_eq!(
+        failed_ids,
+        vec!["M2".to_string(), "M3".to_string(), String::new()]
     );
 }
 

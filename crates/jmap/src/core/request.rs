@@ -24,7 +24,33 @@ pub(crate) struct CallHandle<M: JmapMethod> {
     /// answer is checked against it (`Response::get`). Kept apart from
     /// `account_id`, which keys refusal history even for accountless calls.
     pub(crate) wire_account: Option<String>,
+    /// The one implicit response this invocation asked the server for, read
+    /// from its serialized arguments. `Response` correlates every answer
+    /// under the call id against it (see [`ImplicitSlot`]).
+    pub(crate) implicit: Option<ImplicitSlot>,
     pub(crate) _phantom: PhantomData<M>,
+}
+
+/// An implicit method response a call's own arguments request (RFC 8620
+/// s3.2: one call may yield several responses under its call id).
+///
+/// Stamped per invocation, never per method type: an `EmailSubmission/set`
+/// without an `onSuccess*` action, or a `/copy` without
+/// `onSuccessDestroyOriginal`, has no implicit answer, and a trailing answer
+/// under its id is a second answer to the call itself.
+#[derive(Debug, Clone)]
+pub(crate) struct ImplicitSlot {
+    /// `Email/set` after `EmailSubmission/set` (RFC 8621 s7.5); `<Type>/set`
+    /// after `<Type>/copy` (RFC 8620 s5.4).
+    pub(crate) method: String,
+    /// The account the implicit call runs in: the call's own for a
+    /// submission's `Email/set`, `fromAccountId` for a copy's destroy.
+    pub(crate) wire_account: Option<String>,
+    /// Keys refusal history for the implicit method; the same account.
+    pub(crate) account_id: String,
+    /// `destroyFromIfInState` guards a copy's implicit destroy; a
+    /// submission's `Email/set` carries no guard.
+    pub(crate) guarded: bool,
 }
 
 impl<M: JmapMethod> CallHandle<M> {
@@ -196,6 +222,14 @@ impl<'x, C: Capability> Request<'x, C> {
             destroy: Option<serde::de::IgnoredAny>,
             #[serde(rename = "accountId")]
             account: Option<String>,
+            #[serde(rename = "fromAccountId")]
+            from_account: Option<String>,
+            #[serde(rename = "onSuccessDestroyOriginal")]
+            destroy_original: Option<bool>,
+            #[serde(rename = "onSuccessUpdateEmail")]
+            update_email: Option<serde::de::IgnoredAny>,
+            #[serde(rename = "onSuccessDestroyEmail")]
+            destroy_email: Option<serde::de::IgnoredAny>,
         }
         let guards: Guards =
             serde_json::from_str(arguments.get()).map_err(crate::Error::RequestEncode)?;
@@ -203,6 +237,30 @@ impl<'x, C: Capability> Request<'x, C> {
             method: M::NAME,
             guarded: guards.state.is_some() || guards.from.is_some() || guards.destroy.is_some(),
             write: !M::REPLAY_SAFE,
+        };
+        let implicit = if M::NAME == "EmailSubmission/set"
+            && (guards.update_email.is_some() || guards.destroy_email.is_some())
+        {
+            Some(ImplicitSlot {
+                method: "Email/set".to_owned(),
+                wire_account: guards.account.clone(),
+                account_id: self.account_id.to_string(),
+                guarded: false,
+            })
+        } else if let Some(object) = M::NAME.strip_suffix("/copy")
+            && guards.destroy_original == Some(true)
+        {
+            Some(ImplicitSlot {
+                method: format!("{object}/set"),
+                account_id: guards
+                    .from_account
+                    .clone()
+                    .unwrap_or_else(|| self.account_id.to_string()),
+                wire_account: guards.from_account.clone(),
+                guarded: guards.destroy.is_some(),
+            })
+        } else {
+            None
         };
 
         // Accountless methods (notably PushSubscription/get and /set) remain
@@ -237,6 +295,7 @@ impl<'x, C: Capability> Request<'x, C> {
             method_refusals: std::sync::Arc::clone(&self.client.method_refusals),
             account_id: self.account_id.to_string(),
             wire_account: guards.account,
+            implicit,
             answer_context,
             call_id,
             _phantom: PhantomData,

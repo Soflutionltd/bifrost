@@ -729,6 +729,77 @@ mod envelope {
         );
     }
 
+    /// BITES the per-invocation implicit slot. Only a call whose own
+    /// arguments ask for an implicit answer gets a slot, and the slot names
+    /// the account and guard that answer runs under: a submission's
+    /// `Email/set` in the call's account, a copy's destroy in
+    /// `fromAccountId` under `destroyFromIfInState`.
+    #[cfg(feature = "mail")]
+    #[test]
+    fn implicit_answer_slots_are_stamped_from_the_serialized_arguments() {
+        use crate::email::EmailCopy;
+        use crate::email_submission::EmailSubmissionSet;
+        let mut session = serde_json::to_value(session(json!({
+            "urn:ietf:params:jmap:mail": "A1",
+            "urn:ietf:params:jmap:submission": "A1"
+        })))
+        .unwrap();
+        session["accounts"] = json!({
+            "A1": { "name": "Mine", "isPersonal": true, "isReadOnly": false,
+                "accountCapabilities": {"urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:submission": {"maxDelayedSend": 0}} }
+        });
+        let client = crate::test_wire::client_json(&stub_server([]), session);
+        let mail = client.account::<capability::Mail>("A1").unwrap();
+        let mut request = mail.build();
+
+        let plain = request.call_as(EmailSubmissionSet::new()).unwrap();
+        assert!(plain.implicit.is_none());
+        let filed = request
+            .call_as(EmailSubmissionSet::new().on_success_destroy_email("c0"))
+            .unwrap();
+        let slot = filed
+            .implicit
+            .as_ref()
+            .expect("onSuccess asks for Email/set");
+        assert_eq!(
+            (
+                slot.method.as_str(),
+                slot.wire_account.as_deref(),
+                slot.account_id.as_str(),
+                slot.guarded
+            ),
+            ("Email/set", Some("A1"), "A1", false)
+        );
+
+        assert!(
+            request
+                .call(EmailCopy::new("B2"))
+                .unwrap()
+                .implicit
+                .is_none()
+        );
+        let moved = request
+            .call(
+                EmailCopy::new("B2")
+                    .on_success_destroy_original(true)
+                    .destroy_from_if_in_state("old"),
+            )
+            .unwrap();
+        let slot = moved
+            .implicit
+            .as_ref()
+            .expect("destroyOriginal asks for Email/set");
+        assert_eq!(
+            (
+                slot.method.as_str(),
+                slot.wire_account.as_deref(),
+                slot.account_id.as_str(),
+                slot.guarded
+            ),
+            ("Email/set", Some("B2"), "B2", true)
+        );
+    }
+
     #[test]
     fn core_blob_copy_uses_the_explicit_account_without_a_blob_extension() {
         let stub = stub(mail_primary(), []);

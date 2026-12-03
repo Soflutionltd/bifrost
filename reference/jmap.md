@@ -237,16 +237,33 @@ let result = response.get(&handle)?;  // compile-time safe extraction
 `CallHandle<M>` validates call_id and method name. A successful response with
 the wrong echoed method name is rejected and maps to
 `Protocol(ContractViolation)` at the account boundary. `Response::get()`
-returns `Error::Method` for JMAP method-level errors. RFC 8620 s3.2 lets one
-call produce several responses under the same call id; `get` consumes them in
-the order the server sent them, so repeated reads on one handle walk the
-sequence and unrelated handles are unaffected. RFC 8621 s7.5 does produce this
-shape: a successful `EmailSubmission/set` with `onSuccessUpdateEmail` or
-`onSuccessDestroyEmail` is followed by an implicit `Email/set` response under
-the submission call id. `Response::get_method` reads that response by its
-method type after the explicit submission result, retaining the originating
-submission handle for account identity and shared refusal history. In-place removal preserves
-order; swapping the tail into the vacated slot reorders later lookups.
+returns `Error::Method` for JMAP method-level errors.
+
+**One call, several answers.** RFC 8620 s3.2 lets one call produce several
+responses under its call id, but only the implicit ones its own arguments ask
+for. `Request::push` stamps that per invocation from the serialized arguments
+(`CallHandle::implicit`, an `ImplicitSlot`): `EmailSubmission/set` with
+`onSuccessUpdateEmail` or `onSuccessDestroyEmail` gets an implicit `Email/set`
+in the call's own account (RFC 8621 s7.5), `<Type>/copy` with
+`onSuccessDestroyOriginal` gets an implicit `<Type>/set` in `fromAccountId`,
+guarded by `destroyFromIfInState` (RFC 8620 s5.4). Any other call has no
+implicit slot. The first read of a call id moves every answer under it into
+one group and judges it (`core/response.rs::judge`): the first answer is the
+call's own (a lone wrong-named one stays `UnexpectedMethodResponse`); a trailing
+answer is attributed only after an explicit success under the expected name,
+and only as the one answer of a declared slot, either named for it or an
+anonymous `error` plausible for it (a `stateMismatch` on an unguarded implicit
+call can only be a second answer to the explicit one). A call answered more
+than once, or with an answer that could be a second answer to it, is
+`Error::CallContradicted` for every read of either slot, sticky; an implicit
+slot answered twice by name contradicts only the implicit read, so a proven
+submission keeps its proof while the Sent filing is uncertain. Whichever answer
+the server sent first never decides the outcome: an Outlook user whose guarded
+write the server both refused and accepted expects it to reconcile.
+`Response::get_method` reads the implicit slot, held to the slot's account for
+the echo check and for refusal history; a handle that asked for no implicit `M`
+has none (`CallNotFound`). Each slot is read once, then `CallNotFound`.
+Contradicted groups never touch refusal history.
 
 Per-id accounting uses `core/answer.rs::IdAnswer<T>` across set, copy,
 import, upload, parse and read responses: `Ok`, `Refused`, `NotFound`,
@@ -260,9 +277,8 @@ reconcile and reads retry, and neither the success nor the retained refusal is
 reported. A read id carried by more than one `list` row is `Contradicted` too
 (`Lanes::repeated_success`): two rows can differ, and list order must not decide
 which object a caller shows or writes. `GetResponse::answer`, `read_answers`,
-`single_get::require_one`, hydration reconcile and the thread member read apply
-it; the search thread projection (`reconcile_search_threads`) does not yet
-correlate its rows this way. A repeated `notFound` entry is still one
+`single_get::require_one`, hydration reconcile, the thread member read and the
+search thread projection apply it. A repeated `notFound` entry is still one
 declared miss, since its copies cannot disagree. No one-id reader takes a row
 without correlating it: there is no uncorrelated `pop` on `GetResponse`.
 Raw map iterators (`created_ids` and kin) bypass this algebra.
@@ -851,7 +867,7 @@ The crate-internal JMAP error type uses structured variants. No
   status, title and detail.
 - `Method(MethodError)` - JMAP method-level errors. `Set(SetError)` - per-object set errors.
 - Local request refusals: `RequestEncode`, `RequestCallLimit { max }`, `RequestSizeLimit { max, size }`, `NoPrimaryAccount { capability }`.
-- Response-shape failures: `EnvelopeDecode`, `ResultDecode { call_id, source }`, `MissingResponseField`, `CallNotFound`, `UnexpectedMethodResponse`, `ResponseAccountMismatch`, `IdNotFound`, `IdUnanswered`, `NotParsable`.
+- Response-shape failures: `EnvelopeDecode`, `ResultDecode { call_id, source }`, `MissingResponseField`, `CallNotFound`, `CallContradicted`, `UnexpectedMethodResponse`, `ResponseAccountMismatch`, `IdNotFound`, `IdUnanswered`, `IdContradicted`, `NotParsable`.
 
 **Response account check.** `Response::get` correlates a success answer by
 call id and method name, and then by account: `Request::push` records the
@@ -863,9 +879,9 @@ method's RFC requires one (`JmapMethod::ECHO_REQUIRED`, true by default);
 `list` alone), and an echo it does supply is still compared. Correlation alone
 cannot tell two accounts apart, so without this a server answering a
 colleague's `ContactCard/get` with the user's own same-id card would have it
-qualified and versioned as the colleague's. The implicit `Email/set` read
-through `get_method` is held to its `EmailSubmission/set` call's account (the
-same account); no caller reads a cross-account implicit answer. The check
+qualified and versioned as the colleague's. An implicit answer read through
+`get_method` is held to its slot's account: the submission's own for its
+`Email/set`, `fromAccountId` for a copy's destroy. The check
 protects what the crate hands back; the server has already run the batch.
 - `InvalidUrl` - a URL or URL-component value the crate's own caller supplied is unusable. Sources include an empty session URL and an empty EventSource type list.
 - `MalformedSessionUrl { property, detail }` - a URL or URL template the SERVER published in its session is unusable: `apiUrl` and the `uploadUrl`, `downloadUrl` and `eventSourceUrl` templates (an unbalanced or unknown template variable, or not an absolute http or https URL; `uploadUrl` raises only at an upload and `eventSourceUrl` only when EventSource is used) and the WebSocket capability's `url` (an unparseable URI or a non-websocket scheme). The provider described itself wrongly, so this is never the caller's `InvalidUrl`.
@@ -1417,7 +1433,7 @@ The `onSuccessUpdateEmail` payload (`EmailPatch::submitted_to_sent`) is built en
 
 Scheduled send rides RFC 8621/4865 FUTURERELEASE: when `SendRequest::scheduled` is `Some(t)`, the boundary validates `t` against `max_delayed_send`, forces an envelope, and stamps `holduntil` (RFC 3339) as a `mailFrom` parameter. A scheduled `send_message` returns the **EmailSubmission id** as `SubmissionRef::Scheduled(ScheduledSendHandle)`, the only type `cancel_scheduled_send` and `reschedule_send` accept; `reschedule_send` returns the replacement submission's handle. `cancel_scheduled_send` sets `undoStatus: canceled`. `reschedule_send` first reads the submission and correlates the answer to the requested id: an unrelated, silent, duplicated or contradictory answer refuses before any write (a declared miss is `NotFound`), and a row without `identityId` or without envelope recipients is refused as malformed rather than canceled into a replacement that could not repeat it. Only an `undoStatus: pending` row is rescheduled: `final` (already sent) and `canceled` (withdrawn, typically by a concurrent reschedule that holds the replacement) refuse as `NotFound(Message)` scoped `ErrorScope::Submission`, since the handle no longer names a scheduled send; a missing or unknown status is refused as malformed. A missing linked Email is `NotFound(Message)` scoped `ErrorScope::Message`, so the consumer can tell which one vanished. The preflight reads wrote nothing, so their failures carry an idempotent override and retry even though `RescheduleSend` is not idempotent. The cancel carries `ifInState` set to the submission read's EmailSubmission state, so of two concurrent reschedules only the first cancel lands: the other answers `stateMismatch` (a method-level refusal, provably not applied), and the loser re-runs the whole preflight, sees `canceled` and refuses instead of creating a second replacement that would send the message twice. Unrelated submission traffic also moves the state; up to three guarded attempts absorb it, after which the `stateMismatch` surfaces as a `ConcurrencyConflict`. The requested time is rechecked before each cancel dispatch, never after a confirmed cancel: an Outlook user who loses a second to the network expects the message to go out, not to find it silently unscheduled. The replacement repeats the original `identityId`, `emailId`, every `rcptTo` address with its parameters, and the `mailFrom` parameters except `HOLDFOR`, `HOLDUNTIL` and `ENVID` (matched case-insensitively; ENVID may be the server's id for the old transaction), then sets the new `holduntil`: an Outlook user moving a send time expects the same sender and delivery options. It then verifies the linked Email still exists, cancels the old submission in its own `EmailSubmission/set`, checks `updated`, then creates the replacement with a new `holduntil`; a refused cancel cannot leave a replacement submission live. A cancel whose outcome is uncertain (an unanswered or contradicted id, an undecodable result, a wire failure or HTTP answer that is neither `Unsent` nor a proven refusal) returns its leaf with a lone uncertain Blocking `Cancelled` primary on the original submission and no replacement attempted, which projects `[CheckTarget]` with no dedupe: there is nothing to duplicate, only a schedule to look at. A proven refusal stays a plain leaf. A schedule whose Email was destroyed by `onSuccessDestroyEmail` fails this preflight before the existing submission is canceled. Any replacement failure after confirmed cancellation retains its leaf with a Blocking Cancelled Submission step and the replacement Submitted primary. A terminal proven refusal stays terminal; retryable refusal requires protected PartialCommit reconciliation, and an uncertain replacement adds dedupe guidance. Ordering and the cancel-before-create gate are unchanged.
 
-Search maps the shared `SearchRequest` AST to `Email/query` (query text as a JMAP `text` filter). `search_messages` returns native email ids; `search` uses `collapseThreads = true`, hydrates the emails' `threadId`, returns thread ids. That projection accounts for every submitted email id (`reconcile_search_threads`): an id declared `notFound`, an id answered in neither list, and an email returned without the mandatory `threadId` all ride `Page::failed_ids` instead of being dropped, which used to leave the page silently short of its own result count. Thread ids are deduplicated, since `collapseThreads` is not a guarantee that the server collapsed them. Every known `SearchFilter` variant is translated recursively. `Attachment(Any)` is `hasAttachment: true`; `Attachment(MediaType)` is `Unsupported`, because RFC 8621 has no attachment-type condition; `Attachment(Name)` is the bare Cyrus `attachmentName` condition (never `hasAttachment AND` it, which would drop hits and change `Not`) when the session advertises `https://cyrusimap.org/ns/jmap/mail`, whose URI the condition itself puts in `using` through `QueryObject::condition_capability`, and `Unsupported` on any other server, because RFC 8621 has no attachment-name condition and `text` searches other fields (an Outlook user asking for attachments named "invoice" must not get every attachment-bearing message that mentions the word) and an unadvertised extension is never sent on the chance a server errors rather than ignoring it; a `ProviderQuery` leaf is a verbatim `text` condition (blank is `Request(Malformed)`), so the full-text search among attachment-bearing messages stays composable as `And(Attachment(Any), ProviderQuery(text))`. The required non-exhaustive catch-all returns `Unsupported` for the caller's operation so a future shared variant cannot silently become an empty JMAP `AND` that matches everything. Page cursors are opaque position bytes, so the search query pins `receivedAt` desc exactly as the inventory walks do: RFC 8621 gives an unsorted `Email/query` a server-defined order with no cross-call stability guarantee, and paging an unstable order by integer position duplicates and skips results. `route_search` picks the account before the query is built, from the owners of the filter's `In` containers (`search_owner` walks And/Or/Not): no `In` or a primary `In` is primary-only, one foreign owner routes both legs to that share and re-qualifies the result ids, two owners or an unreachable owner are refused. The `In` arm therefore strips the owner qualifier on the wire - the native part is a mailbox id in exactly the account the query addresses - and the cursor carries the owner so a resume cannot cross accounts. See "Foreign (shared/delegate) accounts".
+Search maps the shared `SearchRequest` AST to `Email/query` (query text as a JMAP `text` filter). `search_messages` returns native email ids; `search` uses `collapseThreads = true`, hydrates the emails' `threadId`, returns thread ids. That projection accounts for every submitted email id (`reconcile_search_threads`), driven by the requested ids through `read_answers` rather than by the rows: an id declared `notFound`, an id answered in neither list, an id carried by two rows or by a row and `notFound`, and an email returned without a non-empty `threadId` all ride `Page::failed_ids` instead of being dropped or placed, which used to leave the page silently short of its own result count, and a row or `notFound` entry for an email that was not asked for answers nothing, so no unrelated conversation reaches the results. A failed email does not withdraw a thread another email established. Thread ids are deduplicated, since `collapseThreads` is not a guarantee that the server collapsed them. Every known `SearchFilter` variant is translated recursively. `Attachment(Any)` is `hasAttachment: true`; `Attachment(MediaType)` is `Unsupported`, because RFC 8621 has no attachment-type condition; `Attachment(Name)` is the bare Cyrus `attachmentName` condition (never `hasAttachment AND` it, which would drop hits and change `Not`) when the session advertises `https://cyrusimap.org/ns/jmap/mail`, whose URI the condition itself puts in `using` through `QueryObject::condition_capability`, and `Unsupported` on any other server, because RFC 8621 has no attachment-name condition and `text` searches other fields (an Outlook user asking for attachments named "invoice" must not get every attachment-bearing message that mentions the word) and an unadvertised extension is never sent on the chance a server errors rather than ignoring it; a `ProviderQuery` leaf is a verbatim `text` condition (blank is `Request(Malformed)`), so the full-text search among attachment-bearing messages stays composable as `And(Attachment(Any), ProviderQuery(text))`. The required non-exhaustive catch-all returns `Unsupported` for the caller's operation so a future shared variant cannot silently become an empty JMAP `AND` that matches everything. Page cursors are opaque position bytes, so the search query pins `receivedAt` desc exactly as the inventory walks do: RFC 8621 gives an unsorted `Email/query` a server-defined order with no cross-call stability guarantee, and paging an unstable order by integer position duplicates and skips results. `route_search` picks the account before the query is built, from the owners of the filter's `In` containers (`search_owner` walks And/Or/Not): no `In` or a primary `In` is primary-only, one foreign owner routes both legs to that share and re-qualifies the result ids, two owners or an unreachable owner are refused. The `In` arm therefore strips the owner qualifier on the wire - the native part is a mailbox id in exactly the account the query addresses - and the cursor carries the owner so a resume cannot cross accounts. See "Foreign (shared/delegate) accounts".
 
 `DateRange` uses the Stalwart `sentAfter` and `sentBefore` conditions, with
 the session's `urn:stalwart:jmap` capability in `using`. Both wire comparisons
@@ -1923,6 +1939,11 @@ arrived) and, unless its primary cause already is one, the typed
   `ProviderContractViolation`.
   `CallNotFound` -> `Protocol(PartialResponse)` with acknowledged transmission
   evidence: an omitted call is unanswered and permits retry/reconciliation.
+  `CallContradicted` -> `Protocol(PartialResponse)`: a read carries
+  acknowledged evidence and retries; a write carries
+  `AttemptCause::unreadable_success()`, so whole-call readers such as
+  `SetProgress::call_failure` see `Uncertain` rather than an unapplied write
+  to replay, and a guarded write narrows idempotency and reconciles.
   `IdNotFound` -> `NotFound(resource)`
   (`ProviderRefused`) when the scope names a resource, else
   `Protocol(MissingField)`. `IdUnanswered` -> `Protocol(PartialResponse)`

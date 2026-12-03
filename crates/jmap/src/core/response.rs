@@ -11,9 +11,36 @@ use super::request::CallHandle;
 /// A parsed JMAP response with typed method result extraction.
 #[derive(Debug)]
 pub(crate) struct Response {
+    /// Answers not yet correlated, in the order the server sent them.
     raw: Vec<(String, RawCallResult, String)>,
+    /// Answers already correlated, by call id. The first read of a call id
+    /// moves every answer under it here at once and judges the group.
+    groups: HashMap<String, CallGroup>,
     session_state: SessionStateToken,
     created_ids: Option<HashMap<String, String>>,
+}
+
+type Answer = (String, RawCallResult);
+
+/// Every answer one call id received, attributed to the call's slots.
+#[derive(Debug)]
+struct CallGroup {
+    explicit: Option<Answer>,
+    implicit: Option<Answer>,
+    verdict: Verdict,
+}
+
+/// Whether a call id's answers can be attributed to its slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Clean,
+    /// The explicit answer stands; the implicit slot was answered more than
+    /// once. A send whose submission succeeded keeps that proof while the
+    /// Sent-copy filing is uncertain.
+    ImplicitContradicted,
+    /// The call itself was answered more than once, or an answer cannot be
+    /// told apart from a second answer to it. Neither slot is readable.
+    Contradicted,
 }
 
 /// A single method call result - either success data or a method error.
@@ -31,102 +58,243 @@ impl Response {
     /// is deserialized into the correct type.
     ///
     /// RFC 8620 s3.2 lets ONE method call produce SEVERAL responses under
-    /// the same call id. Each `get` takes the first remaining response for
-    /// the handle, so repeated calls on one handle walk them in the order
-    /// the server sent them. That ordering is the point of `remove` here:
-    /// `swap_remove` is cheaper, but it moves the last entry into the
-    /// vacated slot, which reorders every later lookup - including the
-    /// second response under a repeated call id, and including unrelated
-    /// handles read afterwards. The vector holds at most
-    /// `maxCallsInRequest` entries, so the shift is not worth an ordering
-    /// hazard.
+    /// the same call id, but only the implicit ones its own arguments ask
+    /// for ([`super::request::ImplicitSlot`]). The first read of a call id
+    /// correlates every answer under it against the call's slots
+    /// ([`judge`]); a group that answers the call itself more than once is
+    /// `CallContradicted` for every read of it, sticky, so whichever answer
+    /// the server happened to send first never decides the outcome. An
+    /// Outlook user whose guarded write the server both refused and
+    /// accepted expects it to reconcile, not a false "refused" that invites
+    /// a duplicating retry, nor a false "saved".
     ///
-    /// The API consumes one response at a time rather than returning a
-    /// collection. The in-crate multi-response operation is RFC 8621's
-    /// implicit `Email/set` after `EmailSubmission/set`; its caller reads
-    /// that response with `get_method` after extracting the explicit result.
-    /// A general `get_all` is not needed by current call sites.
+    /// Each slot is read once; a consumed slot reads as `CallNotFound`.
     pub(crate) fn get<M: JmapMethod>(
         &mut self,
         handle: &CallHandle<M>,
     ) -> crate::Result<M::Response> {
-        self.get_expected::<M>(handle, handle.answer_context)
+        let context = handle.answer_context;
+        let group = self.group(handle)?;
+        if group.verdict == Verdict::Contradicted {
+            return Err(crate::Error::CallContradicted {
+                call_id: handle.call_id.clone(),
+                context,
+            });
+        }
+        let answer = group
+            .explicit
+            .take()
+            .ok_or_else(|| crate::Error::CallNotFound(handle.call_id.clone()))?;
+        extract::<M>(
+            answer,
+            &handle.call_id,
+            context,
+            handle.wire_account.as_deref(),
+            &handle.account_id,
+            &handle.method_refusals,
+        )
     }
 
-    /// Extract a response for a method whose call id is known but which
-    /// was not explicitly added to the request. RFC 8621's implicit
-    /// `Email/set` response uses the `EmailSubmission/set` call id. Retain
-    /// that call's account identity and factory-owned refusal history, but
-    /// classify refusals under the implicit method's own name.
+    /// Extract the implicit response the call's arguments asked for (RFC
+    /// 8621's `Email/set` after an `EmailSubmission/set` with an
+    /// `onSuccess*` action). It is held to the implicit call's own account
+    /// and refusal history, and classified under the implicit method's own
+    /// name. A handle that requested no implicit `M` has none to read.
     pub(crate) fn get_method<M: JmapMethod>(
         &mut self,
         handle: &CallHandle<impl JmapMethod>,
     ) -> crate::Result<M::Response> {
-        self.get_expected::<M>(
-            handle,
-            super::answer::AnswerContext {
-                method: M::NAME,
-                guarded: false,
-                write: !M::REPLAY_SAFE,
-            },
+        let Some(slot) = handle
+            .implicit
+            .as_ref()
+            .filter(|slot| slot.method == M::NAME)
+        else {
+            return Err(crate::Error::CallNotFound(handle.call_id.clone()));
+        };
+        let context = super::answer::AnswerContext {
+            method: M::NAME,
+            guarded: slot.guarded,
+            write: !M::REPLAY_SAFE,
+        };
+        let group = self.group(handle)?;
+        if group.verdict != Verdict::Clean {
+            return Err(crate::Error::CallContradicted {
+                call_id: handle.call_id.clone(),
+                context,
+            });
+        }
+        let answer = group
+            .implicit
+            .take()
+            .ok_or_else(|| crate::Error::CallNotFound(handle.call_id.clone()))?;
+        extract::<M>(
+            answer,
+            &handle.call_id,
+            context,
+            slot.wire_account.as_deref(),
+            &slot.account_id,
+            &handle.method_refusals,
         )
     }
 
-    fn get_expected<M: JmapMethod>(
-        &mut self,
-        handle: &CallHandle<impl JmapMethod>,
-        context: super::answer::AnswerContext,
-    ) -> crate::Result<M::Response> {
+    /// The correlated group for a handle's call id, built on first read.
+    fn group(&mut self, handle: &CallHandle<impl JmapMethod>) -> crate::Result<&mut CallGroup> {
         let call_id = &handle.call_id;
-        let expected_method = context.method;
-        let pos = self
-            .raw
-            .iter()
-            .position(|(_, _, id)| id == call_id)
-            .ok_or_else(|| crate::Error::CallNotFound(call_id.clone()))?;
-
-        let (method_name, result, call_id) = self.raw.remove(pos);
-
-        match result {
-            RawCallResult::Success(raw) => {
-                if method_name != expected_method {
-                    return Err(crate::Error::UnexpectedMethodResponse {
-                        call_id,
-                        expected: expected_method,
-                        actual: method_name,
-                        write: context.write,
-                    });
+        if !self.groups.contains_key(call_id) {
+            let mut answers = Vec::new();
+            let mut index = 0;
+            while index < self.raw.len() {
+                if &self.raw[index].2 == call_id {
+                    let (name, result, _) = self.raw.remove(index);
+                    answers.push((name, result));
+                } else {
+                    index += 1;
                 }
-                check_account_echo::<M>(handle.wire_account.as_deref(), &raw, &call_id, context)?;
-                let mut response = serde_json::from_str(raw.get())
-                    .map_err(|source| crate::Error::ResultDecode { call_id, source })?;
-                M::stamp_response(&mut response, context);
-                handle
-                    .method_refusals
+            }
+            if answers.is_empty() {
+                return Err(crate::Error::CallNotFound(call_id.clone()));
+            }
+            let verdict = judge(
+                &answers,
+                handle.answer_context.method,
+                handle.implicit.as_ref(),
+            );
+            let mut answers = answers.into_iter();
+            let explicit = answers.next();
+            let implicit = answers.next();
+            self.groups.insert(
+                call_id.clone(),
+                CallGroup {
+                    explicit,
+                    implicit,
+                    verdict,
+                },
+            );
+        }
+        Ok(self.groups.get_mut(call_id).expect("group inserted above"))
+    }
+}
+
+/// Attribute every answer under one call id to the call's slots.
+///
+/// The first answer is the call's own; a lone wrong-named one stays readable
+/// so extraction reports `UnexpectedMethodResponse`. A trailing answer is
+/// judged by whether it could be a second answer to the call itself:
+///
+/// - Nothing is attributed after a refusal or a wrong-named first answer (a
+///   refused call runs no implicit call, and a wrong name proves no explicit
+///   success), so any trailing answer contradicts the call.
+/// - A trailing success under the explicit name is a second answer.
+/// - An anonymous `error` cannot name its slot. It is the implicit call's
+///   only where it is the sole trailing answer of a declared slot and an
+///   error that call can raise; otherwise it may be the explicit call's.
+///   An unguarded implicit call cannot fail a state check, and an implicit
+///   `/set` takes no `fromAccountId`, so those errors belong to the
+///   explicit call.
+/// - A trailing success under any other name cannot be a second answer to
+///   the explicit call, so it never spoils the explicit result: a send whose
+///   submission succeeded keeps that proof. Under a declared slot, anything
+///   but exactly one plausible answer leaves the implicit slot contradicted;
+///   with no slot such an answer belongs to nothing and is not read.
+fn judge(
+    answers: &[Answer],
+    explicit: &str,
+    slot: Option<&super::request::ImplicitSlot>,
+) -> Verdict {
+    use super::error::MethodErrorType;
+    let Some(((first_name, first), rest)) = answers.split_first() else {
+        return Verdict::Clean;
+    };
+    if rest.is_empty() {
+        return Verdict::Clean;
+    }
+    if !matches!(first, RawCallResult::Success(_)) || first_name != explicit {
+        return Verdict::Contradicted;
+    }
+    let plausible_implicit_error = |error: &MethodError, slot: &super::request::ImplicitSlot| {
+        !matches!(
+            error.error_type(),
+            MethodErrorType::FromAccountNotFound | MethodErrorType::FromAccountNotSupportedByMethod
+        ) && (slot.guarded || !matches!(error.error_type(), MethodErrorType::StateMismatch))
+    };
+    let errors = rest
+        .iter()
+        .filter(|(_, result)| matches!(result, RawCallResult::Error(_)))
+        .count();
+    if rest
+        .iter()
+        .any(|(name, result)| matches!(result, RawCallResult::Success(_)) && name == explicit)
+    {
+        return Verdict::Contradicted;
+    }
+    let Some(slot) = slot else {
+        return if errors == 0 {
+            Verdict::Clean
+        } else {
+            Verdict::Contradicted
+        };
+    };
+    match rest {
+        [(_, RawCallResult::Error(error))] if plausible_implicit_error(error, slot) => {
+            Verdict::Clean
+        }
+        [(name, RawCallResult::Success(_))] if *name == slot.method => Verdict::Clean,
+        _ if errors == 0 => Verdict::ImplicitContradicted,
+        _ => Verdict::Contradicted,
+    }
+}
+
+/// Read one attributed answer: method name, account echo, decode, and the
+/// refusal history keyed by the answering call's own account.
+fn extract<M: JmapMethod>(
+    (method_name, result): Answer,
+    call_id: &str,
+    context: super::answer::AnswerContext,
+    wire_account: Option<&str>,
+    history_account: &str,
+    refusals: &crate::client::MethodRefusals,
+) -> crate::Result<M::Response> {
+    let expected_method = context.method;
+    let call_id = call_id.to_owned();
+    match result {
+        RawCallResult::Success(raw) => {
+            if method_name != expected_method {
+                return Err(crate::Error::UnexpectedMethodResponse {
+                    call_id,
+                    expected: expected_method,
+                    actual: method_name,
+                    write: context.write,
+                });
+            }
+            check_account_echo::<M>(wire_account, &raw, &call_id, context)?;
+            let mut response = serde_json::from_str(raw.get())
+                .map_err(|source| crate::Error::ResultDecode { call_id, source })?;
+            M::stamp_response(&mut response, context);
+            refusals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(history_account.to_owned(), expected_method));
+            Ok(response)
+        }
+        RawCallResult::Error(mut error) => {
+            if matches!(
+                error.error_type(),
+                super::error::MethodErrorType::UnknownMethod
+            ) {
+                // Outlook users expect one reconnect, then a clear refusal,
+                // even when discovery keeps advertising the broken door.
+                // Explicit and implicit responses share this one history.
+                error.repeated_unknown_method = !refusals
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&(handle.account_id.clone(), expected_method));
-                Ok(response)
+                    .insert((history_account.to_owned(), expected_method));
             }
-            RawCallResult::Error(mut error) => {
-                if matches!(
-                    error.error_type(),
-                    super::error::MethodErrorType::UnknownMethod
-                ) {
-                    // Outlook users expect one reconnect, then a clear refusal,
-                    // even when discovery keeps advertising the broken door.
-                    // Explicit and implicit responses share this one history.
-                    error.repeated_unknown_method = !handle
-                        .method_refusals
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert((handle.account_id.clone(), expected_method));
-                }
-                Err(error.into())
-            }
+            Err(error.into())
         }
     }
+}
 
+impl Response {
     pub(crate) fn session_state(&self) -> &SessionStateToken {
         &self.session_state
     }
@@ -157,6 +325,7 @@ impl Response {
 
         Ok(Response {
             raw: split_call_results(calls)?,
+            groups: HashMap::new(),
             session_state,
             created_ids,
         })
@@ -262,6 +431,7 @@ impl<'de> Deserialize<'de> for Response {
 
         Ok(Response {
             raw,
+            groups: HashMap::new(),
             session_state: envelope.session_state,
             created_ids: envelope.created_ids,
         })

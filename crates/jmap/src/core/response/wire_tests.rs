@@ -170,44 +170,171 @@ fn response_get_consumes_entry() {
     assert!(matches!(response.get(&handle), Err(Error::CallNotFound(_))));
 }
 
-/// RFC 8620 s3.2 lets one method call produce SEVERAL responses under the
-/// same call id, and this is the generic envelope, so consuming them out of
-/// order is a fault of the layer rather than of any wired method.
-/// `swap_remove` moved the LAST entry into the vacated slot, so the second
-/// read under a repeated call id returned whichever response happened to
-/// sit at the end - and it reordered unrelated handles read afterwards too.
-///
-/// Four same-id responses, not two: the first shape of this test used two
-/// and PASSED against the `swap_remove` code by coincidence, since swapping
-/// the last of two into slot zero is the order a second read wants anyway.
-/// With four, the swapped-in tail is observable - the ablation fails with
-/// "fourth" where "second" is due.
+/// BITES the call-level contradiction. A call with no implicit slot that the
+/// server answered more than once has no outcome: list order would otherwise
+/// pick one. Every read of it says so, not only the first, and a read
+/// returns the request-stamped context so a write is classified uncertain.
 #[test]
-fn repeated_call_ids_are_read_in_the_order_the_server_sent_them() {
+fn a_call_answered_more_than_once_is_contradicted_for_every_read() {
     let raw = json!({
         "sessionState": "session-1",
         "methodResponses": [
             ["Test/get", {"accountId": "A1", "state": "s1", "list": [{"id": "first"}], "notFound": []}, "c0"],
-            ["Test/get", {"accountId": "A1", "state": "s1", "list": [{"id": "second"}], "notFound": []}, "c0"],
-            ["Test/get", {"accountId": "A1", "state": "s1", "list": [{"id": "third"}], "notFound": []}, "c0"],
-            ["Test/get", {"accountId": "A1", "state": "s1", "list": [{"id": "fourth"}], "notFound": []}, "c0"]
+            ["Test/get", {"accountId": "A1", "state": "s1", "list": [{"id": "x"}], "notFound": []}, "c1"],
+            ["Test/get", {"accountId": "A1", "state": "s1", "list": [{"id": "second"}], "notFound": []}, "c0"]
         ]
     });
     let mut response: Response = serde_json::from_value(raw).expect("response decodes");
     let handle = make_handle::<TestGet>("c0");
+    for _ in 0..2 {
+        assert!(matches!(
+            response.get(&handle),
+            Err(Error::CallContradicted { call_id, context })
+                if call_id == "c0" && context.method == "Test/get" && !context.write
+        ));
+    }
+    // An unrelated call is untouched by its neighbour's contradiction.
+    let other = response.get(&make_handle::<TestGet>("c1")).expect("c1");
+    assert_eq!(other.list()[0].id.as_deref(), Some("x"));
+}
 
-    let ids = |response: crate::core::get::GetResponse<TestObj>| {
-        response
-            .into_list()
-            .into_iter()
-            .filter_map(|obj| obj.id)
-            .collect::<Vec<_>>()
-    };
+#[cfg(feature = "mail")]
+mod implicit {
+    use super::*;
+    use crate::core::request::ImplicitSlot;
+    use crate::email::EmailSet;
+    use crate::email_submission::EmailSubmissionSet;
 
-    assert_eq!(ids(response.get(&handle).expect("first")), vec!["first"]);
-    assert_eq!(ids(response.get(&handle).expect("second")), vec!["second"]);
-    assert_eq!(ids(response.get(&handle).expect("third")), vec!["third"]);
-    assert_eq!(ids(response.get(&handle).expect("fourth")), vec!["fourth"]);
+    const SUBMITTED: &str =
+        "[\"EmailSubmission/set\", {\"accountId\": \"A1\", \"newState\": \"s1\"}, \"c0\"]";
+    const FILED: &str = "[\"Email/set\", {\"accountId\": \"A1\", \"newState\": \"e2\"}, \"c0\"]";
+
+    fn answers(entries: &[&str]) -> Response {
+        let entries = entries
+            .iter()
+            .map(|entry| serde_json::from_str::<serde_json::Value>(entry).unwrap())
+            .collect::<Vec<_>>();
+        serde_json::from_value(json!({"sessionState": "s", "methodResponses": entries})).unwrap()
+    }
+
+    fn error(kind: &str) -> String {
+        format!("[\"error\", {{\"type\": \"{kind}\"}}, \"c0\"]")
+    }
+
+    fn submission(slot: bool) -> crate::core::request::CallHandle<EmailSubmissionSet> {
+        let mut handle = make_handle::<EmailSubmissionSet>("c0");
+        handle.wire_account = Some("A1".into());
+        if slot {
+            handle.implicit = Some(ImplicitSlot {
+                method: "Email/set".into(),
+                wire_account: Some("A1".into()),
+                account_id: "test".into(),
+                guarded: false,
+            });
+        }
+        handle
+    }
+
+    /// The one legal multi-answer shape: the submission's own answer, then
+    /// the implicit filing it asked for. Both read, each once.
+    #[test]
+    fn a_requested_implicit_answer_is_read_beside_the_explicit_one() {
+        let handle = submission(true);
+        let mut response = answers(&[SUBMITTED, FILED]);
+        response.get(&handle).expect("submission");
+        let filed = response.get_method::<EmailSet>(&handle).expect("filing");
+        assert_eq!(
+            filed.new_state().map(crate::core::id::ObjectState::as_str),
+            Some("e2")
+        );
+        assert!(matches!(
+            response.get_method::<EmailSet>(&handle),
+            Err(Error::CallNotFound(_))
+        ));
+        // Without a requested slot there is no implicit answer to read.
+        assert!(matches!(
+            answers(&[SUBMITTED]).get_method::<EmailSet>(&submission(false)),
+            Err(Error::CallNotFound(_))
+        ));
+    }
+
+    /// BITES every attribution rule. Each row is the server's answers, then
+    /// whether the explicit and the implicit read are contradicted.
+    #[test]
+    fn answers_that_cannot_be_attributed_contradict_the_slot_they_could_belong_to() {
+        let state_mismatch = error("stateMismatch");
+        let forbidden = error("forbidden");
+        let unknown = error("unknownMethod");
+        let stray = "[\"Email/get\", {\"accountId\": \"A1\", \"state\": \"x\", \"list\": [], \"notFound\": []}, \"c0\"]";
+        let from_account = error("fromAccountNotFound");
+        let cases: [(&[&str], bool, bool); 10] = [
+            // A stray answer under another name cannot be a second
+            // submission answer: the send stays proven, the filing is not.
+            (&[SUBMITTED, stray], false, true),
+            // An implicit /set takes no fromAccountId: this error is the
+            // explicit call's.
+            (&[SUBMITTED, &from_account], true, true),
+            // A guarded write refused and accepted: neither is the outcome.
+            (&[&state_mismatch, SUBMITTED], true, true),
+            (&[SUBMITTED, SUBMITTED, FILED], true, true),
+            // A filing answered twice keeps the proven submission.
+            (&[SUBMITTED, FILED, FILED], false, true),
+            // An anonymous error beside a named filing could be either call's.
+            (&[SUBMITTED, FILED, &forbidden], true, true),
+            // The unguarded implicit call cannot fail a state check, so this
+            // is a second answer to the submission.
+            (&[SUBMITTED, &state_mismatch], true, true),
+            // A wrong-named first answer proves no submission to file after.
+            (
+                &[
+                    "[\"Email/set\", {\"accountId\": \"A1\", \"newState\": \"e2\"}, \"c0\"]",
+                    &unknown,
+                ],
+                true,
+                true,
+            ),
+            // A plausible implicit refusal is the filing's own answer.
+            (&[SUBMITTED, &forbidden], false, false),
+            (&[SUBMITTED], false, false),
+        ];
+        for (entries, explicit, implicit) in cases {
+            let handle = submission(true);
+            let mut response = answers(entries);
+            let first = response.get(&handle);
+            assert_eq!(
+                matches!(first, Err(Error::CallContradicted { .. })),
+                explicit,
+                "{entries:?}: {first:?}"
+            );
+            let second = response.get_method::<EmailSet>(&handle);
+            assert_eq!(
+                matches!(second, Err(Error::CallContradicted { context, .. }) if context.method == "Email/set" && context.write),
+                implicit,
+                "{entries:?}: {second:?}"
+            );
+            // A contradicted group never touches refusal history.
+            if explicit {
+                assert!(
+                    handle.method_refusals.lock().unwrap().is_empty(),
+                    "{entries:?}"
+                );
+            }
+        }
+        // Under a call that asked for no implicit answer, a trailing error
+        // may be a second answer to the call; a trailing success under
+        // another name cannot be, and belongs to nothing.
+        let handle = submission(false);
+        assert!(matches!(
+            answers(&[SUBMITTED, &forbidden]).get(&handle),
+            Err(Error::CallContradicted { context, .. }) if context.write
+        ));
+        let mut response = answers(&[SUBMITTED, FILED]);
+        response.get(&handle).expect("the submission stands");
+        assert!(matches!(
+            response.get_method::<EmailSet>(&handle),
+            Err(Error::CallNotFound(_))
+        ));
+    }
 }
 
 #[test]

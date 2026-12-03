@@ -149,12 +149,7 @@ pub(crate) fn search(
                 skipped_scopes: Vec::new(),
             });
         }
-        let requested = page
-            .items
-            .iter()
-            .cloned()
-            .map(EmailId::into_string)
-            .collect::<Vec<_>>();
+        let requested = page.items.clone();
         let response = routed
             .call(
                 EmailGet::new()
@@ -165,7 +160,7 @@ pub(crate) fn search(
             .map_err(to_acct_err(AccountOperation::Search))?;
         let not_found = response.not_found().to_vec();
         let (items, failed_ids) =
-            reconcile_search_threads(requested, &not_found, response.into_list());
+            reconcile_search_threads(&requested, &not_found, response.into_list());
         // Thread ids ride the object namespace, exactly as foreign inventory
         // and hydration mint them: a bare foreign thread id asserts primary
         // ownership and every thread-keyed door would then act on an
@@ -204,47 +199,54 @@ pub(crate) fn search(
 /// Thread ids are deduplicated: a query that hits several messages of one
 /// thread describes one thread, and `collapseThreads` is not guaranteed
 /// to have collapsed them.
+///
+/// The projection is driven by the requested ids through the shared per-id
+/// accounting (`read_answers`), never by the rows: a row for an email that
+/// was not asked for, or a `notFound` entry for one, answers nothing; an id
+/// carried by two rows (which may disagree on `threadId`) or by a row and
+/// `notFound` is contradicted and fails rather than letting row order put an
+/// unrelated conversation in the results. A failed email does not withdraw
+/// a thread another email independently established. Output follows query
+/// order.
 pub(super) fn reconcile_search_threads(
-    requested: Vec<String>,
+    requested: &[EmailId],
     not_found: &[EmailId],
     list: Vec<Email>,
 ) -> (Vec<ThreadId>, Vec<String>) {
-    let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut failed_ids: Vec<String> = Vec::new();
-    for missing in not_found {
-        let missing = missing.clone().into_string();
-        if answered.insert(missing.clone()) {
-            failed_ids.push(missing);
-        }
-    }
+    let rows = list
+        .into_iter()
+        .map(|email| {
+            (
+                // An empty id names no email, even against an empty
+                // requested id.
+                email.id().filter(|id| !id.as_str().is_empty()).cloned(),
+                email
+                    .thread_id()
+                    .map(ToString::to_string)
+                    .filter(|thread| !thread.is_empty()),
+            )
+        })
+        .collect();
+    let answers =
+        crate::core::answer::read_answers(requested, rows, not_found, |row| row.0.clone());
 
-    let mut seen_threads: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_threads = std::collections::HashSet::new();
+    let mut seen_failed = std::collections::HashSet::new();
     let mut items = Vec::new();
-    for email in list {
-        let Some(id) = email.id().map(ToString::to_string) else {
-            continue;
-        };
-        if id.is_empty() {
-            continue;
-        }
-        match email.thread_id() {
-            Some(thread) => {
-                answered.insert(id);
-                if seen_threads.insert(thread.to_string()) {
-                    items.push(ThreadId(thread.to_string()));
+    let mut failed_ids = Vec::new();
+    for (id, answer) in answers {
+        match answer {
+            crate::core::answer::IdAnswer::Ok((_, Some(thread))) => {
+                if seen_threads.insert(thread.clone()) {
+                    items.push(ThreadId(thread));
                 }
             }
-            None => {
-                if answered.insert(id.clone()) {
+            _ => {
+                let id = id.into_string();
+                if seen_failed.insert(id.clone()) {
                     failed_ids.push(id);
                 }
             }
-        }
-    }
-
-    for id in requested {
-        if answered.insert(id.clone()) {
-            failed_ids.push(id);
         }
     }
     (items, failed_ids)

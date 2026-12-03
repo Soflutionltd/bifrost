@@ -1593,7 +1593,10 @@ mod tests {
             let native = if attempt < 3 {
                 let submission = client.primary_account::<capability::Submission>().unwrap();
                 let mut request = submission.build();
-                let handle = request.call(EmailSubmissionSet::new()).unwrap();
+                // The implicit answer is read only where the call asked for one.
+                let handle = request
+                    .call(EmailSubmissionSet::new().on_success_destroy_email("c0"))
+                    .unwrap();
                 let mut response = request.send().await.unwrap();
                 response.get(&handle).unwrap();
                 response.get_method::<EmailSet>(&handle).unwrap_err()

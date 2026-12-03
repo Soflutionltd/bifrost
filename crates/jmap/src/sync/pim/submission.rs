@@ -123,6 +123,7 @@ pub(super) fn write_leg_error(
             | crate::Error::ResultDecode { .. }
             | crate::Error::IdUnanswered { .. }
             | crate::Error::IdContradicted { .. }
+            | crate::Error::CallContradicted { .. }
             | crate::Error::CallNotFound(_)
     ) || wire_answer_may_have_landed(&error);
     let error = answer_error(op)(error)
@@ -335,8 +336,9 @@ type EmailStateTransition = (
 );
 
 /// Read the implicit `Email/set` RFC 8621 s7.5 appends under the submission
-/// call id, after the explicit submission response has been consumed (so the
-/// first remaining response under that id is the implicit one). Returns its
+/// call id: the implicit slot the submission's `onSuccess*` action stamped on
+/// its handle. A filing answered more than once is `CallContradicted`, which
+/// reads as an unknown outcome, never as applied or refused. Returns its
 /// oldState -> newState transition and the outcome for `email`, the native
 /// id the server keys its answer by, never a foreign-encoded id.
 fn take_implicit_email_set(

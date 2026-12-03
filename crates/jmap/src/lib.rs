@@ -399,6 +399,14 @@ pub(crate) enum Error {
         /// The call was a write, so it may have taken effect.
         write: bool,
     },
+    /// The server answered one call (or the one implicit call it asked for)
+    /// more than once, or sent an answer under its call id that cannot be
+    /// told apart from a second answer to it. Uncertain: whichever answer
+    /// came first is not the outcome.
+    CallContradicted {
+        call_id: String,
+        context: core::answer::AnswerContext,
+    },
     /// Server returned a successful response whose top-level `accountId`
     /// differs from the one the call addressed, or omits one the method's
     /// RFC requires. `actual` is `None` for an omitted echo.
@@ -624,6 +632,11 @@ impl Display for Error {
                 actual,
                 ..
             } => write!(f, "Call {call_id} returned {actual}, expected {expected}"),
+            Error::CallContradicted { call_id, context } => write!(
+                f,
+                "Call {call_id} answered more than once for {}",
+                context.method
+            ),
             Error::ResponseAccountMismatch {
                 call_id,
                 expected,
