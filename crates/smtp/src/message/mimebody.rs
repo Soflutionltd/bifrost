@@ -284,8 +284,16 @@ fn with_boundary(source: &str, boundary: &str) -> String {
     let kept: Vec<&str> = segments
         .into_iter()
         .filter(|segment| {
-            let name = segment.split('=').next().unwrap_or_default().trim();
-            !name.eq_ignore_ascii_case("boundary")
+            // An RFC 2231 `boundary*` or `boundary*0*` form goes too: a
+            // reader prefers it to the plain one, so keeping it would
+            // advertise a delimiter other than the one written.
+            let name = segment
+                .split('=')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            name != "boundary" && !name.starts_with("boundary*")
         })
         .collect();
     if kept.is_empty() {
@@ -437,6 +445,16 @@ fn validate_multipart_headers(
     if mime.type_() != mime::MULTIPART {
         return Err(invalid("a multipart Content-Type must be multipart/*"));
     }
+    // The delegated parser ends a quoted string at an escaped quote while
+    // the boundary splice below (and a quote-aware reader) does not, so in
+    // `x="a\"; boundary*=..` the two disagree on which parameters exist and
+    // a stale delimiter can survive. A quoted-pair is refused, as on the
+    // raw-body path.
+    if AsRef::<str>::as_ref(mime).contains('\\') {
+        return Err(invalid(
+            "a multipart Content-Type may not contain quoted-pairs",
+        ));
+    }
     let existing = match mime.get_param(mime::BOUNDARY) {
         Some(boundary) if is_mime_boundary(boundary.as_str()) => Some(boundary.as_str().to_owned()),
         Some(_) => {
@@ -453,6 +471,22 @@ fn validate_multipart_headers(
     let spelled = with_boundary(mime.as_ref(), &boundary)
         .parse::<Mime>()
         .map_err(|_| invalid("multipart Content-Type does not accept a boundary"))?;
+    // Postcondition: the parsed result names exactly the chosen delimiter,
+    // once, and no extended form a reader would prefer.
+    let mut boundaries = spelled.params().filter(|(name, _)| *name == mime::BOUNDARY);
+    let single = matches!(
+        (boundaries.next(), boundaries.next()),
+        (Some((_, value)), None) if value.as_str() == boundary
+    );
+    if !single
+        || spelled
+            .params()
+            .any(|(name, _)| name.as_str().to_ascii_lowercase().starts_with("boundary*"))
+    {
+        return Err(invalid(
+            "multipart Content-Type must carry exactly one plain boundary",
+        ));
+    }
     headers.set(ContentType::from_mime(spelled))
 }
 
@@ -522,6 +556,101 @@ pub(super) fn validate_for_message(part: &Part) -> Result<(), crate::error::Erro
         }
     }
     multi.parts.iter().try_for_each(validate_for_message)
+}
+
+/// The transfer domain a Content-Transfer-Encoding puts its entity's bytes
+/// in (RFC 2045 section 2): 7bit for 7bit, quoted-printable and base64,
+/// then 8bit, then binary. Ordered, so the widest of several is their max.
+fn transfer_domain(encoding: ContentTransferEncoding) -> ContentTransferEncoding {
+    match encoding {
+        ContentTransferEncoding::EightBit => ContentTransferEncoding::EightBit,
+        ContentTransferEncoding::Binary => ContentTransferEncoding::Binary,
+        _ => ContentTransferEncoding::SevenBit,
+    }
+}
+
+fn domain_rank(domain: ContentTransferEncoding) -> u8 {
+    match domain {
+        ContentTransferEncoding::EightBit => 1,
+        ContentTransferEncoding::Binary => 2,
+        _ => 0,
+    }
+}
+
+/// The delivery gate's transfer-domain check (RFC 2045 section 6.4): an
+/// entity's bytes must fit the domain every enclosing multipart declares,
+/// and a multipart with no Content-Transfer-Encoding declares 7bit. Run
+/// bottom-up when a part becomes a [`Message`](crate::Message) body, the
+/// first point the final tree is known.
+///
+/// A multipart whose Content-Transfer-Encoding is absent and whose parts
+/// need 8bit or binary is given the declaration it needs: the label is
+/// simply true, and a sender who attached an 8bit part expects the message
+/// to go, not a demand to restate what the parts already say. An explicit
+/// narrower declaration is the caller's statement and is refused, naming
+/// the remedy. Below a `multipart/signed` or `multipart/encrypted` nothing
+/// is added: a signature covers the signed part's MIME headers, so the gate
+/// must not rewrite them, and the caller declares the encoding before
+/// signing. The signed multipart's own header block is outside the
+/// signature and may still be given its declaration.
+///
+/// A `SinglePart` is judged by its declared encoding, not its bytes: those
+/// are opaque caller-encoded payload. A standalone [`MultiPart`]'s formatted
+/// bytes are assembly output, and may gain this header when the multipart
+/// becomes a message body; bytes a caller commits to (a detached hash, a
+/// signature) need the encoding declared first.
+pub(super) fn settle_transfer_domains(
+    part: &mut Part,
+) -> Result<ContentTransferEncoding, crate::error::Error> {
+    settle_domain(part, false)
+}
+
+fn settle_domain(
+    part: &mut Part,
+    protected: bool,
+) -> Result<ContentTransferEncoding, crate::error::Error> {
+    let multi = match part {
+        Part::Single(single) => {
+            let declared = single
+                .headers
+                .get_present::<ContentTransferEncoding>()?
+                .unwrap_or(ContentTransferEncoding::SevenBit);
+            return Ok(transfer_domain(declared));
+        }
+        Part::Multi(multi) => multi,
+    };
+    // The signature covers the children, not the signed multipart's own
+    // header block, so that multipart may still be given its declaration.
+    let children_protected = protected
+        || multi.headers.get::<ContentType>().is_some_and(|ct| {
+            let essence = ct.as_ref().essence_str().to_ascii_lowercase();
+            essence == "multipart/signed" || essence == "multipart/encrypted"
+        });
+    let mut needed = ContentTransferEncoding::SevenBit;
+    for child in &mut multi.parts {
+        let domain = settle_domain(child, children_protected)?;
+        if domain_rank(domain) > domain_rank(needed) {
+            needed = domain;
+        }
+    }
+    match multi.headers.get_present::<ContentTransferEncoding>()? {
+        Some(declared) if domain_rank(transfer_domain(declared)) < domain_rank(needed) => {
+            Err(crate::error::Error::InvalidInput(format!(
+                "a multipart declares Content-Transfer-Encoding {declared} but contains a part in the {needed} domain; declare {needed} on the multipart or re-encode the part"
+            )))
+        }
+        Some(declared) => Ok(transfer_domain(declared)),
+        None if needed == ContentTransferEncoding::SevenBit => Ok(needed),
+        None if protected => Err(crate::error::Error::InvalidInput(format!(
+            "a multipart inside a signed or encrypted multipart contains a part in the {needed} domain but declares no Content-Transfer-Encoding; declare {needed} before signing, since adding it afterwards would change the signed headers"
+        ))),
+        None => {
+            // A Content-Transfer-Encoding line cannot begin with `--`, so
+            // adding it cannot put a delimiter into the enclosing boundary.
+            multi.headers.set_known(needed);
+            Ok(needed)
+        }
+    }
 }
 
 /// Multipart builder
@@ -1609,6 +1738,41 @@ mod test {
         headers.set_known(ContentType::parse(&edited).unwrap());
         let mime: Mime = edited.parse().unwrap();
         assert_eq!(mime.get_param(mime::BOUNDARY).unwrap().as_str().len(), 40);
+    }
+
+    /// A structured multipart owns its delimiter: an RFC 2231 `boundary*`
+    /// a reader would prefer is dropped with the plain one, and a
+    /// quoted-pair, where the delegated parser and the splice disagree on
+    /// which parameters exist, is refused.
+    #[test]
+    fn a_multipart_advertises_only_the_delimiter_it_writes() {
+        let part = MultiPart::builder()
+            .header(
+                ContentType::parse("multipart/mixed; boundary=a; boundary*=utf-8''wrong; x=y")
+                    .unwrap(),
+            )
+            .unwrap()
+            .singlepart(SinglePart::plain("x".to_owned()));
+        let mime = part.headers().get::<ContentType>().unwrap();
+        assert!(
+            mime.as_ref()
+                .params()
+                .all(|(name, _)| !name.as_str().starts_with("boundary*"))
+        );
+        assert_eq!(part.boundary(), "a");
+        assert_eq!(
+            with_boundary("multipart/mixed; BOUNDARY*0*=x; boundary*1=y; z=1", "new"),
+            "multipart/mixed; boundary=\"new\"; z=1"
+        );
+
+        assert!(
+            MultiPart::builder()
+                .header(
+                    ContentType::parse("multipart/mixed; x=\"a\\\"; boundary*=utf-8''wrong")
+                        .unwrap()
+                )
+                .is_err()
+        );
     }
 
     #[test]

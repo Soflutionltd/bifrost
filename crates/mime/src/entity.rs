@@ -89,6 +89,63 @@ pub fn choose_encoding(input: EncodingInput<'_>, allow_8bit: bool) -> OutboundEn
     }
 }
 
+/// Which transfer encodings a media type permits: the one table both
+/// outbound composers (`bifrost-smtp`'s builders and the shared renderer)
+/// classify through, so they cannot disagree about what a recipient may be
+/// asked to decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MediaTypeEncodings {
+    /// Every encoding.
+    Any,
+    /// Only the identity encodings 7bit, 8bit and binary: `multipart/*`
+    /// (RFC 2046 section 5.1) and ordinary `message/*` such as
+    /// `message/rfc822` (section 5.2.1).
+    IdentityOnly,
+    /// Only 7bit.
+    SevenBitOnly,
+    /// 8bit, quoted-printable and base64.
+    GlobalReport,
+}
+
+impl MediaTypeEncodings {
+    /// Classify a media type. `ty` and `subtype` are compared ASCII
+    /// case-insensitively, and `subtype` must be the full subtype, any
+    /// `+suffix` included: `message/global+x` is not `message/global`.
+    pub fn for_media_type(ty: &str, subtype: &str) -> Self {
+        if ty.eq_ignore_ascii_case("multipart") {
+            return Self::IdentityOnly;
+        }
+        if !ty.eq_ignore_ascii_case("message") {
+            return Self::Any;
+        }
+        // RFC 2046 sections 5.2.2 and 5.2.3, RFC 3464 section 2 and
+        // RFC 8098 section 3.1 require 7bit for these traditional types.
+        // RFC 6532 section 3.7 and RFC 6533 sections 6.3 to 6.5 define
+        // exceptions for the named internationalized types.
+        match subtype.to_ascii_lowercase().as_str() {
+            "partial" | "external-body" | "delivery-status" | "disposition-notification" => {
+                Self::SevenBitOnly
+            }
+            "global" | "global-headers" => Self::Any,
+            "global-delivery-status" | "global-disposition-notification" => Self::GlobalReport,
+            _ => Self::IdentityOnly,
+        }
+    }
+
+    /// Whether the media type permits `encoding`.
+    pub fn allows(self, encoding: OutboundEncoding) -> bool {
+        use OutboundEncoding::{Base64, Binary, EightBit, QuotedPrintable, SevenBit};
+
+        match self {
+            Self::Any => true,
+            Self::IdentityOnly => matches!(encoding, SevenBit | EightBit | Binary),
+            Self::SevenBitOnly => encoding == SevenBit,
+            Self::GlobalReport => matches!(encoding, EightBit | QuotedPrintable | Base64),
+        }
+    }
+}
+
 /// The RFC 5322 / RFC 2045 line limit for 7bit and 8bit data: 998 octets,
 /// not counting the CRLF that ends the line.
 pub const MAX_LITERAL_LINE_OCTETS: usize = 998;

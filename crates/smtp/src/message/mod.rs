@@ -477,6 +477,7 @@ impl MessageBuilder {
                 }
                 self.headers.take_root_addresses(part.root_headers_mut())?;
                 mimebody::validate_for_message(part)?;
+                mimebody::settle_transfer_domains(part)?;
                 check_mime_version(&mut self.headers, true, true)?;
             }
             MessageBody::Raw { encoding, .. } => {
@@ -570,8 +571,8 @@ impl MessageBuilder {
     ///
     /// Chooses an encoding allowed by the Content-Type when none is requested.
     /// A literal request that cannot carry the body is re-encoded where the
-    /// media type permits it. A published encoding other than `7bit`, or a
-    /// `multipart/*` Content-Type, adds `MIME-Version: 1.0`.
+    /// media type permits it. The body is published with a
+    /// Content-Transfer-Encoding, so `MIME-Version: 1.0` is added.
     ///
     /// # Errors
     ///
@@ -835,8 +836,8 @@ fn check_root_entity_owner(headers: &Headers, body: &MessageBody) -> Result<(), 
 }
 
 /// The MIME-Version rule, shared by the build step and
-/// `Message::edit_headers`. A message that relies on MIME (a MIME body, a
-/// non-7bit transfer encoding, a multipart Content-Type) carries
+/// `Message::edit_headers`. A message that relies on MIME (a MIME body, or
+/// a raw body with a Content-Type or Content-Transfer-Encoding) carries
 /// `MIME-Version: 1.0`: `add_missing` supplies it at build, while an edit
 /// that removes it is refused. An explicit version other than 1.0 is refused
 /// rather than overwritten, and a present one is re-set from its parsed
@@ -926,11 +927,16 @@ fn check_raw_metadata(
         }
     }
 
-    check_mime_version(
-        headers,
-        encoding != ContentTransferEncoding::SevenBit || multipart,
-        add_missing_version,
-    )
+    // Any MIME field in the resulting headers means the message relies on
+    // MIME: a reader without MIME-Version may ignore a Content-Type, and a
+    // user who sent HTML expects it rendered as HTML, not shown as markup.
+    // Only a type-less 7bit body whose edit removed both fields is plain
+    // RFC 5322 again and may drop it.
+    let relies_on_mime = encoding != ContentTransferEncoding::SevenBit
+        || multipart
+        || content_type.is_some()
+        || declared.is_some();
+    check_mime_version(headers, relies_on_mime, add_missing_version)
 }
 
 /// Every parameter of a raw body's Content-Type, in order: names
@@ -1309,6 +1315,7 @@ mod test {
                 "Subject: =?UTF-8?B?0Y/So9CwINC10Lsg0LHQtdC705nQvSE=?=\r\n",
                 "Content-Type: text/plain; charset=utf-8\r\n",
                 "Content-Transfer-Encoding: 7bit\r\n",
+                "MIME-Version: 1.0\r\n",
                 "\r\n",
                 "Happy new year!"
             )
@@ -1351,6 +1358,7 @@ mod test {
                 "Subject: =?UTF-8?B?0Y/So9CwINC10Lsg0LHQtdC705nQvSE=?=\r\n",
                 "Content-Type: text/plain; charset=utf-8\r\n",
                 "Content-Transfer-Encoding: 7bit\r\n",
+                "MIME-Version: 1.0\r\n",
                 "\r\n",
                 "Happy new year!"
             )
@@ -1600,8 +1608,54 @@ mod test {
     }
 
     #[test]
-    fn body_mime_policy_declares_version_for_non_seven_bit() {
+    fn body_mime_policy_declares_version_for_every_mime_body() {
         use header::ContentTransferEncoding::{self, *};
+
+        // A 7bit text/html body relies on MIME as much as any other: a
+        // reader without MIME-Version may show the markup as text.
+        let html = Message::builder()
+            .from("sender@example.com".parse().unwrap())
+            .to("recipient@example.com".parse().unwrap())
+            .header(header::ContentType::TEXT_HTML)
+            .header(SevenBit)
+            .body(b"<p>hi</p>".to_vec())
+            .unwrap();
+        assert_eq!(
+            html.headers().get::<header::MimeVersion>(),
+            Some(header::MIME_VERSION_1_0)
+        );
+        let mut html = html;
+        assert!(
+            html.edit_headers(|h| {
+                h.remove::<header::MimeVersion>();
+                Ok(())
+            })
+            .is_err()
+        );
+
+        // Only a type-less 7bit body whose edit drops every MIME field is
+        // plain RFC 5322 again, and may drop the version with them.
+        let mut plain = Message::builder()
+            .from("sender@example.com".parse().unwrap())
+            .to("recipient@example.com".parse().unwrap())
+            .body(b"hello".to_vec())
+            .unwrap();
+        assert!(
+            plain
+                .edit_headers(|h| {
+                    h.remove::<header::MimeVersion>();
+                    Ok(())
+                })
+                .is_err()
+        );
+        plain
+            .edit_headers(|h| {
+                h.remove::<header::MimeVersion>();
+                h.remove::<ContentTransferEncoding>();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(plain.headers().get::<header::MimeVersion>(), None);
 
         for (requested, payload, actual) in [
             (None, vec![0xff], Base64),
@@ -1626,10 +1680,9 @@ mod test {
                 Some(actual)
             );
             let wire = message.formatted();
-            assert_eq!(
+            assert!(
                 wire.windows(b"MIME-Version: 1.0\r\n".len())
                     .any(|line| line == b"MIME-Version: 1.0\r\n"),
-                actual != SevenBit,
                 "{actual}"
             );
         }
@@ -1853,6 +1906,99 @@ mod test {
         addressed()
             .multipart(digest().singlepart(seven_bit))
             .unwrap();
+    }
+
+    /// A part's transfer domain must fit every enclosing multipart's. An
+    /// absent multipart declaration is supplied at any depth, an explicit
+    /// narrower one is refused, and nothing below a signed multipart is
+    /// rewritten.
+    #[test]
+    fn nested_parts_fit_their_enclosing_transfer_domain() {
+        use super::{MessageBody, mimebody::Part};
+        use header::ContentTransferEncoding::{self, *};
+
+        let part = |encoding: ContentTransferEncoding, bytes: &[u8]| {
+            SinglePart::builder()
+                .header(header::ContentType::parse("application/octet-stream").unwrap())
+                .unwrap()
+                .header(encoding)
+                .unwrap()
+                .body(bytes.to_vec())
+                .unwrap()
+        };
+        let eight = || part(EightBit, b"caf\xc3\xa9\r\n");
+        let binary = || part(Binary, b"a\0b");
+        let cte = |part: &Part| match part {
+            Part::Multi(multi) => multi.headers().get::<ContentTransferEncoding>(),
+            Part::Single(single) => single.headers().get::<ContentTransferEncoding>(),
+        };
+        let root = |message: &Message| match &message.body {
+            MessageBody::Mime(part) => part.clone(),
+            MessageBody::Raw { .. } => unreachable!(),
+        };
+
+        // Outer, inner and leaf each declare 8bit on the wire.
+        let message = addressed()
+            .multipart(MultiPart::mixed().multipart(MultiPart::mixed().singlepart(eight())))
+            .unwrap();
+        assert_eq!(cte(&root(&message)), Some(EightBit));
+        let wire = message.formatted();
+        let declared = b"Content-Transfer-Encoding: 8bit\r\n";
+        assert_eq!(
+            wire.windows(declared.len())
+                .filter(|line| *line == declared)
+                .count(),
+            3
+        );
+
+        // The widest child decides.
+        let message = addressed()
+            .multipart(MultiPart::mixed().singlepart(eight()).singlepart(binary()))
+            .unwrap();
+        assert_eq!(cte(&root(&message)), Some(Binary));
+
+        // A 7bit-domain tree gains nothing.
+        let message = addressed()
+            .multipart(MultiPart::mixed().singlepart(part(Base64, b"\xff")))
+            .unwrap();
+        assert_eq!(cte(&root(&message)), None);
+
+        // An explicit narrower declaration is the caller's and is refused.
+        let declared = MultiPart::mixed()
+            .header(SevenBit)
+            .unwrap()
+            .singlepart(eight());
+        assert!(addressed().multipart(declared).is_err());
+        let wide_enough = MultiPart::mixed()
+            .header(Binary)
+            .unwrap()
+            .singlepart(eight());
+        assert_eq!(
+            cte(&root(&addressed().multipart(wide_enough).unwrap())),
+            Some(Binary)
+        );
+
+        // Below a signed multipart nothing is added; the signed multipart's
+        // own header block is outside the signature.
+        let signed = || MultiPart::signed("application/pgp-signature".into(), "sha256".into());
+        let inner = MultiPart::mixed().singlepart(eight());
+        assert!(
+            addressed()
+                .multipart(
+                    signed()
+                        .multipart(inner)
+                        .singlepart(SinglePart::plain("sig".to_owned()))
+                )
+                .is_err()
+        );
+        let message = addressed()
+            .multipart(
+                signed()
+                    .singlepart(eight())
+                    .singlepart(SinglePart::plain("sig".to_owned())),
+            )
+            .unwrap();
+        assert_eq!(cte(&root(&message)), Some(EightBit));
     }
 
     /// A raw body's bytes are already encoded, so a header edit may not make

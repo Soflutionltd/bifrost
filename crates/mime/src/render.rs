@@ -31,9 +31,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
 use crate::entity::{
-    EncodingInput, EntityBody, MimeEntity, OutboundEncoding, canonicalize_text_crlf,
-    choose_encoding, contains_delimiter, encode_payload, mint_boundary, terminate_root,
-    write_entity,
+    EncodingInput, EntityBody, MediaTypeEncodings, MimeEntity, OutboundEncoding,
+    canonicalize_text_crlf, choose_encoding, contains_delimiter, encode_payload, encoding_fits,
+    mint_boundary, terminate_root, write_entity,
 };
 #[cfg(test)]
 use crate::writer::{ENCODED_WORD_MAX, encode_header_value, encode_phrase};
@@ -421,17 +421,35 @@ fn text_entity(mime: &str, body: &str) -> RenderEntity {
     }
 }
 
-/// Attachments are opaque payload: always base64, never canonicalized.
+/// Attachments are opaque payload, never canonicalized, and encoded as
+/// their media type permits (RFC 2045 section 6.4, RFC 2046 sections 5.1
+/// and 5.2):
+///
+/// - A type that permits base64 (everything but the composite and 7bit-only
+///   types below) is base64, as it always was.
+/// - `multipart/*` and ordinary `message/*` (a forwarded `.eml` is
+///   `message/rfc822`) permit only identity encodings; a 7bit-only type such
+///   as `message/delivery-status` permits only 7bit. Their original bytes
+///   are emitted as 7bit when they are already legal 7bit on the wire.
+///   8bit is never chosen: a draft rendered here may later be submitted
+///   through a relay without 8BITMIME, so the renderer stays 7bit-clean.
+/// - Otherwise, and whenever the declared media type is not a plain
+///   `type/subtype` this renderer can classify, the part is sent as
+///   `application/octet-stream`, base64, filename kept. A user forwarding a
+///   saved message expects the recipient to get the same file; refusing
+///   the send, or labeling bytes as an encoding they are not, would not
+///   deliver it.
 fn attachment_entity(attachment: &AttachmentInline) -> Result<RenderEntity, AccountError> {
     let disposition = if attachment.inline {
         "inline"
     } else {
         "attachment"
     };
+    let (media_type, encoding) = attachment_encoding(&attachment.mime, &attachment.data);
     let content_type = write_header(
         "Content-Type",
         HeaderValue::Parameterized {
-            value: &attachment.mime,
+            value: media_type,
             parameters: &[("name", &attachment.filename)],
         },
     )?;
@@ -456,10 +474,46 @@ fn attachment_entity(attachment: &AttachmentInline) -> Result<RenderEntity, Acco
     };
     Ok(RenderEntity {
         header_fields: format!(
-            "{content_type}\r\n{disposition}\r\n{content_id}Content-Transfer-Encoding: base64\r\n"
+            "{content_type}\r\n{disposition}\r\n{content_id}Content-Transfer-Encoding: {}\r\n",
+            encoding.as_str()
         ),
-        body: RenderBody::Leaf(encode_payload(&attachment.data, OutboundEncoding::Base64)),
+        body: RenderBody::Leaf(encode_payload(&attachment.data, encoding)),
     })
+}
+
+/// The media type to declare for an attachment and the encoding of its
+/// bytes (see [`attachment_entity`]). Classification needs the essence a
+/// recipient reads, so anything other than `token/token`, optionally
+/// followed by `;` parameters, is not trusted to classify: a comment such
+/// as `message/rfc822 (forwarded)` would read as `message/rfc822` to a MIME
+/// reader while failing a token check here.
+fn attachment_encoding<'a>(declared: &'a str, data: &[u8]) -> (&'a str, OutboundEncoding) {
+    const OCTET_STREAM: &str = "application/octet-stream";
+    let essence = declared.split(';').next().unwrap_or_default().trim();
+    let Some((ty, subtype)) = essence
+        .split_once('/')
+        .filter(|(ty, subtype)| is_media_token(ty) && is_media_token(subtype))
+    else {
+        return (OCTET_STREAM, OutboundEncoding::Base64);
+    };
+    let encodings = MediaTypeEncodings::for_media_type(ty, subtype);
+    if encodings.allows(OutboundEncoding::Base64) {
+        (declared, OutboundEncoding::Base64)
+    } else if encodings.allows(OutboundEncoding::SevenBit)
+        && encoding_fits(EncodingInput::Bytes(data), OutboundEncoding::SevenBit)
+    {
+        (declared, OutboundEncoding::SevenBit)
+    } else {
+        (OCTET_STREAM, OutboundEncoding::Base64)
+    }
+}
+
+/// An RFC 2045 token.
+fn is_media_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b > b' ' && b < 0x7f && !b"()<>@,;:\\\"/[]?=".contains(&b))
 }
 
 fn push_address_header(
@@ -800,6 +854,78 @@ mod tests {
         // The Content-ID is wrapped in angle brackets so the cid: URI in
         // the HTML body resolves to this part.
         assert!(raw.contains("Content-ID: <logo@x>"));
+    }
+
+    /// Each attachment is encoded as its media type permits. A forwarded
+    /// message that is legal 7bit keeps `message/rfc822` and its exact
+    /// bytes; one that is not (non-ASCII, a bare LF, a NUL), or a type that
+    /// cannot be classified, travels as `application/octet-stream` base64
+    /// with its filename, never as base64 `message/rfc822`.
+    #[test]
+    fn attachments_are_encoded_as_their_media_type_permits() {
+        let eml = b"Subject: hi\r\n\r\nbody\r\n";
+        for (mime, data, expected_type, expected_cte) in [
+            ("image/png", &b"\x89PNG"[..], "image/png", "base64"),
+            ("message/rfc822", &eml[..], "message/rfc822", "7bit"),
+            ("Message/RFC822", &eml[..], "Message/RFC822", "7bit"),
+            (
+                "message/rfc822",
+                &b"Subject: h\xc3\xa9\r\n\r\nx\r\n"[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            (
+                "message/rfc822",
+                &b"Subject: hi\n\nbody\n"[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            (
+                "message/delivery-status",
+                &b"a\0b\r\n"[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            (
+                "message/rfc822 (forwarded)",
+                &eml[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            ("message/global", &eml[..], "message/global", "base64"),
+        ] {
+            let request = send_request(|r| {
+                r.to = vec![addr(None, "a@example.com")];
+                r.body_text = Some("hi".to_owned());
+                r.attachments_inline = vec![AttachmentInline {
+                    filename: "fwd.eml".to_owned(),
+                    mime: mime.to_owned(),
+                    data: Bytes::copy_from_slice(data),
+                    inline: false,
+                    content_id: None,
+                }];
+            });
+            let rendered =
+                send_request_to_rfc5322(&request, &addr(None, "me@sender.test")).expect("renders");
+            let raw = String::from_utf8_lossy(&rendered.raw).into_owned();
+            let part = format!(
+                "Content-Type: {expected_type}; name=\"fwd.eml\"\r\nContent-Disposition: attachment; filename=\"fwd.eml\"\r\nContent-Transfer-Encoding: {expected_cte}\r\n\r\n"
+            );
+            let start = raw
+                .find(&part)
+                .unwrap_or_else(|| panic!("{mime}: no part {part:?} in {raw}"));
+            let payload = &rendered.raw[start + part.len()..];
+            let decoded = if expected_cte == "7bit" {
+                payload[..data.len()].to_vec()
+            } else {
+                let end = raw[start + part.len()..].find("\r\n--").expect("delimiter");
+                let text: String = raw[start + part.len()..start + part.len() + end]
+                    .split("\r\n")
+                    .collect();
+                STANDARD.decode(text).expect("base64")
+            };
+            assert_eq!(decoded, data, "{mime}: bytes survive");
+        }
     }
 
     #[test]

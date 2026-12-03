@@ -1,8 +1,8 @@
 use std::ops::Deref;
 
 use bifrost_mime::entity::{
-    EncodingInput, OutboundEncoding, canonicalize_text_crlf, choose_encoding, encode_payload,
-    encoding_fits,
+    EncodingInput, MediaTypeEncodings, OutboundEncoding, canonicalize_text_crlf, choose_encoding,
+    encode_payload, encoding_fits,
 };
 
 use crate::{
@@ -244,36 +244,30 @@ impl LiteralFallback {
         let Some(content_type) = content_type else {
             return Self::Reencode;
         };
-        let mime = content_type.as_ref();
-        if mime.type_() == mime::MULTIPART {
-            return Self::Refuse;
+        // The full subtype from the essence: `subtype()` drops a `+suffix`,
+        // and `message/global+x` is not `message/global`.
+        let essence = content_type.as_ref().essence_str();
+        let (ty, subtype) = essence.split_once('/').unwrap_or((essence, ""));
+        match MediaTypeEncodings::for_media_type(ty, subtype) {
+            MediaTypeEncodings::IdentityOnly => Self::Refuse,
+            MediaTypeEncodings::SevenBitOnly => Self::SevenBitOnly,
+            MediaTypeEncodings::GlobalReport => Self::GlobalReport,
+            _ => Self::Reencode,
         }
-        if mime.type_() != mime::MESSAGE {
-            return Self::Reencode;
-        }
-        // RFC 2046 sections 5.2.2 and 5.2.3, RFC 3464 section 2 and
-        // RFC 8098 section 3.1 require 7bit for these traditional types.
-        // RFC 6532 section 3.7 and RFC 6533 sections 6.3 to 6.5 define
-        // exceptions for the named internationalized types.
-        match mime.subtype().as_str() {
-            "partial" | "external-body" | "delivery-status" | "disposition-notification" => {
-                Self::SevenBitOnly
-            }
-            "global" | "global-headers" => Self::Reencode,
-            "global-delivery-status" | "global-disposition-notification" => Self::GlobalReport,
-            _ => Self::Refuse,
+    }
+
+    /// The shared media-type table's answer for this policy.
+    fn encodings(self) -> MediaTypeEncodings {
+        match self {
+            Self::Reencode => MediaTypeEncodings::Any,
+            Self::Refuse => MediaTypeEncodings::IdentityOnly,
+            Self::SevenBitOnly => MediaTypeEncodings::SevenBitOnly,
+            Self::GlobalReport => MediaTypeEncodings::GlobalReport,
         }
     }
 
     pub(super) fn allows(self, encoding: ContentTransferEncoding) -> bool {
-        use ContentTransferEncoding::{Base64, Binary, EightBit, QuotedPrintable, SevenBit};
-
-        match self {
-            Self::Reencode => true,
-            Self::Refuse => matches!(encoding, SevenBit | EightBit | Binary),
-            Self::SevenBitOnly => encoding == SevenBit,
-            Self::GlobalReport => matches!(encoding, EightBit | QuotedPrintable | Base64),
-        }
+        self.encodings().allows(outbound(encoding))
     }
 
     fn automatic_body(self, mut buf: MaybeString) -> Option<Body> {
@@ -602,6 +596,9 @@ mod test {
             ("multipart/mixed; boundary=x", LiteralFallback::Refuse),
             ("message/global", LiteralFallback::Reencode),
             ("message/global-headers", LiteralFallback::Reencode),
+            // The full subtype decides: a suffix makes it another type.
+            ("message/global+x", LiteralFallback::Refuse),
+            ("MESSAGE/RFC822", LiteralFallback::Refuse),
             ("text/plain", LiteralFallback::Reencode),
             ("application/octet-stream", LiteralFallback::Reencode),
         ] {

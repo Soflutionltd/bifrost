@@ -134,7 +134,17 @@ canonicalized to CRLF line endings and a nonempty text ends in CRLF, both
 before encoding, then take the shared chooser (7bit, quoted-printable or
 base64; never 8bit, since no composition path has negotiated 8BITMIME), so
 the decoded text does not depend on the chosen encoding. Attachments are
-opaque: always base64, never canonicalized. Root termination (shared `terminate_root`): one CRLF is
+opaque, never canonicalized, and encoded as their media type permits
+(`entity::MediaTypeEncodings`, the table `bifrost-smtp`'s builders use): a
+type that permits base64 is base64; `multipart/*`, ordinary `message/*`
+(a forwarded `.eml` is `message/rfc822`) and the 7bit-only `message/*`
+types are emitted as their original bytes in 7bit when those are already
+legal 7bit, and never 8bit, since a draft may later go out through a relay
+without 8BITMIME. Otherwise, and whenever the declared type is not a plain
+`token/token` the renderer can classify (a comment, say), the part goes as
+`application/octet-stream`, base64, filename kept: a user forwarding a
+saved message expects the recipient to get the same file, which neither a
+refused send nor base64 `message/rfc822` delivers. Root termination (shared `terminate_root`): one CRLF is
 appended only when the serialized entity does not already end in one (after
 a multipart close delimiter or a base64 payload), where it is wire framing
 and never decoded content. The send path strips `Bcc:` from the wire body

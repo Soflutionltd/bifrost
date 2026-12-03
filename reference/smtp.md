@@ -1005,10 +1005,15 @@ returns `Result` and refuses a year outside `1900..=9999`.
 
 A multipart `Content-Type` gets its `boundary` when it enters a multipart
 builder. Later boundary edits (`try_boundary`, the collision re-roll) edit
-the caller's spelling: every existing `boundary` parameter is removed and the
-new one is spliced after the first `;` with a fresh single space, so no other
+the caller's spelling: every existing `boundary` parameter, and every RFC
+2231 `boundary*` form a reader would prefer to it, is removed and the new one
+is spliced after the first `;` with a fresh single space, so no other
 parameter, no subtype and no whitespace run changes, and a value that encoded
-keeps encoding.
+keeps encoding. A multipart Content-Type holding a quoted-pair is refused, as
+on the raw-body path: the delegated parser ends a quoted string at an escaped
+quote while the splice does not, so the two could disagree on which
+parameters exist. After the splice the parsed result must name exactly the
+chosen delimiter, once, and no `boundary*`.
 
 `MultiPart` kinds: `Mixed`, `Alternative`, `Related`, `Signed`, `Encrypted`, `Report { report_type }`. `Mixed` is the default for `MultiPart::builder().build()`.
 
@@ -1049,11 +1054,24 @@ child `message/rfc822`, but a child body is encoded before it has a parent,
 so a byte body with non-ASCII chose base64 for the untyped default, and only
 the gate sees the final tree (the subtype can be set after the child is
 attached). The error names the child and the remedy (its real Content-Type).
-Whether an accepted 8bit or binary child fits the transfer encoding its
-enclosing multiparts declare is not checked here, for a digest or any
-other multipart. Standalone
-`MultiPart::formatted()` emits whatever was assembled and never panics. A
-`SinglePart` body is opaque caller-encoded bytes and is not inspected, which
+The gate then checks transfer domains bottom-up (RFC 2045 section 6.4): a
+part's declared encoding puts it in the 7bit (7bit, quoted-printable,
+base64), 8bit or binary domain, and every enclosing multipart must declare
+at least the widest domain inside it; an absent declaration means 7bit. A
+multipart with no Content-Transfer-Encoding whose parts need 8bit or binary
+is given that declaration: the label is true, and a sender who attached an
+8bit part expects the message to go. An explicit narrower declaration is
+refused with the remedy. Below a `multipart/signed` or `multipart/encrypted`
+nothing is added, because the signature covers the signed part's MIME
+headers; such a part is refused instead, and the caller declares the
+encoding before signing. The signed multipart's own header block is outside
+the signature and is given its declaration like any other. Standalone
+`MultiPart::formatted()` emits whatever was assembled and never panics; it
+is assembly output, and may gain that header when the multipart becomes a
+message body, so bytes a caller commits to (a detached hash or signature)
+need the encoding declared first. A
+`SinglePart` body is opaque caller-encoded bytes and is not inspected (the
+domain check reads its declared encoding), which
 keeps pre-assembled S/MIME or report blobs sendable. For a MIME body the part
 owns the root Content-Type and Content-Transfer-Encoding (it writes them in
 the same header block as the message headers), so a message-level copy is
@@ -1101,8 +1119,9 @@ encoding its bytes were published under, since the bytes are opaque and
 cannot be re-read. An edit must leave a Content-Transfer-Encoding that means
 that encoding (respelling is fine; absence counts as 7bit), a Content-Type
 that parses and permits it, exactly one valid boundary on a `multipart/*`
-type, and `MIME-Version: 1.0` where the message relies on MIME (a non-7bit
-encoding, a multipart type, or a MIME body). The Content-Type of a raw body
+type, and `MIME-Version: 1.0` where the message relies on MIME (any
+Content-Type or Content-Transfer-Encoding left in the headers, or a MIME
+body). The Content-Type of a raw body
 is frozen whole after build: media type and every parameter, compared in
 order (type, names and `charset` values case-insensitively; a duplicate or
 an RFC 2231 continuation is resolved by position, so a reorder is refused
@@ -1156,7 +1175,10 @@ can mangle or bounce an over-long line, and an enterprise user expects the
 message delivered intact.
 
 Both body builders enforce the declared media type's allowed encodings
-before returning an entity. A disallowed explicit or pre-encoded CTE, or a
+before returning an entity. The table below is
+`bifrost_mime::entity::MediaTypeEncodings`, shared with the renderer's
+attachment path, classified on the full subtype (a `+suffix` makes another
+type). A disallowed explicit or pre-encoded CTE, or a
 payload that cannot fit an allowed automatic encoding, returns
 `InvalidInput`. An enterprise send queue needs that failure before sending
 MIME a recipient cannot decode.
@@ -1179,12 +1201,14 @@ MIME a recipient cannot decode.
 - Other media types use the ordinary chooser. `Body::new_with_encoding`
   checks payload fit without a media type and returns the buffer on failure.
 
-`MessageBuilder::body` writes `MIME-Version: 1.0` when the published CTE
-is non-7bit, including after a literal fallback or when supplied as an
-already encoded body, and when the Content-Type is `multipart/*`. This lets
-recipients recognize the declared transfer encoding and framing (RFC 2045
-section 4). Otherwise the 7bit body path preserves the caller's
-MIME-Version header or its absence. `singlepart` and `multipart` always
+`MessageBuilder::body` writes `MIME-Version: 1.0` whenever the headers
+carry a Content-Type or Content-Transfer-Encoding, and the body path always
+publishes the latter, so every built raw body declares it. Without it a
+reader may ignore the Content-Type (RFC 2045 section 4); the user
+expectation that settled it is that HTML a user sent is rendered as HTML,
+not shown as markup, whatever its transfer encoding. Only a type-less 7bit
+body whose `edit_headers` removes both MIME fields is plain RFC 5322 again
+and may drop MIME-Version in the same edit. `singlepart` and `multipart` always
 declare MIME-Version 1.0, which the message owns: one on the root part is
 refused, as is an explicit version other than 1.0 on any message (it is
 never silently overwritten). `MimeVersion` parses exactly
