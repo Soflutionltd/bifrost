@@ -72,7 +72,6 @@ pub(super) async fn run_orphan_teardown_retrier(ctx: SlotContext, interval: Dura
                 break;
             };
             let teardown = ctx.subscriptions.teardown(&ctx.account_id, &ctx.throttles);
-            let _topology = super::TopologyBump(&ctx.push_topology_tx);
             let result = tokio::select! {
                 biased;
                 () = ctx.shutdown.cancelled() => return,
@@ -88,7 +87,25 @@ pub(super) async fn run_orphan_teardown_retrier(ctx: SlotContext, interval: Dura
                 return;
             }
             match result {
-                Ok(result) => teardown.settle_registered(&record, &result),
+                Ok(result) => {
+                    teardown.settle_registered(&record, &result);
+                    // Wake parked push lanes only on a confirmed delete, and
+                    // only after the registry has settled it. A refused or
+                    // timed-out delete changed nothing this pass can vouch
+                    // for, and bumping on it reopened a lane parked on, say,
+                    // a revoked permission every interval, re-sending the
+                    // refused request and re-broadcasting `PushDegraded`.
+                    // A user who lost push to a refusal expects it to stay
+                    // reported until something changes, not to be nagged on
+                    // a timer. A delete the provider completed but answered
+                    // late wakes them on the pass that sees it confirmed,
+                    // where the provider answers a gone subscription's
+                    // delete as success (Graph's 404 and 410 do).
+                    if result.is_ok() {
+                        ctx.push_topology_tx
+                            .send_modify(super::PushTopologyGeneration::changed);
+                    }
+                }
                 Err(_elapsed) => {
                     tracing::debug!(
                         target: "bifrost.sync.push",

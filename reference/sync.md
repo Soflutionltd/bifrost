@@ -2824,9 +2824,20 @@ with its work set; Registration lanes keep renewing. So a pause itself owes
 no reconcile: an enterprise user who pauses an account expects no new
 connections in the background, and expects resume to pick up without a
 resync. A session lost during the pause still owes the full reconcile its
-replacement pays at establishment, after resume. Every engine subscribe/unsubscribe call outside reattach bumps topology,
-including cancellation and orphan retries. Maintenance sessions receive a gate
-that rechecks account holds before each request.
+replacement pays at establishment, after resume.
+
+Every consumer-driven engine subscribe or unsubscribe call outside reattach
+bumps topology when it ends, whatever the provider answered, including on
+cancellation, and so do the detach and detach-race delete tasks. The orphan
+teardown timer is the exception: it bumps only after a delete the provider
+confirmed and the registry settled. A refused or timed-out timer delete
+changes nothing a parked lane could benefit from, and bumping on it reopened a
+lane parked on a terminal refusal (a revoked permission, say) once per timer
+interval while an orphan stood, re-sending the refused request and
+re-broadcasting `PushDegraded`. An enterprise user who has been told push
+failed expects that to stay reported until something changes, not to be
+re-notified on a timer. Maintenance sessions receive a gate that rechecks
+account holds before each request.
 
 `push_health(account)` returns a retained watch of each lane's Starting, Up,
 Down (failure count and latest error), Parked or Draining state. Only Down and
@@ -6145,6 +6156,28 @@ resolutions or charging a repair attempt. Charging would spend the
 obligations' budget on a wiring fault and leave them beyond automatic repair
 once the wiring is fixed. A pass spanning several scopes runs one writer turn
 per scope, so scopes handled before the refused one keep what they applied.
+
+Every other door that counts a gate's numbered receivers for a token holds the
+same line, because `PagePublisher::new` and `drive_changes_stream` take the
+gate and the control separately and the gate binds lazily at its first
+subscription. Publishing a token minted on ledger A through a gate bound to B
+would report it delivered on B's receivers, so departure sweeps B while A's
+entry waits for an acknowledgement nobody can send, and `checkpoint_now` on A
+never returns. The page and marker doors (`PagePublisher::publish_page`, the
+inventory walks, fusion) and a live drive with a control check the binding
+before they register, since a registration can supersede an entry already
+outstanding on A and retiring the new token afterwards does not restore it;
+the guarded send rechecks under the delivery lock for a gate bound in between.
+A refused page is not sent and its claim is handed back (the public
+`publish_page` answers `Err(claim)`); the partition runner and fusion record
+that debt, send no invalidation warning through the foreign gate, and fail the
+walk with `Error::DeliveryLedgerMismatch`. A live drive returns the same error,
+installs no cursor and sends no `Terminated`. `ChangeDelivery::publish_backfill`
+sends nothing and answers `false` when the gate is bound elsewhere or the token
+was not minted by the ledger passed with it; its caller retires the token on
+the ledger that minted it. The pre-check cannot stop a gate that is still
+unbound at the check: a registration on A may supersede an entry A already
+has outstanding through another gate before the send is refused.
 
 ### Close and publication outcomes
 

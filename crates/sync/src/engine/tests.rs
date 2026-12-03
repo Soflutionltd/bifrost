@@ -3816,6 +3816,87 @@ async fn the_detach_race_cleanup_bumps_the_push_topology_after_its_delete() {
     );
 }
 
+/// The orphan teardown timer bumps the push topology only for a delete the
+/// provider confirmed. A refused retry changed nothing, and bumping on it
+/// re-woke every push lane parked on a terminal refusal once per interval
+/// while the orphan stood.
+///
+/// Ablation: restoring the bump around every attempt moves the version on the
+/// refused retry.
+#[tokio::test(start_paused = true)]
+async fn the_orphan_timer_bumps_the_push_topology_only_after_a_confirmed_delete() {
+    use crate::test_common::{PushLog, StubAccount, StubFactory};
+    use bifrost_types::{AccountId, CursorScope, FolderId, PushCapability};
+    use std::sync::atomic::AtomicUsize;
+
+    async fn settle(mut done: impl FnMut() -> bool) {
+        for _ in 0..10_000 {
+            if done() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("condition never held");
+    }
+
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+    let scopes = vec![CursorScope::Folder(FolderId("inbox".into()))];
+    let log = Arc::new(PushLog::default());
+    let mut caps = crate::test_common::caps();
+    caps.push = PushCapability::Webhook;
+    let account = Arc::new(StubAccount {
+        caps,
+        push_label: "acct".to_owned(),
+        push_log: Arc::clone(&log),
+        push_lane_specs: StubAccount::registration_lanes(),
+        // The consumer's teardown and the first timer retry are refused.
+        push_unsubscribe_failures: AtomicUsize::new(2),
+        ..StubAccount::new(scopes.clone())
+    });
+    let id = AccountId("orphan-timer-topology".into());
+    let engine = super::SyncEngine::builder()
+        .config(crate::EngineConfig {
+            push: crate::PushConfig {
+                orphan_teardown_retry_interval: Some(INTERVAL),
+            },
+            ..crate::EngineConfig::default()
+        })
+        .build()
+        .expect("engine");
+    engine
+        .attach(id.clone(), Arc::new(StubFactory::queue(vec![account])))
+        .await
+        .expect("attach");
+    let slot = Arc::clone(engine.accounts.get(&id).expect("attached slot").value());
+    let topology = slot.push_topology_tx.subscribe();
+    engine
+        .subscribe_push(&id, &scopes)
+        .await
+        .expect("consumer subscribes");
+    engine
+        .unsubscribe_push(&id)
+        .await
+        .expect_err("the provider refuses the consumer's teardown");
+    let before = *topology.borrow();
+
+    tokio::time::sleep(INTERVAL + std::time::Duration::from_secs(1)).await;
+    settle(|| log.unsubscribed().len() == 2).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *topology.borrow(),
+        before,
+        "a refused timer delete must not wake parked push lanes"
+    );
+
+    tokio::time::sleep(INTERVAL).await;
+    settle(|| log.unsubscribed().len() == 3).await;
+    settle(|| *topology.borrow() == before.plus_for_test(1)).await;
+
+    engine.detach(&id).await.expect("detach");
+}
+
 /// A refused acknowledgement must neither write its checkpoint nor release a
 /// sibling scope's provisional cursor from rollback.
 #[tokio::test]

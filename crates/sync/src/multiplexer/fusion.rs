@@ -24,6 +24,7 @@ use futures::stream::StreamExt;
 use crate::control::SyncControl;
 use crate::cursor::CursorRegistry;
 use crate::delivery::InventoryPublication as Forwarded;
+use crate::delivery::PagePublish;
 use crate::error::Error;
 use crate::inventory_walk::{InventoryWalk, PageVerdict};
 
@@ -431,6 +432,9 @@ impl InventoryFusion {
                             Ok(Forwarded::Refused(claim)) => {
                                 return self.refused(&scope, delivery, claim).await;
                             }
+                            Ok(Forwarded::LedgerMismatch(claim)) => {
+                                return self.ledger_mismatch(claim).await;
+                            }
                             Err(error) => return Ok(FusionOutcome::Terminated(error)),
                         }
                     }
@@ -454,11 +458,16 @@ impl InventoryFusion {
                             fence,
                             &crate::cursor::coverage::LineageClaim::Announcing(announced.clone()),
                         ) {
-                            Ok(true) => {}
+                            PagePublish::Sent(true) => {}
                             // Retiring a publication does not authorize installing its
                             // cursor. A user must see this page before sync skips it.
-                            Ok(false) => return Ok(FusionOutcome::Undelivered),
-                            Err(claim) => return self.refused(&scope, delivery, claim).await,
+                            PagePublish::Sent(false) => return Ok(FusionOutcome::Undelivered),
+                            PagePublish::Refused(claim) => {
+                                return self.refused(&scope, delivery, claim).await;
+                            }
+                            PagePublish::LedgerMismatch(claim) => {
+                                return self.ledger_mismatch(claim).await;
+                            }
                         }
                     }
                     let outcome = self.finalize(scope.clone(), checkpoint, fence).await?;
@@ -551,6 +560,9 @@ impl InventoryFusion {
                             Ok(Forwarded::Refused(claim)) => {
                                 return self.refused(&scope, delivery, claim).await;
                             }
+                            Ok(Forwarded::LedgerMismatch(claim)) => {
+                                return self.ledger_mismatch(claim).await;
+                            }
                             Err(error) => return Ok(FusionOutcome::Terminated(error)),
                         }
                         walk.warn_coverage(delivery, &scope, &batch.coverage, verdict, false);
@@ -583,6 +595,9 @@ impl InventoryFusion {
                         Ok(Forwarded::Undelivered) => return Ok(FusionOutcome::Undelivered),
                         Ok(Forwarded::Refused(claim)) => {
                             return self.refused(&scope, delivery, claim).await;
+                        }
+                        Ok(Forwarded::LedgerMismatch(claim)) => {
+                            return self.ledger_mismatch(claim).await;
                         }
                         Err(error) => return Ok(FusionOutcome::Terminated(error)),
                     }
@@ -652,6 +667,22 @@ impl InventoryFusion {
         }
         Self::warn_invalidated(scope, delivery);
         Ok(FusionOutcome::Invalidated)
+    }
+
+    /// The publisher's control and the delivery gate count receivers against
+    /// different ledgers: a wiring fault, not an invalidation. The claim's
+    /// debt is recorded like a refusal's, but no invalidation warning goes
+    /// out, since the gate's receivers belong to the other ledger.
+    async fn ledger_mismatch(
+        &self,
+        claim: crate::cursor::CoverageClaim,
+    ) -> Result<FusionOutcome, Error> {
+        if let Err(error) =
+            crate::inventory_walk::record_refused_debt(Some(&self.publisher.writer), claim).await
+        {
+            tracing::warn!(%error, "could not record refused inventory debt");
+        }
+        Err(Error::DeliveryLedgerMismatch)
     }
 
     /// Forward a page's entries, publishing `checkpoint` with them.

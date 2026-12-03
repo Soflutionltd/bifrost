@@ -520,10 +520,12 @@ impl PushSupervisor {
                     // `UnitFailed` and ends `Incomplete`, and its healthy
                     // siblings keep renewing on the backoff below.
                     if action == LaneAction::Terminal {
-                        // A topology change (a subscribe, or the orphan
-                        // retrier's bump, which fires on its own timer even
-                        // when teardown fails) can repair some terminal
-                        // conditions, so it re-attempts the session. It cannot
+                        // A topology change (a consumer's subscribe or
+                        // unsubscribe, or an orphan the timer confirmed
+                        // deleted; a refused timer delete bumps nothing, so a
+                        // standing orphan cannot re-wake this lane on its
+                        // interval) can repair some terminal conditions, so
+                        // it re-attempts the session. It cannot
                         // repair a proxy refusing the user's credentials:
                         // proxy settings live in the `Net`, fixed at
                         // construction, so only a new generation can carry

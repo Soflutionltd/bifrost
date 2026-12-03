@@ -38,6 +38,7 @@ use futures::stream::StreamExt;
 use crate::cancel::{BoundaryRequest, BoundaryView};
 use crate::control::SyncControl;
 use crate::cursor::CursorRegistry;
+use crate::delivery::FencedSend;
 use crate::error::Error;
 
 use super::{ChangeDelivery, EventScope, MultiplexerEvent};
@@ -165,6 +166,16 @@ pub async fn drive_changes_stream(
         let fence = coverage.scope_fence(&scope);
         (coverage, fence)
     });
+    // A control whose ledger is not the one this gate numbers receivers
+    // against cannot publish here at all: every checkpoint it registered
+    // would be counted against receivers that can never acknowledge it. Only
+    // a standalone caller can pair them wrongly, so it gets the wiring error
+    // before the provider stream is opened.
+    if let Some((coverage, _)) = &gate
+        && !delivery.admits_ledger(coverage)
+    {
+        return Err(Error::DeliveryLedgerMismatch);
+    }
     let lineage = crate::cursor::coverage::LineageClaim::Announcing(announced.clone());
     let mut stream = account.changes_stream(cursor);
     loop {
@@ -356,6 +367,12 @@ pub async fn drive_changes_stream(
         // fence and lineage this drive captured; a refusal sends nothing and
         // installs no cursor. A drive without one (a standalone caller) has no
         // coverage ledger to answer to and publishes as before.
+        // Set when the gate turned out to be bound to another ledger. The
+        // closure then answers `None`, so the registry installs no cursor,
+        // and the drive returns the wiring error instead of the restart the
+        // refusal would otherwise ask for: no `Terminated` goes out through a
+        // gate whose receivers belong to another ledger.
+        let mismatch = std::cell::Cell::new(false);
         let mut publish = || {
             let Some((coverage, fence)) = &gate else {
                 if let Some(lead) = &lead {
@@ -363,14 +380,28 @@ pub async fn drive_changes_stream(
                 }
                 return Some((delivery.publish_acknowledgeable(me.clone()), None));
             };
+            // Recheck before the lead and the mint: a first subscriber may
+            // have bound the gate while this drive waited on the provider,
+            // and a registration can supersede an entry already outstanding.
+            if !delivery.admits_ledger(coverage) {
+                mismatch.set(true);
+                return None;
+            }
             if let Some(lead) = &lead {
-                delivery.publish_inventory_if_fence(
+                match delivery.publish_inventory_if_fence(
                     lead.clone(),
                     coverage,
                     &scope,
                     *fence,
                     &lineage,
-                )?;
+                ) {
+                    FencedSend::Sent(_) => {}
+                    FencedSend::Refused => return None,
+                    FencedSend::LedgerMismatch => {
+                        mismatch.set(true);
+                        return None;
+                    }
+                }
             }
             let expected = match (&control, &checkpoint) {
                 (Some(control), Some(checkpoint)) => {
@@ -388,11 +419,12 @@ pub async fn drive_changes_stream(
                 *fence,
                 &lineage,
             ) {
-                Some(reached) => Some((reached, expected)),
-                None => {
+                FencedSend::Sent(reached) => Some((reached, expected)),
+                refused @ (FencedSend::Refused | FencedSend::LedgerMismatch) => {
                     if let (Some(control), Some(expected)) = (&control, expected) {
                         control.retire_publication(expected);
                     }
+                    mismatch.set(refused == FencedSend::LedgerMismatch);
                     None
                 }
             }
@@ -422,6 +454,9 @@ pub async fn drive_changes_stream(
             return Ok(ChangesEvent::Done);
         };
         let Some((reached, expected)) = published else {
+            if mismatch.get() {
+                return Err(Error::DeliveryLedgerMismatch);
+            }
             // Refused by the fence or the lineage this drive started under.
             // A reset or deletion that moved the fence also retired this
             // drive's registry generation, which the fenced termination below

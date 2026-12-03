@@ -269,6 +269,35 @@ pub(crate) enum InventoryPublication {
     Published,
     Undelivered,
     Refused(crate::cursor::CoverageClaim),
+    /// Not sent: the gate numbers its receivers against another ledger than
+    /// the publisher's. The claim is handed back like a refusal's, but this is
+    /// a wiring fault the caller surfaces as `Error::DeliveryLedgerMismatch`,
+    /// with no invalidation warning sent through the foreign gate.
+    LedgerMismatch(crate::cursor::CoverageClaim),
+}
+
+/// What [`PagePublisher::publish_page_claimed`] did with a page.
+pub(crate) enum PagePublish {
+    /// Registered and sent; whether a numbered receiver took delivery.
+    Sent(bool),
+    /// Refused by the fence, the lineage or the checkpoint shape; nothing sent.
+    Refused(crate::cursor::CoverageClaim),
+    /// Refused because the gate is bound to another ledger; nothing sent. The
+    /// claim is the original one when the refusal came before registration,
+    /// and an empty claim of the same generation when a registered token had
+    /// to be retired (retirement already carries its debt on the ledger).
+    LedgerMismatch(crate::cursor::CoverageClaim),
+}
+
+/// What [`ChangeDelivery::publish_inventory_if_fence`] did with an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FencedSend {
+    /// Sent; whether a numbered receiver took delivery.
+    Sent(bool),
+    /// Refused by the fence or lineage; nothing sent.
+    Refused,
+    /// Refused because the gate is bound to another ledger; nothing sent.
+    LedgerMismatch,
 }
 
 impl PagePublisher {
@@ -333,27 +362,32 @@ impl PagePublisher {
                 fence,
                 &lineage,
             ) {
-                Ok(reached) => reached,
-                Err(claim) => return Ok(InventoryPublication::Refused(claim)),
+                PagePublish::Sent(reached) => reached,
+                PagePublish::Refused(claim) => return Ok(InventoryPublication::Refused(claim)),
+                PagePublish::LedgerMismatch(claim) => {
+                    return Ok(InventoryPublication::LedgerMismatch(claim));
+                }
             }
         } else {
+            let empty = crate::cursor::CoverageClaim {
+                reports: Vec::new(),
+                generation,
+            };
             // This page belongs to the prefix Done would certify, even though
             // it has no standalone acknowledgement. Fusion must retry if lost.
-            let Some(reached) = self.delivery.publish_inventory_if_fence(
+            match self.delivery.publish_inventory_if_fence(
                 event,
                 &self.coverage,
                 scope,
                 fence,
                 &lineage,
-            ) else {
-                return Ok(InventoryPublication::Refused(
-                    crate::cursor::CoverageClaim {
-                        reports: Vec::new(),
-                        generation,
-                    },
-                ));
-            };
-            reached
+            ) {
+                FencedSend::Sent(reached) => reached,
+                FencedSend::Refused => return Ok(InventoryPublication::Refused(empty)),
+                FencedSend::LedgerMismatch => {
+                    return Ok(InventoryPublication::LedgerMismatch(empty));
+                }
+            }
         };
         Ok(if reached {
             InventoryPublication::Published
@@ -417,6 +451,12 @@ impl PagePublisher {
             bifrost_types::Checkpoint::Backfill(cursor) => cursor.scope.clone(),
             _ => return false,
         };
+        // Refuse a foreign gate before minting: a registration can supersede
+        // an entry already outstanding on this ledger, and retiring the new
+        // token afterwards would not restore it.
+        if !self.delivery.admits_ledger(&self.coverage) {
+            return false;
+        }
         let Ok(id) = self
             .control
             .publish_walk_marker_if_fence(checkpoint, watermark, fence)
@@ -424,16 +464,16 @@ impl PagePublisher {
             return false;
         };
         event.publication = Some(id.clone());
-        let reached = self
-            .delivery
-            .publish_inventory_if_fence(
+        let reached = matches!(
+            self.delivery.publish_inventory_if_fence(
                 event,
                 &self.coverage,
                 &scope,
                 fence,
                 &crate::cursor::coverage::LineageClaim::Current,
-            )
-            .unwrap_or(false);
+            ),
+            FencedSend::Sent(true)
+        );
         if !reached {
             self.coverage.note_undelivered_publication(&id);
             self.control.retire_publication(id);
@@ -450,6 +490,11 @@ impl PagePublisher {
     /// scope that has one is refused like a stale fence, its claim handed back.
     /// So is a page whose batch carries a `Change::MembershipGeneration` of its
     /// own: a retirement is the engine's to announce, under a lineage it began.
+    ///
+    /// A delivery gate whose numbered receivers are counted against another
+    /// ledger than this publisher's control is refused the same way (logged
+    /// as a wiring fault): counting B's receivers for a token A minted would
+    /// leave A waiting for an acknowledgement nobody can send.
     pub fn publish_page(
         &self,
         event: MultiplexerEvent,
@@ -459,12 +504,15 @@ impl PagePublisher {
         if carries_retirement(&event) {
             return Err(claim);
         }
-        self.publish_page_claimed(
+        match self.publish_page_claimed(
             event,
             claim,
             fence,
             &crate::cursor::coverage::LineageClaim::Announcing(None),
-        )
+        ) {
+            PagePublish::Sent(reached) => Ok(reached),
+            PagePublish::Refused(claim) | PagePublish::LedgerMismatch(claim) => Err(claim),
+        }
     }
 
     /// [`Self::publish_page`] for a page that claims a lineage: registration
@@ -475,10 +523,10 @@ impl PagePublisher {
         claim: crate::cursor::CoverageClaim,
         fence: crate::cursor::ScopeFence,
         lineage: &crate::cursor::coverage::LineageClaim,
-    ) -> Result<bool, crate::cursor::CoverageClaim> {
+    ) -> PagePublish {
         let Some(checkpoint) = event.checkpoint.clone() else {
             tracing::error!("refusing page without checkpoint");
-            return Err(claim);
+            return PagePublish::Refused(claim);
         };
         let backfill = matches!(checkpoint, bifrost_types::Checkpoint::Backfill(_));
         let scope = match &checkpoint {
@@ -486,17 +534,29 @@ impl PagePublisher {
             bifrost_types::Checkpoint::Change(cursor) => cursor.scope.clone(),
             _ => {
                 tracing::error!("refusing unsupported page checkpoint");
-                return Err(claim);
+                return PagePublish::Refused(claim);
             }
         };
-        let id = self
+        // Refuse a foreign gate before minting: registration can supersede an
+        // entry already outstanding on this ledger, and retiring the new token
+        // afterwards would not restore it. The send rechecks under the
+        // delivery lock for a gate that binds in between.
+        if !self.delivery.admits_ledger(&self.coverage) {
+            return PagePublish::LedgerMismatch(claim);
+        }
+        let generation = claim.generation;
+        let id = match self
             .control
-            .publish_checkpoint_if_fence(checkpoint, claim, fence, lineage)?;
+            .publish_checkpoint_if_fence(checkpoint, claim, fence, lineage)
+        {
+            Ok(id) => id,
+            Err(claim) => return PagePublish::Refused(claim),
+        };
         event.publication = Some(id.clone());
-        let reached = self
-            .delivery
-            .publish_inventory_if_fence(event, &self.coverage, &scope, fence, lineage)
-            .unwrap_or(false);
+        let sent =
+            self.delivery
+                .publish_inventory_if_fence(event, &self.coverage, &scope, fence, lineage);
+        let reached = sent == FencedSend::Sent(true);
         if !reached {
             // Keep the discard even if detach just closed delivery. Closing
             // delivery does not fence acknowledgements of already sent pages
@@ -508,7 +568,15 @@ impl PagePublisher {
             }
             self.control.retire_publication(id);
         }
-        Ok(reached)
+        if sent == FencedSend::LedgerMismatch {
+            // Retirement carried the claim's debt on this ledger; handing the
+            // claim back as well would record it twice.
+            return PagePublish::LedgerMismatch(crate::cursor::CoverageClaim {
+                reports: Vec::new(),
+                generation,
+            });
+        }
+        PagePublish::Sent(reached)
     }
 }
 
@@ -548,6 +616,15 @@ impl Default for SubscriberState {
 }
 
 impl SubscriberState {
+    /// Whether this gate numbers its receivers against a ledger other than
+    /// `coverage`. An unbound gate is bound to nothing and admits any ledger:
+    /// it has no numbered receiver, so a send through it reads as undelivered.
+    fn bound_elsewhere(&self, coverage: &crate::cursor::PendingCoverage) -> bool {
+        self.coverage
+            .as_ref()
+            .is_some_and(|bound| !std::ptr::eq(Arc::as_ptr(bound), coverage))
+    }
+
     fn min_live(&self) -> Option<ReceiverSequence> {
         self.coverage
             .as_ref()
@@ -662,12 +739,37 @@ impl ChangeDelivery {
         ));
     }
 
+    /// Whether a publication minted on `coverage` may go through this gate:
+    /// the gate is unbound or bound to that same ledger. A refusal is a
+    /// producer wiring fault and is logged here, once per refused call.
+    ///
+    /// Producers ask this before they register, because a registration can
+    /// supersede an entry already outstanding on the ledger and retiring the
+    /// new token afterwards does not restore it. The guarded sends ask again
+    /// under the delivery lock for a gate whose first subscriber binds in
+    /// between.
+    #[must_use]
+    pub(crate) fn admits_ledger(&self, coverage: &crate::cursor::PendingCoverage) -> bool {
+        let foreign = self.guard().bound_elsewhere(coverage);
+        if foreign {
+            tracing::error!("refusing a publication minted on a different coverage ledger");
+        }
+        !foreign
+    }
+
     /// Broadcast a backfill batch and stamp its publication with the receiver
     /// numbering as of the send, as ONE step.
     ///
     /// Returns whether a NUMBERED receiver took delivery - see
     /// [`Self::publish_acknowledgeable`] for why that, and not the broadcast's
     /// own count, is the answer a publisher needs.
+    ///
+    /// Sends nothing and returns `false` when this gate numbers its receivers
+    /// against a ledger other than `coverage`, or when `publication` was not
+    /// minted by `coverage`: either pairing would stamp a token with receiver
+    /// numbers no ledger that holds it can sweep, so the token's checkpoint
+    /// would wait for an acknowledgement nobody can send. On any `false` the
+    /// caller retires `publication` on the ledger that minted it.
     pub fn publish_backfill(
         &self,
         event: MultiplexerEvent,
@@ -678,7 +780,16 @@ impl ChangeDelivery {
         if carries_retirement(&event) {
             return false;
         }
+        if publication.is_some_and(|id| !coverage.minted_here(id)) {
+            tracing::error!("refusing a backfill publication not minted by the supplied ledger");
+            return false;
+        }
         let state = self.guard();
+        if state.bound_elsewhere(coverage) {
+            drop(state);
+            tracing::error!("refusing a publication minted on a different coverage ledger");
+            return false;
+        }
         // Every receiver that can possibly hold this batch is numbered below
         // `state.next`, and no `subscribe` and no departing receiver's sweep can
         // interleave, because both want this same lock. That is what makes the
@@ -756,9 +867,7 @@ impl ChangeDelivery {
             return LedgerPublish::Undelivered;
         }
         let state = self.guard();
-        if let Some(bound) = &state.coverage
-            && !std::ptr::eq(Arc::as_ptr(bound), coverage)
-        {
+        if state.bound_elsewhere(coverage) {
             drop(state);
             tracing::error!("refusing a publication minted on a different coverage ledger");
             return LedgerPublish::LedgerMismatch;
@@ -777,8 +886,11 @@ impl ChangeDelivery {
     }
 
     /// Order inventory pages, live changes and checkpoint markers with reset
-    /// and lineage begin under the fence owner. `None` is a refusal: nothing
-    /// was sent.
+    /// and lineage begin under the fence owner. Only `Sent` sent anything.
+    ///
+    /// A gate bound to a ledger other than `coverage` is refused before the
+    /// fence is consulted, under the same lock as the send, so a first
+    /// subscription cannot bind it between the check and the send.
     pub(crate) fn publish_inventory_if_fence(
         &self,
         event: MultiplexerEvent,
@@ -786,12 +898,17 @@ impl ChangeDelivery {
         scope: &CursorScope,
         fence: crate::cursor::ScopeFence,
         lineage: &crate::cursor::coverage::LineageClaim,
-    ) -> Option<bool> {
+    ) -> FencedSend {
         // Membership always precedes coverage. The callback only sends: it
         // neither re-enters coverage nor calls the writer. A reset that wins
         // first refuses this old page; otherwise the send precedes the reset.
         // Users must not see stale inventory newly published after a reset.
         let state = self.guard();
+        if state.bound_elsewhere(coverage) {
+            drop(state);
+            tracing::error!("refusing a publication minted on a different coverage ledger");
+            return FencedSend::LedgerMismatch;
+        }
         // min_live reads coverage too, so resolve it before taking the fence
         // guard. Membership cannot change while `state` remains held.
         let reached = state.min_live().is_some();
@@ -812,7 +929,7 @@ impl ChangeDelivery {
             coverage.mark_delivered(id, state.next);
         }
         drop(state);
-        result
+        result.map_or(FencedSend::Refused, FencedSend::Sent)
     }
 
     /// Whether any NUMBERED receiver is live: the subscriber gate's question.

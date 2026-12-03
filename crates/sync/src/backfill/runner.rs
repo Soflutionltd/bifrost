@@ -438,6 +438,17 @@ impl BackfillRunner {
                                 }
                                 return Err(Error::Superseded);
                             }
+                            InventoryPublication::LedgerMismatch(claim) => {
+                                if let Err(error) = crate::inventory_walk::record_refused_debt(
+                                    Some(writer_tx),
+                                    claim,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(%error, "could not record refused page debt");
+                                }
+                                return Err(Error::DeliveryLedgerMismatch);
+                            }
                             // A barrier never completes the scope, including when
                             // its advisory data reached no numbered subscriber.
                             InventoryPublication::Published | InventoryPublication::Undelivered => {
@@ -501,7 +512,7 @@ impl BackfillRunner {
                         // publisher registers it and its claim in one transition.
                         let expected = Checkpoint::Backfill(bf);
                         walk.accept(Some(expected.clone()));
-                        if let InventoryPublication::Refused(claim) = publisher.publish_inventory(
+                        let refused = match publisher.publish_inventory(
                             &scope,
                             &batch,
                             kept.iter().map(|entry| &entry.id),
@@ -511,13 +522,26 @@ impl BackfillRunner {
                             walk_fence,
                             batch.identity.as_ref(),
                         )? {
+                            InventoryPublication::Published | InventoryPublication::Undelivered => {
+                                None
+                            }
+                            InventoryPublication::Refused(claim) => {
+                                Some((claim, Error::Superseded))
+                            }
+                            // A wiring fault: the walk stops rather than
+                            // pulling page after page into a foreign gate.
+                            InventoryPublication::LedgerMismatch(claim) => {
+                                Some((claim, Error::DeliveryLedgerMismatch))
+                            }
+                        };
+                        if let Some((claim, error)) = refused {
                             if let Err(error) =
                                 crate::inventory_walk::record_refused_debt(Some(writer_tx), claim)
                                     .await
                             {
                                 tracing::warn!(%error, "could not record refused page debt");
                             }
-                            return Err(Error::Superseded);
+                            return Err(error);
                         }
                     }
                 }

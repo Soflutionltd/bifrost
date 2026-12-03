@@ -359,6 +359,130 @@ async fn numbered_subscribers_cannot_split_between_coverage_ledgers() {
     assert!(h.delivery.has_numbered_subscriber());
 }
 
+/// A publisher on ledger A handed a gate whose numbered receivers belong to
+/// ledger B sends nothing through any door and leaves nothing pending on A.
+/// Counting B's receivers for A's token reported it delivered, so A kept it
+/// pending after B's departure sweep and `checkpoint_now` on A waited forever.
+///
+/// Ablation: dropping the binding check from the page pre-check, the guarded
+/// send or `publish_backfill` lets the corresponding event reach B's receiver.
+#[test]
+fn page_marker_inventory_and_backfill_doors_refuse_a_gate_bound_to_another_ledger() {
+    let h = delivery_harness(8);
+    let foreign = Arc::new(crate::cursor::PendingCoverage::new());
+    let foreign_control = lag_test_control_over(Arc::clone(&foreign));
+    let mut receiver = h
+        .delivery
+        .subscribe(Some(foreign_control.clone()), Arc::clone(&foreign));
+    assert!(receiver.subscription.is_some(), "B binds the gate");
+    let (writer_tx, writer_rx) = mpsc::channel(4);
+    drop(writer_rx);
+    let publisher = PagePublisher::new(
+        Arc::clone(&h.delivery),
+        h.control.clone(),
+        writer_tx,
+        CancellationToken::new(),
+    );
+    let scope = CursorScope::Account;
+    let fence = h.coverage.scope_fence(&scope);
+    let page = |partition: &str| {
+        let checkpoint = Delivery::backfill_page(partition);
+        MultiplexerEvent {
+            scope: EventScope::Cursor(scope.clone()),
+            event: Arc::new(SyncEvent::Done(Some(checkpoint.clone()))),
+            checkpoint: Some(checkpoint),
+            publication: None,
+        }
+    };
+    let assert_nothing_sent = |receiver: &mut ChangesReceiver| {
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    };
+
+    let claim = crate::cursor::CoverageClaim::new(
+        bifrost_types::InventoryCoverageReport::complete(bifrost_types::CoverageDomain::full(
+            scope.clone(),
+        )),
+        h.coverage.next_generation(),
+    );
+    assert!(publisher.publish_page(page("page"), claim, fence).is_err());
+    assert_nothing_sent(&mut receiver);
+    assert_eq!(h.coverage.pending_checkpoints(), 0, "nothing minted on A");
+
+    let watermark = h.coverage.undelivered_watermark(&scope);
+    assert!(!publisher.publish_marker(page("marker"), watermark, fence));
+    assert_nothing_sent(&mut receiver);
+    assert_eq!(h.coverage.pending_checkpoints(), 0);
+
+    let batch = bifrost_types::InventoryBatch {
+        items: Vec::new(),
+        removed: Vec::new(),
+        page_boundary: bifrost_types::PageBoundary::Page,
+        server_latency: std::time::Duration::ZERO,
+        bytes_in: 0,
+        checkpoint: bifrost_types::PageCheckpoint::None,
+        coverage: bifrost_types::InventoryCoverageReport::complete(
+            bifrost_types::CoverageDomain::full(scope.clone()),
+        ),
+        identity: None,
+    };
+    let id = bifrost_types::ObjectId("item".into());
+    let result = publisher
+        .publish_inventory(
+            &scope,
+            &batch,
+            [&id],
+            [],
+            None,
+            h.coverage.next_generation(),
+            fence,
+            None,
+        )
+        .expect("valid inventory projection");
+    assert!(matches!(result, InventoryPublication::LedgerMismatch(_)));
+    assert_nothing_sent(&mut receiver);
+
+    let (token, reached) = h.publish_reaching("raw");
+    assert!(!reached);
+    assert_nothing_sent(&mut receiver);
+    assert!(
+        foreign.min_live_receiver().is_some(),
+        "the refusal leaves B's receiver alone"
+    );
+    // The raw door leaves retirement to its caller, on the minting ledger.
+    assert_eq!(h.coverage.pending_checkpoints(), 1);
+    h.control.retire_publication(token);
+    assert_eq!(h.coverage.pending_checkpoints(), 0);
+}
+
+/// The raw backfill door also refuses a token the supplied ledger did not
+/// mint, even when the gate is bound to that ledger: stamping it would number
+/// a publication the ledger cannot sweep.
+///
+/// Ablation: dropping the issuer check sends the batch and reports it reached.
+#[test]
+fn publish_backfill_refuses_a_token_minted_by_another_ledger() {
+    let h = delivery_harness(4);
+    let mut receiver = h.subscribe();
+    let foreign = Arc::new(crate::cursor::PendingCoverage::new());
+    let foreign_control = lag_test_control_over(Arc::clone(&foreign));
+    let checkpoint = Delivery::backfill_page("foreign");
+    let id = foreign_control.expect_checkpoint(checkpoint.clone());
+    let event = MultiplexerEvent {
+        scope: EventScope::Cursor(CursorScope::Account),
+        event: Arc::new(SyncEvent::Done(Some(checkpoint.clone()))),
+        checkpoint: Some(checkpoint),
+        publication: Some(id.clone()),
+    };
+    assert!(!h.delivery.publish_backfill(event, &h.coverage, Some(&id)));
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+}
+
 impl Delivery {
     fn backfill_page(partition: &str) -> Checkpoint {
         Checkpoint::Backfill(bifrost_types::BackfillCheckpoint {
@@ -1018,7 +1142,7 @@ fn registered_pages_and_markers_are_not_sent_after_invalidation() {
                     fence,
                     &crate::cursor::coverage::LineageClaim::Announcing(None),
                 ),
-                None
+                super::FencedSend::Refused
             );
             assert!(matches!(
                 receiver.try_recv(),
@@ -1082,7 +1206,7 @@ fn a_superseded_change_inventory_page_is_still_sent() {
             fence,
             &crate::cursor::coverage::LineageClaim::Announcing(None),
         ),
-        Some(true)
+        super::FencedSend::Sent(true)
     );
     let received = receiver
         .try_recv()
