@@ -2614,7 +2614,17 @@ than a `ScopeRevoked` -> `DisableScope` directive because a search walk has
 no cursor scope for the engine to disable.
 Message and thread ids from shared mailboxes are owner-qualified, while
 primary ids remain bare; thread search dedups `conversationId` within each
-page. Graph forbids `$search`+`$filter` together and
+page. A thread-search hit without a usable `conversationId` (null, which
+Graph's CSDL permits though Exchange is not known to send it, a non-string,
+or empty before owner qualification) fails the page as
+`Protocol(ContractViolation)` scoped to that message, mirroring JMAP's
+unplaceable-hit rule: no `Page` lane can name it (`failed_ids` is in the
+thread namespace, which is exactly what is unknown), dropping it makes a
+match read as no match, and its message id is not a conversation, so
+every thread door would address a conversation that does not exist. The
+cost: that page's other threads and its continuation are withheld, and a
+server that keeps returning the hit blocks the walk at that position;
+`search_messages` still returns it. Graph forbids `$search`+`$filter` together and
 rejects `$filter` `contains()` on sender/recipient (400), so a request sends
 one or the other, never both: any KQL-only leaf (`filter_requires_search`:
 `From`, `To`, `Attachment(Name)`, `ProviderQuery`, at any depth including

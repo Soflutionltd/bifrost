@@ -1,11 +1,13 @@
 use crate::account::pim::search::{
-    kql_quoted, odata_filter, search_message_rows, search_url, search_url_for,
+    kql_quoted, odata_filter, search, search_message_rows, search_messages, search_url,
+    search_url_for,
 };
 use crate::account::{GraphAccount, PushMode};
 use crate::client::{GraphClient, ScriptedRestResponse};
 use bifrost_types::{
     AccessErrorKind, AccountErrorKind, AccountOperation, ContainerId, ErrorScope, ObjectId,
-    RecoveryClass, RemediationAction, RequestErrorKind, SearchFilter, SearchRequest, ThreadId,
+    ProtocolErrorKind, RecoveryClass, RemediationAction, RequestErrorKind, SearchFilter,
+    SearchRequest, ThreadId,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -30,6 +32,51 @@ fn shared_clients_for_tests(mailboxes: &[&str]) -> HashMap<String, GraphClient> 
             ((*mailbox).to_string(), client.for_shared_mailbox(*mailbox))
         })
         .collect()
+}
+
+/// A thread-search hit without a usable `conversationId` fails the page as
+/// the hit's contract violation instead of standing its message id in for
+/// a thread; the same hit stays reachable through message search.
+#[tokio::test]
+async fn thread_search_refuses_a_hit_without_a_usable_conversation_id() {
+    for conversation in [json!(null), json!(""), json!(7)] {
+        let primary = GraphClient::new("token");
+        let page = json!({ "value": [
+            { "id": "placed", "conversationId": "thread" },
+            { "id": "loose", "conversationId": conversation },
+        ] });
+        primary.script_rest([
+            ScriptedRestResponse::json(reqwest::StatusCode::OK, page.clone()),
+            ScriptedRestResponse::json(reqwest::StatusCode::OK, page),
+        ]);
+        let account = GraphAccount::new_for_tests(primary, PushMode::GraphSubscriptions);
+
+        let error = search(account.clone(), SearchRequest::default())
+            .await
+            .expect_err("an unplaceable hit fails the thread page");
+        assert_eq!(
+            *error.kind(),
+            AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation),
+            "{conversation}"
+        );
+        assert_eq!(
+            error.scope(),
+            Some(&ErrorScope::Message {
+                id: "loose".to_string().into()
+            })
+        );
+
+        let messages = search_messages(account, SearchRequest::default())
+            .await
+            .expect("message search still returns the hit");
+        assert_eq!(
+            messages.items,
+            vec![
+                ObjectId("placed".to_string()),
+                ObjectId("loose".to_string())
+            ]
+        );
+    }
 }
 
 #[tokio::test]

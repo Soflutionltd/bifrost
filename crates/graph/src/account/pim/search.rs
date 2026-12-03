@@ -26,7 +26,35 @@ pub(crate) async fn search(
     let mut seen = HashSet::new();
     let mut threads = Vec::new();
     for row in page.items {
-        let thread = row.thread_id.unwrap_or(ThreadId(row.id.0));
+        // A hit with no usable `conversationId` (null, a non-string, or
+        // empty) fails the page rather than being placed. Graph's CSDL leaves
+        // the property nullable, though Exchange computes one for every item
+        // and none has been observed missing. Each other option is worse for
+        // a user: standing the message id in for the thread hands out a
+        // thread every thread door then addresses as `conversationId eq
+        // <message id>` (hydration can answer an empty thread, so the bogus
+        // hit need not even surface as an error); dropping the row makes a
+        // matched message read as no match; `failed_ids` names ids in the
+        // THREAD namespace, which is exactly what is unknown; and a
+        // singleton thread id would name a thread that hydration and
+        // inventory (which report this message with no thread) say does not
+        // exist. The cost is stated in reference/graph.md: the page's good
+        // rows and its continuation are withheld, and a server that keeps
+        // returning the hit blocks the walk at that position, while
+        // `search_messages` still returns it.
+        let Some(thread) = row.thread_id else {
+            return Err(pim_protocol_error(
+                AccountOperation::Search,
+                Some(ErrorScope::Message {
+                    id: row.id.0.clone().into(),
+                }),
+                acknowledged(),
+                format!(
+                    "Graph search hit {} carried no usable conversationId to place it in a thread",
+                    row.id.0
+                ),
+            ));
+        };
         if seen.insert(thread.0.clone()) {
             threads.push(thread);
         }
@@ -441,6 +469,9 @@ pub(super) async fn search_message_rows(
         let thread_id = value
             .get("conversationId")
             .and_then(Value::as_str)
+            // Emptiness is judged on the native id: owner qualification
+            // would make an empty one look non-empty.
+            .filter(|id| !id.is_empty())
             .map(|id| {
                 ThreadId(crate::account::foreign::qualify_with_owner(
                     owner.as_deref(),

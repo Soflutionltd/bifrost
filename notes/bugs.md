@@ -260,16 +260,19 @@ change cursor. Undecided whether that is wrong: an open, receiverless gate
 installs the cursor the same way today, so the question is whether a closed
 gate (detach in flight) should be distinguished and install nothing.
 
-## BUG-387 - Graph thread search mints a message id as a thread id
+## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 
-**Reported by:** the JMAP thread-search projection fix (lateral; traced from
-source, not reproduced).
+**Reported by:** the Graph thread-search fix (latent; traced from source, not
+reproduced; a proposal for `bifrost-types`, needs a ruling).
 
-`search` (`crates/graph/src/account/pim/search.rs`) projects message rows
-onto threads with `row.thread_id.unwrap_or(ThreadId(row.id.0))`: a message
-returned without a `conversationId` puts its message id into a
-`Page<ThreadId>` as if it were a thread. A consumer that opens or acts on that
-"thread" addresses a conversation id that does not exist. JMAP's projection
-now fails the page for a hit it cannot place, since no `Page` lane can name an
-unknown thread; whether Graph's rows can actually lack `conversationId` (it is
-selected, but may be absent on some item types) is unverified.
+JMAP (an email without `threadId`) and Graph (a hit without a usable
+`conversationId`, which Graph's CSDL leaves nullable) both fail a thread
+search page as `Protocol(ContractViolation)` for a hit they cannot place in a
+thread, because no `Page` lane can name it. That withholds the page's good
+threads AND its continuation; the error is terminal, so a server that keeps
+returning the hit blocks every later page and shared mailbox of the walk.
+The fix would be an explicit unplaceable-hit lane on the thread-search result
+in `crates/types` (the owner-qualified message id plus reason, with valid
+threads and the continuation kept), consumed by both crates, so a UI can show
+the hit as a lone message. Neither provider has been observed sending such a
+hit.
