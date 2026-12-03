@@ -268,7 +268,7 @@ pub(super) const DEFERRED_SEND_TIME_PROPERTY_ID: &str = "SystemTime 0x3FEF";
 
 /// PATCH a draft's `PidTagDeferredSendTime` extended property with a body
 /// from `deferred_send_time_body`. Used both by the scheduled send path and
-/// by `reschedule_send` (Graph reschedule is an in-place PATCH). The body is
+/// by `reschedule_send` to write the message property. The body is
 /// built by the caller before any server write, so an unrepresentable
 /// instant fails first.
 pub(super) async fn stamp_deferred_send_time(
@@ -346,9 +346,9 @@ pub(crate) async fn reschedule_send(
     scheduled: std::time::SystemTime,
 ) -> Result<ScheduledSendHandle, AccountError> {
     bifrost_types::validate_scheduled(scheduled, None)?;
-    // Graph reschedule is an in-place PATCH of the deferred-send time.
-    // Route through the client the draft was created on (the handle's
-    // owning-mailbox discriminator) and patch the native draft id.
+    // Route the property write through the draft's owning mailbox. Graph
+    // acknowledges a message update. Outlook users need separate evidence
+    // that Exchange applied the new time to the pending submission.
     let (mailbox, draft_id) = decode_scheduled_send_handle(&handle.0);
     let draft = DraftHandle(draft_id.to_string());
     let body = deferred_send_time_body(scheduled, AccountOperation::RescheduleSend)?;

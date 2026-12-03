@@ -2544,7 +2544,18 @@ cancel/reschedule handle. Direct draft update, discard and send evict the
 cached validator only after HTTP success; successful sends of newly created or
 MIME-imported drafts do the same. Deferred-send stamping evicts immediately
 after its successful PATCH, even if the later send fails. Rescheduling uses
-that same stamping helper, and successful cancellation evicts after DELETE.
+that same stamping helper and returns the original handle on PATCH success.
+Graph's PATCH response acknowledges a message property update. The original
+send returns an empty 202, and the handle contains the pre-submit draft id.
+Graph documents neither a queue-state precondition nor a queue update receipt
+for this PATCH. An Outlook user needs queue-level confirmation before the new
+time can be treated as confirmed. Successful cancellation evicts after DELETE.
+
+[Graph message update]: https://learn.microsoft.com/en-us/graph/api/message-update
+[Graph message send]: https://learn.microsoft.com/en-us/graph/api/message-send
+
+See [Graph message update] and [Graph message send] for the wire contracts.
+
 The stamping helper resolves both the wire client and the cache key from the
 mailbox owner: a shared draft evicts its owner-qualified message key, leaving a
 primary message with the same native id untouched. Refused direct writes do
