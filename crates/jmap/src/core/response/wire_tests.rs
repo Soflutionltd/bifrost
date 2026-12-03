@@ -80,6 +80,61 @@ fn frame_parts_reject_malformed_method_responses() {
     assert!(Response::from_frame_parts(&method_responses, None, "abc".into()).is_err());
 }
 
+/// BITES the per-call confinement of an unreadable error body, on both
+/// doors. One `error` answer without a readable `type` (missing, not a
+/// string, repeated so key order would pick it, or a positional array)
+/// fails only its own call as `ResultDecode`; the success beside it - a
+/// created submission, say - still reads. A wrong-typed `description`
+/// costs nothing: the readable type still classifies the refusal.
+#[test]
+fn an_unreadable_error_body_fails_only_its_own_call() {
+    let bodies = [
+        r"{}",
+        r#"{"type":42}"#,
+        r#"{"type":"serverPartialFail","type":"serverFail"}"#,
+        r#"["serverFail"]"#,
+        r"7",
+    ];
+    for body in bodies {
+        let entries = format!(
+            r#"[["Test/get",{{"accountId":"A1","state":"s1","list":[{{"id":"t1"}}],"notFound":[]}},"s0"],["error",{body},"s1"]]"#
+        );
+        let envelope: Response = serde_json::from_str(&format!(
+            r#"{{"sessionState":"abc","methodResponses":{entries}}}"#
+        ))
+        .unwrap_or_else(|err| panic!("{body}: the envelope decodes: {err}"));
+        let frame = Response::from_frame_parts(
+            &serde_json::value::RawValue::from_string(entries).unwrap(),
+            None,
+            "abc".into(),
+        )
+        .unwrap_or_else(|err| panic!("{body}: the frame decodes: {err}"));
+        for mut response in [envelope, frame] {
+            let ok = response.get(&make_handle::<TestGet>("s0")).expect(body);
+            assert_eq!(ok.list().len(), 1);
+            let err = response.get(&make_handle::<TestGet>("s1")).unwrap_err();
+            assert!(
+                matches!(err, Error::ResultDecode { ref call_id, .. } if call_id == "s1"),
+                "{body}: got {err:?}"
+            );
+        }
+    }
+    for ancillary in [r#""description":42,"limit":[]"#, r#""description":1e400"#] {
+        let mut response: Response = serde_json::from_str(&format!(
+            r#"{{"sessionState":"abc","methodResponses":[["error",{{"type":"forbidden",{ancillary}}},"s0"]]}}"#
+        ))
+        .unwrap();
+        let err = response.get(&make_handle::<TestGet>("s0")).unwrap_err();
+        assert!(
+            matches!(&err, Error::Method(error)
+                if matches!(error.error_type(), crate::core::error::MethodErrorType::Forbidden)
+                    && error.description().is_none()
+                    && error.limit().is_none()),
+            "{ancillary}: got {err:?}"
+        );
+    }
+}
+
 #[test]
 fn response_get_returns_call_not_found_for_wrong_id() {
     let raw_json = json!({
@@ -267,7 +322,11 @@ mod implicit {
         let unknown = error("unknownMethod");
         let stray = "[\"Email/get\", {\"accountId\": \"A1\", \"state\": \"x\", \"list\": [], \"notFound\": []}, \"c0\"]";
         let from_account = error("fromAccountNotFound");
-        let cases: [(&[&str], bool, bool); 10] = [
+        let unreadable = "[\"error\", {\"description\": \"no type\"}, \"c0\"]";
+        let cases: [(&[&str], bool, bool); 11] = [
+            // An error whose type cannot be read may be fromAccountNotFound
+            // or a second submission answer: never the filing's.
+            (&[SUBMITTED, unreadable], true, true),
             // A stray answer under another name cannot be a second
             // submission answer: the send stays proven, the filing is not.
             (&[SUBMITTED, stray], false, true),

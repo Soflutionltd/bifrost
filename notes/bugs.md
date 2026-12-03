@@ -260,29 +260,16 @@ change cursor. Undecided whether that is wrong: an open, receiverless gate
 installs the cursor the same way today, so the question is whether a closed
 gate (detach in flight) should be distinguished and install nothing.
 
-## BUG-369 - JMAP thread search reports email ids in a thread page's failed_ids
+## BUG-387 - Graph thread search mints a message id as a thread id
 
-**Reported by:** the cold review of the JMAP call-correlation fix (lateral;
-traced from source, not reproduced; predates that fix).
+**Reported by:** the JMAP thread-search projection fix (lateral; traced from
+source, not reproduced).
 
-`search` (`crates/jmap/src/sync/pim/search.rs`) returns `Page<ThreadId>`, but
-every email the thread projection cannot place (declared `notFound`,
-unanswered, contradicted, or without a `threadId`) goes into
-`Page::failed_ids` as an email id. `Page` defines `failed_ids` in the item
-namespace (`crates/types/src/page.rs`), so a consumer cannot use the entry to
-identify or retry the failed thread. reference/jmap.md documents the current
-behaviour. Undecided: whether the field's contract should admit the
-underlying email ids for a projected search, or the projection report
-something else.
-
-## BUG-370 - One malformed JMAP error body fails the whole batch
-
-**Reported by:** the spar of the JMAP call-correlation fix (lateral; traced
-from source, not reproduced).
-
-`split_call_results` (`crates/jmap/src/core/response.rs`) decodes every
-`["error", ...]` body into a `MethodError` while the envelope is parsed. One
-undecodable error body fails the whole response as `EnvelopeDecode`, so an
-otherwise readable success in the same batch (a submission that was created,
-say) is lost and the send reads uncertain. Decoding each body at its slot's
-read would confine the damage to the call it belongs to.
+`search` (`crates/graph/src/account/pim/search.rs`) projects message rows
+onto threads with `row.thread_id.unwrap_or(ThreadId(row.id.0))`: a message
+returned without a `conversationId` puts its message id into a
+`Page<ThreadId>` as if it were a thread. A consumer that opens or acts on that
+"thread" addresses a conversation id that does not exist. JMAP's projection
+now fails the page for a hit it cannot place, since no `Page` lane can name an
+unknown thread; whether Graph's rows can actually lack `conversationId` (it is
+selected, but may be absent on some item types) is unverified.

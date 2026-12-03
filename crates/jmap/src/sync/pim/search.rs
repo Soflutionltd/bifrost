@@ -159,8 +159,9 @@ pub(crate) fn search(
             .await
             .map_err(to_acct_err(AccountOperation::Search))?;
         let not_found = response.not_found().to_vec();
-        let (items, failed_ids) =
-            reconcile_search_threads(&requested, &not_found, response.into_list());
+        let context = response.answer_context;
+        let items = reconcile_search_threads(&requested, &not_found, response.into_list(), context)
+            .map_err(to_acct_err(AccountOperation::Search))?;
         // Thread ids ride the object namespace, exactly as foreign inventory
         // and hydration mint them: a bare foreign thread id asserts primary
         // ownership and every thread-keyed door would then act on an
@@ -169,16 +170,12 @@ pub(crate) fn search(
             .into_iter()
             .map(|thread| ThreadId(qualify(owner, thread.0)))
             .collect();
-        let failed_ids = failed_ids
-            .into_iter()
-            .map(|id| qualify(owner, id))
-            .collect();
         Ok(Page {
             truncated: false,
             items,
             next_cursor: page.next_cursor,
             estimated_total: page.estimated_total,
-            failed_ids,
+            failed_ids: Vec::new(),
             skipped_scopes: Vec::new(),
         })
     })
@@ -188,13 +185,20 @@ pub(crate) fn search(
 /// email id.
 ///
 /// A thread search is a query for emails followed by a projection onto
-/// their threads, so an email the projection cannot place is a hit the
-/// caller asked for and does not receive. Three ways that happens - the
-/// id named in `notFound`, the id answered in neither list, and an email
-/// returned WITHOUT a `threadId` (which RFC 8621 makes mandatory) - are
-/// all "the provider fetched it but could not materialize it", which is
-/// what `Page::failed_ids` means. Dropping them left the page silently
-/// short of its own result count.
+/// their threads. An email `Email/get` declares `notFound` was deleted
+/// between the query and the get: the hit no longer exists, and an Outlook
+/// user expects it simply gone from the results, so it is dropped.
+///
+/// Any other email the projection cannot place - an id answered in neither
+/// list, an id answered twice, or a row WITHOUT the `threadId` RFC 8621
+/// makes mandatory - fails the page, first failure in query order. The
+/// page has no honest lane for it: `Page::failed_ids` names resources in
+/// the item namespace and the missing thread is exactly what is unknown
+/// (an email id there would send a consumer looking for a thread that
+/// does not exist), `truncated` means cut short without a continuation,
+/// and a silently short page would make the hole read as no match. These
+/// are server defects, not transients, so no in-search retry is made; the
+/// error's own recovery class tells the caller whether to retry.
 ///
 /// Thread ids are deduplicated: a query that hits several messages of one
 /// thread describes one thread, and `collapseThreads` is not guaranteed
@@ -205,14 +209,13 @@ pub(crate) fn search(
 /// was not asked for, or a `notFound` entry for one, answers nothing; an id
 /// carried by two rows (which may disagree on `threadId`) or by a row and
 /// `notFound` is contradicted and fails rather than letting row order put an
-/// unrelated conversation in the results. A failed email does not withdraw
-/// a thread another email independently established. Output follows query
-/// order.
+/// unrelated conversation in the results. Output follows query order.
 pub(super) fn reconcile_search_threads(
     requested: &[EmailId],
     not_found: &[EmailId],
     list: Vec<Email>,
-) -> (Vec<ThreadId>, Vec<String>) {
+    context: crate::core::answer::AnswerContext,
+) -> crate::Result<Vec<ThreadId>> {
     let rows = list
         .into_iter()
         .map(|email| {
@@ -231,25 +234,18 @@ pub(super) fn reconcile_search_threads(
         crate::core::answer::read_answers(requested, rows, not_found, |row| row.0.clone());
 
     let mut seen_threads = std::collections::HashSet::new();
-    let mut seen_failed = std::collections::HashSet::new();
     let mut items = Vec::new();
-    let mut failed_ids = Vec::new();
     for (id, answer) in answers {
-        match answer {
-            crate::core::answer::IdAnswer::Ok((_, Some(thread))) => {
-                if seen_threads.insert(thread.clone()) {
-                    items.push(ThreadId(thread));
-                }
-            }
-            _ => {
-                let id = id.into_string();
-                if seen_failed.insert(id.clone()) {
-                    failed_ids.push(id);
-                }
-            }
+        let thread = match answer {
+            crate::core::answer::IdAnswer::NotFound(_) => continue,
+            answer => answer.into_result(id.as_str(), context)?.1,
+        };
+        let thread = thread.ok_or(crate::Error::MissingResponseField("Email/get.threadId"))?;
+        if seen_threads.insert(thread.clone()) {
+            items.push(ThreadId(thread));
         }
     }
-    (items, failed_ids)
+    Ok(items)
 }
 
 pub(crate) fn search_messages(

@@ -503,67 +503,101 @@ async fn a_share_omitting_my_rights_is_reported_as_a_degradation() {
     );
 }
 
-/// A thread search is a query for emails projected onto their
-/// threads, so an email the projection cannot place is a hit the
-/// caller asked for and never receives. All three ways that happens -
-/// declared `notFound`, answered in neither list, and returned
-/// without the mandatory `threadId` - belong in `failed_ids`, and one
-/// thread hit by two messages is still one thread.
-#[test]
-fn search_emails_without_a_thread_ride_failed_ids() {
-    let email = |value: serde_json::Value| -> Email {
-        serde_json::from_value(value).expect("email deserializes")
-    };
-    let (items, failed_ids) = reconcile_search_threads(
-        &["M0", "M1", "M2", "M3", "M4"].map(EmailId::new),
-        &[EmailId::new("M0")],
-        vec![
-            email(serde_json::json!({"id": "M1", "threadId": "T1"})),
-            // Same thread as M1: one thread, one item.
-            email(serde_json::json!({"id": "M2", "threadId": "T1"})),
-            // Returned, but unplaceable - `threadId` is mandatory.
-            email(serde_json::json!({"id": "M3"})),
-        ],
-    );
-
-    assert_eq!(items, vec![ThreadId("T1".to_string())]);
-    let mut failed_ids = failed_ids;
-    failed_ids.sort();
-    assert_eq!(
-        failed_ids,
-        vec!["M0".to_string(), "M3".to_string(), "M4".to_string()]
-    );
+fn projection_email(value: serde_json::Value) -> Email {
+    serde_json::from_value(value).expect("email deserializes")
 }
 
-/// BITES the per-id correlation of the thread projection. A row for an
-/// email nobody asked for answers nothing, two rows for one email (here
-/// naming different threads) and a row beside a `notFound` entry are
-/// contradicted, and none of them may put a conversation in the results;
-/// a failure does not withdraw a thread another email established.
+fn project(
+    requested: &[&str],
+    not_found: &[&str],
+    rows: Vec<serde_json::Value>,
+) -> crate::Result<Vec<ThreadId>> {
+    let requested: Vec<_> = requested.iter().copied().map(EmailId::new).collect();
+    let not_found: Vec<_> = not_found.iter().copied().map(EmailId::new).collect();
+    reconcile_search_threads(
+        &requested,
+        &not_found,
+        rows.into_iter().map(projection_email).collect(),
+        crate::core::answer::AnswerContext {
+            method: "Email/get",
+            guarded: false,
+            write: false,
+        },
+    )
+}
+
+/// A thread search is a query for emails projected onto their threads.
+/// An email `Email/get` declares `notFound` was deleted after the query
+/// and is simply absent; one thread hit by two messages is one thread;
+/// a row for an email nobody asked for (or with an empty id) answers
+/// nothing. Nothing rides `failed_ids`, whose namespace is threads.
 #[test]
-fn search_thread_projection_correlates_rows_with_the_requested_ids() {
-    let email = |value: serde_json::Value| -> Email {
-        serde_json::from_value(value).expect("email deserializes")
-    };
-    let (items, failed_ids) = reconcile_search_threads(
-        &["M1", "M2", "M3", "M4", "M1", ""].map(EmailId::new),
-        &[EmailId::new("M3"), EmailId::new("UNASKED-GONE")],
+fn search_thread_projection_drops_deleted_hits_and_dedups_threads() {
+    let items = project(
+        &["M0", "M1", "M2"],
+        &["M0", "UNASKED-GONE"],
         vec![
-            email(serde_json::json!({"id": "M1", "threadId": "T1"})),
-            email(serde_json::json!({"id": "UNASKED", "threadId": "T-foreign"})),
-            email(serde_json::json!({"id": "M2", "threadId": "T2"})),
-            email(serde_json::json!({"id": "M2", "threadId": "T-other"})),
-            email(serde_json::json!({"id": "M3", "threadId": "T3"})),
-            email(serde_json::json!({"id": "M4", "threadId": "T1"})),
-            // An empty id names no email.
-            email(serde_json::json!({"id": "", "threadId": "T-empty"})),
+            serde_json::json!({"id": "M1", "threadId": "T1"}),
+            serde_json::json!({"id": "UNASKED", "threadId": "T-foreign"}),
+            serde_json::json!({"id": "", "threadId": "T-empty"}),
+            serde_json::json!({"id": "M2", "threadId": "T1"}),
         ],
-    );
+    )
+    .expect("a deleted hit is not a failure");
     assert_eq!(items, vec![ThreadId("T1".to_string())]);
-    assert_eq!(
-        failed_ids,
-        vec!["M2".to_string(), "M3".to_string(), String::new()]
-    );
+}
+
+/// BITES the projection's failure rule: an email the projection cannot
+/// place fails the page, because no `Page` lane can name the thread that
+/// is unknown. A row without the mandatory `threadId`, an id in neither
+/// list, an id carried by two rows naming different threads and an id
+/// carried by a row beside `notFound` each fail; the first failure in
+/// query order names the error.
+#[test]
+fn search_thread_projection_fails_on_an_unplaceable_email() {
+    let ok = serde_json::json!({"id": "M1", "threadId": "T1"});
+    let err = project(
+        &["M1", "M3"],
+        &[],
+        vec![ok.clone(), serde_json::json!({"id": "M3"})],
+    )
+    .expect_err("a thread-less row fails");
+    assert!(matches!(
+        err,
+        crate::Error::MissingResponseField("Email/get.threadId")
+    ));
+    let err = project(&["M1", "M4"], &[], vec![ok.clone()]).expect_err("an unanswered id fails");
+    assert!(matches!(err, crate::Error::IdUnanswered { ref id, .. } if id == "M4"));
+    // An empty id names no email, so a row carrying one answers nothing,
+    // not even a requested empty id.
+    let err = project(
+        &["M1", ""],
+        &[],
+        vec![
+            ok.clone(),
+            serde_json::json!({"id": "", "threadId": "T-empty"}),
+        ],
+    )
+    .expect_err("an empty-id row answers nothing");
+    assert!(matches!(err, crate::Error::IdUnanswered { ref id, .. } if id.is_empty()));
+    let err = project(
+        &["M1", "M2", "M4"],
+        &[],
+        vec![
+            ok.clone(),
+            serde_json::json!({"id": "M2", "threadId": "T2"}),
+            serde_json::json!({"id": "M2", "threadId": "T-other"}),
+        ],
+    )
+    .expect_err("two rows for one id fail");
+    assert!(matches!(err, crate::Error::IdContradicted { ref id, .. } if id == "M2"));
+    let err = project(
+        &["M1", "M3"],
+        &["M3"],
+        vec![ok, serde_json::json!({"id": "M3", "threadId": "T3"})],
+    )
+    .expect_err("a row beside notFound is no deletion");
+    assert!(matches!(err, crate::Error::IdContradicted { ref id, .. } if id == "M3"));
 }
 
 /// A JMAP boundary that expands one thread to a growing message set:

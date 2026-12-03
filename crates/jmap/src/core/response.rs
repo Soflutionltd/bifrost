@@ -2,7 +2,6 @@ use crate::core::id::SessionState as SessionStateToken;
 use std::collections::HashMap;
 
 use serde::Deserialize;
-use serde::de;
 
 use super::error::MethodError;
 use super::method::JmapMethod;
@@ -49,6 +48,12 @@ enum RawCallResult {
     /// Raw JSON bytes - deserialized lazily in Response::get().
     Success(Box<serde_json::value::RawValue>),
     Error(MethodError),
+    /// An `error` answer whose body has no readable `type`. The call was
+    /// answered, but what the server said cannot be read, so the read of
+    /// this one slot fails as `ResultDecode` (a write's application is
+    /// uncertain) while every other call in the batch stays readable: a
+    /// send whose submission was created keeps that proof.
+    MalformedError(serde_json::Error),
 }
 
 impl Response {
@@ -190,7 +195,8 @@ impl Response {
 ///   error that call can raise; otherwise it may be the explicit call's.
 ///   An unguarded implicit call cannot fail a state check, and an implicit
 ///   `/set` takes no `fromAccountId`, so those errors belong to the
-///   explicit call.
+///   explicit call. An `error` whose type cannot be read is never
+///   plausible for the implicit slot: it may be any of those.
 /// - A trailing success under any other name cannot be a second answer to
 ///   the explicit call, so it never spoils the explicit result: a send whose
 ///   submission succeeded keeps that proof. Under a declared slot, anything
@@ -219,7 +225,7 @@ fn judge(
     };
     let errors = rest
         .iter()
-        .filter(|(_, result)| matches!(result, RawCallResult::Error(_)))
+        .filter(|(_, result)| !matches!(result, RawCallResult::Success(_)))
         .count();
     if rest
         .iter()
@@ -291,6 +297,9 @@ fn extract<M: JmapMethod>(
             }
             Err(error.into())
         }
+        RawCallResult::MalformedError(source) => {
+            Err(crate::Error::ResultDecode { call_id, source })
+        }
     }
 }
 
@@ -310,7 +319,8 @@ impl Response {
     /// envelope fields alongside `@type` and `requestId`, so it cannot be
     /// deserialized straight into `Response`, and the frame's
     /// `sessionState` must be readable even when the method responses do
-    /// not decode. This entry point takes `methodResponses` as the raw
+    /// not decode. An undecodable `error` body is not such a failure: it
+    /// stays with its own call id, as on the HTTP door. This entry point takes `methodResponses` as the raw
     /// JSON slice the frame parse already captured and runs the SAME
     /// per-call split the envelope deserializer runs, so a response frame
     /// costs one pass over the array instead of a `serde_json::Value`
@@ -324,7 +334,7 @@ impl Response {
             serde_json::from_str(method_responses.get())?;
 
         Ok(Response {
-            raw: split_call_results(calls)?,
+            raw: split_call_results(calls),
             groups: HashMap::new(),
             session_state,
             created_ids,
@@ -392,23 +402,24 @@ fn check_account_echo<M: JmapMethod>(
 
 /// Split raw `methodResponses` entries into success payloads and decoded
 /// `MethodError`s. Shared by the HTTP envelope deserializer and the
-/// WebSocket frame path so the two doors cannot drift.
+/// WebSocket frame path so the two doors cannot drift. An undecodable error
+/// body stays with its own call id ([`RawCallResult::MalformedError`]); it
+/// never fails the envelope.
 fn split_call_results(
     calls: Vec<(String, Box<serde_json::value::RawValue>, String)>,
-) -> Result<Vec<(String, RawCallResult, String)>, serde_json::Error> {
-    let mut raw = Vec::with_capacity(calls.len());
-
-    for (method_name, data, call_id) in calls {
-        let result = if method_name == "error" {
-            RawCallResult::Error(serde_json::from_str::<MethodError>(data.get())?)
-        } else {
-            RawCallResult::Success(data)
-        };
-
-        raw.push((method_name, result, call_id));
-    }
-
-    Ok(raw)
+) -> Vec<(String, RawCallResult, String)> {
+    calls
+        .into_iter()
+        .map(|(method_name, data, call_id)| {
+            let result = if method_name == "error" {
+                serde_json::from_str::<MethodError>(data.get())
+                    .map_or_else(RawCallResult::MalformedError, RawCallResult::Error)
+            } else {
+                RawCallResult::Success(data)
+            };
+            (method_name, result, call_id)
+        })
+        .collect()
 }
 
 impl<'de> Deserialize<'de> for Response {
@@ -427,7 +438,7 @@ impl<'de> Deserialize<'de> for Response {
         }
 
         let envelope = RawEnvelope::deserialize(deserializer)?;
-        let raw = split_call_results(envelope.method_responses).map_err(de::Error::custom)?;
+        let raw = split_call_results(envelope.method_responses);
 
         Ok(Response {
             raw,

@@ -45,21 +45,79 @@ fn default_problem_type() -> ProblemType {
     ProblemType::Other("about:blank".to_string())
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 #[non_exhaustive]
 pub(crate) struct MethodError {
-    #[serde(skip)]
     pub(crate) repeated_unknown_method: bool,
-    #[serde(rename = "type")]
     p_type: MethodErrorType,
     /// RFC 8620 s3.6.2: the server's own explanation of the failure.
     /// Retained for protocol interpretation, never diagnostic export.
-    #[serde(default)]
     description: Option<String>,
     /// The per-error `limit` name some errors carry (`requestTooLarge`,
     /// `tooManyChanges` name the limit that was hit).
-    #[serde(default)]
     limit: Option<String>,
+}
+
+/// The `type` is the evidence: it decides which slot an anonymous error
+/// answers and whether a refused write may have landed (`serverPartialFail`
+/// may have). So it must come from exactly one string member of a JSON
+/// object. A positional array, a missing or non-string `type`, or a repeated
+/// `type` key (where key order would pick the classification) does not
+/// decode. `description` and `limit` are ancillary: a wrong-typed value
+/// reads as absent rather than costing the readable type.
+impl<'de> Deserialize<'de> for MethodError {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        /// Captured raw, so a value the decoder could not materialize (a
+        /// number out of `f64` range, say) is skipped like any other
+        /// non-string rather than failing the readable type beside it.
+        fn ancillary<'de, A: serde::de::MapAccess<'de>>(
+            map: &mut A,
+        ) -> Result<Option<String>, A::Error> {
+            let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+            Ok(serde_json::from_str::<String>(raw.get()).ok())
+        }
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = MethodError;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JMAP method error object")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<MethodError, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                use serde::de::Error as _;
+                let mut p_type = None;
+                let mut description = None;
+                let mut limit = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => {
+                            if p_type.is_some() {
+                                return Err(A::Error::duplicate_field("type"));
+                            }
+                            p_type = Some(map.next_value::<MethodErrorType>()?);
+                        }
+                        "description" => description = ancillary(&mut map)?,
+                        "limit" => limit = ancillary(&mut map)?,
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(MethodError {
+                    repeated_unknown_method: false,
+                    p_type: p_type.ok_or_else(|| A::Error::missing_field("type"))?,
+                    description,
+                    limit,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 #[derive(PartialEq, Eq)]

@@ -817,6 +817,11 @@ where
                                 // If nobody owns a malformed response, closing
                                 // the connection below makes it a transient
                                 // reconnect instead of a terminal push error.
+                                // Malformed means not an array of call
+                                // triples: an unreadable `error` BODY stays
+                                // with its own call and the frame is yielded,
+                                // since reconnecting would fail every other
+                                // waiter on a socket that is still readable.
                                 let unrouted = match request_id.as_deref() {
                                     Some(id) => pending.resolve(id, outcome).err(),
                                     None => Some(outcome),
