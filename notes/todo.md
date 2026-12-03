@@ -299,34 +299,20 @@ face.
   walk fails and releases the owner, a repair installs the scope, the old
   failure then dispatches). Neighbour of the section 5 entry on
   consumer-injected terminations lacking incarnation attribution.
-- **A campaign whose forwarded directive pauses the account parks before
-  read-back.** In `run_bulk_pipeline` (`crates/sync/src/engine/bulk.rs`) the
-  loop checks `aborting()` and awaits `wait_until_running` before reaching
-  `prepare_cleanup`; an engine block alone is not aborting. When a forwarded
-  `OperatorOverrideRequired` takes effect first, the call waits for resume or
-  shutdown before observing anything or returning counters. This predates the
-  uncertain-item forwarding but that made it reachable for an item whose own
-  possibly-landed write still needs observation. Decide whether an
-  engine-blocked campaign returns partial counters when a pause prevents
-  observation.
-- **A retained `BackfillCheckpointWriter` makes every detach wait out its
-  writer budget.** The helper from `SyncEngine::backfill_checkpoint_writer`
-  owns a sender on the account's ack-writer request channel. The detach writer
-  phase (`crates/sync/src/engine/mod.rs`, `await_ack_writer_until` in
-  `crates/sync/src/engine/teardown.rs`) waits for that channel to close, so a
-  consumer still holding a helper costs every detach and `remove_account` a
-  full `detach_timeout` (5s by default) against an idle, healthy store, and
-  the writer is then aborted, forfeiting accepted but unpersisted checkpoints
-  (redelivery on the next attach, not loss). `teardown.rs` documents this as
-  accepted and bounded. The case against: an enterprise user removing an
-  account expects it gone at once, and nothing about a helper the consumer
-  forgot to drop should cost five seconds and a redelivery. A fix would give
-  the writer an explicit shutdown boundary at detach - settle the detach-owned
-  discards, stop admitting writes, drain accepted work, exit - so retained
-  helpers answer an error afterwards instead of pinning the channel. Found by
-  the 2026-12-03 check wall-time audit, where three `reattach_tests` waited
-  this budget because the tests held a `WriterHandle` across detach; those
-  tests now drop it, so nothing in the suite reproduces the consumer case.
+- **Reopen-channel producers block on a parked supervisor while paused.** The
+  reopen channel is bounded (16, `crates/sync/src/engine/attach.rs`) and the
+  supervisor stages at most another channel's worth while a dispatch runs
+  (`receive_during_dispatch`, `crates/sync/src/engine/supervisor.rs`). A
+  dispatch parked in `wait_until_running` under a pause stops draining, so a
+  producer's `reopen_tx.send` waits for a resume or shutdown once both fill.
+  For a mutation campaign that means `forward_campaign_directives`
+  (`crates/sync/src/engine/bulk.rs`) can still keep a campaign from returning
+  its partial report under a paused, saturated supervisor, although the
+  campaign itself no longer parks on the boundary once blocked. Needs an
+  engine-owned handoff (accepted into pending work with its incarnation stamp
+  and order, with an explicit saturation disposition) rather than a cancelled
+  send, which would silently lose a directive. Untested: no test saturates the
+  channel under a pause.
 
 ### New capability
 
@@ -598,11 +584,30 @@ Narrow edge cases, audits with no known defect, and design work.
   with its own `CheckpointStore` method), which only helps a backend whose
   failure modes are independent of the ledger's. A restart's change-lane mark
   has the same residue.
-- **The purge-table docs still name only provider deletion.** A restart now
-  owes a change-lane mark in the same table, but the docs on
-  `DebtLedger::purges_owed` and its fields in `crates/sync/src/cursor/ledger.rs`
-  still describe it as deletion-owed. The writer-side docs (`settle_purge`,
-  `ScopeReset`) were updated.
+- **A proof and a rediscovery at the same generation are not ordered.**
+  `record_proof` and `retain_contributing_proofs`
+  (`crates/sync/src/cursor/ledger.rs`) let a proof discharge an entry at an
+  equal generation. If a walk's `Complete` page can reach the ledger after a
+  LATER page of the same walk re-raised a key in that domain (through a
+  different stream, a carry, or a folded admission that accrued the debt
+  first), the earlier proof closes the later observation. Either a producer
+  invariant rules the sequence out, or the proof test needs an in-walk order.
+  Raised in the per-report stamp spar; not traced to a reachable sequence.
+- **The writer's per-report stamp on the Apply path has no test.**
+  `persist_ack_request` (`crates/sync/src/engine/writer/acknowledge.rs`)
+  ingests each `StampedReport` at its own generation; reverting it to the
+  claim's newest stamp fails no test, because the coverage-level test ingests
+  the claim itself. A writer test acknowledging a survivor that folded an
+  older proof over newer debt would pin it.
+- **The lifecycle-epoch docs still say only provider deletion moves it.** A
+  quarantine moves a scope's lifecycle epoch too (reference/sync.md, fences and
+  epochs: "Only provider deletion and quarantine move an" epoch, and the
+  `lifecycle_epoch` accessor doc in `crates/sync/src/cursor/mod.rs` says
+  "provider deletion or quarantine"), but the `LifecycleEpoch` type doc in the
+  same file opens "Provider-deletion epoch" and the reference/sync.md type
+  table row for `cursor::LifecycleEpoch` says the registry "advances it only on
+  provider deletion". The slot's restart-purge record and parked stamps key on
+  this epoch.
 - **A ceilinged ack-path discard can delete rows a newer attempt already
   read.** `discard_backfill` in `crates/sync/src/engine/writer/reset.rs` asks
   `backfill_minted_after` whether a newer attempt exists, which only sees

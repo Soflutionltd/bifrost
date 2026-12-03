@@ -201,20 +201,19 @@ lane's tolerance of missing FLAGS is a recorded choice; whether a missing
 requested body should fail `message_hydrate` / `thread_hydrate` the same way
 needs its own ruling.
 
-## BUG-447 - IMAP attachment search NOT turns an omitted match into a hit
+## BUG-456 - IMAP multi-folder search aborts on one folder's provider malfunction
 
-**Reported by:** the SEARCH membership change (lateral, codex spar; read from
-source, not reproduced).
+**Reported by:** the attachment-search NOT change (lateral, codex spar; read
+from source, not reproduced).
 
-`evaluate` in `crates/imap/src/account/search/attachment.rs` computes `NOT`
-as the universe minus the inner set. Its leaf sets come from
-`SearchResult::into_best_effort_ids`, which ignores ESEARCH result options
-the decoder does not model, so an inner match carried only in such an option
-(an unrequested `PARTIAL`, say) is absent from the inner set and the message
-surfaces as a match for `NOT`. A user search then shows a message that the
-filter excludes. Only user search results are affected; no removal, baseline
-or expunge reads this path. Open question: refuse a flagged answer on any leaf
-under a `NOT`, or accept the spurious hit as best effort.
+The search pager's `skip_or_fail` in `crates/imap/src/account/search.rs`
+records a skip only for PermissionDenied, a vanished mailbox or a revoked
+scope; every other error aborts the whole `search_messages` request. A
+`ProviderFailure::Missing` from one folder (a FETCH answering a UID without
+BODYSTRUCTURE, or a negated attachment-search leaf answered with an
+unmodelled ESEARCH option) therefore hides the healthy folders' results too.
+Needs a ruling: whether a per-folder provider malfunction should be a
+visible recorded skip, as a revoked folder is, rather than a request abort.
 
 ## BUG-262 - Graph reschedule writes the deferred stamp without queue evidence
 
@@ -261,47 +260,61 @@ committed insert and removal to control, or only surviving ack-earned rows,
 which would mean non-ack overwrites and removals invalidate the snapshot
 entries they replace.
 
-## BUG-396 - A survivor's claim restamps its folded predecessors' reports
+## BUG-396 - One observation can be debt-ingested more than once per attachment
 
 **Reported by:** the spar of the folded-acknowledgement debt fix (lateral;
-traced from source, not reproduced). Narrowed by the repair-binding change:
-a repair result now applies only to the entry revision it was planned
-against (`EntryRevision`, `crates/sync/src/cursor/ledger.rs`), so a rebound
-target can no longer be discharged by a result computed for the old one.
+traced from source, not reproduced). Narrowed by the per-report stamp change:
+folded and carried reports keep their own walk generation, and folded
+admission works on the merged receipt.
 
-`CoverageClaim::absorb` (`crates/sync/src/cursor/coverage.rs`) keeps the
-folded predecessors' reports but stamps the whole claim with the maximum
-generation, and the survivor's acknowledgement ingests every report at that
-stamp. Three consequences remain, all in-attachment: an obligation a repair
-discharged after the predecessor's acknowledgement committed it is reopened by
-the survivor's acknowledgement of the same observation (a redundant repair, or
-a blocked entry in a spent lineage); a predecessor's older target replaces a
-newer one under a newer-looking stamp; and a predecessor's older COMPLETE
-report can pass the generation test against debt observed after it, so a
-proof discharges debt it never covered (codex spar, read not tested). The fix
-is per-report generations through `absorb`, preserving each report's own
-stamp for debt and proof alike; `CoverageClaim` struct literals live in
-`delivery/` and `multiplexer/` as well as `cursor/`.
+A folded report's debt is admitted by its own acknowledgement
+(`ClaimLookup::Folded`, `DebtLedger::admit_folded_debt` in
+`crates/sync/src/cursor/ledger.rs`), by the acknowledgement of any later
+prefix that folded it, and by the survivor's acknowledgement
+(`persist_ack_request` in `crates/sync/src/engine/writer/acknowledge.rs`). An
+entry a repair discharged between two of those is reopened by the same
+observation: a redundant repair, or `OperatorBlocked` if its lineage budget is
+spent. Folded admission now reopens a discharged entry at any stamp, so an
+older prefix's acknowledgement reopens one too. Cost, never loss. Closing it
+needs an observation identity (the origin publication) carried through
+absorb, carry-forward across streams, invalidation, and the token codec, with
+writer-owned admission state reclaimed only when no copy can be presented
+again; pruning by the persisted watermark was shown unsound (codex spar
+01a23dc7).
 
-## BUG-417 - An imported foreign stamp can make folded admission ignore a live walk's debt
+## BUG-450 - A ledger entry holds one domain, so two observations of a key cannot both be owed
 
-**Reported by:** the spar of the repair-binding change (latent; traced from
-source, not reproduced).
+**Reported by:** the per-report stamp change (latent; traced from source in
+codex spar 01a23dc7, not reproduced).
 
-`DebtLedger::admit_folded_debt` (`crates/sync/src/cursor/ledger.rs`) reopens a
-discharged entry only on strictly newer evidence, trusting the RETAINED
-entry's generation. A prior attachment's change receipt imports its debt at
-the receipt's own generation, which can sit above walks this attachment has
-already issued (the floor raise affects only walks issued afterwards). So: a
-receipt imports K at 90; repair discharges K; a walk issued at 11 sees K
-missing again, and that page is folded into a successor before the consumer
-acknowledges it; the page's acknowledgement admits nothing (90 >= 11) yet
-commits its position, and if the successor never commits, the resume crosses
-an unrecorded gap. Pre-existing on the change lane since foreign change
-receipts imported debt; receipts behind a reset fence now import too. The
-same hazard is why foreign BACKFILL receipts still import nothing (see the
-comment in `crates/sync/src/engine/writer/acknowledge.rs`), together with a
-stored completion marker reading the scope back as complete.
+`DebtLedger::upsert_evidence` (`crates/sync/src/cursor/ledger.rs`) rebinds an
+OPEN entry's domain and target to whatever report arrives, on the
+acknowledgement and replay paths alike; folded admission now does the same
+only for a merge at least as new. So a key observed missing in disjoint
+domains A then B ends owed in B alone, and a proof of B closes it with A never
+covered; the reverse order on the replay path lets an older observation's
+domain replace a newer one's. Every single-domain alternative was shown to
+lose somewhere (keeping the old domain is the mirror loss; widening to
+`Full(scope)` breaks repair authority, since an `ExactReplay` of the one kept
+target closes the whole widened entry; a bare generation raise inflates the
+stamp on the repair's proofs, which `replace_obligation` stamps with the entry
+generation). Needs a multi-observation entry (each observation's domain and
+target, a repair binding to one, discharge only when all are accounted for),
+which touches the ledger codec.
+
+## BUG-451 - Invalidation and lineage debt is ingested at the claim's newest stamp
+
+**Reported by:** the per-report stamp change (latent; traced from source).
+
+`crates/sync/src/engine/writer/reset.rs` (several sites) and
+`crates/sync/src/engine/writer/lineage.rs` ingest the debt a coverage
+invalidation hands back with `ingest_debt_only(report, debt.generation, now)`,
+the claim's newest stamp, instead of each `StampedReport`'s own generation.
+Debt only, so older debt reads as newer (a proof must be newer than it needs
+to be), but it also passes through `upsert_evidence`, so the domain and
+target rebinding of BUG-450 applies. The fix is mechanical: read
+`stamped.generation` at each site. Not landed with the stamp change because
+those files were owned by another change at the time.
 
 ## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 
