@@ -374,15 +374,44 @@ face.
 
 ## 5. Low priority
 
-- **Cursorless supervisor recovery can exhaust delivery retries before a reader joins.**
-  In `crates/sync/src/engine/establish.rs` an inventory walk with no numbered
-  receiver returns `InventoryUndelivered`. The supervisor's scoped
-  establishment loop treats this as a bounded engine failure. This applies
-  to scope creation, scoped repair and capacity retries after reattach or an
-  account clear. If all attempts run before a receiver joins, the scope has
-  no cursor for a poll to retry. Deferred attach already keeps its inventory
-  queued behind a subscriber gate. A supervisor fix should keep the obligation
-  without delaying Ready cursor establishment or waiting under the reopen lock.
+- **A reattach fails outright when a discovered scope's inventory reaches no
+  reader.** `crates/sync/src/engine/reattach/transaction.rs`
+  `reattach_scope_step` maps `Error::InventoryUndelivered` to `Fail`, so one
+  folder walked before any consumer subscribed fails the whole replacement,
+  spends `restart_account`'s budget and can pause the account with
+  `RetryBudgetExhausted`. Supervisor recovery now parks such a scope behind
+  the numbered-subscriber gate (`DeferredScopeRepairs::park_reader`). Reattach
+  should stage it like a capacity miss and publish the reader-gated obligation
+  only after cutover, under the installed generation with the lifecycle epoch
+  revalidated; an aborted replacement leaves the old incarnation's obligations
+  alone. Changing `Fail` to `Skip` alone would leave the scope with no owner.
+- **A schema clear does not absorb parked cursorless obligations.**
+  `crates/sync/src/engine/recovery/schema.rs` `handle_schema_incompatible`
+  owes `extra` plus registered cursors only. A `DeferredScopeRepairs` entry
+  parked before the clear (same epoch, same incarnation) survives it: a
+  pre-clear `Restart` can replay a reset after the clear's re-establishment
+  earned progress. The clear should fold parked entries into its owed set as
+  establishment-only and supersede their revisions; a failed clear must leave
+  them owned. Reader parks already refuse to inherit a `Restart` from another
+  clear era.
+- **A restart whose durable reset fails proceeds on the condemned row.**
+  `crates/sync/src/engine/recovery/scoped.rs` (`establish_if_absent`,
+  `restart_scope_admitted`) log a failed `reset_scope_for_restart` and walk
+  anyway, so establishment can resume or install as Ready the very row the
+  directive condemned. Separately, `restart_scope_admitted` has no
+  lifecycle-epoch check around its awaited reset. A reader park after such a
+  restart conservatively re-owes the `Restart`, and also re-resets after an
+  in-loop reset inside `run_establish` that did commit, because no purge
+  evidence leaves `run_establish` (a moved scope fence is not evidence: it is
+  adopted even when the store write failed). Decide whether a failed reset
+  should stop the restart, and carry purge evidence out to end the spare
+  re-walk.
+- **A deferred attach item can revive a quarantined scope.**
+  `crates/sync/src/engine/attach.rs`: an item waiting for a reader finds its
+  fence moved by `disable_scope`'s reset (which moves no lifecycle epoch) and
+  sends a direct `SupervisorRequest::EstablishIfAbsent` at the still-valid
+  epoch, which bypasses the revision claim that `disable_scope`'s `unpark`
+  now revokes. Quarantine should also revoke queued attach work for the scope.
 
 Narrow edge cases, audits with no known defect, and design work.
 
@@ -430,6 +459,16 @@ Narrow edge cases, audits with no known defect, and design work.
   normally cleans up, but a process exit before it leaves the row durable.
   Predates scope lineages; reported by a cold review of the lineage change.
   Recheck each staged scope's fence before its insert and at cutover.
+- **The public `ChangeDelivery::publish_acknowledgeable` takes no ledger, so it
+  cannot refuse a gate bound to another ledger.** `crates/sync/src/delivery/mod.rs`.
+  It answers "delivered" from the gate's own numbered receivers, whatever
+  ledger minted the token in the event; the crate-internal
+  `publish_acknowledgeable_on` and the page, marker and live doors (which claim
+  the gate for their ledger first) all check the pairing. Reached in-crate by
+  `drive_changes_stream` with `control: None`
+  (`crates/sync/src/multiplexer/changes.rs`), which registers nothing, and by
+  any consumer calling it directly with a token minted elsewhere. Rule on
+  whether the public door should take the minting ledger.
 - **Two standalone `InventoryFusion` walks of one scope can overwrite each
   other's terminal cursor.** `crates/sync/src/multiplexer/fusion.rs` (`run`,
   `run_with_broadcast`, `run_resume_with_broadcast` take no establishment

@@ -260,30 +260,29 @@ change cursor. Undecided whether that is wrong: an open, receiverless gate
 installs the cursor the same way today, so the question is whether a closed
 gate (detach in flight) should be distinguished and install nothing.
 
-## BUG-361 - JMAP search thread projection does not correlate its Email rows
+## BUG-369 - JMAP thread search reports email ids in a thread page's failed_ids
 
-**Reported by:** the spar and cold review of the JMAP row-correlation fix
-(lateral; traced from source, not reproduced).
+**Reported by:** the cold review of the JMAP call-correlation fix (lateral;
+traced from source, not reproduced; predates that fix).
 
-`reconcile_search_threads` (`crates/jmap/src/sync/pim/search.rs`) projects the
-`Email/get` rows of a collapsed search into thread ids without the per-id
-answer algebra the other readers now share. Two rows for one requested Email
-that disagree on `threadId` emit two thread hits; a row for an Email that was
-never requested emits a hit; an Email in both `list` and `notFound` emits a
-hit and a failure. Each can put an unrelated conversation in the results. Fix
-direction: drive the projection from the requested ids through `read_answers`,
-so a duplicated or contradicted id rides `Page::failed_ids`.
+`search` (`crates/jmap/src/sync/pim/search.rs`) returns `Page<ThreadId>`, but
+every email the thread projection cannot place (declared `notFound`,
+unanswered, contradicted, or without a `threadId`) goes into
+`Page::failed_ids` as an email id. `Page` defines `failed_ids` in the item
+namespace (`crates/types/src/page.rs`), so a consumer cannot use the entry to
+identify or retry the failed thread. reference/jmap.md documents the current
+behaviour. Undecided: whether the field's contract should admit the
+underlying email ids for a projected search, or the projection report
+something else.
 
-## BUG-362 - JMAP response extraction takes the first method response for a call id
+## BUG-370 - One malformed JMAP error body fails the whole batch
 
-**Reported by:** the spar of the JMAP reschedule race fix (lateral; traced
+**Reported by:** the spar of the JMAP call-correlation fix (lateral; traced
 from source, not reproduced).
 
-`Response::get_expected` (`crates/jmap/src/core/response.rs`) returns the
-first method response carrying a call id. A broken server that answers one
-call twice (say a `stateMismatch` error and a success for a guarded write)
-has the contradiction hidden: whichever comes first is believed. For a write
-that means a landed write can read as provably refused, or the reverse. Every
-call shares the path. Fix direction: a call id answered more than once is an
-uncertain answer for writes and a retryable one for reads, the same
-treatment the per-id algebra gives a contradicted id.
+`split_call_results` (`crates/jmap/src/core/response.rs`) decodes every
+`["error", ...]` body into a `MethodError` while the envelope is parsed. One
+undecodable error body fails the whole response as `EnvelopeDecode`, so an
+otherwise readable success in the same batch (a submission that was created,
+say) is lost and the send reads uncertain. Decoding each body at its slot's
+read would confine the damage to the call it belongs to.
