@@ -140,6 +140,9 @@ impl<C: Capability> Slot<C> {
 // are not optional fields of a Mail slot: Contacts and Calendars can belong to
 // accounts with no Mail capability at all. Shared Mail submission support lives
 // on the selected Mail slot and does not change these primary-family doors.
+// Shared contacts and calendars are routed through their own per-family share
+// tables (`Registry::shared_contacts`, `Registry::shared_calendars`), never
+// through these slots or the Mail `shared` bit.
 #[derive(Default)]
 pub(crate) struct Families {
     pub(crate) submission: Option<Slot<capability::Submission>>,
@@ -180,10 +183,48 @@ impl<'a> Route<'a> {
     }
 }
 
+/// The non-personal accounts that grant this user one PIM family (a
+/// colleague's address books or calendars), keyed by JMAP accountId in
+/// lexical order. Independent of Mail: a calendar-only share has no Mail
+/// slot, and an account that is a Mail share may still be this family's
+/// primary. The owner role is assigned here, by membership, and nowhere else.
+pub(crate) struct PimShares<C: Capability> {
+    accounts: BTreeMap<AccountKey, Account<C>>,
+}
+
+impl<C: Capability> Default for PimShares<C> {
+    fn default() -> Self {
+        Self {
+            accounts: BTreeMap::new(),
+        }
+    }
+}
+
+impl<C: Capability> PimShares<C> {
+    pub(crate) fn insert(&mut self, account: Account<C>) {
+        self.accounts
+            .insert(AccountKey(account.id().clone()), account);
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Option<&Account<C>> {
+        self.accounts.get(id)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Account<C>> {
+        self.accounts.values()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.accounts.is_empty()
+    }
+}
+
 pub(crate) struct Registry {
     pub(crate) primary: Slot,
     accounts: BTreeMap<AccountKey, Slot>,
     pub(crate) families: Families,
+    pub(crate) shared_contacts: PimShares<capability::Contacts>,
+    pub(crate) shared_calendars: PimShares<capability::Calendars>,
 }
 
 impl Registry {
@@ -192,6 +233,8 @@ impl Registry {
             primary,
             accounts: BTreeMap::new(),
             families: Families::default(),
+            shared_contacts: PimShares::default(),
+            shared_calendars: PimShares::default(),
         }
     }
 

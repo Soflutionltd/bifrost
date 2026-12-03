@@ -48,8 +48,15 @@ pub(crate) struct PimSupport {
     pub(crate) vacation: bool,
     pub(crate) quota: bool,
     pub(crate) sieve: bool,
+    /// The family has a primary account: unscoped requests (no address book
+    /// or calendar named), and so autocomplete, are served.
     pub(crate) contacts: bool,
     pub(crate) calendar: bool,
+    /// At least one colleague account shares address books or calendars.
+    /// Collection listings, object doors and collection-scoped requests are
+    /// served through a share even when the family has no primary.
+    pub(crate) shared_contacts: bool,
+    pub(crate) shared_calendar: bool,
 }
 
 /// Everything `build` refuses an open for that is decided by the SESSION
@@ -129,6 +136,11 @@ pub(crate) fn build(
     };
 
     let max_items = set_batch_size(max_objects_in_set.get());
+    // Routable through the primary or a share. Autocomplete stays on the
+    // primary flag alone: it searches without naming a collection, and an
+    // unscoped search never runs in a colleague's account.
+    let contacts = support.contacts || support.shared_contacts;
+    let calendar = support.calendar || support.shared_calendar;
     let caps = AccountCapabilities {
         cursor_freshness: CursorFreshness::ServerIssued,
         // The existing JMAP transport exposes whole-blob downloads only.
@@ -145,11 +157,11 @@ pub(crate) fn build(
                 VersionedDoors::MAIL_SET_FLAGS
                     .union(VersionedDoors::MAIL_MOVE)
                     .union(VersionedDoors::MAIL_DESTROY)
-                    .with(VersionedDoors::CONTACT_UPDATE, support.contacts)
-                    .with(VersionedDoors::EVENT_UPDATE, support.calendar)
-                    .with(VersionedDoors::CONTACT_DELETE, support.contacts)
-                    .with(VersionedDoors::EVENT_DELETE, support.calendar)
-                    .with(VersionedDoors::EVENT_RSVP, support.calendar),
+                    .with(VersionedDoors::CONTACT_UPDATE, contacts)
+                    .with(VersionedDoors::EVENT_UPDATE, calendar)
+                    .with(VersionedDoors::CONTACT_DELETE, contacts)
+                    .with(VersionedDoors::EVENT_DELETE, calendar)
+                    .with(VersionedDoors::EVENT_RSVP, calendar),
             ),
             replay_safety: MutationReplaySafety::None,
             reassertion: bifrost_types::MutationReassertion {
@@ -211,26 +223,26 @@ pub(crate) fn build(
             filter_update: support.sieve,
             filter_delete: support.sieve,
             filter_validate: support.sieve,
-            address_books_list: support.contacts,
-            contacts_list: support.contacts,
-            contact_get: support.contacts,
-            contact_create: support.contacts,
-            contact_update: support.contacts,
-            contact_delete: support.contacts,
-            contact_search: support.contacts,
+            address_books_list: contacts,
+            contacts_list: contacts,
+            contact_get: contacts,
+            contact_create: contacts,
+            contact_update: contacts,
+            contact_delete: contacts,
+            contact_search: contacts,
             contact_autocomplete: support.contacts,
             directory_search: false,
             directory_enumerate: false,
             directory_groups_list: false,
             directory_group_expand: false,
-            calendars_list: support.calendar,
-            events_in_range: support.calendar,
-            event_get: support.calendar,
-            event_create: support.calendar,
-            event_update: support.calendar,
-            event_delete: support.calendar,
-            event_rsvp: support.calendar,
-            event_search: support.calendar,
+            calendars_list: calendar,
+            events_in_range: calendar,
+            event_get: calendar,
+            event_create: calendar,
+            event_update: calendar,
+            event_delete: calendar,
+            event_rsvp: calendar,
+            event_search: calendar,
             event_autocomplete: support.calendar,
         },
         filter_rule_shape: if support.sieve {
@@ -319,6 +331,8 @@ mod tests {
                 sieve: true,
                 contacts: true,
                 calendar: false,
+                shared_contacts: false,
+                shared_calendar: false,
             },
         )
         .unwrap();
@@ -419,6 +433,8 @@ mod tests {
                 sieve: false,
                 contacts: false,
                 calendar: false,
+                shared_contacts: false,
+                shared_calendar: false,
             },
         )
         .unwrap_err();
@@ -479,6 +495,8 @@ mod tests {
             sieve: false,
             contacts: false,
             calendar: false,
+            shared_contacts: false,
+            shared_calendar: false,
         }
     }
 
@@ -510,6 +528,40 @@ mod tests {
     /// the account contract: the engine calls exactly what is advertised,
     /// so a flag that turns on without its backing account handle is a
     /// guaranteed `Unsupported` at runtime.
+    #[test]
+    fn a_share_only_pim_family_advertises_every_door_but_autocomplete() {
+        let support = PimSupport {
+            shared_contacts: true,
+            shared_calendar: true,
+            ..no_pim_support()
+        };
+        let (caps, _) = build(&session_with(256, false), support).unwrap();
+        let pim = &caps.pim_methods;
+        for (name, flag) in [
+            ("address_books_list", pim.address_books_list),
+            ("contacts_list", pim.contacts_list),
+            ("contact_get", pim.contact_get),
+            ("contact_create", pim.contact_create),
+            ("contact_update", pim.contact_update),
+            ("contact_delete", pim.contact_delete),
+            ("contact_search", pim.contact_search),
+            ("calendars_list", pim.calendars_list),
+            ("events_in_range", pim.events_in_range),
+            ("event_get", pim.event_get),
+            ("event_create", pim.event_create),
+            ("event_update", pim.event_update),
+            ("event_delete", pim.event_delete),
+            ("event_rsvp", pim.event_rsvp),
+            ("event_search", pim.event_search),
+        ] {
+            assert!(flag, "{name} is served through a share");
+        }
+        // Autocomplete searches without naming a collection, and an unscoped
+        // search never runs in a colleague's account.
+        assert!(!pim.contact_autocomplete);
+        assert!(!pim.event_autocomplete);
+    }
+
     #[test]
     fn optional_pim_families_are_gated_by_their_session_support() {
         let (off, _) = build(&session_with(256, false), no_pim_support()).unwrap();
@@ -1015,6 +1067,8 @@ mod tests {
             sieve: false,
             contacts: false,
             calendar: false,
+            shared_contacts: false,
+            shared_calendar: false,
         }
     }
 

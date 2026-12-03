@@ -699,6 +699,76 @@ pub(crate) fn cross_account_destination(
     .expect("valid account error classification")
 }
 
+/// A contact or event move whose object and destination container belong to
+/// different JMAP accounts. `ContactCard/set` and `CalendarEvent/set` address
+/// one accountId, so stripping both qualifiers would file the object into the
+/// routed account's same-id container. Same classification and reasoning as
+/// [`cross_account_destination`].
+#[must_use]
+pub(crate) fn pim_cross_account_move(
+    operation: AccountOperation,
+    scope: ErrorScope,
+    object_owner: Option<&str>,
+    destination_id: &str,
+    destination_owner: Option<&str>,
+) -> AccountError {
+    let object_owner = super::foreign::owner_label(object_owner);
+    let destination_owner = super::foreign::owner_label(destination_owner);
+    AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::InvalidArgument {
+        field: Some("destination"),
+        message: Some(DiagnosticText::support_only(format!(
+            "collection {destination_id} belongs to account {destination_owner}, \
+                 but the object belongs to account {object_owner}; \
+                 one set call cannot span two accounts"
+        ))),
+    }))
+    .context(ERROR_CONTEXT)
+    .operation(operation)
+    .scope(scope)
+    .try_build()
+    .expect("valid account error classification")
+}
+
+/// A contact, event, address book or calendar id qualified with a shared
+/// account this session no longer holds. The share was revoked or not
+/// granted at open, so to an Outlook user the item is gone: a scoped
+/// `NotFound`, answered locally. Sending the qualified id to the primary
+/// account would make the user's own account part of an operation on a
+/// colleague's item.
+#[must_use]
+pub(crate) fn pim_departed(
+    operation: AccountOperation,
+    what: ResourceKind,
+    id: &str,
+    scope: ErrorScope,
+) -> AccountError {
+    AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
+        what,
+        id: Some(id.to_string()),
+    }))
+    .context(ERROR_CONTEXT)
+    .operation(operation)
+    .scope(scope)
+    .try_build()
+    .expect("valid account error classification")
+}
+
+/// The method-level answer that says a share is gone: the account no
+/// longer exists for this user, or access to it was withdrawn. Only these
+/// let a union listing omit a share; any other failure fails the listing,
+/// because an omitted collection reads to the consumer as a deletion.
+#[must_use]
+pub(crate) fn is_share_revoked(err: &crate::Error) -> bool {
+    matches!(
+        err,
+        crate::Error::Method(method)
+            if matches!(
+                method.error_type(),
+                MethodErrorType::AccountNotFound | MethodErrorType::Forbidden
+            )
+    )
+}
+
 /// Convenience for stream call sites that need to emit a
 /// `SyncEvent::Terminated(Unsupported(op))`. Callers pass the
 /// operation the stream is performing; the helper previously

@@ -112,6 +112,8 @@ fn account_with(submission_available: bool, foreign_submission_id: Option<&str>)
         sieve: false,
         contacts: false,
         calendar: false,
+        shared_contacts: false,
+        shared_calendar: false,
     };
     let (caps, limits) = capabilities::build(&session, support).expect("capabilities build");
 

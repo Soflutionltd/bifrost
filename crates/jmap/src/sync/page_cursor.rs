@@ -137,6 +137,51 @@ pub(super) fn decode_search(
     }
 }
 
+/// Bind an anchored PIM cursor to the native accountId of the walk that
+/// minted it. The same anchor and `queryState` strings can occur in two
+/// accounts (a server may number both from one counter), so the pin alone
+/// cannot tell a colleague's address book walk from the user's own.
+pub(super) fn bind_account(
+    cursor: Option<bifrost_types::PageCursor>,
+    account: &str,
+) -> Option<bifrost_types::PageCursor> {
+    cursor.map(|cursor| {
+        let payload = String::from_utf8_lossy(cursor.as_bytes()).into_owned();
+        super::foreign::encode_object(account, &payload)
+            .into_bytes()
+            .into()
+    })
+}
+
+/// Refuse, before any I/O, an anchored PIM cursor minted by another
+/// account's walk, and hand back the unbound payload for
+/// [`PageKind::decode_page_cursor`]. A cursor with no account binding is a
+/// retired payload and restarts paging like any other.
+pub(super) fn unbind_account(
+    cursor: Option<bifrost_types::PageCursor>,
+    account: &str,
+    operation: AccountOperation,
+) -> Result<Option<bifrost_types::PageCursor>, AccountError> {
+    let Some(cursor) = cursor else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(cursor.as_bytes())
+        .map_err(|error| cursor_error(operation, error.to_string()))?;
+    match super::foreign::parse_object(text) {
+        Some((owner, payload)) if owner == account => Ok(Some(payload.as_bytes().to_vec().into())),
+        Some((owner, _)) => Err(cursor_error(
+            operation,
+            format!(
+                "page cursor belongs to account {owner}, but this request routes to account {account}"
+            ),
+        )),
+        None => Err(cursor_error(
+            operation,
+            "page cursor is not bound to an account; it is retired".into(),
+        )),
+    }
+}
+
 /// A decoded page cursor: the item the next page resumes strictly after, plus
 /// the `queryState` the order that anchor was chosen from belonged to. Both
 /// fields are mandatory - see [`PageKind::decode_page_cursor`].

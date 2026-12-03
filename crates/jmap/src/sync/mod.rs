@@ -25,6 +25,7 @@ mod mail_set;
 mod mutation;
 mod page_cursor;
 mod pim;
+mod pim_route;
 mod push;
 mod registry;
 mod single_get;

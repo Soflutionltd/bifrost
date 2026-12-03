@@ -261,6 +261,14 @@ impl AccountFactory for JmapAccountFactory {
                 skipped_scopes,
             } = validate_and_seed(&client, &mail).await?;
             let self_emails = fetch_self_emails(&client, &config.credentials).await;
+            let shared_contacts = shared_contacts_accounts(
+                &client,
+                contacts.as_ref().map(crate::account::Account::id_str),
+            );
+            let shared_calendars = shared_calendars_accounts(
+                &client,
+                calendars.as_ref().map(crate::account::Account::id_str),
+            );
 
             // This gate is derived from the successfully seeded routing set,
             // never merely from the session. A foreign account skipped during
@@ -277,6 +285,8 @@ impl AccountFactory for JmapAccountFactory {
                 sieve: sieve.is_some(),
                 contacts: contacts.is_some(),
                 calendar: calendars.is_some(),
+                shared_contacts: !shared_contacts.is_empty(),
+                shared_calendar: !shared_calendars.is_empty(),
             };
             let (caps, _) = capabilities::build(&session, support)?;
 
@@ -289,6 +299,12 @@ impl AccountFactory for JmapAccountFactory {
             registry.families.contacts = contacts.map(|handle| registry.install_family(handle));
             registry.families.calendars = calendars.map(|handle| registry.install_family(handle));
             registry.families.max_delayed_send = max_delayed_send;
+            for share in shared_contacts {
+                registry.shared_contacts.insert(share);
+            }
+            for share in shared_calendars {
+                registry.shared_calendars.insert(share);
+            }
             let registry = Arc::new(registry);
             let shutdown = CancellationToken::new();
             let push_routing = Arc::new(PushRouting::from_registry(Arc::clone(&registry)));
@@ -728,6 +744,78 @@ fn foreign_mail_account_ids(
     ids.sort();
     ids.dedup();
     ids
+}
+
+/// Colleague accounts that share one PIM family (address books or
+/// calendars) with this user: non-personal session accounts advertising the
+/// family with a usable account block, other than the family primary.
+/// Independent of Mail, because a colleague can share a calendar without
+/// sharing a mailbox. Read from the session alone, with no probe: a grant
+/// made after this open surfaces on the next one, and a share revoked since
+/// is answered at its first request (`pim_route`).
+fn shared_family_accounts<C: Capability>(
+    client: &Client,
+    primary: Option<&str>,
+    usable: impl Fn(&crate::core::session::Account) -> bool,
+) -> Vec<crate::account::Account<C>> {
+    let session = client.session();
+    let mut ids: Vec<String> = session
+        .accounts()
+        .filter(|id| Some(id.as_str()) != primary)
+        .filter(|id| {
+            session.account(id).is_some_and(|account| {
+                !account.is_personal()
+                    && account.capabilities().any(|uri| uri.as_str() == C::URI)
+                    && usable(account)
+            })
+        })
+        .map(ToString::to_string)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids.into_iter()
+        .filter_map(|id| client.account::<C>(id).ok())
+        .collect()
+}
+
+fn shared_contacts_accounts(
+    client: &Client,
+    primary: Option<&str>,
+) -> Vec<crate::account::Account<capability::Contacts>> {
+    shared_family_accounts::<capability::Contacts>(client, primary, |_account| {
+        #[cfg(feature = "contacts")]
+        {
+            family_block_is_usable(
+                _account.contacts_capability_state(),
+                <capability::Contacts as Capability>::URI,
+                "shared contacts",
+            )
+        }
+        #[cfg(not(feature = "contacts"))]
+        {
+            true
+        }
+    })
+}
+
+fn shared_calendars_accounts(
+    client: &Client,
+    primary: Option<&str>,
+) -> Vec<crate::account::Account<capability::Calendars>> {
+    shared_family_accounts::<capability::Calendars>(client, primary, |_account| {
+        #[cfg(feature = "calendars")]
+        {
+            family_block_is_usable(
+                _account.calendars_capability_state(),
+                <capability::Calendars as Capability>::URI,
+                "shared calendars",
+            )
+        }
+        #[cfg(not(feature = "calendars"))]
+        {
+            true
+        }
+    })
 }
 
 struct ForeignSeed {
@@ -1842,6 +1930,8 @@ mod tests {
             sieve: families.sieve.is_some(),
             contacts: families.contacts.is_some(),
             calendar: families.calendars.is_some(),
+            shared_contacts: false,
+            shared_calendar: false,
         };
         let (caps, _) =
             crate::sync::capabilities::build(&client.session(), support).expect("session is legal");
@@ -1870,6 +1960,8 @@ mod tests {
             sieve: families.sieve.is_some(),
             contacts: families.contacts.is_some(),
             calendar: families.calendars.is_some(),
+            shared_contacts: false,
+            shared_calendar: false,
         };
         let (caps, _) = crate::sync::capabilities::build(&client.session(), support)
             .expect("optional families degrade");
@@ -2007,6 +2099,51 @@ mod tests {
             vec!["delegate".to_string()],
             "the new grant, and only the new grant, is discovered"
         );
+    }
+
+    /// A colleague's calendar is shared without a mailbox: PIM share
+    /// discovery is per family and independent of Mail. Personal siblings,
+    /// the family primary and accounts without the family are never shares,
+    /// and a share whose own family block is malformed is dropped alone.
+    #[test]
+    #[cfg(feature = "calendars")]
+    fn pim_shares_are_discovered_per_family_without_mail() {
+        let calendars = json!({"urn:ietf:params:jmap:calendars": {}});
+        let session = session_doc(
+            8,
+            100_000,
+            json!({
+                "primary": {"name": "Me", "isPersonal": true, "isReadOnly": false,
+                    "accountCapabilities": {"urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:calendars": {}}},
+                "boss": {"name": "Boss", "isPersonal": false, "isReadOnly": false,
+                    "accountCapabilities": calendars.clone()},
+                "room": {"name": "Room", "isPersonal": false, "isReadOnly": true,
+                    "accountCapabilities": calendars},
+                "archive": {"name": "Archive", "isPersonal": true, "isReadOnly": false,
+                    "accountCapabilities": {"urn:ietf:params:jmap:calendars": {}}},
+                "broken": {"name": "Broken", "isPersonal": false, "isReadOnly": false,
+                    "accountCapabilities": {"urn:ietf:params:jmap:calendars": 7}},
+                "mailonly": {"name": "Mail", "isPersonal": false, "isReadOnly": false,
+                    "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}
+            }),
+        );
+        let client = scripted_client_with_session(session, []);
+        let ids = |shares: Vec<crate::account::Account<capability::Calendars>>| {
+            shares
+                .iter()
+                .map(|share| share.id_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(shared_calendars_accounts(&client, Some("primary"))),
+            ["boss", "room"]
+        );
+        assert_eq!(
+            ids(shared_calendars_accounts(&client, Some("boss"))),
+            ["room"],
+            "the family primary is never its own share"
+        );
+        assert!(shared_contacts_accounts(&client, None).is_empty());
     }
 
     /// Build a session whose only interesting property is the advertised
@@ -3119,6 +3256,8 @@ mod tests {
                 sieve: false,
                 contacts: false,
                 calendar: false,
+                shared_contacts: false,
+                shared_calendar: false,
             },
         )
         .expect_err("a session with no core capability is refused");
@@ -3165,6 +3304,8 @@ mod tests {
                 sieve: false,
                 contacts: false,
                 calendar: false,
+                shared_contacts: false,
+                shared_calendar: false,
             },
         )
         .expect_err("a zero-valued core limit is refused");

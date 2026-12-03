@@ -648,13 +648,48 @@ Narrow edge cases, audits with no known defect, and design work.
     carries no cursor scope the placeholder now routes recovery silently; the
     old builder rejected that shape. Correct for Gmail history today, but the
     placeholder pattern hides a missing scope elsewhere.
-- **Lateral findings from the review of the November 2026 resolution batch.**
-  - JMAP: shared-account contacts and calendars have no routing door: the
-    optional families live once on `Registry::families` and select the primary
-    account (capability question).
-    **Recommendation (yardstick, not a ruling):** build routing for them, as
-    mail already has. Outlook shows a colleague's shared calendar and contacts
-    once access is granted.
+- **Lateral findings from the JMAP shared contacts and calendars routing work
+  (December 2026).** Shared PIM routing (`sync/pim_route.rs`) landed; these
+  surfaced around it and predate it.
+  - JMAP success responses are not checked against the request's `accountId`.
+    `core/response.rs` correlates by call id and method name only, so a
+    server that answers a `ContactCard/get` sent to a colleague's account with
+    the primary account's same-id card has it qualified as the colleague's and
+    stamped with the colleague's version. Same for calendars, creates and
+    mail. A server contract breach, but routing to several accounts raises the
+    stakes. Proposal: compare `accountId` on account-scoped success answers.
+  - Contact and event `/set` refusals in update, delete and RSVP go through
+    `error::answer_error` without an object scope; the cold review reports a
+    per-item `notFound` there classifies as `Protocol(Unknown)` rather than a
+    scoped `NotFound` (unverified). Single reads are scoped through
+    `single_get::require_one`.
+  - `address_book_from_jmap` (`sync/contacts.rs`) and `calendar_from_jmap`
+    (`sync/calendar_mapping.rs`) turn a missing server id into `""`. Route
+    qualification leaves an empty id bare on purpose, so a colleague's
+    collection answered without an id is listed with an id that routes to the
+    user's own account.
+  - Anchored PIM page cursors bind the account and the query method but not
+    the criteria (address book, calendar, range, search text). Two books in one
+    account whose anchor and `queryState` coincide let a cursor from book A
+    resume book B. Pre-existing for the primary; now also reachable per share.
+  - Event search's calendar filter compares the projected `calendar_id`,
+    which `calendar_mapping` picks as the lexically first `calendarIds`
+    member, so an event in calendars `a` and `b` is dropped from a search
+    scoped to `b`.
+  - The cold review reports that `bifrost-jmap` with `sync` but without
+    `contacts` or `calendars` does not build (the sync module imports the
+    gated wire modules unconditionally) and that no sweep covers that
+    combination (unverified; `jmap-sync` keeps the defaults, the feature-off
+    sweeps leave `sync` off).
+  - A bare PIM id means "the family's primary account". If the session names
+    a different contacts or calendars primary after a reopen, persisted bare
+    ids silently name objects in the new account.
+  - RSVP on a colleague's calendar answers as the signed-in user; replying on
+    the owner's behalf (delegate scheduling) is not modelled. Product question
+    for the yardstick.
+  - `sync/account.rs` submission doors spell
+    `.family(&self.registry.families.submission).cloned().clone()`: the second
+    clone copies the already-owned `Option<Slot>`. No behaviour effect.
 - **JMAP true-direction capability tests cover only Sieve and
   VacationResponse.** `true_sieve_and_vacation_flags_reach_the_wire` in
   `sync/capability_contract_tests.rs` opens the account through

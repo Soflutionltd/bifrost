@@ -936,8 +936,10 @@ observation cell, including two optional families whose account serves no Mail.
 No Mail handle is manufactured for an optional-only account.
 `Registry::families` is the session's selection of each capability's primary account, not a second table of
 per-mail-account facts. These typed slots may select different account ids;
-moving them into Mail slots would misrepresent contacts-only accounts and would
-require new shared-family routing doors. Shared submission support is already a
+moving them into Mail slots would misrepresent contacts-only accounts.
+Colleague address books and calendars are routed through per-family share
+tables (`Registry::shared_contacts`, `Registry::shared_calendars`) instead; see
+"Shared address books and calendars". Shared submission support is already a
 fact on each seeded Mail slot. A Submission account can differ from the Mail primary; send and draft workflows check a
 Mail view of that same Submission account before Email operations.
 Only successfully seeded foreign mail slots enter shared discovery, send-as
@@ -1331,7 +1333,13 @@ instead. The payload is `pim-3:ContactCard/query:` or
 `[anchor, queryState]`. JSON rather than a delimited pair on purpose: a JMAP
 id and a `queryState` are both opaque and either may contain any character a
 delimiter could be, so a delimited pair has no unambiguous split, while JSON
-escapes its own contents and both halves round-trip verbatim.
+escapes its own contents and both halves round-trip verbatim. The persisted
+cursor wraps that payload in the walked account's native accountId with the
+owner codec (`bind_account` / `unbind_account`), for the user's own account as
+for a colleague's: the same anchor and `queryState` strings can occur in two
+accounts, so the pin alone cannot tell the walks apart. A cursor bound to
+another account, or not bound at all (a pre-binding cursor), is refused with
+the restart-paging signal before I/O.
 
 - A first page sends `position: 0` and captures the response's own
   `queryState` into the cursor it mints. A continuation sends `anchor` with
@@ -1874,6 +1882,59 @@ already covers its mail, and its qualified membership appears at hydration);
 only the container row itself waits for the next `containers_list` call, and
 a whole new share still waits for reopen.
 
+### Shared address books and calendars
+
+A colleague who shares address books or calendars appears in the session as an
+`isPersonal: false` account advertising `urn:ietf:params:jmap:contacts` or
+`urn:ietf:params:jmap:calendars`, with or without Mail. At `open`,
+`shared_contacts_accounts` / `shared_calendars_accounts` read those accounts
+from the session (excluding the family primary, and dropping an account whose
+own family block is malformed) into `Registry::shared_contacts` /
+`Registry::shared_calendars`. Discovery is per family and independent of the
+Mail share topology: these accounts get no cursor scope, no owner membership
+and no push, because JMAP contacts and calendars have no sync scopes at all.
+There is no open-time probe; a grant made after open surfaces on reopen.
+
+`sync/pim_route.rs` routes every contact and calendar door. Ids use the mail
+owner codec: a bare id belongs to the family primary, a colleague's carries
+`accountId` + U+001F. The rules, each chosen for what an enterprise Outlook
+user expects:
+
+- `address_books_list` / `calendars_list` return the user's own collections,
+  then each colleague's in accountId order, ids qualified. A shared collection
+  never reports `is_default`: the default names where an unscoped create lands,
+  which is always the user's own account. A share whose listing is answered
+  `accountNotFound` or `forbidden` was revoked and is omitted (Outlook drops a
+  calendar whose share was withdrawn); any other share failure fails the
+  listing, because a collection missing from a successful answer reads as
+  deleted.
+- Collection-scoped doors (`contacts_list`, `contact_create`,
+  `contact_search`, `events_in_range`, `event_create`, `event_search`) route by
+  the named collection's owner; naming none means the family primary. There is
+  no implicit union, as for mail search. A book-scoped `contact_search` sends
+  the book as an `inAddressBook` condition.
+- Object doors route by the id's owner. A qualified id whose owner is not a
+  held share (revoked, or a primary-qualified id) is answered locally as a
+  scoped `NotFound` and never sent to the primary: unlike mail's literal
+  fallback, the user's own account takes no part in an operation on a vanished
+  colleague item.
+- A contact or event move whose destination collection has a different
+  declared owner than the object is refused `Request(Malformed)` before I/O.
+- Operations work natively inside (projection, the event search calendar
+  filter, the contact move read, patch construction) and qualify once at the
+  caller-facing boundary: object and collection ids, memberships,
+  `failed_ids`, created ids and error scopes. Provenance stays native.
+- Page cursors are bound to the native accountId of the walk (see "PIM page
+  cursors"), and versions already carry it (see "Caller versions on contact
+  and event mutations"), so neither can cross accounts.
+- RSVP on a colleague's calendar answers as the signed-in user, matching
+  `self_emails`; replying on the owner's behalf is not modelled.
+
+Capabilities advertise the contact and calendar doors when the family has a
+primary or any share. `contact_autocomplete` and `event_autocomplete` stay on
+the primary alone: autocomplete searches without naming a collection, and an
+unscoped request in a share-only family refuses `CapabilityUnavailable`.
+
 ### Known limitations
 
 - Live foreign-mailbox lifecycle is not wired. `get_stream`, `open_blob`,
@@ -1961,7 +2022,9 @@ never replace the caller state; a genuine stale state propagates as
 other-kind and empty states are refused as Unsupported before I/O: an enterprise
 user must not retry an edit forever with a token that can never match.
 Absent versions retain ordinary mutation behavior. Capabilities advertise these
-doors only when the corresponding PIM account is supported.
+doors only when the corresponding PIM family has a primary or a shared account.
+A version minted on a colleague's account carries that account's ID, so it is
+accepted only by a door the owner-qualified id routes to the same account.
 
 `ContactCard.version` and `CalendarEvent.version` expose the /get state on
 single reads and on every hydrated list/range/search item. Query state remains

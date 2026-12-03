@@ -1,7 +1,6 @@
 //! Calendar and CalendarEvent account doors.
 
 use super::calendar_mapping::*;
-use crate::account::Account as JmapProtoAccount;
 use crate::calendar::CalendarGet;
 use crate::calendar_event::query::Filter as EventFilter;
 use crate::calendar_event::{
@@ -14,35 +13,62 @@ use bifrost_types::{
     EventPatch, EventRange, EventSearchRequest, EventStatus, Page, RsvpStatus,
 };
 
-type CalendarAccount = JmapProtoAccount<crate::core::capability::Calendars>;
+pub(crate) type CalendarRoute = super::pim_route::PimRoute<crate::core::capability::Calendars>;
 
 const PAGE_LIMIT: usize = 250;
 
+/// The user's own calendars, then each colleague's, every id qualified with
+/// its owner. A shared calendar is never the default: the default names
+/// where an unscoped create lands, which is always the user's own account.
 pub(crate) fn calendars_list(
-    calendars: Option<CalendarAccount>,
+    primary: Option<CalendarRoute>,
+    shares: Vec<CalendarRoute>,
 ) -> AccountFuture<Result<Vec<Calendar>, AccountError>> {
     Box::pin(async move {
-        let calendars = require_calendars(calendars, AccountOperation::CalendarsList)?;
-        let response = calendars
-            .call(CalendarGet::new())
-            .await
-            .map_err(to_acct_err(AccountOperation::CalendarsList))?;
-        Ok(response
-            .into_list()
-            .into_iter()
-            .map(calendar_from_jmap)
-            .collect())
+        super::pim_route::union(
+            primary,
+            shares,
+            AccountOperation::CalendarsList,
+            |route| async move {
+                let response = route.call(CalendarGet::new()).await?;
+                Ok(response
+                    .into_list()
+                    .into_iter()
+                    .map(|calendar| {
+                        let mut calendar = calendar_from_jmap(calendar);
+                        calendar.id = bifrost_types::CalendarId(route.qualify(&calendar.id.0));
+                        if route.is_shared() {
+                            calendar.is_default = false;
+                        }
+                        calendar
+                    })
+                    .collect())
+            },
+        )
+        .await
     })
 }
 
+/// Project a native event onto its consumer identity: id and calendar carry
+/// the route's owner, provenance stays native.
+fn qualify_event(route: &CalendarRoute, mut event: CalendarEvent) -> CalendarEvent {
+    event.id = EventId(route.qualify(&event.id.0));
+    event.calendar_id = bifrost_types::CalendarId(route.qualify(&event.calendar_id.0));
+    event
+}
+
+/// `range.calendar_id` is native on `calendars`' account.
 pub(crate) fn events_in_range(
-    calendars: Option<CalendarAccount>,
+    calendars: CalendarRoute,
     range: EventRange,
 ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
     Box::pin(async move {
-        let calendars = require_calendars(calendars, AccountOperation::EventsInRange)?;
         let cursor = CalendarPages::decode_page_cursor(
-            range.page_cursor.clone(),
+            super::page_cursor::unbind_account(
+                range.page_cursor.clone(),
+                calendars.id_str(),
+                AccountOperation::EventsInRange,
+            )?,
             AccountOperation::EventsInRange,
         )?;
         let filter = range_filter(&range)?;
@@ -69,14 +95,17 @@ pub(crate) fn events_in_range(
             .total()
             .map(|total| usize_to_u64(total, AccountOperation::EventsInRange))
             .transpose()?;
-        let next_cursor = CalendarPages::next_cursor(
-            cursor.as_ref(),
-            response.position(),
-            response.ids(),
-            total,
-            response.query_state(),
-            AccountOperation::EventsInRange,
-        )?;
+        let next_cursor = super::page_cursor::bind_account(
+            CalendarPages::next_cursor(
+                cursor.as_ref(),
+                response.position(),
+                response.ids(),
+                total,
+                response.query_state(),
+                AccountOperation::EventsInRange,
+            )?,
+            calendars.id_str(),
+        );
         let hydrated = get_events(
             &calendars,
             response.into_ids(),
@@ -89,13 +118,14 @@ pub(crate) fn events_in_range(
             .events
             .into_iter()
             .filter(|event| range.admits(event))
+            .map(|event| qualify_event(&calendars, event))
             .collect::<Vec<_>>();
         Ok(Page {
             truncated: false,
             items: events,
             next_cursor,
             estimated_total: total,
-            failed_ids: hydrated.failed_ids,
+            failed_ids: calendars.qualify_all(hydrated.failed_ids),
             skipped_scopes: Vec::new(),
         })
     })
@@ -114,12 +144,12 @@ fn range_filter(range: &EventRange) -> Result<QueryFilter<EventFilter>, AccountE
     ]))
 }
 
+/// `event` is the native id on `calendars`' account.
 pub(crate) fn get(
-    calendars: Option<CalendarAccount>,
+    calendars: CalendarRoute,
     event: EventId,
 ) -> AccountFuture<Result<CalendarEvent, AccountError>> {
     Box::pin(async move {
-        let calendars = require_calendars(calendars, AccountOperation::EventGet)?;
         // A single-event read reports a conversion failure as itself. The
         // per-item `failed_ids` lane exists so one unrepresentable event
         // cannot destroy a page of neighbours; with a page of one there is
@@ -133,17 +163,17 @@ pub(crate) fn get(
         .await?;
         event_from_jmap(raw, AccountOperation::EventGet).map(|mut event| {
             event.version = Some(version);
-            event
+            qualify_event(&calendars, event)
         })
     })
 }
 
+/// `event.calendar_id` is native on `calendars`' account.
 pub(crate) fn create(
-    calendars: Option<CalendarAccount>,
+    calendars: CalendarRoute,
     event: EventCreate,
 ) -> AccountFuture<Result<bifrost_types::Created<EventId>, AccountError>> {
     Box::pin(async move {
-        let calendars = require_calendars(calendars, AccountOperation::EventCreate)?;
         validate_shared_recurrence(
             &event.recurrence,
             Some(&event.start),
@@ -168,17 +198,18 @@ pub(crate) fn create(
             AccountOperation::EventCreate,
             "CalendarEvent/set",
         )
-        .map(EventId))
+        .map(|id| EventId(calendars.qualify(&id))))
     })
 }
 
+/// `event` and `patch.calendar_id` are native on `calendars`' account; the
+/// caller has already refused a move across owners.
 pub(crate) fn update(
-    calendars: Option<CalendarAccount>,
+    calendars: CalendarRoute,
     event: EventId,
     patch: EventPatch,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
-        let calendars = require_calendars(calendars, AccountOperation::EventUpdate)?;
         let expected = super::mutation::caller_state(
             patch.expected_version.as_ref(),
             AccountOperation::EventUpdate,
@@ -231,19 +262,18 @@ pub(crate) fn update(
 }
 
 pub(crate) fn delete(
-    calendars: Option<CalendarAccount>,
+    calendars: CalendarRoute,
     event: EventId,
 ) -> AccountFuture<Result<(), AccountError>> {
     delete_if_version(calendars, event, None)
 }
 
 pub(crate) fn delete_if_version(
-    calendars: Option<CalendarAccount>,
+    calendars: CalendarRoute,
     event: EventId,
     expected_version: Option<bifrost_types::ServerVersion>,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
-        let calendars = require_calendars(calendars, AccountOperation::EventDelete)?;
         let expected = super::mutation::caller_state(
             expected_version.as_ref(),
             AccountOperation::EventDelete,
@@ -265,7 +295,7 @@ pub(crate) fn delete_if_version(
 }
 
 pub(crate) fn rsvp(
-    calendars: Option<CalendarAccount>,
+    calendars: CalendarRoute,
     self_emails: Vec<String>,
     event: EventId,
     status: RsvpStatus,
@@ -273,15 +303,16 @@ pub(crate) fn rsvp(
     rsvp_if_version(calendars, self_emails, event, status, None)
 }
 
+/// On a shared calendar this still answers as the signed-in user: the
+/// participant matched is one of `self_emails`, never the calendar owner.
 pub(crate) fn rsvp_if_version(
-    calendars: Option<CalendarAccount>,
+    calendars: CalendarRoute,
     self_emails: Vec<String>,
     event: EventId,
     status: RsvpStatus,
     expected_version: Option<bifrost_types::ServerVersion>,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
-        let calendars = require_calendars(calendars, AccountOperation::EventRsvp)?;
         let expected = super::mutation::caller_state(
             expected_version.as_ref(),
             AccountOperation::EventRsvp,
@@ -308,14 +339,20 @@ pub(crate) fn rsvp_if_version(
     })
 }
 
+/// `request.calendar_id` is native on `calendars`' account.
 pub(crate) fn search(
-    calendars: Option<CalendarAccount>,
+    calendars: CalendarRoute,
     request: EventSearchRequest,
 ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
     Box::pin(async move {
-        let calendars = require_calendars(calendars, AccountOperation::EventSearch)?;
-        let cursor =
-            CalendarPages::decode_page_cursor(request.page_cursor, AccountOperation::EventSearch)?;
+        let cursor = CalendarPages::decode_page_cursor(
+            super::page_cursor::unbind_account(
+                request.page_cursor,
+                calendars.id_str(),
+                AccountOperation::EventSearch,
+            )?,
+            AccountOperation::EventSearch,
+        )?;
         let query = crate::calendar_event::CalendarEventQuery::new()
             .filter(EventFilter::text(request.query.clone()))
             .limit(limit(request.limit))
@@ -358,14 +395,17 @@ pub(crate) fn search(
         } else {
             total
         };
-        let next_cursor = CalendarPages::next_cursor(
-            cursor.as_ref(),
-            response.position(),
-            response.ids(),
-            total,
-            response.query_state(),
-            AccountOperation::EventSearch,
-        )?;
+        let next_cursor = super::page_cursor::bind_account(
+            CalendarPages::next_cursor(
+                cursor.as_ref(),
+                response.position(),
+                response.ids(),
+                total,
+                response.query_state(),
+                AccountOperation::EventSearch,
+            )?,
+            calendars.id_str(),
+        );
         let hydrated = get_events(
             &calendars,
             response.into_ids(),
@@ -382,13 +422,15 @@ pub(crate) fn search(
                     .is_none_or(|calendar| event.calendar_id == *calendar)
                     && (request.include_cancelled || event.status != EventStatus::Cancelled)
             })
+            // Filtered natively above; only the result is qualified.
+            .map(|event| qualify_event(&calendars, event))
             .collect();
         Ok(Page {
             truncated: false,
             items: events,
             next_cursor,
             estimated_total: reported_total,
-            failed_ids: hydrated.failed_ids,
+            failed_ids: calendars.qualify_all(hydrated.failed_ids),
             skipped_scopes: Vec::new(),
         })
     })
@@ -402,7 +444,7 @@ struct HydratedEvents {
 }
 
 async fn get_events(
-    calendars: &CalendarAccount,
+    calendars: &CalendarRoute,
     ids: Vec<CalendarEventId>,
     operation: AccountOperation,
 ) -> Result<HydratedEvents, AccountError> {
@@ -482,7 +524,7 @@ fn reconcile_events(
 }
 
 async fn get_raw_event(
-    calendars: &CalendarAccount,
+    calendars: &CalendarRoute,
     id: CalendarEventId,
     operation: AccountOperation,
 ) -> Result<(JmapCalendarEvent, bifrost_types::ServerVersion), AccountError> {
@@ -497,15 +539,16 @@ async fn get_raw_event(
     );
     let not_found = response.not_found().contains(&id);
     let answer_context = response.answer_context;
+    let consumer_id = calendars.qualify(id.as_str());
     super::single_get::require_one(
         response.into_list(),
         |event| event.id().is_some_and(|returned| returned == id),
         not_found,
         answer_context,
-        id.as_str(),
+        &consumer_id,
         operation,
         bifrost_types::ErrorScope::Event {
-            id: EventId(id.clone().into_string()),
+            id: EventId(consumer_id.clone()),
         },
     )
     .map(|event| (event, version))
@@ -553,20 +596,6 @@ fn usize_to_u64(value: usize, operation: AccountOperation) -> Result<u64, Accoun
             None,
             bifrost_types::UnsupportedReason::DataRepresentation,
             format!("JMAP calendar total does not fit u64: {error}"),
-        )
-    })
-}
-
-fn require_calendars(
-    calendars: Option<CalendarAccount>,
-    operation: AccountOperation,
-) -> Result<CalendarAccount, AccountError> {
-    calendars.ok_or_else(|| {
-        super::error::unsupported_error(
-            operation,
-            None,
-            bifrost_types::UnsupportedReason::CapabilityUnavailable,
-            "JMAP Calendars capability is unavailable",
         )
     })
 }

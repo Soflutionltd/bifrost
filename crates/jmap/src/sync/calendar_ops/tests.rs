@@ -70,7 +70,7 @@ impl crate::test_wire::ServerDouble for SearchTransport {
     }
 }
 
-fn search_account() -> CalendarAccount {
+fn search_account() -> CalendarRoute {
     let session: crate::core::session::Session = serde_json::from_value(json!({
         "capabilities": {
             "urn:ietf:params:jmap:core": {
@@ -104,7 +104,7 @@ fn search_account() -> CalendarAccount {
         "https://example.test/.well-known/jmap",
     )
     .expect("client builds");
-    JmapProtoAccount::new(client, "primary")
+    CalendarRoute::primary(JmapProtoAccount::new(client, "primary"))
 }
 
 #[tokio::test]
@@ -157,15 +157,15 @@ async fn read_minted_event_versions_round_trip_through_writes() {
         EventTime::from_observed("2026-06-02T00:00:00Z", None),
     );
     let events = [
-        get(Some(transport.account()), EventId("one".into()))
+        get(transport.account(), EventId("one".into()))
             .await
             .unwrap(),
-        events_in_range(Some(transport.account()), range)
+        events_in_range(transport.account(), range)
             .await
             .unwrap()
             .items
             .remove(0),
-        search(Some(transport.account()), EventSearchRequest::new("one"))
+        search(transport.account(), EventSearchRequest::new("one"))
             .await
             .unwrap()
             .items
@@ -187,7 +187,7 @@ async fn read_minted_event_versions_round_trip_through_writes() {
                 .is_err()
         );
         update(
-            Some(transport.account()),
+            transport.account(),
             event.id.clone(),
             EventPatch {
                 expected_version: Some(version.clone()),
@@ -196,15 +196,11 @@ async fn read_minted_event_versions_round_trip_through_writes() {
         )
         .await
         .unwrap();
-        delete_if_version(
-            Some(transport.account()),
-            event.id.clone(),
-            Some(version.clone()),
-        )
-        .await
-        .unwrap();
+        delete_if_version(transport.account(), event.id.clone(), Some(version.clone()))
+            .await
+            .unwrap();
         rsvp_if_version(
-            Some(transport.account()),
+            transport.account(),
             vec!["attendee@example.test".into()],
             event.id,
             RsvpStatus::Accepted,
@@ -235,7 +231,7 @@ async fn caller_event_state_is_enforced_without_replacing_it() {
         });
         let stale = state == Some("old");
         let result = update(
-            Some(transport.account()),
+            transport.account(),
             EventId("one".into()),
             EventPatch {
                 expected_version: expected.clone(),
@@ -251,12 +247,8 @@ async fn caller_event_state_is_enforced_without_replacing_it() {
         } else {
             result.unwrap();
         }
-        let result = delete_if_version(
-            Some(transport.account()),
-            EventId("one".into()),
-            expected.clone(),
-        )
-        .await;
+        let result =
+            delete_if_version(transport.account(), EventId("one".into()), expected.clone()).await;
         if stale {
             assert_eq!(
                 *result.unwrap_err().kind(),
@@ -267,7 +259,7 @@ async fn caller_event_state_is_enforced_without_replacing_it() {
         }
 
         let result = rsvp_if_version(
-            Some(transport.account()),
+            transport.account(),
             Vec::new(),
             EventId("one".into()),
             RsvpStatus::Accepted,
@@ -320,7 +312,7 @@ async fn an_omitted_event_set_answer_is_a_partial_response() {
     ] {
         let transport = ScriptedQueryTransport::new(Vec::new());
         let update = update(
-            Some(transport.account()),
+            transport.account(),
             EventId("two".into()),
             EventPatch {
                 expected_version: expected.clone(),
@@ -331,7 +323,7 @@ async fn an_omitted_event_set_answer_is_a_partial_response() {
         .unwrap_err();
         assert_eq!(update.kind(), &partial, "{update:?}");
         let rsvp = rsvp_if_version(
-            Some(transport.account()),
+            transport.account(),
             Vec::new(),
             EventId("two".into()),
             RsvpStatus::Accepted,
@@ -340,20 +332,17 @@ async fn an_omitted_event_set_answer_is_a_partial_response() {
         .await
         .unwrap_err();
         assert_eq!(rsvp.kind(), &partial, "{rsvp:?}");
-        let delete = delete_if_version(
-            Some(transport.account()),
-            EventId("two".into()),
-            expected.clone(),
-        )
-        .await
-        .unwrap_err();
+        let delete =
+            delete_if_version(transport.account(), EventId("two".into()), expected.clone())
+                .await
+                .unwrap_err();
         assert_eq!(delete.kind(), &partial, "{delete:?}");
     }
     // The scripted set answers no create either: an omitted create may
     // have landed, so it reconciles rather than terminating.
     let transport = ScriptedQueryTransport::new(Vec::new());
     let create = create(
-        Some(transport.account()),
+        transport.account(),
         create_with("2026-06-02T12:00:00Z", "2026-06-02T13:00:00Z"),
     )
     .await
@@ -369,7 +358,7 @@ async fn a_created_event_without_a_usable_id_is_an_unidentified_success() {
     let call = |created: Value| async move {
         let transport = ScriptedQueryTransport::new(Vec::new()).with_created(created);
         create(
-            Some(transport.account()),
+            transport.account(),
             create_with("2026-06-02T12:00:00Z", "2026-06-02T13:00:00Z"),
         )
         .await
@@ -412,7 +401,7 @@ async fn wrong_event_version_kind_is_refused_before_io() {
         ),
     ] {
         let error = update(
-            Some(transport.account()),
+            transport.account(),
             EventId("one".into()),
             EventPatch {
                 expected_version: Some(expected_version),
@@ -436,7 +425,7 @@ async fn wrong_event_version_kind_is_refused_before_io() {
 #[tokio::test]
 async fn a_calendar_filtered_search_reports_no_server_total() {
     let unfiltered = search(
-        Some(search_account()),
+        search_account(),
         EventSearchRequest {
             include_cancelled: true,
             ..EventSearchRequest::new("standup")
@@ -448,7 +437,7 @@ async fn a_calendar_filtered_search_reports_no_server_total() {
     assert_eq!(unfiltered.estimated_total, Some(9));
 
     let filtered = search(
-        Some(search_account()),
+        search_account(),
         EventSearchRequest {
             calendar_id: Some(CalendarId("wanted".to_string())),
             include_cancelled: true,
@@ -461,12 +450,42 @@ async fn a_calendar_filtered_search_reports_no_server_total() {
     assert_eq!(filtered.estimated_total, None);
 }
 
+/// On a colleague's calendar the requested calendar arrives native and the
+/// client-side filter compares native memberships; only the events handed
+/// back carry the owner. Qualifying before the filter would drop every hit.
+#[tokio::test]
+async fn a_shared_calendar_search_filters_natively_and_qualifies_its_results() {
+    let shared = CalendarRoute::shared((*search_account()).clone());
+    let page = search(
+        shared,
+        EventSearchRequest {
+            calendar_id: Some(CalendarId("other".to_string())),
+            include_cancelled: true,
+            ..EventSearchRequest::new("standup")
+        },
+    )
+    .await
+    .expect("search");
+    let qualified = |native: &str| format!("primary\u{1f}{native}");
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|event| (event.id.0.clone(), event.calendar_id.0.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (qualified("e1"), qualified("other")),
+            (qualified("e2"), qualified("other"))
+        ]
+    );
+    assert_eq!(page.items[0].native_id, "e1");
+}
+
 /// The default search drops cancelled events client-side, and the
 /// server total (which counts them) is suppressed for the same reason as
 /// the calendar post-filter.
 #[tokio::test]
 async fn a_default_search_drops_cancelled_events_and_reports_no_total() {
-    let page = search(Some(search_account()), EventSearchRequest::new("standup"))
+    let page = search(search_account(), EventSearchRequest::new("standup"))
         .await
         .expect("search");
     assert_eq!(page.items.len(), 1);
@@ -478,7 +497,7 @@ async fn a_default_search_drops_cancelled_events_and_reports_no_total() {
 #[tokio::test]
 async fn an_include_cancelled_search_keeps_cancelled_events() {
     let page = search(
-        Some(search_account()),
+        search_account(),
         EventSearchRequest {
             include_cancelled: true,
             ..EventSearchRequest::new("standup")
@@ -900,15 +919,18 @@ fn cursor(anchor: &str, query_state: &str) -> crate::sync::page_cursor::PageCurs
 /// Build a page cursor the way a real page would have minted it, so no
 /// test hand-writes the encoding.
 fn page_cursor(anchor: &str, query_state: &str) -> bifrost_types::PageCursor {
-    CalendarPages::next_cursor(
-        None,
-        0,
-        &event_ids(&[anchor]),
-        Some(1_000),
-        query_state,
-        AccountOperation::EventsInRange,
+    crate::sync::page_cursor::bind_account(
+        CalendarPages::next_cursor(
+            None,
+            0,
+            &event_ids(&[anchor]),
+            Some(1_000),
+            query_state,
+            AccountOperation::EventsInRange,
+        )
+        .expect("valid envelope"),
+        "primary",
     )
-    .expect("valid envelope")
     .expect("cursor")
 }
 
@@ -988,14 +1010,14 @@ impl ScriptedQueryTransport {
             .collect()
     }
 
-    fn account(&self) -> CalendarAccount {
+    fn account(&self) -> CalendarRoute {
         let client = crate::client::Client::with_transport(
             self.clone(),
             calendar_session(),
             "https://example.test/.well-known/jmap",
         )
         .expect("client builds");
-        JmapProtoAccount::new(client, "primary")
+        CalendarRoute::primary(JmapProtoAccount::new(client, "primary"))
     }
 }
 
@@ -1126,7 +1148,7 @@ async fn walk_range(
     page_cursor: Option<bifrost_types::PageCursor>,
 ) -> Result<Page<CalendarEvent>, AccountError> {
     events_in_range(
-        Some(transport.account()),
+        transport.account(),
         EventRange {
             calendar_id: CalendarId("cal".to_string()),
             start: time("2026-01-01T00:00:00Z"),
@@ -1295,8 +1317,16 @@ async fn a_first_page_pins_the_state_and_anchors_on_the_query_result() {
     let page = walk_range(&transport, None).await.expect("first page");
     let minted = page.next_cursor.expect("a second page is promised");
     assert_eq!(
-        CalendarPages::decode_page_cursor(Some(minted), AccountOperation::EventsInRange)
-            .expect("decodes"),
+        CalendarPages::decode_page_cursor(
+            crate::sync::page_cursor::unbind_account(
+                Some(minted),
+                "primary",
+                AccountOperation::EventsInRange
+            )
+            .expect("bound to the walked account"),
+            AccountOperation::EventsInRange
+        )
+        .expect("decodes"),
         Some(cursor("e1", "q-first"))
     );
 }

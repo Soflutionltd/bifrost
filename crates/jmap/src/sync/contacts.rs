@@ -15,6 +15,7 @@ use bifrost_types::{
 };
 use serde_json::{Map, Value, json};
 
+#[cfg(test)]
 use crate::account::Account as JmapProtoAccount;
 use crate::address_book::{AddressBookGet, AddressBookId as JmapAddressBookId};
 use crate::contact_card::query::Filter as ContactFilter;
@@ -25,35 +26,68 @@ use crate::contact_card::{
 use crate::core::SetCreate;
 use crate::sync::page_cursor::PageKind;
 
+#[cfg(test)]
 type ContactAccount = JmapProtoAccount<crate::core::capability::Contacts>;
+pub(crate) type ContactRoute = super::pim_route::PimRoute<crate::core::capability::Contacts>;
 
 const PAGE_LIMIT: usize = 100;
 
+/// The user's own address books, then each colleague's, every id qualified
+/// with its owner. A shared book is never the default: the default names
+/// where an unscoped create lands, which is always the user's own account.
 pub(crate) fn address_books_list(
-    contacts: Option<ContactAccount>,
+    primary: Option<ContactRoute>,
+    shares: Vec<ContactRoute>,
 ) -> AccountFuture<Result<Vec<AddressBook>, AccountError>> {
     Box::pin(async move {
-        let contacts = require_contacts(contacts, AccountOperation::AddressBooksList)?;
-        let response = contacts
-            .call(AddressBookGet::new())
-            .await
-            .map_err(to_acct_err(AccountOperation::AddressBooksList))?;
-        Ok(response
-            .into_list()
-            .into_iter()
-            .map(address_book_from_jmap)
-            .collect())
+        super::pim_route::union(
+            primary,
+            shares,
+            AccountOperation::AddressBooksList,
+            |route| async move {
+                let response = route.call(AddressBookGet::new()).await?;
+                Ok(response
+                    .into_list()
+                    .into_iter()
+                    .map(|book| {
+                        let mut book = address_book_from_jmap(book);
+                        book.id = SharedAddressBookId(route.qualify(&book.id.0));
+                        if route.is_shared() {
+                            book.is_default = false;
+                        }
+                        book
+                    })
+                    .collect())
+            },
+        )
+        .await
     })
 }
 
+/// Project a native card onto its consumer identity: id and membership
+/// carry the route's owner, provenance stays native.
+fn qualify_card(route: &ContactRoute, mut card: ContactCard) -> ContactCard {
+    card.id = ContactId(route.qualify(&card.id.0));
+    card.address_book_id = card
+        .address_book_id
+        .map(|book| SharedAddressBookId(route.qualify(&book.0)));
+    card
+}
+
 pub(crate) fn list(
-    contacts: Option<ContactAccount>,
+    contacts: ContactRoute,
     address_book: Option<SharedAddressBookId>,
     page_cursor: Option<bifrost_types::PageCursor>,
 ) -> AccountFuture<Result<Page<ContactCard>, AccountError>> {
     Box::pin(async move {
-        let contacts = require_contacts(contacts, AccountOperation::ContactsList)?;
-        let cursor = ContactPages::decode_page_cursor(page_cursor, AccountOperation::ContactsList)?;
+        let cursor = ContactPages::decode_page_cursor(
+            super::page_cursor::unbind_account(
+                page_cursor,
+                contacts.id_str(),
+                AccountOperation::ContactsList,
+            )?,
+            AccountOperation::ContactsList,
+        )?;
         let mut query = ContactCardQuery::new()
             .limit(PAGE_LIMIT)
             .calculate_total(true);
@@ -81,14 +115,17 @@ pub(crate) fn list(
             .total()
             .map(|total| usize_to_u64(total, AccountOperation::ContactsList))
             .transpose()?;
-        let next_cursor = ContactPages::next_cursor(
-            cursor.as_ref(),
-            query_response.position(),
-            query_response.ids(),
-            total,
-            query_response.query_state(),
-            AccountOperation::ContactsList,
-        )?;
+        let next_cursor = super::page_cursor::bind_account(
+            ContactPages::next_cursor(
+                cursor.as_ref(),
+                query_response.position(),
+                query_response.ids(),
+                total,
+                query_response.query_state(),
+                AccountOperation::ContactsList,
+            )?,
+            contacts.id_str(),
+        );
         let hydrated = get_cards(
             &contacts,
             query_response.into_ids(),
@@ -106,12 +143,12 @@ pub(crate) fn list(
     })
 }
 
+/// `contact` is the native id on `contacts`' account.
 pub(crate) fn get(
-    contacts: Option<ContactAccount>,
+    contacts: ContactRoute,
     contact: ContactId,
 ) -> AccountFuture<Result<ContactCard, AccountError>> {
     Box::pin(async move {
-        let contacts = require_contacts(contacts, AccountOperation::ContactGet)?;
         let operation = AccountOperation::ContactGet;
         let id = ContactCardId::new(contact.0.clone());
         let response = contacts
@@ -125,30 +162,31 @@ pub(crate) fn get(
         );
         let not_found = response.not_found().contains(&id);
         let answer_context = response.answer_context;
+        let consumer_id = contacts.qualify(&contact.0);
         let card = super::single_get::require_one(
             response.into_list(),
             |card| card.id().is_some_and(|returned| returned == id),
             not_found,
             answer_context,
-            &contact.0,
+            &consumer_id,
             operation,
             bifrost_types::ErrorScope::Contact {
-                id: contact.clone(),
+                id: ContactId(consumer_id.clone()),
             },
         )?;
         contact_from_jmap(card, operation).map(|mut card| {
             card.version = Some(version);
-            card
+            qualify_card(&contacts, card)
         })
     })
 }
 
+/// `contact.address_book_id` is native on `contacts`' account.
 pub(crate) fn create(
-    contacts: Option<ContactAccount>,
+    contacts: ContactRoute,
     contact: ContactCreate,
 ) -> AccountFuture<Result<bifrost_types::Created<ContactId>, AccountError>> {
     Box::pin(async move {
-        let contacts = require_contacts(contacts, AccountOperation::ContactCreate)?;
         let mut set = ContactCardSet::new();
         let create_id = set.create_item(jmap_create_from_contact(&contact));
         let mut response = contacts
@@ -163,17 +201,18 @@ pub(crate) fn create(
             AccountOperation::ContactCreate,
             "ContactCard/set",
         )
-        .map(ContactId))
+        .map(|id| ContactId(contacts.qualify(&id))))
     })
 }
 
+/// `contact` and `patch.address_book_id` are native on `contacts`' account;
+/// the caller has already refused a move across owners.
 pub(crate) fn update(
-    contacts: Option<ContactAccount>,
+    contacts: ContactRoute,
     contact: ContactId,
     patch: ContactPatch,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
-        let contacts = require_contacts(contacts, AccountOperation::ContactUpdate)?;
         let expected = super::mutation::caller_state(
             patch.expected_version.as_ref(),
             AccountOperation::ContactUpdate,
@@ -197,17 +236,19 @@ pub(crate) fn update(
                 .map_err(to_acct_err(operation))?;
             let not_found = response.not_found().contains(&id);
             let answer_context = response.answer_context;
+            let consumer_id = contacts.qualify(id.as_str());
             let card = super::single_get::require_one(
                 response.into_list(),
                 |card| card.id().is_some_and(|returned| returned == id),
                 not_found,
                 answer_context,
-                id.as_str(),
+                &consumer_id,
                 operation,
                 bifrost_types::ErrorScope::Contact {
-                    id: ContactId(id.as_str().to_string()),
+                    id: ContactId(consumer_id.clone()),
                 },
             )?;
+            // Native membership: it feeds the native patch below.
             contact_from_jmap(card, operation)?.address_book_id
         } else {
             None
@@ -232,19 +273,18 @@ pub(crate) fn update(
 }
 
 pub(crate) fn delete(
-    contacts: Option<ContactAccount>,
+    contacts: ContactRoute,
     contact: ContactId,
 ) -> AccountFuture<Result<(), AccountError>> {
     delete_if_version(contacts, contact, None)
 }
 
 pub(crate) fn delete_if_version(
-    contacts: Option<ContactAccount>,
+    contacts: ContactRoute,
     contact: ContactId,
     expected_version: Option<bifrost_types::ServerVersion>,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
-        let contacts = require_contacts(contacts, AccountOperation::ContactDelete)?;
         let expected = super::mutation::caller_state(
             expected_version.as_ref(),
             AccountOperation::ContactDelete,
@@ -265,21 +305,38 @@ pub(crate) fn delete_if_version(
     })
 }
 
+/// `request.address_book_id` is native on `contacts`' account. A named book
+/// scopes the server-side query, so its hits and total are that book's.
 pub(crate) fn search(
-    contacts: Option<ContactAccount>,
+    contacts: ContactRoute,
     request: ContactSearchRequest,
 ) -> AccountFuture<Result<Page<ContactCard>, AccountError>> {
     Box::pin(async move {
-        let contacts = require_contacts(contacts, AccountOperation::ContactSearch)?;
-        let cursor =
-            ContactPages::decode_page_cursor(request.page_cursor, AccountOperation::ContactSearch)?;
+        let cursor = ContactPages::decode_page_cursor(
+            super::page_cursor::unbind_account(
+                request.page_cursor,
+                contacts.id_str(),
+                AccountOperation::ContactSearch,
+            )?,
+            AccountOperation::ContactSearch,
+        )?;
         let limit = request
             .limit
             .and_then(|limit| usize::try_from(limit).ok())
             .unwrap_or(PAGE_LIMIT);
+        let text = crate::core::query::Filter::from(ContactFilter::text(request.query));
+        let filter = match request.address_book_id {
+            Some(book) => crate::core::query::Filter::and(vec![
+                text,
+                crate::core::query::Filter::from(ContactFilter::in_address_book(
+                    JmapAddressBookId::new(book.0),
+                )),
+            ]),
+            None => text,
+        };
         let query = ContactCardQuery::new()
             .limit(limit)
-            .filter(ContactFilter::text(request.query))
+            .filter(filter)
             .calculate_total(true);
         let query = ContactPages::anchor_query(query, cursor.as_ref());
         let query_response = contacts
@@ -300,14 +357,17 @@ pub(crate) fn search(
             .total()
             .map(|total| usize_to_u64(total, AccountOperation::ContactSearch))
             .transpose()?;
-        let next_cursor = ContactPages::next_cursor(
-            cursor.as_ref(),
-            query_response.position(),
-            query_response.ids(),
-            total,
-            query_response.query_state(),
-            AccountOperation::ContactSearch,
-        )?;
+        let next_cursor = super::page_cursor::bind_account(
+            ContactPages::next_cursor(
+                cursor.as_ref(),
+                query_response.position(),
+                query_response.ids(),
+                total,
+                query_response.query_state(),
+                AccountOperation::ContactSearch,
+            )?,
+            contacts.id_str(),
+        );
         let hydrated = get_cards(
             &contacts,
             query_response.into_ids(),
@@ -335,8 +395,10 @@ struct HydratedCards {
     failed_ids: Vec<String>,
 }
 
+/// Hydrate a page and project it onto consumer identities (qualified card
+/// ids, memberships and `failed_ids`).
 async fn get_cards(
-    contacts: &ContactAccount,
+    contacts: &ContactRoute,
     ids: Vec<ContactCardId>,
     operation: AccountOperation,
 ) -> Result<HydratedCards, AccountError> {
@@ -367,8 +429,11 @@ async fn get_cards(
         card.version = Some(version.clone());
     }
     Ok(HydratedCards {
-        cards,
-        failed_ids: unanswered,
+        cards: cards
+            .into_iter()
+            .map(|card| qualify_card(contacts, card))
+            .collect(),
+        failed_ids: contacts.qualify_all(unanswered),
     })
 }
 
@@ -1042,20 +1107,6 @@ fn usize_to_u64(value: usize, operation: AccountOperation) -> Result<u64, Accoun
     })
 }
 
-fn require_contacts(
-    contacts: Option<ContactAccount>,
-    operation: AccountOperation,
-) -> Result<ContactAccount, AccountError> {
-    contacts.ok_or_else(|| {
-        super::error::unsupported_error(
-            operation,
-            None,
-            bifrost_types::UnsupportedReason::CapabilityUnavailable,
-            "JMAP contacts capability is unavailable",
-        )
-    })
-}
-
 fn unsupported(operation: AccountOperation, message: &str) -> AccountError {
     super::error::unsupported_error(
         operation,
@@ -1085,7 +1136,7 @@ mod tests {
         )
         .expect("client builds");
         let error = get(
-            Some(ContactAccount::new(client, "primary")),
+            ContactRoute::primary(ContactAccount::new(client, "primary")),
             ContactId("c1".into()),
         )
         .await
@@ -1222,6 +1273,10 @@ mod tests {
             .expect("client builds");
             ContactAccount::new(client, "primary")
         }
+
+        fn route(&self) -> ContactRoute {
+            ContactRoute::primary(self.account())
+        }
     }
 
     // A double's `expect` asserts what the client sent; it is not an error path.
@@ -1305,15 +1360,18 @@ mod tests {
     /// Build a page cursor the way a real page would have minted it, so no
     /// test hand-writes the encoding.
     fn page_cursor(anchor: &str, query_state: &str) -> bifrost_types::PageCursor {
-        ContactPages::next_cursor(
-            None,
-            0,
-            &ids(&[anchor]),
-            Some(1_000),
-            query_state,
-            AccountOperation::ContactsList,
+        super::super::page_cursor::bind_account(
+            ContactPages::next_cursor(
+                None,
+                0,
+                &ids(&[anchor]),
+                Some(1_000),
+                query_state,
+                AccountOperation::ContactsList,
+            )
+            .expect("valid envelope"),
+            "primary",
         )
-        .expect("valid envelope")
         .expect("cursor")
     }
 
@@ -1366,7 +1424,7 @@ mod tests {
         ] {
             let transport = ScriptedQueryTransport::new(Vec::new());
             let update = update(
-                Some(transport.account()),
+                transport.route(),
                 ContactId("two".into()),
                 ContactPatch {
                     expected_version: expected.clone(),
@@ -1376,19 +1434,16 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(update.kind(), &partial, "{update:?}");
-            let delete = delete_if_version(
-                Some(transport.account()),
-                ContactId("two".into()),
-                expected.clone(),
-            )
-            .await
-            .unwrap_err();
+            let delete =
+                delete_if_version(transport.route(), ContactId("two".into()), expected.clone())
+                    .await
+                    .unwrap_err();
             assert_eq!(delete.kind(), &partial, "{delete:?}");
         }
         // The scripted set answers no create either: an omitted create may
         // have landed, so it reconciles rather than terminating.
         let transport = ScriptedQueryTransport::new(Vec::new());
-        let create = create(Some(transport.account()), ContactCreate::default())
+        let create = create(transport.route(), ContactCreate::default())
             .await
             .unwrap_err();
         assert_eq!(create.kind(), &partial, "{create:?}");
@@ -1402,14 +1457,14 @@ mod tests {
         for entry in [json!({}), json!({"id": ""})] {
             let transport =
                 ScriptedQueryTransport::new(Vec::new()).with_created(json!({"c0": entry}));
-            let created = create(Some(transport.account()), ContactCreate::default())
+            let created = create(transport.route(), ContactCreate::default())
                 .await
                 .expect("an acknowledged create is a success");
             crate::sync::error::assert_unidentified_create(&created);
         }
         let transport =
             ScriptedQueryTransport::new(Vec::new()).with_created(json!({"c0": {"id": "card-1"}}));
-        let created = create(Some(transport.account()), ContactCreate::default())
+        let created = create(transport.route(), ContactCreate::default())
             .await
             .expect("a usable created id");
         assert_eq!(created.id(), Some(&ContactId("card-1".into())));
@@ -1428,15 +1483,15 @@ mod tests {
             2
         ]);
         let cards = [
-            get(Some(transport.account()), ContactId("one".into()))
+            get(transport.route(), ContactId("one".into()))
                 .await
                 .unwrap(),
-            list(Some(transport.account()), None, None)
+            list(transport.route(), None, None)
                 .await
                 .unwrap()
                 .items
                 .remove(0),
-            search(Some(transport.account()), ContactSearchRequest::new("one"))
+            search(transport.route(), ContactSearchRequest::new("one"))
                 .await
                 .unwrap()
                 .items
@@ -1458,7 +1513,7 @@ mod tests {
                     .is_err()
             );
             update(
-                Some(transport.account()),
+                transport.route(),
                 card.id.clone(),
                 ContactPatch {
                     expected_version: Some(version.clone()),
@@ -1467,7 +1522,7 @@ mod tests {
             )
             .await
             .unwrap();
-            delete_if_version(Some(transport.account()), card.id, Some(version))
+            delete_if_version(transport.route(), card.id, Some(version))
                 .await
                 .unwrap();
         }
@@ -1493,7 +1548,7 @@ mod tests {
             });
             let stale = state == Some("old");
             let result = update(
-                Some(transport.account()),
+                transport.route(),
                 ContactId("one".into()),
                 ContactPatch {
                     expected_version: expected.clone(),
@@ -1509,12 +1564,9 @@ mod tests {
             } else {
                 result.unwrap();
             }
-            let result = delete_if_version(
-                Some(transport.account()),
-                ContactId("one".into()),
-                expected.clone(),
-            )
-            .await;
+            let result =
+                delete_if_version(transport.route(), ContactId("one".into()), expected.clone())
+                    .await;
             if stale {
                 assert_eq!(
                     *result.unwrap_err().kind(),
@@ -1567,7 +1619,7 @@ mod tests {
             ),
         ] {
             let error = update(
-                Some(transport.account()),
+                transport.route(),
                 ContactId("one".into()),
                 ContactPatch {
                     expected_version: Some(expected_version),
@@ -1613,7 +1665,7 @@ mod tests {
         let mut seen: Vec<String> = Vec::new();
         let mut cursor: Option<bifrost_types::PageCursor> = None;
         loop {
-            let page = list(Some(transport.account()), None, cursor.take())
+            let page = list(transport.route(), None, cursor.take())
                 .await
                 .expect("page");
             seen.extend(page.items.iter().map(|card| card.id.0.clone()));
@@ -1659,12 +1711,12 @@ mod tests {
             },
         ]);
 
-        let first = list(Some(transport.account()), None, None)
+        let first = list(transport.route(), None, None)
             .await
             .expect("first page");
         let cursor = first.next_cursor.expect("a second page is promised");
 
-        let error = list(Some(transport.account()), None, Some(cursor))
+        let error = list(transport.route(), None, Some(cursor))
             .await
             .expect_err("a moved result set must not page on");
         assert_eq!(
@@ -1688,13 +1740,9 @@ mod tests {
             query_state: "q2",
         }]);
 
-        let error = list(
-            Some(transport.account()),
-            None,
-            Some(page_cursor("c1", "q1")),
-        )
-        .await
-        .expect_err("a moved result set must not page on");
+        let error = list(transport.route(), None, Some(page_cursor("c1", "q1")))
+            .await
+            .expect_err("a moved result set must not page on");
         assert_eq!(
             error.kind(),
             &bifrost_types::AccountErrorKind::ConcurrencyConflict
@@ -1725,13 +1773,9 @@ mod tests {
             query_state: "q2",
         }]);
 
-        let error = list(
-            Some(transport.account()),
-            None,
-            Some(page_cursor("c1", "q1")),
-        )
-        .await
-        .expect_err("an empty page under a moved state must not read as done");
+        let error = list(transport.route(), None, Some(page_cursor("c1", "q1")))
+            .await
+            .expect_err("an empty page under a moved state must not read as done");
         assert_eq!(
             error.kind(),
             &bifrost_types::AccountErrorKind::ConcurrencyConflict
@@ -1753,13 +1797,21 @@ mod tests {
             query_state: "q-first",
         }]);
 
-        let page = list(Some(transport.account()), None, None)
+        let page = list(transport.route(), None, None)
             .await
             .expect("first page");
         let minted = page.next_cursor.expect("a second page is promised");
         assert_eq!(
-            ContactPages::decode_page_cursor(Some(minted), AccountOperation::ContactsList)
-                .expect("decodes"),
+            ContactPages::decode_page_cursor(
+                super::super::page_cursor::unbind_account(
+                    Some(minted),
+                    "primary",
+                    AccountOperation::ContactsList
+                )
+                .expect("bound to the walked account"),
+                AccountOperation::ContactsList
+            )
+            .expect("decodes"),
             Some(cursor("c1", "q-first"))
         );
     }
@@ -1808,7 +1860,7 @@ mod tests {
     #[tokio::test]
     async fn a_lost_anchor_on_an_anchored_page_is_a_concurrency_conflict() {
         let anchored = list(
-            Some(anchor_lost_account()),
+            ContactRoute::primary(anchor_lost_account()),
             None,
             Some(page_cursor("c1", "q1")),
         )
@@ -1891,7 +1943,7 @@ mod tests {
         let account = ContactAccount::new(client, "primary");
 
         let error = update(
-            Some(account),
+            ContactRoute::primary(account),
             ContactId("c1".to_string()),
             ContactPatch {
                 address_book_id: Some(SharedAddressBookId("book-new".to_string())),
@@ -1933,7 +1985,7 @@ mod tests {
                 )
                 .expect("client builds");
                 let error = update(
-                    Some(ContactAccount::new(client, "primary")),
+                    ContactRoute::primary(ContactAccount::new(client, "primary")),
                     ContactId("c1".into()),
                     ContactPatch {
                         address_book_id: Some(SharedAddressBookId("new".into())),

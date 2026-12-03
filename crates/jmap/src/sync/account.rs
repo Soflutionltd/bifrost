@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use bifrost_types::{
     Account, AccountCapabilities, AccountError, AccountFuture, AccountOperation, AccountStream,
     AddressBook, AddressBookId, AttachmentHandle, BlobHandle, ByteRange, Calendar, CalendarEvent,
-    ChangeCursor, CloudUploadMeta, ContactCard, ContactCreate, ContactId, ContactPatch,
+    CalendarId, ChangeCursor, CloudUploadMeta, ContactCard, ContactCreate, ContactId, ContactPatch,
     ContactSearchRequest, ContainerId, ContainerKind, ContainerList, CostClass, CursorDescriptor,
     CursorEstablishment, CursorScope, DirectoryCard, DirectoryGroup, DirectoryGroupId,
     DirectoryGroupMember, DraftHandle, DraftPatch, ErrorScope, EventCreate, EventId, EventPatch,
@@ -28,6 +28,13 @@ use super::{
     blob, calendar_ops, changes, contacts, discover, filters, hydrate, inventory, mutation, pim,
     push, state,
 };
+
+use super::pim_route::{Operand, PimFamily};
+
+/// A door refused before any I/O.
+fn refused<T: Send + 'static>(error: AccountError) -> AccountFuture<Result<T, AccountError>> {
+    Box::pin(async move { Err(error) })
+}
 
 pub(crate) type CloseCompletion =
     futures::future::Shared<futures::future::BoxFuture<'static, Result<(), AccountError>>>;
@@ -107,6 +114,25 @@ impl JmapAccount {
             subscription_seq: AtomicU64::new(1),
             lifecycle_topology: Arc::new(Mutex::new(lifecycle_topology)),
         }
+    }
+
+    /// The contact family's routing table: the primary address-book account
+    /// and every colleague account sharing address books with this user.
+    fn contacts_family(&self) -> PimFamily<'_, crate::core::capability::Contacts> {
+        PimFamily::new(
+            self.registry.family(&self.registry.families.contacts),
+            &self.registry.shared_contacts,
+            "JMAP contacts capability is unavailable",
+        )
+    }
+
+    /// The calendar family's routing table, as [`Self::contacts_family`].
+    fn calendars_family(&self) -> PimFamily<'_, crate::core::capability::Calendars> {
+        PimFamily::new(
+            self.registry.family(&self.registry.families.calendars),
+            &self.registry.shared_calendars,
+            "JMAP Calendars capability is unavailable",
+        )
     }
 
     pub(crate) fn slot_for_scope(&self, scope: &CursorScope) -> &super::registry::Slot {
@@ -1215,11 +1241,12 @@ impl Account for JmapAccount {
     }
 
     fn address_books_list(&self) -> AccountFuture<Result<Vec<AddressBook>, AccountError>> {
-        contacts::address_books_list(
-            self.registry
-                .family(&self.registry.families.contacts)
-                .map(|slot| slot.mail.clone()),
-        )
+        let family = self.contacts_family();
+        if family.is_empty() {
+            return refused(family.unavailable(AccountOperation::AddressBooksList));
+        }
+        let (primary, shares) = family.all();
+        contacts::address_books_list(primary, shares)
     }
 
     fn contacts_list(
@@ -1227,57 +1254,78 @@ impl Account for JmapAccount {
         address_book: Option<AddressBookId>,
         page_cursor: Option<bifrost_types::PageCursor>,
     ) -> AccountFuture<Result<Page<ContactCard>, AccountError>> {
-        contacts::list(
-            self.registry
-                .family(&self.registry.families.contacts)
-                .map(|slot| slot.mail.clone()),
-            address_book,
-            page_cursor,
-        )
+        match self.contacts_family().route_container(
+            address_book.as_ref().map(|book| book.0.as_str()),
+            Operand::AddressBook,
+            AccountOperation::ContactsList,
+        ) {
+            Ok((route, book)) => contacts::list(route, book.map(AddressBookId), page_cursor),
+            Err(error) => refused(error),
+        }
     }
 
     fn contact_get(&self, contact: ContactId) -> AccountFuture<Result<ContactCard, AccountError>> {
-        contacts::get(
-            self.registry
-                .family(&self.registry.families.contacts)
-                .map(|slot| slot.mail.clone()),
-            contact,
-        )
+        match self.contacts_family().route(
+            &contact.0,
+            Operand::Contact,
+            AccountOperation::ContactGet,
+        ) {
+            Ok((route, native)) => contacts::get(route, ContactId(native)),
+            Err(error) => refused(error),
+        }
     }
 
     fn contact_create(
         &self,
-        contact: ContactCreate,
+        mut contact: ContactCreate,
     ) -> AccountFuture<Result<bifrost_types::Created<ContactId>, AccountError>> {
-        contacts::create(
-            self.registry
-                .family(&self.registry.families.contacts)
-                .map(|slot| slot.mail.clone()),
-            contact,
-        )
+        match self.contacts_family().route_container(
+            contact.address_book_id.as_ref().map(|book| book.0.as_str()),
+            Operand::AddressBook,
+            AccountOperation::ContactCreate,
+        ) {
+            Ok((route, book)) => {
+                contact.address_book_id = book.map(AddressBookId);
+                contacts::create(route, contact)
+            }
+            Err(error) => refused(error),
+        }
     }
 
     fn contact_update(
         &self,
         contact: ContactId,
-        patch: ContactPatch,
+        mut patch: ContactPatch,
     ) -> AccountFuture<Result<(), AccountError>> {
-        contacts::update(
-            self.registry
-                .family(&self.registry.families.contacts)
-                .map(|slot| slot.mail.clone()),
-            contact,
-            patch,
-        )
+        let operation = AccountOperation::ContactUpdate;
+        let routed = (|| {
+            if let Some(book) = &patch.address_book_id {
+                let native = super::pim_route::same_owner_destination(
+                    &contact.0,
+                    Operand::Contact,
+                    &book.0,
+                    operation,
+                )?;
+                patch.address_book_id = Some(AddressBookId(native));
+            }
+            self.contacts_family()
+                .route(&contact.0, Operand::Contact, operation)
+        })();
+        match routed {
+            Ok((route, native)) => contacts::update(route, ContactId(native), patch),
+            Err(error) => refused(error),
+        }
     }
 
     fn contact_delete(&self, contact: ContactId) -> AccountFuture<Result<(), AccountError>> {
-        contacts::delete(
-            self.registry
-                .family(&self.registry.families.contacts)
-                .map(|slot| slot.mail.clone()),
-            contact,
-        )
+        match self.contacts_family().route(
+            &contact.0,
+            Operand::Contact,
+            AccountOperation::ContactDelete,
+        ) {
+            Ok((route, native)) => contacts::delete(route, ContactId(native)),
+            Err(error) => refused(error),
+        }
     }
 
     fn contact_delete_if_version(
@@ -1285,25 +1333,33 @@ impl Account for JmapAccount {
         contact: ContactId,
         expected_version: Option<bifrost_types::ServerVersion>,
     ) -> AccountFuture<Result<(), AccountError>> {
-        contacts::delete_if_version(
-            self.registry
-                .family(&self.registry.families.contacts)
-                .map(|slot| slot.mail.clone()),
-            contact,
-            expected_version,
-        )
+        match self.contacts_family().route(
+            &contact.0,
+            Operand::Contact,
+            AccountOperation::ContactDelete,
+        ) {
+            Ok((route, native)) => {
+                contacts::delete_if_version(route, ContactId(native), expected_version)
+            }
+            Err(error) => refused(error),
+        }
     }
 
     fn contact_search(
         &self,
-        request: ContactSearchRequest,
+        mut request: ContactSearchRequest,
     ) -> AccountFuture<Result<Page<ContactCard>, AccountError>> {
-        contacts::search(
-            self.registry
-                .family(&self.registry.families.contacts)
-                .map(|slot| slot.mail.clone()),
-            request,
-        )
+        match self.contacts_family().route_container(
+            request.address_book_id.as_ref().map(|book| book.0.as_str()),
+            Operand::AddressBook,
+            AccountOperation::ContactSearch,
+        ) {
+            Ok((route, book)) => {
+                request.address_book_id = book.map(AddressBookId);
+                contacts::search(route, request)
+            }
+            Err(error) => refused(error),
+        }
     }
 
     fn directory_search(
@@ -1349,67 +1405,91 @@ impl Account for JmapAccount {
     }
 
     fn calendars_list(&self) -> AccountFuture<Result<Vec<Calendar>, AccountError>> {
-        calendar_ops::calendars_list(
-            self.registry
-                .family(&self.registry.families.calendars)
-                .map(|slot| slot.mail.clone()),
-        )
+        let family = self.calendars_family();
+        if family.is_empty() {
+            return refused(family.unavailable(AccountOperation::CalendarsList));
+        }
+        let (primary, shares) = family.all();
+        calendar_ops::calendars_list(primary, shares)
     }
 
     fn events_in_range(
         &self,
-        range: EventRange,
+        mut range: EventRange,
     ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
-        calendar_ops::events_in_range(
-            self.registry
-                .family(&self.registry.families.calendars)
-                .map(|slot| slot.mail.clone()),
-            range,
-        )
+        match self.calendars_family().route(
+            &range.calendar_id.0,
+            Operand::Calendar,
+            AccountOperation::EventsInRange,
+        ) {
+            Ok((route, calendar)) => {
+                range.calendar_id = CalendarId(calendar);
+                calendar_ops::events_in_range(route, range)
+            }
+            Err(error) => refused(error),
+        }
     }
 
     fn event_get(&self, event: EventId) -> AccountFuture<Result<CalendarEvent, AccountError>> {
-        calendar_ops::get(
-            self.registry
-                .family(&self.registry.families.calendars)
-                .map(|slot| slot.mail.clone()),
-            event,
-        )
+        match self
+            .calendars_family()
+            .route(&event.0, Operand::Event, AccountOperation::EventGet)
+        {
+            Ok((route, native)) => calendar_ops::get(route, EventId(native)),
+            Err(error) => refused(error),
+        }
     }
 
     fn event_create(
         &self,
-        event: EventCreate,
+        mut event: EventCreate,
     ) -> AccountFuture<Result<bifrost_types::Created<EventId>, AccountError>> {
-        calendar_ops::create(
-            self.registry
-                .family(&self.registry.families.calendars)
-                .map(|slot| slot.mail.clone()),
-            event,
-        )
+        match self.calendars_family().route(
+            &event.calendar_id.0,
+            Operand::Calendar,
+            AccountOperation::EventCreate,
+        ) {
+            Ok((route, calendar)) => {
+                event.calendar_id = CalendarId(calendar);
+                calendar_ops::create(route, event)
+            }
+            Err(error) => refused(error),
+        }
     }
 
     fn event_update(
         &self,
         event: EventId,
-        patch: EventPatch,
+        mut patch: EventPatch,
     ) -> AccountFuture<Result<(), AccountError>> {
-        calendar_ops::update(
-            self.registry
-                .family(&self.registry.families.calendars)
-                .map(|slot| slot.mail.clone()),
-            event,
-            patch,
-        )
+        let operation = AccountOperation::EventUpdate;
+        let routed = (|| {
+            if let Some(calendar) = &patch.calendar_id {
+                let native = super::pim_route::same_owner_destination(
+                    &event.0,
+                    Operand::Event,
+                    &calendar.0,
+                    operation,
+                )?;
+                patch.calendar_id = Some(CalendarId(native));
+            }
+            self.calendars_family()
+                .route(&event.0, Operand::Event, operation)
+        })();
+        match routed {
+            Ok((route, native)) => calendar_ops::update(route, EventId(native), patch),
+            Err(error) => refused(error),
+        }
     }
 
     fn event_delete(&self, event: EventId) -> AccountFuture<Result<(), AccountError>> {
-        calendar_ops::delete(
-            self.registry
-                .family(&self.registry.families.calendars)
-                .map(|slot| slot.mail.clone()),
-            event,
-        )
+        match self
+            .calendars_family()
+            .route(&event.0, Operand::Event, AccountOperation::EventDelete)
+        {
+            Ok((route, native)) => calendar_ops::delete(route, EventId(native)),
+            Err(error) => refused(error),
+        }
     }
 
     fn event_delete_if_version(
@@ -1417,13 +1497,15 @@ impl Account for JmapAccount {
         event: EventId,
         expected_version: Option<bifrost_types::ServerVersion>,
     ) -> AccountFuture<Result<(), AccountError>> {
-        calendar_ops::delete_if_version(
-            self.registry
-                .family(&self.registry.families.calendars)
-                .map(|slot| slot.mail.clone()),
-            event,
-            expected_version,
-        )
+        match self
+            .calendars_family()
+            .route(&event.0, Operand::Event, AccountOperation::EventDelete)
+        {
+            Ok((route, native)) => {
+                calendar_ops::delete_if_version(route, EventId(native), expected_version)
+            }
+            Err(error) => refused(error),
+        }
     }
 
     fn event_rsvp(
@@ -1431,14 +1513,15 @@ impl Account for JmapAccount {
         event: EventId,
         status: RsvpStatus,
     ) -> AccountFuture<Result<(), AccountError>> {
-        calendar_ops::rsvp(
-            self.registry
-                .family(&self.registry.families.calendars)
-                .map(|slot| slot.mail.clone()),
-            self.self_emails.clone(),
-            event,
-            status,
-        )
+        match self
+            .calendars_family()
+            .route(&event.0, Operand::Event, AccountOperation::EventRsvp)
+        {
+            Ok((route, native)) => {
+                calendar_ops::rsvp(route, self.self_emails.clone(), EventId(native), status)
+            }
+            Err(error) => refused(error),
+        }
     }
 
     fn event_rsvp_if_version(
@@ -1447,27 +1530,39 @@ impl Account for JmapAccount {
         status: RsvpStatus,
         expected_version: Option<bifrost_types::ServerVersion>,
     ) -> AccountFuture<Result<(), AccountError>> {
-        calendar_ops::rsvp_if_version(
-            self.registry
-                .family(&self.registry.families.calendars)
-                .map(|slot| slot.mail.clone()),
-            self.self_emails.clone(),
-            event,
-            status,
-            expected_version,
-        )
+        match self
+            .calendars_family()
+            .route(&event.0, Operand::Event, AccountOperation::EventRsvp)
+        {
+            Ok((route, native)) => calendar_ops::rsvp_if_version(
+                route,
+                self.self_emails.clone(),
+                EventId(native),
+                status,
+                expected_version,
+            ),
+            Err(error) => refused(error),
+        }
     }
 
     fn event_search(
         &self,
-        request: EventSearchRequest,
+        mut request: EventSearchRequest,
     ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
-        calendar_ops::search(
-            self.registry
-                .family(&self.registry.families.calendars)
-                .map(|slot| slot.mail.clone()),
-            request,
-        )
+        match self.calendars_family().route_container(
+            request
+                .calendar_id
+                .as_ref()
+                .map(|calendar| calendar.0.as_str()),
+            Operand::Calendar,
+            AccountOperation::EventSearch,
+        ) {
+            Ok((route, calendar)) => {
+                request.calendar_id = calendar.map(CalendarId);
+                calendar_ops::search(route, request)
+            }
+            Err(error) => refused(error),
+        }
     }
 
     fn thread_hydrate(
