@@ -437,33 +437,26 @@ async fn resolve_thread_emails_in_mailbox(
             read_state = Some(response.state().clone());
         }
 
-        let requested = chunk.iter().cloned().collect::<HashSet<_>>();
-        for email in response.list() {
-            let Some(id) = email.id() else {
-                continue;
-            };
-            if !requested.contains(id) {
-                continue;
-            }
-            if email
-                .mailbox_ids()
-                .iter()
-                .any(|member| member.as_str() == mailbox.as_str())
-                && selected.insert(id.clone())
-            {
-                in_mailbox.push(id.clone());
-            }
-        }
-
-        // A notFound answer means the thread member disappeared between the
-        // expansion and this read, so there is no extant Email to destroy. An
-        // id in neither response lane makes membership unknowable; fail closed
-        // before sending any permanent-delete request.
+        // Membership is read from the one row correlated to each id, so the
+        // destroy decision has a single source of truth. A notFound answer
+        // means the thread member disappeared between the expansion and this
+        // read, so there is no extant Email to destroy. An id in neither
+        // response lane, or carried by two rows, makes membership
+        // unknowable; fail closed before sending any permanent-delete request.
         for id in chunk {
             let answer = response.answer(id, |email| email.id() == Some(id));
             match answer {
-                crate::core::answer::IdAnswer::Ok(_)
-                | crate::core::answer::IdAnswer::NotFound(_) => {}
+                crate::core::answer::IdAnswer::Ok(email) => {
+                    if email
+                        .mailbox_ids()
+                        .iter()
+                        .any(|member| member.as_str() == mailbox.as_str())
+                        && selected.insert(id.clone())
+                    {
+                        in_mailbox.push(id.clone());
+                    }
+                }
+                crate::core::answer::IdAnswer::NotFound(_) => {}
                 other => {
                     other
                         .into_result(id.as_str(), response.answer_context)
@@ -619,29 +612,30 @@ async fn resolve_target(
             // the qualification only when it names this exact account. An
             // unreachable foreign thread id stays literal and the server
             // reports the honest miss instead of a same-id primary thread.
-            let mut response = mail
+            let wire_id = JmapThreadId::new(mail.wire(&thread.0).to_owned());
+            let response = mail
                 .call(
                     ThreadGet::new()
-                        .ids([JmapThreadId::new(mail.wire(&thread.0).to_owned())])
+                        .ids([wire_id.clone()])
                         .properties([crate::thread::Property::EmailIds]),
                 )
                 .await
                 .map_err(to_acct_err(op))?;
-            let thread = response.pop().ok_or_else(|| {
-                // The operation is the MUTATION being performed, not
-                // `HydrateThread`: the thread lookup here only expands a
-                // mutation target, and mislabelling it sends the caller a
-                // hydration failure for an operation it never issued.
-                crate::sync::error::into_account_error(
-                    crate::Error::IdNotFound(thread.0.clone()),
-                    crate::sync::error::JmapErrorContext::new(op).with_scope(
-                        bifrost_types::ErrorScope::Thread {
-                            id: (thread.0.clone()).into(),
-                        },
-                    ),
-                )
-            })?;
-            thread
+            // The operation is the MUTATION being performed, not
+            // `HydrateThread`: the thread lookup here only expands a
+            // mutation target, and mislabelling it sends the caller a
+            // hydration failure for an operation it never issued. The row
+            // is correlated to the requested id: an unrelated thread's
+            // `emailIds` would move, flag or destroy another conversation,
+            // and a silent or contradictory answer proves no membership.
+            let scope = bifrost_types::ErrorScope::Thread {
+                id: (thread.0.clone()).into(),
+            };
+            let resolved = response
+                .answer(&wire_id, |row| row.id() == &wire_id)
+                .into_result(&thread.0, response.answer_context)
+                .map_err(crate::sync::error::scoped_answer_error(op, scope))?;
+            resolved
                 .email_ids()
                 .ok_or_else(|| {
                     to_acct_err(op)(crate::Error::MissingResponseField("Thread/get.emailIds"))

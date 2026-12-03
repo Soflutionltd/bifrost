@@ -23,7 +23,9 @@ pub(crate) enum IdAnswer<T> {
     NotFound(Option<crate::Error>),
     Unanswered,
     /// The id was answered in more than one outcome lane (a success entry and
-    /// a refusal, a success and `notFound`, or a refusal and `notFound`). A
+    /// a refusal, a success and `notFound`, or a refusal and `notFound`), or
+    /// by more than one success row. Two rows for one id can differ, so list
+    /// order would otherwise decide which object a caller acts on. A
     /// provider that contradicts itself proves neither outcome, so this is
     /// uncertain evidence, never success and never the retained refusal: an
     /// Outlook user whose save the server both accepted and refused expects
@@ -38,12 +40,17 @@ pub(crate) struct Lanes {
     pub(crate) success: bool,
     pub(crate) refusal: bool,
     pub(crate) not_found: bool,
+    /// More than one success row carried the id. A repeated `notFound` entry
+    /// is not tracked: every copy states the same absence, so it cannot
+    /// disagree with itself the way two object rows can.
+    pub(crate) repeated_success: bool,
 }
 
 impl std::fmt::Display for Lanes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let names = [
-            (self.success, "success"),
+            (self.success && !self.repeated_success, "success"),
+            (self.repeated_success, "more than one success row"),
             (self.refusal, "refusal"),
             (self.not_found, "notFound"),
         ];
@@ -65,12 +72,34 @@ impl<T> IdAnswer<T> {
         refusal: Option<crate::Error>,
         not_found: bool,
     ) -> Self {
+        Self::from_observed(success, false, refusal, not_found)
+    }
+
+    /// Correlate every row that matches the requested id. The first match is
+    /// kept only when it is the sole one; a second match is a contradiction.
+    pub(crate) fn from_matches(mut matches: impl Iterator<Item = T>, not_found: bool) -> Self {
+        let first = matches.next();
+        let repeated = first.is_some() && matches.next().is_some();
+        Self::from_observed(first, repeated, None, not_found)
+    }
+
+    /// [`Self::from_parts`] for a reader that indexed the rows itself and
+    /// counted whether more than one success row carried the id.
+    pub(crate) fn from_observed(
+        success: Option<T>,
+        repeated_success: bool,
+        refusal: Option<crate::Error>,
+        not_found: bool,
+    ) -> Self {
         let lanes = Lanes {
             success: success.is_some(),
             refusal: refusal.is_some(),
             not_found,
+            repeated_success: repeated_success && success.is_some(),
         };
-        if u8::from(lanes.success) + u8::from(lanes.refusal) + u8::from(lanes.not_found) > 1 {
+        if lanes.repeated_success
+            || u8::from(lanes.success) + u8::from(lanes.refusal) + u8::from(lanes.not_found) > 1
+        {
             return Self::Contradicted(lanes);
         }
         if let Some(value) = success {
@@ -109,8 +138,9 @@ impl<T> IdAnswer<T> {
 }
 
 /// Correlate a bulk read against submitted identities. Unrelated and id-less
-/// rows cannot answer a submitted id. First answer wins; repeated submissions
-/// receive the same observation rather than consuming each other's result.
+/// rows cannot answer a submitted id. An id carried by more than one row is
+/// `Contradicted`, as in `GetResponse::answer`; repeated submissions receive
+/// the same observation rather than consuming each other's result.
 pub(crate) fn read_answers<I, T>(
     requested: &[I],
     list: Vec<T>,
@@ -124,16 +154,22 @@ where
     let mut objects = std::collections::HashMap::new();
     for object in list {
         if let Some(id) = identity(&object) {
-            objects.entry(id).or_insert(object);
+            objects
+                .entry(id)
+                .and_modify(|(_, repeated)| *repeated = true)
+                .or_insert((object, false));
         }
     }
     let missing: std::collections::HashSet<_> = not_found.iter().collect();
     requested
         .iter()
         .map(|id| {
+            let (object, repeated) = objects.get(id).map_or((None, false), |(object, repeated)| {
+                (Some(object.clone()), *repeated)
+            });
             (
                 id.clone(),
-                IdAnswer::from_parts(objects.get(id).cloned(), None, missing.contains(id)),
+                IdAnswer::from_observed(object, repeated, None, missing.contains(id)),
             )
         })
         .collect()
@@ -146,21 +182,52 @@ mod tests {
     #[test]
     fn bulk_reads_correlate_submissions_without_consuming_repeated_ids() {
         let answers = read_answers(
-            &["wanted", "gone", "silent", "wanted"],
+            &["wanted", "gone", "silent", "wanted", "twice", "gone"],
             vec![
                 (Some("unrelated"), 0),
                 (None, 1),
                 (Some("wanted"), 2),
-                (Some("wanted"), 3),
+                (Some("twice"), 3),
+                (Some("twice"), 4),
             ],
-            &["gone"],
+            &["gone", "gone"],
             |row| row.0,
         );
-        assert_eq!(answers.len(), 4);
+        assert_eq!(answers.len(), 6);
         assert!(matches!(answers[0].1, IdAnswer::Ok((Some("wanted"), 2))));
         assert!(matches!(answers[1].1, IdAnswer::NotFound(_)));
         assert!(matches!(answers[2].1, IdAnswer::Unanswered));
         assert!(matches!(answers[3].1, IdAnswer::Ok((Some("wanted"), 2))));
+        // Two rows for one id leave list order as the only tiebreak, so
+        // neither row is the answer; a repeated notFound states one absence.
+        assert!(matches!(
+            answers[4].1,
+            IdAnswer::Contradicted(Lanes {
+                repeated_success: true,
+                ..
+            })
+        ));
+        assert!(matches!(answers[5].1, IdAnswer::NotFound(_)));
+    }
+
+    #[test]
+    fn more_than_one_matching_row_is_contradicted() {
+        let answer = IdAnswer::from_matches([1, 2].into_iter(), false);
+        let error = answer
+            .into_result("x", AnswerContext::default())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Id x answered as more than one success row in one  response"
+        );
+        assert!(matches!(
+            IdAnswer::from_matches([1].into_iter(), false),
+            IdAnswer::Ok(1)
+        ));
+        assert!(matches!(
+            IdAnswer::<i32>::from_matches(std::iter::empty(), true),
+            IdAnswer::NotFound(None)
+        ));
     }
 
     #[test]
@@ -201,7 +268,8 @@ mod tests {
                 Lanes {
                     success,
                     refusal,
-                    not_found
+                    not_found,
+                    repeated_success: false,
                 }
             );
         }

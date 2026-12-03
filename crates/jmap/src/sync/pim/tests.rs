@@ -620,44 +620,7 @@ impl crate::test_wire::ServerDouble for GrowingThreadTransport {
 async fn a_thread_move_resolves_the_thread_once_for_both_legs() {
     let thread_gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let sets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let session: crate::core::session::Session = serde_json::from_value(serde_json::json!({
-        "capabilities": {
-            "urn:ietf:params:jmap:core": {
-                "maxSizeUpload": 1000,
-                "maxConcurrentUpload": 2,
-                "maxSizeRequest": 100_000,
-                "maxConcurrentRequests": 4,
-                "maxCallsInRequest": 8,
-                "maxObjectsInGet": 256,
-                "maxObjectsInSet": 256,
-                "collationAlgorithms": []
-            },
-            "urn:ietf:params:jmap:mail": {}
-        },
-        "accounts": {
-            "primary": {"name": "Primary", "isPersonal": true, "isReadOnly": false,
-                "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}
-        },
-        "primaryAccounts": {"urn:ietf:params:jmap:mail": "primary"},
-        "username": "user@example.test",
-        "apiUrl": "https://example.test/jmap/api",
-        "downloadUrl": "https://example.test/download/{accountId}/{blobId}/{name}/{type}",
-        "uploadUrl": "https://example.test/upload/{accountId}",
-        "eventSourceUrl": "https://example.test/eventsource",
-        "state": "session-1"
-    }))
-    .expect("session parses");
-    let client = crate::client::Client::with_transport(
-        GrowingThreadTransport {
-            thread_gets: std::sync::Arc::clone(&thread_gets),
-            sets: std::sync::Arc::clone(&sets),
-        },
-        session,
-        "https://example.test/.well-known/jmap",
-    )
-    .expect("client builds");
-    let mail = crate::sync::registry::Slot::new(client, "primary");
-    let states: StateMap = crate::sync::state_cache::seeded(std::collections::HashMap::new());
+    let (mail, states) = growing_thread_mail(&thread_gets, &sets);
 
     move_thread(
         crate::sync::registry::Slot::from_test(mail.clone(), Arc::clone(&states)),
@@ -690,6 +653,78 @@ async fn a_thread_move_resolves_the_thread_once_for_both_legs() {
         ids_of(&sets[1]),
         "both legs must address the same message set"
     );
+}
+
+/// The double always answers thread `T1`. A move of `T9` must not take
+/// `T1`'s members as its own: that would move another conversation.
+#[tokio::test]
+async fn a_thread_target_answered_by_an_unrelated_thread_writes_nothing() {
+    let thread_gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (mail, states) = growing_thread_mail(&thread_gets, &sets);
+
+    let error = move_thread(
+        crate::sync::registry::Slot::from_test(mail, states),
+        ThreadId("T9".to_string()),
+        ContainerId("archive".to_string()),
+        Some(ContainerId("inbox".to_string())),
+    )
+    .await
+    .expect_err("an unrelated thread row is no answer");
+
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Protocol(
+            bifrost_types::ProtocolErrorKind::PartialResponse
+        )
+    );
+    assert_eq!(error.operation(), Some(AccountOperation::BulkMove));
+    assert!(sets.lock().expect("sets").is_empty(), "nothing is written");
+}
+
+fn growing_thread_mail(
+    thread_gets: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    sets: &std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) -> (crate::sync::registry::Slot, StateMap) {
+    let session: crate::core::session::Session = serde_json::from_value(serde_json::json!({
+        "capabilities": {
+            "urn:ietf:params:jmap:core": {
+                "maxSizeUpload": 1000,
+                "maxConcurrentUpload": 2,
+                "maxSizeRequest": 100_000,
+                "maxConcurrentRequests": 4,
+                "maxCallsInRequest": 8,
+                "maxObjectsInGet": 256,
+                "maxObjectsInSet": 256,
+                "collationAlgorithms": []
+            },
+            "urn:ietf:params:jmap:mail": {}
+        },
+        "accounts": {
+            "primary": {"name": "Primary", "isPersonal": true, "isReadOnly": false,
+                "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}
+        },
+        "primaryAccounts": {"urn:ietf:params:jmap:mail": "primary"},
+        "username": "user@example.test",
+        "apiUrl": "https://example.test/jmap/api",
+        "downloadUrl": "https://example.test/download/{accountId}/{blobId}/{name}/{type}",
+        "uploadUrl": "https://example.test/upload/{accountId}",
+        "eventSourceUrl": "https://example.test/eventsource",
+        "state": "session-1"
+    }))
+    .expect("session parses");
+    let client = crate::client::Client::with_transport(
+        GrowingThreadTransport {
+            thread_gets: std::sync::Arc::clone(thread_gets),
+            sets: std::sync::Arc::clone(sets),
+        },
+        session,
+        "https://example.test/.well-known/jmap",
+    )
+    .expect("client builds");
+    let mail = crate::sync::registry::Slot::new(client, "primary");
+    let states: StateMap = crate::sync::state_cache::seeded(std::collections::HashMap::new());
+    (mail, states)
 }
 
 /// The search page cursor is a bare integer position, so the query it
@@ -2489,6 +2524,20 @@ struct SendTransport {
     create_http_status: Option<u16>,
     /// Replace the `EmailSubmission/get` answer's `list` and `notFound`.
     submission_get: Option<(serde_json::Value, serde_json::Value)>,
+    /// A concurrent writer that moves the submission state just before
+    /// this client's first guarded cancel lands.
+    race: Option<Arc<std::sync::Mutex<SubmissionRace>>>,
+}
+
+/// The server-side submission the race double serves: its `undoStatus`
+/// and EmailSubmission state, and what a concurrent writer leaves behind.
+struct SubmissionRace {
+    status: &'static str,
+    state: &'static str,
+    /// The status the concurrent writer leaves (`canceled` when another
+    /// reschedule won, `pending` for unrelated submission traffic). Applied
+    /// once, as the first guarded cancel arrives.
+    concurrent: Option<&'static str>,
 }
 
 impl SendTransport {
@@ -2513,6 +2562,7 @@ impl SendTransport {
             implicit_answer: "applied",
             create_http_status: None,
             submission_get: None,
+            race: None,
         }
     }
 
@@ -2590,7 +2640,46 @@ impl crate::test_wire::ServerDouble for SendTransport {
             }
 
             let account_id = args["accountId"].clone();
+            if let Some(race) = &self.race
+                && method == "EmailSubmission/set"
+                && args["update"].is_object()
+            {
+                let mut race = race.lock().expect("race state");
+                if let Some(status) = race.concurrent.take() {
+                    race.status = status;
+                    race.state = "submission-state-moved";
+                }
+                // Unguarded, the lenient server this double models accepts a
+                // second `canceled` patch as an already-satisfied update.
+                if !args["ifInState"].is_null()
+                    && args["ifInState"] != serde_json::json!(race.state)
+                {
+                    responses
+                        .push(serde_json::json!(["error", {"type": "stateMismatch"}, call_id]));
+                    continue;
+                }
+                race.status = "canceled";
+                race.state = "submission-state-canceled";
+            }
             let result = match method {
+                "EmailSubmission/get" if self.race.is_some() => {
+                    let race = self.race.as_ref().unwrap().lock().expect("race state");
+                    serde_json::json!({
+                        "accountId": account_id,
+                        "state": race.state,
+                        "list": [{
+                            "id": "old-submission",
+                            "identityId": "identity-old",
+                            "emailId": "email-old",
+                            "undoStatus": race.status,
+                            "envelope": {
+                                "mailFrom": {"email": "from@example.test", "parameters": null},
+                                "rcptTo": [{"email": "to@example.test", "parameters": null}]
+                            }
+                        }],
+                        "notFound": []
+                    })
+                }
                 "Mailbox/get" => serde_json::json!({
                     "accountId": account_id,
                     "state": "mailbox-state",
@@ -4344,6 +4433,7 @@ async fn reschedule_replays_the_requested_rows_identity_and_envelope() {
                 "id": "old-submission",
                 "identityId": "identity-old",
                 "emailId": "email-old",
+                "undoStatus": "pending",
                 "envelope": {
                     "mailFrom": {"email": "from@example.test", "parameters": {
                         "HOLDUNTIL": "2099-01-01T00:00:00Z",
@@ -4393,6 +4483,7 @@ async fn reschedule_writes_nothing_unless_the_read_answers_the_requested_submiss
         "id": "old-submission",
         "identityId": "identity-old",
         "emailId": "email-old",
+        "undoStatus": "pending",
         "envelope": {
             "mailFrom": {"email": "from@example.test", "parameters": null},
             "rcptTo": [{"email": "to@example.test", "parameters": null}]
@@ -4407,7 +4498,37 @@ async fn reschedule_writes_nothing_unless_the_read_answers_the_requested_submiss
     empty_identity["identityId"] = serde_json::json!("");
     let mut without_recipients = requested.clone();
     without_recipients["envelope"]["rcptTo"] = serde_json::json!([]);
+    let mut already_sent = requested.clone();
+    already_sent["undoStatus"] = serde_json::json!("final");
+    let mut already_canceled = requested.clone();
+    already_canceled["undoStatus"] = serde_json::json!("canceled");
+    let mut without_status = requested.clone();
+    without_status.as_object_mut().unwrap().remove("undoStatus");
     let cases = [
+        (
+            "already sent",
+            serde_json::json!([already_sent]),
+            serde_json::json!([]),
+            true,
+        ),
+        (
+            "already canceled",
+            serde_json::json!([already_canceled]),
+            serde_json::json!([]),
+            true,
+        ),
+        (
+            "no undoStatus",
+            serde_json::json!([without_status]),
+            serde_json::json!([]),
+            false,
+        ),
+        (
+            "two rows for the id",
+            serde_json::json!([requested.clone(), requested.clone()]),
+            serde_json::json!([]),
+            false,
+        ),
         (
             "unrelated only",
             serde_json::json!([unrelated_submission_row()]),
@@ -4457,6 +4578,16 @@ async fn reschedule_writes_nothing_unless_the_read_answers_the_requested_submiss
             declared_missing,
             "{name}: {error:?}"
         );
+        if declared_missing {
+            // The vanished object is the scheduled submission, not its Email.
+            assert_eq!(
+                error.scope(),
+                Some(&bifrost_types::ErrorScope::Submission {
+                    id: bifrost_types::ObjectId("old-submission".into())
+                }),
+                "{name}"
+            );
+        }
         assert!(
             transport.calls("EmailSubmission/set").is_empty(),
             "{name}: nothing is canceled"
@@ -4496,12 +4627,98 @@ async fn reschedule_checks_the_email_before_canceling_legacy_destroyed_schedules
     )
     .await;
 
-    assert!(result.is_err());
+    let error = result.expect_err("the linked Email is gone");
+    assert_eq!(
+        error.scope(),
+        Some(&bifrost_types::ErrorScope::Message {
+            id: bifrost_types::ObjectId("email-old".into())
+        }),
+        "a missing Email is told apart from a missing submission"
+    );
     assert_eq!(
         transport.method_sequence(),
         vec!["EmailSubmission/get", "Email/get"]
     );
     assert!(transport.calls("EmailSubmission/set").is_empty());
+}
+
+/// A preflight read wrote nothing, so an unusable answer to it retries
+/// even though the reschedule as a whole is not idempotent.
+#[tokio::test]
+async fn an_unusable_reschedule_preflight_read_retries() {
+    let row = serde_json::json!({
+        "id": "old-submission",
+        "identityId": "identity-old",
+        "emailId": "email-old",
+        "undoStatus": "pending",
+        "envelope": {
+            "mailFrom": {"email": "from@example.test", "parameters": null},
+            "rcptTo": [{"email": "to@example.test", "parameters": null}]
+        }
+    });
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.submission_get = Some((serde_json::json!([row.clone(), row]), serde_json::json!([])));
+    let error = reschedule_against(&transport)
+        .await
+        .expect_err("two rows answer nothing");
+    assert!(
+        matches!(error.recovery(), bifrost_types::RecoveryClass::Retry(_)),
+        "{error:?}"
+    );
+    assert!(transport.calls("EmailSubmission/set").is_empty());
+}
+
+fn racing(concurrent: &'static str) -> SendTransport {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.race = Some(Arc::new(std::sync::Mutex::new(SubmissionRace {
+        status: "pending",
+        state: "submission-state",
+        concurrent: Some(concurrent),
+    })));
+    transport
+}
+
+/// Two reschedules of one send read the same pending row. The other one
+/// cancels first, so this one's guarded cancel answers `stateMismatch`; its
+/// fresh read sees `canceled` and it refuses instead of creating a second
+/// replacement that would send the message twice.
+#[tokio::test]
+async fn a_reschedule_that_loses_the_race_creates_no_second_replacement() {
+    let transport = racing("canceled");
+    let error = reschedule_against(&transport)
+        .await
+        .expect_err("the other reschedule owns the replacement");
+    assert!(matches!(
+        error.kind(),
+        bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Message)
+    ));
+    let sets = transport.calls("EmailSubmission/set");
+    assert_eq!(sets.len(), 1, "one guarded cancel, no create: {sets:?}");
+    assert_eq!(sets[0]["ifInState"], "submission-state");
+    assert!(sets[0].get("create").is_none());
+    assert_eq!(
+        transport.calls("EmailSubmission/get").len(),
+        2,
+        "the stateMismatch is answered by a fresh read"
+    );
+}
+
+/// Unrelated submission traffic also moves the state. The fresh read finds
+/// the schedule still pending and the second guarded cancel goes through.
+#[tokio::test]
+async fn a_reschedule_retries_its_cancel_after_unrelated_submission_churn() {
+    let transport = racing("pending");
+    assert_eq!(
+        reschedule_against(&transport)
+            .await
+            .expect("the schedule moves"),
+        bifrost_types::ScheduledSendHandle("new-submission".to_string())
+    );
+    let sets = transport.calls("EmailSubmission/set");
+    assert_eq!(sets.len(), 3, "mismatched cancel, cancel, create");
+    assert_eq!(sets[0]["ifInState"], "submission-state");
+    assert_eq!(sets[1]["ifInState"], "submission-state-moved");
+    assert!(sets[2]["create"].is_object());
 }
 
 #[derive(Clone)]

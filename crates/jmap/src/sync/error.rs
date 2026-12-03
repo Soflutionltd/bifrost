@@ -1217,11 +1217,18 @@ pub(super) fn reschedule_missing_field(detail: &'static str) -> AccountError {
     .expect("valid account error classification")
 }
 
-pub(super) fn reschedule_not_found(id: &str) -> AccountError {
+/// The reschedule preflight could not find what it must replay. `scope`
+/// says which object vanished: `Submission` for the scheduled send itself
+/// (gone, already sent, or canceled by a concurrent reschedule), `Message`
+/// for its linked Email. The kind stays `NotFound(Message)` because to the
+/// user a scheduled send is a message, as on every other provider.
+pub(super) fn reschedule_not_found(scope: ErrorScope) -> AccountError {
+    let id = scope.object_id().map(ToOwned::to_owned);
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what: ResourceKind::Message,
-        id: Some(id.to_string()),
+        id,
     }))
+    .scope(scope)
     .context(ERROR_CONTEXT)
     .operation(AccountOperation::RescheduleSend)
     .try_build()
@@ -2102,8 +2109,8 @@ pub(crate) fn answer_error(
 /// [`answer_error`] for a write that targets one object: the refusal carries
 /// the object's consumer-facing scope, so a per-item `notFound` reaches the
 /// consumer as a scoped `NotFound` naming that contact or event rather than
-/// an unattributable `Protocol(Unknown)`.
-#[cfg(any(feature = "contacts", feature = "calendars"))]
+/// an unattributable `Protocol(Unknown)`. One-object reads (a thread, a
+/// message, a scheduled submission) use it for the same reason.
 pub(crate) fn scoped_answer_error(
     operation: AccountOperation,
     scope: ErrorScope,
@@ -4136,6 +4143,7 @@ mod replay_tests {
                 success: true,
                 refusal: true,
                 not_found: false,
+                repeated_success: false,
             },
         };
         let partial = AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse);

@@ -365,15 +365,19 @@ fn reconcile_hydration(
     // submitted, cannot be correlated with anything and is dropped rather
     // than minted into an outcome for something nobody requested; the
     // submitted id it failed to answer is picked up by the sweep below.
-    // A server that echoes the same id twice supplies one object: first
-    // wins, so a duplicated answer cannot displace the correlated one.
+    // A server that echoes the same id in two rows has not said which row
+    // is the object: the id is contradicted (retryable), never resolved by
+    // list order.
     let mut by_native = HashMap::new();
     for email in list {
         let Some(native) = email.id().map(ToString::to_string) else {
             continue;
         };
         if requested_native.contains(native.as_str()) {
-            by_native.entry(native).or_insert(email);
+            by_native
+                .entry(native)
+                .and_modify(|(_, repeated)| *repeated = true)
+                .or_insert((email, false));
         }
     }
     let not_found: HashSet<&str> = not_found.iter().map(EmailId::as_str).collect();
@@ -384,8 +388,14 @@ fn reconcile_hydration(
     // preserving the stream's one-outcome-per-submission contract.
     for id in requested {
         let native = wire_object_id(id, owner);
-        let answer = crate::core::answer::IdAnswer::from_parts(
-            by_native.get(native).cloned(),
+        let (email, repeated) = by_native
+            .get(native)
+            .map_or((None, false), |(email, repeated)| {
+                (Some(email.clone()), *repeated)
+            });
+        let answer = crate::core::answer::IdAnswer::from_observed(
+            email,
+            repeated,
             None,
             not_found.contains(native),
         )
@@ -850,6 +860,33 @@ mod tests {
         assert_eq!(reported_ids(&outcomes), vec!["m1", "m1"]);
     }
 
+    #[test]
+    fn an_id_answered_by_two_rows_fails_retryably_instead_of_taking_one() {
+        let requested = vec![ObjectId("m1".to_string())];
+        let outcomes = reconcile_hydration(
+            &requested,
+            vec![email("m1"), email("m1")],
+            &[],
+            Projection::FlagsOnly,
+            &bifrost_types::ServerVersion::jmap_state(
+                "primary",
+                bifrost_types::ObjectType::Email,
+                "s1",
+            ),
+            None,
+            crate::core::answer::AnswerContext::default(),
+        );
+        let [ItemOutcome::Failed(failure)] = outcomes.as_slice() else {
+            panic!("one failed outcome expected");
+        };
+        assert_eq!(
+            failure.error.kind(),
+            &bifrost_types::AccountErrorKind::Protocol(
+                bifrost_types::ProtocolErrorKind::PartialResponse
+            )
+        );
+    }
+
     /// Outcomes are keyed by the id the CALLER submitted. A foreign id is
     /// qualified with its owning account and goes on the wire stripped to
     /// its native form, so transcribing the echoed id would answer under
@@ -1050,8 +1087,9 @@ mod tests {
     /// A response object that does not correlate with a submitted id is
     /// DISCARDED rather than minted into an outcome: emitting it would
     /// hand the consumer an id it never asked for while the id it did ask
-    /// for stayed silent. Same for a repeated answer, which would put two
-    /// outcomes on one id's lane.
+    /// for stayed silent. A repeated answer still yields one outcome on the
+    /// id's lane, but a failed one: two rows leave no single object to
+    /// report.
     #[test]
     fn unrequested_repeated_and_id_less_response_objects_are_discarded() {
         let requested = vec![ObjectId("m0".to_string()), ObjectId("m1".to_string())];
@@ -1079,7 +1117,7 @@ mod tests {
                 .iter()
                 .find(|outcome| outcome_id(outcome) == "m0")
                 .expect("m0 is accounted for"),
-            ItemOutcome::Succeeded(_)
+            ItemOutcome::Failed(_)
         ));
         // `m1` was never answered at all, so it rides the partial lane.
         assert!(matches!(

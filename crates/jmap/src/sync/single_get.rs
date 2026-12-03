@@ -16,10 +16,14 @@ pub(super) fn require_one<T>(
     let context = JmapErrorContext::new(operation).with_scope(scope);
     // An unrelated object is not evidence about the requested identity.
     // Only an explicit notFound answer establishes absence; an omitted
-    // answer remains retryable and must not masquerade as a deletion.
-    crate::core::answer::IdAnswer::from_parts(items.into_iter().find(matches_id), None, not_found)
-        .into_result(id, answer_context)
-        .map_err(|error| into_account_error(error, context))
+    // answer remains retryable and must not masquerade as a deletion. Two
+    // matching objects are contradicted rather than resolved by list order.
+    crate::core::answer::IdAnswer::from_matches(
+        items.into_iter().filter(|item| matches_id(item)),
+        not_found,
+    )
+    .into_result(id, answer_context)
+    .map_err(|error| into_account_error(error, context))
 }
 
 #[cfg(test)]
@@ -99,5 +103,25 @@ mod tests {
         )
         .expect("requested object");
         assert_eq!(item, "wanted");
+    }
+
+    #[test]
+    fn a_single_read_answered_by_two_rows_is_a_retryable_partial_response() {
+        let error = require_one(
+            vec!["wanted", "wanted"],
+            |item| *item == "wanted",
+            false,
+            crate::core::answer::AnswerContext::default(),
+            "wanted",
+            AccountOperation::ContactGet,
+            ErrorScope::Contact {
+                id: ContactId("wanted".into()),
+            },
+        )
+        .expect_err("duplicate rows are no answer");
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse)
+        );
     }
 }

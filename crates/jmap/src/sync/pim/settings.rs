@@ -225,12 +225,22 @@ pub(crate) fn vacation_get(
                 "JMAP vacation capability not available",
             ));
         };
-        let mut response = account
-            .call(VacationResponseGet::new().ids([VacationResponseId::new("singleton")]))
+        let singleton = VacationResponseId::new("singleton");
+        let response = account
+            .call(VacationResponseGet::new().ids([singleton.clone()]))
             .await
             .map_err(to_acct_err(AccountOperation::VacationGet))?;
-        let Some(vacation) = response.pop() else {
-            return Ok(None);
+        // A declared miss reads as "no autoreply configured". Silence, an
+        // unrelated row or a contradictory answer is no evidence either way
+        // and fails the read (retryable) instead of showing nothing or
+        // someone else's settings.
+        let vacation = match response.answer(&singleton, |row| row.id() == Some(&singleton)) {
+            crate::core::answer::IdAnswer::NotFound(_) => return Ok(None),
+            answer => answer
+                .into_result(singleton.as_str(), response.answer_context)
+                .map_err(crate::sync::error::answer_error(
+                    AccountOperation::VacationGet,
+                ))?,
         };
         Ok(Some(VacationConfig {
             is_enabled: vacation.is_enabled(),

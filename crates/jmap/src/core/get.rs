@@ -123,9 +123,8 @@ impl<O: Object> GetResponse<O> {
         id: &O::Id,
         matches_id: impl Fn(&O) -> bool,
     ) -> super::answer::IdAnswer<&O> {
-        super::answer::IdAnswer::from_parts(
-            self.list.iter().find(|object| matches_id(object)),
-            None,
+        super::answer::IdAnswer::from_matches(
+            self.list.iter().filter(|object| matches_id(object)),
             self.not_found.contains(id),
         )
     }
@@ -152,10 +151,6 @@ impl<O: Object> GetResponse<O> {
 
     pub(crate) fn into_list(self) -> Vec<O> {
         self.list
-    }
-
-    pub(crate) fn pop(&mut self) -> Option<O> {
-        self.list.pop()
     }
 
     pub(crate) fn into_not_found(self) -> Vec<O::Id> {

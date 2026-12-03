@@ -1277,7 +1277,19 @@ pub(crate) fn reschedule_send(
 ) -> AccountFuture<Result<bifrost_types::ScheduledSendHandle, AccountError>> {
     Box::pin(async move {
         let window = std::time::Duration::from_secs(max_delayed_send as u64);
-        bifrost_types::validate_scheduled(scheduled, Some(window))?;
+        // The shared validator stamps no JMAP operation; label the refusal
+        // as the reschedule it is.
+        let validate = || {
+            bifrost_types::validate_scheduled(scheduled, Some(window)).map_err(|error| {
+                error
+                    .into_builder()
+                    .operation(AccountOperation::RescheduleSend)
+                    .protocol(bifrost_types::Protocol::Jmap)
+                    .try_build()
+                    .expect("valid reschedule time refusal")
+            })
+        };
+        validate()?;
         // Refuse before cancelling the existing scheduled send.
         let hold_until =
             checked_timestamp(scheduled, AccountOperation::RescheduleSend)?.to_string();
@@ -1285,89 +1297,13 @@ pub(crate) fn reschedule_send(
         let native = submission_account.family_wire(&handle.0, AccountOperation::RescheduleSend)?;
         let submission_id = crate::email_submission::EmailSubmissionId::new(native);
         let public_submission_id = submission_account.public_id(native);
-
-        // Fetch the existing submission to recover what the replacement must
-        // repeat. The row is correlated to the requested id before anything is
-        // written: an unrelated row would otherwise have its Email scheduled in
-        // place of the user's, and a silent or contradictory answer proves
-        // nothing about the schedule being canceled.
-        let submission_response = submission_account
-            .call(crate::email_submission::EmailSubmissionGet::new().ids([submission_id.clone()]))
-            .await
-            .map_err(to_acct_err(AccountOperation::RescheduleSend))?;
-        let existing = match submission_response.answer(&submission_id, |submission| {
-            submission.id() == Some(&submission_id)
-        }) {
-            crate::core::answer::IdAnswer::NotFound(_) => {
-                return Err(reschedule_not_found(&public_submission_id));
-            }
-            answer => answer
-                .into_result(native, submission_response.answer_context)
-                .map_err(answer_error(AccountOperation::RescheduleSend))?,
+        let submission_scope = ErrorScope::Submission {
+            id: ObjectId(public_submission_id.clone()),
         };
-        let email_id = existing
-            .email_id()
-            .cloned()
-            .ok_or_else(|| reschedule_missing_field("the scheduled submission has no emailId"))?;
-        // An Outlook user moving the send time expects the same sending
-        // identity and delivery options, so the replacement repeats the
-        // original's identity and envelope and changes only the hold. RFC 8621
-        // gives `identityId` no default on create, so a row without one cannot
-        // be replayed faithfully: refuse while the original is still queued.
-        let identity_id = existing
-            .identity_id()
-            .filter(|identity| !identity.as_str().is_empty())
-            .cloned()
-            .ok_or_else(|| {
-                reschedule_missing_field("the scheduled submission has no identityId")
-            })?;
-        let mail_from = existing
-            .mail_from()
-            .ok_or_else(|| reschedule_missing_field("the scheduled submission has no envelope"))?
-            .rescheduled_mail_from(hold_until);
-        let rcpt_to = existing.rcpt_to().unwrap_or(&[]).to_vec();
-        if rcpt_to.is_empty() {
-            return Err(reschedule_missing_field(
-                "the scheduled submission has no envelope recipients",
-            ));
-        }
-
-        // A save_to_sent=false schedule may have destroyed its Email when
-        // the submission was created. Confirm the source still exists before
-        // canceling anything, so a replacement cannot fail on a missing
-        // email after the original schedule has been canceled.
-        let email_get = EmailGet::new()
-            .ids([email_id.clone()])
-            .properties([EmailProperty::Id]);
         let mail_account = submission_account
             .view::<crate::core::capability::Mail>()
             .map_err(to_acct_err(AccountOperation::RescheduleSend))?;
-        let email_response = mail_account
-            .call(email_get)
-            .await
-            .map_err(to_acct_err(AccountOperation::RescheduleSend))?;
-        match email_response.answer(&email_id, |email| email.id() == Some(&email_id)) {
-            crate::core::answer::IdAnswer::NotFound(_) => {
-                return Err(reschedule_not_found(
-                    &mail_account.public_id(email_id.as_str()),
-                ));
-            }
-            answer => {
-                answer
-                    .into_result(email_id.as_str(), email_response.answer_context)
-                    .map_err(crate::sync::error::answer_error(
-                        AccountOperation::RescheduleSend,
-                    ))?;
-            }
-        }
 
-        // RFC 8620 processes creates before updates within one set call. Keep
-        // the cancellation in its own call and verify it before creating the
-        // replacement, or both submissions could remain live.
-        let mut cancel = EmailSubmissionSet::new();
-        cancel
-            .update(submission_id.clone())
-            .undo_status(UndoStatus::Canceled);
         // The cancel leg carries its own record: a lone `Cancelled` primary on
         // the original submission, `Blocking`, nothing committed and no
         // replacement attempted. The record's projection adds dedupe only for
@@ -1389,13 +1325,53 @@ pub(crate) fn reschedule_send(
             ));
             finish_partial(error, record)
         };
-        let mut cancel_response = submission_account
-            .call(cancel)
-            .await
-            .map_err(cancel_error)?;
-        cancel_response
-            .updated(&submission_id)
-            .map_err(cancel_error)?;
+        // Two reschedules of one send must not both replace it, or the
+        // message goes out twice. Each attempt reads the submission, requires
+        // it still pending, and cancels guarded by `ifInState` with that
+        // read's EmailSubmission state: whichever caller cancels first moves
+        // the state, so the other's cancel answers `stateMismatch` (a
+        // method-level refusal, so provably not applied) and its fresh read
+        // sees `canceled` and refuses. Unrelated submission traffic also
+        // moves the state; a bounded number of fresh reads absorbs that.
+        let mut attempts_left = RESCHEDULE_CANCEL_ATTEMPTS;
+        let (identity_id, email_id, mail_from, rcpt_to) = loop {
+            attempts_left -= 1;
+            let preflight = reschedule_preflight(
+                &submission_account,
+                &mail_account,
+                &submission_id,
+                &submission_scope,
+                &hold_until,
+            )
+            .await?;
+            // A slow preflight must not cancel the old schedule for a time
+            // that has already passed; refuse while it is still queued. Once
+            // the cancel is confirmed the replacement is attempted whatever
+            // the clock says, since dropping it would leave nothing queued.
+            validate()?;
+            let mut cancel = EmailSubmissionSet::new().if_in_state(preflight.state);
+            cancel
+                .update(submission_id.clone())
+                .undo_status(UndoStatus::Canceled);
+            let mut cancel_response = match submission_account.call(cancel).await {
+                Ok(response) => response,
+                Err(error)
+                    if attempts_left > 0 && crate::sync::error::is_state_mismatch(&error) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(cancel_error(error)),
+            };
+            cancel_response
+                .updated(&submission_id)
+                .map_err(cancel_error)?;
+            break (
+                preflight.identity_id,
+                preflight.email_id,
+                preflight.mail_from,
+                preflight.rcpt_to,
+            );
+        };
 
         let mut set = EmailSubmissionSet::new();
         {
@@ -1451,6 +1427,145 @@ pub(crate) fn reschedule_send(
         Ok(bifrost_types::ScheduledSendHandle(
             submission_account.public_id(new_id.as_str()),
         ))
+    })
+}
+
+/// Guarded cancel attempts a reschedule makes before surfacing a
+/// `stateMismatch` as a concurrency conflict.
+const RESCHEDULE_CANCEL_ATTEMPTS: u32 = 3;
+
+/// What one reschedule attempt read before it may cancel.
+struct ReschedulePreflight {
+    state: crate::core::id::ObjectState<crate::email_submission::EmailSubmission>,
+    identity_id: JmapIdentityId,
+    email_id: EmailId,
+    mail_from: SubmissionAddress,
+    rcpt_to: Vec<SubmissionAddress>,
+}
+
+/// Read and validate everything a reschedule replays, before any write.
+///
+/// Nothing has been written yet, so a failed or unanswered read is safe to
+/// retry even though `RescheduleSend` itself is not: every error here carries
+/// an idempotent override.
+async fn reschedule_preflight(
+    submission_account: &SubmissionAccount,
+    mail_account: &MailAccount,
+    submission_id: &crate::email_submission::EmailSubmissionId,
+    submission_scope: &ErrorScope,
+    hold_until: &str,
+) -> Result<ReschedulePreflight, AccountError> {
+    // The per-id answer carries the object's scope; a whole-call failure does
+    // not, since an HTTP 404 from an endpoint or proxy is no statement about
+    // the submission or Email and must not read as its deletion.
+    let read_error = |scope: Option<ErrorScope>| {
+        move |error: crate::Error| {
+            let error = match &scope {
+                Some(scope) => crate::sync::error::scoped_answer_error(
+                    AccountOperation::RescheduleSend,
+                    scope.clone(),
+                )(error),
+                None => answer_error(AccountOperation::RescheduleSend)(error),
+            };
+            error
+                .into_builder()
+                .idempotency_override(true)
+                .try_build()
+                .expect("valid reschedule preflight error")
+        }
+    };
+    // The row is correlated to the requested id before anything is written:
+    // an unrelated row would otherwise have its Email scheduled in place of
+    // the user's, and a silent, duplicated or contradictory answer proves
+    // nothing about the schedule being canceled.
+    let submission_response = submission_account
+        .call(crate::email_submission::EmailSubmissionGet::new().ids([submission_id.clone()]))
+        .await
+        .map_err(read_error(None))?;
+    let existing = match submission_response.answer(submission_id, |submission| {
+        submission.id() == Some(submission_id)
+    }) {
+        crate::core::answer::IdAnswer::NotFound(_) => {
+            return Err(reschedule_not_found(submission_scope.clone()));
+        }
+        answer => answer
+            .into_result(submission_id.as_str(), submission_response.answer_context)
+            .map_err(read_error(Some(submission_scope.clone())))?,
+    };
+    // Only a pending submission is a schedule that can move. `final` was
+    // already sent and `canceled` was withdrawn, typically by a concurrent
+    // reschedule that holds the replacement: either way the handle no
+    // longer names a scheduled send, which the user sees as gone. A row
+    // without a readable status proves nothing and is refused before any
+    // write.
+    match existing.undo_status() {
+        Some(UndoStatus::Pending) => {}
+        Some(UndoStatus::Final | UndoStatus::Canceled) => {
+            return Err(reschedule_not_found(submission_scope.clone()));
+        }
+        _ => {
+            return Err(reschedule_missing_field(
+                "the scheduled submission has no readable undoStatus",
+            ));
+        }
+    }
+    let email_id = existing
+        .email_id()
+        .cloned()
+        .ok_or_else(|| reschedule_missing_field("the scheduled submission has no emailId"))?;
+    // An Outlook user moving the send time expects the same sending identity
+    // and delivery options, so the replacement repeats the original's
+    // identity and envelope and changes only the hold. RFC 8621 gives
+    // `identityId` no default on create, so a row without one cannot be
+    // replayed faithfully: refuse while the original is still queued.
+    let identity_id = existing
+        .identity_id()
+        .filter(|identity| !identity.as_str().is_empty())
+        .cloned()
+        .ok_or_else(|| reschedule_missing_field("the scheduled submission has no identityId"))?;
+    let mail_from = existing
+        .mail_from()
+        .ok_or_else(|| reschedule_missing_field("the scheduled submission has no envelope"))?
+        .rescheduled_mail_from(hold_until.to_owned());
+    let rcpt_to = existing.rcpt_to().unwrap_or(&[]).to_vec();
+    if rcpt_to.is_empty() {
+        return Err(reschedule_missing_field(
+            "the scheduled submission has no envelope recipients",
+        ));
+    }
+    let state = submission_response.state().clone();
+
+    // A save_to_sent=false schedule may have destroyed its Email when the
+    // submission was created. Confirm the source still exists before
+    // canceling anything, so a replacement cannot fail on a missing email
+    // after the original schedule has been canceled.
+    let email_scope = ErrorScope::Message {
+        id: ObjectId(mail_account.public_id(email_id.as_str())),
+    };
+    let email_response = mail_account
+        .call(
+            EmailGet::new()
+                .ids([email_id.clone()])
+                .properties([EmailProperty::Id]),
+        )
+        .await
+        .map_err(read_error(None))?;
+    match email_response.answer(&email_id, |email| email.id() == Some(&email_id)) {
+        crate::core::answer::IdAnswer::NotFound(_) => {
+            return Err(reschedule_not_found(email_scope));
+        }
+        answer => {
+            answer
+                .into_result(email_id.as_str(), email_response.answer_context)
+                .map_err(read_error(Some(email_scope)))?;
+        }
+    }
+    Ok(ReschedulePreflight {
+        state,
+        identity_id,
+        email_id,
+        mail_from,
+        rcpt_to,
     })
 }
 

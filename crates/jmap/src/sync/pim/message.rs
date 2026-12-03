@@ -22,22 +22,27 @@ pub(crate) fn thread_hydrate(
         let mail = foreign_mail.object(&thread.0).clone();
         let owner = mail.owner().shared().map(str::to_owned);
         let jmap_thread_id = JmapThreadId::new(mail.wire(&thread.0).to_owned());
-        let mut thread_response = mail
-            .call(ThreadGet::new().ids([jmap_thread_id]).properties([
+        let thread_response = mail
+            .call(ThreadGet::new().ids([jmap_thread_id.clone()]).properties([
                 crate::thread::Property::Id,
                 crate::thread::Property::EmailIds,
             ]))
             .await
             .map_err(to_acct_err(AccountOperation::HydrateThread))?;
-        let thread_object = thread_response.pop().ok_or_else(|| {
-            crate::sync::error::into_account_error(
-                crate::Error::IdNotFound(thread.0.clone()),
-                crate::sync::error::JmapErrorContext::new(AccountOperation::HydrateThread)
-                    .with_scope(bifrost_types::ErrorScope::Thread {
-                        id: (thread.0.clone()).into(),
-                    }),
-            )
-        })?;
+        let scope = bifrost_types::ErrorScope::Thread {
+            id: (thread.0.clone()).into(),
+        };
+        let answer_error = || {
+            crate::sync::error::scoped_answer_error(AccountOperation::HydrateThread, scope.clone())
+        };
+        // Correlate the row to the requested thread: an unrelated row would
+        // show another conversation under this one's id.
+        let thread_object = thread_response
+            .answer(&jmap_thread_id, |row| row.id() == &jmap_thread_id)
+            .into_result(&thread.0, thread_response.answer_context)
+            .map_err(answer_error())?;
+        // A thread listing one member twice is still one message.
+        let mut seen = std::collections::HashSet::new();
         let order = thread_object
             .email_ids()
             .ok_or_else(|| {
@@ -45,7 +50,10 @@ pub(crate) fn thread_hydrate(
                     "Thread/get.emailIds",
                 ))
             })?
-            .to_vec();
+            .iter()
+            .filter(|id| seen.insert((*id).clone()))
+            .cloned()
+            .collect::<Vec<_>>();
         if order.is_empty() {
             return Ok(ThreadHydration {
                 id: thread,
@@ -63,32 +71,63 @@ pub(crate) fn thread_hydrate(
             )
             .await
             .map_err(to_acct_err(AccountOperation::HydrateThread))?;
-        let mut by_id = response
-            .into_list()
-            .into_iter()
-            .filter_map(|email| email.id().map(ToString::to_string).map(|id| (id, email)))
-            .collect::<HashMap<_, _>>();
+        let answer_context = response.answer_context;
+        let not_found = response
+            .not_found()
+            .iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
+        // Index the rows by id, noting an id carried by more than one row
+        // (the requested order is already deduplicated, so each row moves
+        // out once and no body is cloned).
+        let mut by_id = HashMap::new();
+        for email in response.into_list() {
+            if let Some(id) = email.id().cloned() {
+                by_id
+                    .entry(id)
+                    .and_modify(|(_, repeated)| *repeated = true)
+                    .or_insert((email, false));
+            }
+        }
         let mut messages = Vec::new();
         for id in order {
-            if let Some(email) = by_id.remove(id.as_str()) {
-                let mut message = email_to_message(email, HydrationProjection::Full);
-                // The member ids came off the wire in the foreign
-                // account's own namespace. Handed back bare they would
-                // route every follow-on request (blob download, container
-                // join, a per-message mutation) through the PRIMARY
-                // account, so re-qualify them into the same namespace the
-                // foreign inventory and `message_hydrate` mint.
-                if let Some(account) = owner.as_deref() {
-                    qualify_foreign_message_ids(
-                        &mut message.id,
-                        message.thread_id.as_mut(),
-                        &mut message.memberships,
-                        &mut message.attachments,
-                        account,
-                    );
-                }
-                messages.push(message);
+            let (email, repeated) = by_id
+                .remove(&id)
+                .map_or((None, false), |(email, repeated)| (Some(email), repeated));
+            // A member declared gone was deleted between the two reads and
+            // is simply no longer in the conversation. A member the server
+            // left unanswered, or answered with two rows, has no per-member
+            // failure lane in a `ThreadHydration`: fail the whole read
+            // (retryable) rather than show the conversation with a message
+            // silently missing.
+            let email = match crate::core::answer::IdAnswer::from_observed(
+                email,
+                repeated,
+                None,
+                not_found.contains(&id),
+            ) {
+                crate::core::answer::IdAnswer::NotFound(_) => continue,
+                answer => answer
+                    .into_result(id.as_str(), answer_context)
+                    .map_err(answer_error())?,
+            };
+            let mut message = email_to_message(email, HydrationProjection::Full);
+            // The member ids came off the wire in the foreign account's own
+            // namespace. Handed back bare they would route every follow-on
+            // request (blob download, container join, a per-message
+            // mutation) through the PRIMARY account, so re-qualify them into
+            // the same namespace the foreign inventory and `message_hydrate`
+            // mint.
+            if let Some(account) = owner.as_deref() {
+                qualify_foreign_message_ids(
+                    &mut message.id,
+                    message.thread_id.as_mut(),
+                    &mut message.memberships,
+                    &mut message.attachments,
+                    account,
+                );
             }
+            messages.push(message);
         }
         // The hydration's own id is the id the CALLER submitted, verbatim,
         // so a round-trip through this door is byte-stable.
@@ -156,9 +195,9 @@ pub(crate) fn message_hydrate(
         // engine's `message_hydrate` passthrough funnels into.
         let mail = foreign_mail.object(&message.0).clone();
         let owner = mail.owner().shared().map(str::to_owned);
-        let native = mail.wire(&message.0).to_owned();
+        let wire_id = EmailId::new(mail.wire(&message.0).to_owned());
         let mut get = EmailGet::new()
-            .ids([EmailId::new(native)])
+            .ids([wire_id.clone()])
             .properties(message_properties(projection));
         if matches!(
             projection,
@@ -174,19 +213,29 @@ pub(crate) fn message_hydrate(
         if let HydrationProjection::Preview(max) = projection {
             get = get.max_body_value_bytes(max);
         }
-        let mut response = mail
+        let response = mail
             .call(get)
             .await
             .map_err(to_acct_err(AccountOperation::HydrateMessage))?;
-        let email = response.pop().ok_or_else(|| {
-            crate::sync::error::into_account_error(
-                crate::Error::IdNotFound(message.0.clone()),
-                crate::sync::error::JmapErrorContext::new(AccountOperation::HydrateMessage)
-                    .with_scope(bifrost_types::ErrorScope::Message {
-                        id: (message.0.clone()).into(),
-                    }),
-            )
-        })?;
+        // Correlate the row to the requested id: an unrelated row would be
+        // shown as this message.
+        let matches = |email: &Email| email.id() == Some(&wire_id);
+        response
+            .answer(&wire_id, matches)
+            .into_result(&message.0, response.answer_context)
+            .map_err(crate::sync::error::scoped_answer_error(
+                AccountOperation::HydrateMessage,
+                bifrost_types::ErrorScope::Message {
+                    id: (message.0.clone()).into(),
+                },
+            ))?;
+        // Exactly one row matches, established just above.
+        let Some(email) = response.into_list().into_iter().find(matches) else {
+            return Err(crate::sync::error::internal_invariant(
+                AccountOperation::HydrateMessage,
+                "the correlated Email/get row vanished",
+            ));
+        };
         let mut hydrated = email_to_message(email, projection);
         if let Some(account) = owner.as_deref() {
             qualify_foreign_message_ids(
