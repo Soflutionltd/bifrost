@@ -170,33 +170,65 @@ unanswered expects no duplicate draft), so what remains is building the API.
   match, but an empty answer cannot authorize replay while the write may
   still land, so the slot is still needed.)
 
-## BUG-405 - Most not-found producers state no absence evidence of their own
+## BUG-405 - Graph REST ErrorItemNotFound on a shared mailbox may mask denial
 
-**Reported by:** the EWS masked-absence fix (lateral, codex spar).
+**Reported by:** the EWS masked-absence fix (lateral, codex spar). Blocked on
+a live probe.
 
-`RequestCause::NotFound` now carries `AbsenceEvidence`, and
-`AccountError::permits_absence_inference` accepts `Unqualified`. Only EWS
-`ErrorItemNotFound` (`Ambiguous`) and a few local refusals (`Local`: Graph
-unroutable public resource, JMAP `pim_departed`, IMAP restored search skip)
-were assigned anything else; every other producer kept `Unqualified` to
-preserve behaviour. Known candidates that deserve their own ruling:
+A Graph REST 404 (`GraphSignal::NotFound` through `classify_by_status`) is
+`AbsenceEvidence::Unqualified`, so the sync destroy read-back, the Graph
+absent-subject skip and the `$batch` 404 skip in `mutation_item_outcome`
+settle a message as gone on it. EWS documents `ErrorItemNotFound` for denied
+access as well, and is `Ambiguous`; whether Graph REST does the same on a
+delegated or shared mailbox (`/users/{id}/messages/{id}`) is undocumented and
+unprobed. Microsoft does document a shared-calendar `ErrorItemNotFound` caused
+by connection-specific ids, which is a routing hazard rather than denial. If a
+probe shows REST masks denial, the REST 404 for a non-primary mailbox should
+be `Ambiguous` at the Graph classifier.
 
-- JMAP `raw_message_not_found` (`crates/jmap/src/sync/error.rs`) is also used
-  in `blob.rs` when `Email/get` returned the message without a `blobId`, so the
-  predicate says "absent" about a message the server just returned. No
-  absence-settling consumer reads `OpenRawRfc822` today.
-- JMAP `reschedule_not_found` covers a final or canceled submission and a
-  missing submission, neither of which proves the Email absent.
-- Graph REST `ErrorItemNotFound` on shared mailboxes may mask denied access
-  the way EWS does; the direct REST 404 to `Skipped` shortcut in
-  `graph_error.rs` `mutation_item_outcome` bypasses `AccountError` entirely.
-- SMTP 550 and 551 and the X.1.2 and X.1.6 enhanced codes do not assert
-  mailbox absence; ManageSieve `target_missing` is a synthetic NONEXISTENT
-  after `LISTSCRIPTS` and is really local; generic net 404 can conceal
-  existence (RFC 9110); CalDAV `not_found_error` after a successful read
-  that lacked the VEVENT is a client conclusion.
-- Whether the predicate should flip to requiring positive evidence once
-  producers are audited.
+## BUG-429 - IMAP PIM hydration publishes a body-less row as a complete message
+
+**Reported by:** cold review of the UID-less FETCH probe (codex; read from
+source, not reproduced).
+
+`fetch_to_message_in` in `crates/imap/src/account/message.rs` builds a
+`Message` from whatever the merged FETCH row carries: a row with the UID but
+no requested body section (for example a lone unsolicited `FETCH (UID 3 FLAGS
+(\Seen))` while the body arrived in a row without a UID) hydrates as a
+successful message with no body or attachments. The batch lane refuses the
+same shape (`hydrate_planned` fails with Protocol MissingField). The PIM
+lane's tolerance of missing FLAGS is a recorded choice; whether a missing
+requested body should fail `message_hydrate` / `thread_hydrate` the same way
+needs its own ruling.
+
+## BUG-430 - IMAP inventory and change SEARCH ignore unmodelled ESEARCH options
+
+**Reported by:** cold review of the UID-less FETCH probe (codex; read from
+source, not reproduced).
+
+The ESEARCH decoder skips result options it does not model (`PARTIAL` and
+kin), which may carry matches. The hydration membership probe now refuses
+such an answer through `SearchResult::unmodelled_options`, but
+`search_inventory_uids` (`crates/imap/src/account/inventory.rs`) and the
+change-tracking SEARCH helpers in `crates/imap/src/account/changes.rs` read
+`ids` as complete membership, so `* ESEARCH UID ALL 4 COUNT 1 PARTIAL (1:1 5)`
+would drop UID 5 from a baseline or emit its removal. Pre-existing (the skip
+predates the flag); the fix is to refuse a flagged result wherever an omission
+drives a removal or a baseline.
+
+## BUG-424 - JMAP blob misses are reported as message absence
+
+**Reported by:** the absence-evidence audit (lateral, codex spar; read from
+source, not reproduced).
+
+Two JMAP producers name the Message when the missing thing is a blob. The raw
+read (`crates/jmap/src/sync/blob.rs`) builds its download error with Message
+context, so a download 404 for a valid `blobId` reads as the message gone.
+The general `/set` translator in `crates/jmap/src/sync/error.rs` maps
+`blobNotFound` to `NotFound` of the item scope, including a Message scope, while
+`classify_set_response` in `mail_set.rs` keeps the two wire codes apart. No
+absence-settling consumer reads either path today; both are `Unqualified`
+message absence that a future consumer would trust.
 
 ## BUG-262 - Graph reschedule writes the deferred stamp without queue evidence
 
@@ -243,27 +275,47 @@ committed insert and removal to control, or only surviving ack-earned rows,
 which would mean non-ack overwrites and removals invalidate the snapshot
 entries they replace.
 
-## BUG-396 - A successor's acknowledgement re-ingests folded evidence through rediscovery
+## BUG-396 - A survivor's claim restamps its folded predecessors' reports
 
 **Reported by:** the spar of the folded-acknowledgement debt fix (lateral;
-traced from source, not reproduced).
+traced from source, not reproduced). Narrowed by the repair-binding change:
+a repair result now applies only to the entry revision it was planned
+against (`EntryRevision`, `crates/sync/src/cursor/ledger.rs`), so a rebound
+target can no longer be discharged by a result computed for the old one.
 
-A survivor's claim carries its folded predecessors' reports, and its
-acknowledgement ingests them through `DebtLedger::upsert_evidence`
-(`crates/sync/src/cursor/ledger.rs`), which keeps the maximum generation but
-replaces the domain, target and diagnostic and resets proof to unresolved. Two
-consequences, both in-attachment (the foreign-receipt variant is already in
-`notes/todo.md`, "Foreign change-receipt debt import is a rediscovery"):
-evidence older than the entry can rebind the target a repair result was
-computed against, after which that result discharges the rebound entry; and an
-obligation a repair discharged after the predecessor's acknowledgement
-committed it is reopened by the successor's acknowledgement of the same
-observation, costing a redundant repair, or a blocked entry in a spent lineage.
-The folded predecessor's own acknowledgement admits its debt through
-`admit_folded_debt`, which does not rebind an open entry, so it adds neither.
-A fix needs an ordering rule so older evidence never replaces a newer target,
-and provenance for folded reports so an observation already admitted by a
-committed acknowledgement is not admitted again.
+`CoverageClaim::absorb` (`crates/sync/src/cursor/coverage.rs`) keeps the
+folded predecessors' reports but stamps the whole claim with the maximum
+generation, and the survivor's acknowledgement ingests every report at that
+stamp. Three consequences remain, all in-attachment: an obligation a repair
+discharged after the predecessor's acknowledgement committed it is reopened by
+the survivor's acknowledgement of the same observation (a redundant repair, or
+a blocked entry in a spent lineage); a predecessor's older target replaces a
+newer one under a newer-looking stamp; and a predecessor's older COMPLETE
+report can pass the generation test against debt observed after it, so a
+proof discharges debt it never covered (codex spar, read not tested). The fix
+is per-report generations through `absorb`, preserving each report's own
+stamp for debt and proof alike; `CoverageClaim` struct literals live in
+`delivery/` and `multiplexer/` as well as `cursor/`.
+
+## BUG-417 - An imported foreign stamp can make folded admission ignore a live walk's debt
+
+**Reported by:** the spar of the repair-binding change (latent; traced from
+source, not reproduced).
+
+`DebtLedger::admit_folded_debt` (`crates/sync/src/cursor/ledger.rs`) reopens a
+discharged entry only on strictly newer evidence, trusting the RETAINED
+entry's generation. A prior attachment's change receipt imports its debt at
+the receipt's own generation, which can sit above walks this attachment has
+already issued (the floor raise affects only walks issued afterwards). So: a
+receipt imports K at 90; repair discharges K; a walk issued at 11 sees K
+missing again, and that page is folded into a successor before the consumer
+acknowledges it; the page's acknowledgement admits nothing (90 >= 11) yet
+commits its position, and if the successor never commits, the resume crosses
+an unrecorded gap. Pre-existing on the change lane since foreign change
+receipts imported debt; receipts behind a reset fence now import too. The
+same hazard is why foreign BACKFILL receipts still import nothing (see the
+comment in `crates/sync/src/engine/writer/acknowledge.rs`), together with a
+stored completion marker reading the scope back as complete.
 
 ## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 

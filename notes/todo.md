@@ -72,28 +72,6 @@ happen, plus one surface gap that matters if the consumer relies on it.
   store accepts a write only at the revision it was minted against, and a late
   ack that moves the stored position fences and restarts live sync from it.
   `CheckpointStore` contract change.
-- **Foreign change-receipt debt import is a rediscovery that can break the
-  repair binding.** `crates/sync/src/engine/writer/acknowledge.rs` (the
-  `Apply` and `Replay` arms for a receipt `minted_here` refuses) and
-  `crates/sync/src/cursor/ledger.rs` (`upsert_evidence`, repair discharge).
-  Reported by the spar review of the late-ack withhold, read but not tested:
-  `upsert_evidence` keeps the maximum generation but replaces the domain,
-  target and diagnostic and resets proof to unresolved, so a replayed prior
-  attachment's change receipt can replace a newer entry's target while keeping
-  its generation, after which a repair result computed for the old target
-  discharges the replaced entry; it can also reopen a discharged obligation on
-  every replay. Backfill receipts are kept off this path (withheld before the
-  lookup). A fix needs an import that preserves the binding between a repair
-  result and the evidence it was computed against, and an ordering rule so
-  older evidence never replaces a newer target.
-- **A fenced prior-attachment receipt's debt is never recovered.**
-  `crates/sync/src/cursor/coverage.rs` `claim_in` refuses a foreign id behind a
-  raised scope, backfill or account fence before reading its receipt, and the
-  writer withholds it importing nothing. The fence carried the debt of this
-  attachment's pending claims, not debt held only in a departed attachment's
-  token, so an obligation recorded only there (an object a reattach inventory
-  could not fetch, then a scope reset before the consumer's flush) is lost.
-  Whether pre-reset debt should cross a reset at all is the product question.
 - **A reattach makes a freshly established cursor durable before the
   consumer commits the walk that produced it.** `crates/sync/src/engine/reattach/transaction.rs`
   (`newly_established` -> `ReattachInsert`) and `crates/sync/src/multiplexer/fusion.rs`
@@ -305,9 +283,21 @@ face.
   source does the same. If an establish-if-absent re-establishes the scope
   first, the queued directive passes the incarnation check and deletes the
   fresh cursor (and now withdraws push again). IMAP drops a refusal whose own
-  attempt spans a withdraw or restore, but cannot see the queue. Closing it
-  needs the scope's lifecycle epoch carried in the directive and checked at
-  dispatch under the reopen lock. Neighbour of the section 5 entry on
+  attempt spans a withdraw or restore, but cannot see the queue. A lifecycle
+  epoch in the directive is not enough: a quarantine now moves the epoch, so
+  it closes disable, restore, old disable, but a cursorless scope restored at
+  the same epoch, or any delete and reinsert that keeps it, still passes. The
+  key is the registry's `ScopeIncarnation` (minted on every reinsertion,
+  stable across cursor advancement) plus the account generation, taken from
+  the failed operation itself, with absence representable for a producer
+  that fails while the scope is cursorless; sampling at send, receipt or
+  dispatch can attach the replacement's identity. The poll producer
+  (`crates/sync/src/multiplexer/mod.rs`) has drive attribution in hand before
+  it builds the request; push needs it from the unit attempt. The deferred
+  attach producer now carries its scope and epoch (`RecoveryContext::attributed`),
+  which closes the quarantine case for it but not the same-epoch case (its
+  walk fails and releases the owner, a repair installs the scope, the old
+  failure then dispatches). Neighbour of the section 5 entry on
   consumer-injected terminations lacking incarnation attribution.
 - **A campaign whose forwarded directive pauses the account parks before
   read-back.** In `run_bulk_pipeline` (`crates/sync/src/engine/bulk.rs`) the
@@ -389,60 +379,34 @@ face.
 
 ## 5. Low priority
 
-- **A reattach fails outright when a discovered scope's inventory reaches no
-  reader.** `crates/sync/src/engine/reattach/transaction.rs`
-  `reattach_scope_step` maps `Error::InventoryUndelivered` to `Fail`, so one
-  folder walked before any consumer subscribed fails the whole replacement,
-  spends `restart_account`'s budget and can pause the account with
-  `RetryBudgetExhausted`. Supervisor recovery now parks such a scope behind
-  the numbered-subscriber gate (`DeferredScopeRepairs::park_reader`). Reattach
-  should stage it like a capacity miss and publish the reader-gated obligation
-  only after cutover, under the installed generation with the lifecycle epoch
-  revalidated; an aborted replacement leaves the old incarnation's obligations
-  alone. Changing `Fail` to `Skip` alone would leave the scope with no owner.
-- **A schema clear does not absorb parked cursorless obligations.**
-  `crates/sync/src/engine/recovery/schema.rs` `handle_schema_incompatible`
-  owes `extra` plus registered cursors only. A `DeferredScopeRepairs` entry
-  parked before the clear (same epoch, same incarnation) survives it: a
-  pre-clear `Restart` can replay a reset after the clear's re-establishment
-  earned progress. The clear should fold parked entries into its owed set as
-  establishment-only and supersede their revisions; a failed clear must leave
-  them owned. Reader parks already refuse to inherit a `Restart` from another
-  clear era.
-- **A restart whose durable reset fails proceeds on the condemned row.**
-  `crates/sync/src/engine/recovery/scoped.rs` (`establish_if_absent`,
-  `restart_scope_admitted`) log a failed `reset_scope_for_restart` and walk
-  anyway, so establishment can resume or install as Ready the very row the
-  directive condemned. Separately, `restart_scope_admitted` has no
-  lifecycle-epoch check around its awaited reset. A reader park after such a
-  restart conservatively re-owes the `Restart`, and also re-resets after an
-  in-loop reset inside `run_establish` that did commit, because no purge
-  evidence leaves `run_establish` (a moved scope fence is not evidence: it is
-  adopted even when the store write failed). Decide whether a failed reset
-  should stop the restart, and carry purge evidence out to end the spare
-  re-walk.
-- **A deferred attach item can revive a quarantined scope.**
-  `crates/sync/src/engine/attach.rs`: an item waiting for a reader finds its
-  fence moved by `disable_scope`'s reset (which moves no lifecycle epoch) and
-  sends a direct `SupervisorRequest::EstablishIfAbsent` at the still-valid
-  epoch, which bypasses the revision claim that `disable_scope`'s `unpark`
-  now revokes. Quarantine should also revoke queued attach work for the scope.
+- **An owed scope purge is forgotten at detach.** The slot's purge record
+  (`DeferredScopeRepairs::owe_purge`, `crates/sync/src/engine/recovery/parked.rs`)
+  keeps a restart whose durable reset failed from reading its condemned row
+  for the rest of the attachment, but it lives in memory. A detach (or process
+  exit) before a purge commits hands the next attachment the row with no
+  record, and attach resumes it. Closing it needs the condemnation recorded
+  durably outside the failing delete (a ledger mark the writer settles before
+  any read, like the deletion-purge table), which is writer and store work.
+- **A reattach resumes a row an old incarnation's unrun restart condemned.**
+  A `Restart` parked under a pause or capacity decline before any reset ran
+  (`crates/sync/src/engine/recovery/parked.rs`, generation-stamped) is
+  declined after a reattach, and the replacement's discovery walk in
+  `crates/sync/src/engine/reattach/transaction.rs` resumes the stored row.
+  Failed purges are honoured across the cutover (the slot record), but a
+  condemnation whose reset never started is not recorded anywhere a
+  replacement reads. Decide whether a condemnation is a fact about the row
+  (record it at decline time) or about the connection that observed it.
+- **A deferred attach `EstablishIfAbsent` from an item never parked on
+  capacity carries no incarnation.** `crates/sync/src/engine/attach.rs` sends
+  `generation: parked_generation`, which is `None` until the item has been
+  requeued for capacity, and `establish_obligation`
+  (`crates/sync/src/engine/supervisor.rs`) checks the incarnation only when it
+  is `Some`. Such a request can reach the replacement after a reattach; the
+  epoch and absence checks still apply. Stamping the generation the item was
+  last walked or recorded under would close it.
 
 Narrow edge cases, audits with no known defect, and design work.
 
-- **A fusion page checkpoint naming another scope is published before any
-  scope check.** `crates/sync/src/multiplexer/fusion.rs` (the page arm checks
-  only the envelope; `finalize` checks the terminal cursor's scope after its
-  publication) and `crates/sync/src/delivery/mod.rs` (`publish_page_claimed`
-  registers under the checkpoint's own scope). A provider walking scope A that
-  returns an envelope-valid change cursor for scope B gets B's checkpoint
-  registered, and `WriterHandle::ack` routes by the receipt's checkpoint scope,
-  so B's cursor can become durable from A's walk. Predates scope lineages;
-  reported by a cold review of the lineage change. Refuse a page checkpoint
-  whose scope is not the walk's before registering it. The live drive has the
-  same hole: `crates/sync/src/multiplexer/changes.rs` `drive_changes_stream`
-  registers and installs a checkpoint under that checkpoint's own scope (the
-  registry's `put_locked` keys by `cursor.scope`), so A's drive can advance B.
 - **Low-level public doors can hand the engine a position from outside its
   lineage bookkeeping (needs a ruling: guard or narrow).** The engine's own
   paths cannot reach these (stored resume rows are purged at every lineage
@@ -474,16 +438,6 @@ Narrow edge cases, audits with no known defect, and design work.
   normally cleans up, but a process exit before it leaves the row durable.
   Predates scope lineages; reported by a cold review of the lineage change.
   Recheck each staged scope's fence before its insert and at cutover.
-- **The public `ChangeDelivery::publish_acknowledgeable` takes no ledger, so it
-  cannot refuse a gate bound to another ledger.** `crates/sync/src/delivery/mod.rs`.
-  It answers "delivered" from the gate's own numbered receivers, whatever
-  ledger minted the token in the event; the crate-internal
-  `publish_acknowledgeable_on` and the page, marker and live doors (which claim
-  the gate for their ledger first) all check the pairing. Reached in-crate by
-  `drive_changes_stream` with `control: None`
-  (`crates/sync/src/multiplexer/changes.rs`), which registers nothing, and by
-  any consumer calling it directly with a token minted elsewhere. Rule on
-  whether the public door should take the minting ledger.
 - **Two standalone `InventoryFusion` walks of one scope can overwrite each
   other's terminal cursor.** `crates/sync/src/multiplexer/fusion.rs` (`run`,
   `run_with_broadcast`, `run_resume_with_broadcast` take no establishment
@@ -620,14 +574,6 @@ Narrow edge cases, audits with no known defect, and design work.
   (`WatchEvent` or `SinkPush` side) while keeping the unattributed door;
   sampling the current generation at push time was rejected, since it labels
   an old event with the new identity.
-- **A schema clear can leave a redundant scope restart for other queued
-  attach work.** Schema recovery in `crates/sync/src/engine/recovery/schema.rs`
-  owes its trigger and registered scopes. A different cursorless item still
-  in the attach queue observes the moved fence in
-  `crates/sync/src/engine/attach.rs` and sends the ordinary establish-if-absent
-  request. That path resets the scope even though the account clear removed
-  its old row. It also handles fences raised by a real scoped restart, so
-  skipping the reset requires evidence of what superseded the queued item.
 - **A provider-deletion purge has no retry owner.** Both lanes are now owed
   per lane in the ledger (`DebtLedger::purges_owed`) and settled before any
   read or write of that lane, but settling is driven only by a request for
@@ -674,6 +620,37 @@ Narrow edge cases, audits with no known defect, and design work.
   `InventoryWalk` fills it with the walk's last ACCEPTED checkpoint, which may
   never have been acknowledged by a consumer, and no engine path reads it.
   Either make it acknowledged progress or document it as an observed position.
+- **A terminal checkpoint and the announcement before it are still two
+  records.** The live drive's pair now goes out in one fenced send under one
+  delivery lock (`crates/sync/src/delivery/mod.rs`
+  `publish_inventory_if_fence` with an announcement), which closes the
+  subscribe-between-sends race. What remains: a lagging receiver can lose the
+  announcement off the broadcast ring and still read the `Done` checkpoint;
+  and fusion's terminal pair (`crates/sync/src/multiplexer/fusion.rs`, the
+  empty announcement page then `publish_page_claimed`) is still two sends, so
+  a receiver joining between them acknowledges the checkpoint without the
+  announcement. Folding fusion's lead into its terminal send would mint a
+  receipt even when the lead reached nobody (today it returns `Undelivered`
+  first), so it was not done. The consumer keeps stale rows until the next
+  live publication repeats the announcement. The indivisible fix is a terminal
+  record that carries items (a `SyncEvent::Done` with items, or a new terminal
+  shape, in `crates/types/src/events.rs`), which changes the consumer
+  contract; a terminal `Batch` plus `Done(None)` was considered and rejected,
+  since the unacked `Done(None)` can itself evict the batch from a small ring.
+- **`ChangeDelivery::subscribe` stores the control without checking it is the
+  coverage ledger's.** `crates/sync/src/delivery/mod.rs`. Subscribe checks and
+  binds the supplied `coverage` but keeps `control` independently, so a
+  receiver's lag (`on_lag`, `control.abandon_pending_checkpoints()`) can
+  abandon a different ledger from the one its receipt and departure
+  accounting use. Refuse a control whose `publication_ledger()` is not
+  `coverage`, the way the producers claim the pairing. Found working the
+  delivery ledger-pairing items; not reproduced by a test.
+- **`ChangeDelivery::new` takes a cloneable `broadcast::Sender`, so a caller
+  keeping a clone bypasses every send guard.** `crates/sync/src/delivery/mod.rs`.
+  The type docs say the raw sender is deliberately not exposed, but the
+  constructor accepts one the caller still holds, and a raw send skips
+  registration, the ledger pairing and the retirement refusal. Constructing the
+  channel inside `new` (taking a capacity) would make the claim true.
 
 ## Coverage gaps from the October 2026 hunt
 
