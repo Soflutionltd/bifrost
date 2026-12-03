@@ -620,13 +620,13 @@ Narrow edge cases, audits with no known defect, and design work.
   (`WatchEvent` or `SinkPush` side) while keeping the unattributed door;
   sampling the current generation at push time was rejected, since it labels
   an old event with the new identity.
-- **IMAP literals are not emitted incrementally.** FETCH body and binary
-  literals are `Bytes` slices of the framed response, but a FETCH response is
-  fully framed and parsed before delivery. Standalone parsers without an owned
-  backing still copy, generic string fields still parse owned, and non-literal
-  syntax and parser overhead are outside the literal ceiling. Incremental
-  delivery needs a chunk-aware parser and dispatch contract: design work,
-  suggested for the technical-specification track.
+- **The poller raw-read budget test does not pin the framing guard.**
+  `a_raw_message_read_stops_at_its_byte_budget` in
+  `crates/imap/src/account/scripted/poll.rs` sends the whole oversized literal
+  and checks only the limit and UID, which the post-decode length check in
+  `account/blob.rs` (`CommandRead::whole`) produces identically, so it passes
+  with the marker-time literal ceiling disabled. Pin it by withholding the
+  payload after the marker, or by asserting the connection was retired.
 - **A schema clear can leave a redundant scope restart for other queued
   attach work.** Schema recovery in `crates/sync/src/engine/recovery/schema.rs`
   owes its trigger and registered scopes. A different cursorless item still

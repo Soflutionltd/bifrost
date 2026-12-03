@@ -231,34 +231,27 @@ committed insert and removal to control, or only surviving ack-earned rows,
 which would mean non-ack overwrites and removals invalidate the snapshot
 entries they replace.
 
-## BUG-366 - A close between the ledger claim and the send can drop a superseded page on the same gate
+## BUG-396 - A successor's acknowledgement re-ingests folded evidence through rediscovery
 
-**Reported by:** the spar of the producer ledger-claim fix (lateral; traced
-from source, not reproduced).
+**Reported by:** the spar of the folded-acknowledgement debt fix (lateral;
+traced from source, not reproduced).
 
-`ChangeDelivery::claim_ledger` settles which gate a ledger pairs with, but not
-whether the gate is still open. A page or marker on gate H and ledger A that
-passes the claim, then loses a race with `ChangeDelivery::close` before the
-guarded send, still registers: a same-stream registration supersedes and folds
-an older entry whose event already sits readable in H's buffer, the send fails
-on the closed sender, and retirement carries the debt but does not restore the
-folded entry. A consumer draining the buffer after close holds a page it can no
-longer acknowledge. Closing it needs close ordered against the publication
-commit, or the destructive fold deferred until the replacement is known to
-reach a numbered receiver.
-
-## BUG-367 - A live drive on a closed gate installs the change cursor of an event it never broadcast
-
-**Reported by:** the spar of the producer ledger-claim fix (lateral; traced
-from source, not reproduced).
-
-In `drive_changes_stream` (`crates/sync/src/multiplexer/changes.rs`) the
-guarded send's callback answers `false` when the gate's sender is gone, which
-returns `FencedSend::Sent(false)`, the same as an open gate with no numbered
-receiver. The publish closure then answers `Some`, and the caller installs the
-change cursor. Undecided whether that is wrong: an open, receiverless gate
-installs the cursor the same way today, so the question is whether a closed
-gate (detach in flight) should be distinguished and install nothing.
+A survivor's claim carries its folded predecessors' reports, and its
+acknowledgement ingests them through `DebtLedger::upsert_evidence`
+(`crates/sync/src/cursor/ledger.rs`), which keeps the maximum generation but
+replaces the domain, target and diagnostic and resets proof to unresolved. Two
+consequences, both in-attachment (the foreign-receipt variant is already in
+`notes/todo.md`, "Foreign change-receipt debt import is a rediscovery"):
+evidence older than the entry can rebind the target a repair result was
+computed against, after which that result discharges the rebound entry; and an
+obligation a repair discharged after the predecessor's acknowledgement
+committed it is reopened by the successor's acknowledgement of the same
+observation, costing a redundant repair, or a blocked entry in a spent lineage.
+The folded predecessor's own acknowledgement admits its debt through
+`admit_folded_debt`, which does not rebind an open entry, so it adds neither.
+A fix needs an ordering rule so older evidence never replaces a newer target,
+and provenance for folded reports so an observation already admitted by a
+committed acknowledgement is not admitted again.
 
 ## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 
