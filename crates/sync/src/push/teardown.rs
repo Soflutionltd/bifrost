@@ -137,7 +137,7 @@ mod tests {
     fn an_orphan_snapshot_cannot_retire_a_desired_subscription() {
         let registry = SubscriptionRegistry::new(CancellationToken::new());
         let handle = SubscriptionHandle("reused".into());
-        assert!(registry.record(handle, vec![]));
+        assert!(registry.record(&[], Some(handle), vec![]));
         let orphan_snapshot = registry.snapshot()[0].clone().into_orphan();
         let account = AccountId("account".into());
         let throttles = ThrottleBucket::default();

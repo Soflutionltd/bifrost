@@ -74,6 +74,73 @@ pub fn push_teardown_refused() -> AccountError {
     .expect("valid account error classification")
 }
 
+/// A provider's per-scope refusal of a push subscribe for `scope`.
+pub fn push_scope_refused(scope: &CursorScope) -> AccountError {
+    let operation = bifrost_types::AccountOperation::PushSubscribe;
+    AccountErrorBuilder::new(PrimaryCause::Request(
+        bifrost_types::RequestCause::Unsupported { operation },
+    ))
+    .operation(operation)
+    .scope(bifrost_types::ErrorScope::Cursor(scope.clone()))
+    .try_build()
+    .expect("valid push refusal")
+}
+
+/// Every `push_subscribe` ask a [`scripted_push_subscribe`] hook received,
+/// with the label of the account asked.
+pub type PushAsks = Arc<Mutex<Vec<(String, Vec<CursorScope>)>>>;
+
+/// A `push_subscribe` hook that refuses every scope in `refused` per scope and
+/// accepts the rest under the handle `label` (then `label-2`, ...). An ask it
+/// refuses entirely is answered with `Err` when `all_refused_is_err` (as
+/// Graph does) or with a handle-less `Ok` otherwise. Every ask is logged in
+/// `asks`.
+pub fn scripted_push_subscribe(
+    label: &str,
+    refused: Vec<CursorScope>,
+    all_refused_is_err: bool,
+    asks: &PushAsks,
+) -> PushSubscribeHook {
+    let asks = Arc::clone(asks);
+    let label = label.to_owned();
+    Arc::new(move |scopes: &[CursorScope]| {
+        let count = {
+            let mut asks = asks.lock().expect("asks lock");
+            asks.push((label.clone(), scopes.to_vec()));
+            asks.iter().filter(|(called, _)| called == &label).count()
+        };
+        let expected: Vec<_> = (0..scopes.len())
+            .map(bifrost_types::SubmissionIndex)
+            .collect();
+        let mut builder = bifrost_types::BatchOutcomeBuilder::new();
+        let mut accepted = 0;
+        for (item, scope) in expected.iter().copied().zip(scopes.iter()) {
+            if refused.contains(scope) {
+                builder.push_failed(item, push_scope_refused(scope));
+            } else {
+                accepted += 1;
+                builder.push_succeeded(item, scope.clone());
+            }
+        }
+        let outcomes = builder.finalize(&expected).expect("complete accounting");
+        let result = if accepted == 0 {
+            if all_refused_is_err {
+                Err(push_scope_refused(&scopes[0]))
+            } else {
+                Ok(bifrost_types::PushSubscription::new(None, outcomes).expect("no handle"))
+            }
+        } else {
+            let handle = if count == 1 {
+                SubscriptionHandle(label.clone())
+            } else {
+                SubscriptionHandle(format!("{label}-{count}"))
+            };
+            Ok(bifrost_types::PushSubscription::new(Some(handle), outcomes).expect("handle"))
+        };
+        Box::pin(async move { result })
+    })
+}
+
 /// Push traffic recorded by every `StubAccount` sharing it, so a test can see
 /// which connection each subscribe and unsubscribe reached.
 #[derive(Debug, Default)]

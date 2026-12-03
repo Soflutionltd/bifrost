@@ -187,13 +187,13 @@ async fn a_transient_old_side_teardown_failure_still_recreates_on_the_retry() {
 }
 
 /// Where the hole would move to: the old handle carried past a committed
-/// reopen must be carried as an ORPHAN, because its desire now lives in the
-/// record recreated on the replacement. Carrying it still marked as wanted
-/// would make every later reopen subscribe once per carried copy.
+/// reopen is retried as an orphan, and every later reopen subscribes exactly
+/// once. Recreation now reads the consumer's intent and asks each scope once
+/// per reopen, so a carried copy cannot multiply subscriptions whatever its
+/// row state; this pins the exactly-once outcome and the orphan's retry.
 ///
-/// Bites twice: the pre-fix code subscribes on `later` zero times, and a fix
-/// that recreated wanted records without demoting the carried one subscribes
-/// on it twice.
+/// The pre-fix code (orphan flag doubling as "never recreate") subscribes on
+/// `later` zero times.
 #[tokio::test]
 async fn the_carried_old_handle_is_not_recreated_by_a_later_reopen() {
     let id = AccountId("reopen-carried-orphan".into());
@@ -352,12 +352,12 @@ async fn many_failing_old_side_teardowns_cost_one_aborted_attempt() {
         log.unsubscribed(),
         vec![
             // Attempt 1 tries every old handle, then unwinds its replacement.
+            // The three same-scope subscriptions are one coverage, recreated
+            // by one ask.
             call("old", "old"),
             call("old", "old-2"),
             call("old", "old-3"),
             call("aborted", "aborted"),
-            call("aborted", "aborted-2"),
-            call("aborted", "aborted-3"),
             // Attempt 2 carries all three, none of them aborting.
             call("old", "old"),
             call("old", "old-2"),
@@ -368,23 +368,22 @@ async fn many_failing_old_side_teardowns_cost_one_aborted_attempt() {
         log.subscribed()
             .iter()
             .filter(|(label, _)| label == "replacement")
-            .count(),
-        3,
-        "all three wanted subscriptions were recreated on the installed account"
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![subscribed_on("replacement")],
+        "the wanted coverage was recreated on the installed account"
     );
 
     engine.unsubscribe_push(&id).await.expect("teardown");
     assert_eq!(
-        log.unsubscribed()[9..],
+        log.unsubscribed()[7..],
         [
             call("replacement", "replacement"),
-            call("replacement", "replacement-2"),
-            call("replacement", "replacement-3"),
             call("replacement", "old"),
             call("replacement", "old-2"),
             call("replacement", "old-3"),
         ],
-        "three recreated subscriptions and three carried orphans, no more"
+        "the recreated subscription and three carried orphans, no more"
     );
 
     engine.detach(&id).await.expect("detach");
@@ -425,8 +424,6 @@ async fn an_old_handle_already_torn_down_is_not_torn_down_again_by_the_retry() {
             call("old", "old-2"),
             call("old", "old-3"),
             call("aborted", "aborted"),
-            call("aborted", "aborted-2"),
-            call("aborted", "aborted-3"),
             // Attempt 2: ONLY the refused handle; the two deleted ones are
             // not asked again.
             call("old", "old-2"),
@@ -436,18 +433,17 @@ async fn an_old_handle_already_torn_down_is_not_torn_down_again_by_the_retry() {
         log.subscribed()
             .iter()
             .filter(|(label, _)| label == "replacement")
-            .count(),
-        3,
-        "the torn-down records were still wanted, so all three are recreated"
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![subscribed_on("replacement")],
+        "the coverage is still wanted, so it is recreated once"
     );
 
     engine.unsubscribe_push(&id).await.expect("teardown");
     assert_eq!(
-        log.unsubscribed()[7..],
+        log.unsubscribed()[5..],
         [
             call("replacement", "replacement"),
-            call("replacement", "replacement-2"),
-            call("replacement", "replacement-3"),
             call("replacement", "old-2"),
         ],
         "the deleted handles were dropped, the refused one carried"
@@ -484,7 +480,7 @@ async fn a_consumer_unsubscribe_after_an_aborted_reopen_skips_deleted_handles() 
     );
 
     assert_eq!(
-        log.unsubscribed()[6..],
+        log.unsubscribed()[4..],
         [call("old", "old-2")],
         "only the handle that was never deleted is asked about again"
     );
@@ -585,16 +581,47 @@ async fn a_reattach_dropped_after_creating_replacement_subscriptions_retires_the
 async fn a_reattach_dropped_between_two_replacement_subscribes_retires_the_first() {
     let id = AccountId("reopen-dropped-in-subscribe".into());
     let log = Arc::new(PushLog::default());
-    let replacement = pushing("replacement", &log, 0);
+    // The old account refuses `archive`, so the replacement makes two asks:
+    // the recreated `inbox`, then the renewed request for `archive`.
+    let archive = CursorScope::Folder(FolderId("archive".into()));
+    let both = vec![inbox()[0].clone(), archive.clone()];
+    let mut old = StubAccount {
+        caps: {
+            let mut caps = common::caps();
+            caps.push = PushCapability::Webhook;
+            caps
+        },
+        push_lane_specs: StubAccount::registration_lanes(),
+        push_label: "old".to_owned(),
+        push_log: Arc::clone(&log),
+        ..StubAccount::new(both.clone())
+    };
+    old.lanes.push.push_subscribe = Some(common::scripted_push_subscribe(
+        "old",
+        vec![archive],
+        false,
+        &common::PushAsks::default(),
+    ));
+    let replacement = Arc::new(StubAccount {
+        caps: old.caps.clone(),
+        push_lane_specs: StubAccount::registration_lanes(),
+        push_label: "replacement".to_owned(),
+        push_log: Arc::clone(&log),
+        ..StubAccount::new(both.clone())
+    });
     *replacement.push_subscribe_park.lock().expect("park lock") = Some((1, parked_forever()));
-    let engine = attached_with_subscriptions(
-        &id,
-        vec![pushing("old", &log, 0), Arc::clone(&replacement)],
-        2,
-    )
-    .await;
+    let engine = SyncEngine::builder().build().expect("engine");
+    let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![
+        Arc::new(old),
+        Arc::clone(&replacement),
+    ]));
+    engine.attach(id.clone(), factory).await.expect("attach");
+    engine
+        .subscribe_push(&id, &both)
+        .await
+        .expect("partially accepted subscribe");
 
-    drop_reattach_once(&engine, &id, || log.subscribed().len() == 4).await;
+    drop_reattach_once(&engine, &id, || log.subscribed().len() == 2).await;
     settle(|| replacement.closed.load(Ordering::SeqCst) == 1).await;
     assert_eq!(
         log.unsubscribed(),
@@ -605,8 +632,8 @@ async fn a_reattach_dropped_between_two_replacement_subscribes_retires_the_first
     engine.unsubscribe_push(&id).await.expect("teardown");
     assert_eq!(
         log.unsubscribed()[1..],
-        [call("old", "old"), call("old", "old-2")],
-        "the consumer's records were untouched by the dropped attempt"
+        [call("old", "old")],
+        "the consumer's record was untouched by the dropped attempt"
     );
 
     engine.detach(&id).await.expect("detach");

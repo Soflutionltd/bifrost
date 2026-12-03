@@ -66,13 +66,32 @@ pub(crate) struct PushDebt {
     pub(crate) stranded: usize,
 }
 
-/// Subscription handles for one attachment. A later attachment always gets a
-/// fresh registry, even when it uses the same account id.
+/// Subscription handles for one attachment, and the push coverage the consumer
+/// asked for. A later attachment always gets a fresh registry, even when it
+/// uses the same account id.
+///
+/// The two are kept apart because they diverge. A row's `scopes` are what the
+/// provider ACCEPTED under that handle; `intent` is every scope a successful
+/// `subscribe_push` asked for, in first-request order, whether the provider
+/// accepted it, refused it, or the scope is missing from the current account
+/// instance's discovery. An enterprise user who asked for push on a folder
+/// expects it to come back after a reconnect that briefly lost the folder, or
+/// once the provider stops refusing it, and expects it gone only when they
+/// unsubscribe. Reattach reads `intent` to decide what to ask the replacement;
+/// only [`take`](Self::take) (unsubscribe, detach, removal) clears it.
 #[derive(Debug)]
 pub struct SubscriptionRegistry {
-    inner: Mutex<Vec<RegisteredSubscription>>,
+    inner: Mutex<Inner>,
     shutdown: CancellationToken,
     debt: tokio::sync::watch::Sender<PushDebt>,
+}
+
+/// Rows and intent under one lock, so a take clears both in one critical
+/// section and a seal check covers a write to either.
+#[derive(Debug, Default)]
+struct Inner {
+    rows: Vec<RegisteredSubscription>,
+    intent: Vec<CursorScope>,
 }
 
 impl Default for SubscriptionRegistry {
@@ -85,39 +104,70 @@ impl SubscriptionRegistry {
     #[must_use]
     pub fn new(shutdown: CancellationToken) -> Self {
         Self {
-            inner: Mutex::new(Vec::new()),
+            inner: Mutex::new(Inner::default()),
             shutdown,
             debt: tokio::sync::watch::Sender::new(PushDebt::default()),
         }
     }
 
-    /// Refuse a late transfer so its caller can tear down the server handle.
-    /// Slot ownership prevents cross-attachment reuse; this check additionally
-    /// prevents accepting an obligation after detach's final drain.
-    #[must_use]
-    pub fn record(&self, handle: SubscriptionHandle, scopes: Vec<CursorScope>) -> bool {
-        let mut records = self
-            .inner
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Record a successful subscribe: `requested` joins the consumer's intent
+    /// (new scopes appended, in order), and `handle`, when the provider issued
+    /// one, is registered with the `accepted` scopes. A subscribe that
+    /// accepted nothing has no handle and still records its intent, so a
+    /// reopen asks again.
+    ///
+    /// Refuses, writing nothing, once detach has sealed the registry, so its
+    /// caller can tear down the server handle. Slot ownership prevents
+    /// cross-attachment reuse; this check additionally prevents accepting an
+    /// obligation, or intent, after detach's final drain.
+    #[must_use]
+    pub fn record(
+        &self,
+        requested: &[CursorScope],
+        handle: Option<SubscriptionHandle>,
+        accepted: Vec<CursorScope>,
+    ) -> bool {
+        let mut inner = self.lock();
         if self.shutdown.is_cancelled() {
             return false;
         }
-        records.push(RegisteredSubscription {
-            handle,
-            scopes,
-            state: SubscriptionState::Live,
-        });
+        for scope in requested {
+            if !inner.intent.contains(scope) {
+                inner.intent.push(scope.clone());
+            }
+        }
+        if let Some(handle) = handle {
+            inner.rows.push(RegisteredSubscription {
+                handle,
+                scopes: accepted,
+                state: SubscriptionState::Live,
+            });
+        }
         true
     }
 
+    /// The consumer's push intent, in first-request order.
+    #[must_use]
+    pub(crate) fn intent(&self) -> Vec<CursorScope> {
+        self.lock().intent.clone()
+    }
+
+    /// Drain the rows that still hold a provider handle and clear the
+    /// consumer's intent with them, in one critical section: every caller is
+    /// an unsubscribe or a departure, after which nothing should be asked
+    /// again. A refused delete hands its row back through
+    /// [`restore_orphans`](Self::restore_orphans), which never restores intent.
     #[must_use]
     pub(crate) fn take(&self) -> Vec<RegisteredSubscription> {
-        let mut records = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::mem::take(&mut *records)
+        let mut inner = self.lock();
+        inner.intent.clear();
+        std::mem::take(&mut inner.rows)
             .into_iter()
             .filter(|record| !record.torn_down())
             .collect()
@@ -137,10 +187,7 @@ impl SubscriptionRegistry {
             self.settle(owed);
             return true;
         }
-        let mut records = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self.lock();
         if self.shutdown.is_cancelled() {
             let count = restored.len();
             self.debt.send_modify(|debt| {
@@ -149,8 +196,8 @@ impl SubscriptionRegistry {
             });
             return false;
         }
-        records.extend(restored);
-        drop(records);
+        inner.rows.extend(restored);
+        drop(inner);
         self.settle(owed);
         true
     }
@@ -203,11 +250,7 @@ impl SubscriptionRegistry {
     }
 
     pub(crate) fn mark_unconfirmed(&self, handle: &SubscriptionHandle) {
-        let mut records = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for record in records.iter_mut() {
+        for record in &mut self.lock().rows {
             if &record.handle == handle && record.state == SubscriptionState::Live {
                 record.state = SubscriptionState::LiveTeardownFailed;
             }
@@ -215,27 +258,23 @@ impl SubscriptionRegistry {
     }
 
     pub(crate) fn mark_torn_down(&self, handle: &SubscriptionHandle) {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain_mut(|record| {
-                if &record.handle != handle {
-                    return true;
-                }
-                if record.desired() {
-                    record.state = SubscriptionState::TornDownAwaitingRecreate;
-                    true
-                } else {
-                    false
-                }
-            });
+        self.lock().rows.retain_mut(|record| {
+            if &record.handle != handle {
+                return true;
+            }
+            if record.desired() {
+                record.state = SubscriptionState::TornDownAwaitingRecreate;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     #[must_use]
     pub(crate) fn orphans(&self) -> Vec<RegisteredSubscription> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.lock()
+            .rows
             .iter()
             .filter(|record| !record.desired() && record.teardown_unconfirmed())
             .cloned()
@@ -243,41 +282,34 @@ impl SubscriptionRegistry {
     }
 
     pub(crate) fn remove_orphan(&self, handle: &SubscriptionHandle) {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.lock()
+            .rows
             .retain(|record| record.desired() || &record.handle != handle);
     }
 
     #[must_use]
     pub(crate) fn snapshot(&self) -> Vec<RegisteredSubscription> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.lock().rows.clone()
     }
 
     pub(crate) fn replace(
         &self,
         replacement: Vec<RegisteredSubscription>,
     ) -> Result<(), Vec<RegisteredSubscription>> {
-        let mut records = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self.lock();
         if !replacement.is_empty() && self.shutdown.is_cancelled() {
             return Err(replacement);
         }
-        *records = replacement;
+        // Rows only: a reattach swaps handles, never what the consumer asked
+        // for.
+        inner.rows = replacement;
         Ok(())
     }
 
+    /// Registered handle rows; intent is not counted.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        self.lock().rows.len()
     }
 
     #[must_use]
@@ -303,7 +335,7 @@ mod tests {
     fn a_late_teardown_failure_does_not_resurrect_a_dead_handle() {
         let registry = SubscriptionRegistry::new(CancellationToken::new());
         let handle = SubscriptionHandle("handle".into());
-        assert!(registry.record(handle.clone(), vec![]));
+        assert!(registry.record(&[], Some(handle.clone()), vec![]));
         registry.mark_torn_down(&handle);
         registry.mark_unconfirmed(&handle);
         let records = registry.snapshot();
@@ -317,7 +349,7 @@ mod tests {
     #[test]
     fn a_live_slot_keeps_its_restored_orphans() {
         let registry = SubscriptionRegistry::new(CancellationToken::new());
-        assert!(registry.record(SubscriptionHandle("wanted".to_owned()), vec![]));
+        assert!(registry.record(&[], Some(SubscriptionHandle("wanted".to_owned())), vec![]));
         assert!(registry.restore_orphans(vec![orphan("refused")], 0));
         assert_eq!(registry.len(), 2);
     }
@@ -374,8 +406,41 @@ mod tests {
         let registry = SubscriptionRegistry::new(shutdown.clone());
         shutdown.cancel();
         assert!(registry.take().is_empty());
-        assert!(!registry.record(SubscriptionHandle("late".to_owned()), vec![]));
+        assert!(!registry.record(
+            &[scope("late")],
+            Some(SubscriptionHandle("late".to_owned())),
+            vec![]
+        ));
         assert_eq!(registry.len(), 0);
+        assert!(
+            registry.intent().is_empty(),
+            "a sealed registry takes no intent"
+        );
+    }
+
+    fn scope(name: &str) -> CursorScope {
+        CursorScope::Folder(bifrost_types::FolderId(name.to_owned()))
+    }
+
+    /// Intent is what the consumer asked for, not what was accepted: a
+    /// subscribe that accepted nothing still records it, overlapping requests
+    /// keep first-request order, a reattach's row swap leaves it alone, and
+    /// only a take clears it.
+    #[test]
+    fn intent_outlives_refusal_and_row_swaps_until_a_take() {
+        let registry = SubscriptionRegistry::new(CancellationToken::new());
+        assert!(registry.record(&[scope("a"), scope("b")], None, vec![]));
+        assert_eq!(registry.len(), 0, "no handle, no row");
+        assert!(registry.record(
+            &[scope("c"), scope("a")],
+            Some(SubscriptionHandle("h".to_owned())),
+            vec![scope("c")]
+        ));
+        assert_eq!(registry.intent(), vec![scope("a"), scope("b"), scope("c")]);
+        assert!(registry.replace(vec![orphan("swapped")]).is_ok());
+        assert_eq!(registry.intent(), vec![scope("a"), scope("b"), scope("c")]);
+        let _ = registry.take();
+        assert!(registry.intent().is_empty());
     }
 
     /// A reattach commit landing after detach's take is refused, hands its
@@ -399,7 +464,7 @@ mod tests {
     fn a_live_slot_installs_a_replacement() {
         let shutdown = CancellationToken::new();
         let registry = SubscriptionRegistry::new(shutdown.clone());
-        assert!(registry.record(SubscriptionHandle("old".to_owned()), vec![]));
+        assert!(registry.record(&[], Some(SubscriptionHandle("old".to_owned())), vec![]));
         assert!(registry.replace(vec![orphan("new")]).is_ok());
         let held = registry.snapshot();
         assert_eq!(held.len(), 1);

@@ -431,53 +431,102 @@ pub(in crate::engine) async fn reattach_account_paced(
             .filter(|scope| !discovered_set.contains(scope))
             .collect();
 
+        // Push is recreated from the consumer's INTENT (every scope a
+        // successful `subscribe_push` asked for, until `unsubscribe_push`),
+        // not from what the old handles happened to cover, so a scope missing
+        // from one reopen's discovery, or refused once, is asked for again
+        // when it can be. The registry's row swap at the cutover never writes
+        // intent, so an abort leaves it as it was. Intent survives a
+        // replacement with no push lanes too; it is simply not asked there.
+        //
+        // Never widened: the asks only ever name intent scopes the
+        // replacement discovered, so a vanished scope is not replaced by
+        // every discovered one. A discovered scope this attempt skipped or
+        // left cursorless is still asked: a quarantine does not outlive its
+        // account instance (discovery re-enables the scope by design), and a
+        // cursorless scope may later be established by a path that never
+        // calls `push_restore_scope`, so withdrawing it here could lose its
+        // push for good, where asking costs only provider resources while
+        // hints for a cursorless scope are discarded.
         let previous_subscriptions = ctx.subscriptions.snapshot();
         let next_has_push = !bifrost_types::effective_push_lanes(next.as_ref()).is_empty();
-        for record in previous_subscriptions.iter().filter(|record| {
-            // Recreate what the consumer still WANTS, whatever the state of
-            // the old handle's teardown. An orphan (not `desired`) is carried
-            // for retry only; recreating it would double-subscribe the
-            // account. But a `desired` record may ALSO be
-            // `teardown_unconfirmed`: an earlier attempt failed to tear its
-            // old handle down and aborted, leaving the old account installed
-            // and the subscription live and wanted. Filtering on the teardown
-            // flag instead - as this once did - dropped exactly that record on
-            // the retry: its old handle was torn down or carried as an orphan,
-            // nothing replaced it, and the consumer's push coverage vanished
-            // without an error.
-            record.desired() && next_has_push
-        }) {
-            let scopes: Vec<CursorScope> = record
-                .scopes
-                .iter()
-                .filter(|scope| discovered_set.contains(*scope))
-                .cloned()
-                .collect();
-            if scopes.is_empty() {
-                // The requested topology vanished. Do not silently widen a
-                // scoped subscription to every discovered scope; its old
-                // handle is explicitly torn down below, and the consumer can
-                // opt in again against the replacement topology.
-                continue;
-            }
-            match next.push_subscribe(&scopes).await {
-                Ok(result) => {
-                    let covered = accepted_push_scopes(&result);
-                    if let Some(handle) = result.handle().cloned() {
-                        // Straight into the guard: no await between the provider
-                        // answering and the handle being owned by something a
-                        // drop will clean up.
-                        guard.push(RegisteredSubscription {
-                            handle,
-                            scopes: covered,
-                            state: crate::push::subscription::SubscriptionState::Live,
-                        });
+        if next_has_push {
+            let (recreate, retry) = push_asks(
+                &previous_subscriptions,
+                &ctx.subscriptions.intent(),
+                &discovered_set,
+            );
+            // RECREATE: the coverage the user had, in the order the old rows
+            // held it, so a bounded provider budget keeps admitting the scopes
+            // that held it. A whole-request fault here aborts and retries the
+            // reopen, as a transient outage should. That includes an `Err`
+            // attributed to one scope: the contract reserves `Err` for whole
+            // requests rolled back, and an attribution is neither a verdict
+            // that the scope is ineligible nor a guarantee the call left no
+            // live subscription, so retrying the siblings without it could
+            // commit degraded push for an operational fault or leak an
+            // unowned watch.
+            //
+            // Neither ask STARTS once detach has sealed the slot: a provider
+            // subscription created after the account departed is only
+            // cleanup. An ask already in flight is left to answer rather than
+            // cancelled, so the handle it returns reaches the guard and is
+            // deleted; a dropped call may have created a subscription it never
+            // returned.
+            if !recreate.is_empty() {
+                if ctx.shutdown.is_cancelled() {
+                    unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
+                    return Err(Error::ShuttingDown);
+                }
+                match next.push_subscribe(&recreate).await {
+                    Ok(result) => guard_replacement_handle(&mut guard, &result),
+                    Err(error) => {
+                        pacing.observe(ctx, &error);
+                        unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing)
+                            .await;
+                        return Err(Error::Account(error));
                     }
                 }
-                Err(error) => {
-                    pacing.observe(ctx, &error);
+            }
+            // RETRY: the rest of the intent, which held no push on the old
+            // instance (refused, missing from its discovery, or left only on
+            // an orphan). Asked after, so it never displaces recreated
+            // coverage, and best effort: a provider may answer an ask whose
+            // every scope it refuses with `Err` (Graph does), and a scope that
+            // had no push before must not cost the account its reopen. It
+            // stays in intent, polled, for the next reopen. Bounded by the
+            // close budget for the same reason: a provider that never answers
+            // for an optional ask must not hold the reopen lock, and the
+            // replacement's cutover, indefinitely. The expiry drops the call,
+            // with the cancellation caveat above.
+            if !retry.is_empty() {
+                if ctx.shutdown.is_cancelled() {
                     unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
-                    return Err(Error::Account(error));
+                    return Err(Error::ShuttingDown);
+                }
+                match tokio::time::timeout(ctx.close_wait, next.push_subscribe(&retry)).await {
+                    Err(_elapsed) => {
+                        tracing::warn!(
+                            target: "bifrost.sync.reopen",
+                            account = ?&ctx.account_id,
+                            "push request for scopes without prior coverage did not answer \
+                             during reopen; they stay polled and are asked again on the next \
+                             reopen"
+                        );
+                    }
+                    Ok(Ok(result)) => guard_replacement_handle(&mut guard, &result),
+                    Ok(Err(error)) => {
+                        // Throttle evidence only: `observe` would mark the
+                        // attempt's own returned error as already recorded.
+                        pacing.record_holds(ctx, &error);
+                        tracing::warn!(
+                            target: "bifrost.sync.reopen",
+                            account = ?&ctx.account_id,
+                            error = %error,
+                            "push request for scopes without prior coverage failed during \
+                             reopen; they stay polled and are asked again on the next reopen"
+                        );
+                    }
                 }
             }
         }
@@ -903,6 +952,49 @@ pub(in crate::engine) fn accepted_push_scopes(
         .iter()
         .map(|success| success.output.clone())
         .collect()
+}
+
+/// Split the consumer's push intent into a reopen's two asks, each limited to
+/// scopes the replacement discovered. RECREATE is every scope a `desired` row
+/// holds as accepted, in row order (first occurrence), the
+/// coverage the user had; an orphan's scopes are not coverage, and a `desired`
+/// row stays one whatever its teardown state, since an earlier aborted
+/// attempt may have torn its handle down already. RETRY is the rest of the
+/// intent, in first-request order.
+fn push_asks(
+    rows: &[RegisteredSubscription],
+    intent: &[CursorScope],
+    discovered: &HashSet<CursorScope>,
+) -> (Vec<CursorScope>, Vec<CursorScope>) {
+    let mut recreate: Vec<CursorScope> = Vec::new();
+    for scope in rows
+        .iter()
+        .filter(|row| row.desired())
+        .flat_map(|row| row.scopes.iter())
+    {
+        if discovered.contains(scope) && !recreate.contains(scope) {
+            recreate.push(scope.clone());
+        }
+    }
+    let retry = intent
+        .iter()
+        .filter(|scope| discovered.contains(*scope) && !recreate.contains(*scope))
+        .cloned()
+        .collect();
+    (recreate, retry)
+}
+
+/// Hand a replacement subscribe's handle to the guard. No await between the
+/// provider answering and the handle being owned by something a drop will
+/// clean up.
+fn guard_replacement_handle(guard: &mut ReattachGuard, result: &bifrost_types::PushSubscription) {
+    if let Some(handle) = result.handle().cloned() {
+        guard.push(RegisteredSubscription {
+            handle,
+            scopes: accepted_push_scopes(result),
+            state: crate::push::subscription::SubscriptionState::Live,
+        });
+    }
 }
 
 /// Restart the whole account with exponential backoff and a retry

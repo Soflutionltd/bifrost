@@ -1912,7 +1912,8 @@ impl SyncEngine {
             .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))
     }
 
-    /// Server-side subscription teardown.
+    /// Server-side subscription teardown. Clears the account's push intent
+    /// too, so no later reopen asks for any of it again.
     ///
     /// Cancellation-safe: the deletes run on a task that owns the taken
     /// records and the reopen lock, so dropping this future leaves them
@@ -1968,7 +1969,11 @@ impl SyncEngine {
 
     /// Engine-side push subscription request. The engine stashes the
     /// returned handle in its registry so a later `unsubscribe_push`
-    /// can find it.
+    /// can find it. When the provider answers `Ok`, every requested scope
+    /// becomes push intent, accepted or refused, even with no handle: a
+    /// reopen recreates the accepted coverage and asks again for the rest,
+    /// until `unsubscribe_push` clears it. An `Err` records nothing, including
+    /// a provider that reports an all-refused request as `Err`.
     pub async fn subscribe_push(
         &self,
         account_id: &AccountId,
@@ -2012,9 +2017,18 @@ impl SyncEngine {
                 "push scope rejected; retaining polling coverage"
             );
         }
-        if let Some(handle) = result.handle()
-            && !slot.subscriptions.record(handle.clone(), covered.clone())
-        {
+        // The whole request is recorded as intent, accepted or not, so a
+        // reopen asks again for what was refused or missing; only `Err` above
+        // (a whole-request fault the caller is told about) records nothing.
+        let recorded = slot
+            .subscriptions
+            .record(scopes, result.handle().cloned(), covered.clone());
+        if !recorded && result.handle().is_none() {
+            // Detach sealed the slot meanwhile: there is no handle to clean
+            // up, and no intent was kept.
+            return Err(Error::AccountNotAttached(account_id.clone()));
+        }
+        if !recorded && let Some(handle) = result.handle() {
             // Detach cancelled the slot while `push_subscribe` was in flight and
             // may already have taken the registry, so the subscription just made
             // cannot be registered: nothing could reach it afterwards, the id may

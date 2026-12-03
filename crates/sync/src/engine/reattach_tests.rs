@@ -949,8 +949,11 @@ async fn round2_unwind_records_every_refusal_and_preserves_original_error() {
     let observed_immediate = Arc::clone(&immediate);
     let mut initial = account();
     initial.unsubscribe_error_hook = Some(Arc::new(|_| Some(common::push_teardown_refused())));
+    // Two replacement handles: the recreated coverage (`SCOPE`, held by the
+    // old rows) and the renewed ask for intent that held no push (`OTHER`).
+    const OTHER: CursorScope = CursorScope::Type(ObjectType::Contact);
     let mut next = account();
-    next.scopes = vec![SCOPE];
+    next.scopes = vec![SCOPE, OTHER];
     next.caps.push = bifrost_types::PushCapability::InProcess;
     next.push_lane_specs = common::StubAccount::registration_lanes();
     next.push_label = "replacement".into();
@@ -965,8 +968,7 @@ async fn round2_unwind_records_every_refusal_and_preserves_original_error() {
         }
         Some(match handle.0.as_str() {
             "replacement" => teardown_throttle(20, Some("cleanup-first")),
-            "replacement-2" => teardown_throttle(60, None),
-            _ => teardown_throttle(10, Some("cleanup-last")),
+            _ => teardown_throttle(60, None),
         })
     }));
     let next = Arc::new(next);
@@ -991,6 +993,12 @@ async fn round2_unwind_records_every_refusal_and_preserves_original_error() {
         .subscriptions
         .replace(records)
         .expect("subscriptions");
+    assert!(
+        fixture
+            .slot
+            .subscriptions
+            .record(&[SCOPE, OTHER], None, Vec::new())
+    );
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
     let (_lock, activity, replacement) = open_replacement(&ctx)
@@ -1002,7 +1010,7 @@ async fn round2_unwind_records_every_refusal_and_preserves_original_error() {
         matches!(result, Err(Error::Account(ref error)) if error.kind() == common::push_teardown_refused().kind()),
         "cleanup must preserve the original returned error"
     );
-    assert_eq!(next.push_log.unsubscribed().len(), 3);
+    assert_eq!(next.push_log.unsubscribed().len(), 2);
     assert!(
         immediate.load(Ordering::SeqCst),
         "cleanup hold must be recorded before the next unsubscribe"
@@ -1010,10 +1018,6 @@ async fn round2_unwind_records_every_refusal_and_preserves_original_error() {
     assert_eq!(
         peer_hold(&ctx, "cleanup-first"),
         Some(Duration::from_secs(20))
-    );
-    assert_eq!(
-        peer_hold(&ctx, "cleanup-last"),
-        Some(Duration::from_secs(10))
     );
     assert_eq!(
         pacing.local_deadline,

@@ -446,9 +446,14 @@ mod tests {
             known_deadline.checked_duration_since(now)
         );
         let handle = bifrost_types::SubscriptionHandle("fresh-handle".into());
-        assert!(fresh.subscriptions.record(handle.clone(), Vec::new()));
+        assert!(
+            fresh
+                .subscriptions
+                .record(&[], Some(handle.clone()), Vec::new())
+        );
         assert!(!retired.subscriptions.record(
-            bifrost_types::SubscriptionHandle("late-old-handle".into()),
+            &[],
+            Some(bifrost_types::SubscriptionHandle("late-old-handle".into())),
             Vec::new()
         ));
         drop(retired);
