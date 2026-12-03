@@ -28,12 +28,12 @@ fn parse_single_get_item(xml: &str, item_id: &str) -> Result<EwsItem, EwsError> 
             code: super::SoapFaultCode::ErrorItemNotFound,
             ..
         })
-    ) && !crate::account::get_item_reply_proves_absence(xml, item_id)
+    ) && !crate::account::get_item_reply_correlates_not_found(xml, item_id)
     {
-        // An Outlook user expects destroy read-back to prove their item is
-        // gone. An unrelated error in the envelope cannot supply that proof.
+        // An unrelated error in the envelope cannot describe the requested
+        // item. Even a correlated ErrorItemNotFound can mask denied access.
         return Err(EwsError::MalformedXml(
-            bifrost_types::DiagnosticText::support_only("uncorrelated GetItem absence"),
+            bifrost_types::DiagnosticText::support_only("uncorrelated GetItem refusal"),
         ));
     }
     response_error?;

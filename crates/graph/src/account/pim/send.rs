@@ -85,6 +85,8 @@ pub(crate) async fn send_message(
     // those ops route to the same `/users/{id}` client the draft was
     // created on (a bare draft id would 404 against `/me`).
     if scheduled.is_some() {
+        // The empty 202 acknowledges /send. It supplies neither a queued
+        // item id nor evidence that the draft id can still address the item.
         return Ok(SubmissionRef::Scheduled(ScheduledSendHandle(
             encode_scheduled_send_handle(owner, &draft.0),
         )));
@@ -292,10 +294,10 @@ pub(crate) async fn cancel_scheduled_send(
     account: GraphAccount,
     handle: ScheduledSendHandle,
 ) -> Result<(), AccountError> {
-    // A Graph deferred message sits in the mailbox until its send time;
-    // deleting it cancels the send. The handle carries the owning mailbox
-    // for a send-as draft so the DELETE routes to the same client the
-    // draft was created on (else a shared-mailbox draft 404s against /me).
+    // The handle routes DELETE through the owning mailbox. The response
+    // acknowledges message deletion. Graph documents no queue-abort
+    // precondition or result for this DELETE, and a preceding GET could
+    // race delivery. MS-OXOMSG defines RopAbortSubmit for queued messages.
     let (mailbox, draft_id) = decode_scheduled_send_handle(&handle.0);
     let client = client_for_scheduled_send_handle(&account, mailbox)?;
     let path = format!(

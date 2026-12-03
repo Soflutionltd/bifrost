@@ -2507,6 +2507,9 @@ from the correlated EWS `GetItem` result, edits the set, and submits
 `UpdateItem` with `NeverOverwrite` and that key. An Outlook user expects
 other categories to survive the edit, so missing validators and malformed
 observations fail before the update, and stale guards return a conflict.
+Exchange can use `ErrorItemNotFound` to mask denied reads. This response
+fails the preflight with an acknowledged, message-scoped protocol error.
+Outlook users need a visible failure when their categories could not be edited.
 An omitted categories property represents an empty set. The final removal
 clears the property. Ambiguous write verdicts require reconciliation.
 The guarded category request and conflict handling are verified by
@@ -2830,10 +2833,11 @@ passthrough - stripped the id down to its native EWS `ItemId` and asked
 id. The EWS projection keeps the folder-qualified id, maps `BodyPreview` /
 HTML body onto `body_text` / `body_html`, tags the containing folder as the
 only `MembershipScope::Folder`, and carries `Importance::Normal` and no
-`thread_id` (EWS's message shape reports neither). EWS mail hydration accepts
-item absence only from a single, structurally correlated GetItem response.
-An endpoint HTTP 404 is account-scoped. An unrelated SOAP error cannot make
-destroy read-back conclude that an Outlook message disappeared.
+`thread_id` (EWS's message shape reports neither). EWS mail hydration maps
+`ErrorItemNotFound` to message not-found only for a structurally correlated
+`GetItem` response. Correlation identifies the request. The same response can
+represent denied access, so it leaves actual absence ambiguous. An endpoint
+HTTP 404 is account-scoped.
 
 The EWS domain kind (`EwsItemKind`) is separate from request shape
 (`EwsItemShape`). Class matching requires the exact class or a dot-separated
@@ -3580,13 +3584,24 @@ same owner encoder/decoder as folders, messages and threads, and resolve their
 client through `GraphAccount::client_for_owner`. Their existing send-as refusal
 classification remains at the send API boundary.
 
-Only a scheduled `send_message` returns `SubmissionRef::Scheduled` carrying
-that handle. An immediate `send_message`, `send_raw_message` and `draft_send`
+An explicitly scheduled `send_message` or `draft_send` returns
+`SubmissionRef::Scheduled` carrying the pre-send draft id. The empty
+`202 Accepted` from `/send` leaves that id's post-submit addressability
+unconfirmed. Cancellation currently issues a message DELETE in the owning
+mailbox. Its acknowledgment confirms deletion of the addressed resource.
+Exchange's [queued-submission abort operation][abort-submit] explicitly checks
+the queue, and Graph's [message DELETE][message-delete] documents no equivalent
+precondition. A preceding read would leave a race with delivery.
+
+An immediate `send_message`, `send_raw_message` and `draft_send`
 return `SubmissionRef::Correlation` of the pre-send draft id: sending moves
 the draft to Sent Items, and without immutable ids (this crate requests none)
 that id is not guaranteed to address the Sent copy, so it is never offered as
 a message id. `draft_send`'s per-call `save_to_sent` is ignored like
 `SendRequest::save_to_sent`, since Graph files the Sent copy server-side.
+
+[abort-submit]: https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxomsg/03afebc1-ae0c-4975-b293-6d0e54ca0e5d
+[message-delete]: https://learn.microsoft.com/en-us/graph/api/message-delete
 
 Owner encoding, decoding and comparison are already centralized here; no
 shared `Qualified<T>` is needed to synchronize Graph entry points. Graph owner

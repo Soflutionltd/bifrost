@@ -141,12 +141,9 @@ pub(crate) async fn set_category(
                     StepReplay::Repeatable,
                 )
             } else {
-                let Some((mut values, change_key)) =
+                let (mut values, change_key) =
                     public_write::category_observation(&account, id, folder, parsed.native_id())
-                        .await?
-                else {
-                    return Ok(());
-                };
+                        .await?;
                 edit_categories(&mut values, &category, value);
                 (
                     Write::Categories { values, change_key },

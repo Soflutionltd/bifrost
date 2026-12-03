@@ -30,7 +30,7 @@ mod pim;
 mod public_folder;
 mod public_folders;
 mod public_write;
-pub(crate) use public_write::get_item_reply_proves_absence;
+pub(crate) use public_write::get_item_reply_correlates_not_found;
 mod push;
 mod push_stream;
 mod push_tasks;

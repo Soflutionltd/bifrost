@@ -678,7 +678,7 @@ pub(super) async fn category_observation(
     id: &ObjectId,
     folder: &str,
     native: &str,
-) -> Result<Option<(Vec<String>, String)>, AccountError> {
+) -> Result<(Vec<String>, String), AccountError> {
     let operation = AccountOperation::SetCategory;
     let scope = ErrorScope::Message { id: id.clone() };
     let context = GraphErrorContext::ews(operation)
@@ -722,7 +722,14 @@ pub(super) async fn category_observation(
         .map_err(|error| ews_error_to_account_error(error, context.clone()))?;
     match parse_reply(&xml, None, native) {
         Some(Verdict::Applied) => {}
-        Some(Verdict::Refused(code)) if code == "ErrorItemNotFound" => return Ok(None),
+        Some(Verdict::Refused(code)) if code == "ErrorItemNotFound" => {
+            // Exchange can mask denied reads with this code. Outlook users
+            // need to see that the category edit could not be made.
+            return Err(protocol_error(
+                ProtocolErrorKind::Unknown,
+                "EWS category observation refused with ErrorItemNotFound (missing item or denied access)",
+            ));
+        }
         Some(Verdict::Refused(code)) => {
             return Err(ews_error_to_account_error(
                 EwsError::SoapFault {
@@ -775,7 +782,7 @@ pub(super) async fn category_observation(
                 "EWS category observation missing ChangeKey",
             )
         })?;
-    Ok(Some((categories, key)))
+    Ok((categories, key))
 }
 
 const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
@@ -796,7 +803,7 @@ fn parse_verdict(xml: &str, write: &Write, native: &str) -> Option<Verdict> {
     parse_reply(xml, Some(write), native)
 }
 
-pub(crate) fn get_item_reply_proves_absence(xml: &str, native: &str) -> bool {
+pub(crate) fn get_item_reply_correlates_not_found(xml: &str, native: &str) -> bool {
     matches!(parse_reply(xml, None, native), Some(Verdict::Refused(code)) if code == "ErrorItemNotFound")
 }
 
@@ -1198,6 +1205,31 @@ mod tests {
                 .iter()
                 .all(|request| request.headers["X-AnchorMailbox"] == "content@contoso.com")
         );
+    }
+
+    #[tokio::test]
+    async fn typed_public_category_rejects_permission_masked_get_item() {
+        use crate::account::foreign::encode_public_item_id;
+        use bifrost_types::{Account, MutationTarget};
+
+        let script = ScriptedDispatch::new([typed_write_reply(answer(
+            "GetItem",
+            "Error",
+            "ErrorItemNotFound",
+            "",
+        ))]);
+        let account = typed_write_account(&script).await;
+        let id = encode_public_item_id(&FolderId("public".into()), "item");
+        let error = account
+            .set_category(MutationTarget::Message(id.clone()), "Red".into(), true)
+            .await
+            .expect_err("GetItem may have masked a denied read");
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Protocol(ProtocolErrorKind::Unknown)
+        );
+        assert_eq!(error.scope(), Some(&ErrorScope::Message { id }));
+        assert_eq!(script.requests().len(), 1);
     }
 
     #[tokio::test]
