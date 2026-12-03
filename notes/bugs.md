@@ -201,34 +201,20 @@ lane's tolerance of missing FLAGS is a recorded choice; whether a missing
 requested body should fail `message_hydrate` / `thread_hydrate` the same way
 needs its own ruling.
 
-## BUG-430 - IMAP inventory and change SEARCH ignore unmodelled ESEARCH options
+## BUG-447 - IMAP attachment search NOT turns an omitted match into a hit
 
-**Reported by:** cold review of the UID-less FETCH probe (codex; read from
+**Reported by:** the SEARCH membership change (lateral, codex spar; read from
 source, not reproduced).
 
-The ESEARCH decoder skips result options it does not model (`PARTIAL` and
-kin), which may carry matches. The hydration membership probe now refuses
-such an answer through `SearchResult::unmodelled_options`, but
-`search_inventory_uids` (`crates/imap/src/account/inventory.rs`) and the
-change-tracking SEARCH helpers in `crates/imap/src/account/changes.rs` read
-`ids` as complete membership, so `* ESEARCH UID ALL 4 COUNT 1 PARTIAL (1:1 5)`
-would drop UID 5 from a baseline or emit its removal. Pre-existing (the skip
-predates the flag); the fix is to refuse a flagged result wherever an omission
-drives a removal or a baseline.
-
-## BUG-424 - JMAP blob misses are reported as message absence
-
-**Reported by:** the absence-evidence audit (lateral, codex spar; read from
-source, not reproduced).
-
-Two JMAP producers name the Message when the missing thing is a blob. The raw
-read (`crates/jmap/src/sync/blob.rs`) builds its download error with Message
-context, so a download 404 for a valid `blobId` reads as the message gone.
-The general `/set` translator in `crates/jmap/src/sync/error.rs` maps
-`blobNotFound` to `NotFound` of the item scope, including a Message scope, while
-`classify_set_response` in `mail_set.rs` keeps the two wire codes apart. No
-absence-settling consumer reads either path today; both are `Unqualified`
-message absence that a future consumer would trust.
+`evaluate` in `crates/imap/src/account/search/attachment.rs` computes `NOT`
+as the universe minus the inner set. Its leaf sets come from
+`SearchResult::into_best_effort_ids`, which ignores ESEARCH result options
+the decoder does not model, so an inner match carried only in such an option
+(an unrequested `PARTIAL`, say) is absent from the inner set and the message
+surfaces as a match for `NOT`. A user search then shows a message that the
+filter excludes. Only user search results are affected; no removal, baseline
+or expunge reads this path. Open question: refuse a flagged answer on any leaf
+under a `NOT`, or accept the spurious hit as best effort.
 
 ## BUG-262 - Graph reschedule writes the deferred stamp without queue evidence
 
