@@ -1430,6 +1430,46 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn older_push_reservation_reclaims_parked_sibling_capacity() {
+        let (factory, id, oldest, mut peer, _dials) = reopen_fixture_with_cap(2).await;
+        let open = || {
+            factory.open_concrete_using(
+                id.clone(),
+                || unreachable!(),
+                |_, _, budget, _| Box::pin(replaceable_connection(budget)),
+            )
+        };
+        let (middle, _) = open().await.unwrap();
+        let (newest, ()) = tokio::join!(open(), answer_reopen_logout(&mut peer));
+        let (newest, _) = newest.unwrap();
+        let middle = &middle.inner.pool;
+        let newest = &newest.inner.pool;
+        assert!(oldest.parked_selection().is_empty());
+        assert_eq!(oldest.available_sessions(), 0);
+        assert_eq!(middle.parked_selection().len(), 1);
+        assert_eq!(newest.parked_selection().len(), 1);
+
+        let local_slot = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let reservation = tokio::time::timeout(
+            factory.cfg.imap.command_timeout,
+            oldest.reserve_push(local_slot),
+        )
+        .await
+        .expect("push must reclaim sibling capacity")
+        .unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(oldest.available_sessions(), 0);
+        assert!(middle.parked_selection().is_empty());
+        assert!(!middle.is_closed());
+        assert_eq!(newest.parked_selection().len(), 1);
+        drop(reservation);
+        assert_eq!(oldest.available_sessions(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn fresh_factory_reclaims_parked_session_from_shared_net() {
         let (original, id, pool, mut peer, _dials) = reopen_fixture().await;
         let factory = ImapAccountFactory::new((*original.cfg).clone())

@@ -623,11 +623,7 @@ impl PoolInner {
                         return Ok(PoolMember { conn: self.dial(permit, Vec::new()).await?, selected: None });
                     }
                     member = self.claim_sibling_parked() => {
-                        tokio::select! {
-                            biased;
-                            () = self.cancel_dials.cancelled() => return Err(Error::closed()),
-                            () = member.retire_for_admission() => {},
-                        }
+                        self.retire_sibling(member).await?;
                     }
                 }
             }
@@ -635,7 +631,7 @@ impl PoolInner {
     }
 
     // A user continuing work in the older account expects it to make progress
-    // when the newer one holds idle capacity. Retiring the sibling member lets
+    // and receive push when the newer one holds idle capacity. Retirement lets
     // the requesting instance dial with its own credentials and negotiate its
     // own connection state.
     // Only compete for parked members, after the local handoff and the queued
@@ -658,6 +654,14 @@ impl PoolInner {
                 return member;
             }
             parked.await;
+        }
+    }
+
+    async fn retire_sibling(&self, member: PooledConn) -> Result<(), Error> {
+        tokio::select! {
+            biased;
+            () = self.cancel_dials.cancelled() => Err(Error::closed()),
+            () = member.retire_for_admission() => Ok(()),
         }
     }
 
@@ -818,6 +822,9 @@ impl PoolInner {
                     Ok(m) => self.retire(m).await,
                     Err(_) => return Err(Error::closed()),
                 },
+                member = self.claim_sibling_parked() => {
+                    self.retire_sibling(member).await?;
+                }
             }
         }
     }
