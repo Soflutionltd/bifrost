@@ -57,28 +57,43 @@ happen, plus one surface gap that matters if the consumer relies on it.
   `CheckpointStore` contract change. Also unhermetic to test: the detach-side
   join has no bite test, because its window only opens for a poll that blocks
   synchronously on another thread.
-- **A prior attachment's change receipt replayed after a newer persist can
-  rewind the durable cursor (unverified, reported by a review).**
-  `crates/sync/src/cursor/coverage.rs` (receipt replay fallback) and
-  `crates/sync/src/engine/writer/acknowledge.rs`. Claimed shape: two cursor
-  positions p1 and p2 of one scope, a receipt for p1 retained from a prior
-  attachment, p2 persisted by a fresh attachment, then p1 replayed before any
-  fence the fresh attachment raises; the replay lookup deliberately does not
-  apply the fresh attachment's persisted watermark to a foreign receipt, so
-  the writer's fallback can persist p1 over p2. Across a scope lineage begin
-  the replay is now refused (`AckRejection::RetiredLineage`); within one
-  lineage it is still open, and a same-identity restart keeps its lineage.
-  Provider deletion is a second instance: deletion does not move the lineage,
-  so a change receipt the deleted folder's consumer retained, replayed into a
-  later attachment, writes the deleted folder's position back over (or ahead
-  of) the recreated folder's cursor; the per-lane deletion purge mark keeps a
-  surviving row from being read but settles before such a replay's write
-  rather than refusing it. A fix needs a durable scope incarnation that
-  deletion advances, including for providers without identity generations,
-  carried by the receipt. Verify
-  with a hermetic writer test before fixing; if real, the durable write needs a
-  position bound within the lineage (or the receipt an attachment-epoch bound
-  the store compares).
+- **Proposal: let a prior attachment's late change ack become durable again
+  (needs a ruling).** The writer now withholds every position a prior
+  attachment's receipt names (`Withheld(Unvouchable)`), because nothing orders
+  it against what the fresh attachment made durable since and a snapshot cursor
+  can return to an earlier cursor's exact bytes. Cost: a late ack that would
+  have been the newest position is lost, so a snapshot-diff provider (CardDAV,
+  CalDAV without a sync token, the IMAP known-UID diff) resumes from an older
+  stored snapshot than the consumer committed, and an object committed in
+  between and deleted since on the server is never reported deleted. That
+  window also exists without any replay (a crash before the ack). The design
+  that keeps late acks: a durable per-scope revision number every position
+  write and every provider deletion advances, carried by the receipt; the
+  store accepts a write only at the revision it was minted against, and a late
+  ack that moves the stored position fences and restarts live sync from it.
+  `CheckpointStore` contract change.
+- **Foreign change-receipt debt import is a rediscovery that can break the
+  repair binding.** `crates/sync/src/engine/writer/acknowledge.rs` (the
+  `Apply` and `Replay` arms for a receipt `minted_here` refuses) and
+  `crates/sync/src/cursor/ledger.rs` (`upsert_evidence`, repair discharge).
+  Reported by the spar review of the late-ack withhold, read but not tested:
+  `upsert_evidence` keeps the maximum generation but replaces the domain,
+  target and diagnostic and resets proof to unresolved, so a replayed prior
+  attachment's change receipt can replace a newer entry's target while keeping
+  its generation, after which a repair result computed for the old target
+  discharges the replaced entry; it can also reopen a discharged obligation on
+  every replay. Backfill receipts are kept off this path (withheld before the
+  lookup). A fix needs an import that preserves the binding between a repair
+  result and the evidence it was computed against, and an ordering rule so
+  older evidence never replaces a newer target.
+- **A fenced prior-attachment receipt's debt is never recovered.**
+  `crates/sync/src/cursor/coverage.rs` `claim_in` refuses a foreign id behind a
+  raised scope, backfill or account fence before reading its receipt, and the
+  writer withholds it importing nothing. The fence carried the debt of this
+  attachment's pending claims, not debt held only in a departed attachment's
+  token, so an obligation recorded only there (an object a reattach inventory
+  could not fetch, then a scope reset before the consumer's flush) is lost.
+  Whether pre-reset debt should cross a reset at all is the product question.
 - **A reattach makes a freshly established cursor durable before the
   consumer commits the walk that produced it.** `crates/sync/src/engine/reattach/transaction.rs`
   (`newly_established` -> `ReattachInsert`) and `crates/sync/src/multiplexer/fusion.rs`
@@ -540,17 +555,6 @@ Narrow edge cases, audits with no known defect, and design work.
   through release, plus an explicit timeout outcome. Rule on whether that is
   wanted.
 
-- **Producers disagree on what a missing context cursor scope means,
-  unverified.** When a cursor-invalidation signal arrives with no
-  `ErrorScope::Cursor` in the error context: IMAP `cursor_state` falls back to
-  `CapabilityChanged { delta: None }`; Graph `cursor_invalid_or_protocol`
-  debug-asserts and maps to a `Protocol` contract violation; Graph cursor
-  errors and JMAP `state_expiry_error` / `AnchorNotFound` `.expect(..)` the
-  scope (a panic in a library path); net `classify_status` falls through to the
-  status arms, which makes Gmail's history HTTP overrides disagree with its
-  explicit history reasons if a history context ever lost its scope. Check
-  reachability of each missing-scope branch first: an unreachable one is not a
-  defect, and one policy may suit them all.
 - **JMAP bare ids follow whichever account is primary at open, for mail and
   PIM alike.** A bare id means "the family primary" (`Registry::object` for
   mail, `sync/pim_route.rs` for contacts and calendars), resolved against the
