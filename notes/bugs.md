@@ -106,32 +106,30 @@ top-level conjunct against `bodyStructure` names. Verification is only exact
 in that position, and `hasAttachment` is not a proven candidate superset of
 named parts, so neither path is a drop-in.
 
-## BUG-201 - Google contact update acknowledges an address-book change it never applies
+## BUG-203 - Google and Graph contact create drop `ContactCreate::photo_url`
 
-**Reported by:** the Graph contact-move work (spar, lateral).
+**Reported by:** the contact-update false-success work (lateral).
 
-`crates/google/src/account/contacts.rs` `update` runs
-`validate_address_book(patch.address_book_id)`, which admits `google:contacts`
-and any `contactGroups/*`, and then never reads the field again: no group
-membership is added or removed. A patch asking to put a contact into
-`contactGroups/friends` returns `Ok(())` with nothing changed, a false
-"moved" - the shape Graph had before it first refused and now performs moves.
-The `ContactPatch::address_book_id` doc now states the contract (perform the
-move or refuse `Unsupported`). Fix: either refuse a target other than the
-contact's current book, or perform it as a membership change
-(`contactGroups/{id}/members:modify`), which also needs a ruling on whether a
-Google "move" between groups removes the old membership or only adds one.
+The update doors now refuse a `photo_url` they cannot write, but the create
+doors still drop it: Google `person_from_create`
+(`crates/google/src/account/contacts.rs`) and Graph `graph_contact_from_create`
+(`crates/graph/src/account/contacts.rs`) never read `ContactCreate::photo_url`,
+so a create carrying one succeeds without the photo. Not checked on JMAP or
+CardDAV. Candidate: refuse a `Some` `photo_url` as `Unsupported(ContactCreate)`
+before the POST on providers that cannot write it, and state that on the
+`ContactCreate` doc. A create copied from a Google or Graph card is unaffected
+on Graph (reads report `None`) but not on Google, whose reads do report a URL,
+so the ruling has to settle the copy-a-card case.
 
-## BUG-202 - Graph contact update acknowledges a `photo_url` change it never writes
+## BUG-204 - JMAP contact move clears only the projected membership
 
-**Reported by:** the Graph contact-move work (spar, lateral).
+**Reported by:** the contact-update false-success work (spar lateral, not
+verified beyond reading).
 
-`crates/graph/src/account/contacts.rs` refuses a raw `photo` patch as
-`Unsupported`, but `graph_contact_from_patch` never reads
-`ContactPatch::photo_url`, so a patch setting or clearing only `photo_url`
-sends an empty PATCH and returns `Ok(())`. The move path's field-leg check
-reads the encoded body, so a move never sends that empty second PATCH, but the
-plain update still reports a change it did not make. Fix: refuse a
-`photo_url` change as `Unsupported(ContactUpdate)` before I/O, like `photo`,
-unless Graph contact photos are built.
+`crates/jmap/src/sync/contacts.rs` projects a card's book as the first of its
+`addressBookIds` and a move adds the target and clears only that projected
+book. A card in several books keeps the others, and one sorting before the
+target still wins the projection, so the synced card can report the old book
+after a "successful" move. Needs a ruling on whether a move clears every
+membership.
 

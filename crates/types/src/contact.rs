@@ -201,8 +201,9 @@ pub struct ContactPatch {
     pub expected_version: Option<crate::mutation::ServerVersion>,
     /// The address book the contact should live in: a move when it differs
     /// from the current one. A provider that cannot perform the move must
-    /// refuse it with `Unsupported`, never acknowledge it. A move may change the contact's id, which reaches the
-    /// consumer through sync rather than the update call.
+    /// refuse it with `Unsupported`, never acknowledge it. A move may change
+    /// the contact's id, which reaches the consumer through sync rather than
+    /// the update call.
     pub address_book_id: Option<AddressBookId>,
     pub display_name: Option<Option<String>>,
     pub emails: Option<Vec<ContactEmail>>,
@@ -210,6 +211,10 @@ pub struct ContactPatch {
     pub organizations: Option<Vec<ContactOrganization>>,
     pub addresses: Option<Vec<ContactAddress>>,
     pub notes: Option<Option<String>>,
+    /// Set (`Some(Some)`) or clear (`Some(None)`) the photo URL. A provider
+    /// that cannot write it refuses either action with `Unsupported` rather
+    /// than acknowledging it, so a card's `photo_url: None` from a read is not
+    /// echoed here as a clear unless the caller means one.
     pub photo_url: Option<Option<String>>,
     pub photo: Option<Option<ContactPhoto>>,
 }

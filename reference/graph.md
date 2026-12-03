@@ -569,6 +569,11 @@ Contact and calendar patches accept `expected_version: Option<ServerVersion>`.
 A read-minted Graph ETag of the matching object type is sent verbatim as
 `If-Match`; a 412 is `ConcurrencyConflict`. Wrong-protocol and wrong-type
 versions are refused locally as Unsupported before I/O.
+Contact reads never project a photo (`photo_url` is always `None`), and a
+contact update carrying any `photo` or `photo_url` action, set or clear, is
+refused as `Unsupported(ContactUpdate)` before any move or field write: Graph
+has no URL-addressed contact photo, and an unwritten change must not be
+acknowledged.
 A versioned contact update no longer fetches a validator, except to move: a
 patch with `address_book_id` moves the contact (`move_contact` in
 `account/contacts.rs`). Graph has no contact `move` action, so the move is a

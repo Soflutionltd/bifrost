@@ -230,6 +230,21 @@ pub(crate) async fn update(
                 .expect("valid account error classification"),
         );
     }
+    // Graph has no URL-addressed contact photo and the encoder writes no
+    // `photo_url`, so setting or clearing one would be acknowledged unwritten.
+    // A reader's `photo_url: None` is not a clear: callers leave the patch
+    // field omitted unless they mean one.
+    if patch.photo_url.is_some() {
+        return Err(
+            graph_error::unsupported_account_error(AccountOperation::ContactUpdate)
+                .into_builder()
+                .text(bifrost_types::DiagnosticText::support_only(
+                    "Graph contact photo_url updates are unsupported".to_string(),
+                ))
+                .try_build()
+                .expect("valid account error classification"),
+        );
+    }
     // Users expect caller versions to require the advertised atomic update
     // door as well as a native If-Match guard, before any content read or write.
     account.capabilities.mutation.concurrency.gate_version(
@@ -2103,6 +2118,33 @@ mod tests {
 
     /// A move-only patch sends one PATCH carrying only `parentFolderId`,
     /// under the source read's etag, and accepts the answer's parent.
+    #[tokio::test]
+    async fn photo_url_patch_is_refused_before_io() {
+        for (photo_url, destination) in [
+            (Some("https://example.test/a.jpg".to_string()), None),
+            (None, None),
+            (None, Some(AddressBookId("folder-2".into()))),
+        ] {
+            let (client, account) = test_account();
+            let error = update(
+                account,
+                ContactId("contact-1".into()),
+                ContactPatch {
+                    address_book_id: destination,
+                    photo_url: Some(photo_url),
+                    ..ContactPatch::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                *error.kind(),
+                bifrost_types::AccountErrorKind::Unsupported(AccountOperation::ContactUpdate)
+            );
+            assert!(client.take_rest_requests().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn contact_move_patches_only_the_parent_folder() {
         let (client, account) = test_account();

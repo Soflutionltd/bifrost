@@ -752,7 +752,16 @@ exposes the synthetic `google:contacts` address book plus People
 `contactGroups.list` groups. List/search accept no id, `google:contacts`, or
 `contactGroups/*` ids; group-scoped queries filter returned contacts by
 `contactGroupMembership`, and group-scoped creates include the matching People
-membership. Contact photos are read-only through the shared `photo_url`; URL
+membership. Groups are labels, not locations: every card reports its corpus
+book (`google:contacts`, or `google:other-contacts` for an id with the
+`otherContacts/` prefix), never a group. An update's `address_book_id` is
+therefore accepted only as an echo of that book and is refused as
+`Unsupported(ContactUpdate)` before I/O for any other target, group ids
+included. Adding a membership would be a copy the synced card never shows as a
+move, and the only membership to drop is `myContacts`, which hides the contact
+from the main list; an enterprise user moving a contact expects it moved or a
+clear refusal. A versioned echo-only patch is still refused, since no write
+would enforce the version. Contact photos are read-only through the shared `photo_url`; URL
 update attempts return unsupported because People `updateContactPhoto` requires
 image bytes, not a URL. Raw `ContactPatch.photo` updates call
 `updateContactPhoto` (its field mask travels in the body, not the URL), and

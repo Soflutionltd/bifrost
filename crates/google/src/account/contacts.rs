@@ -283,10 +283,7 @@ pub(crate) fn update(
         }
         // Pure-local guards first: fail an invalid request cheaply, before
         // the network GET + etag round trip.
-        validate_address_book(
-            patch.address_book_id.as_ref(),
-            AccountOperation::ContactUpdate,
-        )?;
+        reject_address_book_move(&contact, patch.address_book_id.as_ref())?;
         reject_photo_url_patch(&patch)?;
         let mut person = get_person(&client, &contact, AccountOperation::ContactUpdate).await?;
         let fields_updated = !update_fields.is_empty();
@@ -618,6 +615,36 @@ fn reject_photo_url_patch(patch: &ContactPatch) -> Result<(), AccountError> {
             crate::error::Error::unsupported_with(
                 AccountOperation::ContactUpdate,
                 "Google People contact photos require updateContactPhoto with image bytes; ContactPatch.photo_url is read-only",
+            ),
+            GmailErrorContext::contact_collection(AccountOperation::ContactUpdate),
+        ));
+    }
+    Ok(())
+}
+
+/// A contact's book is the only update destination People can honour.
+///
+/// Every card reports its corpus book (`google:contacts`, or
+/// `google:other-contacts` for an `otherContacts/` id), never a contact
+/// group: groups are labels, and a person can carry several. A destination
+/// naming the current book is an echo and changes nothing. Any other
+/// destination, a `contactGroups/*` id included, is a move People cannot
+/// perform as one: adding a group membership is a copy the synced card never
+/// shows as a move, and the only membership to remove is `myContacts`, which
+/// would hide the contact from the main list. An enterprise user moving a
+/// contact expects it moved or a clear refusal, so it is refused before any
+/// I/O rather than acknowledged. Group-scoped list, search and create stay
+/// supported; label management would be its own operation.
+fn reject_address_book_move(
+    contact: &ContactId,
+    destination: Option<&AddressBookId>,
+) -> Result<(), AccountError> {
+    let current = book_id_for_corpus(corpus_for_native(&contact.0));
+    if destination.is_some_and(|destination| destination.0 != current) {
+        return Err(error::into_account_error(
+            crate::error::Error::unsupported_with(
+                AccountOperation::ContactUpdate,
+                "Google People cannot move a contact between address books; contact groups are labels",
             ),
             GmailErrorContext::contact_collection(AccountOperation::ContactUpdate),
         ));
@@ -1806,6 +1833,49 @@ mod tests {
             error.kind(),
             bifrost_types::AccountErrorKind::Unsupported(AccountOperation::ContactUpdate)
         ));
+    }
+
+    #[tokio::test]
+    async fn address_book_move_is_refused_before_io() {
+        for (contact, destination) in [
+            ("people/c1", "contactGroups/friends"),
+            ("people/c1", OTHER_CONTACTS_BOOK_ID),
+            ("otherContacts/c1", CONTACTS_BOOK_ID),
+        ] {
+            let (client, script) = scripted_client_steps(Vec::new());
+            let error = update(
+                client,
+                ContactId(contact.into()),
+                ContactPatch {
+                    address_book_id: Some(AddressBookId(destination.into())),
+                    display_name: Some(Some("Ada".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                *error.kind(),
+                AccountErrorKind::Unsupported(AccountOperation::ContactUpdate),
+                "{contact} to {destination}"
+            );
+            assert!(script.requests().is_empty());
+        }
+    }
+
+    #[test]
+    fn address_book_echo_of_the_current_book_is_accepted() {
+        reject_address_book_move(&ContactId("people/c1".into()), None).expect("no destination");
+        reject_address_book_move(
+            &ContactId("people/c1".into()),
+            Some(&AddressBookId(CONTACTS_BOOK_ID.into())),
+        )
+        .expect("personal echo");
+        reject_address_book_move(
+            &ContactId("otherContacts/c1".into()),
+            Some(&AddressBookId(OTHER_CONTACTS_BOOK_ID.into())),
+        )
+        .expect("other-contacts echo");
     }
 
     #[tokio::test]
