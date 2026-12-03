@@ -73,6 +73,12 @@ pub(crate) struct JmapErrorContext {
     pub(crate) operation: AccountOperation,
     scope: Option<ErrorScope>,
     contract: RequestContract,
+    /// An HTTP 404 on this request is an answer about the endpoint or a blob,
+    /// not about the scoped object. The scope stays as diagnostics and still
+    /// names the resource of every other status (a 403 is still
+    /// `PermissionDenied` on it); only the 404 drops to the unscoped
+    /// `Server(Error)` classification.
+    status_miss_is_foreign: bool,
 }
 
 impl JmapErrorContext {
@@ -82,6 +88,16 @@ impl JmapErrorContext {
             operation,
             scope: None,
             contract: RequestContract::Plain,
+            status_miss_is_foreign: false,
+        }
+    }
+
+    /// The scope `classify_status` may read a resource from for `status`.
+    fn status_scope(&self, status: u16) -> Option<ErrorScope> {
+        if self.status_miss_is_foreign && status == 404 {
+            None
+        } else {
+            self.scope()
         }
     }
 
@@ -145,6 +161,7 @@ impl JmapErrorContext {
             operation,
             scope: None,
             contract: RequestContract::StateRead(scope),
+            status_miss_is_foreign: false,
         }
     }
 
@@ -154,6 +171,7 @@ impl JmapErrorContext {
             operation,
             scope: None,
             contract: RequestContract::AnchoredQuery(scope),
+            status_miss_is_foreign: false,
         }
     }
 
@@ -163,6 +181,7 @@ impl JmapErrorContext {
             operation,
             scope: None,
             contract: RequestContract::Send,
+            status_miss_is_foreign: false,
         }
     }
 
@@ -181,6 +200,21 @@ impl JmapErrorContext {
         Self::new(operation).with_scope(ErrorScope::Message {
             id: (id.into()).into(),
         })
+    }
+
+    /// A request that moves a message's content (the raw read's `Email/get`
+    /// and its blob download) rather than answering for the message itself.
+    /// An HTTP 404 from the API endpoint or the download route cannot tell a
+    /// deletion race from a route or content-store failure, so it is reported
+    /// as the server refusal it is: an Outlook user looking at a message the
+    /// server just listed must not be told it was deleted. Only the
+    /// correlated per-id `notFound` inside an `Email/get` answer settles the
+    /// message's absence.
+    #[must_use]
+    pub(crate) fn message_transfer(operation: AccountOperation, id: impl Into<String>) -> Self {
+        let mut ctx = Self::message(operation, id);
+        ctx.status_miss_is_foreign = true;
+        ctx
     }
 
     /// Unused convenience wrappers: both scopes ARE produced (see
@@ -913,12 +947,18 @@ pub(crate) fn set_error_to_account_error(
             throttle: Default::default(),
             retry_hint: None,
         }),
-        SetErrorType::NotFound | SetErrorType::BlobNotFound => {
-            let wire = if matches!(set_error.error_type(), &SetErrorType::BlobNotFound) {
-                JmapMethod::BlobNotFound
-            } else {
-                JmapMethod::NotFound
-            };
+        // `blobNotFound` names a missing INPUT (an expired upload, an
+        // attachment or import blob), not the object being written: RFC 8621
+        // returns it when a referenced blobId does not exist. The write is a
+        // valid request the server cannot carry out without that content, so
+        // the caller decides (re-attach, re-upload); an Outlook user must not
+        // be told the message was deleted because an attachment upload expired.
+        SetErrorType::BlobNotFound => PrimaryCause::Request(RequestCause::PreconditionFailed {
+            detail: DiagnosticText::support_only(
+                "JMAP set referenced a blob the server does not hold",
+            ),
+        }),
+        SetErrorType::NotFound => {
             if let Some(resource) = scope_for_resource.and_then(ErrorScope::resource) {
                 let id = scope_for_resource
                     .and_then(ErrorScope::object_id)
@@ -933,7 +973,7 @@ pub(crate) fn set_error_to_account_error(
                 // missing target. Preserve it as an unknown protocol failure.
                 PrimaryCause::Protocol {
                     kind: ProtocolErrorKind::Unknown,
-                    wire: WireCause::Jmap(wire),
+                    wire: WireCause::Jmap(JmapMethod::NotFound),
                 }
             }
         }
@@ -1580,16 +1620,33 @@ fn convert_transport(
             .try_build()
             .expect("valid account error classification")
         }
-        crate::core::transport::TransportCause::Net(net) => net_into_account_error(
-            net,
-            NetErrorContext {
-                provider: None,
-                protocol: Protocol::Jmap,
-                operation: ctx.operation,
-                scope: ctx.scope(),
-            },
-            ctx.http_error_policy(),
-        ),
+        crate::core::transport::TransportCause::Net(net) => {
+            let status_scope = match status_from_net(Some(&net)) {
+                Some(status) => ctx.status_scope(status),
+                None => ctx.scope(),
+            };
+            let diagnostic_scope = ctx.scope();
+            let error = net_into_account_error(
+                net,
+                NetErrorContext {
+                    provider: None,
+                    protocol: Protocol::Jmap,
+                    operation: ctx.operation,
+                    scope: status_scope.clone(),
+                },
+                ctx.http_error_policy(),
+            );
+            // A status classified without its scope keeps that scope as
+            // diagnostics; the primary cause is not touched.
+            match diagnostic_scope {
+                Some(scope) if status_scope.is_none() => error
+                    .into_builder()
+                    .scope(scope)
+                    .try_build()
+                    .expect("valid account error classification"),
+                _ => error,
+            }
+        }
     }
 }
 
@@ -1606,7 +1663,12 @@ fn convert_problem(
 
     let status_policy = ctx.http_error_policy().status;
     let classify_http = |status| {
-        bifrost_net::classify_status(status, ctx.scope().as_ref(), retry_hint, &status_policy)
+        bifrost_net::classify_status(
+            status,
+            ctx.status_scope(status).as_ref(),
+            retry_hint,
+            &status_policy,
+        )
     };
     // A consistent JMAP problem can explain a generic bad request. Keep
     // specific wire recovery (including 429 and Retry-After) even when an
@@ -2620,6 +2682,59 @@ mod tests {
                 plain.telemetry_fields().throttle_scope
             );
             assert!(problem.chain().iter().any(|cause| matches!(cause.wire(), Some(WireCause::Jmap(JmapMethod::Unknown { code })) if code == "about:blank")));
+        }
+    }
+
+    /// A raw read moves a message's content. An HTTP 404 on it, bare,
+    /// problem-shaped or body-only, is a server refusal that keeps the
+    /// message as diagnostic scope but never settles the message's absence,
+    /// while every other status still names the message as its resource.
+    #[test]
+    fn a_message_transfer_404_is_a_refusal_not_the_message_gone() {
+        let ctx = || JmapErrorContext::message_transfer(AccountOperation::OpenRawRfc822, "M1");
+        let message = ErrorScope::Message { id: "M1".into() };
+        let status = |code: u16, body: &'static [u8]| {
+            from_net(bifrost_net::Error::Status {
+                code: reqwest::StatusCode::from_u16(code).unwrap(),
+                headers: reqwest::header::HeaderMap::new(),
+                body: bytes::Bytes::from_static(body),
+            })
+        };
+        for error in [
+            status(404, b"plain failure"),
+            status(404, br#"{"type":"about:blank"}"#),
+            problem_with_status(ProblemType::Other("about:blank".into()), Some(404)),
+        ] {
+            let error = into_account_error(error, ctx());
+            assert_eq!(
+                error.kind(),
+                &AccountErrorKind::Server(ServerErrorKind::Error { status: Some(404) })
+            );
+            assert!(!error.permits_absence_inference(ResourceKind::Message));
+            assert_eq!(error.scope(), Some(&message));
+        }
+        // The plain message context still reads a 404 as the message gone;
+        // only the transfer context withholds it.
+        assert!(
+            into_account_error(
+                status(404, b"plain failure"),
+                JmapErrorContext::message(AccountOperation::OpenRawRfc822, "M1"),
+            )
+            .permits_absence_inference(ResourceKind::Message)
+        );
+        // A 403 whose problem body claims 404 classifies by the wire status
+        // and keeps the message as the denied resource in the primary.
+        for body in [
+            &b"plain failure"[..],
+            br#"{"type":"about:blank","status":404}"#,
+        ] {
+            let error = into_account_error(status(403, body), ctx());
+            assert!(matches!(
+                error.chain().iter().next(),
+                Some(Cause::Access(AccessCause::PermissionDenied {
+                    resource: Some(ResourceKind::Message)
+                }))
+            ));
         }
     }
 
@@ -4058,23 +4173,46 @@ mod tests {
         }
     }
 
-    /// The `/set` NotFound family only resolves to a typed `NotFound`
-    /// when a scope names WHAT was missing. Without one there is no
-    /// resource to report, and the classification falls back to a typed
-    /// protocol-shape error rather than inventing a resource.
+    /// `/set` `notFound` only resolves to a typed `NotFound` when a scope
+    /// names WHAT was missing. Without one there is no resource to report,
+    /// and the classification falls back to a typed protocol-shape error
+    /// rather than inventing a resource.
     #[test]
     fn set_not_found_without_a_scope_stays_a_protocol_shape_error() {
-        for code in ["notFound", "blobNotFound"] {
+        let err = set_error_to_account_error(
+            set_error("notFound"),
+            JmapErrorContext::new(AccountOperation::UpdateFlags),
+            None,
+        );
+        assert_eq!(
+            err.kind(),
+            &AccountErrorKind::Protocol(ProtocolErrorKind::Unknown)
+        );
+    }
+
+    /// `blobNotFound` is a missing input, never the written object gone:
+    /// with or without a Message item scope it is a precondition the caller
+    /// decides on, and it never settles the message's absence.
+    #[test]
+    fn set_blob_not_found_is_a_missing_input_not_a_missing_subject() {
+        for item_scope in [
+            None,
+            Some(ErrorScope::Message {
+                id: "msg-1".to_string().into(),
+            }),
+        ] {
             let err = set_error_to_account_error(
-                set_error(code),
-                JmapErrorContext::new(AccountOperation::UpdateFlags),
-                None,
+                set_error("blobNotFound"),
+                JmapErrorContext::new(AccountOperation::DraftCreate),
+                item_scope.clone(),
             );
             assert_eq!(
                 err.kind(),
-                &AccountErrorKind::Protocol(ProtocolErrorKind::Unknown),
-                "{code}"
+                &AccountErrorKind::Request(RequestErrorKind::PreconditionFailed),
+                "{item_scope:?}"
             );
+            assert!(!err.permits_absence_inference(ResourceKind::Message));
+            assert_eq!(err.scope(), item_scope.as_ref());
         }
     }
 
@@ -4114,10 +4252,27 @@ mod tests {
                         "{operation:?} / {code}"
                     );
                 } else {
-                    assert!(
-                        matches!(outcome, ItemOutcome::Failed(_)),
-                        "{operation:?} must retain missing input content"
+                    let ItemOutcome::Failed(failure) = outcome else {
+                        panic!("{operation:?} must retain missing input content");
+                    };
+                    let error = failure.error;
+                    // The missing input is not the subject: a failure that
+                    // read as the message gone would invite a consumer to
+                    // settle the edit as moot.
+                    assert_eq!(
+                        error.kind(),
+                        &AccountErrorKind::Request(RequestErrorKind::PreconditionFailed),
+                        "{operation:?}"
                     );
+                    assert!(!error.permits_absence_inference(ResourceKind::Message));
+                    assert!(error.chain().iter().any(|cause| matches!(
+                        cause.wire(),
+                        Some(WireCause::Jmap(JmapMethod::BlobNotFound))
+                    )));
+                    assert!(error.chain().iter().any(|cause| matches!(
+                        cause,
+                        Cause::Attempt(a) if a.transmission_state == TransmissionState::Acknowledged
+                    )));
                 }
             }
         }

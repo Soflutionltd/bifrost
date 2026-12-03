@@ -2518,6 +2518,11 @@ Calendar range guard callers can construct an unlimited first window with
 The mail-set classifier reads `AccountOperation::skips_absent_target` for native
 notFound responses. blobNotFound retains its error: missing input content does
 not prove that the mutation subject vanished. Skips never become committed writes.
+The set translator classifies blobNotFound as Request(PreconditionFailed) with
+or without an item scope, keeping the typed wire code and acknowledged
+transmission: it names a missing input (an expired upload, an attachment or
+import blob), and an Outlook user must not be told the message was deleted
+because an attachment upload expired.
 
 The JMAP send boundary passes `Protocol::Jmap` to shared recipient validation
 so its local empty-send refusal retains the account protocol.
@@ -2573,7 +2578,14 @@ on every Email, and the answer just showed the message exists. A
 response with neither the requested Email nor its explicit notFound is
 Protocol(ContractViolation), including a response containing a different Email.
 An enterprise Outlook user must not see unrelated server data reported as a
-vanished message or receive that other message's body.
+vanished message or receive that other message's body. An HTTP 404 on either
+leg (the Email/get endpoint or the blob download) is Server(Error) with status
+404, still scoped to the message for diagnostics, and never permits absence
+inference: it cannot tell a deletion race from a failing route or content
+store, and the correlated notFound is the only answer about the Email itself.
+Every other status keeps the message as its resource, so a 403 is still
+PermissionDenied on the message. `JmapErrorContext::message_transfer` carries
+this rule.
 
 The first method-level unknownMethod refusal requires SyncState(CapabilityChanged)
 and RestartAccount. Typed dispatched methods carry a capability contract; losing

@@ -56,9 +56,8 @@ pub(crate) fn open(
 /// Open a message's assembled RFC822 octets.
 ///
 /// One `Email/get` for the whole-message `blobId`, then a streamed download
-/// of that blob. The `hydrate.rs` raw-projection fatal is intentionally
-/// untouched: hydration's raw projection is A1's concern; this is the
-/// dedicated raw read.
+/// of that blob. Only the correlated `notFound` for the Email reports the
+/// message absent; an HTTP 404 on either leg is a server refusal.
 pub(crate) fn open_raw_rfc822(
     foreign_accounts: Arc<super::registry::Registry>,
     message: ObjectId,
@@ -93,13 +92,13 @@ pub(crate) fn open_raw_rfc822(
         {
             Ok(response) => response,
             Err(err) => {
-                // Email absent: the transport surfaces `IdNotFound`,
-                // which `message(op, id)` classifies as
-                // `NotFound(ResourceKind::Message)` via the scoped
-                // `ErrorScope::Message`.
+                // A failed call never carries the Email's own miss: that is
+                // the correlated `notFound` inside a successful answer,
+                // judged by `raw_message_blob`. An endpoint 404 here says
+                // nothing about the message.
                 yield super::error::terminated_from_jmap(
                     err,
-                    super::error::JmapErrorContext::message(
+                    super::error::JmapErrorContext::message_transfer(
                         AccountOperation::OpenRawRfc822,
                         message.0.clone(),
                     ),
@@ -123,9 +122,12 @@ pub(crate) fn open_raw_rfc822(
         {
             Ok(body) => body,
             Err(err) => {
+                // A 404 for a blobId the server just named is an answer about
+                // the blob: a deletion race and a failing content route look
+                // the same, so it is not reported as the message gone.
                 yield super::error::terminated_from_jmap(
                     err,
-                    super::error::JmapErrorContext::message(
+                    super::error::JmapErrorContext::message_transfer(
                         AccountOperation::OpenRawRfc822,
                         message.0.clone(),
                     ),
@@ -134,6 +136,9 @@ pub(crate) fn open_raw_rfc822(
             }
         };
 
+        // The production download transport checks the status before it
+        // hands out a body, so a mid-stream failure is a body-read, deadline
+        // or size-ceiling error and can never classify as a miss.
         let mut events = download_events(
             body,
             tally,
@@ -442,7 +447,11 @@ mod tests {
     }
 
     fn metered_client_recording(api_len: Arc<AtomicU64>) -> crate::client::Client {
-        let session: crate::core::session::Session = serde_json::from_value(serde_json::json!({
+        crate::test_wire::client(&metered_server(api_len), test_session())
+    }
+
+    fn test_session() -> crate::core::session::Session {
+        serde_json::from_value(serde_json::json!({
             "capabilities": {
                 "urn:ietf:params:jmap:core": {
                     "maxSizeUpload": 1000,
@@ -468,8 +477,77 @@ mod tests {
             "eventSourceUrl": "https://example.test/eventsource",
             "state": "session-1"
         }))
-        .expect("session parses");
-        crate::test_wire::client(&metered_server(api_len), session)
+        .expect("session parses")
+    }
+
+    /// Both raw-read legs: an HTTP 404 from the API endpoint or from the
+    /// download of a blobId the server just named is a server refusal that
+    /// never settles the message's absence. Only the correlated Email
+    /// `notFound` does (pinned by the response-shape test above).
+    #[tokio::test]
+    async fn a_raw_read_404_on_either_leg_does_not_report_the_message_gone() {
+        use bifrost_types::{AccountErrorKind, ResourceKind, ServerErrorKind};
+
+        for api_404 in [false, true] {
+            let server = crate::test_wire::server(move |request| match request.method {
+                reqwest::Method::POST if api_404 => bifrost_net::test_support::Canned::Response {
+                    status: reqwest::StatusCode::NOT_FOUND,
+                    headers: reqwest::header::HeaderMap::new(),
+                    body: bytes::Bytes::from_static(b"no such endpoint"),
+                },
+                reqwest::Method::POST => {
+                    let call = &crate::test_wire::body_json(request)["methodCalls"][0];
+                    crate::test_wire::ok(
+                        serde_json::json!({
+                            "sessionState": "session-1",
+                            "methodResponses": [[
+                                "Email/get",
+                                {
+                                    "accountId": "primary",
+                                    "state": "s1",
+                                    "list": [{"id": "M1", "blobId": "B1"}],
+                                    "notFound": []
+                                },
+                                call[2].clone()
+                            ]]
+                        })
+                        .to_string(),
+                    )
+                }
+                reqwest::Method::GET => bifrost_net::test_support::Canned::Response {
+                    status: reqwest::StatusCode::NOT_FOUND,
+                    headers: reqwest::header::HeaderMap::new(),
+                    body: bytes::Bytes::from_static(b"no such blob"),
+                },
+                _ => crate::test_wire::unexpected(request),
+            });
+            let client = crate::test_wire::client(&server, test_session());
+            let events = super::open_raw_rfc822(
+                Arc::new(crate::sync::registry::Registry::from_test(
+                    crate::sync::registry::Slot::new(client, "primary"),
+                    Arc::new(std::collections::HashMap::<
+                        crate::core::id::AccountId,
+                        crate::sync::registry::Slot,
+                    >::new()),
+                )),
+                bifrost_types::ObjectId("M1".to_string()),
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let [SyncEvent::Terminated(error)] = events.as_slice() else {
+                panic!("expected one terminal refusal, got {events:?}");
+            };
+            assert_eq!(
+                error.kind(),
+                &AccountErrorKind::Server(ServerErrorKind::Error { status: Some(404) }),
+                "api_404={api_404}"
+            );
+            assert!(!error.permits_absence_inference(ResourceKind::Message));
+            assert_eq!(
+                error.scope(),
+                Some(&bifrost_types::ErrorScope::Message { id: "M1".into() })
+            );
+        }
     }
 
     fn batches(events: &[SyncEvent<bytes::Bytes>]) -> Vec<&bifrost_types::Batch<bytes::Bytes>> {
