@@ -26,19 +26,19 @@ pub(crate) async fn establish_if_absent(
     // A registered scope is left alone even with a purge record. A failed
     // reset's record is owed only on a cursorless scope whose fence that
     // reset raised, and every installer since consults the record under the
-    // scope's owner before reading the row. A parked `Restart`'s record can
-    // outlive its row: a deferred walk already past its record check can
-    // install the scope while the restart is parked. That record is inert
-    // while the scope is registered, and its next committed restart
-    // discharges it.
+    // scope's owner before reading the row. A parked `Restart`'s record is
+    // written under the owner too (`condemn_absent`), so no deferred walk
+    // installs after it; one that installed first leaves the record behind,
+    // inert while the scope is registered and discharged by its next
+    // committed restart.
     if ctx.cursors.lifecycle_epoch(&scope) != epoch || ctx.cursors.snapshot(&scope).is_some() {
         return RecoveryFollowUp::None;
     }
-    if defer_scope_establishment(ctx, &scope, epoch, ScopeRepair::Restart) {
+    if defer_scope_establishment(ctx, &scope, epoch, ScopeRepair::Restart).await {
         return RecoveryFollowUp::None;
     }
     let Some(activity) = begin_scope_repair(ctx, &scope) else {
-        return RecoveryFollowUp::ParkScope { scope, epoch };
+        return park_declined_restart(ctx, scope, epoch).await;
     };
     // The scope's establishment owner, preempting a deferred-attach walk, from
     // the absence decision through the reset or the recorded failure: without
@@ -183,7 +183,7 @@ pub(in crate::engine) async fn establish_without_reset(
     if ctx.cursors.lifecycle_epoch(&scope) != epoch || ctx.cursors.snapshot(&scope).is_some() {
         return RecoveryFollowUp::None;
     }
-    if defer_scope_establishment(ctx, &scope, epoch, repair) {
+    if defer_scope_establishment(ctx, &scope, epoch, repair).await {
         return RecoveryFollowUp::None;
     }
     let Some(activity) = ctx.control.begin_activity() else {
@@ -263,17 +263,19 @@ impl Continuation {
 /// A cursorless scope has no poll task to retry a capacity miss. Record
 /// its obligation before any reset or admission. With a cursor the normal
 /// poll can retry and will request recovery when the provider is ready.
-pub(super) fn defer_scope_establishment(
+pub(super) async fn defer_scope_establishment(
     ctx: &RecoveryContext<'_>,
     scope: &CursorScope,
     epoch: crate::cursor::LifecycleEpoch,
     repair: ScopeRepair,
 ) -> bool {
-    let current = ctx.current.load();
+    let current = ctx.current.load_full();
     if !current.defer_establishment(scope) {
         return false;
     }
-    if ctx.cursors.snapshot(scope).is_none() {
+    if ctx.cursors.snapshot(scope).is_none()
+        && (repair != ScopeRepair::Restart || condemn_absent(ctx, scope, epoch).await)
+    {
         ctx.deferred_repairs.park_capacity(
             scope.clone(),
             epoch,
@@ -283,6 +285,63 @@ pub(super) fn defer_scope_establishment(
         );
     }
     true
+}
+
+/// Record a declined restart's condemnation of `scope`'s row at `epoch`
+/// while holding the scope's establishment owner, preempting a
+/// deferred-attach walk; returns whether the scope is still cursorless at
+/// `epoch`, so the caller should park the `Restart`.
+///
+/// Parking a restart used to take no owner. A deferred walk already past its
+/// `owes_purge` check, holding the owner preemptibly, could then install its
+/// cursor (possibly resumed from the condemned row) after the record landed,
+/// and the parked wake found the scope registered and exited. Under the owner
+/// a walk is either finished, its install visible here, or stopped before
+/// installing; a walk that takes the owner afterwards consults the record
+/// first and hands the scope back to recovery.
+///
+/// The record is kept even when a walk installed first: it is inert while the
+/// scope is registered and costs at most one spare reset if the scope becomes
+/// cursorless again at this epoch, never a resume of a condemned row. A
+/// restart whose scope was installed before this decision is not parked; the
+/// install winning before the condemnation is a separate, wider window that
+/// also covers the registered-scope checks at dispatch.
+///
+/// The owner is taken without admission and without waiting for `Run`, so a
+/// pause cannot hold it, and `scope_owner` gives up on shutdown.
+async fn condemn_absent(
+    ctx: &RecoveryContext<'_>,
+    scope: &CursorScope,
+    epoch: crate::cursor::LifecycleEpoch,
+) -> bool {
+    let Some(owner) = scope_owner(ctx, scope).await else {
+        return false;
+    };
+    // A deletion or quarantine since owns the scope; its epoch makes any
+    // record inert, so none is written.
+    if ctx.cursors.lifecycle_epoch(scope) != epoch {
+        return false;
+    }
+    ctx.deferred_repairs.record_purge(scope.clone(), epoch);
+    let absent = ctx.cursors.snapshot(scope).is_none();
+    drop(owner);
+    absent
+}
+
+/// A pause declined a restart of a cursorless scope: hand it back for the
+/// listener to park, with its condemnation recorded under the owner
+/// ([`condemn_absent`]). `None` when a walk installed the scope first, a
+/// deletion moved its epoch, or the engine is shutting down.
+pub(super) async fn park_declined_restart(
+    ctx: &RecoveryContext<'_>,
+    scope: CursorScope,
+    epoch: crate::cursor::LifecycleEpoch,
+) -> RecoveryFollowUp {
+    if condemn_absent(ctx, &scope, epoch).await {
+        RecoveryFollowUp::ParkScope { scope, epoch }
+    } else {
+        RecoveryFollowUp::None
+    }
 }
 
 /// Restart a single scope with exponential backoff and a retry budget.

@@ -98,6 +98,15 @@ impl DeferredScopeRepairs {
         state.parked.remove(scope).map(|parked| parked.stamp)
     }
 
+    /// The repair parked for `scope`, if any.
+    #[cfg(test)]
+    pub(crate) fn parked_repair(&self, scope: &CursorScope) -> Option<ScopeRepair> {
+        self.guard()
+            .parked
+            .get(scope)
+            .map(|parked| parked.stamp.repair)
+    }
+
     /// Park a `Restart` until the account runs, bound to no incarnation.
     pub(crate) fn park(
         &self,
@@ -373,8 +382,10 @@ impl DeferredScopeRepairs {
     /// cutover on the slot; reattach stages the restart for it. A `Restart`
     /// raised on weaker evidence (a deferred item's moved fence, which cannot
     /// tell a committed clear from a condemnation) costs one spare reset and
-    /// re-walk, never a resume. A record that outlives its row (a walk that
-    /// installs the scope while the restart is parked) is inert while the
+    /// re-walk, never a resume. A declined restart's record is written first
+    /// under the scope's establishment owner (`condemn_absent` in the scoped
+    /// recovery module), so a deferred walk cannot install past it; a record
+    /// left behind by a walk that installed before it is inert while the
     /// scope is registered and is discharged by its next committed restart.
     fn condemn(
         state: &mut ParkedRepairs,

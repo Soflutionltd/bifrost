@@ -187,16 +187,13 @@ async fn handle_engine_directive(
                 || ctx.cursors.lifecycle_epoch(&directive_scope),
                 |(_, e)| *e,
             );
-            if defer_scope_establishment(ctx, &directive_scope, epoch, ScopeRepair::Restart) {
+            if defer_scope_establishment(ctx, &directive_scope, epoch, ScopeRepair::Restart).await {
                 return RecoveryFollowUp::None;
             }
             if !restart_scope(ctx, directive_scope.clone()).await
                 && ctx.cursors.snapshot(&directive_scope).is_none()
             {
-                deferred = RecoveryFollowUp::ParkScope {
-                    epoch,
-                    scope: directive_scope,
-                };
+                deferred = park_declined_restart(ctx, directive_scope, epoch).await;
             }
         }
         EngineDirective::DowngradeCapabilityForScope(directive_scope) => {

@@ -355,6 +355,51 @@ async fn a_reattach_honours_a_restart_parked_before_any_reset_ran() {
     harness.engine.detach(&harness.id).await.expect("detach");
 }
 
+/// A restart declined on capacity records its condemnation under the scope's
+/// establishment owner: a deferred walk holding the owner preemptibly is
+/// cancelled, and nothing is recorded or parked until it lets go. A walk that
+/// installed while it held the owner wins (nothing is parked over a live
+/// cursor) but the record stays; one that let go without installing finds the
+/// record when it next takes the owner.
+#[tokio::test(start_paused = true)]
+async fn a_declined_restart_condemns_only_under_the_establishment_owner() {
+    let installed = folder("installed");
+    let stopped = folder("stopped");
+    let mut account = inventory_account(vec![]);
+    account.defer_establishment_hook = Some(Arc::new(|_| true));
+    let harness = Harness::new(None, vec![Arc::new(account)]).await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    for (scope, install) in [(&installed, true), (&stopped, false)] {
+        let epoch = harness.slot.cursors.lifecycle_epoch(scope);
+        let owner = harness.slot.coverage.establishment_owner(scope);
+        let (walk_guard, walk) = owner.acquire_preemptible(&shutdown).await;
+        let writer = harness.slot.writer();
+        let ctx = harness.slot.recovery(&writer);
+        let _lock = harness.slot.reopen_lock.lock().await;
+        let walker = async {
+            turns().await;
+            assert!(walk.is_cancelled(), "the walk is preempted");
+            assert!(
+                !ctx.deferred_repairs.owes_purge(scope, epoch),
+                "nothing is recorded while the walk still owns the scope"
+            );
+            if install {
+                ctx.cursors.put(common::cursor_for(scope, b"walked"));
+            }
+            drop(walk_guard);
+        };
+        let ((), followup) = tokio::join!(walker, establish_if_absent(&ctx, scope.clone(), epoch));
+        assert!(matches!(followup, RecoveryFollowUp::None));
+        assert!(ctx.deferred_repairs.owes_purge(scope, epoch));
+        assert_eq!(
+            ctx.deferred_repairs.parked_repair(scope),
+            (!install).then_some(ScopeRepair::Restart),
+            "a Restart is parked only over a scope still cursorless"
+        );
+    }
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
 /// A replacement whose walk of a discovered scope reaches no reader commits
 /// instead of failing the reattach (and spending the account restart budget);
 /// the scope fills in once a reader subscribes.

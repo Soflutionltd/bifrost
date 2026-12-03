@@ -1056,9 +1056,14 @@ retired incarnation) or find the scope registered. With it, reattach stages
 the restart for after its cutover. A `Restart` raised on weaker
 evidence (a deferred item whose fence moved, which cannot tell a committed
 clear from a condemnation) costs one spare reset and re-walk, never a resume.
-A parked record can outlive its row: a deferred walk already past its record
-check can install the scope while the restart is parked. Such a record is inert
-while the scope is registered and is discharged by its next committed restart.
+A restart declined by capacity or a pause writes its record holding the
+scope's establishment owner, taken preempting (`condemn_absent`), and parks only
+if the scope is still cursorless then: a deferred walk past its record check
+either installed before the record (nothing is parked over the live cursor) or
+is stopped before installing, and a walk taking the owner afterwards finds the
+record. A record left by a walk that installed first is inert while the scope
+is registered and is discharged by its next committed restart. Pinned by
+`a_declined_restart_condemns_only_under_the_establishment_owner`.
 
 The slot record is memory, so across a detach the condemnation rides the
 writer's ledger instead. `reset_scope_for_restart` owes the scope a
