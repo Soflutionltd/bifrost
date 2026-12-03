@@ -693,6 +693,11 @@ fn classify(error: &Error, ctx: &ImapErrorContext) -> Translation {
                 },
             })
         }
+        Error::LocalRefusal(crate::error::LocalRefusal::StaleSelection(folder)) => {
+            Translation::new(PrimaryCause::State(StateCause::CursorInvalid {
+                scope: super::folder_scope(folder),
+            }))
+        }
         Error::LocalRefusal(crate::error::LocalRefusal::InvalidInput(msg)) => {
             Translation::new(PrimaryCause::Request(RequestCause::Malformed {
                 detail: DiagnosticText::support_only(msg.clone()),

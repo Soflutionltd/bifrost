@@ -677,17 +677,14 @@ async fn result_mutation(
             }
             // Preserve the selected epoch and aggregate one committed effect
             // per epoch/window, including successes beside a MODIFIED refusal.
-            let mut epochs: std::collections::BTreeMap<
-                crate::types::UidValidity,
-                Vec<bifrost_types::ObjectId>,
-            > = Default::default();
+            let mut epochs = std::collections::BTreeMap::<_, Vec<_>>::new();
             for item in succeeded {
                 let id = window
                     .iter()
                     .find(|id| id.id.0 == item.0)
                     .expect("engine answers under submitted identity");
                 epochs
-                    .entry(id.uidvalidity)
+                    .entry((id.held, id.uidvalidity))
                     .or_default()
                     .push(id.id.clone());
             }

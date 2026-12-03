@@ -351,47 +351,49 @@ async fn flush_mutation_groups(
     //   server error) emits per-item `Uncertain` for the failing
     //   folder and continues to the next folder.
     for (folder, ids) in sorted_mutation_groups(std::mem::take(grouped)) {
-        match run_folder_mutation(account, &folder, ids, kind, move_destination).await {
-            Ok((results, bytes_in)) => {
-                if tx
-                    .send(batch(results, PageBoundary::Page, None, bytes_in))
-                    .await
-                    .is_err()
-                {
-                    return Err(());
+        for (_, ids) in super::by_generation(ids, |(id, _)| id.held) {
+            match run_folder_mutation(account, &folder, ids, kind, move_destination).await {
+                Ok((results, bytes_in)) => {
+                    if tx
+                        .send(batch(results, PageBoundary::Page, None, bytes_in))
+                        .await
+                        .is_err()
+                    {
+                        return Err(());
+                    }
                 }
-            }
-            // The folder path hands the still-unaccounted ids back with its
-            // error: nothing before the first outcome is minted consumes
-            // them, so the happy path never has to clone them just to keep
-            // this lane fed.
-            Err(FolderMutationFailure {
-                error,
-                unaccounted,
-                bytes_in,
-            }) => {
-                // SELECT and its response describe preparation, not the
-                // STORE / MOVE / EXPUNGE represented by these ids. Preserve
-                // the failure classification but reset its attempt evidence
-                // to the operation that was never sent. Shared ACL denials
-                // become folder-scoped revocations here, before the
-                // account-wide terminal check below. Classification was captured
-                // against the retained entry before handing the failure back.
-                let account_err = *error;
-                if stream_terminating(&account_err) {
-                    let _ = tx.send(SyncEvent::Terminated(account_err)).await;
-                    return Err(());
-                }
-                let outcomes = unaccounted
-                    .into_iter()
-                    .map(|id| ItemOutcome::from_submission_error(id.id, account_err.clone()))
-                    .collect();
-                if tx
-                    .send(batch(outcomes, PageBoundary::Page, None, bytes_in))
-                    .await
-                    .is_err()
-                {
-                    return Err(());
+                // The folder path hands the still-unaccounted ids back with its
+                // error: nothing before the first outcome is minted consumes
+                // them, so the happy path never has to clone them just to keep
+                // this lane fed.
+                Err(FolderMutationFailure {
+                    error,
+                    unaccounted,
+                    bytes_in,
+                }) => {
+                    // SELECT and its response describe preparation, not the
+                    // STORE / MOVE / EXPUNGE represented by these ids. Preserve
+                    // the failure classification but reset its attempt evidence
+                    // to the operation that was never sent. Shared ACL denials
+                    // become folder-scoped revocations here, before the
+                    // account-wide terminal check below. Classification was captured
+                    // against the retained entry before handing the failure back.
+                    let account_err = *error;
+                    if stream_terminating(&account_err) {
+                        let _ = tx.send(SyncEvent::Terminated(account_err)).await;
+                        return Err(());
+                    }
+                    let outcomes = unaccounted
+                        .into_iter()
+                        .map(|id| ItemOutcome::from_submission_error(id.id, account_err.clone()))
+                        .collect();
+                    if tx
+                        .send(batch(outcomes, PageBoundary::Page, None, bytes_in))
+                        .await
+                        .is_err()
+                    {
+                        return Err(());
+                    }
                 }
             }
         }
@@ -558,7 +560,7 @@ async fn run_folder_mutation_with(
         _ => move_destination,
     }
     .map(|folder| account.begin_walk(folder));
-    let wanted = account.redeeming_generation(&walk, submissions.iter().map(|(id, _)| id.held));
+    let wanted = submissions.first().and_then(|(id, _)| id.held);
     let OpenedFolder {
         conn,
         uidvalidity,
@@ -1516,20 +1518,41 @@ pub(super) async fn result_folder_mutation(
     AccountError,
 > {
     let mut marked_deleted = Vec::new();
-    match run_folder_mutation_with(
-        account,
-        folder,
-        ids.into_iter().map(|id| (id, None)).collect(),
-        kind,
-        None,
-        operation,
-        Some(&mut marked_deleted),
-    )
-    .await
-    {
-        Ok((items, _)) => Ok((items, marked_deleted)),
-        Err(failure) => Err(*failure.error),
+    let mut items = Vec::new();
+    let mut groups = super::by_generation(ids, |id| id.held).peekable();
+    while let Some((_, ids)) = groups.next() {
+        match run_folder_mutation_with(
+            account,
+            folder,
+            ids.into_iter().map(|id| (id, None)).collect(),
+            kind,
+            None,
+            operation,
+            Some(&mut marked_deleted),
+        )
+        .await
+        {
+            Ok((outcomes, _)) => items.extend(outcomes),
+            Err(failure)
+                if items.is_empty()
+                    && (groups.peek().is_none() || stream_terminating(&failure.error)) =>
+            {
+                return Err(*failure.error);
+            }
+            Err(failure) => {
+                let stop = stream_terminating(&failure.error);
+                items.extend(
+                    failure.unaccounted.into_iter().map(|id| {
+                        ItemOutcome::from_submission_error(id.id, (*failure.error).clone())
+                    }),
+                );
+                if stop {
+                    break;
+                }
+            }
+        }
     }
+    Ok((items, marked_deleted))
 }
 
 /// The partial-commit error for an EXPUNGE that failed after its STORE marked

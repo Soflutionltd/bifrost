@@ -1200,7 +1200,9 @@ async fn run_held(
     let connection = conn.connection();
     let mut previous_bytes_in = connection.bytes_in();
     let held = Some(generation);
-    let live = UidSet::from_numbers(search_all(&account, connection).await?);
+    let live = UidSet::from_numbers(
+        super::inventory::search_inventory_uids(connection, account.command_timeout()).await?,
+    );
     // The search is the membership authority; the FETCH only supplies flags.
     // A live UID the FETCH does not attribute (no row, or a row without a
     // UID) keeps its last delivered state rather than reading as a removal.

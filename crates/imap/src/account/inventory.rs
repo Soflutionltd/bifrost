@@ -313,6 +313,48 @@ impl From<ChannelDropped> for InventoryError {
     }
 }
 
+/// Preserve SEARCH membership (used to distinguish missing FETCH rows from
+/// expunges), while keeping each numeric ESEARCH expansion bounded. Outlook
+/// users expect a large, sparse folder to remain walkable and pollable.
+pub(super) async fn search_inventory_uids(
+    conn: &crate::ImapConnection,
+    timeout: std::time::Duration,
+) -> Result<Vec<u32>, crate::Error> {
+    use crate::error::ResultLimit::SearchTruncated;
+
+    let mut bands = vec![(1, u32::MAX)];
+    let mut uids = Vec::new();
+    while let Some((lo, hi)) = bands.pop() {
+        let criteria = if lo == 1 && hi == u32::MAX {
+            "ALL".to_owned()
+        } else {
+            format!("UID {lo}:{hi}")
+        };
+        match conn.uid_search(criteria, timeout).await {
+            Ok(result) => {
+                if result.ids.iter().any(|uid| !(lo..=hi).contains(uid)) {
+                    return Err(crate::Error::Provider(
+                        crate::error::ProviderFailure::Protocol(
+                            "UID SEARCH returned a UID outside its requested inventory band".into(),
+                        ),
+                    ));
+                }
+                uids.extend(result.ids);
+            }
+            Err(crate::Error::ResultLimit(SearchTruncated {
+                returned: cap,
+                omitted: Some(_),
+            })) if u64::from(hi) - u64::from(lo) + 1 > cap as u64 => {
+                let mid = lo.midpoint(hi);
+                bands.push((mid + 1, hi));
+                bands.push((lo, mid));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(uids)
+}
+
 const INVENTORY_UID_BAND: u32 = 65_536;
 /// How many of a retained selection's UIDs one FETCH asks for. Each FETCH
 /// completes before its pages are sent, so this bounds what is buffered.
@@ -472,11 +514,8 @@ async fn run_inventory(
     } else {
         Some(match selected.mailbox.uid_next {
             Some(next) => next.get() - 1,
-            None => conn
-                .connection()
-                .uid_search("ALL", account.command_timeout())
+            None => search_inventory_uids(conn.connection(), account.command_timeout())
                 .await?
-                .ids
                 .into_iter()
                 .max()
                 .unwrap_or(0),
@@ -661,11 +700,7 @@ async fn walk_held(
     previous_bytes_in: &mut u64,
 ) -> Result<HeldWalk, InventoryError> {
     let held = Some(generation);
-    let mut uids = conn
-        .connection()
-        .uid_search("ALL", account.command_timeout())
-        .await?
-        .ids;
+    let mut uids = search_inventory_uids(conn.connection(), account.command_timeout()).await?;
     uids.retain(|uid| *uid != 0);
     uids.sort_unstable_by(|a, b| b.cmp(a));
     uids.dedup();

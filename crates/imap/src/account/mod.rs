@@ -248,6 +248,31 @@ pub(crate) fn admits_epoch(
     }
 }
 
+fn stale_selection(walk: &FolderWalk) -> Error {
+    Error::LocalRefusal(crate::error::LocalRefusal::StaleSelection(
+        walk.name.clone(),
+    ))
+}
+
+/// Each checkout can redeem only one generation (including the wire epoch).
+/// Keep the first submitted generation first within each folder.
+fn by_generation<T>(
+    items: Vec<T>,
+    generation: impl Fn(&T) -> Option<envelope::HeldGeneration>,
+) -> impl Iterator<Item = (Option<envelope::HeldGeneration>, Vec<T>)> {
+    let mut positions = std::collections::HashMap::new();
+    let mut groups: Vec<(_, Vec<T>)> = Vec::new();
+    for item in items {
+        let held = generation(&item);
+        let position = *positions.entry(held).or_insert_with(|| {
+            groups.push((held, Vec::new()));
+            groups.len() - 1
+        });
+        groups[position].1.push(item);
+    }
+    groups.into_iter()
+}
+
 /// One folder operation's identity: the name it addresses and the registry entry
 /// (incarnation) it began on, resolved once by `ImapAccount::begin_walk`.
 ///
@@ -554,21 +579,22 @@ impl ImapAccount {
 
     /// Check out the session a folder operation runs on.
     ///
-    /// An operation that redeems ids minted by a retained selection
-    /// (`Intent::Redeem(Some(generation))`) gets that selection, already
-    /// selected, or an ordinary checkout when the generation has expired, in
-    /// which case its fresh selection admits none of those ids. An operation
-    /// that mints ids (`Intent::Mint`) gets the folder's retained selection
-    /// when one is live, or establishes one when the folder is known not to
-    /// be sticky and a slot is free. Every other case is an ordinary
-    /// checkout the caller selects itself with `select_walk`.
+    /// A retained id can only use its issuing selection. Wire ids use an
+    /// ordinary selection, unless a live retained selection and the latest
+    /// stickiness observation already rule them out.
+    /// Minting uses or establishes retention whenever possible.
     pub(crate) async fn checkout_walk(
         &self,
         walk: &FolderWalk,
         intent: Intent,
     ) -> Result<WalkCheckout, Error> {
         let generation = match intent {
-            Intent::Redeem(None) => return self.plain_checkout(walk).await,
+            Intent::Redeem(None) => {
+                self.admit_wire_checkout(walk)?;
+                let checkout = self.plain_checkout(walk).await?;
+                self.admit_wire_checkout(walk)?;
+                return Ok(checkout);
+            }
             Intent::Redeem(Some(generation)) => Some(generation),
             Intent::Mint => {
                 self.retained.wait_for_establishment(&walk.name).await;
@@ -583,7 +609,9 @@ impl ImapAccount {
             return Ok(WalkCheckout::held(&self.pool, lease));
         }
         if generation.is_some() {
-            return self.plain_checkout(walk).await;
+            // The issuing selection is gone. Outlook users need a folder
+            // refresh even if the old mailbox name now fails to open.
+            return Err(stale_selection(walk));
         }
         let not_sticky = walk.entry.as_ref().is_some_and(|entry| {
             entry.uid_stickiness() == folder_registry::UidStickiness::NotSticky
@@ -610,24 +638,19 @@ impl ImapAccount {
         }
     }
 
-    /// The retained generation a folder batch should be redeemed in: the
-    /// folder's live one when any id carries it, else the first one any id
-    /// carries (which then fails as stale). One expired id therefore never
-    /// costs a live id beside it its read or write.
-    pub(crate) fn redeeming_generation(
-        &self,
-        walk: &FolderWalk,
-        held: impl IntoIterator<Item = Option<envelope::HeldGeneration>>,
-    ) -> Option<envelope::HeldGeneration> {
-        let live = self.retained.current(&walk.name, walk.entry.as_ref());
-        let mut first = None;
-        for generation in held.into_iter().flatten() {
-            if Some(generation) == live {
-                return live;
-            }
-            first.get_or_insert(generation);
+    fn admit_wire_checkout(&self, walk: &FolderWalk) -> Result<(), Error> {
+        // A newer sticky observation may have minted valid wire ids while
+        // an older retained selection still serves its own ids.
+        if walk.entry.as_ref().is_some_and(|entry| {
+            entry.uid_stickiness() == folder_registry::UidStickiness::NotSticky
+        }) && self
+            .retained
+            .current(&walk.name, walk.entry.as_ref())
+            .is_some()
+        {
+            return Err(stale_selection(walk));
         }
-        first
+        Ok(())
     }
 
     /// Retain `walk`'s folder now, falling back to an ordinary checkout when

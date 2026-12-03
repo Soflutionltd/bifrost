@@ -89,57 +89,59 @@ async fn hydrate_decoded(
         let walk = account.begin_walk(&folder);
         let err = folder_err(&walk, op);
         let preflight = folder_preflight_err(&walk, op);
-        // Ids a retained selection minted are redeemed there, without a
-        // SELECT; an expired one falls back to a fresh selection that admits
-        // none of them.
-        let wanted = account.redeeming_generation(&walk, ids.iter().map(|id| id.held));
-        let super::Opened {
-            conn,
-            selected,
-            held,
-            ..
-        } = account
-            .open_walk(
-                &walk,
-                super::SelectPurpose::Read,
-                super::Intent::Redeem(wanted),
-            )
-            .await
-            .map_err(preflight)?;
-        let uidvalidity = selected_uidvalidity(&selected.mailbox).map_err(preflight)?;
-        let operand = pim_operand(
-            valid_uids(ids, held, &selected.mailbox, uidvalidity, op)?,
-            op,
-        )?;
-        let Some(uid_set) = operand.uid_set() else {
-            continue;
-        };
-        let mut attrs = attrs_for_hydration(projection);
-        super::hydration::push_native_thread_attrs(&mut attrs, &conn.connection().server_profile());
-        let fetches = conn
-            .connection()
-            .uid_fetch(uid_set.as_sequence_set(), &attrs, account.command_timeout())
-            .await
+        for (wanted, ids) in super::by_generation(ids, |id| id.held) {
+            let super::Opened {
+                conn,
+                selected,
+                held,
+                ..
+            } = account
+                .open_walk(
+                    &walk,
+                    super::SelectPurpose::Read,
+                    super::Intent::Redeem(wanted),
+                )
+                .await
+                .map_err(preflight)?;
+            let uidvalidity = selected_uidvalidity(&selected.mailbox).map_err(preflight)?;
+            let operand = pim_operand(
+                valid_uids(ids, held, &selected.mailbox, uidvalidity, op)?,
+                op,
+            )?;
+            let Some(uid_set) = operand.uid_set() else {
+                continue;
+            };
+            let mut attrs = attrs_for_hydration(projection);
+            super::hydration::push_native_thread_attrs(
+                &mut attrs,
+                &conn.connection().server_profile(),
+            );
+            let fetches = conn
+                .connection()
+                .uid_fetch(uid_set.as_sequence_set(), &attrs, account.command_timeout())
+                .await
+                .map_err(err)?;
+            let merged = super::get::merge_requested_fetches(fetches, operand.uids(), |_, _| {
+                Ok::<(), crate::Error>(())
+            })
             .map_err(err)?;
-        let merged = super::get::merge_requested_fetches(fetches, operand.uids(), |_, _| {
-            Ok::<(), crate::Error>(())
-        })
-        .map_err(err)?;
-        let shared_owner = account
-            .folders
-            .get(&folder)
-            .and_then(|entry| entry.shared_owner.clone());
-        // Opening shared mail must preserve the mailbox view inventory
-        // assigned it, including its discovered owner annotation.
-        messages.extend(merged.into_values().filter_map(|fetch| {
-            let mut message = fetch_to_message_in(&folder, held, uidvalidity, fetch, projection)?;
-            if let Some(owner) = &shared_owner {
-                message
-                    .memberships
-                    .push(bifrost_types::MembershipScope::Owner(owner.clone()));
-            }
-            Some(message)
-        }));
+            let shared_owner = account
+                .folders
+                .get(&folder)
+                .and_then(|entry| entry.shared_owner.clone());
+            // Opening shared mail must preserve the mailbox view inventory
+            // assigned it, including its discovered owner annotation.
+            messages.extend(merged.into_values().filter_map(|fetch| {
+                let mut message =
+                    fetch_to_message_in(&folder, held, uidvalidity, fetch, projection)?;
+                if let Some(owner) = &shared_owner {
+                    message
+                        .memberships
+                        .push(bifrost_types::MembershipScope::Owner(owner.clone()));
+                }
+                Some(message)
+            }));
+        }
     }
     messages.sort_by(|a, b| a.id.0.cmp(&b.id.0));
     Ok(messages)

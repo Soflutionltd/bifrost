@@ -525,7 +525,15 @@ pub(crate) fn push_stream(
                 let (mut watched, notify_stamp) = { let scopes = account.push.scopes.lock().expect("push scopes lock poisoned"); (scopes.watched_folders(), scopes.stamp()) };
                 let notify = tokio::select! { () = stop.stopped() => break 'assignment, () = account.shutdown.cancelled() => break 'assignment, result = register_notify(&conn, &folder, &watched, registered_others, account.push.supports_notify, account.command_timeout()) => result };
                 let (registered, denied) = match notify {
-                    Ok(registration) => registration,
+                    Ok(Some(registration)) => registration,
+                    Ok(None) => {
+                        // Outlook users need a refresh and a new registration
+                        // when the server dropped changes during setup.
+                        yield invalidated(HintPayload::Unknown);
+                        drop(conn);
+                        yield E::Ended(End::Lost);
+                        return;
+                    }
                     Err((error, named)) => {
                         // Evidence belongs to this NOTIFY list and the folder
                         // incarnations retained at admission. A bare refusal
@@ -816,8 +824,10 @@ async fn register_notify(
     registered_others: bool,
     account_notify: bool,
     timeout: std::time::Duration,
-) -> Result<(bool, Vec<crate::types::MailboxName>), (crate::Error, Vec<crate::types::MailboxName>)>
-{
+) -> Result<
+    Option<(bool, Vec<crate::types::MailboxName>)>,
+    (crate::Error, Vec<crate::types::MailboxName>),
+> {
     let others: Vec<crate::types::MailboxArgument> = watched
         .iter()
         .filter(|folder| *folder != selected)
@@ -833,10 +843,10 @@ async fn register_notify(
                 .await
                 .map_err(|error| (error, Vec::new()))?;
         }
-        return Ok((true, Vec::new()));
+        return Ok(Some((true, Vec::new())));
     }
     if !account_notify {
-        return Ok((false, Vec::new()));
+        return Ok(Some((false, Vec::new())));
     }
     if !conn.server_profile().supports_notify() {
         tracing::warn!(
@@ -845,7 +855,7 @@ async fn register_notify(
             "server does not advertise NOTIFY (RFC 5465); IDLE push covers only the \
              selected mailbox and the other subscribed folders will not be pushed"
         );
-        return Ok((false, Vec::new()));
+        return Ok(Some((false, Vec::new())));
     }
     let targets = std::iter::once(selected.clone())
         .chain(watched.iter().filter(|folder| *folder != selected).cloned());
@@ -853,7 +863,7 @@ async fn register_notify(
         .notify_set(notify_params(others), targets, timeout)
         .await
     {
-        Ok(denied) => Ok((true, denied)),
+        Ok(registration) => Ok(registration.map(|denied| (true, denied))),
         Err((error, named)) => {
             tracing::warn!(
                 error = %error,

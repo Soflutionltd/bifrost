@@ -900,3 +900,65 @@ async fn notify_partial_success_warns_and_keeps_healthy_mailboxes_watched() {
     drop(peer);
     account.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn imap_mechanical_notify_overflow_ends_before_establishing_coverage() {
+    use bifrost_types::{
+        Account, HintPayload, InvalidationHint, PushGate, PushLane, PushSessionEnd,
+        PushSessionEvent as E, SessionStop,
+    };
+
+    for tagged in [false, true] {
+        let (account, peer, mut dials) = session_account(2, 1, true).await;
+        account
+            .push_subscribe(&[push_folder("Archive"), push_folder("INBOX")])
+            .await
+            .unwrap();
+        let mut session = account.push_stream(PushLane(0), SessionStop::never(), PushGate::open());
+        let script = async {
+            let mut server = dials.servers.recv().await.unwrap();
+            let auth = read_line(&mut server).await;
+            session_auth_with(&mut server, &auth, "IMAP4rev1 IDLE UNSELECT NOTIFY").await;
+            session_select(&mut server, "Archive").await;
+            let notify = read_line(&mut server).await;
+            assert!(notify.contains("NOTIFY SET"), "{notify}");
+            let tag = tag_of(&notify);
+            let response = if tagged {
+                format!("{tag} OK [NOTIFICATIONOVERFLOW] lost changes\r\n")
+            } else {
+                format!("* NO [NOTIFICATIONOVERFLOW] lost changes\r\n{tag} OK done\r\n")
+            };
+            respond(&mut server, &response).await;
+            server
+        };
+        let (events, server) = tokio::join!(
+            next_events_until(&mut session, |event| matches!(
+                event,
+                E::Established | E::Ended(_)
+            )),
+            script,
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                E::Invalidated(InvalidationHint {
+                    payload: HintPayload::Unknown,
+                    ..
+                })
+            )),
+            "{events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(event, E::Established)),
+            "{events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(E::Ended(PushSessionEnd::Lost))),
+            "{events:?}"
+        );
+        drop(session);
+        drop(server);
+        drop(peer);
+        account.close().await.unwrap();
+    }
+}

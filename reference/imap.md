@@ -1101,8 +1101,15 @@ session of its own and serves every lane of that folder from it.
   replaces a live entry, and the incarnation is checked under the lock that
   publishes. A read-write SELECT that fails during establishment hands the
   lane back to its ordinary path.
-- Mixed batches and mutation. A batch mixing generations is redeemed in the
-  folder's live one, so one expired id never costs a live id beside it. A
+- Redemption and mutation. Expired retained ids fail with scoped
+  `CursorInvalid` / `RestartScope` before pool checkout or SELECT. An
+  enterprise user needs a folder refresh even if the old mailbox no longer
+  opens. Wire ids and inventory UID windows also fail before selection while
+  the folder is held and its latest selection reported UIDNOTSTICKY. If a
+  newer selection found the folder sticky, wire ids and windows can use an
+  ordinary selection subject to its epoch check. Batches group targets by
+  generation within each folder, so a live retained id and a valid wire id
+  can both use the selection that admits them. A
   destroy's deferred partial-commit record names the generation with the
   UIDVALIDITY, so an expired and a live id that share both are never both
   reported as marked deleted. Mutations on one retained selection take turns
@@ -1274,7 +1281,10 @@ beyond membership, keyword and search entry points.
 Inventory retains one selection and walks descending bands of 65,536 UID
 positions, freezing the ceiling at SELECT UIDNEXT minus one. When UIDNEXT is
 absent, UID SEARCH ALL supplies the maximum (zero for an empty result).
-UIDNEXT 1 sends no FETCH. Non-final bands flush checkpoint-free pages even
+If a numeric ESEARCH answer exceeds the expansion cap, inventory and Held
+polls retry membership in successively smaller, finite UID bands. Oversized
+folders remain walkable without accepting a partial response as a complete
+baseline. UIDNEXT 1 sends no FETCH. Non-final bands flush checkpoint-free pages even
 when sparse: an enterprise user expects later-assigned mail promptly. Response
 order inside each band is server-defined, not date order. The known-UID baseline
 and object obligations remain complete across the walk; only terminal completion
@@ -2938,7 +2948,10 @@ gets a scoped `NotifyRefused` warning and invalidation. Healthy folders keep
 their NOTIFY coverage, which an enterprise user expects when another folder
 loses push access. On a tagged refusal, a named shared-folder permission
 denial excludes that folder from future registrations at the current
-subscription version. A refusal without a matching mailbox has no folder scope.
+subscription version. A refusal without a matching mailbox has no folder scope. If the registration
+exchange reports `NOTIFICATIONOVERFLOW`, the session invalidates coverage at
+account scope and ends as Lost before publishing coverage for that exchange.
+A new session can re-register after the server dropped changes.
 
 ## Connection ownership and transmission evidence
 

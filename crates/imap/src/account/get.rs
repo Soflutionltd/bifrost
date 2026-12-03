@@ -118,48 +118,49 @@ async fn flush_get_groups(
     groups.sort_by(|a, b| a.0.cmp_account_order(&b.0));
     for (folder, ids) in groups {
         let walk = account.begin_walk(&folder);
-        let mut pending = ids;
-        match run_folder_get(account, &walk, &mut pending, projection, tx).await {
-            Ok(()) => {}
-            Err(GetError::ChannelDropped) => return Err(()),
-            Err(other) => {
-                // Per-folder failure does not collapse the stream:
-                // still-unresolved items in this folder surface as
-                // `Uncertain`, the next folder still runs. Only ids
-                // without a published outcome fall into that lane:
-                // stale-UIDVALIDITY ids were already emitted as
-                // `Failed` before the fallible FETCH, and re-emitting
-                // them here would put one id in two lanes. A
-                // shared-folder SELECT denial is pre-classified to
-                // `ScopeRevoked` so it quarantines that scope rather
-                // than masquerading as a generic hydration failure.
-                let (account_err, bytes_in) = match other {
-                    GetError::Account(err, bytes_in) => (err, bytes_in),
-                    GetError::Imap(err, bytes_in) => {
-                        let account_err = walk.error(
-                            err,
-                            super::error::ImapErrorContext::operation(
-                                bifrost_types::AccountOperation::Hydrate,
-                            )
-                            .with_folder_scope(&folder),
-                        );
-                        (account_err, bytes_in)
+        for (_, mut pending) in super::by_generation(ids, |id| id.held) {
+            match run_folder_get(account, &walk, &mut pending, projection, tx).await {
+                Ok(()) => {}
+                Err(GetError::ChannelDropped) => return Err(()),
+                Err(other) => {
+                    // Per-folder failure does not collapse the stream:
+                    // still-unresolved items in this folder surface as
+                    // `Uncertain`, the next folder still runs. Only ids
+                    // without a published outcome fall into that lane:
+                    // stale-UIDVALIDITY ids were already emitted as
+                    // `Failed` before the fallible FETCH, and re-emitting
+                    // them here would put one id in two lanes. A
+                    // shared-folder SELECT denial is pre-classified to
+                    // `ScopeRevoked` so it quarantines that scope rather
+                    // than masquerading as a generic hydration failure.
+                    let (account_err, bytes_in) = match other {
+                        GetError::Account(err, bytes_in) => (err, bytes_in),
+                        GetError::Imap(err, bytes_in) => {
+                            let account_err = walk.error(
+                                err,
+                                super::error::ImapErrorContext::operation(
+                                    bifrost_types::AccountOperation::Hydrate,
+                                )
+                                .with_folder_scope(&folder),
+                            );
+                            (account_err, bytes_in)
+                        }
+                        GetError::ChannelDropped => unreachable!("handled above"),
+                    };
+                    let uncertain: Vec<ItemOutcome<HydratedObject>> = pending
+                        .into_iter()
+                        .map(|id| {
+                            let item = id.id;
+                            ItemOutcome::Uncertain(BatchUncertain::new(item, account_err.clone()))
+                        })
+                        .collect();
+                    if tx
+                        .send(batch(uncertain, PageBoundary::Page, None, bytes_in))
+                        .await
+                        .is_err()
+                    {
+                        return Err(());
                     }
-                    GetError::ChannelDropped => unreachable!("handled above"),
-                };
-                let uncertain: Vec<ItemOutcome<HydratedObject>> = pending
-                    .into_iter()
-                    .map(|id| {
-                        let item = id.id;
-                        ItemOutcome::Uncertain(BatchUncertain::new(item, account_err.clone()))
-                    })
-                    .collect();
-                if tx
-                    .send(batch(uncertain, PageBoundary::Page, None, bytes_in))
-                    .await
-                    .is_err()
-                {
-                    return Err(());
                 }
             }
         }
@@ -231,13 +232,21 @@ async fn run_folder_get(
     tx: &tokio::sync::mpsc::Sender<SyncEvent<ItemOutcome<HydratedObject>>>,
 ) -> Result<(), GetError> {
     let folder = &walk.name;
-    // Ids minted by a retained selection are redeemed there; one folder's
-    // window holds ids of one generation in the common case, and any other
-    // id in it fails as stale below rather than reaching the wire.
-    let wanted = account.redeeming_generation(walk, pending.iter().map(|id| id.held));
-    let checkout = account
+    let wanted = pending.first().and_then(|id| id.held);
+    let checkout = match account
         .checkout_walk(walk, super::Intent::Redeem(wanted))
-        .await?;
+        .await
+    {
+        Err(error @ crate::Error::LocalRefusal(crate::error::LocalRefusal::StaleSelection(_))) => {
+            let error = super::error::folder_preflight_err(walk, AccountOperation::Hydrate)(error);
+            let outcomes = failed_hydration(std::mem::take(pending), error);
+            tx.send(batch(outcomes, PageBoundary::Page, None, 0))
+                .await
+                .map_err(|_| GetError::ChannelDropped)?;
+            return Ok(());
+        }
+        result => result?,
+    };
     let (mut conn, held, preselected) = match checkout {
         super::WalkCheckout::Held {
             conn,

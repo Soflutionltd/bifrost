@@ -198,6 +198,8 @@ pub(crate) enum TransportFailure {
 /// unsupported client operations because QRESYNC recovery reads the former.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum LocalRefusal {
+    #[error("target identity no longer names a usable selection")]
+    StaleSelection(crate::types::MailboxName),
     #[error("invalid input: {0}")]
     InvalidInput(LocalFailure),
     #[error("command not valid in the current connection state: {0}")]
@@ -395,9 +397,9 @@ impl Error {
             Self::OperationNotSent(_) => Some(TransmissionState::Unsent),
             Self::Transport { attempt, .. } | Self::Bye { attempt, .. } => *attempt,
             Self::Internal { mid_exchange, .. } => *mid_exchange,
-            Self::LocalRefusal(LocalRefusal::StateChangedBeforeSend(_)) => {
-                Some(TransmissionState::Unsent)
-            }
+            Self::LocalRefusal(
+                LocalRefusal::StateChangedBeforeSend(_) | LocalRefusal::StaleSelection(_),
+            ) => Some(TransmissionState::Unsent),
             Self::OAuthToken(_)
             | Self::LocalRefusal(_)
             | Self::Provider(_)

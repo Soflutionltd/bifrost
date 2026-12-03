@@ -25,6 +25,9 @@ struct Renumbering {
     extra_rows: Arc<std::sync::atomic::AtomicBool>,
     /// Refuse read-write SELECT (the account may read the folder only).
     read_only: Arc<std::sync::atomic::AtomicBool>,
+    sticky: Arc<std::sync::atomic::AtomicBool>,
+    missing: Arc<std::sync::atomic::AtomicBool>,
+    oversized_search: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Renumbering {
@@ -36,6 +39,9 @@ impl Renumbering {
             unattributed: Arc::default(),
             extra_rows: Arc::default(),
             read_only: Arc::default(),
+            sticky: Arc::default(),
+            missing: Arc::default(),
+            oversized_search: Arc::default(),
         }
     }
 
@@ -53,22 +59,55 @@ impl Renumbering {
                 {
                     format!("{tag} NO [NOPERM] read access only\r\n")
                 } else if line.contains(" SELECT ") || line.contains(" EXAMINE ") {
-                    let epoch = this.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let count = this.messages.lock().unwrap().len();
-                    format!(
-                        "{SELECT_PREAMBLE}* {count} EXISTS\r\n* OK [UIDVALIDITY {epoch}] epoch\r\n\
-                         * OK [UIDNEXT 9] next\r\n* NO [UIDNOTSTICKY] renumbered\r\n\
-                         {tag} OK selected\r\n"
-                    )
+                    if this.missing.load(std::sync::atomic::Ordering::SeqCst) {
+                        format!("{tag} NO [NONEXISTENT] mailbox gone\r\n")
+                    } else {
+                        let epoch = this.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let count = this.messages.lock().unwrap().len();
+                        let marker = if this.sticky.load(std::sync::atomic::Ordering::SeqCst) {
+                            ""
+                        } else {
+                            "* NO [UIDNOTSTICKY] renumbered\r\n"
+                        };
+                        let next = if this
+                            .oversized_search
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            ""
+                        } else {
+                            "* OK [UIDNEXT 9] next\r\n"
+                        };
+                        format!(
+                            "{SELECT_PREAMBLE}* {count} EXISTS\r\n* OK [UIDVALIDITY {epoch}] epoch\r\n\
+                             {next}{marker}{tag} OK selected\r\n"
+                        )
+                    }
                 } else if line.contains(" UID SEARCH ") {
-                    let uids: Vec<String> = this
-                        .messages
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .map(|(uid, _)| uid.to_string())
-                        .collect();
-                    format!("* SEARCH {}\r\n{tag} OK searched\r\n", uids.join(" "))
+                    let oversized = this
+                        .oversized_search
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if oversized && line.contains(" UID SEARCH ALL") {
+                        format!(
+                            "* ESEARCH (TAG \"{tag}\") UID ALL 1:1000001\r\n{tag} OK searched\r\n"
+                        )
+                    } else {
+                        let band = oversized.then(|| {
+                            let (_, tail) = line.split_once(" UID SEARCH UID ").unwrap();
+                            let (lo, hi) = tail.trim().split_once(':').unwrap();
+                            lo.parse::<u32>().unwrap()..=hi.parse::<u32>().unwrap()
+                        });
+                        let uids: Vec<String> = this
+                            .messages
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(uid, _)| band.as_ref().is_none_or(|band| band.contains(uid)))
+                            .map(|(uid, _)| uid.to_string())
+                            .collect();
+                        let ids = uids.join(" ");
+                        let space = if ids.is_empty() { "" } else { " " };
+                        format!("* SEARCH{space}{ids}\r\n{tag} OK searched\r\n")
+                    }
                 } else if line.contains(" UID FETCH ") {
                     let mut out = String::new();
                     let bare = this.unattributed.load(std::sync::atomic::Ordering::SeqCst);
@@ -311,7 +350,7 @@ async fn a_renumbering_folder_is_walked_polled_and_read_in_one_retained_selectio
 /// a restart, and an id it minted is refused as stale rather than read from
 /// whatever a new selection numbers the same.
 #[tokio::test]
-async fn an_expired_generation_restarts_its_folder_and_refuses_its_ids() {
+async fn imap_mechanical_expired_generation_restarts_even_if_mailbox_is_gone() {
     let server = Renumbering::new();
     let account = account(2, &["INBOX"], &server).await;
     let (ids, cursor) = inventory(&account, "INBOX").await;
@@ -336,22 +375,191 @@ async fn an_expired_generation_restarts_its_folder_and_refuses_its_ids() {
             crate::account::folder_scope(&inbox())
         ))
     );
-    let hydrated = crate::account::get::get_stream(
+    server
+        .missing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let selects = server.selections();
+    let outcomes = hydrate_flags(&account, vec![ids[0].clone()]).await;
+    let [bifrost_types::ItemOutcome::Failed(failure)] = outcomes.as_slice() else {
+        panic!("an expired id has a known failure: {outcomes:?}");
+    };
+    assert_eq!(failure.item, ids[0]);
+    assert_eq!(
+        failure.error.recovery(),
+        &bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(
+            crate::account::folder_scope(&inbox())
+        ))
+    );
+    assert_eq!(server.selections(), selects);
+    account.close().await.unwrap();
+}
+
+async fn hydrate_flags(
+    account: &ImapAccount,
+    ids: Vec<ObjectId>,
+) -> Vec<bifrost_types::ItemOutcome<bifrost_types::HydratedObject>> {
+    crate::account::get::get_stream(
         account.clone(),
-        Box::pin(futures::stream::iter([ids[0].clone()])),
+        Box::pin(futures::stream::iter(ids)),
         bifrost_types::Projection::FlagsOnly,
     )
-    .collect::<Vec<_>>()
-    .await;
+    .flat_map(|event| match event {
+        SyncEvent::Batch(batch) => futures::stream::iter(batch.items),
+        SyncEvent::Done(_) => futures::stream::iter(Vec::new()),
+        other => panic!("unexpected hydration event: {other:?}"),
+    })
+    .collect()
+    .await
+}
+
+fn wire_id(epoch: u32) -> ObjectId {
+    crate::account::envelope::encode_object_id(
+        &inbox(),
+        crate::types::UidValidity::new(epoch).unwrap(),
+        crate::types::Uid::new(1).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn imap_mechanical_stale_wire_id_skips_selection() {
+    let server = Renumbering::new();
+    let account = account(2, &["INBOX"], &server).await;
+    inventory(&account, "INBOX").await;
+    let selects = server.selections();
+    let outcomes = hydrate_flags(&account, vec![wire_id(10)]).await;
     assert!(
-        hydrated.iter().all(|event| !matches!(
-            event,
-            SyncEvent::Batch(batch)
-                if batch.items.iter().any(|item| matches!(item, bifrost_types::ItemOutcome::Succeeded(_)))
-        )),
-        "a stale id never hydrates: {hydrated:?}"
+        matches!(outcomes.as_slice(), [bifrost_types::ItemOutcome::Failed(failure)]
+            if matches!(failure.error.kind(), bifrost_types::AccountErrorKind::SyncState(
+                bifrost_types::SyncStateErrorKind::CursorInvalid))),
+        "{outcomes:?}"
     );
+    assert_eq!(server.selections(), selects);
     account.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn imap_mechanical_stale_wire_partition_skips_selection() {
+    use bifrost_types::{InventoryPartition, UidWindow};
+
+    let server = Renumbering::new();
+    let account = account(2, &["INBOX"], &server).await;
+    inventory(&account, "INBOX").await;
+    let selects = server.selections();
+    let scope = crate::account::folder_scope(&inbox());
+    let events = account
+        .inventory_partition_stream(
+            scope.clone(),
+            InventoryPartition::Uid(UidWindow::new(10, 1, 3).unwrap()),
+        )
+        .collect::<Vec<_>>()
+        .await;
+    let [InventoryEvent::Terminated(error)] = events.as_slice() else {
+        panic!("stale partition must fail: {events:?}");
+    };
+    assert_eq!(
+        error.recovery(),
+        &bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(scope))
+    );
+    assert_eq!(server.selections(), selects);
+    account.close().await.unwrap();
+}
+
+async fn mixed_ids(account: &ImapAccount, server: &Renumbering) -> Vec<ObjectId> {
+    let (ids, _) = inventory(account, "INBOX").await;
+    server
+        .sticky
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut conn = account.checkout_for_folder(&inbox()).await.unwrap();
+    let selected = account
+        .select_folder(&mut conn, &inbox(), crate::account::SelectPurpose::Read)
+        .await
+        .unwrap();
+    assert!(!selected.mailbox.uid_not_sticky);
+    let uidvalidity = selected.mailbox.uid_validity.unwrap().get();
+    drop(conn);
+    // Allow an ordinary SELECT to reuse the UIDVALIDITY the sticky
+    // mailbox just reported, as a sticky mailbox does across selections.
+    server
+        .epoch
+        .store(uidvalidity, std::sync::atomic::Ordering::SeqCst);
+    vec![ids[0].clone(), wire_id(uidvalidity)]
+}
+
+#[tokio::test]
+async fn imap_mechanical_live_held_and_wire_ids_both_hydrate() {
+    let server = Renumbering::new();
+    let account = account(2, &["INBOX"], &server).await;
+    let expected = mixed_ids(&account, &server).await;
+    let outcomes = hydrate_flags(&account, expected.clone()).await;
+    let actual: Vec<_> = outcomes
+        .into_iter()
+        .map(|outcome| match outcome {
+            bifrost_types::ItemOutcome::Succeeded(success) => success.item,
+            other => panic!("both generations can be read: {other:?}"),
+        })
+        .collect();
+    assert_eq!(actual, expected);
+    account.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn imap_mechanical_live_held_and_wire_ids_both_mutate() {
+    use bifrost_types::{FlagOp, FlagSet, ItemOutcome};
+
+    let server = Renumbering::new();
+    let account = account(2, &["INBOX"], &server).await;
+    let expected = mixed_ids(&account, &server).await;
+    let actual = account
+        .bulk_set_flags(
+            Box::pin(futures::stream::iter(expected.clone())),
+            FlagOp::Add(FlagSet::from(["\\Seen".into()])),
+        )
+        .flat_map(|event| match event {
+            SyncEvent::Batch(batch) => futures::stream::iter(batch.items),
+            SyncEvent::Done(_) => futures::stream::iter(Vec::new()),
+            other => panic!("unexpected mutation event: {other:?}"),
+        })
+        .map(|outcome| match outcome {
+            ItemOutcome::Succeeded(success) => success.item,
+            other => panic!("both generations can be updated: {other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(actual, expected);
+    account.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn imap_mechanical_oversized_esearch_recovers_inventory_and_held_poll() {
+    use std::sync::atomic::Ordering;
+
+    for (pool_cap, sticky) in [(2, false), (1, false), (1, true)] {
+        let server = Renumbering::new();
+        server.oversized_search.store(true, Ordering::SeqCst);
+        server.sticky.store(sticky, Ordering::SeqCst);
+        let account = account(pool_cap, &["INBOX"], &server).await;
+        // The compact result can exceed the expansion limit even when
+        // messages disappear before the subsequent band searches.
+        let (ids, cursor) = inventory(&account, "INBOX").await;
+        assert_eq!(ids.len(), 2);
+        assert!(server.saw(" UID SEARCH UID "));
+        if pool_cap == 2 {
+            server.messages.lock().unwrap().pop();
+            let events = changes(&account, cursor).await;
+            done_cursor(&events);
+            assert!(
+                events.iter().any(|event| matches!(event,
+                    SyncEvent::Batch(batch) if batch.items.iter().any(|change| matches!(change,
+                        Change::ScopeChange(bifrost_types::ScopeChange {
+                            kind: bifrost_types::ScopeChangeKind::Removed, ..
+                        })
+                    ))
+                )),
+                "{events:?}"
+            );
+        }
+        account.close().await.unwrap();
+    }
 }
 
 /// Capacity is first come: a second renumbering folder that finds no free

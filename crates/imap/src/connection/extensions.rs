@@ -50,6 +50,7 @@ impl ImapConnection {
     /// retrieved via the event receiver.
     ///
     /// On success, returns the requested mailboxes the server marked `\NoAccess`.
+    /// An overflow returns `Ok(None)`: the server cleared registration.
     ///
     /// # Errors
     ///
@@ -63,7 +64,7 @@ impl ImapConnection {
         params: NotifySetParams,
         targets: impl IntoIterator<Item = MailboxName>,
         timeout: Duration,
-    ) -> Result<Vec<MailboxName>, (Error, Vec<MailboxName>)> {
+    ) -> Result<Option<Vec<MailboxName>>, (Error, Vec<MailboxName>)> {
         let reports = std::sync::Arc::new(std::sync::Mutex::new(
             targets
                 .into_iter()
@@ -87,27 +88,19 @@ impl ImapConnection {
                 .into_iter()
                 .filter_map(|(name, denied)| denied.then_some(name))
                 .collect();
-        let overflow = match result {
-            Ok(overflow) => overflow,
+        match result {
+            Ok(true) => Ok(None),
+            Ok(false) => {
+                debug!("NOTIFY SET completed (RFC 5465)");
+                Ok(Some(denied))
+            }
             Err(
                 error @ Error::ServerStatus(
                     crate::error::ServerStatus::No { .. } | crate::error::ServerStatus::Bad { .. },
                 ),
-            ) => return Err((error, denied)),
-            Err(error) => return Err((error, Vec::new())),
-        };
-
-        if overflow {
-            // RFC 5465 Section 5.8: server cannot keep up. Notify flags
-            // already cleared by apply_side_effects in the driver.
-            warn!(
-                "NOTIFICATIONOVERFLOW during NOTIFY SET  -  registration \
-                 cleared (RFC 5465 Section 5.8)"
-            );
+            ) => Err((error, denied)),
+            Err(error) => Err((error, Vec::new())),
         }
-
-        debug!("NOTIFY SET completed (RFC 5465)");
-        Ok(denied)
     }
 
     /// NOTIFY NONE  -  cancel all event subscriptions (RFC 5465 Section 3).

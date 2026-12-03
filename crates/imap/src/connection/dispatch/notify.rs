@@ -76,14 +76,12 @@ impl Consumer for NotifySetConsumer {
         tagged: TaggedResponse,
         _ctx: &ConsumerContext,
     ) -> Finalized<bool> {
+        // Overflow clears coverage regardless of the tagged status.
+        if self.saw_overflow || matches!(tagged.code, Some(ResponseCode::NotificationOverflow(_))) {
+            return Finalized::success(true, Vec::new());
+        }
         match tagged.status {
-            StatusKind::Ok => {
-                // RFC 5465 Section5.8: NOTIFICATIONOVERFLOW can also appear in
-                // the tagged response code.
-                let overflow = self.saw_overflow
-                    || matches!(tagged.code, Some(ResponseCode::NotificationOverflow(_)));
-                Finalized::success(overflow, Vec::new())
-            }
+            StatusKind::Ok => Finalized::success(false, Vec::new()),
             StatusKind::No => {
                 Finalized::failure(Error::no_with_code(tagged.text, tagged.code), Vec::new())
             }
