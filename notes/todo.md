@@ -258,13 +258,41 @@ face.
 
 ### Engine behaviour
 
-- **Reattach loses or over-asks push intent.** Keep the consumer's requested
-  push scopes separately from the scopes the provider accepted, through
-  absence, refusal and quarantine, with `unsubscribe_push` clearing them
-  (needs `subscribe_push` / `unsubscribe_push` in
-  `crates/sync/src/engine/mod.rs`). Raw discovery also re-asks push for
-  quarantined scopes, and a top-level scope-local `push_subscribe` error
-  aborts the whole reattach and spends the restart budget.
+- **A cursorless scope can hold a bounded push slot a healthy sibling
+  wanted, and nothing re-admits push between reopens.** Reattach asks push for
+  every discovered intent scope, including one its establishment skipped
+  (`crates/sync/src/engine/reattach/transaction.rs`, the RECREATE / RETRY
+  asks), because withdrawing it would lose push for good on establishment
+  paths that never call `push_restore_scope`. Under IMAP's IDLE budget that
+  scope can take the slot a later healthy scope needed, which then polls.
+  Separately, a refused or vanished intent scope is asked again only by a
+  reopen: a scope that returns, or a provider that stops refusing, during a
+  steady attachment gets no new admission. Both need an engine-side
+  admission trigger (a fresh definitive refusal as an eligibility rule, and a
+  route back into admission when access returns), distinct from the deferral
+  evidence of a reader, purge or capacity wait.
+- **Graph promotes an all-refused push ask to `Err` for transport faults
+  too.** `crates/graph/src/account/push/dispatch.rs` turns an ask whose every
+  scope failed into `Err`, and `push/common.rs` does the same for EWS
+  translation and protocol failures, so the engine cannot tell a standing
+  per-scope refusal (which should be a handle-less `Ok`) from an operational
+  fault. Sync's reopen now absorbs an `Err` from its best-effort ask for
+  never-covered scopes, but its RECREATE ask still aborts on it, and a public
+  `subscribe_push` that Graph refuses entirely records no intent.
+- **An orphan push handle retried against a later instance can delete that
+  instance's live subscription.** IMAP mints `imap-idle-{n}` from a counter
+  that starts at 1 on every account instance
+  (`crates/imap/src/account/push.rs`), and the reattach teardown and the
+  orphan timer (`crates/sync/src/engine/orphan_teardown.rs`) send a carried
+  orphan's handle to whatever instance is current. The replacement may have
+  minted the same string, so the "retry is a no-op on a newer connection"
+  premise in the reattach teardown comment is false for IMAP: the delete
+  removes the replacement's watch while its registry row still claims it.
+  Cleanup needs the issuing instance, or handles unique across instances.
+- **`push_subscribe`'s doc calls the engine registry teardown bookkeeping
+  recording only succeeded scopes.** `crates/types/src/account.rs` still says
+  so; the registry also holds every requested scope as push intent, which
+  reattach reads. The polling-safety claim beside it still holds.
 - **A queued `DisableScope` can quarantine a cursor restored since.**
   `crates/sync/src/push/supervisor.rs` queues a push `UnitFailed`'s directive
   as `ReopenRequest::Recovery` stamped only with the incarnation; a poll
@@ -287,20 +315,17 @@ face.
   walk fails and releases the owner, a repair installs the scope, the old
   failure then dispatches). Neighbour of the section 5 entry on
   consumer-injected terminations lacking incarnation attribution.
-- **Reopen-channel producers block on a parked supervisor while paused.** The
-  reopen channel is bounded (16, `crates/sync/src/engine/attach.rs`) and the
-  supervisor stages at most another channel's worth while a dispatch runs
-  (`receive_during_dispatch`, `crates/sync/src/engine/supervisor.rs`). A
-  dispatch parked in `wait_until_running` under a pause stops draining, so a
-  producer's `reopen_tx.send` waits for a resume or shutdown once both fill.
-  For a mutation campaign that means `forward_campaign_directives`
-  (`crates/sync/src/engine/bulk.rs`) can still keep a campaign from returning
-  its partial report under a paused, saturated supervisor, although the
-  campaign itself no longer parks on the boundary once blocked. Needs an
-  engine-owned handoff (accepted into pending work with its incarnation stamp
-  and order, with an explicit saturation disposition) rather than a cancelled
-  send, which would silently lose a directive. Untested: no test saturates the
-  channel under a pause.
+- **Worker producers still wait on a parked, saturated reopen channel.** The
+  campaign hand-off no longer does (`DirectiveForwarder`,
+  `crates/sync/src/engine/bulk.rs`). The deferred-attach worker's two
+  `EstablishIfAbsent` sends (`crates/sync/src/engine/attach.rs`) and the
+  lifecycle reader's `ScopeCreated` / `ScopeDeleted` sends
+  (`crates/sync/src/multiplexer/lifecycle.rs`) still wait for a resume or
+  shutdown once a listener parked in `wait_until_running` under a pause and its
+  staging queue fill. No caller waits on them, so no known user-visible stall;
+  a producer-wide fix would define acceptance, ordering and saturation at the
+  shared ingress, and no slot-wide bound, immediate acceptance and lossless
+  delivery through an indefinite pause can all hold at once.
 
 ### New capability
 
@@ -387,19 +412,42 @@ face.
   `establish_if_absent`'s first check, `condemn_absent` and the capacity
   branch of `defer_scope_establishment`
   (`crates/sync/src/engine/recovery/scoped.rs`), and the `RestartScope` arm
-  in `crates/sync/src/engine/recovery/dispatch.rs`. The installed cursor may
-  descend from the very row the directive rejected, and nothing proves a
-  later poll reproduces the failure. Closing it needs the obligation to carry
-  restart intent separately from ensure-present intent, so a declined or
-  parked restart can restart a scope that became registered at the same
-  epoch. (Restarts declined after the decision are fenced: their record is
-  written under the owner.)
-- **The strategy-downgrade tail ignores a declined scope restart.** After
-  its account restart, the scoped tail in
-  `crates/sync/src/engine/recovery/dispatch.rs` calls `restart_scope` and
-  discards `false`. A pause landing there, with the replacement leaving the
-  scope cursorless, leaves no failing cursor to re-raise the directive and
-  parks nothing, unlike the `RestartScope` arm.
+  (`restart_or_park`) in `crates/sync/src/engine/recovery/dispatch.rs`. The
+  installed cursor may descend from the very row the directive rejected, and
+  nothing proves a later poll reproduces the failure. (Restarts declined
+  after the decision are fenced: their record is written under the owner.)
+  The purge record (`owes_purge` at the scope's epoch) cannot double as the
+  restart intent: a moved-fence `EstablishIfAbsent { Restart }` and a
+  `ScopeCreated` reach the same skip with no authority to reset a registered
+  cursor; a capacity park binds its wake to the generation, and a reattach
+  carries the registered cursor into the replacement before consulting
+  `owes_purge` (`crates/sync/src/engine/reattach/transaction.rs`), so the wake
+  is declined and the obligation strands; and a RestartScope's attribution
+  proves the walk's lifecycle, not the installed cursor's ancestry. Closing it
+  needs (1) restart intent carried from the producer through parking, merging
+  and dispatch, with provenance enough to tell the install it must repair from
+  a later repair that superseded it, and (2) reattach recognising a carried
+  cursor with an outstanding condemnation and keeping that obligation
+  actionable after the swap. Also: `restart_scope_admitted`
+  (`crates/sync/src/engine/recovery/scoped.rs`) reads a fresh epoch before
+  awaiting the establishment owner and deletes the registry entry after it,
+  so a provider retirement landing in between is restarted over; it should
+  carry the obligation's epoch into the delete.
+- **The strategy-downgrade tail has no replacement identity for an
+  unstamped request.** Its post-restart generation check
+  (`crates/sync/src/engine/recovery/dispatch.rs`) only fences a stamped
+  request; `restart_account` returns a `bool`, not the generation it
+  installed. The consumer push sink forwards any accepted directive as
+  `Stamp::Unattributed`, including a cursor-scoped `DowngradeStrategy`, and a
+  deferred walk's inline `ctx.recover` can restart the account independently,
+  so the tail can restart a healthy cursor on an incarnation a later restart
+  installed. Reported by the spar on the tail's decline fix.
+- **A declined `DowngradeCapabilityForScope` of a cursorless scope parks
+  nothing.** Its arm in `crates/sync/src/engine/recovery/dispatch.rs` returns
+  `RecoveryFollowUp::None` when `begin_scope_repair` declines under a pause,
+  relying on the poll to re-raise the directive; a cursorless scope has no
+  poll. Parking a `Restart` would repair it but skip the downgrade warning,
+  which is announced only when the repair starts.
 
 Narrow edge cases, audits with no known defect, and design work.
 
