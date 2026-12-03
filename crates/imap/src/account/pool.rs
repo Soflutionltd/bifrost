@@ -8,7 +8,7 @@ use crate::connection::{DriverTask, ImapConnection};
 use crate::error::Error;
 use crate::types::MailboxName;
 
-use super::factory::ImapAccountConfig;
+use super::factory::{ImapAccountConfig, PoolIncarnations};
 
 /// Everything a [`Connector`] needs for one dial.
 pub(crate) struct ConnectRequest {
@@ -166,6 +166,7 @@ struct PoolInner {
     /// cap is enforced by this semaphore alone; parked adoption only avoids
     /// dials.
     sessions: Arc<Semaphore>,
+    incarnations: Arc<PoolIncarnations>,
     /// Shared by push and retained selections, including overlapping opens.
     /// One physical session's worth of capacity remains for ordinary work.
     long_lived: SessionHeadroom,
@@ -213,11 +214,12 @@ impl Pool {
         bandwidth_budget: bifrost_net::BandwidthBudget,
     ) -> Self {
         let sessions = Arc::new(Semaphore::new(config.session_cap()));
+        let incarnations = Arc::new(PoolIncarnations::default());
+        incarnations.long_lived_slots(&sessions);
         let permit = Arc::clone(&sessions)
             .try_acquire_owned()
             .expect("fresh session budget");
         primed.driver_task().retain_until_exit(Box::new(permit));
-        let long_lived = SessionHeadroom::new(config.session_cap());
         Self::new_shared(
             config,
             primed,
@@ -225,7 +227,7 @@ impl Pool {
             meter,
             bandwidth_budget,
             sessions,
-            long_lived,
+            incarnations,
         )
     }
 
@@ -236,14 +238,16 @@ impl Pool {
         meter: Option<bifrost_net::MeterSinkHandle>,
         bandwidth_budget: bifrost_net::BandwidthBudget,
         sessions: Arc<Semaphore>,
-        long_lived: SessionHeadroom,
+        incarnations: Arc<PoolIncarnations>,
     ) -> Self {
+        let long_lived = incarnations.long_lived_slots(&sessions);
         let primed = Arc::new(primed);
         let primed_weak = Arc::downgrade(&primed);
         let primed_driver = primed.driver_task();
         Self {
             inner: Arc::new(PoolInner {
                 sessions,
+                incarnations,
                 long_lived,
                 idle: Mutex::new(IdleState {
                     parked: vec![PoolMember {
@@ -596,29 +600,78 @@ impl PoolInner {
                 }
                 self.waiter(&mut idle)
             };
-            tokio::select! {
-                biased;
-                () = self.cancel_dials.cancelled() => return Err(Error::closed()),
-                member = &mut guard.rx => match member {
-                    Ok(m) if m.conn.is_alive() => return Ok(m),
-                    Ok(_) => continue,
-                    Err(_) => return Err(Error::closed()),
-                },
-                permit = &mut acquire => {
-                    let permit = permit.map_err(|_| Error::closed())?;
-                    if self.is_closed() { return Err(Error::closed()); }
-                    // A dead member's permit follows its own driver; the
-                    // grant this acquisition already holds dials instead.
-                    if let Some(member) = guard.take_handoff()
-                        && member.conn.is_alive()
-                    {
-                        drop(permit);
-                        return Ok(member);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = self.cancel_dials.cancelled() => return Err(Error::closed()),
+                    member = &mut guard.rx => match member {
+                        Ok(m) if m.conn.is_alive() => return Ok(m),
+                        Ok(_) => break,
+                        Err(_) => return Err(Error::closed()),
+                    },
+                    permit = &mut acquire => {
+                        let permit = permit.map_err(|_| Error::closed())?;
+                        if self.is_closed() { return Err(Error::closed()); }
+                        // A dead member's permit follows its own driver; the
+                        // grant this acquisition already holds dials instead.
+                        if let Some(member) = guard.take_handoff()
+                            && member.conn.is_alive()
+                        {
+                            drop(permit);
+                            return Ok(member);
+                        }
+                        return Ok(PoolMember { conn: self.dial(permit, Vec::new()).await?, selected: None });
                     }
-                    return Ok(PoolMember { conn: self.dial(permit, Vec::new()).await?, selected: None });
+                    member = self.claim_sibling_parked() => {
+                        tokio::select! {
+                            biased;
+                            () = self.cancel_dials.cancelled() => return Err(Error::closed()),
+                            () = member.retire_for_admission() => {},
+                        }
+                    }
                 }
             }
         }
+    }
+
+    // A user continuing work in the older account expects it to make progress
+    // when the newer one holds idle capacity. Retiring the sibling member lets
+    // the requesting instance dial with its own credentials and negotiate its
+    // own connection state.
+    // Only compete for parked members, after the local handoff and the queued
+    // semaphore acquisition. A sibling's queued work gets its returns first.
+    async fn claim_sibling_parked(&self) -> PooledConn {
+        loop {
+            let parked = self.incarnations.parked_available.notified();
+            tokio::pin!(parked);
+            parked.as_mut().enable();
+            if let Some(member) = self
+                .incarnations
+                .pools
+                .lock()
+                .expect("pool registry lock poisoned")
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .filter(|pool| !std::ptr::eq(self, Arc::as_ptr(&pool.inner)))
+                .find_map(|pool| pool.inner.take_parked_for_reclaim())
+            {
+                return member;
+            }
+            parked.await;
+        }
+    }
+
+    fn take_parked_for_reclaim(self: &Arc<Self>) -> Option<PooledConn> {
+        let mut idle = self.idle.lock().expect("pool lock poisoned");
+        if self.is_closed() {
+            return None;
+        }
+        idle.parked.retain(|member| member.conn.is_alive());
+        idle.parked.pop().map(|member| PooledConn {
+            member: Some(member),
+            pool: Arc::clone(self),
+            lease: None,
+        })
     }
 
     fn waiter(self: &Arc<Self>, idle: &mut IdleState) -> WaiterGuard {
@@ -647,6 +700,7 @@ impl PoolInner {
             }
         }
         idle.parked.push(member);
+        self.incarnations.parked_available.notify_waiters();
     }
 
     /// Bring every PARKED member recorded as selected on `target` off it
@@ -1093,7 +1147,7 @@ impl PooledConn {
         Ok(())
     }
 
-    /// The factory has already queued its shared-budget permit acquisition.
+    /// The caller has already queued its shared-budget permit acquisition.
     pub(crate) async fn retire_for_admission(mut self) {
         if let Some(member) = self.member.take() {
             self.pool.retire(member).await;
