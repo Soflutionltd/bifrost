@@ -141,30 +141,6 @@ here, and the reader would have to project the same property for a round
 trip. If they hold, the refusal could become a write. Needs a live probe
 before build.
 
-## BUG-250 - An immediate JMAP `draft_send` submits without an `identityId`
-
-**Reported by:** the JMAP draft replacement work (lateral; found in spar).
-
-`draft_send` (`crates/jmap/src/sync/pim/submission.rs`) sets the
-`EmailSubmission` `identityId` only on the scheduled path, which resolves it
-from the draft's From. An immediate `draft_send` creates the submission
-without one, although RFC 8621 section 7 makes `identityId` a required
-property, so a conforming server can refuse every immediate send of a saved
-draft. The scheduled path's From-to-identity resolution
-(`draft_sending_identity`) is the likely fix for both.
-
-## BUG-251 - Gmail `draft_update` and Graph draft saves ignore `DraftPatch::identity`
-
-**Reported by:** the JMAP draft replacement work (lateral).
-
-JMAP draft create and update, and Gmail draft create, save an identity-only
-patch's address as From. Gmail `draft_update`
-(`crates/google/src/account/pim/compose.rs`) records the identity but renders
-the stored From, so an identity-only edit keeps the old sender. Graph's
-`message_from_draft_patch` (`crates/graph/src/account/pim/drafts.rs`) never
-reads the field on create or update, and reports success for an identity-only
-edit. The `DraftPatch::identity` doc states the gap.
-
 ## BUG-252 - JMAP draft replacement residuals
 
 **Reported by:** the JMAP draft replacement work (spar).
@@ -187,36 +163,48 @@ ruling rather than a fix in place:
   the replacement create becomes an uncertain Blocking create, and of the
   destroy becomes `OriginalDraft::Unconfirmed` instead of `Retained`.
 
-## BUG-256 - A raw SMTP address header can emit a different recipient list than it parses as
+## BUG-286 - A root MIME part can carry address fields the message envelope never sees
 
-**Reported by:** the address-grammar unification (lateral; found in spar).
+**Reported by:** the raw-address-header fix (lateral; found in spar).
 
-`HeaderValue::new` (`Grammar::Raw`) keeps a caller's address value and falls
-back to RFC 2047-encoding each space-delimited word that holds non-ASCII
-(`crates/mime/src/writer.rs`, raw word encoding). That word can swallow
-address structure. `To: Jäne<alice@example.com>, <bob@example.com>` parses
-(typed getter, `address_identities`, the `edit_headers` freeze) as Alice and
-Bob, but the first word, comma included, is emitted as one encoded word, so
-the wire field and the header-derived `Envelope::try_from` (which reads the
-emitted fields) hold only Bob. `Équipe:alice@example.com;` is the same shape.
-A related gap is that typed getters and the edit guard read `raw_value` while
-recipients read the emitted field. `dangerous_new_pre_encoded` makes the two
-differ deliberately, and the guard cannot see it. Fix shape needs a ruling:
-refuse a raw value on an address header name unless it is wire-legal as
-written, or route it through the structured address writer, and let the
-build validator and edit guard read the emitted spelling.
+`MessageBuilder::build` derives the envelope and removes Bcc from the
+message-level `Headers` only, but formatting writes the root `SinglePart` or
+`MultiPart` headers into the same top-level block
+(`crates/smtp/src/message/mod.rs`, root formatting;
+`crates/smtp/src/message/mimebody.rs`, part header builder). A root part
+carrying `To: bob@example.com` beside a message-level `To: alice@example.com`
+puts two To fields on the wire while the envelope holds only Alice, and a
+root-part Bcc escapes Bcc removal and goes to every recipient. Needs an owner
+for top-level address fields when a part becomes the message body. Not
+reproduced by a run.
 
-## BUG-257 - Header unfolding collapses continuation whitespace
+## BUG-287 - smtp address readers cannot read a group, so a raw group is invisible to the typed side
 
-**Reported by:** the address-grammar unification (lateral; found in spar).
+**Reported by:** the raw-address-header fix (lateral; found in spar).
 
-`parse_header_block` (`crates/mime/src/header.rs`) replaces each CRLF plus
-its continuation whitespace with a single space and trims the line. RFC 5322
-section 2.2.3 unfolds by removing the CRLF only. A folded quoted local part
-such as `"a  b"@example.com` broken before its two spaces therefore reads
-back as `"a b"@example.com`, a different addr-spec, on IMAP submission and
-on smtp's header-derived envelope. Any header holding significant runs of
-whitespace across a fold is affected the same way.
+Typed getters and `address_identities` (originator rule and edit freeze) read
+`raw_value` through strict `Mailboxes`, which rejects groups and comments,
+while the header-derived envelope reads the checked grammar, which accepts
+them. A raw `To: Team: alice@example.com;` therefore sends to Alice, reads as
+absent through `headers.get::<To>()`, and makes any later `edit_headers` call
+(an unrelated Subject edit included) fail because the freeze cannot parse the
+unchanged field. The builder's append now fails the build instead of silently
+replacing such a field; the reading side is still split. The fix shape is one
+checked address representation that keeps groups, used by getters, append,
+the originator rule, the freeze and the envelope. Related: the checked
+grammar accepts an unterminated group (a missing `;` only sets the strict
+error), so `Team: alice@example.com` passes as a recipient list.
+
+## BUG-288 - parse_header_block attaches continuations across skipped lines and decodes lossily
+
+**Reported by:** the raw-address-header fix (lateral; scout inventory).
+
+`parse_header_block` (`crates/mime/src/header.rs`) skips a colon-less line but
+still appends a following continuation line to the entry before it, and drops
+a leading continuation line with no previous entry silently. It also decodes
+with `String::from_utf8_lossy`, so an 8-bit octet in a draft header becomes
+U+FFFD in the envelope IMAP derives while the transmitted bytes keep the
+original octet. Both are view-versus-wire gaps on the inbound header reader.
 
 ## BUG-233 - Permission-masked EWS reads can establish a false destroy outcome
 
@@ -243,3 +231,74 @@ contract needs evidence that a pending submission was rescheduled. The
 current handle comes from the pre-submit draft id, and the PATCH carries
 no queued-state guard. Verify the provider mechanism for rescheduling
 before treating a successful property write as a queue update.
+
+## BUG-274 - Graph raw send cannot resume an import whose id was lost
+
+`send_raw_message` posts the caller's MIME octets as base64 to
+`/messages`. Graph's MIME create format does not accept the JSON extended
+property used to recover a structured send's draft. An acknowledged import
+without an id or a lost import answer still leaves an unnamed draft, and
+repeating the raw send can create another. Rewriting Message-ID would change
+caller content and can break signed mail. An existing Message-ID is optional
+and can identify several imports of the same MIME. Needs a way to recover a
+specific import while preserving the caller's bytes.
+
+## BUG-275 - Graph structured send ignores a selected sending identity
+
+`message_from_send_request` in `crates/graph/src/account/pim/drafts.rs`
+does not project `SendRequest::identity` when `from` is omitted, despite the
+request contract. Before the saved-draft fix it copied the identity into a
+projection that ignored it. Align structured sends with the identity contract
+and check precedence against the shared-mailbox `SendAs` modes.
+
+## BUG-283 - IMAP fresh reservations cannot reclaim sibling idle capacity
+
+**Reported by:** the overlapping IMAP ordinary checkout fix (lateral).
+
+`PoolInner::reserve_fresh` in `crates/imap/src/account/pool.rs` waits on the
+shared session semaphore and the local pool's idle queue. It backs push and
+selected-member replacement. At cap two, three overlapping opens can leave
+the oldest pool empty and both newer pools holding one parked member each:
+the third open reclaims the oldest primed member. The oldest pool can then
+reserve its shared push slot but cannot start a fresh session while both
+sibling sessions stay parked. The ordinary checkout fix reclaims sibling
+capacity only for ordinary checkout.
+
+## BUG-289 - A receipt saved before a process restart can name a live publication of the new process
+
+**Reported by:** the provider-deletion purge and ack-validation fix (lateral,
+from a spar review; verified in source, not reproduced by a test).
+
+`PendingCoverage`'s instance segment comes from `NEXT_LEDGER_ID` in
+`crates/sync/src/cursor/coverage.rs`, a process-static counter that starts at
+zero, and `AckToken` equality and hashing use only the publication number and
+the account. A consumer persists receipts across a process restart, so a
+receipt minted by the previous process's first ledger carries the same
+segment the new process's first ledger uses: `minted_here` answers true for
+it, and its number can equal a live publication's. Consequences wherever the
+token is looked up by identity: `claim_in` can `Apply` the live publication's
+claim to the old receipt's checkpoint (same stream), the foreign-backfill
+withholding in `persist_ack_request` is skipped, and a store-failure
+retirement (`retire_publication`) can free the live publication's capacity.
+The ack path now binds a receipt to its exact checkpoint before retiring on a
+store failure, which narrows but does not close the last case: an identical
+checkpoint reissued by the new process still collides. Fix: an issuer
+identity that is distinct across restarts (random per `PendingCoverage`, or a
+durable counter) in the receipt and in token equality and lookup.
+
+## BUG-290 - An acknowledgement refused because the ledger never loaded leaves its publication pending
+
+**Reported by:** the provider-deletion purge scout and a cold review (lateral;
+read from source, consequence not reproduced by a test).
+
+`WriterRequest::reject_unloaded` in `crates/sync/src/engine/writer/protocol.rs`
+answers an `Ack` with `Error::AckStore` and retires nothing, while `Writer::ack`
+retires the publication on every store failure after a valid
+acknowledgement, and `reference/sync.md` documents `retire_publication` as
+fired when "the ack was processed but produced nothing durable", because a
+pending entry gates every later `pause` / `checkpoint_now`. An acknowledgement
+dequeued while the writer cannot load its ledger therefore keeps its boundary
+registration and backfill capacity charged although the consumer was told the
+write failed. Any fix must run the request-only validation first
+(`validate_ack_request` in `acknowledge.rs`), so a receipt naming a sibling
+still retires nothing.

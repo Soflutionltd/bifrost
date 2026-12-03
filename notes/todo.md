@@ -67,7 +67,15 @@ happen, plus one surface gap that matters if the consumer relies on it.
   apply the fresh attachment's persisted watermark to a foreign receipt, so
   the writer's fallback can persist p1 over p2. Across a scope lineage begin
   the replay is now refused (`AckRejection::RetiredLineage`); within one
-  lineage it is still open, and a same-identity restart keeps its lineage. Verify
+  lineage it is still open, and a same-identity restart keeps its lineage.
+  Provider deletion is a second instance: deletion does not move the lineage,
+  so a change receipt the deleted folder's consumer retained, replayed into a
+  later attachment, writes the deleted folder's position back over (or ahead
+  of) the recreated folder's cursor; the per-lane deletion purge mark keeps a
+  surviving row from being read but settles before such a replay's write
+  rather than refusing it. A fix needs a durable scope incarnation that
+  deletion advances, including for providers without identity generations,
+  carried by the receipt. Verify
   with a hermetic writer test before fixing; if real, the durable write needs a
   position bound within the lineage (or the receipt an attachment-epoch bound
   the store compares).
@@ -194,22 +202,11 @@ face.
   an owner qualification the registry can route (the Submission account is not
   a `shared` slot today, so foreign encoding alone would route it `Departed`).
   Found by the cold review of the typed receipt id; pre-existing.
-- **JMAP `draft_send` submits any Email its handle names.** JMAP accepts a
-  submission of any Email (RFC 8621 s7.1) and a successful `draft_send` keeps
-  the Email id while moving it to Sent, so a stale handle re-sends a message
-  already sent; IMAP refuses non-Drafts handles (`reference/imap.md`). A
-  sparred fix: read the handle's `keywords` first and refuse
-  `Request(Malformed)` without `$draft` (case-insensitive, failing closed on a
-  server that drops it), `NotFound` when absent, with the read's errors
-  stamped `idempotency_override(true)` since nothing was written. It cannot
-  stop two concurrent sends of one draft (JMAP cannot condition the submission
-  on the read), nor a later send after a filing that left `$draft` set.
-  Found by the cold review of the typed receipt id.
 - **JMAP `draft_send` cannot honour a declined Sent copy.** The per-call
   `save_to_sent = Some(false)` is a documented provider limit on JMAP
   `draft_send` (the draft is filed anyway; `reference/jmap.md`), because the
   decline means destroying the caller's own Email. Doing it safely needs: the
-  `$draft` preflight above; destroy only when Drafts is the Email's only
+  existing `$draft` preflight; destroy only when Drafts is the Email's only
   membership, else a path patch removing Drafts and `$draft`; a Drafts role
   that resolves (refuse otherwise); the cleanup as a separate `Email/set`
   after a confirmed submission, guarded by `ifInState` from the preflight and
@@ -232,11 +229,6 @@ face.
   post-send GET could establish addressability at one instant and would
   still leave queue membership unconfirmed. Found by the cold review of the
   typed receipt id.
-- **JMAP Sent move receipt contradicts its filing status.** A JMAP Sent move answered `notFound` yields
-  `SubmissionRef::Correlation` (the Email is gone) while `implicit_sent_copy`
-  still says `NotFiled { MoveRefused }` with a "may remain in Drafts" warning
-  (`crates/jmap/src/sync/pim/submission.rs`), so the receipt contradicts
-  itself. Found by the cold review of the typed receipt id.
 - **Send-path preflight reads carry non-idempotent recovery.** `role_mailboxes`
   (`crates/jmap/src/sync/pim/containers.rs`) runs its `Mailbox/get` stamped
   with the send's own operation (`Send`, `DraftSend`), so an unanswered or
@@ -299,15 +291,6 @@ face.
   settings until a later request fails. The user needs both. Remediation is
   derived from the recovery class (`crates/types/src/error/recovery.rs`), so
   carrying both is a bifrost-types model change.
-- **Clearing the proxy latch does not reset a reused OAuthRefresher.**
-  `Net::clear_proxy_rejections` lifts net's latch, but an `OAuthRefresher`
-  that saw the proxy refusal still answers from its `Backoff` (or its deferred
-  `Fresh`) for up to the terminal sixty-second interval. A reattach on the
-  user's retry inside that window fails on the cached refusal, the old
-  generation stays parked, and nothing reattaches when the backoff expires: the
-  user must act again. A refresher reset door (drop a proxy-refusal backoff and
-  deferral), called on the same user act, would close it. Documented as a limit
-  in reference/net.md.
 - **Registration push lanes never park on any terminal class.**
   `crates/sync/src/push/supervisor.rs`, `drive_lane`: the park branch requires
   a Connection lane, so a Registration lane (Graph subscriptions, Google watch)
@@ -315,10 +298,6 @@ face.
   class. The proxy case is now held by net's latch; whether other terminal
   classes (AuthLost, permission refusals) should park a Registration lane is an
   open product question.
-- **`OAuthRefresher::state` carries a stale "Phase 2, not yet wired" doc and
-  `allow(dead_code)`.** `crates/net/src/auth.rs`: the accessor's doc describes a
-  future wiring that the refresher's own `token_inner` long since made moot.
-  Delete it or give it a caller.
 - **Moves, copies and renames still derive DedupeByClientId on a
   PartialResponse.** The destroy family dropped it
   (`AccountOperation::reconcile_dedupes_by_client_id`); `BulkMove`,
@@ -340,17 +319,6 @@ face.
   method, so no usable answer) is not in the raisable list and falls to
   `Application::from_leaf`, reading as `NotApplied` although the write may
   have landed. Both predate the cancel leg's record; found in its spar.
-
-- **A Graph send whose draft create lost its id still has no resume handle.**
-  A refused Graph send now names its draft by a handle `draft_send` takes
-  back, so retries leave one draft (reference/graph.md, "Partial commitment
-  of direct writes"). A create answered without a usable id, or whose answer
-  was lost, leaves a draft nothing names, and a consumer that answers that
-  state with another `send_message` adds one draft per attempt. Closing it
-  needs a recoverable per-send marker on the created message (for example a
-  single-value extended property carrying a client token) that a retry can
-  look up before creating again; `send_raw_message`'s MIME import path would
-  need its own check.
 
 ### Engine behaviour
 
@@ -445,16 +413,6 @@ face.
   without delaying Ready cursor establishment or waiting under the reopen lock.
 
 Narrow edge cases, audits with no known defect, and design work.
-
-- **An overlapping IMAP account can park the only ordinary session in
-  its own pool.** In `crates/imap/src/account/pool.rs`, ordinary checkout
-  waits on the shared physical semaphore and its local pool's return queue.
-  A retained folder can use one session at cap two, then an overlapping
-  open can park the other in its new pool. An ordinary checkout on the
-  first pool cannot reach that session while the new instance stays open.
-  Factory open already reclaims parked members across these pools. Decide
-  whether ordinary checkout should borrow or reclaim one, including what
-  each incarnation can assume about its session's negotiation state.
 
 - **A fusion page checkpoint naming another scope is published before any
   scope check.** `crates/sync/src/multiplexer/fusion.rs` (the page arm checks
@@ -567,11 +525,6 @@ Narrow edge cases, audits with no known defect, and design work.
   one; split the parent proving `[5,10)` with an object child observed in
   `[0,5)`; record an unrelated proof.
 
-- **`reference/google.md` names a symbol that does not exist.** Its
-  `draft_update` paragraph says the address fields are reparsed with
-  `Address::parse_list_checked`; the code calls
-  `bifrost_mime::parse_address_list_checked`. Doc-only fix.
-
 - **Graph `close` cannot certify late EWS releases.** A `PushTasks::join`
   covers the tasks tracked when it starts and gives up waiting after five
   seconds while the tasks keep running; a Subscribe answered after close
@@ -667,26 +620,31 @@ Narrow edge cases, audits with no known defect, and design work.
   request. That path resets the scope even though the account clear removed
   its old row. It also handles fences raised by a real scoped restart, so
   skipping the reset requires evidence of what superseded the queued item.
-- **A provider deletion's change cursor is not owed through any mark.** The
-  backfill lane of `reset_scope_for_deletion` is now owed durably
-  (`DebtLedger::backfill_purges_owed`, settled before any backfill read or
-  write), but the change cursor is not: a refused `delete_change_cursor`, or a
-  deletion rejected because the writer could not load its ledger (the purge is
-  latched, the change-cursor delete never attempted), leaves the predecessor's
-  cursor, and a folder recreated under the same id can resume from it through
-  establishment or a reattach. Owing it needs the gate on every change-lane
-  writer request (reads, `PersistEstablished`, `ReattachInsert`, change acks)
-  and an answer for change receipts replayed from a prior attachment, which
-  can recreate the row after the mark settles. A retry owner may also be
-  needed: `ScopeCreated` can exhaust its bounded retries while the store is
-  failing, with nothing to drive the purge afterwards.
-- **A deletion purge whose first ledger write fails is lost at detach.** The
-  owed mark becomes durable with the deletion's first ledger write. If that
-  write fails, or the ledger never loads in the attachment, the mark lives
-  only in writer memory, and a detach before any later successful ledger write
-  hands the next attachment the deleted folder's rows and completion marker
-  with no mark. Closing it needs a durable record the store accepts even while
-  the ledger write path fails, or a different authority for retirement.
+- **A provider-deletion purge has no retry owner.** Both lanes are now owed
+  per lane in the ledger (`DebtLedger::purges_owed`) and settled before any
+  read or write of that lane, but settling is driven only by a request for
+  the lane. `ScopeCreated` for a recreated folder can exhaust its bounded
+  reads (`crates/sync/src/engine/recovery/scoped.rs`) while the store refuses
+  the change-lane settle, and the folder then stays unestablished until the
+  next scope recovery or reattach. Relatedly, a change-lane delete the store
+  keeps refusing still fails the attach preflight read
+  (`crates/sync/src/engine/attach.rs`), which aborts attach for the whole
+  account; surviving that needs a typed purge failure handled at the scope
+  boundary, since answering absent would only move the failure to
+  `PersistEstablished`. A retry owner must not re-run the original
+  unconditional deletion after a newer establishment, or it deletes the
+  replacement.
+- **A deletion purge is lost at detach when the store refuses every write.**
+  The deletion now attempts both deletes even when its ledger write fails (and
+  from an unloaded writer), then writes the ledger once more to release the
+  confirmed lanes and retry the marks. What remains: both ledger writes and a
+  delete refused, then a detach before any later ledger write, hands the next
+  attachment the surviving row with no mark. A store whose ledger and backfill
+  rows live in one failed backend while another backend still accepts writes
+  is the plausible shape. Closing it needs a durable record outside the ledger
+  write path that the next attachment honours before any read (a tombstone
+  with its own `CheckpointStore` method), which only helps a backend whose
+  failure modes are independent of the ledger's.
 - **A ceilinged ack-path discard can delete rows a newer attempt already
   read.** `discard_backfill` in `crates/sync/src/engine/writer/reset.rs` asks
   `backfill_minted_after` whether a newer attempt exists, which only sees
@@ -708,13 +666,6 @@ Narrow edge cases, audits with no known defect, and design work.
   `InventoryWalk` fills it with the walk's last ACCEPTED checkpoint, which may
   never have been acknowledged by a consumer, and no engine path reads it.
   Either make it acknowledged progress or document it as an observed position.
-- **The ack path's lineage store-failure arm retires an unvalidated
-  publication.** `Writer::ack` in `crates/sync/src/engine/writer/acknowledge.rs`
-  answers a `lineage_mismatch` store error as `AckStore` and retires
-  `req.publication` before any claim lookup has checked that the receipt names
-  the checkpoint's lane, so a mismatched receipt can release a live sibling
-  publication's capacity. The ordinary store-failure arm retires only after
-  `persist_ack_request` validated the receipt.
 
 ## Coverage gaps from the October 2026 hunt
 
