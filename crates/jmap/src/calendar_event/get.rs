@@ -160,6 +160,15 @@ impl CalendarEvent {
         self.properties.get("participants")?.as_object()
     }
 
+    /// Draft-26 `isOrigin`: the user's server owns this event's scheduling
+    /// (the organizer's copy). Absent reads as `false`.
+    pub(crate) fn is_origin(&self) -> bool {
+        self.properties
+            .get("isOrigin")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
     pub(crate) fn use_default_alerts(&self) -> Option<bool> {
         self.properties.get("useDefaultAlerts")?.as_bool()
     }

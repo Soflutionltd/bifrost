@@ -140,7 +140,7 @@ mod envelope {
             let handle = request.call(set).unwrap();
             let mut response: crate::core::response::Response = serde_json::from_value(json!({
                 "methodResponses": [["Test/set", {
-                    "accountId": "a", "newState": "s1"
+                    "accountId": "A1", "newState": "s1"
                 }, "s0"]],
                 "sessionState": "session"
             }))
@@ -151,6 +151,28 @@ mod envelope {
                 if id == "missing" && context.method == "Test/set"
                     && context.guarded == guarded && context.write));
         }
+    }
+
+    /// BITES the request-side capture as well as the response-side check: a
+    /// handle built by `Request::call` carries the accountId it serialized,
+    /// so an answer for another account is refused, and as a write it says so.
+    #[test]
+    fn a_request_built_handle_refuses_an_answer_for_another_account() {
+        let stub = stub(mail_primary(), []);
+        let mut request = stub.build();
+        let handle = request.call(ReplayTestSet::new()).unwrap();
+        let mut response: crate::core::response::Response = serde_json::from_value(json!({
+            "methodResponses": [["Test/set", {
+                "accountId": "B9", "newState": "s1"
+            }, "s0"]],
+            "sessionState": "session"
+        }))
+        .unwrap();
+        assert!(matches!(
+            response.get(&handle),
+            Err(crate::Error::ResponseAccountMismatch { expected, actual: Some(actual), write: true, .. })
+                if expected == "A1" && actual == "B9"
+        ));
     }
 
     #[test]
@@ -170,7 +192,7 @@ mod envelope {
             };
             let mut response: crate::core::response::Response = serde_json::from_value(json!({
                 "methodResponses": [["Blob/copy", {
-                    "fromAccountId": "source", "accountId": "a", "notCopied": not_copied
+                    "fromAccountId": "source", "accountId": "A1", "notCopied": not_copied
                 }, "s0"]],
                 "sessionState": "session"
             }))

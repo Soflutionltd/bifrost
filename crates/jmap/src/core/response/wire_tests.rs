@@ -235,6 +235,94 @@ fn response_get_rejects_a_method_name_mismatch() {
             call_id,
             expected: "Test/get",
             actual,
+            write: false,
         } if call_id == "s0" && actual == "Definitely/not-what-was-asked"
     ));
+}
+
+/// `None` omits `accountId` from the answer; `Some(null)` sends it as null.
+fn answer_for(account: Option<serde_json::Value>) -> Response {
+    let mut args = json!({"state": "s1", "list": [], "notFound": []});
+    if let Some(account) = account {
+        args["accountId"] = account;
+    }
+    serde_json::from_value(json!({
+        "sessionState": "abc",
+        "methodResponses": [["Test/get", args, "s0"]]
+    }))
+    .unwrap()
+}
+
+/// BITES the account check. A success answer filed under the right call id
+/// and method but naming another account (or an empty, or no, account) is
+/// refused: a colleague's request must never have the user's own same-id
+/// objects qualified as the colleague's. Removing `check_account_echo` lets
+/// every refused row through.
+#[test]
+fn response_get_rejects_an_answer_for_another_account() {
+    for (echo, accepted) in [
+        (Some(json!("A1")), true),
+        (Some(json!("A2")), false),
+        (Some(json!("")), false),
+        (Some(serde_json::Value::Null), false),
+        (Some(json!(7)), false),
+        (None, false),
+    ] {
+        let mut handle = make_handle::<TestGet>("s0");
+        handle.wire_account = Some("A1".into());
+        let result = answer_for(echo.clone()).get::<TestGet>(&handle);
+        if accepted {
+            result.expect("the addressed account's answer");
+        } else {
+            let error = result.expect_err("another account's answer");
+            assert!(
+                matches!(
+                    &error,
+                    Error::ResponseAccountMismatch { call_id, expected, write: false, .. }
+                        if call_id == "s0" && expected == "A1"
+                ),
+                "{echo:?}: {error:?}"
+            );
+        }
+    }
+}
+
+/// `Principal/getAvailability` may omit the echo (draft-26 s2.2 specifies
+/// `list` alone), but one it supplies is still compared.
+#[test]
+fn availability_answers_may_omit_the_account_echo_but_not_contradict_it() {
+    type Availability = crate::principal::availability::PrincipalGetAvailabilityRequest;
+    let answer = |args: serde_json::Value| -> Response {
+        serde_json::from_value(json!({
+            "sessionState": "abc",
+            "methodResponses": [["Principal/getAvailability", args, "s0"]]
+        }))
+        .unwrap()
+    };
+    let mut handle = make_handle::<Availability>("s0");
+    handle.wire_account = Some("A1".into());
+    answer(json!({"list": []}))
+        .get::<Availability>(&handle)
+        .expect("draft-26 permits an answer without accountId");
+    answer(json!({"accountId": "A1", "list": []}))
+        .get::<Availability>(&handle)
+        .expect("a matching echo");
+    for echo in [json!("A2"), serde_json::Value::Null] {
+        assert!(
+            matches!(
+                answer(json!({"accountId": echo, "list": []})).get::<Availability>(&handle),
+                Err(Error::ResponseAccountMismatch { .. })
+            ),
+            "{echo}"
+        );
+    }
+}
+
+/// An accountless call has nothing to compare, whatever the answer echoes.
+#[test]
+fn response_get_skips_the_account_check_for_an_accountless_call() {
+    let handle = make_handle::<TestGet>("s0");
+    answer_for(Some(json!("anything")))
+        .get::<TestGet>(&handle)
+        .expect("no account was addressed");
 }

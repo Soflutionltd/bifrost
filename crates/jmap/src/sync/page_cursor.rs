@@ -14,8 +14,18 @@
 //! Callers implement `PageKind` on a unit struct and call the provided
 //! associated functions, e.g. `ContactPages::next_cursor(..)`.
 //!
-//! Anchored payloads carry their query method and a JSON `[anchor, queryState]` pair.
-//! Ambiguous legacy payloads require restarting the caller-owned walk.
+//! Anchored payloads carry their query method and a JSON
+//! `[anchor, queryState, criteria]` triple, where `criteria` is the
+//! [`walk_criteria`] digest of what the walk selects. Retired payloads
+//! (including the `pim-3` pair without criteria) restart the caller-owned
+//! walk.
+
+// The anchored half serves only the PIM families; a mail-only build keeps
+// the search codec and leaves the rest unused.
+#![cfg_attr(
+    not(any(feature = "contacts", feature = "calendars")),
+    allow(dead_code)
+)]
 
 use bifrost_types::{AccountError, AccountOperation};
 
@@ -35,6 +45,8 @@ enum CursorPayload {
         method: String,
         anchor: String,
         query_state: String,
+        /// [`walk_criteria`] of the walk that minted the cursor.
+        criteria: String,
     },
     Search {
         position: u64,
@@ -49,9 +61,10 @@ impl CursorPayload {
                 method,
                 anchor,
                 query_state,
+                criteria,
             } => Ok(format!(
-                "pim-3:{method}:{}",
-                serde_json::to_string(&(anchor, query_state))?
+                "pim-4:{method}:{}",
+                serde_json::to_string(&(anchor, query_state, criteria))?
             )),
             Self::Search {
                 position,
@@ -62,16 +75,18 @@ impl CursorPayload {
 
     fn decode(text: &str, operation: AccountOperation) -> Result<Self, AccountError> {
         if let Some((method, payload)) = text
-            .strip_prefix("pim-3:")
+            .strip_prefix("pim-4:")
             .and_then(|value| value.split_once(':'))
         {
-            let (anchor, query_state): (String, String) = serde_json::from_str(payload)
-                .map_err(|error| cursor_error(operation, error.to_string()))?;
+            let (anchor, query_state, criteria): (String, String, String) =
+                serde_json::from_str(payload)
+                    .map_err(|error| cursor_error(operation, error.to_string()))?;
             if !anchor.is_empty() {
                 return Ok(Self::Anchored {
                     method: method.to_owned(),
                     anchor,
                     query_state,
+                    criteria,
                 });
             }
         } else if let Some(payload) = text.strip_prefix("search-3:")
@@ -182,6 +197,32 @@ pub(super) fn unbind_account(
     }
 }
 
+/// The identity of a PIM walk's selection, bound into every cursor it mints.
+///
+/// The account binding ([`bind_account`]) and the `queryState` pin do not
+/// tell two walks in ONE account apart: two address books, two calendars,
+/// two ranges or two search texts can share an anchor id and a state string
+/// (a server may number states from one counter), so a cursor from book A
+/// would resume book B after the wrong anchor. `selection` is everything
+/// that decides the result set or its order: the query filter as sent, plus
+/// any client-side selection a walk applies after hydration (event search's
+/// `include_cancelled`). Page size is deliberately not part of it.
+///
+/// The digest is SHA-256 over the selection's JSON, hex-encoded. Hashing
+/// keeps the literal search text out of the persisted cursor bytes; a
+/// low-entropy query is still guessable from an unkeyed digest, so this is
+/// not a confidentiality guarantee. serde_json serializes a given value
+/// deterministically, which is all equality needs: a cursor is only ever
+/// compared against the same code's encoding of the next request.
+pub(super) fn walk_criteria(selection: &impl serde::Serialize) -> String {
+    use sha2::Digest;
+    let json = serde_json::to_vec(selection).expect("query selections are always serializable");
+    sha2::Sha256::digest(&json)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// A decoded page cursor: the item the next page resumes strictly after, plus
 /// the `queryState` the order that anchor was chosen from belonged to. Both
 /// fields are mandatory - see [`PageKind::decode_page_cursor`].
@@ -269,12 +310,18 @@ pub(super) trait PageKind {
     /// deliberately, an anchor-only payload: a cursor with no pinned
     /// `queryState` cannot be checked for reordering, so honouring it would
     /// be exactly the unchecked paging the pin exists to end.
+    /// A cursor minted under other `criteria` ([`walk_criteria`]) - another
+    /// address book, calendar, range or search - is refused the same way: an
+    /// Outlook user expects a cursor from another collection to restart
+    /// paging, never to resume this one after a foreign anchor.
+    ///
     /// The refusal is [`cursor_error`]: `Request(Malformed)` with
     /// `RequestCause::InvalidArgument { field: Some("page_cursor") }`, the
     /// crate's standing answer for an older cursor payload version. The `page_cursor` field, not the kind, is what
     /// tells the consumer to restart paging from the first page.
     fn decode_page_cursor(
         page_cursor: Option<bifrost_types::PageCursor>,
+        criteria: &str,
         operation: AccountOperation,
     ) -> Result<Option<PageCursor>, AccountError> {
         let Some(cursor) = page_cursor else {
@@ -287,10 +334,22 @@ pub(super) trait PageKind {
                 method,
                 anchor,
                 query_state,
-            } if method == Self::METHOD => Ok(Some(PageCursor {
-                anchor,
-                query_state,
-            })),
+                criteria: minted,
+            } if method == Self::METHOD => {
+                if minted != criteria {
+                    return Err(cursor_error(
+                        operation,
+                        format!(
+                            "{} page cursor was minted by a walk with other criteria",
+                            Self::COLLECTION
+                        ),
+                    ));
+                }
+                Ok(Some(PageCursor {
+                    anchor,
+                    query_state,
+                }))
+            }
             _ => Err(cursor_error(
                 operation,
                 format!("{} page cursor belongs to another walk", Self::COLLECTION),
@@ -410,6 +469,7 @@ pub(super) trait PageKind {
         ids: &[Self::ItemId],
         total: Option<u64>,
         query_state: &str,
+        criteria: &str,
         operation: AccountOperation,
     ) -> Result<Option<bifrost_types::PageCursor>, AccountError> {
         let base = position;
@@ -465,6 +525,7 @@ pub(super) trait PageKind {
             method: Self::METHOD.to_owned(),
             anchor: anchor.to_owned(),
             query_state: query_state.to_owned(),
+            criteria: criteria.to_owned(),
         }
         .encode()
         .map_err(|error| {
@@ -481,7 +542,7 @@ pub(super) trait PageKind {
     /// `ConcurrencyConflict` derives `Retry(AfterStateRefresh)`, and
     /// refreshing here means repeating from the first page.
     fn result_set_superseded(operation: AccountOperation) -> AccountError {
-        super::error::page_concurrency_conflict(
+        super::error::concurrency_conflict(
             operation,
             format!(
                 "{} result set changed between pages ({} queryState moved); repeat the {}",
@@ -625,6 +686,8 @@ mod tests {
     }
 
     const OP: AccountOperation = AccountOperation::ContactsList;
+    /// The criteria every test walk below runs under.
+    const CRIT: &str = "k";
 
     fn ids(values: &[&str]) -> Vec<Id<TestMarker>> {
         values.iter().map(|id| Id::new(*id)).collect()
@@ -640,7 +703,7 @@ mod tests {
     fn decode(
         bytes: Option<bifrost_types::PageCursor>,
     ) -> Result<Option<PageCursor>, AccountError> {
-        TestPages::decode_page_cursor(bytes, OP)
+        TestPages::decode_page_cursor(bytes, CRIT, OP)
     }
 
     /// `next_cursor` for a FIRST page (no incoming anchor), which is what
@@ -651,7 +714,7 @@ mod tests {
         total: Option<u64>,
         query_state: &str,
     ) -> Result<Option<bifrost_types::PageCursor>, AccountError> {
-        TestPages::next_cursor(None, position, page, total, query_state, OP)
+        TestPages::next_cursor(None, position, page, total, query_state, CRIT, OP)
     }
 
     fn is_contract_violation(error: &AccountError) -> bool {
@@ -667,12 +730,17 @@ mod tests {
     #[test]
     fn typed_encoding_is_stable() {
         assert_eq!(
-            decode(Some(br#"pim-3:Widget/query:["c2","q1"]"#.to_vec().into())).expect("decodes"),
+            decode(Some(
+                br#"pim-4:Widget/query:["c2","q1","k"]"#.to_vec().into()
+            ))
+            .expect("decodes"),
             Some(cursor("c2", "q1"))
         );
         assert_eq!(
             decode(Some(
-                br#"pim-3:Widget/query:["a:b\",\"c","[\"q:1\"]"]"#.to_vec().into()
+                br#"pim-4:Widget/query:["a:b\",\"c","[\"q:1\"]","k"]"#
+                    .to_vec()
+                    .into()
             ))
             .expect("decodes"),
             Some(cursor("a:b\",\"c", "[\"q:1\"]"))
@@ -681,8 +749,36 @@ mod tests {
             mint(0, &ids(&["c1", "c2"]), Some(250), "q1")
                 .expect("valid envelope")
                 .expect("cursor"),
-            bifrost_types::PageCursor::from(br#"pim-3:Widget/query:["c2","q1"]"#.to_vec())
+            bifrost_types::PageCursor::from(br#"pim-4:Widget/query:["c2","q1","k"]"#.to_vec())
         );
+        assert_eq!(
+            walk_criteria(&serde_json::json!({"inAddressBook": "a"})),
+            "091b16a45e7a16e5a053291440b693dc8dc8e6b2b98618e6ed8850350a2b449c",
+            "the digest is part of the persisted format"
+        );
+    }
+
+    /// BITES the criteria binding. Two walks in one account can share an
+    /// anchor id and a `queryState` string; only the criteria tell a cursor
+    /// from address book A apart from one for book B. Dropping the
+    /// comparison in `decode_page_cursor` makes the foreign cursor resume.
+    #[test]
+    fn a_cursor_from_a_walk_with_other_criteria_restarts_paging() {
+        let book_a = walk_criteria(&serde_json::json!({"inAddressBook": "a"}));
+        let book_b = walk_criteria(&serde_json::json!({"inAddressBook": "b"}));
+        assert_ne!(book_a, book_b);
+        let minted = TestPages::next_cursor(None, 0, &ids(&["c1"]), None, "q1", &book_a, OP)
+            .expect("valid envelope")
+            .expect("cursor");
+        assert_eq!(
+            TestPages::decode_page_cursor(Some(minted.clone()), &book_a, OP).expect("same walk"),
+            Some(cursor("c1", "q1"))
+        );
+        let error = TestPages::decode_page_cursor(Some(minted), &book_b, OP)
+            .expect_err("another book's cursor must not resume this walk");
+        let expected = AccountError::invalid_page_cursor(OP, bifrost_types::Protocol::Jmap, "x");
+        assert_eq!(error.kind(), expected.kind());
+        assert_eq!(error.recovery(), expected.recovery());
     }
 
     #[test]
@@ -692,13 +788,14 @@ mod tests {
             use crate::sync::calendar_ops::CalendarPages;
             use crate::sync::contacts::ContactPages;
             for method in ["ContactCard/query", "CalendarEvent/query"] {
-                let bytes = format!("pim-3:{method}:[\"same-id\",\"same-state\"]").into_bytes();
+                let bytes =
+                    format!("pim-4:{method}:[\"same-id\",\"same-state\",\"k\"]").into_bytes();
                 assert_eq!(
-                    ContactPages::decode_page_cursor(Some(bytes.clone().into()), OP).is_ok(),
+                    ContactPages::decode_page_cursor(Some(bytes.clone().into()), CRIT, OP).is_ok(),
                     method == "ContactCard/query",
                 );
                 assert_eq!(
-                    CalendarPages::decode_page_cursor(Some(bytes.into()), OP).is_ok(),
+                    CalendarPages::decode_page_cursor(Some(bytes.into()), CRIT, OP).is_ok(),
                     method == "CalendarEvent/query",
                 );
             }
@@ -706,15 +803,20 @@ mod tests {
                 ContactPages::decode_page_cursor,
                 CalendarPages::decode_page_cursor,
             ] {
-                let error = decode(Some(br#"2:["same-id","same-state"]"#.to_vec().into()), OP)
-                    .expect_err("legacy payload has no provable collection");
-                let expected = AccountError::invalid_page_cursor(
-                    OP,
-                    bifrost_types::Protocol::Jmap,
-                    "retired cursor",
-                );
-                assert_eq!(error.kind(), expected.kind());
-                assert_eq!(error.recovery(), expected.recovery());
+                for legacy in [
+                    br#"2:["same-id","same-state"]"#.as_slice(),
+                    br#"pim-3:ContactCard/query:["same-id","same-state"]"#,
+                ] {
+                    let error = decode(Some(legacy.to_vec().into()), CRIT, OP)
+                        .expect_err("legacy payload has no provable collection");
+                    let expected = AccountError::invalid_page_cursor(
+                        OP,
+                        bifrost_types::Protocol::Jmap,
+                        "retired cursor",
+                    );
+                    assert_eq!(error.kind(), expected.kind());
+                    assert_eq!(error.recovery(), expected.recovery());
+                }
             }
         }
     }
@@ -824,14 +926,22 @@ mod tests {
     fn a_continuation_that_re_serves_its_own_anchor_is_a_contract_violation() {
         let incoming = cursor("c2", "q1");
         for page in [ids(&["c2", "c3"]), ids(&["c3", "c2"])] {
-            let error = TestPages::next_cursor(Some(&incoming), 2, &page, None, "q1", OP)
+            let error = TestPages::next_cursor(Some(&incoming), 2, &page, None, "q1", CRIT, OP)
                 .expect_err("a page must not contain the anchor it resumes after");
             assert!(is_contract_violation(&error));
         }
         assert!(
-            TestPages::next_cursor(Some(&incoming), 2, &ids(&["c3", "c4"]), None, "q1", OP)
-                .expect("an advancing page is fine")
-                .is_some()
+            TestPages::next_cursor(
+                Some(&incoming),
+                2,
+                &ids(&["c3", "c4"]),
+                None,
+                "q1",
+                CRIT,
+                OP
+            )
+            .expect("an advancing page is fine")
+            .is_some()
         );
     }
 
@@ -872,10 +982,12 @@ mod tests {
             "-1",
             "not-a-number",
             "2:c2",
-            "pim-3:Widget/query:[\"c2\"]",
-            "pim-3:Widget/query:[\"c2\",\"q1\",\"extra\"]",
-            "pim-3:Widget/query:[\"\",\"q1\"]",
-            "pim-3:Widget/query:",
+            "pim-3:Widget/query:[\"c2\",\"q1\"]",
+            "pim-4:Widget/query:[\"c2\",\"q1\"]",
+            "pim-4:Widget/query:[\"c2\"]",
+            "pim-4:Widget/query:[\"c2\",\"q1\",\"k\",\"extra\"]",
+            "pim-4:Widget/query:[\"\",\"q1\",\"k\"]",
+            "pim-4:Widget/query:",
             "2:[\"c2\"]",
             "2:[\"c2\",\"q1\",\"extra\"]",
             "2:[\"\",\"q1\"]",

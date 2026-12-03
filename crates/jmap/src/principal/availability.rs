@@ -28,8 +28,11 @@ pub(crate) struct PrincipalGetAvailabilityRequest {
 /// Response for `Principal/getAvailability`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct PrincipalGetAvailabilityResponse {
-    #[serde(rename = "accountId")]
-    account_id: AccountId,
+    /// Draft-26 s2.2 specifies the success answer as `list` alone, so a
+    /// conforming server may omit the echo; one it supplies is still checked
+    /// against the request at `Response::get`.
+    #[serde(rename = "accountId", default)]
+    account_id: Option<AccountId>,
 
     #[serde(rename = "list")]
     list: Vec<AvailabilityEntry>,
@@ -56,6 +59,7 @@ pub(crate) struct AvailabilityEntry {
 impl crate::core::method::JmapMethod for PrincipalGetAvailabilityRequest {
     const REPLAY_SAFE: bool = true;
     const NAME: &'static str = "Principal/getAvailability";
+    const ECHO_REQUIRED: bool = false;
     type Cap = crate::core::capability::Principals;
     type Response = PrincipalGetAvailabilityResponse;
 
@@ -87,8 +91,8 @@ impl PrincipalGetAvailabilityRequest {
 }
 
 impl PrincipalGetAvailabilityResponse {
-    pub(crate) fn account_id(&self) -> &AccountId {
-        &self.account_id
+    pub(crate) fn account_id(&self) -> Option<&AccountId> {
+        self.account_id.as_ref()
     }
 
     pub(crate) fn list(&self) -> &[AvailabilityEntry] {

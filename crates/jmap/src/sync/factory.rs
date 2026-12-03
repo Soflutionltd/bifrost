@@ -594,25 +594,35 @@ fn resolve_optional_families(client: &Client) -> OptionalFamilies {
             )
         });
 
-    let contacts = client.primary_account::<capability::Contacts>().ok();
+    // A family whose feature is off gets no route, so its doors refuse as
+    // unavailable instead of reaching code that was not built.
     #[cfg(feature = "contacts")]
-    let contacts = contacts.filter(|_| {
-        family_block_is_usable(
-            session.contacts_capability_state(),
-            <capability::Contacts as Capability>::URI,
-            "contacts",
-        )
-    });
+    let contacts = client
+        .primary_account::<capability::Contacts>()
+        .ok()
+        .filter(|_| {
+            family_block_is_usable(
+                session.contacts_capability_state(),
+                <capability::Contacts as Capability>::URI,
+                "contacts",
+            )
+        });
+    #[cfg(not(feature = "contacts"))]
+    let contacts: Option<crate::account::Account<capability::Contacts>> = None;
 
-    let calendars = client.primary_account::<capability::Calendars>().ok();
     #[cfg(feature = "calendars")]
-    let calendars = calendars.filter(|_| {
-        family_block_is_usable(
-            session.calendars_capability_state(),
-            <capability::Calendars as Capability>::URI,
-            "calendars",
-        )
-    });
+    let calendars = client
+        .primary_account::<capability::Calendars>()
+        .ok()
+        .filter(|_| {
+            family_block_is_usable(
+                session.calendars_capability_state(),
+                <capability::Calendars as Capability>::URI,
+                "calendars",
+            )
+        });
+    #[cfg(not(feature = "calendars"))]
+    let calendars: Option<crate::account::Account<capability::Calendars>> = None;
 
     OptionalFamilies {
         submission,
@@ -753,6 +763,7 @@ fn foreign_mail_account_ids(
 /// sharing a mailbox. Read from the session alone, with no probe: a grant
 /// made after this open surfaces on the next one, and a share revoked since
 /// is answered at its first request (`pim_route`).
+#[cfg(any(feature = "contacts", feature = "calendars"))]
 fn shared_family_accounts<C: Capability>(
     client: &Client,
     primary: Option<&str>,
@@ -778,44 +789,50 @@ fn shared_family_accounts<C: Capability>(
         .collect()
 }
 
+#[cfg(feature = "contacts")]
 fn shared_contacts_accounts(
     client: &Client,
     primary: Option<&str>,
 ) -> Vec<crate::account::Account<capability::Contacts>> {
-    shared_family_accounts::<capability::Contacts>(client, primary, |_account| {
-        #[cfg(feature = "contacts")]
-        {
-            family_block_is_usable(
-                _account.contacts_capability_state(),
-                <capability::Contacts as Capability>::URI,
-                "shared contacts",
-            )
-        }
-        #[cfg(not(feature = "contacts"))]
-        {
-            true
-        }
+    shared_family_accounts::<capability::Contacts>(client, primary, |account| {
+        family_block_is_usable(
+            account.contacts_capability_state(),
+            <capability::Contacts as Capability>::URI,
+            "shared contacts",
+        )
     })
 }
 
+/// No shares for a family whose feature is off (see the primary above).
+#[cfg(not(feature = "contacts"))]
+fn shared_contacts_accounts(
+    _client: &Client,
+    _primary: Option<&str>,
+) -> Vec<crate::account::Account<capability::Contacts>> {
+    Vec::new()
+}
+
+#[cfg(feature = "calendars")]
 fn shared_calendars_accounts(
     client: &Client,
     primary: Option<&str>,
 ) -> Vec<crate::account::Account<capability::Calendars>> {
-    shared_family_accounts::<capability::Calendars>(client, primary, |_account| {
-        #[cfg(feature = "calendars")]
-        {
-            family_block_is_usable(
-                _account.calendars_capability_state(),
-                <capability::Calendars as Capability>::URI,
-                "shared calendars",
-            )
-        }
-        #[cfg(not(feature = "calendars"))]
-        {
-            true
-        }
+    shared_family_accounts::<capability::Calendars>(client, primary, |account| {
+        family_block_is_usable(
+            account.calendars_capability_state(),
+            <capability::Calendars as Capability>::URI,
+            "shared calendars",
+        )
     })
+}
+
+/// No shares for a family whose feature is off (see the primary above).
+#[cfg(not(feature = "calendars"))]
+fn shared_calendars_accounts(
+    _client: &Client,
+    _primary: Option<&str>,
+) -> Vec<crate::account::Account<capability::Calendars>> {
+    Vec::new()
 }
 
 struct ForeignSeed {
@@ -1835,8 +1852,9 @@ mod tests {
         assert!(families.vacation.is_some());
         assert!(families.quota.is_some());
         assert!(families.sieve.is_some());
-        assert!(families.contacts.is_some());
-        assert!(families.calendars.is_some());
+        // A PIM family whose feature is off never gets a handle.
+        assert_eq!(families.contacts.is_some(), cfg!(feature = "contacts"));
+        assert_eq!(families.calendars.is_some(), cfg!(feature = "calendars"));
         assert_eq!(families.max_delayed_send, 3600);
     }
 
@@ -1872,9 +1890,13 @@ mod tests {
                 ),
             ];
             for (family_uri, is_present) in present {
+                let built = (family_uri != "urn:ietf:params:jmap:contacts"
+                    || cfg!(feature = "contacts"))
+                    && (family_uri != "urn:ietf:params:jmap:calendars"
+                        || cfg!(feature = "calendars"));
                 assert_eq!(
                     is_present,
-                    family_uri != uri,
+                    built && family_uri != uri,
                     "malformed {uri}: {family_uri} availability"
                 );
             }

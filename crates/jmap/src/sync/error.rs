@@ -259,20 +259,27 @@ pub(crate) fn into_account_error(error: crate::Error, ctx: JmapErrorContext) -> 
             call_id,
             expected,
             actual,
-        } => build(
-            PrimaryCause::Protocol {
-                kind: ProtocolErrorKind::ContractViolation,
-                wire: WireCause::MalformedResponse {
-                    protocol: Protocol::Jmap,
-                    detail: Some(DiagnosticText::support_only(format!(
-                        "call {call_id} returned {actual}, expected {expected}"
-                    ))),
-                },
-            },
+            write,
+        } => mismatched_answer(
+            format!("call {call_id} returned {actual}, expected {expected}"),
+            write,
             &ctx,
-        )
-        .try_build()
-        .expect("valid account error classification"),
+        ),
+        crate::Error::ResponseAccountMismatch {
+            call_id,
+            expected,
+            actual,
+            write,
+        } => mismatched_answer(
+            match actual {
+                Some(actual) => {
+                    format!("call {call_id} answered for account {actual}, expected {expected}")
+                }
+                None => format!("call {call_id} answer omitted accountId, expected {expected}"),
+            },
+            write,
+            &ctx,
+        ),
         crate::Error::IdNotFound(id) => convert_id_not_found(id, ctx),
         crate::Error::IdUnanswered { id, context } => {
             if context.write {
@@ -758,6 +765,13 @@ pub(crate) fn pim_departed(
 /// let a union listing omit a share; any other failure fails the listing,
 /// because an omitted collection reads to the consumer as a deletion.
 #[must_use]
+#[cfg_attr(
+    not(any(feature = "contacts", feature = "calendars")),
+    allow(
+        dead_code,
+        reason = "only the PIM collection listings read share revocation"
+    )
+)]
 pub(crate) fn is_share_revoked(err: &crate::Error) -> bool {
     matches!(
         err,
@@ -1309,11 +1323,13 @@ pub(super) fn account_closed(operation: AccountOperation) -> AccountError {
     AccountError::account_closed(operation, Protocol::Jmap)
 }
 
-/// Concurrent page activity requires repeating the caller-owned walk.
-pub(super) fn page_concurrency_conflict(
-    operation: AccountOperation,
-    message: String,
-) -> AccountError {
+/// Concurrent activity moved the state a caller-owned walk or read-modify-
+/// write was built on: repeat it from a fresh read.
+#[cfg_attr(
+    not(any(feature = "contacts", feature = "calendars")),
+    allow(dead_code, reason = "only the PIM page walks and RSVP conflict")
+)]
+pub(super) fn concurrency_conflict(operation: AccountOperation, message: String) -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::State(StateCause::ConcurrencyConflict))
         .context(ERROR_CONTEXT)
         .operation(operation)
@@ -1325,6 +1341,10 @@ pub(super) fn page_concurrency_conflict(
 /// A missing anchor on an anchored caller-owned walk is ordinary concurrent
 /// deletion. An Outlook user expects to repeat paging, not a provider defect.
 /// Without an anchor, keep the protocol contract-violation classification.
+#[cfg_attr(
+    not(any(feature = "contacts", feature = "calendars")),
+    allow(dead_code, reason = "only the PIM page walks page anchored")
+)]
 pub(super) fn page_call_error(
     error: crate::Error,
     operation: AccountOperation,
@@ -1337,7 +1357,7 @@ pub(super) fn page_call_error(
         && matches!(&error, crate::Error::Method(error)
             if matches!(error.error_type(), MethodErrorType::AnchorNotFound))
     {
-        return page_concurrency_conflict(
+        return concurrency_conflict(
             operation,
             format!(
                 "the {item} this page cursor resumes after was removed ({method} anchorNotFound); \
@@ -2034,12 +2054,57 @@ fn set_id_uncertain(detail: String, ctx: JmapErrorContext, guarded: bool) -> Acc
         .expect("valid account error classification")
 }
 
+/// A success answer that does not belong to the call it is filed under (wrong
+/// method name, or another account's `accountId`). The server broke its
+/// contract, so the kind is `Protocol(ContractViolation)`. For a write the
+/// call itself was answered with a success the crate cannot read as this
+/// call's, so the write may have landed: the leaf carries
+/// [`AttemptCause::unreadable_success`], which partial-commit application
+/// reads as `Uncertain` rather than `NotApplied`.
+fn mismatched_answer(detail: String, write: bool, ctx: &JmapErrorContext) -> AccountError {
+    let builder = build(
+        PrimaryCause::Protocol {
+            kind: ProtocolErrorKind::ContractViolation,
+            wire: WireCause::MalformedResponse {
+                protocol: Protocol::Jmap,
+                detail: Some(DiagnosticText::support_only(detail)),
+            },
+        },
+        ctx,
+    );
+    let builder = if write {
+        builder.push_cause(Cause::Attempt(AttemptCause::unreadable_success()))
+    } else {
+        builder
+    };
+    builder
+        .try_build()
+        .expect("valid account error classification")
+}
+
 /// Adapt a protocol error after per-id extraction. The request already stamped
 /// the method and guard, so callers supply only their account operation.
 pub(crate) fn answer_error(
     operation: AccountOperation,
 ) -> impl Fn(crate::Error) -> AccountError + Send + 'static {
     move |error| into_account_error(error, JmapErrorContext::new(operation))
+}
+
+/// [`answer_error`] for a write that targets one object: the refusal carries
+/// the object's consumer-facing scope, so a per-item `notFound` reaches the
+/// consumer as a scoped `NotFound` naming that contact or event rather than
+/// an unattributable `Protocol(Unknown)`.
+#[cfg(any(feature = "contacts", feature = "calendars"))]
+pub(crate) fn scoped_answer_error(
+    operation: AccountOperation,
+    scope: ErrorScope,
+) -> impl Fn(crate::Error) -> AccountError + Send + 'static {
+    move |error| {
+        into_account_error(
+            error,
+            JmapErrorContext::new(operation).with_scope(scope.clone()),
+        )
+    }
 }
 
 /// The refusal for a write whose `method` answered a create in its success
@@ -3913,6 +3978,48 @@ mod tests {
                 matches!(outcome, ItemOutcome::Failed(_)),
                 "{operation:?} must not absorb a notFound"
             );
+        }
+    }
+
+    /// BITES the object scope on single-object PIM writes. The same per-item
+    /// `notFound` is an unattributable `Protocol(Unknown)` through the
+    /// unscoped adapter and a `NotFound` naming the contact or event through
+    /// the scoped one the update, delete and RSVP doors use.
+    #[test]
+    #[cfg(any(feature = "contacts", feature = "calendars"))]
+    fn a_scoped_pim_write_refusal_names_its_object() {
+        for (operation, scope, resource) in [
+            (
+                AccountOperation::ContactUpdate,
+                ErrorScope::Contact {
+                    id: bifrost_types::ContactId("owner\u{1f}c1".into()),
+                },
+                bifrost_types::ResourceKind::Contact,
+            ),
+            (
+                AccountOperation::EventRsvp,
+                ErrorScope::Event {
+                    id: bifrost_types::EventId("e1".into()),
+                },
+                bifrost_types::ResourceKind::Event,
+            ),
+        ] {
+            let unscoped = answer_error(operation)(crate::Error::Set(set_error("notFound")));
+            assert!(
+                matches!(
+                    unscoped.kind(),
+                    bifrost_types::AccountErrorKind::Protocol(ProtocolErrorKind::Unknown)
+                ),
+                "{unscoped:?}"
+            );
+            let scoped = scoped_answer_error(operation, scope.clone())(crate::Error::Set(
+                set_error("notFound"),
+            ));
+            assert_eq!(
+                scoped.kind(),
+                &bifrost_types::AccountErrorKind::NotFound(resource)
+            );
+            assert_eq!(scoped.scope(), Some(&scope));
         }
     }
 }

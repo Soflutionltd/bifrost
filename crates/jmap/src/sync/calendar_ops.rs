@@ -31,18 +31,18 @@ pub(crate) fn calendars_list(
             AccountOperation::CalendarsList,
             |route| async move {
                 let response = route.call(CalendarGet::new()).await?;
-                Ok(response
+                response
                     .into_list()
                     .into_iter()
                     .map(|calendar| {
-                        let mut calendar = calendar_from_jmap(calendar);
+                        let mut calendar = calendar_from_jmap(calendar)?;
                         calendar.id = bifrost_types::CalendarId(route.qualify(&calendar.id.0));
                         if route.is_shared() {
                             calendar.is_default = false;
                         }
-                        calendar
+                        Ok(calendar)
                     })
-                    .collect())
+                    .collect()
             },
         )
         .await
@@ -63,15 +63,17 @@ pub(crate) fn events_in_range(
     range: EventRange,
 ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
     Box::pin(async move {
+        let filter = range_filter(&range)?;
+        let criteria = super::page_cursor::walk_criteria(&filter);
         let cursor = CalendarPages::decode_page_cursor(
             super::page_cursor::unbind_account(
                 range.page_cursor.clone(),
                 calendars.id_str(),
                 AccountOperation::EventsInRange,
             )?,
+            &criteria,
             AccountOperation::EventsInRange,
         )?;
-        let filter = range_filter(&range)?;
         let query = crate::calendar_event::CalendarEventQuery::new()
             .filter(filter)
             .limit(limit(range.limit))
@@ -102,6 +104,7 @@ pub(crate) fn events_in_range(
                 response.ids(),
                 total,
                 response.query_state(),
+                &criteria,
                 AccountOperation::EventsInRange,
             )?,
             calendars.id_str(),
@@ -109,6 +112,7 @@ pub(crate) fn events_in_range(
         let hydrated = get_events(
             &calendars,
             response.into_ids(),
+            Some(range.calendar_id.0.as_str()),
             AccountOperation::EventsInRange,
         )
         .await?;
@@ -190,6 +194,8 @@ pub(crate) fn create(
             .call(set)
             .await
             .map_err(to_acct_err(AccountOperation::EventCreate))?;
+        // Unscoped on purpose: a create has no object id to name, and
+        // `notFound` is not a create SetError (RFC 8620 s5.3).
         let event = response
             .created(&create_id)
             .map_err(super::error::answer_error(AccountOperation::EventCreate))?;
@@ -254,9 +260,11 @@ pub(crate) fn update(
             .call(set)
             .await
             .map_err(to_acct_err(AccountOperation::EventUpdate))?;
-        response
-            .updated(&id)
-            .map_err(super::error::answer_error(AccountOperation::EventUpdate))?;
+        response.updated(&id).map_err(event_answer_error(
+            &calendars,
+            &id,
+            AccountOperation::EventUpdate,
+        ))?;
         Ok(())
     })
 }
@@ -288,10 +296,30 @@ pub(crate) fn delete_if_version(
             .call(set)
             .await
             .map_err(to_acct_err(AccountOperation::EventDelete))?;
-        response
-            .destroyed(&id)
-            .map_err(super::error::answer_error(AccountOperation::EventDelete))
+        // A vanished event stays a scoped `NotFound`: the shared
+        // absent-target policy (`AccountOperation::skips_absent_target`)
+        // absorbs absence for mail edits only.
+        response.destroyed(&id).map_err(event_answer_error(
+            &calendars,
+            &id,
+            AccountOperation::EventDelete,
+        ))
     })
+}
+
+/// The per-item refusal adapter for a write to one event, scoped to its
+/// consumer-facing id so `notFound` is a `NotFound` naming that event.
+fn event_answer_error(
+    calendars: &CalendarRoute,
+    id: &CalendarEventId,
+    operation: AccountOperation,
+) -> impl Fn(crate::Error) -> AccountError + Send + 'static {
+    super::error::scoped_answer_error(
+        operation,
+        bifrost_types::ErrorScope::Event {
+            id: EventId(calendars.qualify(id.as_str())),
+        },
+    )
 }
 
 pub(crate) fn rsvp(
@@ -303,8 +331,25 @@ pub(crate) fn rsvp(
     rsvp_if_version(calendars, self_emails, event, status, None)
 }
 
-/// On a shared calendar this still answers as the signed-in user: the
-/// participant matched is one of `self_emails`, never the calendar owner.
+/// Answer an invitation.
+///
+/// On the user's own calendar the participant answered for is the
+/// signed-in user (`self_emails`). On a colleague's calendar it is the
+/// calendar owner, as an Outlook delegate answers on a manager's calendar:
+/// the participant whose `calendarAddress` is one of the shared account's
+/// `ParticipantIdentity` addresses (see [`RsvpAs`]).
+///
+/// The participant is chosen from a read, so the write is guarded by the
+/// state that read observed: a concurrent edit that changed which
+/// participant the key names fails the write instead of answering for the
+/// wrong person. A caller version is the guard instead when given, and one
+/// that differs from the read's state is refused before the write. The
+/// answer is sent to the organizer (`sendSchedulingMessages`) only for a
+/// participant identified by address (never the sole-attendee guess, who may
+/// be someone else), on an invitation the user's server did not originate
+/// (`isOrigin` false), and for a real answer: on the organizer's own copy a
+/// status change would send a meeting update to the attendees instead, and
+/// draft-26 s5.9.2 sends no REPLY for a change back to `needs-action`.
 pub(crate) fn rsvp_if_version(
     calendars: CalendarRoute,
     self_emails: Vec<String>,
@@ -313,30 +358,74 @@ pub(crate) fn rsvp_if_version(
     expected_version: Option<bifrost_types::ServerVersion>,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
+        let operation = AccountOperation::EventRsvp;
         let expected = super::mutation::caller_state(
             expected_version.as_ref(),
-            AccountOperation::EventRsvp,
+            operation,
             calendars.id().as_str(),
-        )?;
+        )?
+        .map(str::to_owned);
         let id = CalendarEventId::new(event.0);
-        let (current, _) =
-            get_raw_event(&calendars, id.clone(), AccountOperation::EventRsvp).await?;
-        let patch = jmap_rsvp_patch_from_participants(current.participants(), &self_emails, status)
-            .map_err(|message| unsupported(AccountOperation::EventRsvp, message))?;
-        let mut set = CalendarEventSet::new();
-        if let Some(state) = expected {
-            set = set.if_in_state(state);
+        let delegate_addresses = if calendars.is_shared() {
+            Some(participant_identity_addresses(&calendars, operation).await?)
+        } else {
+            None
+        };
+        let (current, version) = get_raw_event(&calendars, id.clone(), operation).await?;
+        let read_state = version.expected_jmap_state(calendars.id().as_str(), operation)?;
+        if read_state.is_empty() {
+            return Err(super::error::contract_violation(
+                operation,
+                None,
+                "CalendarEvent/get answered without a usable state",
+            ));
         }
+        if let Some(expected) = expected.as_deref()
+            && expected != read_state
+        {
+            return Err(super::error::concurrency_conflict(
+                operation,
+                "the event changed since the caller's version; read it again before answering"
+                    .into(),
+            ));
+        }
+        let answer_as = match &delegate_addresses {
+            Some(addresses) => RsvpAs::Delegate(addresses),
+            None => RsvpAs::SignedIn(&self_emails),
+        };
+        let (patch, identified) =
+            jmap_rsvp_patch_from_participants(current.participants(), answer_as, status)
+                .map_err(|message| unsupported(operation, message))?;
+        let reply = identified && !current.is_origin() && status != RsvpStatus::NeedsAction;
+        let mut set = CalendarEventSet::new()
+            .if_in_state(read_state.to_owned())
+            .send_scheduling_messages(reply);
         set.update_item(id.clone(), patch);
-        let mut response = calendars
-            .call(set)
-            .await
-            .map_err(to_acct_err(AccountOperation::EventRsvp))?;
+        let mut response = calendars.call(set).await.map_err(to_acct_err(operation))?;
         response
             .updated(&id)
-            .map_err(super::error::answer_error(AccountOperation::EventRsvp))?;
+            .map_err(event_answer_error(&calendars, &id, operation))?;
         Ok(())
     })
+}
+
+/// The scheduling addresses a shared calendar account answers as: its
+/// `ParticipantIdentity` objects (draft-26 s3).
+async fn participant_identity_addresses(
+    calendars: &CalendarRoute,
+    operation: AccountOperation,
+) -> Result<Vec<String>, AccountError> {
+    let response = calendars
+        .call(crate::participant_identity::ParticipantIdentityGet::new())
+        .await
+        .map_err(to_acct_err(operation))?;
+    Ok(response
+        .into_list()
+        .iter()
+        .filter_map(|identity| identity.calendar_address())
+        .filter(|address| !address.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// `request.calendar_id` is native on `calendars`' account.
@@ -345,16 +434,28 @@ pub(crate) fn search(
     request: EventSearchRequest,
 ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
     Box::pin(async move {
+        let text = QueryFilter::from(EventFilter::text(request.query.clone()));
+        let filter = match &request.calendar_id {
+            Some(calendar) => QueryFilter::and(vec![
+                text,
+                QueryFilter::from(EventFilter::in_calendar(calendar.0.clone())),
+            ]),
+            None => text,
+        };
+        // The cancelled filter is applied after hydration, so it selects the
+        // walk as much as the query filter does.
+        let criteria = super::page_cursor::walk_criteria(&(&filter, request.include_cancelled));
         let cursor = CalendarPages::decode_page_cursor(
             super::page_cursor::unbind_account(
                 request.page_cursor,
                 calendars.id_str(),
                 AccountOperation::EventSearch,
             )?,
+            &criteria,
             AccountOperation::EventSearch,
         )?;
         let query = crate::calendar_event::CalendarEventQuery::new()
-            .filter(EventFilter::text(request.query.clone()))
+            .filter(filter)
             .limit(limit(request.limit))
             .calculate_total(true);
         let query = CalendarPages::anchor_query(query, cursor.as_ref());
@@ -376,24 +477,22 @@ pub(crate) fn search(
             .total()
             .map(|total| usize_to_u64(total, AccountOperation::EventSearch))
             .transpose()?;
-        // `CalendarEvent/query` has no calendar condition here, so a
-        // requested calendar is applied client-side after hydration. The
-        // server's total counts the unfiltered result set, which is not
-        // the total of what this walk can ever return; reporting it would
-        // be a number the consumer cannot reconcile against the pages it
-        // receives. No total is the honest answer. The cursor stays live -
-        // it addresses the server-side result set, and a page whose every
-        // hit belonged to another calendar is legitimately empty with more
-        // pages behind it.
+        // A requested calendar is a server-side `inCalendar` condition, so
+        // an event in several calendars matches whichever of them the walk
+        // names, and the server's total counts this calendar's hits.
         //
-        // The cancelled filter is client-side for the same reason
-        // (draft-26 has no status filter condition, and `get_events` always
-        // hydrates `status`), and suppresses the total by the same argument:
-        // the server's count includes the cancelled events dropped here.
-        let reported_total = if request.calendar_id.is_some() || !request.include_cancelled {
-            None
-        } else {
+        // The cancelled filter is client-side (draft-26 has no status filter
+        // condition, and `get_events` always hydrates `status`), so the
+        // server's count includes cancelled events dropped here; reporting
+        // it would be a number the consumer cannot reconcile against the
+        // pages it receives, and no total is the honest answer then. The
+        // cursor stays live either way - it addresses the server-side result
+        // set, and a page whose every hit was cancelled is legitimately empty
+        // with more pages behind it.
+        let reported_total = if request.include_cancelled {
             total
+        } else {
+            None
         };
         let next_cursor = super::page_cursor::bind_account(
             CalendarPages::next_cursor(
@@ -402,6 +501,7 @@ pub(crate) fn search(
                 response.ids(),
                 total,
                 response.query_state(),
+                &criteria,
                 AccountOperation::EventSearch,
             )?,
             calendars.id_str(),
@@ -409,20 +509,17 @@ pub(crate) fn search(
         let hydrated = get_events(
             &calendars,
             response.into_ids(),
+            request
+                .calendar_id
+                .as_ref()
+                .map(|calendar| calendar.0.as_str()),
             AccountOperation::EventSearch,
         )
         .await?;
         let events = hydrated
             .events
             .into_iter()
-            .filter(|event| {
-                request
-                    .calendar_id
-                    .as_ref()
-                    .is_none_or(|calendar| event.calendar_id == *calendar)
-                    && (request.include_cancelled || event.status != EventStatus::Cancelled)
-            })
-            // Filtered natively above; only the result is qualified.
+            .filter(|event| request.include_cancelled || event.status != EventStatus::Cancelled)
             .map(|event| qualify_event(&calendars, event))
             .collect();
         Ok(Page {
@@ -443,9 +540,12 @@ struct HydratedEvents {
     failed_ids: Vec<String>,
 }
 
+/// `in_calendar` is the native calendar a scoped walk runs in; see
+/// [`in_view`].
 async fn get_events(
     calendars: &CalendarRoute,
     ids: Vec<CalendarEventId>,
+    in_calendar: Option<&str>,
     operation: AccountOperation,
 ) -> Result<HydratedEvents, AccountError> {
     if ids.is_empty() {
@@ -469,7 +569,13 @@ async fn get_events(
         response.state().to_string(),
     );
     let not_found = response.not_found().to_vec();
-    let mut hydrated = reconcile_events(requested, &not_found, response.into_list(), operation);
+    let mut hydrated = reconcile_events(
+        requested,
+        &not_found,
+        response.into_list(),
+        in_calendar,
+        operation,
+    );
     for event in &mut hydrated.events {
         event.version = Some(version.clone());
     }
@@ -492,6 +598,7 @@ fn reconcile_events(
     requested: Vec<String>,
     not_found: &[CalendarEventId],
     list: Vec<JmapCalendarEvent>,
+    in_calendar: Option<&str>,
     operation: AccountOperation,
 ) -> HydratedEvents {
     let not_found = not_found
@@ -513,14 +620,75 @@ fn reconcile_events(
     let mut failed_ids = Vec::new();
     for (id, answer) in answers {
         match answer {
-            crate::core::answer::IdAnswer::Ok(event) => match event_from_jmap(event, operation) {
-                Ok(event) => events.push(event),
-                Err(_) => failed_ids.push(id),
-            },
+            crate::core::answer::IdAnswer::Ok(event) => {
+                match in_view(&event, in_calendar) {
+                    Membership::Member => {}
+                    Membership::Left => continue,
+                    Membership::Malformed => {
+                        failed_ids.push(id);
+                        continue;
+                    }
+                }
+                match event_from_jmap(event, operation) {
+                    Ok(mut event) => {
+                        if let Some(calendar) = in_calendar {
+                            event.calendar_id = bifrost_types::CalendarId(calendar.to_owned());
+                            event.provenance.calendar_native = Some(calendar.to_owned());
+                        }
+                        events.push(event);
+                    }
+                    Err(_) => failed_ids.push(id),
+                }
+            }
             _ => failed_ids.push(id),
         }
     }
     HydratedEvents { events, failed_ids }
+}
+
+enum Membership {
+    Member,
+    /// A valid membership set without the walk's calendar: the event moved
+    /// out of it between the query and this read, so it is not in this view.
+    Left,
+    /// No valid membership set (absent, malformed, or empty, none of which
+    /// draft-26 permits): a hydration failure, not evidence of a move.
+    Malformed,
+}
+
+/// Whether a hydrated event belongs to the calendar a walk is scoped to.
+///
+/// An event can sit in several calendars, and the projection names one of
+/// them. A walk scoped to calendar `b` must show the event as being in `b`
+/// even when another member sorts first, so the caller projects the walk's
+/// calendar - but only after this read confirms membership, because the
+/// query's `inCalendar` held when the query ran, not necessarily now.
+fn in_view(event: &JmapCalendarEvent, in_calendar: Option<&str>) -> Membership {
+    let Some(calendar) = in_calendar else {
+        return Membership::Member;
+    };
+    // Read the raw map: the typed `calendar_ids()` set drops `false` members,
+    // which would turn a malformed `{"a": true, "b": false}` into a clean
+    // move out of `b`. Draft-26 makes every value `true`.
+    let Some(members) = event
+        .as_properties()
+        .get("calendarIds")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Membership::Malformed;
+    };
+    if members.is_empty()
+        || members
+            .values()
+            .any(|value| value != &serde_json::Value::Bool(true))
+    {
+        return Membership::Malformed;
+    }
+    if members.contains_key(calendar) {
+        Membership::Member
+    } else {
+        Membership::Left
+    }
 }
 
 async fn get_raw_event(

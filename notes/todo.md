@@ -648,48 +648,30 @@ Narrow edge cases, audits with no known defect, and design work.
     carries no cursor scope the placeholder now routes recovery silently; the
     old builder rejected that shape. Correct for Gmail history today, but the
     placeholder pattern hides a missing scope elsewhere.
-- **Lateral findings from the JMAP shared contacts and calendars routing work
-  (December 2026).** Shared PIM routing (`sync/pim_route.rs`) landed; these
-  surfaced around it and predate it.
-  - JMAP success responses are not checked against the request's `accountId`.
-    `core/response.rs` correlates by call id and method name only, so a
-    server that answers a `ContactCard/get` sent to a colleague's account with
-    the primary account's same-id card has it qualified as the colleague's and
-    stamped with the colleague's version. Same for calendars, creates and
-    mail. A server contract breach, but routing to several accounts raises the
-    stakes. Proposal: compare `accountId` on account-scoped success answers.
-  - Contact and event `/set` refusals in update, delete and RSVP go through
-    `error::answer_error` without an object scope; the cold review reports a
-    per-item `notFound` there classifies as `Protocol(Unknown)` rather than a
-    scoped `NotFound` (unverified). Single reads are scoped through
-    `single_get::require_one`.
-  - `address_book_from_jmap` (`sync/contacts.rs`) and `calendar_from_jmap`
-    (`sync/calendar_mapping.rs`) turn a missing server id into `""`. Route
-    qualification leaves an empty id bare on purpose, so a colleague's
-    collection answered without an id is listed with an id that routes to the
-    user's own account.
-  - Anchored PIM page cursors bind the account and the query method but not
-    the criteria (address book, calendar, range, search text). Two books in one
-    account whose anchor and `queryState` coincide let a cursor from book A
-    resume book B. Pre-existing for the primary; now also reachable per share.
-  - Event search's calendar filter compares the projected `calendar_id`,
-    which `calendar_mapping` picks as the lexically first `calendarIds`
-    member, so an event in calendars `a` and `b` is dropped from a search
-    scoped to `b`.
-  - The cold review reports that `bifrost-jmap` with `sync` but without
-    `contacts` or `calendars` does not build (the sync module imports the
-    gated wire modules unconditionally) and that no sweep covers that
-    combination (unverified; `jmap-sync` keeps the defaults, the feature-off
-    sweeps leave `sync` off).
-  - A bare PIM id means "the family's primary account". If the session names
-    a different contacts or calendars primary after a reopen, persisted bare
-    ids silently name objects in the new account.
-  - RSVP on a colleague's calendar answers as the signed-in user; replying on
-    the owner's behalf (delegate scheduling) is not modelled. Product question
-    for the yardstick.
-  - `sync/account.rs` submission doors spell
-    `.family(&self.registry.families.submission).cloned().clone()`: the second
-    clone copies the already-owned `Option<Slot>`. No behaviour effect.
+- **JMAP bare ids follow whichever account is primary at open, for mail and
+  PIM alike.** A bare id means "the family primary" (`Registry::object` for
+  mail, `sync/pim_route.rs` for contacts and calendars), resolved against the
+  primary of the current open. If a reopen finds a different primary, a
+  persisted bare id names an object in the new account; on a native-id
+  collision it is a different object, and a version minted by that read then
+  passes a versioned write too. Fix shape: owner-qualify every id, primary
+  included, resolve qualified ids against the current primary plus held
+  shares (so a demoted former primary still routes if access remains), and
+  invalidate legacy bare ids rather than guess. This re-keys every id a
+  consumer has stored, so it wants its own ruling. Documented as a known limit
+  in `reference/jmap.md` ("Shared address books and calendars") and at
+  `pim_route.rs`. Related: "JMAP send ids are bare when the Submission account
+  is not the primary Mail account" above.
+- **JMAP RSVP on the user's own calendar falls back to the sole attendee.**
+  `calendar_mapping::rsvp_participant_id` answers for the only non-owner
+  participant with an email when no `self_emails` address matches. That one
+  attendee may be someone else (an organizer opening their own meeting, or a
+  self_emails lookup that found nothing), so the user's RSVP rewrites another
+  person's status on the user's copy (no reply goes out for a guessed
+  participant). Shared calendars no longer take this path (they match the
+  owner's `ParticipantIdentity` addresses only). Candidate fix: match
+  `calendarAddress` against the primary account's `ParticipantIdentity`
+  addresses as the delegate path does, and refuse rather than guess.
 - **JMAP true-direction capability tests cover only Sieve and
   VacationResponse.** `true_sieve_and_vacation_flags_reach_the_wire` in
   `sync/capability_contract_tests.rs` opens the account through
@@ -798,6 +780,17 @@ Narrow edge cases, audits with no known defect, and design work.
   discard passes. Stamping the runner with its backfill attempt's validity
   (fusion stays on the scope fence) would close it. Low impact: the discarded
   attempt's retry re-meets any real barrier.
+- **A barrier incident the store refused stays in the writer's ledger.**
+  `Writer::record_barrier` (`crates/sync/src/engine/writer/ledger_ops.rs`)
+  applies the incident in place through `ledger.accrue()` before
+  `persist_ledger_only`, so when `put_ledger` fails the walk is told the
+  barrier was not recorded while the in-memory ledger keeps it; the next
+  unrelated ledger write persists it, and `scope_barrier_blocked` and
+  completion checks see it meanwhile. Its siblings `cross_waived_barriers` and
+  `operator_decision` stage and commit only after persistence. reference/sync.md
+  ("An incident the store refused is not an incident") covers only the
+  announcement. Likely low impact (the walk retries and re-records
+  idempotently), but staging it would make the writer state match the answer.
 
 ## Coverage gaps from the October 2026 hunt
 

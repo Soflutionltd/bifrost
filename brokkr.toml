@@ -37,13 +37,25 @@ features = ["dkim"]
 # sibling member cannot donate the features back and quietly turn this into a
 # fourth copy of the default sweep.
 #
-# This is the default feature set MINUS `calendars`, deliberately: the one cfg
-# the code actually branches on. The zero-feature build is the next entry's job.
+# This is the default feature set MINUS `calendars`, plus `sync`, so the
+# Account impl's calendars-off arms (the factory resolving no calendar route,
+# the disabled calendar doors) are typechecked and tested too. The zero-feature
+# build is `jmap-no-default`'s job.
 [[check]]
 name = "jmap-calendars-off"
 packages = ["bifrost-jmap"]
 no_default_features = true
-features = ["websockets", "mail", "contacts", "blob", "quota"]
+features = ["websockets", "mail", "contacts", "blob", "quota", "sync"]
+feature_unification = "selected"
+
+# The mirror image: default features plus `sync`, MINUS `contacts`. With the
+# calendars-off leg above it proves neither PIM family leans on the other's
+# code.
+[[check]]
+name = "jmap-contacts-off"
+packages = ["bifrost-jmap"]
+no_default_features = true
+features = ["websockets", "mail", "calendars", "blob", "quota", "sync"]
 feature_unification = "selected"
 
 # bifrost-jmap with NO features, resolved as `cargo install` would - per package,
@@ -83,6 +95,17 @@ feature_unification = "package"
 [[check]]
 name = "jmap-sync"
 packages = ["bifrost-jmap"]
+features = ["sync"]
+feature_unification = "package"
+
+# `sync` with neither `contacts` nor `calendars`: the Account impl built for a
+# mail-only consumer. `sync` does not enable the PIM features, so this shape is
+# reachable by any dependent that turns default features off; it did not
+# compile until this sweep existed.
+[[check]]
+name = "jmap-sync-pim-off"
+packages = ["bifrost-jmap"]
+no_default_features = true
 features = ["sync"]
 feature_unification = "package"
 

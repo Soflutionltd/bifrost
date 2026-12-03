@@ -771,6 +771,15 @@ Per-RFC features: `mail`, `calendars`, `contacts`, `blob`, `quota`. Each gates:
 - PushObject/PushNotification variants.
 - Test modules.
 
+`sync` enables neither `contacts` nor `calendars`. With a PIM feature off, the
+Account layer still builds: `sync/contacts.rs`, `sync/calendar_ops.rs` and
+`sync/calendar_mapping.rs` are compiled out, the factory resolves no primary
+and no shares for that family, and every door of the family answers
+`Unsupported(CapabilityUnavailable)` before I/O (`sync/pim_disabled.rs` stands
+in for the operations the account layer names). The `jmap-calendars-off`,
+`jmap-contacts-off` and `jmap-sync-pim-off` sweeps build and test the three
+reduced shapes.
+
 The Account layer under `crates/jmap/src/sync/` wires optional PIM capabilities at open. `contacts.rs` maps AddressBook/ContactCard methods onto the shared contact primitives (incl. JSContact postal addresses); `calendar_ops.rs` maps Calendar/CalendarEvent onto list/range/get/create/update/delete/RSVP/search. Create payloads stamp the mandatory top-level `@type` (`Card` / `Event`) and the `@type` on the nested RFC-defined objects (Name, EmailAddress, Phone, Organization, Title, Address, AddressComponent, Note; Participant, Location, RecurrenceRule, NDay). JSContact photo media is written with `kind: "photo"` (resource role, not a URI marker) so self-written photos read back; the read path filters on that kind.
 Range queries send a server-side `AND(inCalendar, after, before)` filter and apply `EventRange::admits` after hydration. This shared conservative guard retains recurring masters, all-day dates and floating local times: the server matches occurrences with timezone context that a comparison of the master cannot reproduce. Queries keep master ids rather than requesting expanded occurrence ids. Recurrence maps common RRULE fields to JSCalendar `recurrenceRules` and back; simple RDATE/EXDATE map through `recurrenceOverrides`. Unsupported outbound RRULE parts are rejected before Set construction, and the payload builders reject a failed conversion again on their own - a rule that does not convert is an error, never a cleared or omitted recurrence - so the refusal does not depend on `validate_shared_recurrence` having run first. Modified overrides, multiple rules, excluded rules, and unrecognized inbound recurrence components return `Unsupported` rather than being silently discarded. A `recurrenceOverrides` entry projects only when it is a bare addition or a bare `excluded`; anything that patches the occurrence itself fails hydration instead of handing back the master event with the modified occurrence missing.
 Single-contact reads and raw single-event reads (including event update and
@@ -789,7 +798,7 @@ including shared compatible-bound and exclusive-date-end validation. Reminder
 offsets and absolute triggers likewise use shared parsed timing types, with
 malformed provider triggers retained as `Unparsed` observations.
 
-Calendar page walks (`events_in_range`, `search`) reconcile their submitted ids the way `contacts.rs::reconcile_cards` does. Every id the `CalendarEvent/get` answer covered in neither `list` nor `notFound`, and every returned event `event_from_jmap` refuses (a modified recurrence override, multiple or excluded recurrence rules, an unknown participant role or status), rides `Page::failed_ids`; the rest of the page still returns. One unrepresentable event therefore costs its own row, not the walk - before this it failed the whole call, permanently, since the event does not go away. The single-event `get` door is unchanged: with no neighbours to protect it still returns the conversion error itself. `search`'s calendar filter is client-side, so when `EventSearchRequest.calendar_id` is set the server's `total` (which counts the unfiltered result set) is suppressed rather than reported as this walk's total; the cursor stays live, and a page whose every hit belonged to another calendar is legitimately empty with more pages behind it. `EventSearchRequest::include_cancelled` (default `false`) is the same kind of client-side post-filter (draft-26 has no status filter condition and `get_events` always hydrates `status`), so the server `total` is likewise suppressed unless `include_cancelled` is set and no calendar filter is; an absent JSCalendar `status` reads as `Confirmed` (the draft-26 default), leaving `Unknown` for unrecognized values only. Both calendar page walks (and both contact ones) page by anchor with a pinned `queryState`, not by integer position - see "PIM page cursors".
+Calendar page walks (`events_in_range`, `search`) reconcile their submitted ids the way `contacts.rs::reconcile_cards` does. Every id the `CalendarEvent/get` answer covered in neither `list` nor `notFound`, and every returned event `event_from_jmap` refuses (a modified recurrence override, multiple or excluded recurrence rules, an unknown participant role or status), rides `Page::failed_ids`; the rest of the page still returns. One unrepresentable event therefore costs its own row, not the walk - before this it failed the whole call, permanently, since the event does not go away. The single-event `get` door is unchanged: with no neighbours to protect it still returns the conversion error itself. `search`'s calendar filter is a server-side `inCalendar` condition (as `events_in_range`'s always was), so an event in several calendars matches a search of any of them and the server's `total` is this calendar's. A walk scoped to one calendar (a range, or a search naming one) projects that calendar as the event's `calendar_id` and `provenance.calendar_native` rather than the lexically first `calendarIds` member, after rechecking the hydrated membership: the query's condition held when the query ran, so an event whose valid `calendarIds` no longer contains the walk's calendar has left the view and is dropped, and one with no valid membership set (absent, empty, or a `false` member) rides `failed_ids`. Unscoped reads keep the lexically first member. `EventSearchRequest::include_cancelled` (default `false`) is a client-side post-filter (draft-26 has no status filter condition and `get_events` always hydrates `status`), so the server `total`, which counts the cancelled events dropped here, is suppressed unless `include_cancelled` is set; the cursor stays live, and a page whose every hit was cancelled is legitimately empty with more pages behind it; an absent JSCalendar `status` reads as `Confirmed` (the draft-26 default), leaving `Unknown` for unrecognized values only. Both calendar page walks (and both contact ones) page by anchor with a pinned `queryState`, not by integer position - see "PIM page cursors".
 
 `UNTIL` conversion and the start/duration write both need the event start timezone and time kind, which an `EventPatch` need not carry. `update` reads the current event (`CalendarEvent/get`, before hydration, so an event whose own recurrence is unrepresentable does not block the patch) for missing context: a recurrence-only patch carrying `UNTIL`, or a time patch that does not restate the conversion instruction. Supplied typed bounds determine the resulting mode unless `EventPatch::is_all_day` explicitly requests a conversion. A metadata or recurrence-only patch retains the stored mode. Time patches emit the matching `showWithoutTime`, so a date cannot accidentally leave a timed event at midnight. RFC 5545 `UNTIL` is converted, not copied: basic DATE and DATE-TIME syntax becomes an extended JSCalendar `LocalDateTime`, a zoned event's UTC UNTIL is resolved into the event timezone, and the inbound direction restores DATE for all-day events, floating DATE-TIME for floating events, or UTC DATE-TIME for zoned events. The inclusive bound is unchanged in both directions.
 Event time updates: JSCalendar derives end from `start` + `duration`, so a patch must carry both `start` and `end` (recomputing `duration`); a one-bound patch is rejected Unsupported rather than dropping the change or keeping a stale duration. Empty times: the projection yields an empty `start` for "the provider did not say", and this crate's own read path produces one (a server event with no `start` projects an empty start and `CalendarEvent.end` `None`; an absent `duration` is RFC 8984's `PT0S`, so an event with a start always has an end), so a read-modify-write can echo it. An empty (or whitespace-only) `start` is refused as `Request(Malformed)` naming `start` on create and patch, before any request (JSCalendar `start` is a mandatory LocalDateTime). An empty `end` on a patch means "no duration change": JSCalendar stores the end as `duration`, so the patch drops it, still applies `start`/`timeZone`, and leaves the stored `duration` alone (an empty end with no `start` writes no time fields). Encoding it would have sent `PT0S` and silently collapsed the event to zero length. A non-empty `start` or `end` that is not a date, a zoneless date-time or an RFC 3339 (UTC or offset) date-time is refused `Request(Malformed)` naming the field, before any request (`parse_time`, used by `validate_start`, `event_duration` and the `start` writer `jmap_time_from_shared`, which has no raw fallback, so no caller can put unparsed text on the wire); an all-day event additionally refuses offset date-times. An `end` before its `start`, or a timed pair mixing a zoneless date-time with an offset one (or a date with either), is refused naming `end`. `event_duration` has no fallback duration: nothing can write a `PT0S` for a time it could not read. An empty `end` on a create is refused `Unsupported` (an absent or `PT0S` duration is a zero-length event the caller never asked for), matching bifrost-google. All-day ends follow the exclusive `EventTime` contract: inbound end is `start + duration` days and outbound `duration` is `end - start` days (a single all-day event is start D / end D+1 / `P1D`), uniform with caldav/google/graph. JSCalendar has no DATE type, so an all-day start is written as midnight on its date (`2026-06-02T00:00:00`) with `showWithoutTime` carrying the all-day sense, and an inbound all-day time is truncated back to the shared bare date. `events_in_range` bounds become the query's `after` / `before` LocalDateTimes in the default Etc/UTC: an offset date-time is normalized to UTC, a bare date is midnight, a zoneless date-time passes as itself, and an empty or unparseable bound is refused `Request(Malformed)` naming `start` or `end` before any request, as the google and caldav range reads refuse theirs.
@@ -808,7 +817,22 @@ The crate-internal JMAP error type uses structured variants. No
   status, title and detail.
 - `Method(MethodError)` - JMAP method-level errors. `Set(SetError)` - per-object set errors.
 - Local request refusals: `RequestEncode`, `RequestCallLimit { max }`, `RequestSizeLimit { max, size }`, `NoPrimaryAccount { capability }`.
-- Response-shape failures: `EnvelopeDecode`, `ResultDecode { call_id, source }`, `MissingResponseField`, `CallNotFound`, `UnexpectedMethodResponse`, `IdNotFound`, `IdUnanswered`, `NotParsable`.
+- Response-shape failures: `EnvelopeDecode`, `ResultDecode { call_id, source }`, `MissingResponseField`, `CallNotFound`, `UnexpectedMethodResponse`, `ResponseAccountMismatch`, `IdNotFound`, `IdUnanswered`, `NotParsable`.
+
+**Response account check.** `Response::get` correlates a success answer by
+call id and method name, and then by account: `Request::push` records the
+`accountId` each call actually serialized (`CallHandle::wire_account`), and a
+success answer whose top-level `accountId` differs, is empty or is not a string
+is `ResponseAccountMismatch`. An omitted echo is refused too wherever the
+method's RFC requires one (`JmapMethod::ECHO_REQUIRED`, true by default);
+`Principal/getAvailability` is the one exception (draft-26 s2.2 specifies
+`list` alone), and an echo it does supply is still compared. Correlation alone
+cannot tell two accounts apart, so without this a server answering a
+colleague's `ContactCard/get` with the user's own same-id card would have it
+qualified and versioned as the colleague's. The implicit `Email/set` read
+through `get_method` is held to its `EmailSubmission/set` call's account (the
+same account); no caller reads a cross-account implicit answer. The check
+protects what the crate hands back; the server has already run the batch.
 - `InvalidUrl` - a URL or URL-component value the crate's own caller supplied is unusable. Sources include an empty session URL and an empty EventSource type list.
 - `MalformedSessionUrl { property, detail }` - a URL or URL template the SERVER published in its session is unusable: `apiUrl` and the `uploadUrl`, `downloadUrl` and `eventSourceUrl` templates (an unbalanced or unknown template variable, or not an absolute http or https URL; `uploadUrl` raises only at an upload and `eventSourceUrl` only when EventSource is used) and the WebSocket capability's `url` (an unparseable URI or a non-websocket scheme). The provider described itself wrongly, so this is never the caller's `InvalidUrl`.
 - `MalformedCapability { capability }` - an advertised capability whose object does not parse.
@@ -1314,7 +1338,8 @@ checkpoints intact. Moved result sets still use `ConcurrencyConflict`.
 
 The crate has one persisted payload codec in `sync/page_cursor.rs`, with
 anchored and positional variants serving three families of walk. It uses `search-3:` for mail search and
-`pim-3:<query method>:` for anchored walks. The entry points reject the other variant with
+`pim-4:<query method>:` for anchored walks (the retired `pim-3:` payload had no
+criteria binding and restarts paging). The entry points reject the other variant with
 `AccountError::invalid_page_cursor`; negative search positions, malformed and
 retired formats use that same restart-paging signal. Contact and calendar reject each other's query method. The ambiguous legacy `2:` format is retired: an Outlook user
 expects a wrong-collection cursor to restart paging rather than skip objects.
@@ -1328,18 +1353,29 @@ owner-qualified for a share. It is described under "Known limitations" below.
 `sync/page_cursor.rs`, and differ only in id type, query-builder type and
 diagnostic wording (each supplies them through the `PageKind` trait). They use
 an ANCHORED, state-pinned cursor
-instead. The payload is `pim-3:ContactCard/query:` or
-`pim-3:CalendarEvent/query:` followed by a JSON two-element array,
-`[anchor, queryState]`. JSON rather than a delimited pair on purpose: a JMAP
+instead. The payload is `pim-4:ContactCard/query:` or
+`pim-4:CalendarEvent/query:` followed by a JSON three-element array,
+`[anchor, queryState, criteria]`. JSON rather than a delimited list on purpose: a JMAP
 id and a `queryState` are both opaque and either may contain any character a
-delimiter could be, so a delimited pair has no unambiguous split, while JSON
-escapes its own contents and both halves round-trip verbatim. The persisted
+delimiter could be, so a delimited list has no unambiguous split, while JSON
+escapes its own contents and every element round-trips verbatim. The persisted
 cursor wraps that payload in the walked account's native accountId with the
 owner codec (`bind_account` / `unbind_account`), for the user's own account as
 for a colleague's: the same anchor and `queryState` strings can occur in two
 accounts, so the pin alone cannot tell the walks apart. A cursor bound to
 another account, or not bound at all (a pre-binding cursor), is refused with
 the restart-paging signal before I/O.
+
+`criteria` (`page_cursor::walk_criteria`) binds the walk's selection inside one
+account: SHA-256, hex, over the JSON of the query filter as sent plus any
+client-side selection the walk applies after hydration (event search's
+`include_cancelled`); page size is not part of it. Two address books, two
+calendars, two ranges or two search texts can share an anchor id and a state
+string, and without it a cursor from book A resumes book B after a foreign
+anchor. A cursor minted under other criteria gets the restart-paging signal
+too. Hashing keeps literal search text out of the persisted bytes; an unkeyed
+digest of a low-entropy query is guessable, so it is not a confidentiality
+guarantee.
 
 - A first page sends `position: 0` and captures the response's own
   `queryState` into the cursor it mints. A continuation sends `anchor` with
@@ -1358,9 +1394,10 @@ the restart-paging signal before I/O.
   afterwards would have already handed the caller items from a list it just
   decided was the wrong one.
 - The successor anchors on the LAST QUERY-RESULT id, never on a
-  post-hydration survivor. So a page whose every hit was dropped by calendar
-  search's client-side calendar filter, or by `events_in_range`'s local
-  overlap predicate, or by hydration, still names where the server continues
+  post-hydration survivor. So a page whose every hit was dropped by event
+  search's cancelled filter, by the scoped walks' membership recheck, by
+  `events_in_range`'s local overlap predicate, or by hydration, still names
+  where the server continues
   from and the walk goes on correctly.
 - A legacy, malformed or wrong-method payload is refused `Request(Malformed)` ("restart from
   the first page"), not reinterpreted: that covers the v1 bare integer (which
@@ -1731,8 +1768,10 @@ arrived) and, unless its primary cause already is one, the typed
 - The server's own session describing itself wrongly is terminal
   `Protocol(ContractViolation)` -> `ProviderContractViolation`, naming what
   was wrong: `MalformedSessionUrl` (the session property) and
-  `MalformedCapability` (the capability URI). `UnexpectedMethodResponse` takes
-  the same kind.
+  `MalformedCapability` (the capability URI). `UnexpectedMethodResponse` and
+  `ResponseAccountMismatch` take the same kind; on a write they also carry
+  `AttemptCause::unreadable_success()`, so partial-commit application reads
+  the write as `Uncertain` (it may have landed) rather than `NotApplied`.
 - Response-shape errors are the provider's, not the caller's:
   `EnvelopeDecode`, `ResultDecode` and `NotParsable` -> `Protocol(ParseFailed)`;
   `MissingResponseField` -> `Protocol(MissingField)`, all
@@ -1907,7 +1946,9 @@ user expects:
   `accountNotFound` or `forbidden` was revoked and is omitted (Outlook drops a
   calendar whose share was withdrawn); any other share failure fails the
   listing, because a collection missing from a successful answer reads as
-  deleted.
+  deleted. A collection answered without a usable id (absent or empty) is such
+  a failure (`MissingResponseField`): listing it under `""` would route it to
+  the user's own account, and dropping it would read as a deletion.
 - Collection-scoped doors (`contacts_list`, `contact_create`,
   `contact_search`, `events_in_range`, `event_create`, `event_search`) route by
   the named collection's owner; naming none means the family primary. There is
@@ -1917,18 +1958,51 @@ user expects:
   held share (revoked, or a primary-qualified id) is answered locally as a
   scoped `NotFound` and never sent to the primary: unlike mail's literal
   fallback, the user's own account takes no part in an operation on a vanished
-  colleague item.
+  colleague item. A family with no route at all (the session serves none, or
+  the crate was built without the feature) answers every door, qualified ids
+  included, `Unsupported(CapabilityUnavailable)` before I/O.
+- A per-item `/set` refusal on an update, delete or RSVP is scoped to the
+  consumer-facing contact or event id, so `notFound` reaches the consumer as
+  `NotFound` naming that object. A delete of a vanished contact or event stays
+  `NotFound`: the shared absent-target policy
+  (`AccountOperation::skips_absent_target`) absorbs absence for mail edits
+  only.
+- Known limit: a bare id means "the family primary" at the time of the call.
+  If a reopen finds a different contacts or calendars primary, a persisted
+  bare id names an object in the new primary, and on a native-id collision
+  that is another object. Mail has the same rule (`Registry::object`); the fix
+  is one owner-qualified identity for mail and PIM together, which re-keys the
+  consumer's stored ids, and is open work.
 - A contact or event move whose destination collection has a different
   declared owner than the object is refused `Request(Malformed)` before I/O.
-- Operations work natively inside (projection, the event search calendar
-  filter, the contact move read, patch construction) and qualify once at the
+- Operations work natively inside (projection, the scoped walks' calendar
+  membership recheck, the contact move read, patch construction) and qualify once at the
   caller-facing boundary: object and collection ids, memberships,
   `failed_ids`, created ids and error scopes. Provenance stays native.
-- Page cursors are bound to the native accountId of the walk (see "PIM page
-  cursors"), and versions already carry it (see "Caller versions on contact
-  and event mutations"), so neither can cross accounts.
-- RSVP on a colleague's calendar answers as the signed-in user, matching
-  `self_emails`; replying on the owner's behalf is not modelled.
+- Page cursors are bound to the native accountId and the criteria of the walk
+  (see "PIM page cursors"), and versions already carry the accountId (see
+  "Caller versions on contact and event mutations"), so neither can cross
+  accounts. Every success answer is also checked against the accountId its
+  call addressed (see "Response account check").
+- RSVP on a colleague's calendar answers for the calendar owner, as an Outlook
+  delegate answers on a manager's calendar: the participant whose
+  `calendarAddress` equals (RFC 3986 s6.2.2 normalisation as draft-26 asks:
+  scheme case-insensitive, percent-encoded unreserved characters decoded, the
+  `mailto` domain case-insensitive, local part exact) one of the shared account's
+  `ParticipantIdentity` addresses. Draft-26 scopes `mayRSVP` to exactly those
+  identities. No match, several, or no identity is `Unsupported` before the
+  write; there is no sole-attendee fallback on a shared calendar. On the
+  user's own calendar the participant is the one matching `self_emails`.
+- Every RSVP write is guarded by the state of the read its participant was
+  chosen from (`ifInState`), so a concurrent edit cannot redirect the answer
+  to another participant; a caller version that differs from that state is
+  `ConcurrencyConflict` before the write. The answer is sent to the organizer
+  (`sendSchedulingMessages: true`) only for a participant identified by
+  address: never for the own-calendar sole-attendee fallback, which may be
+  someone else. Nor is it sent when the event is the organizer's own
+  copy (`isOrigin`, where a status change would send a meeting update to the
+  attendees instead) or the new status is `NeedsAction` (draft-26 s5.9.2 sends
+  no REPLY for it).
 
 Capabilities advertise the contact and calendar doors when the family has a
 primary or any share. `contact_autocomplete` and `event_autocomplete` stay on
@@ -1968,7 +2042,7 @@ unscoped request in a share-only family refuses `CapabilityUnavailable`.
   account by another's offsets.
 - The search page cursor payload is versioned: `search-3:<position>:<queryState>`,
   owner-qualified for a share. It is the POSITIONAL encoding; the contact and
-  calendar page walks use the `pim-3:<query method>:` tag (anchored, see "PIM page
+  calendar page walks use the `pim-4:<query method>:` tag (anchored, see "PIM page
   cursors"), and each decoder rejects the other tag. Old search cursors with
   the shared `2:` tag are refused as `Request(Malformed)` and
   require restarting the search. Two things ride in it because a bare position

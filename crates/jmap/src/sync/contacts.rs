@@ -46,18 +46,18 @@ pub(crate) fn address_books_list(
             AccountOperation::AddressBooksList,
             |route| async move {
                 let response = route.call(AddressBookGet::new()).await?;
-                Ok(response
+                response
                     .into_list()
                     .into_iter()
                     .map(|book| {
-                        let mut book = address_book_from_jmap(book);
+                        let mut book = address_book_from_jmap(book)?;
                         book.id = SharedAddressBookId(route.qualify(&book.id.0));
                         if route.is_shared() {
                             book.is_default = false;
                         }
-                        book
+                        Ok(book)
                     })
-                    .collect())
+                    .collect()
             },
         )
         .await
@@ -80,22 +80,24 @@ pub(crate) fn list(
     page_cursor: Option<bifrost_types::PageCursor>,
 ) -> AccountFuture<Result<Page<ContactCard>, AccountError>> {
     Box::pin(async move {
+        let filter =
+            address_book.map(|book| ContactFilter::in_address_book(JmapAddressBookId::new(book.0)));
+        let criteria = super::page_cursor::walk_criteria(&filter);
         let cursor = ContactPages::decode_page_cursor(
             super::page_cursor::unbind_account(
                 page_cursor,
                 contacts.id_str(),
                 AccountOperation::ContactsList,
             )?,
+            &criteria,
             AccountOperation::ContactsList,
         )?;
         let mut query = ContactCardQuery::new()
             .limit(PAGE_LIMIT)
             .calculate_total(true);
         query = ContactPages::anchor_query(query, cursor.as_ref());
-        if let Some(book) = address_book {
-            query = query.filter(ContactFilter::in_address_book(JmapAddressBookId::new(
-                book.0,
-            )));
+        if let Some(filter) = filter {
+            query = query.filter(filter);
         }
         let query_response = contacts
             .call(query)
@@ -122,6 +124,7 @@ pub(crate) fn list(
                 query_response.ids(),
                 total,
                 query_response.query_state(),
+                &criteria,
                 AccountOperation::ContactsList,
             )?,
             contacts.id_str(),
@@ -193,6 +196,8 @@ pub(crate) fn create(
             .call(set)
             .await
             .map_err(to_acct_err(AccountOperation::ContactCreate))?;
+        // Unscoped on purpose: a create has no object id to name, and
+        // `notFound` is not a create SetError (RFC 8620 s5.3).
         let card = response
             .created(&create_id)
             .map_err(super::error::answer_error(AccountOperation::ContactCreate))?;
@@ -267,7 +272,12 @@ pub(crate) fn update(
             .map_err(to_acct_err(AccountOperation::ContactUpdate))?;
         response
             .updated(&id)
-            .map_err(super::error::answer_error(AccountOperation::ContactUpdate))?;
+            .map_err(super::error::scoped_answer_error(
+                AccountOperation::ContactUpdate,
+                bifrost_types::ErrorScope::Contact {
+                    id: ContactId(contacts.qualify(id.as_str())),
+                },
+            ))?;
         Ok(())
     })
 }
@@ -299,9 +309,18 @@ pub(crate) fn delete_if_version(
             .call(set)
             .await
             .map_err(to_acct_err(AccountOperation::ContactDelete))?;
+        // A vanished contact stays a scoped `NotFound`: the shared
+        // absent-target policy (`AccountOperation::skips_absent_target`)
+        // absorbs absence for mail edits only, so every provider answers a
+        // contact delete the same way.
         response
             .destroyed(&id)
-            .map_err(super::error::answer_error(AccountOperation::ContactDelete))
+            .map_err(super::error::scoped_answer_error(
+                AccountOperation::ContactDelete,
+                bifrost_types::ErrorScope::Contact {
+                    id: ContactId(contacts.qualify(id.as_str())),
+                },
+            ))
     })
 }
 
@@ -312,18 +331,6 @@ pub(crate) fn search(
     request: ContactSearchRequest,
 ) -> AccountFuture<Result<Page<ContactCard>, AccountError>> {
     Box::pin(async move {
-        let cursor = ContactPages::decode_page_cursor(
-            super::page_cursor::unbind_account(
-                request.page_cursor,
-                contacts.id_str(),
-                AccountOperation::ContactSearch,
-            )?,
-            AccountOperation::ContactSearch,
-        )?;
-        let limit = request
-            .limit
-            .and_then(|limit| usize::try_from(limit).ok())
-            .unwrap_or(PAGE_LIMIT);
         let text = crate::core::query::Filter::from(ContactFilter::text(request.query));
         let filter = match request.address_book_id {
             Some(book) => crate::core::query::Filter::and(vec![
@@ -334,6 +341,20 @@ pub(crate) fn search(
             ]),
             None => text,
         };
+        let criteria = super::page_cursor::walk_criteria(&filter);
+        let cursor = ContactPages::decode_page_cursor(
+            super::page_cursor::unbind_account(
+                request.page_cursor,
+                contacts.id_str(),
+                AccountOperation::ContactSearch,
+            )?,
+            &criteria,
+            AccountOperation::ContactSearch,
+        )?;
+        let limit = request
+            .limit
+            .and_then(|limit| usize::try_from(limit).ok())
+            .unwrap_or(PAGE_LIMIT);
         let query = ContactCardQuery::new()
             .limit(limit)
             .filter(filter)
@@ -364,6 +385,7 @@ pub(crate) fn search(
                 query_response.ids(),
                 total,
                 query_response.query_state(),
+                &criteria,
                 AccountOperation::ContactSearch,
             )?,
             contacts.id_str(),
@@ -481,14 +503,19 @@ fn reconcile_cards(
     Ok((cards, failed_ids))
 }
 
-fn address_book_from_jmap(book: crate::address_book::AddressBook) -> AddressBook {
+/// An address book without a usable id fails the listing it came from
+/// (`pim_route::union`): an empty id would route to the user's own account
+/// whatever account listed it, and silently dropping the row would read to
+/// the consumer as a deleted address book.
+fn address_book_from_jmap(book: crate::address_book::AddressBook) -> crate::Result<AddressBook> {
     let native = book
         .id
         .map(JmapAddressBookId::into_string)
-        .unwrap_or_default();
+        .filter(|id| !id.is_empty())
+        .ok_or(crate::Error::MissingResponseField("AddressBook id"))?;
     let rights = book.my_rights;
     let can_write = address_book_can_write(rights.as_ref());
-    AddressBook {
+    Ok(AddressBook {
         id: SharedAddressBookId(native.clone()),
         native_id: native.clone(),
         name: book.name.unwrap_or_else(|| "Address Book".to_string()),
@@ -502,7 +529,7 @@ fn address_book_from_jmap(book: crate::address_book::AddressBook) -> AddressBook
         can_create_contacts: can_write,
         can_update_contacts: can_write,
         can_delete_contacts: address_book_can_delete(rights.as_ref()),
-    }
+    })
 }
 
 fn address_book_can_write(rights: Option<&crate::address_book::AddressBookRights>) -> bool {
@@ -1124,6 +1151,28 @@ fn to_acct_err(operation: AccountOperation) -> impl Fn(crate::Error) -> AccountE
 mod tests {
     use super::*;
 
+    /// BITES the unusable-id refusal. An address book answered without an
+    /// id, or with an empty one, fails its route's listing instead of being
+    /// listed under `""` (which routes to the user's own account) or dropped
+    /// (which reads as a deleted book).
+    #[test]
+    fn an_address_book_without_a_usable_id_fails_the_listing() {
+        for book in [
+            json!({"name": "Payroll"}),
+            json!({"id": "", "name": "Payroll"}),
+        ] {
+            let book: crate::address_book::AddressBook =
+                serde_json::from_value(book).expect("address book");
+            assert!(matches!(
+                address_book_from_jmap(book),
+                Err(crate::Error::MissingResponseField(_))
+            ));
+        }
+        let book: crate::address_book::AddressBook =
+            serde_json::from_value(json!({"id": "b1"})).expect("address book");
+        assert_eq!(address_book_from_jmap(book).expect("usable").id.0, "b1");
+    }
+
     #[tokio::test]
     async fn a_single_contact_omitted_from_the_answer_is_retryable() {
         let client = crate::client::Client::with_transport(
@@ -1357,8 +1406,13 @@ mod tests {
         }
     }
 
+    /// The criteria of a listing that names no address book.
+    fn unscoped_list_criteria() -> String {
+        super::super::page_cursor::walk_criteria(&None::<ContactFilter>)
+    }
+
     /// Build a page cursor the way a real page would have minted it, so no
-    /// test hand-writes the encoding.
+    /// test hand-writes the encoding. It belongs to the unscoped listing.
     fn page_cursor(anchor: &str, query_state: &str) -> bifrost_types::PageCursor {
         super::super::page_cursor::bind_account(
             ContactPages::next_cursor(
@@ -1367,6 +1421,7 @@ mod tests {
                 &ids(&[anchor]),
                 Some(1_000),
                 query_state,
+                &unscoped_list_criteria(),
                 AccountOperation::ContactsList,
             )
             .expect("valid envelope"),
@@ -1809,11 +1864,34 @@ mod tests {
                     AccountOperation::ContactsList
                 )
                 .expect("bound to the walked account"),
+                &unscoped_list_criteria(),
                 AccountOperation::ContactsList
             )
             .expect("decodes"),
             Some(cursor("c1", "q-first"))
         );
+    }
+
+    /// BITES the criteria binding at the door: a cursor minted by the
+    /// unscoped listing does not resume a listing of one address book in the
+    /// same account, even though the anchor and `queryState` would fit.
+    #[tokio::test]
+    async fn a_cursor_from_another_address_book_restarts_paging() {
+        let transport = ScriptedQueryTransport::new(vec![]);
+        let error = list(
+            transport.route(),
+            Some(SharedAddressBookId("book-b".into())),
+            Some(page_cursor("c1", "q1")),
+        )
+        .await
+        .expect_err("another walk's cursor");
+        let expected = AccountError::invalid_page_cursor(
+            AccountOperation::ContactsList,
+            bifrost_types::Protocol::Jmap,
+            "x",
+        );
+        assert_eq!(error.kind(), expected.kind());
+        assert_eq!(error.recovery(), expected.recovery());
     }
 
     /// Answers every `ContactCard/query` with `anchorNotFound`: the card the

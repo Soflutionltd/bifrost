@@ -396,6 +396,18 @@ pub(crate) enum Error {
         call_id: String,
         expected: &'static str,
         actual: String,
+        /// The call was a write, so it may have taken effect.
+        write: bool,
+    },
+    /// Server returned a successful response whose top-level `accountId`
+    /// differs from the one the call addressed, or omits one the method's
+    /// RFC requires. `actual` is `None` for an omitted echo.
+    ResponseAccountMismatch {
+        call_id: String,
+        expected: String,
+        actual: Option<String>,
+        /// The call was a write, so it may have taken effect.
+        write: bool,
     },
     /// Requested object ID not found in a parse or blob-copy response, or in
     /// a fetched object list.
@@ -610,7 +622,23 @@ impl Display for Error {
                 call_id,
                 expected,
                 actual,
+                ..
             } => write!(f, "Call {call_id} returned {actual}, expected {expected}"),
+            Error::ResponseAccountMismatch {
+                call_id,
+                expected,
+                actual,
+                ..
+            } => match actual {
+                Some(actual) => write!(
+                    f,
+                    "Call {call_id} answered for account {actual}, expected {expected}"
+                ),
+                None => write!(
+                    f,
+                    "Call {call_id} answer omitted accountId, expected {expected}"
+                ),
+            },
             Error::IdNotFound(id) => write!(f, "Id {id} not found"),
             Error::IdUnanswered { id, context } => {
                 write!(f, "Id {id} unanswered in {} response", context.method)

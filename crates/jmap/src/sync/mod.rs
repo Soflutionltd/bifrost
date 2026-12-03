@@ -7,12 +7,15 @@
 
 mod account;
 mod blob;
+#[cfg(feature = "calendars")]
 mod calendar_mapping;
+#[cfg(feature = "calendars")]
 mod calendar_ops;
 mod capabilities;
 #[cfg(test)]
 mod capability_contract_tests;
 mod changes;
+#[cfg(feature = "contacts")]
 mod contacts;
 mod discover;
 mod error;
@@ -25,9 +28,16 @@ mod mail_set;
 mod mutation;
 mod page_cursor;
 mod pim;
+#[cfg(not(all(feature = "contacts", feature = "calendars")))]
+mod pim_disabled;
+#[cfg(not(feature = "calendars"))]
+use pim_disabled::calendar_ops;
+#[cfg(not(feature = "contacts"))]
+use pim_disabled::contacts;
 mod pim_route;
 mod push;
 mod registry;
+#[cfg(any(feature = "contacts", feature = "calendars"))]
 mod single_get;
 mod state;
 mod state_cache;

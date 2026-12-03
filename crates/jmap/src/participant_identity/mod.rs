@@ -1,5 +1,5 @@
-// Stage 4 (calendar conveniences) will wire these RFC types into the
-// Account impl; until then the module is fully built but unused.
+// Only `ParticipantIdentity/get` is wired (delegate RSVP on a shared
+// calendar); the rest of the method surface is built but unused.
 #![allow(dead_code)]
 
 pub(crate) mod get;

@@ -18,9 +18,23 @@ fn time(value: &str) -> EventTime {
 }
 
 /// Answers `CalendarEvent/query` with a fixed id list and total, and
-/// `CalendarEvent/get` with events in one calendar, so the client-side
-/// calendar filter in `search` has something to discard.
+/// `CalendarEvent/get` with events in calendar `other`. A query carrying an
+/// `inCalendar` condition for any other calendar matches nothing, as a
+/// server applying the condition would answer.
 struct SearchTransport;
+
+fn in_calendar_condition(filter: &Value) -> Option<&str> {
+    filter
+        .get("inCalendar")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            filter
+                .get("conditions")?
+                .as_array()?
+                .iter()
+                .find_map(in_calendar_condition)
+        })
+}
 
 // A double's `expect` asserts what the client sent; it is not an error path.
 #[allow(clippy::unwrap_in_result)]
@@ -35,6 +49,18 @@ impl crate::test_wire::ServerDouble for SearchTransport {
         let name = call[0].as_str().expect("method name").to_string();
         let call_id = call[2].as_str().expect("call id").to_string();
         let arguments = match name.as_str() {
+            "CalendarEvent/query"
+                if in_calendar_condition(&call[1]["filter"]).is_some_and(|c| c != "other") =>
+            {
+                json!({
+                    "accountId": "primary",
+                    "queryState": "q1",
+                    "canCalculateChanges": false,
+                    "position": 0,
+                    "total": 0,
+                    "ids": []
+                })
+            }
             "CalendarEvent/query" => json!({
                 "accountId": "primary",
                 "queryState": "q1",
@@ -218,6 +244,123 @@ async fn read_minted_event_versions_round_trip_through_writes() {
     }
 }
 
+/// BITES the unusable-id refusal for calendars, as for address books.
+#[test]
+fn a_calendar_without_a_usable_id_fails_the_listing() {
+    for calendar in [
+        json!({"name": "Payroll"}),
+        json!({"id": "", "name": "Payroll"}),
+    ] {
+        let calendar: crate::calendar::Calendar =
+            serde_json::from_value(calendar).expect("calendar");
+        assert!(matches!(
+            calendar_from_jmap(calendar),
+            Err(crate::Error::MissingResponseField(_))
+        ));
+    }
+}
+
+/// BITES reply delivery. An answer to an invitation is sent to the organizer
+/// (`sendSchedulingMessages: true`); a change back to `needs-action` sends
+/// nothing, as draft-26 s5.9.2 defines no REPLY for it. Every RSVP write is
+/// guarded by the state its participant was chosen from.
+#[tokio::test]
+async fn an_rsvp_is_sent_as_a_reply_unless_it_resets_to_needs_action() {
+    // The organizer's own copy (`isOrigin`) never sends: a status change
+    // there would go out as a meeting update to every attendee. Nor does a
+    // participant who was only guessed (no `self_emails` match, the sole
+    // attendee): replying in a stranger's name is worse than not replying.
+    let me = || vec!["attendee@example.test".to_string()];
+    for (status, origin, self_emails, send) in [
+        (RsvpStatus::Accepted, false, me(), true),
+        (RsvpStatus::NeedsAction, false, me(), false),
+        (RsvpStatus::Accepted, true, me(), false),
+        (RsvpStatus::Accepted, false, Vec::new(), false),
+    ] {
+        let transport = ScriptedQueryTransport::new(Vec::new());
+        let transport = if origin {
+            transport.with_origin()
+        } else {
+            transport
+        };
+        rsvp(
+            transport.account(),
+            self_emails,
+            EventId("one".into()),
+            status,
+        )
+        .await
+        .expect("rsvp");
+        let sets: Vec<Value> = transport
+            .calls()
+            .into_iter()
+            .filter(|(method, _)| method == "CalendarEvent/set")
+            .map(|(_, args)| args)
+            .collect();
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0]["sendSchedulingMessages"], json!(send), "{status:?}");
+        assert_eq!(sets[0]["ifInState"], json!("s1"), "{status:?}");
+    }
+}
+
+/// BITES the delegate wiring. On a colleague's calendar the participant is
+/// chosen from that account's `ParticipantIdentity` addresses, so the
+/// signed-in user's own addresses (here none match anyone) play no part.
+#[tokio::test]
+async fn a_shared_calendar_rsvp_answers_for_the_owners_identity() {
+    let transport = ScriptedQueryTransport::new(Vec::new());
+    let shared = CalendarRoute::shared((*transport.account()).clone());
+    rsvp(
+        shared,
+        vec!["me@example.test".into()],
+        EventId("one".into()),
+        RsvpStatus::Declined,
+    )
+    .await
+    .expect("rsvp");
+    let calls = transport.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "ParticipantIdentity/get",
+            "CalendarEvent/get",
+            "CalendarEvent/set"
+        ]
+    );
+    assert_eq!(
+        calls[2].1["update"]["one"]["participants/p1/participationStatus"],
+        json!("declined")
+    );
+
+    // The owner is not among the participants: refused before any write,
+    // even though the event's sole attendee would be the signed-in user's
+    // fallback guess.
+    let transport =
+        ScriptedQueryTransport::new(Vec::new()).with_identity("mailto:boss@example.test");
+    let shared = CalendarRoute::shared((*transport.account()).clone());
+    let error = rsvp(
+        shared,
+        vec!["me@example.test".into()],
+        EventId("one".into()),
+        RsvpStatus::Declined,
+    )
+    .await
+    .expect_err("no participant is the owner");
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventRsvp)
+    );
+    assert!(
+        transport
+            .calls()
+            .iter()
+            .all(|(method, _)| method != "CalendarEvent/set")
+    );
+}
+
 #[tokio::test]
 async fn caller_event_state_is_enforced_without_replacing_it() {
     for state in [Some("old"), Some("s1"), None] {
@@ -275,20 +418,26 @@ async fn caller_event_state_is_enforced_without_replacing_it() {
             result.unwrap();
         }
 
-        let calls = transport.calls();
-        for (_, args) in calls
+        let guards: Vec<Option<String>> = transport
+            .calls()
             .iter()
             .filter(|(method, _)| method == "CalendarEvent/set")
-        {
-            assert_eq!(args.get("ifInState").and_then(Value::as_str), state);
+            .map(|(_, args)| {
+                args.get("ifInState")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        // Update and delete carry the caller's state as given. RSVP picks
+        // its participant from a read, so its write is always guarded by
+        // the state that read saw ("s1"), and a caller version that differs
+        // from it is refused before the write is sent at all.
+        let caller = state.map(str::to_owned);
+        let mut expected_guards = vec![caller.clone(), caller];
+        if !stale {
+            expected_guards.push(Some("s1".to_owned()));
         }
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|(method, _)| method == "CalendarEvent/set")
-                .count(),
-            3
-        );
+        assert_eq!(guards, expected_guards, "caller state {state:?}");
     }
 }
 
@@ -418,12 +567,12 @@ async fn wrong_event_version_kind_is_refused_before_io() {
     assert!(transport.calls().is_empty());
 }
 
-/// The server total counts the unfiltered query result, so it is not
-/// the total of a walk that then discards every hit outside the
-/// requested calendar. Reporting it hands the consumer a number its
-/// own pages can never add up to.
+/// BITES the server-side calendar condition. A requested calendar is an
+/// `inCalendar` condition on the query, so the server's total is this
+/// calendar's total (here 0, against 9 unfiltered) and is reported.
+/// Dropping the condition from the wire reports the account-wide 9.
 #[tokio::test]
-async fn a_calendar_filtered_search_reports_no_server_total() {
+async fn a_calendar_filtered_search_reports_the_server_total() {
     let unfiltered = search(
         search_account(),
         EventSearchRequest {
@@ -447,12 +596,12 @@ async fn a_calendar_filtered_search_reports_no_server_total() {
     .await
     .expect("search");
     assert!(filtered.items.is_empty());
-    assert_eq!(filtered.estimated_total, None);
+    assert_eq!(filtered.estimated_total, Some(0));
 }
 
 /// On a colleague's calendar the requested calendar arrives native and the
-/// client-side filter compares native memberships; only the events handed
-/// back carry the owner. Qualifying before the filter would drop every hit.
+/// membership recheck compares native memberships; only the events handed
+/// back carry the owner. Qualifying before the recheck would drop every hit.
 #[tokio::test]
 async fn a_shared_calendar_search_filters_natively_and_qualifies_its_results() {
     let shared = CalendarRoute::shared((*search_account()).clone());
@@ -481,8 +630,8 @@ async fn a_shared_calendar_search_filters_natively_and_qualifies_its_results() {
 }
 
 /// The default search drops cancelled events client-side, and the
-/// server total (which counts them) is suppressed for the same reason as
-/// the calendar post-filter.
+/// server total (which counts them) is suppressed: the consumer could not
+/// reconcile it against the pages it receives.
 #[tokio::test]
 async fn a_default_search_drops_cancelled_events_and_reports_no_total() {
     let page = search(search_account(), EventSearchRequest::new("standup"))
@@ -917,7 +1066,7 @@ fn cursor(anchor: &str, query_state: &str) -> crate::sync::page_cursor::PageCurs
 }
 
 /// Build a page cursor the way a real page would have minted it, so no
-/// test hand-writes the encoding.
+/// test hand-writes the encoding. It belongs to `walk_range`'s walk.
 fn page_cursor(anchor: &str, query_state: &str) -> bifrost_types::PageCursor {
     crate::sync::page_cursor::bind_account(
         CalendarPages::next_cursor(
@@ -926,6 +1075,7 @@ fn page_cursor(anchor: &str, query_state: &str) -> bifrost_types::PageCursor {
             &event_ids(&[anchor]),
             Some(1_000),
             query_state,
+            &walked_range_criteria(),
             AccountOperation::EventsInRange,
         )
         .expect("valid envelope"),
@@ -982,6 +1132,10 @@ struct ScriptedQueryTransport {
     /// The `created` map a `CalendarEvent/set` answers with; `None`
     /// leaves every create unanswered.
     created: Option<Value>,
+    /// The one `calendarAddress` `ParticipantIdentity/get` lists.
+    identity: &'static str,
+    /// The `isOrigin` every hydrated event carries.
+    is_origin: bool,
 }
 
 impl ScriptedQueryTransport {
@@ -990,11 +1144,23 @@ impl ScriptedQueryTransport {
             pages: std::sync::Arc::new(std::sync::Mutex::new(pages.into())),
             calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             created: None,
+            identity: "MAILTO:attendee@EXAMPLE.test",
+            is_origin: false,
         }
+    }
+
+    fn with_origin(mut self) -> Self {
+        self.is_origin = true;
+        self
     }
 
     fn with_created(mut self, created: Value) -> Self {
         self.created = Some(created);
+        self
+    }
+
+    fn with_identity(mut self, identity: &'static str) -> Self {
+        self.identity = identity;
         self
     }
 
@@ -1063,10 +1229,12 @@ impl crate::test_wire::ServerDouble for ScriptedQueryTransport {
                         json!({
                             "id": id,
                             "calendarIds": {"cal": true},
+                            "isOrigin": self.is_origin,
                             "start": "2026-06-01T09:00:00",
                             "duration": "PT1H",
                             "participants": {"p1": {
                                 "email": "attendee@example.test",
+                                "calendarAddress": "mailto:attendee@example.test",
                                 "roles": {"attendee": true},
                                 "participationStatus": "needs-action"
                             }}
@@ -1103,6 +1271,12 @@ impl crate::test_wire::ServerDouble for ScriptedQueryTransport {
                 }
                 answer
             }
+            "ParticipantIdentity/get" => json!({
+                "accountId": "primary",
+                "state": "i1",
+                "list": [{"id": "pi1", "calendarAddress": self.identity}],
+                "notFound": []
+            }),
             other => panic!("unexpected method {other}"),
         };
         let response = json!({
@@ -1143,21 +1317,26 @@ fn calendar_session() -> crate::core::session::Session {
     .expect("session parses")
 }
 
+fn walked_range(page_cursor: Option<bifrost_types::PageCursor>) -> EventRange {
+    EventRange {
+        calendar_id: CalendarId("cal".to_string()),
+        start: time("2026-01-01T00:00:00Z"),
+        end: time("2027-01-01T00:00:00Z"),
+        limit: Some(2),
+        page_cursor,
+    }
+}
+
+/// The criteria `walk_range` binds its cursors to.
+fn walked_range_criteria() -> String {
+    crate::sync::page_cursor::walk_criteria(&range_filter(&walked_range(None)).expect("filter"))
+}
+
 async fn walk_range(
     transport: &ScriptedQueryTransport,
     page_cursor: Option<bifrost_types::PageCursor>,
 ) -> Result<Page<CalendarEvent>, AccountError> {
-    events_in_range(
-        transport.account(),
-        EventRange {
-            calendar_id: CalendarId("cal".to_string()),
-            start: time("2026-01-01T00:00:00Z"),
-            end: time("2027-01-01T00:00:00Z"),
-            limit: Some(2),
-            page_cursor,
-        },
-    )
-    .await
+    events_in_range(transport.account(), walked_range(page_cursor)).await
 }
 
 /// The happy path, and the only shape a continuation is allowed to
@@ -1324,6 +1503,7 @@ async fn a_first_page_pins_the_state_and_anchors_on_the_query_result() {
                 AccountOperation::EventsInRange
             )
             .expect("bound to the walked account"),
+            &walked_range_criteria(),
             AccountOperation::EventsInRange
         )
         .expect("decodes"),
@@ -1952,6 +2132,7 @@ fn unconvertible_and_unanswered_event_ids_ride_failed_ids() {
                 "recurrenceOverrides": {"2026-06-03T09:00:00": {"title": "moved"}}
             })),
         ],
+        None,
         AccountOperation::EventSearch,
     );
 
@@ -1973,10 +2154,56 @@ fn a_not_found_event_id_is_reported_once() {
         vec!["e0".to_string()],
         &[CalendarEventId::new("e0")],
         Vec::new(),
+        Some("cal"),
         AccountOperation::EventsInRange,
     );
     assert!(hydrated.events.is_empty());
     assert_eq!(hydrated.failed_ids, vec!["e0".to_string()]);
+}
+
+/// BITES the scoped projection. An event in calendars `a` and `b` walked in
+/// `b` is shown in `b` (the old lexically-first pick said `a`); one that left
+/// `b` after the query is out of the view; one with no usable membership is
+/// a hydration failure, not a move.
+#[test]
+fn a_scoped_walk_projects_its_own_calendar_and_rechecks_membership() {
+    let event = |id: &str, calendars: Value| {
+        jmap_event(json!({
+            "id": id,
+            "calendarIds": calendars,
+            "start": "2026-06-01T09:00:00",
+            "duration": "PT1H"
+        }))
+    };
+    let hydrated = reconcile_events(
+        ["both", "moved", "empty", "malformed", "false-member"]
+            .map(str::to_string)
+            .to_vec(),
+        &[],
+        vec![
+            event("both", json!({"a": true, "b": true})),
+            event("moved", json!({"a": true})),
+            event("empty", json!({})),
+            event("malformed", json!({"b": false})),
+            // Not a move out of `b`: a `false` member is malformed.
+            event("false-member", json!({"a": true, "b": false})),
+        ],
+        Some("b"),
+        AccountOperation::EventSearch,
+    );
+    assert_eq!(hydrated.events.len(), 1);
+    assert_eq!(hydrated.events[0].id.0, "both");
+    assert_eq!(hydrated.events[0].calendar_id.0, "b");
+    assert_eq!(
+        hydrated.events[0].provenance.calendar_native.as_deref(),
+        Some("b")
+    );
+    let mut failed_ids = hydrated.failed_ids;
+    failed_ids.sort();
+    assert_eq!(
+        failed_ids,
+        ["empty", "false-member", "malformed"].map(str::to_string)
+    );
 }
 
 #[test]
@@ -2431,8 +2658,13 @@ fn rsvp_patch_updates_single_participant_status_path() {
     }))
     .expect("participants");
 
-    let patch = jmap_rsvp_patch_from_participants(Some(&participants), &[], RsvpStatus::Accepted)
-        .expect("single attendee should patch");
+    let (patch, identified) = jmap_rsvp_patch_from_participants(
+        Some(&participants),
+        RsvpAs::SignedIn(&[]),
+        RsvpStatus::Accepted,
+    )
+    .expect("single attendee should patch");
+    assert!(!identified, "the sole attendee is a guess");
 
     assert_eq!(
         patch
@@ -2458,12 +2690,13 @@ fn rsvp_patch_uses_authenticated_email_for_multi_attendee_event() {
     }))
     .expect("participants");
 
-    let patch = jmap_rsvp_patch_from_participants(
+    let (patch, identified) = jmap_rsvp_patch_from_participants(
         Some(&participants),
-        &["two@example.test".to_string()],
+        RsvpAs::SignedIn(&["two@example.test".to_string()]),
         RsvpStatus::Declined,
     )
     .expect("authenticated attendee should patch");
+    assert!(identified);
 
     assert_eq!(
         patch
@@ -2488,10 +2721,83 @@ fn rsvp_patch_refuses_ambiguous_participants_without_authenticated_email() {
     }))
     .expect("participants");
 
-    let error = jmap_rsvp_patch_from_participants(Some(&participants), &[], RsvpStatus::Accepted)
-        .expect_err("ambiguous attendees should fail");
+    let error = jmap_rsvp_patch_from_participants(
+        Some(&participants),
+        RsvpAs::SignedIn(&[]),
+        RsvpStatus::Accepted,
+    )
+    .map(|_| ())
+    .expect_err("ambiguous attendees should fail");
 
     assert!(error.contains("multiple attendee participants"));
+}
+
+/// BITES delegate selection. On a colleague's calendar the participant
+/// answered for is the one whose `calendarAddress` is the owner's identity -
+/// not the signed-in user, not a participant whose `email` merely names the
+/// owner's mailbox, and never a sole-attendee guess.
+#[test]
+fn a_delegate_rsvp_answers_for_the_identity_matched_by_calendar_address() {
+    let participants: Map<String, Value> = serde_json::from_value(json!({
+        "me": {
+            "email": "me@example.test",
+            "calendarAddress": "mailto:me@example.test",
+            "roles": {"attendee": true}
+        },
+        "boss": {
+            "email": "other@example.test",
+            "calendarAddress": "MAILTO:Boss@EXAMPLE.test",
+            "roles": {"attendee": true}
+        },
+        "lookalike": {
+            "email": "Boss@example.test",
+            "calendarAddress": "mailto:scheduler@example.test",
+            "roles": {"attendee": true}
+        }
+    }))
+    .expect("participants");
+    let identities = ["mailto:Boss@example.test".to_string()];
+    let (patch, identified) = jmap_rsvp_patch_from_participants(
+        Some(&participants),
+        RsvpAs::Delegate(&identities),
+        RsvpStatus::Accepted,
+    )
+    .expect("the owner's participant");
+    assert!(identified);
+    assert_eq!(
+        patch
+            .properties
+            .get("participants/boss/participationStatus")
+            .and_then(Value::as_str),
+        Some("accepted")
+    );
+
+    // Percent-encoded unreserved characters are the characters themselves.
+    assert!(same_calendar_address(
+        "mailto:%42oss@example.test",
+        "MAILTO:Boss@EXAMPLE.test"
+    ));
+    assert!(same_calendar_address("mailto:a%2fb@x", "mailto:a%2Fb@x"));
+    assert!(!same_calendar_address("mailto:a%2Fb@x", "mailto:a/b@x"));
+
+    // The local part keeps its case: `boss@` is another mailbox.
+    let error = jmap_rsvp_patch_from_participants(
+        Some(&participants),
+        RsvpAs::Delegate(&["mailto:boss@example.test".to_string()]),
+        RsvpStatus::Accepted,
+    )
+    .expect_err("no participant is that identity");
+    assert!(error.contains("no participant"), "{error}");
+
+    // No identity at all is a refusal, not the sole-attendee fallback.
+    let sole: Map<String, Value> = serde_json::from_value(json!({
+        "p1": {"email": "x@example.test", "calendarAddress": "mailto:x@example.test"}
+    }))
+    .expect("participants");
+    assert!(
+        jmap_rsvp_patch_from_participants(Some(&sole), RsvpAs::Delegate(&[]), RsvpStatus::Accepted)
+            .is_err()
+    );
 }
 
 #[test]

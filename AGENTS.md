@@ -80,9 +80,15 @@ restatement, including this one.
 - `smtp-dkim` - `bifrost-smtp` with `dkim`, the one optional feature no member
   enables.
 - `jmap-calendars-off` - `bifrost-jmap` with its default features minus
-  `calendars`, pinned to `feature_unification = "selected"`. This is the only
-  leg that typechecks `#[cfg(not(feature = "calendars"))]` code and the
-  exhaustiveness arms that exist only for a calendars-off build.
+  `calendars`, plus `sync`, pinned to `feature_unification = "selected"`. It
+  typechecks `#[cfg(not(feature = "calendars"))]` code, the exhaustiveness
+  arms that exist only for a calendars-off build, and the Account layer's
+  disabled calendar doors.
+- `jmap-contacts-off` - the mirror image: default features minus `contacts`,
+  plus `sync`, `selected` unification.
+- `jmap-sync-pim-off` - `bifrost-jmap` with `sync` alone (neither PIM
+  feature), `package` unification: the mail-only Account build, which did not
+  compile before the sweep existed.
 - `jmap-no-default` - `bifrost-jmap` with no features at all, pinned to
   `feature_unification = "package"`: resolved per package, the way
   `cargo install` resolves, so no sibling member can donate a feature back.

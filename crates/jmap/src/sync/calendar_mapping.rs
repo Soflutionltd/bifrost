@@ -29,15 +29,20 @@ use jiff::tz::{Offset, TimeZone};
 use jiff::{Span, Timestamp, civil};
 use serde_json::{Map, Value, json};
 
-pub(super) fn calendar_from_jmap(calendar: JmapCalendar) -> Calendar {
+/// A calendar without a usable id fails the listing it came from
+/// (`pim_route::union`): an empty id would route to the user's own account
+/// whatever account listed it, and silently dropping the row would read to
+/// the consumer as a deleted calendar.
+pub(super) fn calendar_from_jmap(calendar: JmapCalendar) -> crate::Result<Calendar> {
     let native = calendar
         .id()
         .cloned()
         .map(JmapCalendarId::into_string)
-        .unwrap_or_default();
+        .filter(|id| !id.is_empty())
+        .ok_or(crate::Error::MissingResponseField("Calendar id"))?;
     let rights = calendar.my_rights();
     let can_write = rights_can_write(rights);
-    Calendar {
+    Ok(Calendar {
         id: CalendarId(native.clone()),
         native_id: native.clone(),
         name: calendar.name().unwrap_or("Calendar").to_string(),
@@ -51,7 +56,7 @@ pub(super) fn calendar_from_jmap(calendar: JmapCalendar) -> Calendar {
         can_create_events: can_write,
         can_update_events: can_write,
         can_delete_events: rights_can_delete(rights),
-    }
+    })
 }
 
 pub(super) fn event_from_jmap(
@@ -484,12 +489,32 @@ pub(super) fn merge_owner_participants(
     participants
 }
 
+/// Who an RSVP answers as.
+pub(super) enum RsvpAs<'a> {
+    /// The user's own calendar: the participant matching the signed-in
+    /// user's addresses.
+    SignedIn(&'a [String]),
+    /// A colleague's calendar: the participant whose `calendarAddress` is one
+    /// of that account's `ParticipantIdentity` addresses. An Outlook delegate
+    /// answering on a manager's calendar answers for the manager, and
+    /// draft-26 scopes `mayRSVP` to exactly those identities.
+    Delegate(&'a [String]),
+}
+
+/// The participation patch, and whether the participant it answers for was
+/// identified (an address match) rather than guessed (the sole-attendee
+/// fallback on the user's own calendar). Only an identified participant's
+/// answer is ever sent to the organizer: a guess may be someone else, and
+/// replying in their name is worse than a silent local status.
 pub(super) fn jmap_rsvp_patch_from_participants(
     participants: Option<&Map<String, Value>>,
-    self_emails: &[String],
+    answer_as: RsvpAs<'_>,
     status: RsvpStatus,
-) -> Result<CalendarEventPatch, &'static str> {
-    let participant_id = rsvp_participant_id(participants, self_emails)?;
+) -> Result<(CalendarEventPatch, bool), &'static str> {
+    let (participant_id, identified) = match answer_as {
+        RsvpAs::SignedIn(self_emails) => rsvp_participant_id(participants, self_emails)?,
+        RsvpAs::Delegate(addresses) => (delegate_participant_id(participants, addresses)?, true),
+    };
     let mut patch = CalendarEventPatch::default();
     patch.set_property(
         format!(
@@ -498,13 +523,16 @@ pub(super) fn jmap_rsvp_patch_from_participants(
         ),
         json!(rsvp_value(status)),
     );
-    Ok(patch)
+    Ok((patch, identified))
 }
 
+/// The participant the signed-in user answers as, and whether it was
+/// identified by one of `self_emails` (`true`) or is the sole-attendee guess
+/// (`false`).
 pub(super) fn rsvp_participant_id<'a>(
     participants: Option<&'a Map<String, Value>>,
     self_emails: &[String],
-) -> Result<&'a str, &'static str> {
+) -> Result<(&'a str, bool), &'static str> {
     let Some(participants) = participants else {
         return Err("JMAP event has no participants to RSVP");
     };
@@ -532,7 +560,7 @@ pub(super) fn rsvp_participant_id<'a>(
             })
             .collect::<Vec<_>>();
         match matches.as_slice() {
-            [id] => return Ok(id),
+            [id] => return Ok((id, true)),
             [] => {}
             _ => {
                 return Err("JMAP event has multiple participants matching the authenticated user");
@@ -540,12 +568,104 @@ pub(super) fn rsvp_participant_id<'a>(
         }
     }
     match candidates.as_slice() {
-        [(id, _)] => Ok(id),
+        [(id, _)] => Ok((id, false)),
         [] => Err("JMAP event has no attendee participant to RSVP"),
         _ => Err(
             "JMAP event has multiple attendee participants; authenticated attendee lookup is unavailable",
         ),
     }
+}
+
+/// The one participant a delegate answers for. Matched on `calendarAddress`
+/// alone, as draft-26 s4.2 ties a participant to an identity: a participant
+/// whose `email` names the owner's mailbox but whose scheduling address is
+/// another endpoint is not the owner. No candidate, several, or no identity
+/// at all is a refusal, never a guess: there is no sole-attendee fallback
+/// here, because the one attendee on a colleague's event may be anyone.
+fn delegate_participant_id<'a>(
+    participants: Option<&'a Map<String, Value>>,
+    addresses: &[String],
+) -> Result<&'a str, &'static str> {
+    if addresses.is_empty() {
+        return Err("shared JMAP calendar account lists no participant identity to answer as");
+    }
+    let Some(participants) = participants else {
+        return Err("JMAP event has no participants to RSVP");
+    };
+    let matches = participants
+        .iter()
+        .filter_map(|(id, value)| {
+            let address = value.as_object()?.get("calendarAddress")?.as_str()?;
+            addresses
+                .iter()
+                .any(|identity| same_calendar_address(identity, address))
+                .then_some(id.as_str())
+        })
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [id] => Ok(id),
+        [] => Err("no participant of this JMAP event is an identity of the shared calendar owner"),
+        _ => Err("several participants of this JMAP event match the shared calendar owner"),
+    }
+}
+
+/// URI equality after the syntax normalisation draft-26 s3 asks for (RFC
+/// 3986 s6.2.2): the scheme is case-insensitive, percent-encodings of
+/// unreserved characters are decoded and the rest compare with upper-case
+/// hex, and for `mailto:` the domain is case-insensitive. The local part keeps
+/// its case (RFC 5321 s2.4 lets `Manager@` and `manager@` be two mailboxes).
+/// Scheduling addresses are `mailto:` in practice; other schemes get the
+/// percent and scheme steps only, not host case or dot-segment removal.
+pub(super) fn same_calendar_address(a: &str, b: &str) -> bool {
+    fn split(uri: &str) -> Option<(&str, String)> {
+        uri.split_once(':')
+            .map(|(scheme, rest)| (scheme, normalize_percent(rest)))
+    }
+    let (Some((scheme_a, rest_a)), Some((scheme_b, rest_b))) = (split(a), split(b)) else {
+        return a == b;
+    };
+    if !scheme_a.eq_ignore_ascii_case(scheme_b) {
+        return false;
+    }
+    if !scheme_a.eq_ignore_ascii_case("mailto") {
+        return rest_a == rest_b;
+    }
+    match (rest_a.rsplit_once('@'), rest_b.rsplit_once('@')) {
+        (Some((local_a, domain_a)), Some((local_b, domain_b))) => {
+            local_a == local_b && domain_a.eq_ignore_ascii_case(domain_b)
+        }
+        _ => rest_a == rest_b,
+    }
+}
+
+/// RFC 3986 s6.2.2.1 and s6.2.2.2: decode `%XX` that encodes an unreserved
+/// character, and upper-case the hex of every other escape.
+fn normalize_percent(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escape = (bytes[index] == b'%')
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escape {
+            Some(byte) if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) => {
+                out.push(byte);
+                index += 3;
+            }
+            Some(byte) => {
+                out.extend(format!("%{byte:02X}").into_bytes());
+                index += 3;
+            }
+            None => {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
 pub(super) fn write_event_create(

@@ -14,6 +14,13 @@ pub(crate) trait JmapMethod: Serialize + Send {
     /// patches do not compose within one batch. No default, so every
     /// implementation states it.
     const REPLAY_SAFE: bool;
+    /// Whether a success answer to a call that put `accountId` on the wire
+    /// must echo it at the top level. True for every standard method (RFC
+    /// 8620 s5 and the per-object RFCs). A supplied echo is compared either
+    /// way (`Response::get`); this only decides whether omitting it is a
+    /// breach. `Principal/getAvailability` is the one exception: draft-26
+    /// s2.2 specifies its response as `list` alone.
+    const ECHO_REQUIRED: bool = true;
     type Cap: Capability;
     type Response: DeserializeOwned + Send;
 

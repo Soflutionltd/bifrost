@@ -19,10 +19,26 @@
 //! - A move between collections of different owners is refused before I/O,
 //!   because one `/set` cannot span two accounts.
 //!
+//! Known limit, not a contract: "bare means primary" is resolved against the
+//! primary of THIS open. If a reopen finds a different contacts or calendars
+//! primary, a persisted bare id names an object in the new account, and on a
+//! native-id collision that is a different object (a version minted later
+//! by that read then passes too). Mail resolves bare ids the same way
+//! (`Registry::object`), so the fix is one owner-qualified identity for both,
+//! primary included, which re-keys every id a consumer has stored. It is open
+//! work, not a PIM-local change.
+//!
 //! The operations receive a [`PimRoute`] and qualify every id they hand back
 //! (objects, collections, `failed_ids`, created ids, error scopes) through
 //! it, at the caller-facing boundary only: projections, filters and patch
 //! builders inside an operation keep working on native ids.
+
+// A build with neither PIM feature keeps only the refusing half (the
+// families exist, empty); qualification and listing have no caller there.
+#![cfg_attr(
+    not(any(feature = "contacts", feature = "calendars")),
+    allow(dead_code)
+)]
 
 use bifrost_types::{AccountError, AccountOperation, ErrorScope, ResourceKind};
 
@@ -185,6 +201,13 @@ impl<'a, C: Capability> PimFamily<'a, C> {
         kind: Operand,
         operation: AccountOperation,
     ) -> Result<(PimRoute<C>, String), AccountError> {
+        // With no route at all (the session serves no such family, or the
+        // crate was built without its feature) a cached colleague id is not
+        // a departed share: the whole family is unavailable, and saying so
+        // matches the unscoped answer.
+        if self.is_empty() {
+            return Err(self.unavailable(operation));
+        }
         let parsed = JmapRef::parse(raw);
         match parsed.owner {
             Owner::Primary => Ok((self.unscoped(operation)?, raw.to_owned())),
@@ -304,7 +327,52 @@ fn convert(operation: AccountOperation) -> impl Fn(crate::Error) -> AccountError
     }
 }
 
+/// Builds without the PIM features route through here too, so this runs in
+/// every sweep.
 #[cfg(test)]
+mod empty_family_tests {
+    use super::*;
+    use bifrost_types::{AccountErrorKind, UnsupportedReason};
+
+    /// BITES the empty-family guard in `route`. With no route at all (the
+    /// session serves no such family, or the feature is off) a cached
+    /// colleague id is not a departed share; it gets the same unavailable
+    /// refusal as an unscoped call. Without the guard the qualified id is
+    /// answered `NotFound`.
+    #[test]
+    fn an_empty_family_refuses_qualified_and_bare_ids_as_unavailable() {
+        let shares = PimShares::<crate::core::capability::Contacts>::default();
+        let family = PimFamily::new(None, &shares, "no contacts here");
+        let operation = AccountOperation::ContactGet;
+        for raw in [
+            JmapRef::encode(Owner::Shared("colleague"), "c1"),
+            "c1".to_owned(),
+        ] {
+            let Err(error) = family.route(&raw, Operand::Contact, operation) else {
+                panic!("{raw}: an empty family routes nothing");
+            };
+            assert_eq!(
+                error.kind(),
+                &AccountErrorKind::Unsupported(operation),
+                "{raw}"
+            );
+            assert_eq!(
+                error.unsupported_reason(),
+                Some(UnsupportedReason::CapabilityUnavailable),
+                "{raw}"
+            );
+        }
+        let Err(error) = family.route_container(None, Operand::AddressBook, operation) else {
+            panic!("an empty family routes nothing");
+        };
+        assert_eq!(
+            error.unsupported_reason(),
+            Some(UnsupportedReason::CapabilityUnavailable)
+        );
+    }
+}
+
+#[cfg(all(test, feature = "contacts"))]
 mod tests {
     use super::*;
     use crate::core::capability::Contacts;

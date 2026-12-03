@@ -881,7 +881,6 @@ impl Account for JmapAccount {
             .registry
             .family(&self.registry.families.submission)
             .cloned()
-            .clone()
         else {
             let err = super::error::unsupported_error(
                 AccountOperation::Send,
@@ -913,7 +912,6 @@ impl Account for JmapAccount {
             .registry
             .family(&self.registry.families.submission)
             .cloned()
-            .clone()
         else {
             let err = super::error::unsupported_error(
                 AccountOperation::Send,
@@ -1009,7 +1007,6 @@ impl Account for JmapAccount {
             .registry
             .family(&self.registry.families.submission)
             .cloned()
-            .clone()
         else {
             let err = super::error::unsupported_error(
                 AccountOperation::DraftSend,
@@ -1032,7 +1029,6 @@ impl Account for JmapAccount {
             .registry
             .family(&self.registry.families.submission)
             .cloned()
-            .clone()
             .filter(|_| self.registry.families.max_delayed_send != 0);
         let Some(submission) = cancellable else {
             let err = super::error::unsupported_error(
@@ -1057,7 +1053,6 @@ impl Account for JmapAccount {
             .registry
             .family(&self.registry.families.submission)
             .cloned()
-            .clone()
             .filter(|_| self.registry.families.max_delayed_send != 0);
         let Some(submission) = reschedulable else {
             let err = super::error::unsupported_error(
@@ -1137,8 +1132,7 @@ impl Account for JmapAccount {
         pim::identities_list(
             self.registry
                 .family(&self.registry.families.submission)
-                .cloned()
-                .clone(),
+                .cloned(),
         )
     }
 
@@ -1150,8 +1144,7 @@ impl Account for JmapAccount {
         pim::identity_update(
             self.registry
                 .family(&self.registry.families.submission)
-                .cloned()
-                .clone(),
+                .cloned(),
             identity,
             patch,
         )
@@ -1161,8 +1154,7 @@ impl Account for JmapAccount {
         pim::vacation_get(
             self.registry
                 .family(&self.registry.families.vacation)
-                .cloned()
-                .clone(),
+                .cloned(),
         )
     }
 
@@ -1170,19 +1162,13 @@ impl Account for JmapAccount {
         pim::vacation_set(
             self.registry
                 .family(&self.registry.families.vacation)
-                .cloned()
-                .clone(),
+                .cloned(),
             config,
         )
     }
 
     fn quota_get(&self) -> AccountFuture<Result<Option<QuotaInfo>, AccountError>> {
-        pim::quota_get(
-            self.registry
-                .family(&self.registry.families.quota)
-                .cloned()
-                .clone(),
-        )
+        pim::quota_get(self.registry.family(&self.registry.families.quota).cloned())
     }
 
     fn filters_list(&self) -> AccountFuture<Result<Vec<ServerFilter>, AccountError>> {
@@ -1298,6 +1284,11 @@ impl Account for JmapAccount {
         mut patch: ContactPatch,
     ) -> AccountFuture<Result<(), AccountError>> {
         let operation = AccountOperation::ContactUpdate;
+        let family = self.contacts_family();
+        if family.is_empty() {
+            // Unavailable outranks the cross-owner move check below.
+            return refused(family.unavailable(operation));
+        }
         let routed = (|| {
             if let Some(book) = &patch.address_book_id {
                 let native = super::pim_route::same_owner_destination(
@@ -1308,8 +1299,7 @@ impl Account for JmapAccount {
                 )?;
                 patch.address_book_id = Some(AddressBookId(native));
             }
-            self.contacts_family()
-                .route(&contact.0, Operand::Contact, operation)
+            family.route(&contact.0, Operand::Contact, operation)
         })();
         match routed {
             Ok((route, native)) => contacts::update(route, ContactId(native), patch),
@@ -1463,6 +1453,11 @@ impl Account for JmapAccount {
         mut patch: EventPatch,
     ) -> AccountFuture<Result<(), AccountError>> {
         let operation = AccountOperation::EventUpdate;
+        let family = self.calendars_family();
+        if family.is_empty() {
+            // Unavailable outranks the cross-owner move check below.
+            return refused(family.unavailable(operation));
+        }
         let routed = (|| {
             if let Some(calendar) = &patch.calendar_id {
                 let native = super::pim_route::same_owner_destination(
@@ -1473,8 +1468,7 @@ impl Account for JmapAccount {
                 )?;
                 patch.calendar_id = Some(CalendarId(native));
             }
-            self.calendars_family()
-                .route(&event.0, Operand::Event, operation)
+            family.route(&event.0, Operand::Event, operation)
         })();
         match routed {
             Ok((route, native)) => calendar_ops::update(route, EventId(native), patch),

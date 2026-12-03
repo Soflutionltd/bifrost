@@ -19,6 +19,11 @@ pub(crate) struct CallHandle<M: JmapMethod> {
     pub(crate) answer_context: super::answer::AnswerContext,
     pub(crate) method_refusals: crate::client::MethodRefusals,
     pub(crate) account_id: String,
+    /// The `accountId` this call actually put on the wire, read back from
+    /// its serialized arguments; `None` for an accountless method. A success
+    /// answer is checked against it (`Response::get`). Kept apart from
+    /// `account_id`, which keys refusal history even for accountless calls.
+    pub(crate) wire_account: Option<String>,
     pub(crate) _phantom: PhantomData<M>,
 }
 
@@ -189,6 +194,8 @@ impl<'x, C: Capability> Request<'x, C> {
             from: Option<serde::de::IgnoredAny>,
             #[serde(rename = "destroyFromIfInState")]
             destroy: Option<serde::de::IgnoredAny>,
+            #[serde(rename = "accountId")]
+            account: Option<String>,
         }
         let guards: Guards =
             serde_json::from_str(arguments.get()).map_err(crate::Error::RequestEncode)?;
@@ -201,14 +208,10 @@ impl<'x, C: Capability> Request<'x, C> {
         // Accountless methods (notably PushSubscription/get and /set) remain
         // legal without primary accounts. Inspect the actual wire member so
         // this guard follows each method's accountId serialization contract.
-        if self.account_id.as_str().is_empty() {
-            let value: serde_json::Value =
-                serde_json::from_str(arguments.get()).map_err(crate::Error::RequestEncode)?;
-            if value.get("accountId").is_some() {
-                return Err(crate::Error::NoPrimaryAccount {
-                    capability: M::Cap::URI,
-                });
-            }
+        if self.account_id.as_str().is_empty() && guards.account.is_some() {
+            return Err(crate::Error::NoPrimaryAccount {
+                capability: M::Cap::URI,
+            });
         }
 
         for uri in method.additional_capabilities() {
@@ -233,6 +236,7 @@ impl<'x, C: Capability> Request<'x, C> {
         Ok(CallHandle {
             method_refusals: std::sync::Arc::clone(&self.client.method_refusals),
             account_id: self.account_id.to_string(),
+            wire_account: guards.account,
             answer_context,
             call_id,
             _phantom: PhantomData,

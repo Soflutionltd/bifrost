@@ -94,8 +94,10 @@ impl Response {
                         call_id,
                         expected: expected_method,
                         actual: method_name,
+                        write: context.write,
                     });
                 }
+                check_account_echo::<M>(handle.wire_account.as_deref(), &raw, &call_id, context)?;
                 let mut response = serde_json::from_str(raw.get())
                     .map_err(|source| crate::Error::ResultDecode { call_id, source })?;
                 M::stamp_response(&mut response, context);
@@ -159,6 +161,64 @@ impl Response {
             created_ids,
         })
     }
+}
+
+/// Refuse a success answer that names a different account than the call put
+/// on the wire.
+///
+/// Correlation by call id and method name cannot tell two accounts apart: a
+/// server that answers a `ContactCard/get` sent to a colleague's account with
+/// the user's own same-id card would otherwise have it qualified as the
+/// colleague's and stamped with the colleague's version. Routing to several
+/// accounts (shared mail, address books, calendars) makes that a live hazard,
+/// so the echo is the evidence: a different or empty echo is always refused,
+/// and an absent one is refused wherever the method's RFC requires it
+/// ([`JmapMethod::ECHO_REQUIRED`]). The implicit response read through
+/// [`Response::get_method`] is held to the explicit call's account; the one
+/// in-crate implicit response (`Email/set` after `EmailSubmission/set`) runs
+/// in that same account. A cross-account implicit answer (`/copy` with
+/// `onSuccessDestroyOriginal` destroys in `fromAccountId`) would need its
+/// own expectation; no caller reads one.
+///
+/// This protects what the crate hands back. The server has already executed
+/// the batch, including any calls referencing this result.
+fn check_account_echo<M: JmapMethod>(
+    expected: Option<&str>,
+    raw: &serde_json::value::RawValue,
+    call_id: &str,
+    context: super::answer::AnswerContext,
+) -> crate::Result<()> {
+    /// `Some` for any supplied value, `null` included, so an explicit null
+    /// is a non-string echo rather than an omitted one.
+    fn supplied<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<serde_json::Value>, D::Error> {
+        serde_json::Value::deserialize(deserializer).map(Some)
+    }
+    #[derive(Deserialize)]
+    struct Echo {
+        #[serde(rename = "accountId", default, deserialize_with = "supplied")]
+        account: Option<serde_json::Value>,
+    }
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let echo = serde_json::from_str::<Echo>(raw.get())
+        .ok()
+        .and_then(|echo| echo.account);
+    let actual = match echo {
+        Some(serde_json::Value::String(actual)) if actual == expected => return Ok(()),
+        None if !M::ECHO_REQUIRED => return Ok(()),
+        Some(serde_json::Value::String(actual)) => Some(actual),
+        Some(other) => Some(other.to_string()),
+        None => None,
+    };
+    Err(crate::Error::ResponseAccountMismatch {
+        call_id: call_id.to_owned(),
+        expected: expected.to_owned(),
+        actual,
+        write: context.write,
+    })
 }
 
 /// Split raw `methodResponses` entries into success payloads and decoded
