@@ -1292,13 +1292,11 @@ supplied From (including a clear) takes precedence. The identity is resolved
 on the caller's patch before any merge with the stored draft, so a stored From
 never masks the identity the caller asked for.
 
-An HTTP 5xx from an immediate send's request that includes an
-`EmailSubmission/set` create leaves submission uncertain and requires
-observation before retry. A reschedule's replacement create follows the
-write-leg classifier described under error mapping instead, so a 501 there is
-a proven refusal. A
-method-level or per-item refusal that proves the submission was rejected
-retains its existing handling.
+An immediate send's request that includes an `EmailSubmission/set` create
+uses the same wire refusal evidence as a reschedule's replacement create.
+A 501 with no earlier possibly committing attempt is a proven refusal. An
+ambiguous 5xx leaves submission uncertain and requires observation before
+retry. Method-level and per-item submission refusals keep their typed handling.
 
 **Draft update is a replacement Email.** RFC 8621 section 4.6 lets a client change only `keywords` and `mailboxIds` on
 a stored Email, so `draft_update` (`sync/pim/draft_update.rs`, pure edits in
@@ -1824,37 +1822,34 @@ arrived) and, unless its primary cause already is one, the typed
   `shared_scope_error` intercepts this into `AccountError::revoke_foreign_scope` ->
   `SyncState(ScopeRevoked)` -> `Engine(DisableScope(scope))` (quarantine
   one scope, not the account); a primary scope stays terminal.
-- `Problem(limit)` splits on its `limit` property: `maxConcurrentRequests`
-  and `maxConcurrentUpload` ->
-  `Server(RateLimited)` with account throttle scope and the server's retry hint;
-  `maxSizeRequest`, `maxCallsInRequest` and `maxObjectsIn*` ->
-  `Request(PayloadTooLarge)` -> terminal `ProviderRefused`, without throttle
-  metadata. An enterprise user with an oversized attachment or request expects
-  to reduce the input, rather than retry it unchanged or report a client bug.
-  A missing or unknown limit uses the shared HTTP status fallback; without a
-  status it is `Protocol(Unknown)`.
-  `Problem(unknownCapability)` -> `SyncState(CapabilityChanged)` ->
-  `Engine(RestartAccount)`; `Problem(notJSON | notRequest)` ->
-  `Protocol(ContractViolation)`. A problem document of any other type is
-  classified by the shared `bifrost_net::classify_status` table (the document's
-  own `status`, else the carrying net error's). This is the same fallback as a
-  plain transport body: 408/502/503/504 are unavailable, 507 is quota exhausted
-  with account throttle scope, and other 5xx retain a status-bearing server
-  error. 409/412 are state conflicts, 400/422 are malformed requests, and 413 is
-  `Request(PayloadTooLarge)`.
-  Scope-less 404 remains `Server(Error { 404 })`; cursor-scoped 410 invalidates
-  that cursor. No status at all is `Protocol(Unknown)`. Enterprise users should
-  get the same recovery when the server changes only its error body format.
-- Which net error shape carried the problem document decides where its
-  evidence lives, and the crate reads all of them. `Error::Status` is the
-  *only* variant bifrost-net produces for a terminal HTTP status, and a
-  429 or 5xx never takes that path (the retry loop consumes it and hands
-  back `RateLimited` / `RetryBudgetExhausted` with the final response
-  preserved), so `TransportError::from_net` lifts the body back out of
-  that evidence and `retry_after_from_net` reads the hint from the
-  parsed field, the recorded history, *and* the response's own
-  `Retry-After` header. `AuthLost` is the deliberate exception: its 401
-  classification and transmission evidence stay bifrost-net's.
+- The wire HTTP status drives recovery for problem documents. A recognized
+  JMAP problem can refine a generic 400 or 422 when its body status is
+  absent or matches the wire. When the wire status is unavailable, the
+  problem's type and reported status supply the classification. Typed
+  problem codes remain in the diagnostics even when the wire drives recovery.
+- When a problem can refine the classification, `Problem(limit)` splits on
+  its `limit` property. `maxConcurrentRequests` and `maxConcurrentUpload`
+  map to `Server(RateLimited)` with account throttle scope and the server's
+  retry hint. `maxSizeRequest`, `maxCallsInRequest` and `maxObjectsIn*` map to
+  `Request(PayloadTooLarge)` and terminal `ProviderRefused`. An enterprise
+  user with an oversized attachment or request expects to be able to reduce
+  the input. `Problem(unknownCapability)` maps to
+  `SyncState(CapabilityChanged)` and `Engine(RestartAccount)`.
+  `Problem(notJSON | notRequest)` maps to `Protocol(ContractViolation)`.
+  Unknown types and missing or unknown limits use the shared HTTP status
+  table. With no status available they map to `Protocol(Unknown)`.
+- Shared HTTP classification preserves 429 throttling, 408/502/503/504
+  unavailability, 507 quota exhaustion and status-bearing server errors for
+  other 5xx responses. 409/412 indicate state conflicts, 400/422 malformed
+  requests and 413 a payload limit. Scope-less 404 remains
+  `Server(Error { 404 })`, and cursor-scoped 410 invalidates that cursor.
+  Enterprise users should get the same recovery when the server sends a
+  throttle as plain text or as a problem document.
+- The transport reads a problem document from `Error::Status` or the final
+  response carried by `RateLimited` or `RetryBudgetExhausted`. Retry advice
+  uses the final response's `Retry-After` header or the parsed rate-limit hint.
+  `AuthLost` retains bifrost-net's typed 401 classification and transmission
+  evidence.
 - `Transport(_)` always carries either local or bifrost-net provenance.
   The local branch maps `InvariantViolated` to `Internal(InvariantViolated)`
   and `LimitExceeded` to `Internal(LimitExceeded)`. Both are non-retryable.
@@ -2288,8 +2283,8 @@ says otherwise (a 429, 401, 405 or 501 with no earlier possibly-committing
 attempt), or it is a bare 4xx carrying a recognized RFC 8620 s3.6.1
 request-level problem (`unknownCapability`, `notJSON`, `notRequest`, or
 `limit` naming its limit) whose body `status`, if any, matches the wire. A
-generic problem body is no evidence either way, and a 5xx stays uncertain
-whatever its body says. An enterprise user expects a throttled save or
+generic problem body is no evidence either way, and the body of a 5xx
+cannot establish refusal. An enterprise user expects a throttled save or
 reschedule to be plainly retryable, and never to be offered a blind retry of
 one that may have landed. A wrong-method or wrong-account answer to a write is
 already Uncertain in its leaf.

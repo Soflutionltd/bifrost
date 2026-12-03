@@ -1509,16 +1509,30 @@ fn convert_problem(
     ctx: JmapErrorContext,
 ) -> AccountError {
     let net_status = transport.as_ref().and_then(|t| status_from_net(t.net()));
-    let status_u32 = details.status().or(net_status);
-    let status_u16 = status_u32.and_then(|s| u16::try_from(s).ok());
+    let status_u16 = net_status.or_else(|| details.status().and_then(|s| u16::try_from(s).ok()));
     let retry_hint = transport
         .as_ref()
         .and_then(|t| retry_after_from_net(t.net()));
 
-    let primary = match (details.error(), details.limit(), status_u16) {
+    let classify_http = |status| {
+        bifrost_net::classify_status(
+            status,
+            ctx.scope().as_ref(),
+            retry_hint,
+            bifrost_net::StatusPolicy::default(),
+        )
+    };
+    // A consistent JMAP problem can explain a generic bad request. Keep
+    // specific wire recovery (including 429 and Retry-After) even when an
+    // intermediary supplies a recognized JMAP problem type.
+    let use_wire = net_status
+        .filter(|&status| !matches!(status, 400 | 422) || !details.is_request_refusal(status));
+    let primary = match (use_wire, details.error(), details.limit(), status_u16) {
+        (Some(status), _, _, _) => classify_http(status),
         // Concurrent uploads and API requests both recover when in-flight work
         // finishes. An Outlook user expects a retry, not an input-error prompt.
         (
+            None,
             ProblemType::JMAP(JMAPError::Limit),
             Some("maxConcurrentRequests" | "maxConcurrentUpload"),
             _,
@@ -1528,7 +1542,7 @@ fn convert_problem(
         }),
         // An enterprise user expects an oversized attachment or request to
         // identify the input limit, not retry the same payload indefinitely.
-        (ProblemType::JMAP(JMAPError::Limit), Some(limit), _)
+        (None, ProblemType::JMAP(JMAPError::Limit), Some(limit), _)
             if matches!(limit, "maxSizeRequest" | "maxCallsInRequest")
                 || limit.starts_with("maxObjectsIn") =>
         {
@@ -1536,7 +1550,7 @@ fn convert_problem(
                 detail: DiagnosticText::support_only("JMAP request exceeds a provider input limit"),
             })
         }
-        (ProblemType::JMAP(JMAPError::UnknownCapability), _, _) => {
+        (None, ProblemType::JMAP(JMAPError::UnknownCapability), _, _) => {
             PrimaryCause::State(StateCause::CapabilityChanged { delta: None })
         }
         // The server claims our request was not JSON or not a valid
@@ -1544,7 +1558,7 @@ fn convert_problem(
         // (any deserialization issue is caught locally before the
         // request leaves), so the server's claim is a protocol contract
         // violation, not a client bug. Per jmap-F2.
-        (ProblemType::JMAP(JMAPError::NotJSON | JMAPError::NotRequest), _, _) => {
+        (None, ProblemType::JMAP(JMAPError::NotJSON | JMAPError::NotRequest), _, _) => {
             PrimaryCause::Protocol {
                 kind: ProtocolErrorKind::ContractViolation,
                 wire: WireCause::MalformedResponse {
@@ -1557,15 +1571,10 @@ fn convert_problem(
         }
         // An absent or unfamiliar limit does not itself prove throttling.
         // Use HTTP evidence when present, just as for an unknown problem type.
-        (ProblemType::JMAP(JMAPError::Limit) | ProblemType::Other(_), _, Some(status)) => {
-            bifrost_net::classify_status(
-                status,
-                ctx.scope().as_ref(),
-                retry_hint,
-                bifrost_net::StatusPolicy::default(),
-            )
+        (None, ProblemType::JMAP(JMAPError::Limit) | ProblemType::Other(_), _, Some(status)) => {
+            classify_http(status)
         }
-        (error @ (ProblemType::JMAP(JMAPError::Limit) | ProblemType::Other(_)), _, None) => {
+        (None, error @ (ProblemType::JMAP(JMAPError::Limit) | ProblemType::Other(_)), _, None) => {
             PrimaryCause::Protocol {
                 kind: ProtocolErrorKind::Unknown,
                 wire: wire_for_problem(error),
@@ -1624,29 +1633,30 @@ fn wire_for_problem(error: &ProblemType) -> WireCause {
 /// are reachable: `Status` for a terminal 4xx, and `RateLimited` /
 /// `RetryBudgetExhausted` for a 429 / 5xx whose problem body the
 /// transport lifted out of the preserved final response.
-fn status_from_net(net: Option<&bifrost_net::Error>) -> Option<u32> {
-    match net? {
-        bifrost_net::Error::Status { code, .. } => Some(u32::from(code.as_u16())),
-        bifrost_net::Error::RateLimited { final_response, .. } => {
-            Some(u32::from(final_response.status.as_u16()))
-        }
-        bifrost_net::Error::RetryBudgetExhausted {
+pub(super) fn status_from_net(net: Option<&bifrost_net::Error>) -> Option<u16> {
+    match net?.terminal() {
+        bifrost_net::Error::Status { code, .. } => Some(code.as_u16()),
+        bifrost_net::Error::RateLimited { final_response, .. }
+        | bifrost_net::Error::RetryBudgetExhausted {
             final_response: Some(final_response),
             ..
-        } => Some(u32::from(final_response.status.as_u16())),
+        } => Some(final_response.status.as_u16()),
         _ => None,
     }
 }
 
-/// The server's lossless retry hint for a problem-details response.
+/// The server's lossless retry hint for the final problem-details response.
 fn retry_after_from_net(net: Option<&bifrost_net::Error>) -> Option<RetryHint> {
     match net?.terminal() {
         bifrost_net::Error::Status { headers, .. } => retry_after_header(headers),
-        bifrost_net::Error::RateLimited { retry_after, .. } => *retry_after,
+        bifrost_net::Error::RateLimited {
+            retry_after,
+            final_response,
+        } => retry_after_header(&final_response.headers).or(*retry_after),
         bifrost_net::Error::RetryBudgetExhausted {
-            retry_after_history,
+            final_response: Some(final_response),
             ..
-        } => retry_after_history.last().copied(),
+        } => retry_after_header(&final_response.headers),
         _ => None,
     }
 }
@@ -2696,6 +2706,42 @@ mod tests {
         assert_eq!(advice.throttle_scope, Some(ThrottleScope::Account));
     }
 
+    #[test]
+    fn wire_throttle_survives_recognized_problem_types() {
+        for body in [
+            br#"{"type":"urn:ietf:params:jmap:error:notRequest","status":429}"#.as_slice(),
+            br#"{"type":"urn:ietf:params:jmap:error:notRequest","status":400}"#,
+            br#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxSizeRequest"}"#,
+            br#"{"type":"about:blank","status":400}"#,
+        ] {
+            let error = into_account_error(
+                from_net(bifrost_net::Error::RateLimited {
+                    retry_after: Some(RetryHint::After(Duration::from_secs(30))),
+                    final_response: bifrost_net::FinalResponse {
+                        status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                        headers: retry_after_headers("30"),
+                        body: bytes::Bytes::copy_from_slice(body),
+                    },
+                }),
+                JmapErrorContext::new(AccountOperation::SyncChanges),
+            );
+
+            assert_eq!(error.telemetry_fields().status, Some(429));
+            assert_eq!(
+                error.kind(),
+                &AccountErrorKind::Server(ServerErrorKind::RateLimited)
+            );
+            let RecoveryClass::Retry(advice) = error.recovery() else {
+                panic!("expected throttle retry");
+            };
+            assert_eq!(
+                advice.retry_hint,
+                Some(RetryHint::After(Duration::from_secs(30)))
+            );
+            assert_eq!(advice.throttle_scope, Some(ThrottleScope::Account));
+        }
+    }
+
     /// The 5xx counterpart: a retryable status arrives as
     /// `RetryBudgetExhausted`, and the hint the loop recorded on the
     /// final attempt is the one to surface.
@@ -2954,27 +3000,16 @@ mod tests {
             "maxObjectsInGet",
             "maxObjectsInSet",
         ] {
-            for status in [400, 413, 429] {
+            for status in [400, 413] {
                 let body = serde_json::to_vec(&serde_json::json!({
                     "type": "urn:ietf:params:jmap:error:limit",
                     "limit": limit,
                 }))
                 .unwrap();
-                let net_error = if status == 429 {
-                    bifrost_net::Error::RateLimited {
-                        retry_after: Some(RetryHint::After(Duration::from_secs(120))),
-                        final_response: bifrost_net::FinalResponse {
-                            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
-                            headers: retry_after_headers("120"),
-                            body: body.into(),
-                        },
-                    }
-                } else {
-                    bifrost_net::Error::Status {
-                        code: reqwest::StatusCode::from_u16(status).unwrap(),
-                        headers: retry_after_headers("120"),
-                        body: body.into(),
-                    }
+                let net_error = bifrost_net::Error::Status {
+                    code: reqwest::StatusCode::from_u16(status).unwrap(),
+                    headers: retry_after_headers("120"),
+                    body: body.into(),
                 };
                 let err = into_account_error(
                     from_net(net_error),

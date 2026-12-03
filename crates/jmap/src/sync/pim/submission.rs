@@ -237,9 +237,9 @@ fn acknowledged_send_error(
 }
 /// Map a whole-request failure at a send boundary. An evidence-less custom
 /// transport failure is stamped `InFlight` (a single-leg leaf that already
-/// reconciles). An unreadable envelope or a 5xx after sending the request
-/// records an uncertain submission over `subject`. The server may already
-/// have accepted the submission, so the outbox observes before it retries.
+/// reconciles). An unreadable envelope or an ambiguous HTTP 5xx records an
+/// uncertain submission over `subject`. The outbox observes before retrying
+/// a possible acceptance and can retry a proven refusal without that check.
 fn send_boundary_error(
     op: AccountOperation,
     subject: Option<EmailId>,
@@ -249,11 +249,12 @@ fn send_boundary_error(
             error,
             crate::Error::EnvelopeDecode(_) | crate::Error::ResultDecode { .. }
         );
-        let status = submission_http_status(&error);
+        let status = submission_http_status(&error)
+            .filter(|status| (500..600).contains(status) && wire_answer_may_have_landed(&error));
         let ctx = crate::sync::error::JmapErrorContext::send(op);
         let error = crate::sync::error::into_account_error(error, ctx);
         if unreadable
-            || status.is_some_and(|status| (500..600).contains(&status))
+            || status.is_some()
                 && Application::from_http_submission(&error, status) == Application::Uncertain
         {
             uncertain_submission(error, subject.as_ref())
@@ -264,26 +265,15 @@ fn send_boundary_error(
 }
 
 fn submission_http_status(error: &crate::Error) -> Option<u16> {
-    let (transport, reported_status) = match error {
-        crate::Error::Transport(transport) => (Some(transport), None),
-        crate::Error::Problem { details, transport } => (
-            transport.as_ref(),
-            details
-                .status()
-                .and_then(|status| u16::try_from(status).ok()),
-        ),
+    let transport = match error {
+        crate::Error::Transport(transport)
+        | crate::Error::Problem {
+            transport: Some(transport),
+            ..
+        } => transport,
         _ => return None,
     };
-    transport
-        .and_then(crate::core::transport::TransportError::net)
-        .and_then(|error| match error.terminal() {
-            bifrost_net::Error::Status { code, .. } => Some(code.as_u16()),
-            bifrost_net::Error::RetryBudgetExhausted { final_response, .. } => final_response
-                .as_ref()
-                .map(|response| response.status.as_u16()),
-            _ => None,
-        })
-        .or(reported_status)
+    crate::sync::error::status_from_net(transport.net())
 }
 
 pub(super) fn require_created_email_id(
@@ -1457,6 +1447,37 @@ pub(crate) struct ForeignSubmission {
 #[cfg(test)]
 mod submission_status_tests {
     use super::*;
+
+    #[test]
+    fn immediate_submission_uses_wire_refusal_evidence() {
+        for (status, reported, uncertain) in
+            [(501, 501, false), (501, 503, false), (503, 501, true)]
+        {
+            let transport = crate::core::transport::TransportError::from_net(
+                bifrost_net::Error::RetryBudgetExhausted {
+                    final_response: Some(bifrost_net::FinalResponse {
+                        status: reqwest::StatusCode::from_u16(status).unwrap(),
+                        headers: reqwest::header::HeaderMap::new(),
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "type": "urn:ietf:params:jmap:error:notRequest",
+                            "status": reported,
+                        }))
+                        .unwrap()
+                        .into(),
+                    }),
+                    retry_after_history: vec![],
+                    stop_reason: bifrost_net::RetryStopReason::AttemptBudget,
+                },
+            );
+            let failure = crate::Error::from(transport);
+            assert!(matches!(failure, crate::Error::Problem { .. }));
+            let error = send_boundary_error(AccountOperation::Send, None)(failure);
+            assert_eq!(error.partial_commit().is_some(), uncertain, "HTTP {status}");
+            if let Some(record) = error.partial_commit() {
+                assert_eq!(record.primary().application, Application::Uncertain);
+            }
+        }
+    }
 
     #[test]
     fn decoded_http_5xx_leaves_submission_uncertain() {
