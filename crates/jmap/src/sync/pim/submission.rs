@@ -60,20 +60,53 @@ fn submission_targets(id: Option<&str>) -> StepTargets {
         )])
     })
 }
-/// A reschedule write's leaf and its application, shared by the cancel and
-/// the replacement-create legs: `from_leaf` (a refusal is `NotApplied`; a
-/// transport drop or `serverPartialFail` is already `Uncertain`), raised to
-/// `Uncertain` only for an undecodable or missing result, or a wire transport
-/// failure, and never over explicit `Unsent` evidence: a refused connection
-/// must not be declared uncertain.
+/// [`write_leg_error`] for the reschedule cancel and replacement-create legs.
 fn reschedule_leg_error(error: crate::Error) -> (AccountError, Application) {
     write_leg_error(error, AccountOperation::RescheduleSend)
 }
 
-/// A single write leg's leaf and application under `op`: `from_leaf`, raised
-/// to `Uncertain` for an undecodable or missing result or a wire transport
-/// failure, never over explicit `Unsent` evidence. Shared by the reschedule
-/// legs and the draft-update replacement create and original destroy.
+/// Whether an HTTP-level failure of a write leg may have landed: any wire
+/// answer that is not a proven refusal. `bifrost_net::Error::proves_refusal`
+/// owns which statuses prove nothing ran (a 429 throttle, for one), so a
+/// throttled save or cancel is retryable rather than an uncertain write the
+/// user must check. A problem document lowers only as an RFC 8620 s3.6.1
+/// request-level refusal on a bare 4xx answer; a gateway 5xx stays uncertain
+/// whatever its body says, and so does a generic problem body, which is no
+/// more evidence than plain text. A failure this crate raised locally never
+/// reached the wire.
+fn wire_answer_may_have_landed(error: &crate::Error) -> bool {
+    let (transport, problem) = match error {
+        crate::Error::Transport(transport) => (transport, None),
+        crate::Error::Problem {
+            details,
+            transport: Some(transport),
+        } => (transport, Some(details)),
+        _ => return false,
+    };
+    if transport.local_failure().is_some() {
+        return false;
+    }
+    let Some(net) = transport.net() else {
+        return true;
+    };
+    if net.proves_refusal() {
+        return false;
+    }
+    !matches!(
+        (problem, net),
+        (Some(details), bifrost_net::Error::Status { code, .. })
+            if details.is_request_refusal(code.as_u16())
+    )
+}
+
+/// A single write leg's leaf and application under `op`: `from_leaf` (a
+/// refusal is `NotApplied`; a transport drop, a wrong-method answer or
+/// `serverPartialFail` is already `Uncertain`), raised to `Uncertain` for an
+/// undecodable or missing result or a wire answer that may have landed
+/// ([`wire_answer_may_have_landed`]), never over explicit `Unsent` evidence:
+/// a refused connection must not be declared uncertain. Shared by the
+/// reschedule legs and the draft-update replacement create and original
+/// destroy.
 ///
 /// Every leg here is a create, cancel or destroy whose replay is not the
 /// same request, so the leaf is narrowed to non-idempotent before its
@@ -91,7 +124,7 @@ pub(super) fn write_leg_error(
             | crate::Error::IdUnanswered { .. }
             | crate::Error::IdContradicted { .. }
             | crate::Error::CallNotFound(_)
-    ) || matches!(&error, crate::Error::Transport(transport) if transport.local_failure().is_none());
+    ) || wire_answer_may_have_landed(&error);
     let error = answer_error(op)(error)
         .into_builder()
         .idempotency_override(false)
@@ -1367,14 +1400,12 @@ pub(crate) fn reschedule_send(
             submit.envelope(mail_from, rcpt_to.into_iter().map(SubmissionAddress::new));
         }
         // The replacement create's application follows `reschedule_leg_error`
-        // (a `notCreated` refusal is `NotApplied`); the confirmed cancel is
-        // a committed `Cancelled` step.
+        // alone (a `notCreated` refusal or a proven HTTP refusal such as a
+        // 429 or 501 is `NotApplied`, a gateway 5xx `Uncertain`); a second
+        // status-only classifier here would re-raise the proven refusals it
+        // lowered. The confirmed cancel is a committed `Cancelled` step.
         let replacement_error = |error: crate::Error| {
-            let status = submission_http_status(&error);
-            let (error, mut application) = reschedule_leg_error(error);
-            if Application::from_http_submission(&error, status) == Application::Uncertain {
-                application = Application::Uncertain;
-            }
+            let (error, application) = reschedule_leg_error(error);
             let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
                 StepEffect::Submitted,
                 submission_targets(None),

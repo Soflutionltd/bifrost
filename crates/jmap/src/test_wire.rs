@@ -62,6 +62,15 @@ impl Refused {
     pub(crate) fn lost(message: impl Into<String>) -> Self {
         Self(lost(&message.into()))
     }
+
+    /// The server answers the whole request with an HTTP error status and
+    /// `body`, so no method response is read.
+    pub(crate) fn answered(code: u16, body: &'static str) -> Self {
+        Self(bifrost_net::test_support::canned_owned(
+            reqwest::StatusCode::from_u16(code).expect("valid status"),
+            body,
+        ))
+    }
 }
 
 /// A stateful JMAP server double, one method per HTTP door. It answers

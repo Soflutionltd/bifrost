@@ -1292,8 +1292,11 @@ supplied From (including a clear) takes precedence. The identity is resolved
 on the caller's patch before any merge with the stored draft, so a stored From
 never masks the identity the caller asked for.
 
-An HTTP 5xx from a request that includes an `EmailSubmission/set` create
-leaves submission uncertain and requires observation before retry. A
+An HTTP 5xx from an immediate send's request that includes an
+`EmailSubmission/set` create leaves submission uncertain and requires
+observation before retry. A reschedule's replacement create follows the
+write-leg classifier described under error mapping instead, so a 501 there is
+a proven refusal. A
 method-level or per-item refusal that proves the submission was rejected
 retains its existing handling.
 
@@ -1361,7 +1364,10 @@ The flow:
 A replacement write that may have landed carries a `Blocking` uncertain
 `Created` partial-commit record. Both write legs narrow their errors to
 non-idempotent, while `DraftUpdate` itself stays idempotent in the operation
-table for Graph and Gmail's in-place writes. A cleanup failure never fails
+table for Graph and Gmail's in-place writes. Whether a leg may have landed is
+the shared write-leg classifier's call (see error mapping): a throttled
+create is a plain retryable failure with no record, and a throttled destroy is
+`OriginalDraft::Retained` with its error. A cleanup failure never fails
 the call: the edit is saved, and `OriginalDraft::Retained` or `Unconfirmed`
 carries the evidence.
 
@@ -1400,7 +1406,7 @@ Dotted patch paths are JSON Pointers (RFC 8620 s5.3 / RFC 6901), so every interp
 
 The `onSuccessUpdateEmail` payload (`EmailPatch::submitted_to_sent`) is built entirely from dotted-path patches, matching RFC 8621 s7.5's own submission example: `mailboxIds/{draftsId}: null`, `mailboxIds/{sentId}: true`, `keywords/$draft: null`. Assigning `mailboxIds` as a whole value would be a *replacement* and would silently drop any unrelated membership the submitted message also holds (a label-as-mailbox filing, a shared folder). When the caller cannot resolve a Drafts mailbox the drafts path is omitted: the message gains Sent and keeps whatever it had, which is the recoverable degradation.
 
-Scheduled send rides RFC 8621/4865 FUTURERELEASE: when `SendRequest::scheduled` is `Some(t)`, the boundary validates `t` against `max_delayed_send`, forces an envelope, and stamps `holduntil` (RFC 3339) as a `mailFrom` parameter. A scheduled `send_message` returns the **EmailSubmission id** as `SubmissionRef::Scheduled(ScheduledSendHandle)`, the only type `cancel_scheduled_send` and `reschedule_send` accept; `reschedule_send` returns the replacement submission's handle. `cancel_scheduled_send` sets `undoStatus: canceled`. `reschedule_send` first verifies the linked Email still exists, cancels the old submission in its own `EmailSubmission/set`, checks `updated`, then creates the replacement with a new `holduntil`; a refused cancel cannot leave a replacement submission live. A cancel whose outcome is uncertain (an unanswered or contradicted id, an undecodable result, a wire transport failure without `Unsent` evidence) returns its leaf with a lone uncertain Blocking `Cancelled` primary on the original submission and no replacement attempted, which projects `[CheckTarget]` with no dedupe: there is nothing to duplicate, only a schedule to look at. A proven refusal stays a plain leaf. A schedule whose Email was destroyed by `onSuccessDestroyEmail` fails this preflight before the existing submission is canceled. Any replacement failure after confirmed cancellation retains its leaf with a Blocking Cancelled Submission step and the replacement Submitted primary. A terminal proven refusal stays terminal; retryable refusal requires protected PartialCommit reconciliation, and an uncertain replacement adds dedupe guidance. Ordering and the cancel-before-create gate are unchanged.
+Scheduled send rides RFC 8621/4865 FUTURERELEASE: when `SendRequest::scheduled` is `Some(t)`, the boundary validates `t` against `max_delayed_send`, forces an envelope, and stamps `holduntil` (RFC 3339) as a `mailFrom` parameter. A scheduled `send_message` returns the **EmailSubmission id** as `SubmissionRef::Scheduled(ScheduledSendHandle)`, the only type `cancel_scheduled_send` and `reschedule_send` accept; `reschedule_send` returns the replacement submission's handle. `cancel_scheduled_send` sets `undoStatus: canceled`. `reschedule_send` first verifies the linked Email still exists, cancels the old submission in its own `EmailSubmission/set`, checks `updated`, then creates the replacement with a new `holduntil`; a refused cancel cannot leave a replacement submission live. A cancel whose outcome is uncertain (an unanswered or contradicted id, an undecodable result, a wire failure or HTTP answer that is neither `Unsent` nor a proven refusal) returns its leaf with a lone uncertain Blocking `Cancelled` primary on the original submission and no replacement attempted, which projects `[CheckTarget]` with no dedupe: there is nothing to duplicate, only a schedule to look at. A proven refusal stays a plain leaf. A schedule whose Email was destroyed by `onSuccessDestroyEmail` fails this preflight before the existing submission is canceled. Any replacement failure after confirmed cancellation retains its leaf with a Blocking Cancelled Submission step and the replacement Submitted primary. A terminal proven refusal stays terminal; retryable refusal requires protected PartialCommit reconciliation, and an uncertain replacement adds dedupe guidance. Ordering and the cancel-before-create gate are unchanged.
 
 Search maps the shared `SearchRequest` AST to `Email/query` (query text as a JMAP `text` filter). `search_messages` returns native email ids; `search` uses `collapseThreads = true`, hydrates the emails' `threadId`, returns thread ids. That projection accounts for every submitted email id (`reconcile_search_threads`): an id declared `notFound`, an id answered in neither list, and an email returned without the mandatory `threadId` all ride `Page::failed_ids` instead of being dropped, which used to leave the page silently short of its own result count. Thread ids are deduplicated, since `collapseThreads` is not a guarantee that the server collapsed them. Every known `SearchFilter` variant is translated recursively. `Attachment(Any)` is `hasAttachment: true`; `Attachment(MediaType)` is `Unsupported`, because RFC 8621 has no attachment-type condition; `Attachment(Name)` is the bare Cyrus `attachmentName` condition (never `hasAttachment AND` it, which would drop hits and change `Not`) when the session advertises `https://cyrusimap.org/ns/jmap/mail`, whose URI the condition itself puts in `using` through `QueryObject::condition_capability`, and `Unsupported` on any other server, because RFC 8621 has no attachment-name condition and `text` searches other fields (an Outlook user asking for attachments named "invoice" must not get every attachment-bearing message that mentions the word) and an unadvertised extension is never sent on the chance a server errors rather than ignoring it; a `ProviderQuery` leaf is a verbatim `text` condition (blank is `Request(Malformed)`), so the full-text search among attachment-bearing messages stays composable as `And(Attachment(Any), ProviderQuery(text))`. The required non-exhaustive catch-all returns `Unsupported` for the caller's operation so a future shared variant cannot silently become an empty JMAP `AND` that matches everything. Page cursors are opaque position bytes, so the search query pins `receivedAt` desc exactly as the inventory walks do: RFC 8621 gives an unsorted `Email/query` a server-defined order with no cross-call stability guarantee, and paging an unstable order by integer position duplicates and skips results. `route_search` picks the account before the query is built, from the owners of the filter's `In` containers (`search_owner` walks And/Or/Not): no `In` or a primary `In` is primary-only, one foreign owner routes both legs to that share and re-qualifies the result ids, two owners or an unreachable owner are refused. The `In` arm therefore strips the owner qualifier on the wire - the native part is a mailbox id in exactly the account the query addresses - and the cursor carries the owner so a resume cannot cross accounts. See "Foreign (shared/delegate) accounts".
 
@@ -2272,9 +2278,21 @@ source: `EnvelopeDecode` covers HTTP envelopes, session/upload documents and
 correlated WebSocket envelopes; `ResultDecode` retains the call id from typed
 method extraction. Both carry acknowledged unreadable-success evidence at every
 operation boundary. There is no blanket `From<serde_json::Error>`; outbound
-serialization explicitly uses `RequestEncode`. A reschedule replacement failure raises
-to Uncertain only for an undecodable or missing result or an evidence-less
-network transport failure, never over explicit Unsent evidence.
+serialization explicitly uses `RequestEncode`. The single-write legs (the
+reschedule cancel and replacement create, the draft-update replacement create
+and original destroy) share one classifier, `write_leg_error`: the leaf's own
+application, raised to Uncertain for an undecodable or missing result or an
+HTTP-level answer that may have landed, never over explicit Unsent evidence.
+An HTTP answer may have landed unless `bifrost_net::Error::proves_refusal`
+says otherwise (a 429, 401, 405 or 501 with no earlier possibly-committing
+attempt), or it is a bare 4xx carrying a recognized RFC 8620 s3.6.1
+request-level problem (`unknownCapability`, `notJSON`, `notRequest`, or
+`limit` naming its limit) whose body `status`, if any, matches the wire. A
+generic problem body is no evidence either way, and a 5xx stays uncertain
+whatever its body says. An enterprise user expects a throttled save or
+reschedule to be plainly retryable, and never to be offered a blind retry of
+one that may have landed. A wrong-method or wrong-account answer to a write is
+already Uncertain in its leaf.
 
 A proven refusal can destroy only an Email created by this call, never a caller
 owned draft. Cleanup runs after advancing the Email-state cache. Its successful,

@@ -298,19 +298,6 @@ face.
   cannot (label add/remove, rename by id). Decide per operation; the
   predicate is the one place to change.
 
-### Write outcomes and compensation
-
-- **JMAP reschedule leg classifier misjudges two error shapes.**
-  `reschedule_leg_error` in `crates/jmap/src/sync/pim/submission.rs`, shared
-  by the cancel and replacement-create legs, raises every
-  `Error::Transport` without a local failure to `Uncertain`, so a plain HTTP
-  429 (acknowledged, explicitly throttled, nothing committed) becomes an
-  uncertain cancel or create that gates on CheckTarget. Conversely
-  `Error::UnexpectedMethodResponse` (a matching call id answered by the wrong
-  method, so no usable answer) is not in the raisable list and falls to
-  `Application::from_leaf`, reading as `NotApplied` although the write may
-  have landed. Both predate the cancel leg's record; found in its spar.
-
 ### Engine behaviour
 
 - **Reattach loses or over-asks push intent.** `crates/sync/src/engine/reattach/transaction.rs`

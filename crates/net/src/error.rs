@@ -525,6 +525,39 @@ impl Error {
         }
     }
 
+    /// Whether this failure proves a non-replayable request committed
+    /// nothing: the target answered with a status [`crate::is_proven_refusal`]
+    /// accepts, and no earlier attempt of the logical request may have
+    /// committed. Every other shape is `false`, including a forward proxy's
+    /// 407 (the origin may have seen the request) and an `AuthLost` whose
+    /// response came from the token issuer with no target attempt. A caller
+    /// classifying a write leg reads `false` as "may have landed" unless it
+    /// holds other evidence; an enterprise user must be able to retry a
+    /// throttled save without being told to hunt for a duplicate, and must
+    /// never be offered a blind retry of one that may have landed.
+    #[must_use]
+    pub fn proves_refusal(&self) -> bool {
+        match self {
+            Self::AttemptHistory { source, evidence } => {
+                evidence.verdict() != crate::CommitEvidence::MayHaveCommitted
+                    && source.proves_refusal()
+            }
+            Self::Status { code, .. } => crate::is_proven_refusal(*code),
+            Self::RateLimited { final_response, .. }
+            | Self::UnauthenticatedRedirectHop { final_response, .. }
+            | Self::RetryBudgetExhausted {
+                final_response: Some(final_response),
+                ..
+            }
+            | Self::AuthLost {
+                transmission_state: Some(_),
+                final_response: Some(final_response),
+            } => crate::is_proven_refusal(final_response.status),
+            Self::UnexpectedResponse { response } => crate::is_proven_refusal(response.status),
+            _ => false,
+        }
+    }
+
     /// Whether this failure is, at bottom, the selected proxy answering 407,
     /// on CONNECT or as a forward-proxy response. Follows both `AttemptHistory` and `RefreshFailed`,
     /// so a token source that wraps an inner refresher's failure again does

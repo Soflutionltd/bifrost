@@ -127,6 +127,25 @@ impl<'de> serde::Deserialize<'de> for MethodErrorType {
 }
 
 impl ProblemDetails {
+    /// Whether this document is an RFC 8620 s3.6.1 request-level refusal
+    /// answering an HTTP `wire_status`: a recognized JMAP type (a `limit`
+    /// naming its limit), a 4xx on the wire, and no body `status` that
+    /// disagrees with it. Such a refusal means the server rejected the whole
+    /// request before processing any method. A generic or `about:blank`
+    /// document, or one contradicting its own response, proves nothing.
+    pub(crate) fn is_request_refusal(&self, wire_status: u16) -> bool {
+        let recognized = match &self.p_type {
+            ProblemType::JMAP(JMAPError::Limit) => self.limit.is_some(),
+            ProblemType::JMAP(_) => true,
+            ProblemType::Other(_) => false,
+        };
+        recognized
+            && (400..500).contains(&wire_status)
+            && self
+                .status
+                .is_none_or(|status| status == u32::from(wire_status))
+    }
+
     pub(crate) fn new(
         p_type: ProblemType,
         status: Option<u32>,

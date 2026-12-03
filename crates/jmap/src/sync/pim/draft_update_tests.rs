@@ -23,11 +23,13 @@ struct DraftServer {
     pending: bool,
     /// Writes to answer `stateMismatch` before one is accepted.
     mismatches: Arc<AtomicUsize>,
-    /// `"ok"`, `"unidentified"`, `"lost"` or `"refused"`.
+    /// `"ok"`, `"unidentified"`, `"lost"`, `"refused"`, `"throttled"` (an
+    /// HTTP 429) or `"gateway"` (an HTTP 502 with a generic problem body).
     write: &'static str,
     /// The blobId the import reports for the replacement.
     import_blob: &'static str,
-    /// `"ok"`, `"mismatch"`, `"lost"` or `"forbidden"`.
+    /// `"ok"`, `"mismatch"`, `"lost"`, `"partial"`, `"forbidden"` or
+    /// `"throttled"` (an HTTP 429).
     destroy: &'static str,
     /// What the post-mismatch survival read finds.
     survives: bool,
@@ -102,6 +104,8 @@ impl DraftServer {
         let mut answer = json!({"accountId": "primary", "oldState": "s1", "newState": "s2"});
         match self.write {
             "lost" => return Err(crate::test_wire::Refused::lost("dropped mid-write")),
+            "throttled" => return Err(crate::test_wire::Refused::answered(429, "")),
+            "gateway" => return Err(crate::test_wire::Refused::answered(502, "{}")),
             "refused" => {
                 answer["notCreated"] = json!({create_id: {"type": "invalidProperties"}});
             }
@@ -165,6 +169,7 @@ impl crate::test_wire::ServerDouble for DraftServer {
                     "mismatch" => json!(["error", {"type": "stateMismatch"}, call[2]]),
                     "partial" => json!(["error", {"type": "serverPartialFail"}, call[2]]),
                     "lost" => return Err(crate::test_wire::Refused::lost("dropped destroy")),
+                    "throttled" => return Err(crate::test_wire::Refused::answered(429, "")),
                     "forbidden" => json!([method, {"accountId": "primary", "oldState": "s2",
                         "newState": "s2", "notDestroyed": {"d1": {"type": "forbidden"}}}, call[2]]),
                     _ => json!([method, {"accountId": "primary", "oldState": "s2",
@@ -619,4 +624,101 @@ async fn a_write_that_may_have_landed_blocks_replay_and_keeps_the_original() {
     patch.body_text = Some(Some("plain".into()));
     let error = update(&server, patch).await.unwrap_err();
     assert!(error.partial_commit().is_none(), "{error:?}");
+}
+
+/// A whole-request HTTP answer to a write leg: a throttle proves nothing
+/// ran, so the save is plainly retryable and a throttled destroy keeps the
+/// original; a gateway error may follow a commit whatever its body says.
+#[tokio::test]
+async fn http_answers_to_the_write_legs_follow_the_wire_evidence() {
+    let mut server = DraftServer::new(stored_with_body());
+    server.write = "throttled";
+    let mut patch = DraftPatch::default();
+    patch.body_text = Some(Some("plain".into()));
+    let error = update(&server, patch).await.unwrap_err();
+    assert!(error.partial_commit().is_none(), "{error:?}");
+    assert!(!error.recovery().requires_reconciliation(), "{error:?}");
+
+    server = DraftServer::new(stored_with_body());
+    server.write = "gateway";
+    let mut patch = DraftPatch::default();
+    patch.body_text = Some(Some("plain".into()));
+    let error = update(&server, patch).await.unwrap_err();
+    let record = error
+        .partial_commit()
+        .expect("a gateway error is uncertain");
+    assert_eq!(record.primary().effect, Some(StepEffect::Created));
+    assert_eq!(record.primary().application, Application::Uncertain);
+
+    server = DraftServer::new(stored_header_only());
+    server.destroy = "throttled";
+    let updated = update(&server, subject_only()).await.unwrap();
+    assert!(
+        matches!(updated.original, OriginalDraft::Retained { error: Some(_) }),
+        "{updated:?}"
+    );
+}
+
+/// The leg classifier over each HTTP-level shape. The body decides nothing
+/// unless it is a recognized RFC 8620 request-level refusal consistent with
+/// a 4xx answer.
+#[test]
+fn write_leg_classifier_reads_the_wire_answer() {
+    fn answered(code: u16, body: &'static str) -> crate::Error {
+        crate::core::transport::TransportError::from_net(bifrost_net::Error::Status {
+            code: reqwest::StatusCode::from_u16(code).unwrap(),
+            body: bytes::Bytes::from_static(body.as_bytes()),
+            headers: reqwest::header::HeaderMap::new(),
+        })
+        .into()
+    }
+    let not_request = r#"{"type":"urn:ietf:params:jmap:error:notRequest"}"#;
+    let cases: [(&str, crate::Error, Application); 10] = [
+        ("429", answered(429, ""), Application::NotApplied),
+        ("501", answered(501, ""), Application::NotApplied),
+        ("503", answered(503, ""), Application::Uncertain),
+        (
+            "503 generic problem",
+            answered(503, "{}"),
+            Application::Uncertain,
+        ),
+        ("400 plain", answered(400, "bad"), Application::Uncertain),
+        (
+            "400 generic problem",
+            answered(400, "{}"),
+            Application::Uncertain,
+        ),
+        (
+            "400 notRequest",
+            answered(400, not_request),
+            Application::NotApplied,
+        ),
+        (
+            "400 notRequest claiming 503",
+            answered(
+                400,
+                r#"{"type":"urn:ietf:params:jmap:error:notRequest","status":503}"#,
+            ),
+            Application::Uncertain,
+        ),
+        (
+            "400 limit without its name",
+            answered(400, r#"{"type":"urn:ietf:params:jmap:error:limit"}"#),
+            Application::Uncertain,
+        ),
+        (
+            "wrong-method answer to a write",
+            crate::Error::UnexpectedMethodResponse {
+                call_id: "c0".into(),
+                expected: "Email/set",
+                actual: "Email/get".into(),
+                write: true,
+            },
+            Application::Uncertain,
+        ),
+    ];
+    for (name, error, expected) in cases {
+        let (_, application) = write_leg_error(error, AccountOperation::DraftUpdate);
+        assert_eq!(application, expected, "{name}");
+    }
 }

@@ -2484,6 +2484,9 @@ struct SendTransport {
     /// omitted), `"notfound"` (`notUpdated` / `notDestroyed` with
     /// `notFound`) or `"method"` (a method-level `forbidden`).
     implicit_answer: &'static str,
+    /// Answer a submission create with this HTTP status for the whole
+    /// request.
+    create_http_status: Option<u16>,
 }
 
 impl SendTransport {
@@ -2506,6 +2509,7 @@ impl SendTransport {
             draft_keywords: Some(serde_json::json!({"$DrAfT": true})),
             implicit_email_state: None,
             implicit_answer: "applied",
+            create_http_status: None,
         }
     }
 
@@ -2564,6 +2568,11 @@ impl crate::test_wire::ServerDouble for SendTransport {
             if method == "EmailSubmission/set" {
                 self.submission_seen
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(code) = self.create_http_status
+                    && args["create"].is_object()
+                {
+                    return Err(crate::test_wire::Refused::answered(code, ""));
+                }
             }
             if method == "Email/get"
                 && args["ids"].as_array().is_some_and(Vec::is_empty)
@@ -4691,6 +4700,34 @@ async fn partial_commit_reschedule_refused_replacement_reports_cancellation() {
         Some(StepEffect::Cancelled)
     );
     assert!(error.recovery().is_terminal());
+}
+/// A replacement create answered by a proven HTTP refusal (501) did not
+/// land, and a gateway 502 may have: one leg classifier decides, with no
+/// second status rule re-raising the refusal. The confirmed cancel is
+/// committed either way.
+#[tokio::test]
+async fn partial_commit_reschedule_http_answer_to_the_replacement() {
+    for (code, expected) in [
+        (501, Application::NotApplied),
+        (502, Application::Uncertain),
+    ] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.create_http_status = Some(code);
+        let error = reschedule_send(
+            (send_account(transport))
+                .view::<crate::core::capability::Submission>()
+                .unwrap(),
+            3600,
+            bifrost_types::ScheduledSendHandle("old-submission".into()),
+            SystemTime::now() + std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap_err();
+        let record = error.partial_commit().expect("the cancel committed");
+        assert_eq!(record.primary().effect, Some(StepEffect::Submitted));
+        assert_eq!(record.primary().application, expected, "{code}");
+        assert_eq!(record.steps()[0].effect(), Some(StepEffect::Cancelled));
+    }
 }
 /// An unanswered reschedule cancel may have landed, and no replacement was
 /// attempted. It carries its own record - a lone uncertain `Cancelled`

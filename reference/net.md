@@ -1907,6 +1907,12 @@ exchange. Earlier DAV redirect evidence survives in the shared AttemptHistory.
 
 `is_proven_refusal` is the shared predicate: 401, 429, 405 and 501 prove refusal.
 503 does not: a gateway can return it after an upstream write committed.
+`Error::proves_refusal` applies it to a finished error, for a caller deciding
+whether a non-replayable write may have landed: true only when the target's
+answered status passes the predicate and no earlier attempt carries a
+`MayHaveCommitted` verdict. A forward proxy's 407, an `AuthLost` with no
+target attempt (the response came from the token issuer), and every
+status-less failure are false.
 An enterprise mail user must never get a duplicate write from a blind retry of
 possibly committed work, and must get a retry when work provably did not happen.
 Replayable attempts do not turn a later unsent failure into a partial response;
