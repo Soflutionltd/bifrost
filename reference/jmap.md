@@ -510,7 +510,7 @@ account before changing Email objects. An enterprise Outlook user expects a
 draft and its eventual submission to remain in one mailbox namespace.
 
 
-A contact `update` that carries `address_book_id` moves the card, which is an add of the new membership plus a clear of the old - and the old book is knowable only from the current card. `contact_update` therefore reads the card first through the single-object read helper, correlating the requested id before projection. An explicit `notFound` fails with contact-scoped `NotFound(Contact)`; an unanswered id fails with contact-scoped, retryable `Protocol(PartialResponse)`. Both errors retain `ContactUpdate` as the operation and prevent the write. Treating the missing read as "no old book" would silently degrade the move into an add and leave the contact in both books; the unanswered-id lane is a transient, not evidence that the card has no book.
+A contact `update` that carries `address_book_id` moves the card by replacing its whole `addressBookIds` map with `{target: true}` in the same `ContactCard/set` as the field edits, with no prior read. A JMAP card can sit in several books while `ContactCard` reports one (the smallest id), and an enterprise user who moves a contact expects it in the target book only; clearing just the reported book would leave the others, and the card could keep reporting an old book after a "successful" move. The server applies the replacement atomically, so no stale read can leave a membership behind; a caller version still rides as `ifInState`, and with none the replacement removes memberships added concurrently, which is what a move means. A destination equal to the reported book on a multi-book card therefore drops the other books: callers leave `address_book_id` unset for an edit that is not a move. A vanished card surfaces through the set's `notUpdated` as `NotFound(Contact)`.
 
 The contact projection follows RFC 9553's current object shape: postal fields
 are `AddressComponent` entries under `Address.components`, and job titles are
@@ -1978,7 +1978,7 @@ user expects:
 - A contact or event move whose destination collection has a different
   declared owner than the object is refused `Request(Malformed)` before I/O.
 - Operations work natively inside (projection, the scoped walks' calendar
-  membership recheck, the contact move read, patch construction) and qualify once at the
+  membership recheck, patch construction) and qualify once at the
   caller-facing boundary: object and collection ids, memberships,
   `failed_ids`, created ids and error scopes. Provenance stays native.
 - Page cursors are bound to the native accountId and the criteria of the walk

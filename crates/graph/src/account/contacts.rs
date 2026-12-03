@@ -182,6 +182,20 @@ pub(crate) async fn create(
             AccountOperation::ContactCreate,
         ));
     }
+    // Graph has no URL-addressed contact photo and the create encoder writes
+    // none, so a create naming one would land a contact without the photo
+    // the user set. Refused before I/O, like the update door.
+    if contact.photo_url.is_some() {
+        return Err(
+            graph_error::unsupported_account_error(AccountOperation::ContactCreate)
+                .into_builder()
+                .text(bifrost_types::DiagnosticText::support_only(
+                    "Graph cannot create a contact with a photo URL".to_string(),
+                ))
+                .try_build()
+                .expect("valid account error classification"),
+        );
+    }
     let path = create_url(&account, contact.address_book_id.as_ref());
     let created = account
         .mailboxes
@@ -2118,6 +2132,26 @@ mod tests {
 
     /// A move-only patch sends one PATCH carrying only `parentFolderId`,
     /// under the source read's etag, and accepts the answer's parent.
+    #[tokio::test]
+    async fn create_with_a_photo_url_is_refused_before_io() {
+        let (client, account) = test_account();
+        let error = create(
+            account,
+            ContactCreate {
+                display_name: Some("Ada".into()),
+                photo_url: Some("https://example.test/a.jpg".into()),
+                ..ContactCreate::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::Unsupported(AccountOperation::ContactCreate)
+        );
+        assert!(client.take_rest_requests().is_empty());
+    }
+
     #[tokio::test]
     async fn photo_url_patch_is_refused_before_io() {
         for (photo_url, destination) in [

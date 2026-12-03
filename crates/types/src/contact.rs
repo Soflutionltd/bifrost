@@ -175,7 +175,8 @@ pub struct ContactCard {
 /// create-then-update whose second half can fail after the contact
 /// exists. A consumer that wants an inline photo does the two-step
 /// explicitly - `contact_create`, then `contact_update` with
-/// `ContactPatch::photo` - and owns the partial-failure handling.
+/// `ContactPatch::photo` where the provider accepts one - and owns the
+/// partial-failure handling.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContactCreate {
     pub address_book_id: Option<AddressBookId>,
@@ -185,6 +186,11 @@ pub struct ContactCreate {
     pub organizations: Vec<ContactOrganization>,
     pub addresses: Vec<ContactAddress>,
     pub notes: Option<String>,
+    /// `None` requests no photo. A provider that cannot write a photo URL
+    /// refuses a `Some` with `Unsupported(ContactCreate)` before creating
+    /// anything, never creates the contact without it. A consumer copying a
+    /// read card builds the payload from what the destination can write: a
+    /// read `photo_url` is not always one it can.
     pub photo_url: Option<String>,
 }
 
@@ -200,7 +206,11 @@ pub struct ContactPatch {
     /// `None` retains the provider's ordinary update behavior.
     pub expected_version: Option<crate::mutation::ServerVersion>,
     /// The address book the contact should live in: a move when it differs
-    /// from the current one. A provider that cannot perform the move must
+    /// from the current one. `Some` asks for that book as the contact's sole
+    /// location; a provider whose contacts can sit in several books (JMAP)
+    /// replaces every membership, even when the book named is the one the card
+    /// reports, so an edit that is not a move leaves this `None`. A provider
+    /// that cannot perform the move must
     /// refuse it with `Unsupported`, never acknowledge it. A move may change
     /// the contact's id, which reaches the consumer through sync rather than
     /// the update call.

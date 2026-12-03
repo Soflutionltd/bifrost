@@ -230,42 +230,11 @@ pub(crate) fn update(
             ));
         }
         let id = ContactCardId::new(contact.0);
-        // A move must read the current membership before clearing the old
-        // book. Explicit absence is terminal; an unanswered id is retryable.
-        // Correlate the requested id before projecting any returned card.
-        let current_address_book = if patch.address_book_id.is_some() {
-            let operation = AccountOperation::ContactUpdate;
-            let response = contacts
-                .call(ContactCardGet::new().ids([id.clone()]))
-                .await
-                .map_err(to_acct_err(operation))?;
-            let not_found = response.not_found().contains(&id);
-            let answer_context = response.answer_context;
-            let consumer_id = contacts.qualify(id.as_str());
-            let card = super::single_get::require_one(
-                response.into_list(),
-                |card| card.id().is_some_and(|returned| returned == id),
-                not_found,
-                answer_context,
-                &consumer_id,
-                operation,
-                bifrost_types::ErrorScope::Contact {
-                    id: ContactId(consumer_id.clone()),
-                },
-            )?;
-            // Native membership: it feeds the native patch below.
-            contact_from_jmap(card, operation)?.address_book_id
-        } else {
-            None
-        };
         let mut set = ContactCardSet::new();
         if let Some(state) = expected {
             set = set.if_in_state(state);
         }
-        set.update_item(
-            id.clone(),
-            jmap_patch_from_contact_patch(&patch, current_address_book.as_ref()),
-        );
+        set.update_item(id.clone(), jmap_patch_from_contact_patch(&patch));
         let mut response = contacts
             .call(set)
             .await
@@ -612,18 +581,19 @@ fn jmap_create_from_contact(contact: &ContactCreate) -> ContactCardCreate {
     create
 }
 
-fn jmap_patch_from_contact_patch(
-    patch: &ContactPatch,
-    current_address_book: Option<&SharedAddressBookId>,
-) -> ContactCardPatch {
+fn jmap_patch_from_contact_patch(patch: &ContactPatch) -> ContactCardPatch {
     let mut out = ContactCardPatch::default();
+    // A move makes the named book the card's sole location: an enterprise
+    // user who moves a contact expects it in the target folder only, not
+    // still listed under a second book the card also belonged to. JMAP cards
+    // can sit in several books while `ContactCard` reports one, so the whole
+    // `addressBookIds` map is replaced in this one `/set` rather than read
+    // and edited per key: the server applies it atomically, no stale read can
+    // leave a membership behind, and a caller version still guards the write.
+    // An echo of the reported book on a multi-book card therefore drops the
+    // other books; an edit that is not a move leaves the field `None`.
     if let Some(address_book_id) = &patch.address_book_id {
-        if let Some(current) = current_address_book
-            && current.0 != address_book_id.0
-        {
-            out.address_book_id(JmapAddressBookId::new(current.0.clone()), false);
-        }
-        out.address_book_id(JmapAddressBookId::new(address_book_id.0.clone()), true);
+        out.address_book_ids([JmapAddressBookId::new(address_book_id.0.clone())]);
     }
     if let Some(display_name) = &patch.display_name {
         match display_name {
@@ -1974,122 +1944,51 @@ mod tests {
         );
     }
 
-    /// An address-book move needs the current book to clear it. When the
-    /// read does not materialize the card, writing anyway performs an ADD
-    /// and leaves the contact in both books, silently. The update must
-    /// fail - and retryably, since the unanswered-id lane says nothing
-    /// about the card.
+    /// A move makes the named book the card's sole location, in one
+    /// `ContactCard/set` replacing the whole `addressBookIds` map. The card
+    /// sits in `{A, B}` and reports `A` (the smallest id), so naming `A` is
+    /// the case a read-then-clear-the-reported-book move got wrong: it
+    /// cleared nothing and left the card in `B`. The caller version rides
+    /// the same write.
     #[tokio::test]
-    async fn a_book_move_fails_when_the_read_did_not_materialize_the_card() {
+    async fn a_book_move_replaces_every_membership_in_one_set() {
         let sets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let session: crate::core::session::Session = serde_json::from_value(json!({
-            "capabilities": {
-                "urn:ietf:params:jmap:core": {
-                    "maxSizeUpload": 1000,
-                    "maxConcurrentUpload": 2,
-                    "maxSizeRequest": 100_000,
-                    "maxConcurrentRequests": 4,
-                    "maxCallsInRequest": 8,
-                    "maxObjectsInGet": 256,
-                    "maxObjectsInSet": 256,
-                    "collationAlgorithms": []
-                },
-                "urn:ietf:params:jmap:contacts": {}
-            },
-            "accounts": {
-                "primary": {"name": "Primary", "isPersonal": true, "isReadOnly": false,
-                    "accountCapabilities": {"urn:ietf:params:jmap:contacts": {}}}
-            },
-            "primaryAccounts": {"urn:ietf:params:jmap:contacts": "primary"},
-            "username": "user@example.test",
-            "apiUrl": "https://example.test/jmap/api",
-            "downloadUrl": "https://example.test/download/{accountId}/{blobId}/{name}/{type}",
-            "uploadUrl": "https://example.test/upload/{accountId}",
-            "eventSourceUrl": "https://example.test/eventsource",
-            "state": "session-1"
-        }))
-        .expect("session parses");
         let client = crate::client::Client::with_transport(
             UnansweredGetTransport {
-                get_answer: None,
+                get_answer: Some(json!({
+                    "accountId": "primary",
+                    "state": "s1",
+                    "list": [{"id": "c1", "addressBookIds": {"A": true, "B": true}}],
+                    "notFound": []
+                })),
                 sets: std::sync::Arc::clone(&sets),
             },
-            session,
+            contacts_session(),
             "https://example.test/.well-known/jmap",
         )
         .expect("client builds");
-        let account = ContactAccount::new(client, "primary");
-
-        let error = update(
-            ContactRoute::primary(account),
-            ContactId("c1".to_string()),
+        update(
+            ContactRoute::primary(ContactAccount::new(client, "primary")),
+            ContactId("c1".into()),
             ContactPatch {
-                address_book_id: Some(SharedAddressBookId("book-new".to_string())),
+                expected_version: Some(bifrost_types::ServerVersion::jmap_state(
+                    "primary",
+                    bifrost_types::ObjectType::Contact,
+                    "s1",
+                )),
+                address_book_id: Some(SharedAddressBookId("A".into())),
                 ..ContactPatch::default()
             },
         )
         .await
-        .expect_err("a book move without the current book must fail");
+        .expect("move");
+        let sets = sets.lock().expect("sets");
+        assert_eq!(sets.len(), 1, "{sets:?}");
+        assert_eq!(sets[0]["ifInState"], json!("s1"));
         assert_eq!(
-            error.kind(),
-            &bifrost_types::AccountErrorKind::Protocol(
-                bifrost_types::ProtocolErrorKind::PartialResponse
-            )
+            sets[0]["update"]["c1"],
+            json!({"addressBookIds": {"A": true}})
         );
-        assert!(
-            sets.lock().expect("sets").is_empty(),
-            "no half-move may reach the wire: {:?}",
-            sets.lock().expect("sets")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_book_move_correlates_the_read_and_distinguishes_absence() {
-        for list in [json!([]), json!([{"id": "unrelated"}])] {
-            for absent in [false, true] {
-                let sets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-                let client = crate::client::Client::with_transport(
-                    UnansweredGetTransport {
-                        get_answer: Some(json!({
-                            "accountId": "primary",
-                            "state": "s1",
-                            "list": list,
-                            "notFound": if absent { json!(["c1"]) } else { json!([]) }
-                        })),
-                        sets: std::sync::Arc::clone(&sets),
-                    },
-                    contacts_session(),
-                    "https://example.test/.well-known/jmap",
-                )
-                .expect("client builds");
-                let error = update(
-                    ContactRoute::primary(ContactAccount::new(client, "primary")),
-                    ContactId("c1".into()),
-                    ContactPatch {
-                        address_book_id: Some(SharedAddressBookId("new".into())),
-                        ..ContactPatch::default()
-                    },
-                )
-                .await
-                .expect_err("no matching card may authorize a move");
-                let expected = if absent {
-                    bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Contact)
-                } else {
-                    bifrost_types::AccountErrorKind::Protocol(
-                        bifrost_types::ProtocolErrorKind::PartialResponse,
-                    )
-                };
-                assert_eq!(error.kind(), &expected);
-                assert_eq!(error.operation(), Some(AccountOperation::ContactUpdate));
-                assert_eq!(
-                    error.scope(),
-                    Some(&bifrost_types::ErrorScope::Contact {
-                        id: ContactId("c1".into()),
-                    })
-                );
-                assert!(sets.lock().expect("sets").is_empty());
-            }
-        }
     }
 
     /// `Page::failed_ids` is what stops a consumer reading "absent from
@@ -2326,13 +2225,10 @@ mod tests {
             Some("https://example.test/a.jpg")
         );
 
-        let patch = jmap_patch_from_contact_patch(
-            &ContactPatch {
-                photo_url: Some(Some("https://example.test/b.jpg".to_string())),
-                ..ContactPatch::default()
-            },
-            None,
-        );
+        let patch = jmap_patch_from_contact_patch(&ContactPatch {
+            photo_url: Some(Some("https://example.test/b.jpg".to_string())),
+            ..ContactPatch::default()
+        });
         let media = patch.properties["media"]
             .as_object()
             .expect("patch media object");
@@ -2510,15 +2406,12 @@ mod tests {
 
     #[test]
     fn contact_patch_clears_nullable_scalars_with_null() {
-        let patch = jmap_patch_from_contact_patch(
-            &ContactPatch {
-                display_name: Some(None),
-                notes: Some(None),
-                photo_url: Some(None),
-                ..ContactPatch::default()
-            },
-            None,
-        );
+        let patch = jmap_patch_from_contact_patch(&ContactPatch {
+            display_name: Some(None),
+            notes: Some(None),
+            photo_url: Some(None),
+            ..ContactPatch::default()
+        });
 
         assert_eq!(patch.properties.get("name"), Some(&Value::Null));
         assert_eq!(patch.properties.get("notes"), Some(&Value::Null));
@@ -2526,45 +2419,39 @@ mod tests {
     }
 
     #[test]
-    fn contact_patch_moves_address_book_by_nulling_old_book() {
-        let patch = jmap_patch_from_contact_patch(
-            &ContactPatch {
-                address_book_id: Some(SharedAddressBookId("new".to_string())),
-                ..ContactPatch::default()
-            },
-            Some(&SharedAddressBookId("old".to_string())),
-        );
+    fn contact_patch_moves_address_book_by_replacing_every_membership() {
+        let patch = jmap_patch_from_contact_patch(&ContactPatch {
+            address_book_id: Some(SharedAddressBookId("new".to_string())),
+            ..ContactPatch::default()
+        });
         assert_eq!(
-            patch.properties.get("addressBookIds/old"),
-            Some(&Value::Null)
+            patch.properties.get("addressBookIds"),
+            Some(&json!({"new": true}))
         );
-        assert_eq!(
+        assert!(
             patch
                 .properties
-                .get("addressBookIds/new")
-                .and_then(Value::as_bool),
-            Some(true)
+                .keys()
+                .all(|key| !key.starts_with("addressBookIds/")),
+            "{:?}",
+            patch.properties
         );
-        assert!(patch.properties.get("addressBookIds").is_none());
     }
 
     #[test]
-    fn contact_patch_keeps_same_address_book_membership() {
-        let patch = jmap_patch_from_contact_patch(
-            &ContactPatch {
-                address_book_id: Some(SharedAddressBookId("book".to_string())),
-                ..ContactPatch::default()
-            },
-            Some(&SharedAddressBookId("book".to_string())),
-        );
-        assert_eq!(
+    fn contact_patch_without_a_book_leaves_memberships_alone() {
+        let patch = jmap_patch_from_contact_patch(&ContactPatch {
+            notes: Some(Some("n".to_string())),
+            ..ContactPatch::default()
+        });
+        assert!(
             patch
                 .properties
-                .get("addressBookIds/book")
-                .and_then(Value::as_bool),
-            Some(true)
+                .keys()
+                .all(|key| !key.starts_with("addressBookIds")),
+            "{:?}",
+            patch.properties
         );
-        assert!(patch.properties.get("addressBookIds").is_none());
     }
 
     #[test]

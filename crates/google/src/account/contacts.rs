@@ -220,6 +220,7 @@ pub(crate) fn create(
             contact.address_book_id.as_ref(),
             AccountOperation::ContactCreate,
         )?;
+        reject_photo_url_create(&contact)?;
         let person = person_from_create(&contact);
         let url = format!(
             "{}/people:createContact?personFields={}",
@@ -607,6 +608,25 @@ fn person_to_directory_card(person: Person) -> Option<DirectoryCard> {
         department,
         provider: ProtocolKind::Gmail,
     })
+}
+
+/// People `photos` is output-only and `updateContactPhoto` takes image bytes,
+/// so a create naming a photo URL would be acknowledged without it. The user
+/// who set a photo expects to see it, so the create is refused before I/O
+/// rather than landing a contact that silently lacks it. A URL read from a
+/// Google card is no exception: it may be a default avatar the user never
+/// chose, and copying it is not a write People can perform.
+fn reject_photo_url_create(contact: &ContactCreate) -> Result<(), AccountError> {
+    if contact.photo_url.is_some() {
+        return Err(error::into_account_error(
+            crate::error::Error::unsupported_with(
+                AccountOperation::ContactCreate,
+                "Google People cannot create a contact with a photo URL; ContactCreate.photo_url is unsupported",
+            ),
+            GmailErrorContext::contact_collection(AccountOperation::ContactCreate),
+        ));
+    }
+    Ok(())
 }
 
 fn reject_photo_url_patch(patch: &ContactPatch) -> Result<(), AccountError> {
@@ -1688,7 +1708,6 @@ mod tests {
     fn create_maps_contact_fields_to_person_payload() {
         let payload = person_from_create(&ContactCreate {
             display_name: Some("Ada".to_string()),
-            photo_url: Some("https://example.test/a.jpg".to_string()),
             emails: vec![ContactEmail {
                 value: "ada@example.test".to_string(),
                 kind: Some("home".to_string()),
@@ -1833,6 +1852,26 @@ mod tests {
             error.kind(),
             bifrost_types::AccountErrorKind::Unsupported(AccountOperation::ContactUpdate)
         ));
+    }
+
+    #[tokio::test]
+    async fn create_with_a_photo_url_is_refused_before_io() {
+        let (client, script) = scripted_client_steps(Vec::new());
+        let error = create(
+            client,
+            ContactCreate {
+                display_name: Some("Ada".into()),
+                photo_url: Some("https://example.test/a.jpg".into()),
+                ..ContactCreate::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            *error.kind(),
+            AccountErrorKind::Unsupported(AccountOperation::ContactCreate)
+        );
+        assert!(script.requests().is_empty());
     }
 
     #[tokio::test]

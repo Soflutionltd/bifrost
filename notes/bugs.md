@@ -106,30 +106,36 @@ top-level conjunct against `bodyStructure` names. Verification is only exact
 in that position, and `hasAttachment` is not a proven candidate superset of
 named parts, so neither path is a drop-in.
 
-## BUG-203 - Google and Graph contact create drop `ContactCreate::photo_url`
+## BUG-205 - Google contact reads report a default avatar as `photo_url`
 
-**Reported by:** the contact-update false-success work (lateral).
+**Reported by:** the contact create photo-URL refusal work (spar lateral, not
+verified against a live account).
 
-The update doors now refuse a `photo_url` they cannot write, but the create
-doors still drop it: Google `person_from_create`
-(`crates/google/src/account/contacts.rs`) and Graph `graph_contact_from_create`
-(`crates/graph/src/account/contacts.rs`) never read `ContactCreate::photo_url`,
-so a create carrying one succeeds without the photo. Not checked on JMAP or
-CardDAV. Candidate: refuse a `Some` `photo_url` as `Unsupported(ContactCreate)`
-before the POST on providers that cannot write it, and state that on the
-`ContactCreate` doc. A create copied from a Google or Graph card is unaffected
-on Graph (reads report `None`) but not on Google, whose reads do report a URL,
-so the ruling has to settle the copy-a-card case.
+`contact_from_person` (`crates/google/src/account/contacts.rs`) takes the
+first `photos[].url`, and the People `Photo` DTO
+(`crates/google/src/people/types.rs`) has no `default` field, so a
+generated letter avatar the user never chose reads back as the contact's
+photo. A consumer showing "has photo" or copying the card treats it as real.
+Candidate: decode `default` and skip default photos in the projection.
 
-## BUG-204 - JMAP contact move clears only the projected membership
+## BUG-206 - A contact create refused for `photo_url` carries no field-specific signal
 
-**Reported by:** the contact-update false-success work (spar lateral, not
-verified beyond reading).
+**Reported by:** the contact create photo-URL refusal work (spar lateral).
 
-`crates/jmap/src/sync/contacts.rs` projects a card's book as the first of its
-`addressBookIds` and a move adds the target and clears only that projected
-book. A card in several books keeps the others, and one sorting before the
-target still wins the projection, so the synced card can report the old book
-after a "successful" move. Needs a ruling on whether a move clears every
-membership.
+Google and Graph refuse a create with `photo_url` as `Unsupported(ContactCreate)`
+with only support-only text naming the field. The same kind also answers a
+public-folder destination on Graph, so a copy flow cannot tell "drop the photo
+and retry" from "this book refuses creates" without either a field-scoped
+signal on the error or a capability the consumer can read up front. Needs a
+ruling on which shape the shared error or capability surface takes.
+
+## BUG-207 - Graph contact photo upload is unbuilt
+
+**Reported by:** the contact create photo-URL refusal work (spar lateral).
+
+Graph `update` refuses `ContactPatch::photo` (raw bytes) as unsupported, though
+Graph exposes `PUT /me/contacts/{id}/photo/$value`. The `ContactCreate` doc's
+create-then-patch photo two-step therefore works on Google and not on Graph.
+Candidate: build the upload on the update door, with the move-then-field
+ordering the Graph update already uses.
 

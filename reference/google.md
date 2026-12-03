@@ -763,7 +763,9 @@ from the main list; an enterprise user moving a contact expects it moved or a
 clear refusal. A versioned echo-only patch is still refused, since no write
 would enforce the version. Contact photos are read-only through the shared `photo_url`; URL
 update attempts return unsupported because People `updateContactPhoto` requires
-image bytes, not a URL. Raw `ContactPatch.photo` updates call
+image bytes, not a URL, and a create carrying `ContactCreate.photo_url` is refused
+`Unsupported(ContactCreate)` before I/O rather than creating the contact without
+the photo the user set - a URL copied from a Google card included. Raw `ContactPatch.photo` updates call
 `updateContactPhoto` (its field mask travels in the body, not the URL), and
 clearing that field calls `deleteContactPhoto`.
 
