@@ -807,6 +807,13 @@ fn classify_response(
         GmailSignal::BackendError => {
             return PrimaryCause::Server(ServerCause::Unavailable { retry_hint });
         }
+        // The history arms below name `CursorScope::Account` directly. That
+        // is the real target, not a placeholder awaiting a builder rebind:
+        // Gmail keeps one account-wide historyId, and the only context that
+        // sets the history endpoint (`GmailErrorContext::changes`) also sets
+        // `Cursor(Account)`, so the later `.scope(..)` writes the same value.
+        // Reading `ctx.scope` instead would let optional diagnostic metadata
+        // override a target the endpoint already fixes.
         GmailSignal::FailedPrecondition
             if ctx
                 .endpoint

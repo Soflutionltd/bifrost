@@ -501,13 +501,17 @@ Narrow edge cases, audits with no known defect, and design work.
   through release, plus an explicit timeout outcome. Rule on whether that is
   wanted.
 
-- **Lateral findings from the review of the primary-cause builder rewrite.**
-  - Several producers mint a scope-directed state cause with a placeholder
-    `CursorScope` and rely on a later `.scope(ErrorScope::Cursor(_))` to rebind
-    it (Gmail's history arms use `CursorScope::Account`). Where the context
-    carries no cursor scope the placeholder now routes recovery silently; the
-    old builder rejected that shape. Correct for Gmail history today, but the
-    placeholder pattern hides a missing scope elsewhere.
+- **Producers disagree on what a missing context cursor scope means,
+  unverified.** When a cursor-invalidation signal arrives with no
+  `ErrorScope::Cursor` in the error context: IMAP `cursor_state` falls back to
+  `CapabilityChanged { delta: None }`; Graph `cursor_invalid_or_protocol`
+  debug-asserts and maps to a `Protocol` contract violation; Graph cursor
+  errors and JMAP `state_expiry_error` / `AnchorNotFound` `.expect(..)` the
+  scope (a panic in a library path); net `classify_status` falls through to the
+  status arms, which makes Gmail's history HTTP overrides disagree with its
+  explicit history reasons if a history context ever lost its scope. Check
+  reachability of each missing-scope branch first: an unreachable one is not a
+  defect, and one policy may suit them all.
 - **JMAP bare ids follow whichever account is primary at open, for mail and
   PIM alike.** A bare id means "the family primary" (`Registry::object` for
   mail, `sync/pim_route.rs` for contacts and calendars), resolved against the

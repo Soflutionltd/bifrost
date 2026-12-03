@@ -243,6 +243,12 @@ impl AccountErrorBuilder {
         self
     }
 
+    /// Sets the diagnostic scope. A `Cursor` scope also retargets a
+    /// scope-directed state cause, so a producer can rebind it to the exact
+    /// stored cursor key (dav-core's collection-to-account routing). The
+    /// cause type always carries a target, so there is no scope-less shape
+    /// left to reject here; a producer must mint the cause with a truthful
+    /// scope, never a placeholder it expects a later call to fix.
     #[must_use]
     pub fn scope(mut self, scope: ErrorScope) -> Self {
         if let ErrorScope::Cursor(target) = &scope
