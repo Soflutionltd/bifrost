@@ -78,10 +78,10 @@ impl Writer {
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let now = jiff::Timestamp::now().as_second();
-        for report in &debt.reports {
+        for stamped in &debt.reports {
             ledger
                 .accrue()
-                .ingest_debt_only(report, debt.generation, now);
+                .ingest_debt_only(&stamped.report, stamped.generation, now);
         }
         let lineage = ScopeLineage {
             id: crate::cursor::LineageId::mint(),

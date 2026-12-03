@@ -126,8 +126,9 @@ impl ScopeIncarnation {
     }
 }
 
-/// Provider-deletion epoch. Only the cursor registry advances it; resets and
-/// account replacements must not revoke a scope's owed establishment.
+/// Scope lifecycle epoch. The cursor registry advances it on provider deletion
+/// or quarantine to revoke owed establishment. Resets and account replacements
+/// preserve that obligation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LifecycleEpoch(u64);
 

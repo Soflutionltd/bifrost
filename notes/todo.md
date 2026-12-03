@@ -593,21 +593,6 @@ Narrow edge cases, audits with no known defect, and design work.
   first), the earlier proof closes the later observation. Either a producer
   invariant rules the sequence out, or the proof test needs an in-walk order.
   Raised in the per-report stamp spar; not traced to a reachable sequence.
-- **The writer's per-report stamp on the Apply path has no test.**
-  `persist_ack_request` (`crates/sync/src/engine/writer/acknowledge.rs`)
-  ingests each `StampedReport` at its own generation; reverting it to the
-  claim's newest stamp fails no test, because the coverage-level test ingests
-  the claim itself. A writer test acknowledging a survivor that folded an
-  older proof over newer debt would pin it.
-- **The lifecycle-epoch docs still say only provider deletion moves it.** A
-  quarantine moves a scope's lifecycle epoch too (reference/sync.md, fences and
-  epochs: "Only provider deletion and quarantine move an" epoch, and the
-  `lifecycle_epoch` accessor doc in `crates/sync/src/cursor/mod.rs` says
-  "provider deletion or quarantine"), but the `LifecycleEpoch` type doc in the
-  same file opens "Provider-deletion epoch" and the reference/sync.md type
-  table row for `cursor::LifecycleEpoch` says the registry "advances it only on
-  provider deletion". The slot's restart-purge record and parked stamps key on
-  this epoch.
 - **A ceilinged ack-path discard can delete rows a newer attempt already
   read.** `discard_backfill` in `crates/sync/src/engine/writer/reset.rs` asks
   `backfill_minted_after` whether a newer attempt exists, which only sees

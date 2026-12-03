@@ -2089,6 +2089,112 @@ async fn an_account_clear_drops_barrier_resume_positions_and_keeps_the_block() {
     task.await.expect("writer drained");
 }
 
+#[tokio::test]
+async fn account_clear_keeps_each_invalidated_reports_generation() {
+    use crate::cursor::{CoverageClaim, WalkGeneration};
+    use bifrost_types::{CoverageDomain, InventoryCoverageReport, ObligationKey};
+
+    let store = seeded_store().await;
+    let coverage = Arc::new(PendingCoverage::new());
+    for (key, generation) in [("older", 2), ("newer", 3)] {
+        coverage.register(
+            Checkpoint::Change(change_cursor(key.as_bytes())),
+            CoverageClaim::new(
+                InventoryCoverageReport::degraded(
+                    CoverageDomain::full(email_scope()),
+                    vec![unrepresentable(key)],
+                ),
+                WalkGeneration::for_test(generation),
+            ),
+        );
+    }
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), coverage);
+    let writer = WriterHandle::new(tx);
+    writer
+        .reset_account_for_schema_recovery()
+        .await
+        .expect("clear");
+    let ledger = store
+        .inner
+        .get_ledger(&AccountId("acct".into()))
+        .await
+        .expect("read durable ledger");
+    for (key, generation) in [("older", 2), ("newer", 3)] {
+        let entry = ledger
+            .entry(&ObligationKey(key.as_bytes().to_vec()))
+            .expect("invalidated debt survives the clear");
+        assert!(entry.is_open());
+        assert_eq!(entry.generation, WalkGeneration::for_test(generation));
+    }
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+#[tokio::test]
+async fn acknowledging_a_survivor_keeps_debt_newer_than_its_folded_proof() {
+    use crate::cursor::{CoverageClaim, DebtLedger, WalkGeneration};
+    use bifrost_types::{CoverageDomain, InventoryCoverageReport, ObligationKey};
+
+    let account = AccountId("acct".into());
+    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let scope = email_scope();
+    let domain = CoverageDomain::full(scope.clone());
+    let mut ledger = DebtLedger::default();
+    ledger.accrue().ingest_debt_only(
+        &InventoryCoverageReport::degraded(domain.clone(), vec![unrepresentable("owed")]),
+        WalkGeneration::for_test(2),
+        1,
+    );
+
+    let coverage = PendingCoverage::new();
+    coverage.register(
+        Checkpoint::Change(change_cursor(b"older-proof")),
+        CoverageClaim::new(
+            InventoryCoverageReport::complete(domain.clone()),
+            WalkGeneration::for_test(1),
+        ),
+    );
+    let checkpoint = Checkpoint::Change(change_cursor(b"survivor"));
+    let publication = coverage.register(
+        checkpoint.clone(),
+        CoverageClaim::new(
+            InventoryCoverageReport::degraded(domain, vec![unrepresentable("survivor-gap")]),
+            WalkGeneration::for_test(3),
+        ),
+    );
+
+    let outcome = persist_ack_request(
+        &account,
+        &store,
+        &coverage,
+        &mut ledger,
+        &AckRequest {
+            scope,
+            checkpoint,
+            publication,
+            complete: None,
+        },
+        &mut HashSet::new(),
+        &mut BackfillPermits::default(),
+        &mut HashMap::new(),
+    )
+    .await
+    .expect("acknowledge survivor");
+    assert_eq!(outcome, super::acknowledge::AckPersistOutcome::Committed);
+
+    let durable = store
+        .get_ledger(&account)
+        .await
+        .expect("read durable ledger");
+    let owed = ObligationKey(b"owed".to_vec());
+    assert!(
+        durable
+            .entry(&owed)
+            .is_some_and(crate::cursor::LedgerEntry::is_open),
+        "the folded proof predates the debt"
+    );
+}
+
 /// A consumer-asserted completion marker over open debt would make the next
 /// attach skip a scope that still owes objects; it is withheld, nothing written.
 #[tokio::test]

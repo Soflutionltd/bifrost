@@ -4381,9 +4381,10 @@ attachment past an object nobody recorded as missing. The debt comes from the
 superseded token's own receipt, frozen after its registration's fold, in
 either representation (a live claim or a decoded replay).
 Every absorbed report keeps the generation of the walk that produced it, and
-every ingestion (acknowledgement, token codec, receipt debt, refused-page debt)
-reads that per-report stamp; one stamp for the whole claim let an older walk's
-proof discharge debt a newer walk observed. `absorb` collapses adjacent equal
+acknowledgement, replay, and debt carried by invalidation or a lineage change
+use those per-report stamps. A claim-wide stamp let an older proof discharge
+debt a newer walk observed, or made older debt require a newer proof than its
+original observation warranted. `absorb` collapses adjacent equal
 proofs only at equal stamps.
 `DebtLedger::admit_folded_debt` admits the receipt as one observation set: its
 reports are merged in receipt order first (per key, the last report's domain
@@ -6179,7 +6180,7 @@ a lifecycle epoch and an account generation cannot be substituted at a call.
 | `cursor::PublicationNumber` | `PendingCoverage` mints the compact identity carried by `AckToken`; display and ordering remain available, with segment extraction confined to coverage. |
 | `cursor::UndeliveredMark` | `PendingCoverage` records scope-local losses and supplies walk snapshots; a walk compares those snapshots for completion. `PublicationReceipt::walk_watermark` carries this type. |
 | `cursor::WalkGeneration` | `PendingCoverage::next_generation` issues coverage proof order. Claims, barriers, retained proofs, repair resolutions and discharge audits carry it throughout the writer path. Empty claims use the owner's initial baseline. |
-| `cursor::LifecycleEpoch` | `CursorRegistry` advances it only on provider deletion; owed establishment maps retain the epoch they observed. |
+| `cursor::LifecycleEpoch` | `CursorRegistry` advances it on provider deletion or quarantine; owed establishment maps retain the epoch they observed. |
 | `cursor::TopologyGeneration` and `cursor::ScopeDeleteGeneration` | `CursorRegistry` owns topology replacement and per-scope deletion independently. The two fields of `DriveGeneration` are typed separately. |
 | `cursor::ScopeIncarnation` | `CursorRegistry` mints membership identity on insertion; backfill scan keys pair the scope with this typed identity. Cursor advancement preserves it. |
 | `types::AccountGeneration` | `Incarnation` supplies initial and replacement identities. Recovery requests, push health, lifecycle watches and reconciler holds retain the installed connection's identity. |

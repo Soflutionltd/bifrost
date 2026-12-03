@@ -302,20 +302,6 @@ generation). Needs a multi-observation entry (each observation's domain and
 target, a repair binding to one, discharge only when all are accounted for),
 which touches the ledger codec.
 
-## BUG-451 - Invalidation and lineage debt is ingested at the claim's newest stamp
-
-**Reported by:** the per-report stamp change (latent; traced from source).
-
-`crates/sync/src/engine/writer/reset.rs` (several sites) and
-`crates/sync/src/engine/writer/lineage.rs` ingest the debt a coverage
-invalidation hands back with `ingest_debt_only(report, debt.generation, now)`,
-the claim's newest stamp, instead of each `StampedReport`'s own generation.
-Debt only, so older debt reads as newer (a proof must be newer than it needs
-to be), but it also passes through `upsert_evidence`, so the domain and
-target rebinding of BUG-450 applies. The fix is mechanical: read
-`stamped.generation` at each site. Not landed with the stamp change because
-those files were owned by another change at the time.
-
 ## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 
 **Reported by:** the Graph thread-search fix (latent; traced from source, not

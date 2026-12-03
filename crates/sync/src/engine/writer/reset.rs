@@ -214,10 +214,10 @@ impl Writer {
         // clear's own atomic ledger write rather than a separate one.
         let debt = coverage.invalidate_account();
         let now = jiff::Timestamp::now().as_second();
-        for report in &debt.reports {
+        for stamped in &debt.reports {
             ledger
                 .accrue()
-                .ingest_debt_only(report, debt.generation, now);
+                .ingest_debt_only(&stamped.report, stamped.generation, now);
         }
         // What the clear deletes, the ledger written with it stops naming:
         // barrier resume positions and owed backfill purges. Staged, so a
@@ -249,10 +249,10 @@ impl Writer {
         let debt = coverage.invalidate_account();
         let carried = !debt.reports.is_empty();
         let now = jiff::Timestamp::now().as_second();
-        for report in &debt.reports {
+        for stamped in &debt.reports {
             ledger
                 .accrue()
-                .ingest_debt_only(report, debt.generation, now);
+                .ingest_debt_only(&stamped.report, stamped.generation, now);
         }
         // Written after a FAILED clear too: pass 1 already removed its
         // debt from the coverage ledger, so without this write it would
@@ -338,10 +338,10 @@ impl Writer {
         // persisted snapshot, so the obligation vanished.
         let mut debt = coverage.invalidate_scope(&scope);
         let now = jiff::Timestamp::now().as_second();
-        for report in &debt.reports {
+        for stamped in &debt.reports {
             ledger
                 .accrue()
-                .ingest_debt_only(report, debt.generation, now);
+                .ingest_debt_only(&stamped.report, stamped.generation, now);
         }
         let result = async {
             if !delete_backfill {
@@ -428,10 +428,10 @@ impl Writer {
         debt = coverage.invalidate_scope(&scope);
         if !debt.reports.is_empty() {
             let now = jiff::Timestamp::now().as_second();
-            for report in &debt.reports {
+            for stamped in &debt.reports {
                 ledger
                     .accrue()
-                    .ingest_debt_only(report, debt.generation, now);
+                    .ingest_debt_only(&stamped.report, stamped.generation, now);
             }
             if let Err(error) = persist_ledger_only(&account_id, &store, ledger).await {
                 tracing::warn!(
@@ -550,10 +550,10 @@ pub(super) async fn discard_backfill(
     }
     let mut debt = coverage.invalidate_scope_backfill(scope, through);
     let now = jiff::Timestamp::now().as_second();
-    for report in &debt.reports {
+    for stamped in &debt.reports {
         ledger
             .accrue()
-            .ingest_debt_only(report, debt.generation, now);
+            .ingest_debt_only(&stamped.report, stamped.generation, now);
     }
     let result = async {
         persist_ledger_only(account_id, store, ledger).await?;
@@ -582,10 +582,10 @@ pub(super) async fn discard_backfill(
     debt = coverage.finish_backfill_discard(scope, through, result.is_ok());
     if !debt.reports.is_empty() {
         let now = jiff::Timestamp::now().as_second();
-        for report in &debt.reports {
+        for stamped in &debt.reports {
             ledger
                 .accrue()
-                .ingest_debt_only(report, debt.generation, now);
+                .ingest_debt_only(&stamped.report, stamped.generation, now);
         }
         if let Err(error) = persist_ledger_only(account_id, store, ledger).await {
             tracing::warn!(
