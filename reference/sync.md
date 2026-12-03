@@ -1499,6 +1499,16 @@ and the accompanying warning is what tells the consumer to reconcile.
   stream ends. The early turn observes the same admission, pause, throttle
   and recovery rules as a scheduled poll. Only the result of that turn can
   trigger recovery.
+- **Local capacity deferral** from `Account::defer_changes` ends an admitted
+  poll or push drive before it opens the changes stream. The drive releases
+  its activity, scheduler admission and cursor lease. The installed cursor
+  and lineage stay in place, and the engine emits no publication and spends
+  no recovery budget. Push reconciliation continues with sibling scopes.
+  The scope's poll task rechecks on its regular cadence (bounded by
+  `poll_max`) or sooner on a current scope wake. That periodic check also
+  covers capacity changes without a wake, including physical session
+  pressure. Scope deletion and account cutover use the ordinary poll
+  lifecycle and generation checks.
 - **Scope lifecycle** events from `Account::scope_lifecycle_stream`.
   `Created` and `Renamed` consult the account's cursor model: the shapes
   (`Folder`, each `FolderType` object type, `Query`, wide) that discovery

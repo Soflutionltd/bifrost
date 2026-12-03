@@ -90,6 +90,12 @@ may be skipped under load or arrive after the scope has moved on, so
 consumers still poll normally and apply lifecycle checks to any work they
 schedule from a hint.
 
+`Account::defer_changes` lets a provider return a local capacity miss before
+an installed change cursor is driven. The default permits the drive. A provider
+may record demand in the check, which returns promptly without provider I/O
+or a held lease and permits the drive after close. A deferred drive keeps
+its position and stays eligible for scheduled polling and scope wakes.
+
 ## Closed-account stream policy
 
 The wrapper is `bifrost_types::ClosingAccount`, with its `Account` impl

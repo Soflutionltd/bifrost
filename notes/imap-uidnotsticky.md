@@ -5,8 +5,9 @@ admission guard (below). The engine emits `MembershipGeneration` under a
 durable scope lineage ("Durable lineage ruling"); a not-sticky folder is
 served from a retained selection whose generation is stable across polls
 ("Link 2b/2c ruling"), and slots rotate fairly when such folders outnumber
-them ("Link 3 ruling"). Both halves of link 3b are built. Links 3c and
-3d remain, with the smaller gaps listed under "Not built".
+them ("Link 3 ruling"). Both halves of link 3b and the engine portion of
+3c are built. The IMAP and establishment portions of 3c and link 3d
+remain, with the smaller gaps listed under "Not built".
 Owner of the item: BUG-048 in
 `notes/bugs.md`.
 
@@ -181,7 +182,7 @@ collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
          polling. Hints name only a scope, so the lifecycle stamp is taken
          when the engine receives one. This is sufficient for an advisory
          poll through the current cursor. The paused-clock test
-         `scope_wakes_establish_before_poll_and_follow_account_cutover`
+         `scope_wakes_resume_deferred_changes_and_follow_account_cutover`
          covers establishment before scheduled polling on both incarnations
          and retirement of the old stream. Removing wake delivery failed
          the initial establishment deadline. Keeping the old subscription
@@ -192,7 +193,38 @@ collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
        committed rows and skip the walk until its grant. Needs the engine
        park-and-requeue outcome and every requirement the handback lists
        (lifecycle and incarnation checks, no owner or admission held while
-       parked, wakes for grants and pool pressure). Not built.
+       parked, wakes for grants and pool pressure). Split at the provider
+       boundary and at cursor ownership:
+       - **3c-i, engine outcome for installed cursors. Built.** A default
+         `Account::defer_changes` check at the admitted live drive boundary
+         leaves the installed cursor as the retry obligation. No recovery,
+         reset, publication or resource owner persists across the wait.
+         Polling and grant hints use the existing lifecycle and incarnation
+         checks. The poll cadence bounds rechecks when a physical session
+         returns without a hint. Push skips that scope and serves siblings.
+         The paused-clock scope-wake test now also covers an initial miss,
+         a scheduled miss with the same cursor, and resumption by a grant
+         hint before the next poll. Bypassing the deferral for a waiting
+         provider opened its changes stream and failed the test; restoring
+         it passed.
+       - **3c-ii, IMAP waiter policy on live drives.** Use the owner to
+         identify a current folder incarnation with a completed retained
+         turn and a positive-capacity miss, enqueue or renew its place, and
+         defer the drive. Keep a live retained cursor driving and let a
+         claimable waiter use normal establishment and lineage. Preserve
+         first visibility and zero-slot fallback. Include draining sessions
+         and logical grants blocked by physical pool pressure, and show that
+         the bounded recheck succeeds without a hint. No provider uses the
+         deferral check until this link.
+       - **3c-iii, establishment without a live cursor.** Handle capacity
+         misses during recovery, deferred attach and reattach, including
+         direct reads that request recovery while a scope waits. Park outside
+         the reopen lock and scope establishment owner, preserve committed
+         rows, and bind the retry obligation to scope lifecycle and account
+         incarnation. Reuse the normal establishment path on a grant or
+         bounded recheck, and keep initial listing and zero-slot behavior.
+         Verify scope deletion and replacement cancel stale obligations and
+         repeated misses never expend the repair budget.
    3d. **Foreground priority.** A folder the user is viewing gets no
        earlier grant. Not built.
 
@@ -533,8 +565,9 @@ retained while a slot is free).
 
 **Not built (later links or filed).**
 - Fair rotation across more not-sticky folders than slots: built as link
-  3a, with engine wake consumption in 3b. Parking and foreground remain
-  in 3c and 3d.
+  3a, with engine wake consumption in 3b and live drive deferral in 3c-i.
+  IMAP parking and cursorless obligations remain in 3c-ii and 3c-iii,
+  and foreground priority in 3d.
 - Part handles carry no generation; when a per-part reader is wired, minting
   them on a not-sticky folder needs a held spelling (comment at `parts.rs`).
 - UID-watermark polling (`observe`, `list_uids`) of a retained selection.

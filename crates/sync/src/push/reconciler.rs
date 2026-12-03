@@ -359,7 +359,10 @@ impl Reconciler {
                 }
             };
             match outcome {
-                ChangesEvent::Advanced | ChangesEvent::Done | ChangesEvent::Stopped => {}
+                ChangesEvent::Advanced
+                | ChangesEvent::Done
+                | ChangesEvent::Deferred
+                | ChangesEvent::Stopped => {}
                 ChangesEvent::Paused => {
                     work.restore(scope);
                     return Ok(());

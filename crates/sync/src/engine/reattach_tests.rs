@@ -1889,7 +1889,7 @@ async fn an_establishment_waits_for_the_scope_owner_before_it_reads_or_walks() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn scope_wakes_establish_before_poll_and_follow_account_cutover() {
+async fn scope_wakes_resume_deferred_changes_and_follow_account_cutover() {
     use bifrost_types::{AccountErrorBuilder, AccountOperation, ErrorScope, StateCause, SyncEvent};
     use std::sync::atomic::AtomicBool;
 
@@ -1898,6 +1898,7 @@ async fn scope_wakes_establish_before_poll_and_follow_account_cutover() {
         hints: tokio::sync::broadcast::Sender<CursorScope>,
         grant: Arc<AtomicBool>,
         polls: Arc<AtomicUsize>,
+        checks: Arc<AtomicUsize>,
     }
 
     fn waiting_folder(scope: &CursorScope) -> WaitingFolder {
@@ -1908,6 +1909,12 @@ async fn scope_wakes_establish_before_poll_and_follow_account_cutover() {
         account.inventory_hook = Some(common::establishing_inventory());
         let grant = Arc::new(AtomicBool::new(false));
         let polls = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let (available, count) = (Arc::clone(&grant), Arc::clone(&checks));
+        account.defer_changes_hook = Some(Arc::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            !available.load(Ordering::SeqCst)
+        }));
         let (available, count) = (Arc::clone(&grant), Arc::clone(&polls));
         account.changes_hook = Some(Arc::new(move |cursor| {
             count.fetch_add(1, Ordering::SeqCst);
@@ -1931,6 +1938,7 @@ async fn scope_wakes_establish_before_poll_and_follow_account_cutover() {
             hints,
             grant,
             polls,
+            checks,
         }
     }
 
@@ -1956,7 +1964,21 @@ async fn scope_wakes_establish_before_poll_and_follow_account_cutover() {
         .engine
         .account_changes_stream(&fixture.id)
         .expect("subscribe");
-    within_poll_interval(|| initial.polls.load(Ordering::SeqCst) == 1).await;
+    within_poll_interval(|| initial.checks.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(initial.polls.load(Ordering::SeqCst), 0);
+    assert_eq!(initial.account.inventory_calls.load(Ordering::SeqCst), 1);
+    let waiting_cursor = fixture
+        .slot
+        .cursors
+        .snapshot(&scope)
+        .expect("waiting cursor");
+    // Physical capacity can change without a hint. A scheduled check still
+    // runs, and a miss leaves the installed position and inventory intact.
+    step(60).await;
+    within_poll_interval(|| initial.checks.load(Ordering::SeqCst) >= 2).await;
+    assert_eq!(initial.polls.load(Ordering::SeqCst), 0);
+    assert_eq!(initial.account.inventory_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.slot.cursors.snapshot(&scope), Some(waiting_cursor));
     initial.grant.store(true, Ordering::SeqCst);
     initial
         .hints
@@ -1970,14 +1992,14 @@ async fn scope_wakes_establish_before_poll_and_follow_account_cutover() {
 
     let writer = fixture.writer();
     assert!(restart_account(&fixture.ctx(&writer)).await);
-    within_poll_interval(|| replacement.polls.load(Ordering::SeqCst) == 1).await;
+    within_poll_interval(|| replacement.checks.load(Ordering::SeqCst) == 1).await;
     let before = replacement.account.inventory_calls.load(Ordering::SeqCst);
     assert!(
         initial.hints.send(scope.clone()).is_err(),
         "retired stream is dropped"
     );
     step(1).await;
-    assert_eq!(replacement.polls.load(Ordering::SeqCst), 1);
+    assert_eq!(replacement.polls.load(Ordering::SeqCst), 0);
 
     replacement.grant.store(true, Ordering::SeqCst);
     replacement

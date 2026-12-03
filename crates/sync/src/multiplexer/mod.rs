@@ -864,6 +864,10 @@ async fn handle_drive_outcome(
             advanced,
             exit: None,
         },
+        Ok(ChangesEvent::Deferred) => DriveRecovery {
+            advanced: false,
+            exit: None,
+        },
         Ok(ChangesEvent::Stopped) => DriveRecovery {
             advanced: false,
             exit: Some(PollExit::Retire),

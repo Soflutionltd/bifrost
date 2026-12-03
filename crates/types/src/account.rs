@@ -532,6 +532,19 @@ pub trait Account: Send + Sync {
         crate::flag_target_state(observed, op)
     }
 
+    /// Whether an installed cursor's changes drive should wait for local
+    /// provider capacity. The sync engine checks this before opening the
+    /// stream. A true result keeps the position and retries at the next
+    /// scheduled poll or advisory scope wake, without dispatching recovery.
+    ///
+    /// This synchronous check may record local demand for the resource. It
+    /// must return promptly, do no provider I/O itself, and hold no lease
+    /// after returning. It must return false after the provider closes.
+    #[admission(exempt)]
+    fn defer_changes(&self, _cursor: &ChangeCursor) -> bool {
+        false
+    }
+
     /// Post-cursor diff. Yields `Change` (the sum of `ObjectChange`
     /// and `ScopeChange`).
     ///

@@ -51,6 +51,9 @@ pub enum ChangesEvent {
     Advanced,
     /// Driver saw a `Done` and exited cleanly.
     Done,
+    /// The provider deferred the drive before opening the stream. The
+    /// installed cursor remains eligible for a scheduled poll or scope wake.
+    Deferred,
     /// Driver was asked to stop (boundary request `Stop`).
     Stopped,
     /// Driver was asked to pause, reached a clean boundary BETWEEN stream
@@ -136,6 +139,17 @@ pub async fn drive_changes_stream(
     // "The registry's cursor" is checked, not assumed from the generation: a
     // caller could pair a current drive generation with a cursor it kept.
     let from_registry = cursors.snapshot(&scope).as_ref() == Some(&cursor);
+    let request = boundary.peek();
+    if matches!(request, BoundaryRequest::Pause | BoundaryRequest::Stop) {
+        return Ok(refused_activity_outcome(request));
+    }
+    if from_registry
+        && registry_generation
+            .is_some_and(|generation| cursors.drive_generation(&scope) == generation)
+        && account.defer_changes(&cursor)
+    {
+        return Ok(ChangesEvent::Deferred);
+    }
     let announced = control
         .as_ref()
         .zip(registry_generation)
