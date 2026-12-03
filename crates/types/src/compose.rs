@@ -504,10 +504,9 @@ pub fn validate_scheduled(
 #[non_exhaustive]
 pub struct DraftPatch {
     /// The sending identity the draft should use. When `from` is `None`,
-    /// JMAP `draft_create` and `draft_update` and Gmail `draft_create` save
-    /// this identity's address as From; an explicit `from` (including a
-    /// clear) takes precedence. Gmail `draft_update` and Graph draft saves do
-    /// not yet apply it, so a consumer there sets `from` itself.
+    /// JMAP and Graph draft saves and Gmail `draft_create` save this
+    /// identity's address as From. An explicit `from` (including a clear)
+    /// takes precedence. Gmail `draft_update` still requires an explicit `from`.
     pub identity: Option<IdentityId>,
     pub from: Option<Option<Address>>,
     pub to: Option<Vec<Address>>,

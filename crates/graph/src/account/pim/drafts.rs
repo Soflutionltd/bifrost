@@ -105,6 +105,8 @@ pub(crate) async fn draft_send(
         .transpose()?;
     let (owner, native) = split_draft_handle(&draft);
     let client = draft_client(&account, owner, operation)?;
+    let native = super::send::resolve_send_draft(client, native).await?;
+    let draft = DraftHandle(super::send::encode_scheduled_send_handle(owner, &native.0));
     if let Some(body) = &deferred {
         super::send::stamp_deferred_send_time(&account, owner, &native, body, operation)
             .await
@@ -169,7 +171,6 @@ pub(super) fn message_from_send_request(
     request: &bifrost_types::SendRequest,
 ) -> Result<Value, AccountError> {
     let mut patch = DraftPatch::default();
-    patch.identity.clone_from(&request.identity);
     patch.from = request.from.clone().map(Some);
     patch.to = Some(request.to.clone());
     patch.cc = Some(request.cc.clone());
@@ -208,6 +209,10 @@ pub(super) fn message_from_draft_patch(
     let mut message = Map::new();
     if let Some(from) = &patch.from {
         insert_nullable_address(&mut message, "from", from);
+    } else if let Some(identity) = &patch.identity {
+        // Graph identity ids are addresses. Outlook users expect selecting
+        // one to change the saved From while an explicit edit takes precedence.
+        message.insert("from".into(), graph_recipient(&Address::bare(&identity.0)));
     }
     insert_recipient_list(
         &mut message,
@@ -345,7 +350,9 @@ pub(super) async fn create_draft_message(
     client: &GraphClient,
     message: Value,
 ) -> Result<bifrost_types::Created<DraftHandle>, AccountError> {
-    let created = post_draft_message(client, &message, AccountOperation::DraftCreate).await?;
+    let created = post_draft_message(client, &message).await.map_err(|e| {
+        into_account_error(e, GraphErrorContext::graph(AccountOperation::DraftCreate))
+    })?;
     // Only an absent, null or empty id in an object answer is an
     // unidentified success. A non-object answer, or an id of the wrong JSON
     // type, is a success this client cannot read, so it stays an error with
@@ -378,14 +385,11 @@ pub(super) async fn create_draft_message(
     .map(DraftHandle))
 }
 
-/// POST a new draft and return the raw created resource. `operation` stamps
-/// the failure: `DraftCreate` for a standalone draft, `Send` when the draft is
-/// the first leg of a send.
+/// POST a new draft and retain native error evidence for the calling leg.
 pub(super) async fn post_draft_message(
     client: &GraphClient,
     message: &Value,
-    operation: AccountOperation,
-) -> Result<Value, AccountError> {
+) -> Result<Value, crate::error::GraphError> {
     let path = format!("{}/messages", client.api_path_prefix());
     client
         .post(
@@ -395,7 +399,6 @@ pub(super) async fn post_draft_message(
             bifrost_net::ReplayPolicy::Never,
         )
         .await
-        .map_err(|e| into_account_error(e, GraphErrorContext::graph(operation)))
 }
 
 pub(super) async fn send_draft_message(
@@ -419,7 +422,7 @@ pub(super) async fn send_draft_message(
         })
 }
 
-fn submission_status(error: &crate::error::GraphError) -> Option<u16> {
+pub(super) fn submission_status(error: &crate::error::GraphError) -> Option<u16> {
     use crate::error::GraphError;
     match error {
         GraphError::Response(response) => Some(response.status.as_u16()),

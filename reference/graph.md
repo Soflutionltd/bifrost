@@ -2534,6 +2534,10 @@ Items id is rediscovered via sync/search), returning the draft id.
 Inline attachments encode into `fileAttachment` JSON; standalone
 `attachment_upload` is unsupported (over-limit -> `host_attachment` ->
 OneDrive); `draft_update` patches mutable fields (no attachment replace).
+Graph identity ids are email addresses. Draft create and update use the selected
+identity's address as From when the patch omits From. An explicit From or
+explicit clear takes precedence. An Outlook user expects a sender selection to
+persist when saving a draft.
 Scheduled send PATCHes `PidTagDeferredSendTime` (`SystemTime 0x3FEF`, ISO-8601
 UTC) onto the draft between create and send; the draft id is the
 cancel/reschedule handle. Direct draft update, discard and send evict the
@@ -3417,10 +3421,8 @@ does not perform category read-modify-write.
 ## Partial commitment of direct writes
 
 Send maps every leg, including draft creation, with AccountOperation::Send.
-An acknowledged draft/import without an id records an unidentified committed
-Created orphan with an effectless protocol primary. A stamp failure records the
-Repeatable created draft; a send failure adds any completed stamp and a Blocking
-Submitted primary. Uncertain sends gate observation with CheckTarget and
+A stamp failure records the Repeatable created draft. A send failure adds any
+completed stamp and a Blocking Submitted primary. Uncertain sends gate observation with CheckTarget and
 DedupeByClientId, without ObserveOnly unless a separate barrier forbids replay.
 A refused send preserves its own recovery and names the draft it created as the
 subject target, by its retry handle: the native id for a primary-mailbox draft,
@@ -3436,10 +3438,25 @@ writes, on a submission that may have been queued. After a failed stamp
 (primary `Updated`, `/send` never attempted in that call) it passes the time
 again. The leg choice says how to resume, never whether: the leaf recovery
 still gates that, and a later refusal does not clear an earlier uncertain
-submission. Not covered: a draft create that returned no usable id, or whose
-answer was lost, leaves a draft no handle names, so a consumer that answers
-that state with another `send_message` can still add one draft per such
-attempt. `send_raw_message` names its imported draft the same way.
+submission.
+
+Structured sends attach a random token in a single-value extended property in
+the create request. An acknowledged create without a usable id records a
+committed Created step with an effectless primary. A lost or unreadable answer,
+or an HTTP 5xx, records an uncertain Created primary. In either case the primary
+subject carries an opaque lookup handle scoped to the owning mailbox.
+Resume through `draft_send` with the original scheduled time, if any.
+It queries that mailbox for the token and submits only when the response
+contains exactly one usable draft and no additional page. A missing match
+can be retried with the same handle. A lookup never creates a draft. Once the
+draft is resolved, later write errors and scheduled receipts use its native
+owner-qualified id. Outlook users expect to resume the draft already created,
+without making another copy.
+
+`send_raw_message` names its imported draft when the import returns an id.
+The MIME import posts the original bytes and cannot add the JSON extended
+property to that write. An acknowledged import without an id records an
+unidentified Created step, and a lost import answer has no lookup handle.
 
 `draft_send` routes by the handle's owner, as `draft_update` and `draft_discard`
 do; an owner no longer configured is refused before any request. With

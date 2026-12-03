@@ -151,3 +151,48 @@ async fn direct_draft_writes_evict_only_after_success() {
         }
     }
 }
+
+#[tokio::test]
+async fn graph_draft_saves_use_identity_as_from_unless_explicit() {
+    use super::super::drafts::draft_create;
+    use bifrost_types::{Address, DraftHandle, IdentityId};
+    use reqwest::StatusCode;
+
+    let client = GraphClient::new("token");
+    client.script_rest([
+        ScriptedRestResponse::json(StatusCode::CREATED, json!({"id": "draft"})),
+        ScriptedRestResponse::empty(StatusCode::NO_CONTENT),
+        ScriptedRestResponse::empty(StatusCode::NO_CONTENT),
+        ScriptedRestResponse::empty(StatusCode::NO_CONTENT),
+    ]);
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    let mut patch = draft_patch(|patch| patch.identity = Some(IdentityId("me@example.org".into())));
+    let created = draft_create(account.clone(), patch.clone()).await.unwrap();
+    assert_eq!(created.id(), Some(&DraftHandle("draft".into())));
+    for from in [
+        None,
+        Some(None),
+        Some(Some(Address::bare("other@example.org"))),
+    ] {
+        patch.from = from;
+        draft_update(account.clone(), DraftHandle("draft".into()), patch.clone())
+            .await
+            .unwrap();
+    }
+
+    let requests = client.take_rest_requests();
+    let expected = [
+        json!({"emailAddress": {"address": "me@example.org"}}),
+        json!({"emailAddress": {"address": "me@example.org"}}),
+        Value::Null,
+        json!({"emailAddress": {"address": "other@example.org"}}),
+    ];
+    assert_eq!(requests.len(), expected.len());
+    for (request, from) in requests.into_iter().zip(expected) {
+        let body = request.body.unwrap();
+        assert_eq!(body.get("from"), Some(&from));
+        if request.method == "PATCH" {
+            assert_eq!(body, json!({"from": from}));
+        }
+    }
+}

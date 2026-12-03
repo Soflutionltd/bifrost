@@ -695,3 +695,122 @@ async fn sending_created_drafts_evicts_the_cached_validator() {
         assert_eq!(client.take_rest_requests().len(), 2);
     }
 }
+
+#[tokio::test]
+async fn graph_send_create_lookup_resumes_without_recreating() {
+    use bifrost_net::test_support::Canned;
+    use bifrost_types::{Application, DraftHandle, ReplaySafety, StepEffect, TransmissionState};
+    use reqwest::StatusCode;
+
+    let response = |status, body: &'static [u8]| Canned::Response {
+        status,
+        headers: Default::default(),
+        body: Bytes::from_static(body),
+    };
+    for (create, application) in [
+        (
+            response(StatusCode::CREATED, br#"{"id":""}"#),
+            Application::NotApplicable,
+        ),
+        (
+            response(StatusCode::CREATED, b"unreadable"),
+            Application::Uncertain,
+        ),
+        (
+            response(StatusCode::NOT_IMPLEMENTED, b""),
+            Application::Uncertain,
+        ),
+        (
+            Canned::Error(bifrost_net::Error::Network {
+                message: "response lost".into(),
+                transmission_state: TransmissionState::InFlight,
+                source: None,
+            }),
+            Application::Uncertain,
+        ),
+    ] {
+        let client = GraphClient::new("token");
+        client.script_wire([create], bifrost_net::RetryPolicy::disabled());
+        client.script_rest([
+            ScriptedRestResponse::json(StatusCode::OK, json!({"value": []})),
+            ScriptedRestResponse::json(
+                StatusCode::OK,
+                json!({"value": [{"id": "sent", "isDraft": false}]}),
+            ),
+            ScriptedRestResponse::json(
+                StatusCode::OK,
+                json!({"value": [{"id": "draft", "isDraft": true}]}),
+            ),
+            ScriptedRestResponse::empty(StatusCode::ACCEPTED),
+        ]);
+        let mailbox = "shared@contoso.com";
+        let account = GraphAccount::new_for_tests_with_shared(
+            client.clone(),
+            PushMode::GraphSubscriptions,
+            &[mailbox.into()],
+        );
+        let mut request = bifrost_types::SendRequest::default();
+        request.send_as = Some(SendAs::As(PrincipalId(mailbox.into())));
+        let error = send_message(account.clone(), request).await.unwrap_err();
+        let record = error.partial_commit().unwrap();
+        assert_eq!(record.primary().application, application);
+        if application == Application::Uncertain {
+            assert_eq!(record.primary().effect, Some(StepEffect::Created));
+            assert_ne!(record.plan().replay, ReplaySafety::Safe);
+        } else {
+            assert_eq!(record.steps()[0].effect(), Some(StepEffect::Created));
+            assert_eq!(record.plan().replay, ReplaySafety::Never);
+        }
+        let handle = failed_send_subject(&error);
+        let (owner, lookup) = decode_scheduled_send_handle(&handle);
+        assert_eq!(owner, Some(mailbox));
+
+        for _ in 0..2 {
+            assert!(
+                draft_send(account.clone(), DraftHandle(handle.clone()), None)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            draft_send(account.clone(), DraftHandle(handle.clone()), None)
+                .await
+                .unwrap(),
+            bifrost_types::SubmissionRef::Correlation(bifrost_types::CorrelationToken(
+                "draft".into()
+            ))
+        );
+
+        let requests = client.take_rest_requests();
+        let prefix = account
+            .mailboxes
+            .client_for_owner(Some(mailbox))
+            .unwrap()
+            .api_path_prefix();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[0].method, "POST");
+        assert!(requests[0].url.ends_with(&format!("{prefix}/messages")));
+        let body = requests[0].body.as_ref().unwrap();
+        let marker = &body["singleValueExtendedProperties"][0];
+        let marker_id = marker["id"].as_str().unwrap();
+        let token = marker["value"].as_str().unwrap();
+        assert_eq!(lookup, format!("send-draft:{token}"));
+        for request in &requests[1..4] {
+            assert_eq!(request.method, "GET");
+            let url = reqwest::Url::parse(&request.url).unwrap();
+            assert!(url.path().ends_with(&format!("{prefix}/messages")));
+            let filter = url
+                .query_pairs()
+                .find(|(key, _)| key == "$filter")
+                .unwrap()
+                .1;
+            assert!(filter.contains(&format!("ep/id eq '{marker_id}' and ep/value eq '{token}'")));
+        }
+        assert_eq!(requests[4].method, "POST");
+        assert!(
+            requests[4]
+                .url
+                .ends_with(&format!("{prefix}/messages/draft/send"))
+        );
+    }
+}

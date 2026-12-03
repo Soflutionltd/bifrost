@@ -4,7 +4,8 @@
 use crate::account::GraphAccount;
 use crate::account::GraphClient;
 use crate::account::graph_error::{
-    GraphErrorContext, into_account_error, unsupported_account_error,
+    GraphErrorContext, into_account_error, invalid_argument_account_error,
+    unsupported_account_error,
 };
 use crate::client::Resource;
 use base64::Engine;
@@ -57,13 +58,43 @@ pub(crate) async fn send_message(
     if let Some(send_as) = &request.send_as {
         apply_send_as(&mut message, send_as, account.user_email.as_deref());
     }
-    // The draft is the send's first leg, so its failure is stamped `Send`.
-    let created = post_draft_message(client, &message, AccountOperation::Send).await?;
-    let draft = send_created_draft(&created, "Graph draft create did not return an id")?;
     let owner = request
         .send_as
         .as_ref()
         .map(|send_as| send_as.mailbox().0.as_str());
+    let token = new_send_draft_token()?;
+    let lookup_handle = DraftHandle(encode_scheduled_send_handle(
+        owner,
+        &format!("{SEND_DRAFT_HANDLE_PREFIX}{token}"),
+    ));
+    message["singleValueExtendedProperties"] = json!([{
+        "id": SEND_DRAFT_PROPERTY_ID,
+        "value": token,
+    }]);
+    let created = post_draft_message(client, &message)
+        .await
+        .map_err(|error| {
+            let status = submission_status(&error);
+            let leaf = into_account_error(error, GraphErrorContext::graph(AccountOperation::Send));
+            if Application::from_http_submission(&leaf, status) == Application::Uncertain {
+                finish_partial(
+                    leaf,
+                    PartialCommitBuilder::new(PrimaryLeg::new(
+                        StepEffect::Created,
+                        lookup_targets(&lookup_handle),
+                        StepReplay::Blocking,
+                        Application::Uncertain,
+                    )),
+                )
+            } else {
+                leaf
+            }
+        })?;
+    let draft = send_created_draft(
+        &created,
+        "Graph draft create did not return an id",
+        Some(&lookup_handle),
+    )?;
     // The handle a failure names: a retry passes it to `draft_send`, which
     // routes a send-as draft back to the shared mailbox that owns it.
     let retry_handle = DraftHandle(encode_scheduled_send_handle(owner, &draft.0));
@@ -125,7 +156,7 @@ pub(crate) async fn send_raw_message(
         )
         .await
         .map_err(|e| into_account_error(e, GraphErrorContext::graph(AccountOperation::Send)))?;
-    let draft = send_created_draft(&created, "Graph MIME import did not return an id")?;
+    let draft = send_created_draft(&created, "Graph MIME import did not return an id", None)?;
     send_draft_message(client, &draft, AccountOperation::Send)
         .await
         .map_err(|(error, application)| {
@@ -341,34 +372,105 @@ pub(crate) async fn reschedule_send(
     Ok(handle)
 }
 
-fn send_created_draft(created: &Value, detail: &'static str) -> Result<DraftHandle, AccountError> {
-    if let Some(id) = created
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
+const SEND_DRAFT_HANDLE_PREFIX: &str = "send-draft:";
+const SEND_DRAFT_PROPERTY_ID: &str =
+    "String {d284110e-3aad-4110-a8c2-7d6bfe324147} Name BifrostSendDraft";
+
+fn new_send_draft_token() -> Result<String, AccountError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| {
+        into_account_error(
+            crate::error::GraphError::RuntimeFailure {
+                message: format!("send draft token entropy source failed: {error}"),
+            },
+            GraphErrorContext::graph(AccountOperation::Send),
+        )
+    })?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn lookup_targets(handle: &DraftHandle) -> StepTargets {
+    StepTargets::at_least(vec![TargetRef::new(
+        TargetRole::Subject,
+        ErrorScope::Message {
+            id: ObjectId(handle.0.clone()),
+        },
+    )])
+}
+
+pub(super) async fn resolve_send_draft(
+    client: &GraphClient,
+    native: DraftHandle,
+) -> Result<DraftHandle, AccountError> {
+    let Some(token) = native.0.strip_prefix(SEND_DRAFT_HANDLE_PREFIX) else {
+        return Ok(native);
+    };
+    let operation = AccountOperation::DraftSend;
+    let refuse = |detail| pim_protocol_error(operation, None, write_unsent(), detail);
+    // A persisted handle is caller input. Admit only the generated token
+    // format before interpolating it into an OData string literal.
+    if !base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token)
+        .is_ok_and(|bytes| bytes.len() == 16)
+    {
+        return Err(invalid_argument_account_error(
+            operation,
+            "draft",
+            "Graph draft lookup handle has an invalid token",
+        ));
+    }
+    let filter = format!(
+        "singleValueExtendedProperties/any(ep:ep/id eq '{SEND_DRAFT_PROPERTY_ID}' and ep/value eq '{token}')"
+    );
+    let path = format!(
+        "{}/messages?$filter={}&$select=id,isDraft&$top=2",
+        client.api_path_prefix(),
+        bifrost_net::url::encode_query_value(&filter),
+    );
+    let matches: crate::types::ODataCollection<Value> = client
+        .get_json(Resource::Outlook, &path)
+        .await
+        .map_err(|error| {
+            into_account_error(error, GraphErrorContext::graph(operation).idempotent())
+        })?;
+    // Outlook users retry the same draft. A missing lookup may reflect
+    // delayed visibility, and ambiguity never authorizes a second create.
+    if let [message] = matches.value.as_slice()
+        && matches.next_link.is_none()
+        && message["isDraft"].as_bool() == Some(true)
+        && let Some(id) = created_draft_id(message)
     {
         return Ok(DraftHandle(id.to_owned()));
     }
-    // Repeatable on purpose, and not a divergence from a standalone draft
-    // create (which reports an unidentified draft as success). Here the
-    // operation is Send: it fails because an unidentified draft cannot be
-    // sent, nothing was submitted, and the draft is a by-product. Replaying
-    // the send creates another orphan draft at worst, which `StepReplay`
-    // names an accepted Repeatable by-product; it never sends twice.
-    // Acknowledged: the draft POST that opens the send was answered. The
-    // primary leg stays effectless, so this never reads as an uncertain send.
-    let error = pim_protocol_error(
-        AccountOperation::Send,
-        None,
-        super::common::acknowledged(),
-        detail,
-    );
-    let mut record = PartialCommitBuilder::new(PrimaryLeg::effectless(StepTargets::unknown()));
-    record.committed(
-        StepEffect::Created,
-        StepTargets::unknown(),
-        StepReplay::Repeatable,
-    );
+    Err(refuse(
+        "Graph draft lookup did not return exactly one usable draft",
+    ))
+}
+
+fn created_draft_id(created: &Value) -> Option<&str> {
+    created
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+}
+
+fn send_created_draft(
+    created: &Value,
+    detail: &'static str,
+    lookup: Option<&DraftHandle>,
+) -> Result<DraftHandle, AccountError> {
+    if let Some(id) = created_draft_id(created) {
+        return Ok(DraftHandle(id.to_owned()));
+    }
+    let error = pim_protocol_error(AccountOperation::Send, None, acknowledged(), detail);
+    let targets = lookup.map_or_else(StepTargets::unknown, lookup_targets);
+    let replay = if lookup.is_some() {
+        StepReplay::Blocking
+    } else {
+        StepReplay::Repeatable
+    };
+    let mut record = PartialCommitBuilder::new(PrimaryLeg::effectless(targets.clone()));
+    record.committed(StepEffect::Created, targets, replay);
     Err(finish_partial(error, record))
 }
 /// The partial-commit record of a send that failed after its draft existed.
@@ -500,7 +602,7 @@ mod partial_commit_tests {
     }
     #[test]
     fn partial_commit_draft_create_without_id_in_send_names_the_orphan() {
-        let error = send_created_draft(&json!({}), "missing id").unwrap_err();
+        let error = send_created_draft(&json!({}), "missing id", None).unwrap_err();
         assert_eq!(error.operation(), Some(AccountOperation::Send));
         let record = error.partial_commit().unwrap();
         assert!(!record.steps()[0].targets().complete);
