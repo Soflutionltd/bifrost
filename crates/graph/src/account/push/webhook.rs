@@ -164,7 +164,7 @@ struct SubscribeRequest {
 /// - A create whose response never arrived (a timeout, a reset) may have
 ///   succeeded on Graph. The subscription id exists only in the response we
 ///   did not read, so there is nothing to DELETE by; it lives until Graph's
-///   own expiry (up to seven days, as requested for basic notifications) and
+///   own expiry, set by the provider after the basic-notification request, and
 ///   posts to the receiver meanwhile, and a later create for that resource
 ///   answers 409. Recovering it would mean listing `/subscriptions` and
 ///   deleting by resource and notification URL, which could also delete

@@ -46,10 +46,10 @@ The in-process cases are fixed: rows live in a factory-shared `WebhookStore`
 (`crates/graph/src/account/push/registry.rs`) and handles lease them, so a
 reopen and overlapping subscribes attach instead of creating a duplicate. The
 residue is a row the store cannot see: one left by a previous process (a crash,
-or a teardown that never ran; it lives up to the seven-day expiry we request),
-or one made by a second `GraphAccountFactory` for the same credentials. Graph
-answers 409 to every create for that resource until it expires, and the
-subscribe fails whole-request, so the account has no push for up to a week.
+or a teardown that never ran), or one made by a second `GraphAccountFactory`
+for the same credentials. Graph answers 409 to every create for that resource
+until the existing subscription expires, and the subscribe fails whole-request,
+so the account has no push for the remaining lifetime granted by Graph.
 A fix means listing `/subscriptions` on 409 and adopting or deleting the row
 whose resource and notification URL match. Adopting keeps a clientState that
 may have been rotated; deleting can kill another live process's identical

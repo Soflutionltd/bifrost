@@ -90,12 +90,6 @@ happen, plus one surface gap that matters if the consumer relies on it.
   landed the stored cursor also matches its lineage, so nothing condemns it.
   Reported by a cold review of the lineage change; verify with a hermetic
   test (insert, crash before the terminal ack, reattach) before fixing.
-- **Graph push expiry figure is unverified.** `reference/sync.md` (push
-  section: up to seven days for Graph basic notifications) and
-  `notes/bugs.md` BUG-190 ("seven-day expiry we request"). The engine comment
-  that said 24h no longer states a figure. Check Graph's current subscription
-  lifetime limits against what `crates/graph` actually requests, and reword
-  the reference so the figure is not hard-coded where it can drift.
 
 ## 2. Blocked on a live probe
 
@@ -379,15 +373,6 @@ face.
   needs its own ruling. Surfaced by the link 4 mixed-move spar.
 
 ## 5. Low priority
-
-- **A scheduler admission test asserts "not started" after a real 50ms wait.**
-  `crates/sync/tests/scheduler_admission.rs` sleeps on the real clock, then
-  asserts the fusion task has not been admitted. That also passes when the
-  task has not been polled yet, so the assertion can hold for the wrong
-  reason, and since `brokkr check` runs tests concurrently inside each binary
-  a loaded run makes that more likely. Move it to a paused clock, or to an
-  observable admission point, as `reference/brokkr-check.md` asks of tests
-  that need tasks to meet in a window.
 
 - **Cursorless supervisor recovery can exhaust delivery retries before a reader joins.**
   In `crates/sync/src/engine/establish.rs` an inventory walk with no numbered

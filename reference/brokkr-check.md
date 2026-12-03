@@ -82,10 +82,10 @@ spends long enough in CPU work for it to pay.
   one-hour `detach_timeout`, the IMAP tests' join of the driver task under a
   bound shorter than `LOGOUT_DRAIN_TIMEOUT`. A test that is about a deadline
   runs on a paused tokio clock (`start_paused = true`) and asserts the expiry
-  outcome. One known test still leans on a real 50ms window:
-  `crates/sync/tests/scheduler_admission.rs` waits before asserting a task
-  has not started, which also passes if that task simply has not been
-  polled yet. Nothing enforces this rule mechanically: a grep can find
+  outcome. The deferred inventory fusion test in
+  `crates/sync/tests/scheduler_admission.rs` uses a paused clock and checks
+  that the worker reaches the admission queue before releasing the held
+  permit. Nothing enforces this rule mechanically: a grep can find
   `std::thread::sleep`, but none of the five cases above slept, they waited
   on a production timeout. The enforcement is the slowest-tests list in
   `--timings`; a test near a whole number of seconds is the signature.

@@ -278,7 +278,7 @@ async fn one_saturated_account_does_not_stall_another() {
 ///
 /// The observable is the walk itself: with the account's only sync permit
 /// held by this test, `inventory_stream` must not be called.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn deferred_inventory_fusion_waits_for_its_admission() {
     let account_id = AccountId("deferred-fusion-admission".to_owned());
     let scope = CursorScope::Type(ObjectType::Email);
@@ -326,10 +326,15 @@ async fn deferred_inventory_fusion_waits_for_its_admission() {
         .account_changes_stream(&account_id)
         .expect("attached account has a change stream");
 
-    for _ in 0..32 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // With no poll due, the queued request proves the fusion worker reached
+    // admission. Also observe a walk directly so bypassing admission fails
+    // at the assertion instead of waiting for the timeout.
+    wait_until(
+        "the fusion worker must reach admission or start its walk",
+        Duration::from_secs(10),
+        || admission_depth(&engine.scheduler()) > 0 || walks.load(Ordering::SeqCst) > 0,
+    )
+    .await;
     assert_eq!(
         walks.load(Ordering::SeqCst),
         0,

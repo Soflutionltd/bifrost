@@ -2131,7 +2131,10 @@ queues a gap for every live lease's scopes to that lease's account, because
 Graph does not replay the missing window. Sessions pop and yield one event at a
 time, before scans and after each pass, so a dropped session loses no
 obligation. Scope attribution and classification use the failure that actually
-blocked renewal or recreation. Default and maximum expiry are seven days.
+blocked renewal or recreation. Create and renew default to the request cap in
+`webhooks.rs`, which follows the [Microsoft Graph lifetime limit for basic Outlook
+notifications](https://learn.microsoft.com/en-us/graph/api/resources/subscription?view=graph-rest-1.0#subscription-lifetime).
+The provider response supplies the actual subscription expiry.
 Renewal and deletion encode opaque subscription ids as single URL path components.
 
 #### Cancellation safety of the webhook `push_subscribe`

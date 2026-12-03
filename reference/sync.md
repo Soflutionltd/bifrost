@@ -3042,11 +3042,10 @@ endpoint and an application that shuts down wanting events to queue for
 its next start is a legitimate pattern that unconditional teardown would
 break silently. A plain detach with records still registered means neither
 `unsubscribe_push` nor one of the tearing-down doors below was used, so the
-provider may hold live subscriptions until it expires them itself (up to seven
-days for Graph basic notifications); that case is logged on
-`bifrost.sync.push`, naming those doors, rather than absorbed. The tearing-down
-doors do not emit it: records left there come from a skipped push phase, which
-already answered `PushTeardownUnconfirmed`.
+provider may retain live subscriptions until their provider-assigned expiry.
+The engine logs that case on `bifrost.sync.push` and names the teardown doors.
+Those doors do not emit the warning: records left there come from a skipped
+push phase, which already answered `PushTeardownUnconfirmed`.
 
 The other intent has its own door: `SyncEngine::detach_with_teardown`, so a
 consumer that is done with the account states it once rather than remembering
