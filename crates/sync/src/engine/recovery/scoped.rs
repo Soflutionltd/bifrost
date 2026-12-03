@@ -26,7 +26,7 @@ pub(crate) async fn establish_if_absent(
     if ctx.cursors.lifecycle_epoch(&scope) != epoch || ctx.cursors.snapshot(&scope).is_some() {
         return RecoveryFollowUp::None;
     }
-    if defer_scope_establishment(ctx, &scope, epoch, false) {
+    if defer_scope_establishment(ctx, &scope, epoch, ScopeRepair::Restart) {
         return RecoveryFollowUp::None;
     }
     let Some(activity) = begin_scope_repair(ctx, &scope) else {
@@ -103,6 +103,36 @@ pub(crate) async fn establish_if_absent(
     RecoveryFollowUp::None
 }
 
+/// Continue an establishment postponed before its first attempt or after a
+/// committed clear. Any stored position earned in the meantime remains usable.
+pub(in crate::engine) async fn establish_without_reset(
+    ctx: &RecoveryContext<'_>,
+    scope: CursorScope,
+    epoch: crate::cursor::LifecycleEpoch,
+    repair: ScopeRepair,
+) -> RecoveryFollowUp {
+    let walk_fence = ctx.coverage.scope_fence(&scope);
+    if ctx.cursors.lifecycle_epoch(&scope) != epoch || ctx.cursors.snapshot(&scope).is_some() {
+        return RecoveryFollowUp::None;
+    }
+    if defer_scope_establishment(ctx, &scope, epoch, repair) {
+        return RecoveryFollowUp::None;
+    }
+    let Some(activity) = ctx.control.begin_activity() else {
+        return RecoveryFollowUp::ParkScope { scope, epoch };
+    };
+    let admitted = ctx.control.admitted_by(&activity);
+    re_establish_scope_inner(
+        ctx,
+        scope,
+        &admitted,
+        walk_fence,
+        repair == ScopeRepair::Resume,
+    )
+    .await;
+    RecoveryFollowUp::None
+}
+
 /// A cursorless scope has no poll task to retry a capacity miss. Record
 /// its obligation before any reset or admission. With a cursor the normal
 /// poll can retry and will request recovery when the provider is ready.
@@ -110,24 +140,20 @@ pub(super) fn defer_scope_establishment(
     ctx: &RecoveryContext<'_>,
     scope: &CursorScope,
     epoch: crate::cursor::LifecycleEpoch,
-    after_schema_reset: bool,
+    repair: ScopeRepair,
 ) -> bool {
     let current = ctx.current.load();
     if !current.defer_establishment(scope) {
         return false;
     }
     if ctx.cursors.snapshot(scope).is_none() {
-        if after_schema_reset {
-            ctx.deferred_repairs.park_after_schema_reset(
-                scope.clone(),
-                epoch,
-                current.generation(),
-                ctx.slot,
-            );
-        } else {
-            ctx.deferred_repairs
-                .park(scope.clone(), epoch, Some(current.generation()), ctx.slot);
-        }
+        ctx.deferred_repairs.park_capacity(
+            scope.clone(),
+            epoch,
+            current.generation(),
+            repair,
+            ctx.slot,
+        );
     }
     true
 }

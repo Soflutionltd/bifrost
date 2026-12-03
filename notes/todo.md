@@ -445,6 +445,16 @@ face.
 
 ## 5. Low priority
 
+- **Cursorless supervisor recovery can exhaust delivery retries before a reader joins.**
+  In `crates/sync/src/engine/establish.rs` an inventory walk with no numbered
+  receiver returns `InventoryUndelivered`. The supervisor's scoped
+  establishment loop treats this as a bounded engine failure. This applies
+  to scope creation, scoped repair and capacity retries after reattach or an
+  account clear. If all attempts run before a receiver joins, the scope has
+  no cursor for a poll to retry. Deferred attach already keeps its inventory
+  queued behind a subscriber gate. A supervisor fix should keep the obligation
+  without delaying Ready cursor establishment or waiting under the reopen lock.
+
 Narrow edge cases, audits with no known defect, and design work.
 
 - **A retained folder with more than a million UIDs cannot be walked or

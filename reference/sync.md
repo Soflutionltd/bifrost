@@ -1527,6 +1527,17 @@ and the accompanying warning is what tells the consumer to reconcile.
   the supervisor with the same lifecycle and incarnation checks. It owes
   establishment only and skips the per-scope and account resets. Neither wait
   holds a scope owner, scheduler admission or the reopen lock.
+- **Capacity during reattach.** The replacement checks capacity for discovered
+  scopes without installed cursors. Existing cursors carry through cutover.
+  A capacity miss stages a cursorless obligation and leaves the scope's
+  stored position untouched. The engine schedules it only when that
+  replacement becomes current, then rechecks capacity every 30 seconds
+  while running. Scope deletion and later cutovers invalidate the retry.
+  Once capacity returns, ordinary establishment can resume the stored
+  position without an initial scope reset. Runnable siblings proceed
+  during reattach, and a parked retry holds no reopen lock, scope owner
+  or scheduler admission. Users keep their last committed listing while
+  they wait for another readable turn.
 - **Scope lifecycle** events from `Account::scope_lifecycle_stream`.
   `Created` and `Renamed` consult the account's cursor model: the shapes
   (`Folder`, each `FolderType` object type, `Query`, wide) that discovery

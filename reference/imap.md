@@ -1187,7 +1187,12 @@ session of its own and serves every lane of that folder from it.
   A cursorless recovery scope is rechecked by the engine's timer. Deferred
   attach uses the same policy, keeping its inventory position while sibling
   scopes proceed. A scope waiting after an account-wide schema clear owes
-  only establishment when capacity returns.
+  only establishment when capacity returns. Reattach consults the
+  replacement account's capacity policy for cursorless scopes and schedules
+  deferred establishment only after cutover. Eligibility belongs to the
+  folder entry that completed the retained walk. A replacement entry can
+  still list the folder on its first visit, and zero slots still permit
+  the one-shot listing.
 - Caches. A retained selection never reads or writes the MODSEQ cache
   (`FolderWalk::without_modseq_cache`): it is keyed by wire UIDVALIDITY, which
   such a folder can repeat over renumbered mail. Push keeps its own session

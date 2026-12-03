@@ -17,10 +17,11 @@ pub(crate) use dispatch::handle_account_error;
 pub(super) use dispatch::stale_generation;
 pub(super) use parked::CAPACITY_RECHECK;
 pub(crate) use parked::ResetCount;
+pub(super) use parked::ScopeRepair;
 pub(crate) use parked::{DeferredSchemaReset, DeferredScopeRepairs};
-pub(super) use schema::establish_if_absent_after_schema_reset;
 pub(crate) use schema::run_parked_schema_reset;
 pub(crate) use scoped::establish_if_absent;
+pub(super) use scoped::establish_without_reset;
 
 /// One recovery dispatch borrows the account slot and its writer endpoint.
 /// Only the request's incarnation stamp varies between dispatches.

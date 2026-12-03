@@ -193,6 +193,7 @@ pub(in crate::engine) async fn reattach_account_paced(
         // on, including scopes left without a cursor below.
         staged.note_discovered(&discovered);
         let mut newly_established = Vec::new();
+        let mut waiting_for_capacity = Vec::new();
         // The establishment owner of every scope this reattach established,
         // held until the attempt ends - past the cutover that makes its staged
         // cursors live, or past the abort that discards them. Released between
@@ -213,6 +214,24 @@ pub(in crate::engine) async fn reattach_account_paced(
             }
             if let Some(existing) = ctx.cursors.snapshot(scope) {
                 staged.put(existing);
+                continue;
+            }
+            let epoch = ctx.cursors.lifecycle_epoch(scope);
+            if next.defer_establishment(scope) {
+                // Stabilize the cursorless decision against the old deferred
+                // inventory worker until the topology is installed. If it
+                // finished first, carry its cursor through the swap.
+                let owner = ctx.coverage.establishment_owner(scope);
+                let owner = tokio::select! {
+                    biased;
+                    () = ctx.shutdown.cancelled() => return Err(Error::ShuttingDown),
+                    owner = owner.acquire_preempting() => owner,
+                };
+                if let Some(existing) = ctx.cursors.snapshot(scope) {
+                    staged.put(existing);
+                } else if ctx.cursors.lifecycle_epoch(scope) == epoch {
+                    waiting_for_capacity.push((scope.clone(), epoch, owner));
+                }
                 continue;
             }
             // A scope absent from the live registry may still have a durable
@@ -609,6 +628,20 @@ pub(in crate::engine) async fn reattach_account_paced(
         }
         let retiring_generation = previous.generation();
         ctx.account_generation_tx.send_replace(installed_generation);
+
+        // The replacement now owns these scopes. Users keep their last
+        // committed listing while capacity is scarce. The retry can resume
+        // a stored position and owns no establishment resources while parked.
+        for (scope, epoch, owner) in waiting_for_capacity {
+            drop(owner);
+            ctx.deferred_repairs.park_capacity(
+                scope,
+                epoch,
+                installed_generation,
+                crate::engine::recovery::ScopeRepair::Resume,
+                ctx.slot,
+            );
+        }
 
         // Past the last abort point, so the rows this reattach inserted are now
         // ordinary durable state. Leaving them marked provisional would let a

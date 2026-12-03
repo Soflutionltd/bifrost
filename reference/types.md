@@ -97,7 +97,9 @@ or a held lease and permits the drive after close. A deferred drive keeps
 its position and stays eligible for scheduled polling and scope wakes.
 
 `Account::defer_establishment` is the scope-based check for local capacity
-before repair. It can run without an installed cursor. The same local,
+before repair, deferred inventory and cursorless establishment during
+reattach. During reattach it runs on the prospective replacement account.
+The same local,
 nonblocking contract applies. A provider deferring repair of an installed
 cursor must let the ordinary drive raise recovery again when capacity
 returns.

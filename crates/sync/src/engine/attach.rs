@@ -884,7 +884,7 @@ pub(super) async fn run_deferred_inventory_establishment(
                 scope,
                 epoch: inventory.epoch,
                 generation: parked_generation,
-                after_schema_reset: false,
+                repair: super::recovery::ScopeRepair::Restart,
             };
             tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -1048,7 +1048,7 @@ pub(super) async fn run_deferred_inventory_establishment(
                     scope,
                     epoch: inventory.epoch,
                     generation: parked_generation,
-                    after_schema_reset: false,
+                    repair: super::recovery::ScopeRepair::Restart,
                 };
                 tokio::select! {
                     () = shutdown.cancelled() => return,

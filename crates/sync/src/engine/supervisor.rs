@@ -112,7 +112,7 @@ pub(crate) enum SupervisorRequest {
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
         generation: Option<crate::types::AccountGeneration>,
-        after_schema_reset: bool,
+        repair: super::recovery::ScopeRepair,
     },
     /// Re-run an account-wide schema reset that was declined under a pause
     /// or exhausted its retry budget, owing re-establishment to
@@ -297,7 +297,7 @@ pub(super) async fn dispatch(
             scope,
             epoch,
             generation,
-            after_schema_reset,
+            repair,
         } => {
             let writer = reopen_ctx.writer();
             let recovery = reopen_ctx.recovery(&writer);
@@ -307,25 +307,21 @@ pub(super) async fn dispatch(
             {
                 return;
             }
-            let followup = if after_schema_reset {
-                super::recovery::establish_if_absent_after_schema_reset(&recovery, scope, epoch)
-                    .await
-            } else {
-                super::recovery::establish_if_absent(&recovery, scope, epoch).await
+            let followup = match repair {
+                super::recovery::ScopeRepair::Restart => {
+                    super::recovery::establish_if_absent(&recovery, scope, epoch).await
+                }
+                _ => {
+                    super::recovery::establish_without_reset(&recovery, scope, epoch, repair).await
+                }
             };
             match followup {
-                RecoveryFollowUp::ParkScope { scope, epoch } if after_schema_reset => {
-                    reopen_ctx.deferred_repairs.park_after_schema_reset(
-                        scope,
-                        epoch,
-                        reopen_ctx.current.load().generation(),
-                        reopen_ctx,
-                    );
-                }
-                RecoveryFollowUp::ParkScope { scope, epoch } if generation.is_some() => {
+                RecoveryFollowUp::ParkScope { scope, epoch }
+                    if let Some(generation) = generation =>
+                {
                     reopen_ctx
                         .deferred_repairs
-                        .park(scope, epoch, generation, reopen_ctx);
+                        .park_capacity(scope, epoch, generation, repair, reopen_ctx);
                 }
                 other => reopen_ctx.park_followup(other),
             }

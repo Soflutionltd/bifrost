@@ -2212,3 +2212,138 @@ async fn schema_clear_capacity_wait_preserves_the_committed_clear_and_serves_its
     assert_eq!(ctx.deferred_schema_reset.completed(), completed);
     fixture.engine.detach(&fixture.id).await.expect("detach");
 }
+
+#[tokio::test(start_paused = true)]
+async fn reattach_capacity_wait_resumes_saved_position_and_retires_stale_obligations() {
+    use std::sync::atomic::AtomicBool;
+
+    let folder = |name: &str| CursorScope::Folder(bifrost_types::FolderId(name.into()));
+    let retained = folder("retained");
+    let sibling = folder("first-listing");
+    let waiting = folder("waiting");
+    let deleted = folder("deleted");
+    let replaced = folder("replaced");
+    let available = Arc::new(AtomicBool::new(false));
+
+    let initial = Arc::new(common::StubAccount::new(vec![retained.clone()]));
+    let mut next = common::StubAccount::new(vec![
+        retained.clone(),
+        sibling.clone(),
+        waiting.clone(),
+        deleted.clone(),
+        replaced.clone(),
+    ]);
+    next.establishment = |_| CursorEstablishment::EstablishViaInventory;
+    next.inventory_hook = Some(common::establishing_inventory());
+    next.resume_inventory = true;
+    next.defer_establishment_hook = Some({
+        let available = Arc::clone(&available);
+        let sibling = sibling.clone();
+        let retained = retained.clone();
+        let replaced = replaced.clone();
+        Arc::new(move |scope| {
+            assert_ne!(scope, &retained, "installed cursors stay installed");
+            scope != &sibling && (scope == &replaced || !available.load(Ordering::SeqCst))
+        })
+    });
+    let next = Arc::new(next);
+    let last = Arc::new(account());
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        initial,
+        Arc::clone(&next),
+        Arc::clone(&last),
+    ])))
+    .await;
+    let _consumer = fixture
+        .engine
+        .account_changes_stream(&fixture.id)
+        .expect("subscribe");
+    let saved = common::cursor_for(&waiting, b"saved");
+    fixture
+        .engine
+        .checkpoints
+        .put_change_cursor(&fixture.id, saved.clone())
+        .await
+        .expect("seed resume");
+    let retained_cursor = fixture
+        .slot
+        .cursors
+        .snapshot(&retained)
+        .expect("installed cursor");
+    let fence = fixture.slot.coverage.scope_fence(&waiting);
+
+    fixture.engine.reattach(&fixture.id).await.expect("cutover");
+    assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 1);
+    assert!(fixture.slot.cursors.snapshot(&sibling).is_some());
+    assert_eq!(
+        fixture.slot.cursors.snapshot(&retained),
+        Some(retained_cursor)
+    );
+    super::supervisor::dispatch(
+        &fixture.slot,
+        ReopenRequest::ScopeDeleted {
+            scope: deleted.clone(),
+        }
+        .into(),
+        fixture.slot.deferred_schema_reset.completed(),
+    )
+    .await;
+
+    turns().await;
+    step(30).await;
+    assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.slot.coverage.scope_fence(&waiting), fence);
+    assert_eq!(
+        fixture
+            .engine
+            .checkpoints
+            .get_change_cursor(&fixture.id, &waiting)
+            .await
+            .expect("read resume"),
+        Some(saved),
+    );
+
+    available.store(true, Ordering::SeqCst);
+    step(30).await;
+    assert_eq!(next.inventory_resume_calls.load(Ordering::SeqCst), 1);
+    assert!(fixture.slot.cursors.snapshot(&waiting).is_some());
+    assert!(fixture.slot.cursors.snapshot(&deleted).is_none());
+
+    // Leave a cursorless obligation in this incarnation, then cut over
+    // before its next capacity check.
+    assert!(fixture.slot.cursors.snapshot(&replaced).is_none());
+    fixture
+        .engine
+        .reattach(&fixture.id)
+        .await
+        .expect("second cutover");
+    step(30).await;
+    assert_eq!(calls(&last), 0);
+    assert!(fixture.slot.cursors.snapshot(&replaced).is_none());
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborted_reattach_capacity_wait_leaves_no_retry_on_the_live_account() {
+    let waiting = CursorScope::Folder(bifrost_types::FolderId("waiting".into()));
+    let initial = Arc::new(account());
+    let mut next = common::StubAccount::new(vec![waiting.clone()]);
+    next.defer_establishment_hook = Some(Arc::new(|_| true));
+    *next.memberships_error.get_mut().expect("membership error") =
+        Some(teardown_throttle(120, Some("abort-before-cutover")));
+    let next = Arc::new(next);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::clone(&initial),
+        Arc::clone(&next),
+    ])))
+    .await;
+
+    assert!(fixture.engine.reattach(&fixture.id).await.is_err());
+    assert_eq!(calls(&next), 0);
+    assert_eq!(next.closed.load(Ordering::SeqCst), 1);
+    turns().await;
+    step(30).await;
+    assert_eq!(calls(&initial), 0);
+    assert!(fixture.slot.cursors.snapshot(&waiting).is_none());
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}

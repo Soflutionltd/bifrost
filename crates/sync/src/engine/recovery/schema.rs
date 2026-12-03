@@ -22,7 +22,7 @@ pub(crate) async fn run_parked_schema_reset(
     let mut declined = HashMap::new();
     for (scope, epoch) in reestablish {
         if let RecoveryFollowUp::ParkScope { scope, epoch } =
-            establish_if_absent_after_schema_reset(ctx, scope, epoch).await
+            scoped::establish_without_reset(ctx, scope, epoch, ScopeRepair::AfterSchemaReset).await
         {
             declined.insert(scope, epoch);
         }
@@ -32,29 +32,6 @@ pub(crate) async fn run_parked_schema_reset(
     } else {
         RecoveryFollowUp::ParkScopes(declined)
     }
-}
-
-/// Fulfill an establishment owed by a committed account clear. The clear
-/// already revoked the old rows, and any position earned since is usable
-/// through the ordinary establishment path.
-pub(in crate::engine) async fn establish_if_absent_after_schema_reset(
-    ctx: &RecoveryContext<'_>,
-    scope: CursorScope,
-    epoch: crate::cursor::LifecycleEpoch,
-) -> RecoveryFollowUp {
-    let walk_fence = ctx.coverage.scope_fence(&scope);
-    if ctx.cursors.lifecycle_epoch(&scope) != epoch || ctx.cursors.snapshot(&scope).is_some() {
-        return RecoveryFollowUp::None;
-    }
-    if defer_scope_establishment(ctx, &scope, epoch, true) {
-        return RecoveryFollowUp::None;
-    }
-    let Some(activity) = ctx.control.begin_activity() else {
-        return RecoveryFollowUp::ParkScope { scope, epoch };
-    };
-    let admitted = ctx.control.admitted_by(&activity);
-    re_establish_scope_after_schema_reset(ctx, scope, &admitted, walk_fence).await;
-    RecoveryFollowUp::None
 }
 
 /// Account-wide schema recovery: clear every durable row of the account and
@@ -136,7 +113,8 @@ pub(in crate::engine) async fn handle_schema_incompatible(
                     {
                         continue;
                     }
-                    if !defer_scope_establishment(ctx, &scope, epoch, true) {
+                    if !defer_scope_establishment(ctx, &scope, epoch, ScopeRepair::AfterSchemaReset)
+                    {
                         re_establish_scope_after_schema_reset(ctx, scope, &admitted, walk_fence)
                             .await;
                     }

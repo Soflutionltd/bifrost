@@ -5,8 +5,8 @@ admission guard (below). The engine emits `MembershipGeneration` under a
 durable scope lineage ("Durable lineage ruling"); a not-sticky folder is
 served from a retained selection whose generation is stable across polls
 ("Link 2b/2c ruling"), and slots rotate fairly when such folders outnumber
-them ("Link 3 ruling"). Both halves of link 3b and links 3c-i, 3c-ii, 3c-iii-a
-and 3c-iii-b are built. Reattach and link 3d remain, with the smaller gaps
+them ("Link 3 ruling"). Both halves of link 3b and links 3c-i, 3c-ii, and 3c-iii-a
+through 3c-iii-c are built. Link 3d remains, with the smaller gaps
 listed under "Not built".
 Owner of the item: BUG-048 in
 `notes/bugs.md`.
@@ -257,12 +257,25 @@ collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
          invalidated by a schema clear still takes the existing
          supersession path. The redundant scope reset on that path is
          filed in `notes/todo.md`.
-       - **3c-iii-c, reattach.** Stage cursorless obligations with the
-         replacement topology and schedule them only after successful
-         cutover, bound to the installed incarnation. Preserve existing
-         cursors, provisional row ownership and rollback on abort.
-         Scope deletion or another cutover must cancel those obligations.
-         Preserve first listing and zero-slot fallback across replacement.
+       - **3c-iii-c, reattach. Built.** Reattach consults the replacement's
+         capacity check for discovered scopes without an installed cursor.
+         It stages misses with the topology, holding their establishment
+         owners through the swap so the old deferred worker cannot install a
+         cursor that cutover would discard. If the worker finished first,
+         its live cursor carries over. The misses never claim provisional
+         rows. After cutover they recheck on the existing 30 s parked lane,
+         bound to the installed account generation and scope lifecycle epoch.
+         They resume through normal establishment without an initial reset,
+         because a saved position has not been condemned. The existing
+         schema recovery still applies if establishment finds an unreadable
+         row. Abort drops the staged obligations. Deletion and later
+         cutovers invalidate the retry. First visits and zero slots remain
+         under the replacement's IMAP capacity policy. The tests cover
+         sibling progress, live and stored cursor preservation, deletion,
+         later cutover and abort. Bypassing the replacement capacity check
+         made both new tests fail at the premature-establishment assertions.
+         The check was restored. The shared supervisor's bounded
+         undelivered inventory retries are filed separately in `notes/todo.md`.
    3d. **Foreground priority.** A folder the user is viewing gets no
        earlier grant. Not built.
 
@@ -605,8 +618,8 @@ retained while a slot is free).
 - Fair rotation across more not-sticky folders than slots: built as link
   3a, with engine wake consumption in 3b and live drive deferral in 3c-i
   and 3c-ii. Cursorless scoped recovery is in 3c-iii-a and deferred attach
-  and post-clear waits are in 3c-iii-b. Reattach remains in 3c-iii-c and
-  foreground priority in 3d.
+  and post-clear waits are in 3c-iii-b. Reattach is in 3c-iii-c.
+  Foreground priority remains in 3d.
 - Part handles carry no generation; when a per-part reader is wired, minting
   them on a not-sticky folder needs a held spelling (comment at `parts.rs`).
 - UID-watermark polling (`observe`, `list_uids`) of a retained selection.

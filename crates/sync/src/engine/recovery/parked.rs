@@ -18,11 +18,18 @@ pub(crate) struct DeferredScopeRepairs {
     parked: Arc<std::sync::Mutex<HashMap<CursorScope, RepairStamp>>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScopeRepair {
+    Restart,
+    AfterSchemaReset,
+    Resume,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RepairStamp {
     epoch: crate::cursor::LifecycleEpoch,
     generation: Option<crate::types::AccountGeneration>,
-    after_schema_reset: bool,
+    repair: ScopeRepair,
 }
 
 // Ordinary session returns need not produce a provider wake.
@@ -60,7 +67,7 @@ impl DeferredScopeRepairs {
         generation: Option<crate::types::AccountGeneration>,
         slot: &AccountSlot,
     ) {
-        self.park_inner(scope, epoch, generation, false, slot);
+        self.park_inner(scope, epoch, generation, ScopeRepair::Restart, slot);
     }
 
     pub(in crate::engine) fn park_after_schema_reset(
@@ -70,7 +77,24 @@ impl DeferredScopeRepairs {
         generation: crate::types::AccountGeneration,
         slot: &AccountSlot,
     ) {
-        self.park_inner(scope, epoch, Some(generation), true, slot);
+        self.park_capacity(
+            scope,
+            epoch,
+            generation,
+            ScopeRepair::AfterSchemaReset,
+            slot,
+        );
+    }
+
+    pub(in crate::engine) fn park_capacity(
+        &self,
+        scope: CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+        generation: crate::types::AccountGeneration,
+        repair: ScopeRepair,
+        slot: &AccountSlot,
+    ) {
+        self.park_inner(scope, epoch, Some(generation), repair, slot);
     }
 
     fn park_inner(
@@ -78,13 +102,13 @@ impl DeferredScopeRepairs {
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
         generation: Option<crate::types::AccountGeneration>,
-        after_schema_reset: bool,
+        repair: ScopeRepair,
         slot: &AccountSlot,
     ) {
         let stamp = RepairStamp {
             epoch,
             generation,
-            after_schema_reset,
+            repair,
         };
         {
             let mut parked = self.guard();
@@ -92,8 +116,8 @@ impl DeferredScopeRepairs {
                 *pending == stamp
                     || pending.epoch > epoch
                     || (pending.epoch == epoch
-                        && (generation.is_none() || after_schema_reset)
-                        && !pending.after_schema_reset
+                        && (generation.is_none() || repair != ScopeRepair::Restart)
+                        && pending.repair == ScopeRepair::Restart
                         && pending.generation == Some(slot.current.load().generation()))
             }) {
                 return;
@@ -118,7 +142,7 @@ impl DeferredScopeRepairs {
             }
             tokio::select! {
                 () = shutdown.cancelled() => {},
-                _ = reopen_tx.send(SupervisorRequest::EstablishIfAbsent { scope, epoch, generation, after_schema_reset }) => {},
+                _ = reopen_tx.send(SupervisorRequest::EstablishIfAbsent { scope, epoch, generation, repair }) => {},
             }
         });
     }
@@ -275,7 +299,7 @@ mod tests {
         let stamp = RepairStamp {
             epoch: crate::cursor::LifecycleEpoch::for_test(3),
             generation: None,
-            after_schema_reset: false,
+            repair: ScopeRepair::Restart,
         };
         repairs.guard().insert(SCOPE, stamp);
         assert!(!repairs.claim(
