@@ -3,7 +3,7 @@ mod test_support;
 #[cfg(test)]
 use test_support::ScriptedRest;
 #[cfg(test)]
-pub(crate) use test_support::{ScriptedDownload, ScriptedRestResponse};
+pub(crate) use test_support::{RestRequest, ScriptedDownload, ScriptedRestResponse};
 
 use std::sync::{Arc, RwLock};
 
@@ -228,7 +228,17 @@ impl WireBody {
             bytes,
         }
     }
+
+    fn jpeg(bytes: Bytes) -> Self {
+        Self {
+            content_type: JPEG_CONTENT_TYPE,
+            bytes,
+        }
+    }
 }
+
+/// The only content type Graph's profile-photo upload documents.
+pub(crate) const JPEG_CONTENT_TYPE: &str = "image/jpeg";
 
 /// Where an auxiliary request goes, and therefore whether it carries the
 /// account bearer: only an admitted URL may, so the choice is made by type,
@@ -894,6 +904,30 @@ impl GraphClient {
             )
             .await?;
         parse_json_response(response)
+    }
+
+    /// PUT raw JPEG bytes (a profile-photo `$value` upload). Status-only:
+    /// the photo endpoint answers with no body worth decoding.
+    pub(crate) async fn put_jpeg(
+        &self,
+        resource: Resource,
+        path: &str,
+        jpeg: Bytes,
+        replay: bifrost_net::ReplayPolicy,
+    ) -> Result<(), GraphError> {
+        let url = self.api_url(path)?;
+        let response = self
+            .execute_wire(
+                resource,
+                &url,
+                reqwest::Method::PUT,
+                None,
+                RequestOptions::default(),
+                Some(WireBody::jpeg(jpeg)),
+                replay,
+            )
+            .await?;
+        check_response_status(response)
     }
 
     pub(crate) async fn patch<B: Serialize>(

@@ -14,6 +14,7 @@ use super::recovery::{
     RetryReason, ThrottleBudget, ThrottleScope,
 };
 use super::scope::{AccountOperation, ErrorScope, Protocol, Provider};
+use super::violation::FieldViolation;
 
 /// The one wait for a throttle or retryable failure that carries no provider
 /// timing. `AccountError::throttle_holds` stamps it on hintless holds, and the
@@ -57,6 +58,7 @@ struct AccountErrorInner {
     message_key: &'static str,
     idempotency_override: Option<bool>,
     unsupported_reason: Option<UnsupportedReason>,
+    field_violations: Vec<FieldViolation>,
 }
 
 impl AccountError {
@@ -147,6 +149,7 @@ impl AccountError {
                 diagnostics: self.inner.diagnostics.clone(),
                 idempotency_override: self.inner.idempotency_override,
                 unsupported_reason: None,
+                field_violations: Vec::new(),
             });
         builder
             .text(super::diagnostic::DiagnosticText::support_only(format!(
@@ -177,6 +180,7 @@ impl AccountError {
                 message_key: parts.message_key,
                 idempotency_override: parts.idempotency_override,
                 unsupported_reason: parts.unsupported_reason,
+                field_violations: parts.field_violations,
             }),
         }
     }
@@ -253,6 +257,18 @@ impl AccountError {
     #[must_use]
     pub fn unsupported_reason(&self) -> Option<UnsupportedReason> {
         self.inner.unsupported_reason
+    }
+
+    /// Every payload part a local refusal could not store, when the producer
+    /// named them. Non-empty only on an `Unsupported` error raised before any
+    /// write leg, so the caller may edit the payload and resubmit without
+    /// duplicating an effect. Complete over the checks that run locally once
+    /// the destination itself is eligible; constraints the server enforces
+    /// later are not promised here. Live-only: not exported in the
+    /// diagnostic tiers and not persisted in the sync ledger digest.
+    #[must_use]
+    pub fn field_violations(&self) -> &[FieldViolation] {
+        &self.inner.field_violations
     }
 
     /// Holds across primary, sibling and cleanup failures, with budget precedence.
@@ -458,6 +474,7 @@ impl AccountError {
             diagnostics: inner.diagnostics,
             idempotency_override: inner.idempotency_override,
             unsupported_reason: inner.unsupported_reason,
+            field_violations: inner.field_violations,
         })
     }
 }
@@ -495,6 +512,7 @@ pub(crate) struct AccountErrorParts {
     pub message_key: &'static str,
     pub idempotency_override: Option<bool>,
     pub unsupported_reason: Option<UnsupportedReason>,
+    pub field_violations: Vec<FieldViolation>,
 }
 
 impl<'a> TelemetryView<'a> {

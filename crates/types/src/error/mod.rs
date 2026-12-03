@@ -9,6 +9,7 @@ pub mod partial;
 pub mod recovery;
 pub mod scope;
 pub mod stream;
+pub mod violation;
 pub mod warning;
 
 pub use account_error::{AccountError, HINTLESS_HOLD_WAIT, HoldTarget};
@@ -40,6 +41,7 @@ pub use recovery::{
 };
 pub use scope::{AccountOperation, ErrorScope, Protocol, Provider};
 pub use stream::{ItemOutcome, MutationEffect, MutationSuccess};
+pub use violation::{ContactSlot, FieldConstraint, FieldViolation, PayloadField};
 pub use warning::{EngineNotice, Warning, WarningKind};
 
 pub use partial::{

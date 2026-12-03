@@ -276,16 +276,18 @@ pub(crate) fn update(
             })
             .transpose()?;
         let update_fields = update_fields_for_patch(&patch);
-        if expected.is_some() && (patch.photo.is_some() || update_fields.is_empty()) {
+        // Pure-local guards first: fail an invalid request cheaply, before
+        // the network GET + etag round trip. The destination's eligibility
+        // comes before the payload's, so a refusal naming payload fields is
+        // one the caller can fix by editing the payload.
+        reject_address_book_move(&contact, patch.address_book_id.as_ref())?;
+        reject_unstorable_photo_patch(&patch, expected.is_some())?;
+        if expected.is_some() && update_fields.is_empty() {
             return Err(AccountError::unsupported(
                 AccountOperation::ContactUpdate,
                 bifrost_types::error::Protocol::GooglePeople,
             ));
         }
-        // Pure-local guards first: fail an invalid request cheaply, before
-        // the network GET + etag round trip.
-        reject_address_book_move(&contact, patch.address_book_id.as_ref())?;
-        reject_photo_url_patch(&patch)?;
         let mut person = get_person(&client, &contact, AccountOperation::ContactUpdate).await?;
         let fields_updated = !update_fields.is_empty();
         if !update_fields.is_empty() {
@@ -614,32 +616,74 @@ fn person_to_directory_card(person: Person) -> Option<DirectoryCard> {
 /// so a create naming a photo URL would be acknowledged without it. The user
 /// who set a photo expects to see it, so the create is refused before I/O
 /// rather than landing a contact that silently lacks it. A URL read from a
-/// Google card is no exception: it may be a default avatar the user never
-/// chose, and copying it is not a write People can perform.
+/// Google card is no exception: copying it is not a write People can
+/// perform. The refusal names `photo_url` as `Unwritable`, so a copy flow
+/// can drop it (and upload the bytes through `ContactPatch::photo` after
+/// the create) instead of reading the refusal as "this book takes no
+/// creates".
 fn reject_photo_url_create(contact: &ContactCreate) -> Result<(), AccountError> {
     if contact.photo_url.is_some() {
-        return Err(error::into_account_error(
-            crate::error::Error::unsupported_with(
-                AccountOperation::ContactCreate,
-                "Google People cannot create a contact with a photo URL; ContactCreate.photo_url is unsupported",
-            ),
-            GmailErrorContext::contact_collection(AccountOperation::ContactCreate),
+        return Err(photo_violations_error(
+            AccountOperation::ContactCreate,
+            vec![bifrost_types::FieldViolation::field(
+                bifrost_types::PayloadField::PhotoUrl,
+                bifrost_types::FieldConstraint::Unwritable,
+            )],
+            "Google People cannot create a contact with a photo URL; ContactCreate.photo_url is unsupported",
         ));
     }
     Ok(())
 }
 
-fn reject_photo_url_patch(patch: &ContactPatch) -> Result<(), AccountError> {
+/// The photo parts of a patch People cannot store, named together: a
+/// `photo_url` set or clear (photos are written as bytes through
+/// `updateContactPhoto`, never by URL), and a raw photo riding a caller
+/// version (the photo verbs carry no source etag, so the version would
+/// claim to guard a write it cannot). `ExclusiveWith` states the
+/// incompatibility; it is no licence to drop either field.
+fn reject_unstorable_photo_patch(
+    patch: &ContactPatch,
+    versioned: bool,
+) -> Result<(), AccountError> {
+    let mut violations = Vec::new();
     if patch.photo_url.is_some() {
-        return Err(error::into_account_error(
-            crate::error::Error::unsupported_with(
-                AccountOperation::ContactUpdate,
-                "Google People contact photos require updateContactPhoto with image bytes; ContactPatch.photo_url is read-only",
-            ),
-            GmailErrorContext::contact_collection(AccountOperation::ContactUpdate),
+        violations.push(bifrost_types::FieldViolation::field(
+            bifrost_types::PayloadField::PhotoUrl,
+            bifrost_types::FieldConstraint::Unwritable,
         ));
     }
-    Ok(())
+    if versioned && patch.photo.is_some() {
+        violations.push(bifrost_types::FieldViolation::field(
+            bifrost_types::PayloadField::Photo,
+            bifrost_types::FieldConstraint::ExclusiveWith(
+                bifrost_types::PayloadField::ExpectedVersion,
+            ),
+        ));
+    }
+    if violations.is_empty() {
+        return Ok(());
+    }
+    Err(photo_violations_error(
+        AccountOperation::ContactUpdate,
+        violations,
+        "Google People cannot store this contact photo patch: photo_url is read-only and photos cannot ride a caller version",
+    ))
+}
+
+fn photo_violations_error(
+    operation: AccountOperation,
+    violations: Vec<bifrost_types::FieldViolation>,
+    detail: &'static str,
+) -> AccountError {
+    error::into_account_error(
+        crate::error::Error::unsupported_with(operation, detail),
+        GmailErrorContext::contact_collection(operation),
+    )
+    .into_builder()
+    .unsupported_reason(bifrost_types::UnsupportedReason::DataRepresentation)
+    .field_violations(violations)
+    .try_build()
+    .expect("valid account error classification")
 }
 
 /// A contact's book is the only update destination People can honour.
@@ -875,13 +919,41 @@ fn contact_from_person(person: Person, corpus: ContactCorpus) -> ContactCard {
             .unwrap_or_default()
             .into_iter()
             .find_map(|bio| bio.value),
-        photo_url: person
-            .photos
-            .unwrap_or_default()
-            .into_iter()
-            .find_map(|photo| photo.url),
+        photo_url: contact_photo_url(person.photos.unwrap_or_default()),
         photo: None,
     }
+}
+
+/// The photo a user sees as this contact's picture. People returns a
+/// generated letter avatar as a `default` photo when nobody provided one;
+/// that is not a photo the contact has, and reporting it would tell a
+/// consumer "has photo" and hand a copy flow a URL to carry. Of the
+/// provided photos, the one People marks primary wins (its field arrays
+/// carry no order guarantee), else the first.
+fn contact_photo_url(photos: Vec<crate::people::types::Photo>) -> Option<String> {
+    let mut provided = photos
+        .into_iter()
+        .filter(|photo| !photo.default)
+        .filter(|photo| photo.url.as_deref().is_some_and(|url| !url.is_empty()));
+    let first = provided.next()?;
+    if first
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.primary)
+        .unwrap_or(false)
+    {
+        return first.url;
+    }
+    provided
+        .find(|photo| {
+            photo
+                .metadata
+                .as_ref()
+                .and_then(|meta| meta.primary)
+                .unwrap_or(false)
+        })
+        .and_then(|photo| photo.url)
+        .or(first.url)
 }
 
 fn person_from_create(contact: &ContactCreate) -> Person {
@@ -1674,6 +1746,7 @@ mod tests {
             }]),
             photos: Some(vec![Photo {
                 url: Some("https://example.test/a.jpg".to_string()),
+                ..Photo::default()
             }]),
             biographies: Some(vec![Biography {
                 value: Some("notes".to_string()),
@@ -1841,10 +1914,13 @@ mod tests {
 
     #[test]
     fn photo_url_patch_is_rejected_as_unsupported() {
-        let error = reject_photo_url_patch(&ContactPatch {
-            photo_url: Some(Some("https://example.test/a.jpg".to_string())),
-            ..ContactPatch::default()
-        })
+        let error = reject_unstorable_photo_patch(
+            &ContactPatch {
+                photo_url: Some(Some("https://example.test/a.jpg".to_string())),
+                ..ContactPatch::default()
+            },
+            false,
+        )
         .expect_err("photo url patch should be unsupported");
 
         assert_eq!(error.operation(), Some(AccountOperation::ContactUpdate));
@@ -1852,6 +1928,104 @@ mod tests {
             error.kind(),
             bifrost_types::AccountErrorKind::Unsupported(AccountOperation::ContactUpdate)
         ));
+        assert_eq!(
+            error.field_violations(),
+            [bifrost_types::FieldViolation::field(
+                bifrost_types::PayloadField::PhotoUrl,
+                bifrost_types::FieldConstraint::Unwritable
+            )]
+        );
+    }
+
+    /// Both photo faults of one patch are named in one refusal.
+    #[test]
+    fn unstorable_photo_patch_names_every_violation() {
+        let error = reject_unstorable_photo_patch(
+            &ContactPatch {
+                photo_url: Some(None),
+                photo: Some(None),
+                ..ContactPatch::default()
+            },
+            true,
+        )
+        .expect_err("refused");
+
+        assert_eq!(
+            error.field_violations(),
+            [
+                bifrost_types::FieldViolation::field(
+                    bifrost_types::PayloadField::PhotoUrl,
+                    bifrost_types::FieldConstraint::Unwritable
+                ),
+                bifrost_types::FieldViolation::field(
+                    bifrost_types::PayloadField::Photo,
+                    bifrost_types::FieldConstraint::ExclusiveWith(
+                        bifrost_types::PayloadField::ExpectedVersion
+                    )
+                ),
+            ]
+        );
+    }
+
+    fn photo(url: &str, default: bool, primary: Option<bool>) -> Photo {
+        Photo {
+            url: Some(url.to_string()),
+            default,
+            metadata: primary.map(|primary| FieldMetadata {
+                primary: Some(primary),
+            }),
+        }
+    }
+
+    /// A generated letter avatar is not the contact's photo; among provided
+    /// photos the one People marks primary wins over array order.
+    #[test]
+    fn contact_photo_skips_default_avatars_and_prefers_primary() {
+        // Only a default avatar: no photo.
+        assert_eq!(
+            contact_photo_url(vec![photo("https://g/avatar", true, Some(true))]),
+            None
+        );
+        // A default primary and a provided secondary: the provided one.
+        assert_eq!(
+            contact_photo_url(vec![
+                photo("https://g/avatar", true, Some(true)),
+                photo("https://g/real", false, None),
+            ])
+            .as_deref(),
+            Some("https://g/real")
+        );
+        // Two provided photos, the primary second: the primary.
+        assert_eq!(
+            contact_photo_url(vec![
+                photo("https://g/first", false, None),
+                photo("https://g/primary", false, Some(true)),
+            ])
+            .as_deref(),
+            Some("https://g/primary")
+        );
+        // No primary marked: the first provided.
+        assert_eq!(
+            contact_photo_url(vec![
+                photo("https://g/first", false, None),
+                photo("https://g/second", false, Some(false)),
+            ])
+            .as_deref(),
+            Some("https://g/first")
+        );
+    }
+
+    /// People omits a false `default` (proto3 JSON), so an absent key reads
+    /// as a provided photo, and `default: true` as a placeholder.
+    #[test]
+    fn photo_default_decodes_from_people_json() {
+        let provided: Photo =
+            serde_json::from_value(serde_json::json!({"url": "https://g/a"})).expect("photo");
+        assert!(!provided.default);
+        let placeholder: Photo =
+            serde_json::from_value(serde_json::json!({"url": "https://g/a", "default": true}))
+                .expect("photo");
+        assert!(placeholder.default);
     }
 
     #[tokio::test]

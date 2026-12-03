@@ -177,6 +177,13 @@ pub struct ContactCard {
 /// explicitly - `contact_create`, then `contact_update` with
 /// `ContactPatch::photo` where the provider accepts one - and owns the
 /// partial-failure handling.
+///
+/// A provider that cannot store part of the payload (a second value for a
+/// single-valued slot, a label or a primary flag it has no carrier for)
+/// refuses the whole create before any I/O with `Unsupported`, and
+/// `AccountError::field_violations` names every such part at its submitted
+/// position, so a caller can edit the payload and resubmit. It never
+/// creates the contact with those parts dropped.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContactCreate {
     pub address_book_id: Option<AddressBookId>,
@@ -188,9 +195,11 @@ pub struct ContactCreate {
     pub notes: Option<String>,
     /// `None` requests no photo. A provider that cannot write a photo URL
     /// refuses a `Some` with `Unsupported(ContactCreate)` before creating
-    /// anything, never creates the contact without it. A consumer copying a
-    /// read card builds the payload from what the destination can write: a
-    /// read `photo_url` is not always one it can.
+    /// anything, never creates the contact without it; the refusal's field
+    /// violations name `PhotoUrl` as `Unwritable`, which tells it apart from
+    /// a destination book that takes no creates. A consumer copying a read
+    /// card builds the payload from what the destination can write: a read
+    /// `photo_url` is not always one it can.
     pub photo_url: Option<String>,
 }
 
@@ -198,7 +207,9 @@ pub struct ContactCreate {
 ///
 /// `None` means leave the field untouched. `Some(None)` clears a
 /// nullable scalar. Repeated fields replace the full provider-side
-/// collection when present.
+/// collection when present. As on `ContactCreate`, a replacement the
+/// provider cannot store in full is refused whole before any I/O, with
+/// `AccountError::field_violations` naming every part it cannot store.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContactPatch {
     /// Caller-observed version. Providers must enforce this atomically or
@@ -226,6 +237,11 @@ pub struct ContactPatch {
     /// than acknowledging it, so a card's `photo_url: None` from a read is not
     /// echoed here as a clear unless the caller means one.
     pub photo_url: Option<Option<String>>,
+    /// Upload (`Some(Some)`) or remove (`Some(None)`) the contact's photo.
+    /// A provider refuses, before any I/O and naming the `Photo` field, an
+    /// action it cannot perform: a removal it has no verb for, image bytes
+    /// outside its accepted media type or size, or a photo alongside
+    /// `expected_version` when its photo write cannot honour the version.
     pub photo: Option<Option<ContactPhoto>>,
 }
 

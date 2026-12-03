@@ -106,51 +106,87 @@ top-level conjunct against `bodyStructure` names. Verification is only exact
 in that position, and `hasAttachment` is not a proven candidate superset of
 named parts, so neither path is a drop-in.
 
-## BUG-205 - Google contact reads report a default avatar as `photo_url`
+## BUG-209 - Graph contact reads never show the photo Graph now uploads
 
-**Reported by:** the contact create photo-URL refusal work (spar lateral, not
-verified against a live account).
+**Reported by:** the Graph contact photo upload work (spar lateral).
 
-`contact_from_person` (`crates/google/src/account/contacts.rs`) takes the
-first `photos[].url`, and the People `Photo` DTO
-(`crates/google/src/people/types.rs`) has no `default` field, so a
-generated letter avatar the user never chose reads back as the contact's
-photo. A consumer showing "has photo" or copying the card treats it as real.
-Candidate: decode `default` and skip default photos in the projection.
+`ContactPatch::photo` now uploads through `PUT .../contacts/{id}/photo/$value`,
+but `contact_from_graph` (`crates/graph/src/account/contacts.rs`) projects
+`photo: None` and `photo_url: None`, so an Outlook user who sets a photo and
+reopens the card sees none, and an uncertain upload cannot be checked. Graph
+documents `GET .../photo/$value`. Fetching it on every list read is costly; an
+on-demand photo read (a new door, or an opt-in on `contact_get`) needs a
+ruling on its shape across providers.
 
-## BUG-206 - A contact create refused for `photo_url` carries no field-specific signal
+## BUG-210 - Graph contact reads drop a job title that has no company
 
-**Reported by:** the contact create photo-URL refusal work (spar lateral).
+**Reported by:** the Graph contact single-valued mapping work (lateral).
 
-Google and Graph refuse a create with `photo_url` as `Unsupported(ContactCreate)`
-with only support-only text naming the field. The same kind also answers a
-public-folder destination on Graph, so a copy flow cannot tell "drop the photo
-and retry" from "this book refuses creates" without either a field-scoped
-signal on the error or a capability the consumer can read up front. Needs a
-ruling on which shape the shared error or capability surface takes.
+`contact_from_graph` builds `organizations` only from `companyName`, so a
+contact with a `jobTitle` and no company reads with no organization. Writing
+that card back with `organizations: Some(vec![])` (a read-modify-write of the
+whole card) then sends `jobTitle: null` and erases the title. Candidate: an
+organization with an empty `name` and the title, if `ContactOrganization.name`
+may be empty, or a ruling that the encoder leaves `jobTitle` alone when the
+read card carried none.
 
-## BUG-207 - Graph contact photo upload is unbuilt
+## BUG-211 - The create-then-upload photo two-step has no identity when a create answers without one
 
-**Reported by:** the contact create photo-URL refusal work (spar lateral).
+**Reported by:** the Graph contact photo upload work (spar lateral).
 
-Graph `update` refuses `ContactPatch::photo` (raw bytes) as unsupported, though
-Graph exposes `PUT /me/contacts/{id}/photo/$value`. The `ContactCreate` doc's
-create-then-patch photo two-step therefore works on Google and not on Graph.
-Candidate: build the upload on the update door, with the move-then-field
-ordering the Graph update already uses.
+`ContactCreate`'s doc tells a consumer to create, then `contact_update` with
+`ContactPatch::photo`. A Graph or Google create whose answer has no usable id
+is reported as created without an id (`created_or_unidentified`), so the
+second step cannot address the contact, and recreating it risks a duplicate.
+Needs a ruling on how the consumer reconciles the identity (a sync-observed
+match, or a create-side idempotency key where the provider has one).
 
-## BUG-208 - Graph contact create drops contact values its single-valued fields cannot hold
+## BUG-212 - A copy flow cannot preview what a destination will refuse without attempting the write
 
-**Reported by:** the contact create photo-URL refusal work (scout lateral).
+**Reported by:** the contact field-violation work (spar lateral).
 
-`graph_contact_from_create` (`crates/graph/src/account/contacts.rs`) maps a
-`ContactCreate` onto Graph's single-valued `companyName`, `jobTitle`,
-`mobilePhone` and `otherAddress`: it takes only the first organization, the
-first `mobile` phone and the first address that is neither home nor work, and
-it never reads `is_primary` on emails or phones. Every further value is dropped
-and the create is acknowledged, so a copied card silently loses data - the same
-acknowledged-but-unwritten shape the `photo_url` refusal closed. Whether the
-patch encoder drops the same values on update is unchecked. Needs a ruling:
-refuse a create carrying values Graph cannot hold, or accept and document the
-loss.
+`AccountError::field_violations` names everything a contact write cannot store,
+and the refusal runs before any I/O, so it doubles as a preflight for a caller
+ready to commit any valid payload. A copy preview that must show the user what
+will be dropped BEFORE creating anything has no safe call: on a storable
+payload the write succeeds. A dry-run door backed by the same mapper (Graph's
+`map_graph_fields`) would close it; whether it is a trait method or a
+per-provider validator needs a ruling.
+
+## BUG-214 - Google contact writes send a primary flag People ignores
+
+**Reported by:** the contact field-violation work (cold review, lateral).
+
+The Google create and update encoders (`crates/google/src/account/contacts.rs`)
+write `ContactEmail` / `ContactPhone` / `ContactAddress.is_primary` as
+`metadata.primary`, which People documents as output only; the writable
+per-source flag is `metadata.sourcePrimary`. A preference the user set is
+therefore acknowledged and not stored, the shape the shared `ContactCreate`
+/ `ContactPatch` contract forbids. Candidate: write `sourcePrimary`, and pin
+it with an encoder test. Unverified against a live account.
+
+## BUG-215 - Graph refuses a primary email it may be able to store
+
+**Reported by:** the contact field-violation work (cold review, lateral).
+
+Graph's write mapper refuses any `is_primary` email as `PrimaryUnsupported`,
+because `emailAddresses` order is not a documented primacy carrier. Microsoft
+documents `primaryEmailAddress` / `secondaryEmailAddress` /
+`tertiaryEmailAddress` on the v1.0 contact, apparently writable. How they
+interact with `emailAddresses` on create, replacement and clear is unverified
+here, and the reader would have to project the same property for a round
+trip. If they hold, the refusal could become a write. Needs a live probe
+before build.
+
+## BUG-213 - JMAP and CardDAV contact write refusals carry no field violations
+
+**Reported by:** the contact field-violation work (lateral).
+
+Google and Graph contact refusals now name their offending fields through
+`AccountError::field_violations`. JMAP's raw-photo refusal
+(`crates/jmap/src/sync/contacts.rs`, `UnsupportedReason::DataRepresentation`)
+does not, and neither the JMAP JSContact nor the CardDAV vCard encoder has
+been audited for values it maps lossily (labels without a carrier, primary
+flags, `formatted` addresses) the way Graph's was. A copy flow targeting those
+providers gets no field-level signal yet.
 

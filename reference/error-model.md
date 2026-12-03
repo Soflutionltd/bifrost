@@ -93,6 +93,24 @@ the kind, scope, operation, provider, protocol and diagnostics. Ledger envelope
 version 15 persists reasons for entries and barriers; versions 3-14 restore
 them as unknown. Digests do not reconstruct causes or live recovery advice.
 
+A local `Unsupported` refusal of a write payload may also name what it could
+not store: `AccountErrorBuilder::field_violations`, read through
+`AccountError::field_violations`, a list of `FieldViolation { field:
+PayloadField, indices, constraint: FieldConstraint }` (`error/violation.rs`).
+`indices` are positions in the submitted collection before any provider
+bucketing; a slot-capacity violation lists every competing position. A
+non-empty list promises the operation was refused before any write leg:
+`try_build` rejects violations on any other kind
+(`FieldViolationsNotApplicable`) and alongside a partial-commit record, so the
+caller can edit the payload and resubmit without duplicating an effect. The
+list is complete over the checks that run locally once the destination itself
+is eligible (a refusal of the destination carries none); constraints a server
+enforces later are not promised. `ExclusiveWith` states an incompatible pair
+and licenses dropping neither. Violations survive decoration and accumulate
+across builder calls. They are live-only: not exported in the diagnostic
+tiers and not persisted in the ledger digest, since the write doors return the
+live error to the caller that can act on it.
+
 ## AccountErrorBuilder funnel
 
 `builder.rs`. `AccountErrorBuilder::new(primary_cause)` takes a

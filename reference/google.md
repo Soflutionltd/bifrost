@@ -761,13 +761,23 @@ included. Adding a membership would be a copy the synced card never shows as a
 move, and the only membership to drop is `myContacts`, which hides the contact
 from the main list; an enterprise user moving a contact expects it moved or a
 clear refusal. A versioned echo-only patch is still refused, since no write
-would enforce the version. Contact photos are read-only through the shared `photo_url`; URL
-update attempts return unsupported because People `updateContactPhoto` requires
-image bytes, not a URL, and a create carrying `ContactCreate.photo_url` is refused
-`Unsupported(ContactCreate)` before I/O rather than creating the contact without
-the photo the user set - a URL copied from a Google card included. Raw `ContactPatch.photo` updates call
-`updateContactPhoto` (its field mask travels in the body, not the URL), and
-clearing that field calls `deleteContactPhoto`.
+would enforce the version. The shared `photo_url` is read-only; photos are
+written as bytes. A URL set or clear is refused because People
+`updateContactPhoto` requires image bytes, not a URL, and a create carrying
+`ContactCreate.photo_url` is refused `Unsupported(ContactCreate)` before I/O
+rather than creating the contact without the photo the user set - a URL copied
+from a Google card included. Both refusals carry
+`UnsupportedReason::DataRepresentation` and a `PhotoUrl` / `Unwritable` field
+violation, so a copy flow can drop the URL instead of reading the refusal as
+"this book takes no creates"; a versioned patch carrying a raw photo is refused
+with a `Photo` / `ExclusiveWith(ExpectedVersion)` violation in the same pass.
+Raw `ContactPatch.photo` updates call `updateContactPhoto` (its field mask
+travels in the body, not the URL), and clearing that field calls
+`deleteContactPhoto`. On read, `photo_url` skips People's `default` photos
+(the generated letter avatar shown when nobody provided one; an absent
+`default` is proto3 JSON for false) and prefers the provided photo People marks
+`metadata.primary`, else the first provided one, so a card reports a photo only
+when the contact has one.
 
 Both `pim_methods.directory_search` (non-empty lookup) and
 `pim_methods.directory_enumerate` (empty-query enumeration) are true.

@@ -178,24 +178,10 @@ pub(crate) async fn create(
         .as_ref()
         .is_some_and(|id| super::foreign::parse_public_address_book(&id.0).is_some())
     {
-        return Err(graph_error::unsupported_account_error(
-            AccountOperation::ContactCreate,
-        ));
+        return Err(read_only_book_error(AccountOperation::ContactCreate));
     }
-    // Graph has no URL-addressed contact photo and the create encoder writes
-    // none, so a create naming one would land a contact without the photo
-    // the user set. Refused before I/O, like the update door.
-    if contact.photo_url.is_some() {
-        return Err(
-            graph_error::unsupported_account_error(AccountOperation::ContactCreate)
-                .into_builder()
-                .text(bifrost_types::DiagnosticText::support_only(
-                    "Graph cannot create a contact with a photo URL".to_string(),
-                ))
-                .try_build()
-                .expect("valid account error classification"),
-        );
-    }
+    let body = graph_contact_from_create(&contact)
+        .map_err(|violations| violations_error(AccountOperation::ContactCreate, violations))?;
     let path = create_url(&account, contact.address_book_id.as_ref());
     let created = account
         .mailboxes
@@ -203,7 +189,7 @@ pub(crate) async fn create(
         .post::<super::created::CreateAnswer, _>(
             Resource::Outlook,
             &path,
-            &graph_contact_from_create(&contact),
+            &body,
             bifrost_net::ReplayPolicy::Never,
         )
         .await
@@ -227,38 +213,13 @@ pub(crate) async fn update(
             .as_ref()
             .is_some_and(|id| super::foreign::parse_public_address_book(&id.0).is_some())
     {
-        return Err(graph_error::unsupported_account_error(
-            AccountOperation::ContactUpdate,
-        ));
+        return Err(read_only_book_error(AccountOperation::ContactUpdate));
     }
-    // Every local refusal of the field leg runs before any I/O, so a move is
-    // never committed for an edit that was always going to be refused.
-    if patch.photo.is_some() {
-        return Err(
-            graph_error::unsupported_account_error(AccountOperation::ContactUpdate)
-                .into_builder()
-                .text(bifrost_types::DiagnosticText::support_only(
-                    "Graph contact raw photo updates are unsupported".to_string(),
-                ))
-                .try_build()
-                .expect("valid account error classification"),
-        );
-    }
-    // Graph has no URL-addressed contact photo and the encoder writes no
-    // `photo_url`, so setting or clearing one would be acknowledged unwritten.
-    // A reader's `photo_url: None` is not a clear: callers leave the patch
-    // field omitted unless they mean one.
-    if patch.photo_url.is_some() {
-        return Err(
-            graph_error::unsupported_account_error(AccountOperation::ContactUpdate)
-                .into_builder()
-                .text(bifrost_types::DiagnosticText::support_only(
-                    "Graph contact photo_url updates are unsupported".to_string(),
-                ))
-                .try_build()
-                .expect("valid account error classification"),
-        );
-    }
+    // Every local refusal runs before any I/O, so a move is never committed
+    // for an edit that was always going to be refused, and the refusal names
+    // every part of the patch Graph cannot store at once.
+    let (body, photo) = graph_contact_from_patch(&patch)
+        .map_err(|violations| violations_error(AccountOperation::ContactUpdate, violations))?;
     // Users expect caller versions to require the advertised atomic update
     // door as well as a native If-Match guard, before any content read or write.
     account.capabilities.mutation.concurrency.gate_version(
@@ -280,13 +241,39 @@ pub(crate) async fn update(
         None
     };
     if let Some(destination) = patch.address_book_id.clone() {
-        return move_contact(account, contact, patch, caller_etag, destination).await;
+        let applied = move_contact(
+            account.clone(),
+            contact,
+            &body,
+            photo.is_some(),
+            caller_etag,
+            destination,
+        )
+        .await?;
+        return upload_photo_after(&account, applied, photo).await;
+    }
+    if let Some(photo) = photo.as_ref()
+        && !body_changes_content(&body)
+    {
+        // A photo-only edit: no field PATCH, so no read etag that would guard
+        // nothing. The PUT targets the contact identity the caller named.
+        return put_photo(&account, &contact, photo.clone()).await;
     }
     let etag = match caller_etag {
         Some(etag) => Some(etag),
         None => read_etag(get(account.clone(), contact.clone()).await?),
     };
-    patch_fields(&account, &contact, &patch, etag.as_deref()).await
+    patch_fields(&account, &contact, &body, etag.as_deref()).await?;
+    upload_photo_after(
+        &account,
+        Applied {
+            id: contact,
+            moved_from: None,
+            fields: true,
+        },
+        photo,
+    )
+    .await
 }
 
 fn read_etag(card: ContactCard) -> Option<String> {
@@ -298,10 +285,150 @@ fn read_etag(card: ContactCard) -> Option<String> {
 /// non-empty. Reading the encoder rather than the patch keeps the two in step,
 /// so a patch field the encoder does not write never earns an empty second
 /// PATCH after a move.
-fn patch_changes_content(patch: &ContactPatch) -> bool {
-    serde_json::to_value(graph_contact_from_patch(patch))
+fn body_changes_content(body: &GraphContactPatchBody) -> bool {
+    serde_json::to_value(body)
         .ok()
         .is_some_and(|body| body.as_object().is_some_and(|fields| !fields.is_empty()))
+}
+
+/// What an update committed before its photo leg: the contact's identity
+/// after any move, the identity it was moved from, and whether the field
+/// PATCH landed.
+struct Applied {
+    id: ContactId,
+    moved_from: Option<ContactId>,
+    fields: bool,
+}
+
+/// Graph's documented photo upload: `PUT .../contacts/{id}/photo/$value`
+/// with JPEG bytes. The PUT carries no `If-Match` (none is documented for
+/// the photo subresource), which is why a photo cannot ride a caller version.
+async fn put_photo(
+    account: &GraphAccount,
+    contact: &ContactId,
+    jpeg: Vec<u8>,
+) -> Result<(), AccountError> {
+    let prefix = account.mailboxes.primary().api_path_prefix();
+    let encoded = bifrost_net::url::encode_path_component(&contact.0);
+    let path = format!("{prefix}/contacts/{encoded}/photo/$value");
+    account
+        .mailboxes
+        .primary()
+        .put_jpeg(
+            Resource::Outlook,
+            &path,
+            bytes::Bytes::from(jpeg),
+            // The same bytes PUT twice leave the same photo.
+            bifrost_net::ReplayPolicy::Idempotent,
+        )
+        .await
+        .map_err(|error| {
+            into_error(error, AccountOperation::ContactUpdate)
+                .into_builder()
+                .scope(bifrost_types::ErrorScope::Contact {
+                    id: contact.clone(),
+                })
+                .try_build()
+                .expect("valid account error classification")
+        })
+}
+
+/// Run the photo leg last, on the contact's final identity. A failure there
+/// reports every leg that already committed: the move stays `Blocking` (a
+/// replay of the original request could address a different item), the
+/// field write is `Blocking` after a move (it consumed the answered etag) and
+/// `Repeatable` without one (absolute values, and versioned photo patches are
+/// refused up front). The photo leg itself is `Repeatable` on the final id.
+async fn upload_photo_after(
+    account: &GraphAccount,
+    applied: Applied,
+    photo: Option<Vec<u8>>,
+) -> Result<(), AccountError> {
+    let Some(photo) = photo else {
+        return Ok(());
+    };
+    put_photo(account, &applied.id, photo)
+        .await
+        .map_err(|error| {
+            if applied.moved_from.is_none() && !applied.fields {
+                return error;
+            }
+            let subject = || {
+                bifrost_types::StepTargets::complete(vec![bifrost_types::TargetRef::new(
+                    bifrost_types::TargetRole::Subject,
+                    bifrost_types::ErrorScope::Contact {
+                        id: applied.id.clone(),
+                    },
+                )])
+            };
+            let mut record =
+                bifrost_types::PartialCommitBuilder::new(bifrost_types::PrimaryLeg::new(
+                    bifrost_types::StepEffect::Updated,
+                    subject(),
+                    bifrost_types::StepReplay::Repeatable,
+                    bifrost_types::Application::from_leaf(&error),
+                ));
+            if let Some(source) = &applied.moved_from {
+                record.committed(
+                    bifrost_types::StepEffect::Moved,
+                    bifrost_types::StepTargets::complete(vec![
+                        bifrost_types::TargetRef::new(
+                            bifrost_types::TargetRole::Source,
+                            bifrost_types::ErrorScope::Contact { id: source.clone() },
+                        ),
+                        bifrost_types::TargetRef::new(
+                            bifrost_types::TargetRole::Destination,
+                            bifrost_types::ErrorScope::Contact {
+                                id: applied.id.clone(),
+                            },
+                        ),
+                    ]),
+                    bifrost_types::StepReplay::Blocking,
+                );
+            }
+            if applied.fields {
+                record.committed(
+                    bifrost_types::StepEffect::Updated,
+                    subject(),
+                    if applied.moved_from.is_some() {
+                        bifrost_types::StepReplay::Blocking
+                    } else {
+                        bifrost_types::StepReplay::Repeatable
+                    },
+                );
+            }
+            error
+                .into_builder()
+                .partial_commit(record)
+                .try_build()
+                .expect("valid contact photo record")
+        })
+}
+
+/// A Graph public-folder address book is read-only on the typed contact
+/// doors. Reported as a container refusal with no field violations: no edit
+/// to the payload makes the book writable.
+fn read_only_book_error(operation: AccountOperation) -> AccountError {
+    graph_error::unsupported_account_error(operation)
+        .into_builder()
+        .unsupported_reason(bifrost_types::UnsupportedReason::ContainerKind)
+        .try_build()
+        .expect("valid account error classification")
+}
+
+/// Refuse a write whose payload Graph cannot store, naming every violation.
+fn violations_error(
+    operation: AccountOperation,
+    violations: Vec<bifrost_types::FieldViolation>,
+) -> AccountError {
+    let detail = format!("Graph cannot store this contact payload: {violations:?}");
+    graph_error::unsupported_account_error(operation)
+        .into_builder()
+        .unsupported_reason(bifrost_types::UnsupportedReason::DataRepresentation)
+        .field_violations(violations)
+        .text(bifrost_types::DiagnosticText::support_only(detail))
+        .try_build()
+        .expect("valid account error classification")
 }
 
 /// The answer to a move PATCH, decoded loosely so a wrong-typed id or etag
@@ -393,14 +520,19 @@ struct GraphParentOnly {
 ///   leg is `Blocking`: it may have consumed the etag it was guarded by.
 ///
 /// `contact_update` returns `()`: the moved contact's id, which Graph may
-/// change, reaches the consumer through sync, as CardDAV moves do.
+/// change, reaches the consumer through sync, as CardDAV moves do. This
+/// function returns what committed, so the caller's photo leg (when
+/// `photo_follows`) can address the final identity and report the legs
+/// before it. A photo needs the answered id but not its etag.
 async fn move_contact(
     account: GraphAccount,
     contact: ContactId,
-    patch: ContactPatch,
+    body: &GraphContactPatchBody,
+    photo_follows: bool,
     caller_etag: Option<String>,
     destination: AddressBookId,
-) -> Result<(), AccountError> {
+) -> Result<Applied, AccountError> {
+    let has_fields = body_changes_content(body);
     let operation = AccountOperation::ContactUpdate;
     let scope = || bifrost_types::ErrorScope::Contact {
         id: contact.clone(),
@@ -423,7 +555,10 @@ async fn move_contact(
     let read_etag = single_etag(source.etag);
     if source_parent == destination_id {
         // Already there: an Outlook user sees the contact where they asked.
-        if patch_changes_content(&patch) {
+        // A photo that follows is a separate guarantee: the folder check
+        // and the field edit hold under the read's etag, the unguarded photo
+        // PUT targets this contact identity wherever it is by then.
+        if has_fields {
             // The edit must be guarded by the version that showed the
             // contact in the requested folder; unguarded, it could land on a
             // contact moved away in between and still answer "done".
@@ -436,14 +571,23 @@ async fn move_contact(
                     "Graph contact read carried no usable etag to guard a same-folder edit",
                 ));
             };
-            return patch_fields(&account, &contact, &patch, Some(&etag)).await;
+            patch_fields(&account, &contact, body, Some(&etag)).await?;
+            return Ok(Applied {
+                id: contact,
+                moved_from: None,
+                fields: true,
+            });
         }
         // Nothing to write. Without a caller version that is done; with
         // one, the version must still reach a native precondition, so the
         // same-folder PATCH below is sent under it and a stale version is a
         // 412 rather than a "done" it never guarded.
         if caller_etag.is_none() {
-            return Ok(());
+            return Ok(Applied {
+                id: contact,
+                moved_from: None,
+                fields: false,
+            });
         }
     }
     let etag = caller_etag.or(read_etag);
@@ -451,7 +595,7 @@ async fn move_contact(
     let prefix = account.mailboxes.primary().api_path_prefix();
     let encoded = bifrost_net::url::encode_path_component(&contact.0);
     let path = format!("{prefix}/contacts/{encoded}");
-    let body = json!({ "parentFolderId": destination_id });
+    let move_body = json!({ "parentFolderId": destination_id });
     let client = account.mailboxes.primary();
     let answer: Result<GraphMovedContact, _> = match etag.as_deref() {
         Some(etag) => {
@@ -460,7 +604,7 @@ async fn move_contact(
                     Resource::Outlook,
                     &path,
                     &GraphETag::from_odata_annotation(etag),
-                    &body,
+                    &move_body,
                     bifrost_net::ReplayPolicy::Never,
                 )
                 .await
@@ -470,7 +614,7 @@ async fn move_contact(
                 .patch_json(
                     Resource::Outlook,
                     &path,
-                    &body,
+                    &move_body,
                     bifrost_net::ReplayPolicy::Never,
                 )
                 .await
@@ -543,8 +687,12 @@ async fn move_contact(
             ));
         }
     }
-    if !patch_changes_content(&patch) {
-        return Ok(());
+    if !has_fields && !photo_follows {
+        return Ok(Applied {
+            id: new_id.clone().unwrap_or_else(|| contact.clone()),
+            moved_from: Some(contact.clone()),
+            fields: false,
+        });
     }
     let moved_targets = |new: Option<&ContactId>| {
         let refs: Vec<_> = std::iter::once(bifrost_types::TargetRef::new(
@@ -565,13 +713,20 @@ async fn move_contact(
         }
     };
     let new_etag = single_etag(usable_string(moved.etag));
-    let (Some(new_id), Some(new_etag)) = (new_id.clone(), new_etag) else {
+    // Field edits need the answered id and etag; a photo alone needs only
+    // the id, since its PUT carries no If-Match.
+    let addressable = match (new_id.clone(), new_etag) {
+        (Some(id), Some(etag)) => Some((id, Some(etag))),
+        (Some(id), None) if !has_fields => Some((id, None)),
+        _ => None,
+    };
+    let Some((new_id, new_etag)) = addressable else {
         let error = graph_error::protocol_violation(
             bifrost_types::ProtocolErrorKind::MissingField,
             operation,
             Some(scope()),
             bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
-            "Graph contact move answer lacks the id or etag the field edits need",
+            "Graph contact move answer lacks the id or etag the following edits need",
         );
         let mut record = bifrost_types::PartialCommitBuilder::new(
             bifrost_types::PrimaryLeg::effectless(bifrost_types::StepTargets::unknown()),
@@ -587,7 +742,14 @@ async fn move_contact(
             .try_build()
             .expect("valid contact move record"));
     };
-    patch_fields(&account, &new_id, &patch, Some(&new_etag))
+    let Some(new_etag) = new_etag.filter(|_| has_fields) else {
+        return Ok(Applied {
+            id: new_id,
+            moved_from: Some(contact),
+            fields: false,
+        });
+    };
+    patch_fields(&account, &new_id, body, Some(&new_etag))
         .await
         .map_err(|error| {
             let mut record =
@@ -610,7 +772,12 @@ async fn move_contact(
                 .partial_commit(record)
                 .try_build()
                 .expect("valid contact move record")
-        })
+        })?;
+    Ok(Applied {
+        id: new_id,
+        moved_from: Some(contact),
+        fields: true,
+    })
 }
 
 /// The real id of the default Contacts folder, which address books name by
@@ -653,13 +820,12 @@ async fn resolve_default_folder_id(account: &GraphAccount) -> Result<String, Acc
 async fn patch_fields(
     account: &GraphAccount,
     contact: &ContactId,
-    patch: &ContactPatch,
+    body: &GraphContactPatchBody,
     etag: Option<&str>,
 ) -> Result<(), AccountError> {
     let prefix = account.mailboxes.primary().api_path_prefix();
     let encoded = bifrost_net::url::encode_path_component(&contact.0);
     let path = format!("{prefix}/contacts/{encoded}");
-    let body = graph_contact_from_patch(patch);
     let result = if let Some(etag) = etag {
         account
             .mailboxes
@@ -1411,7 +1577,12 @@ fn contact_from_graph(contact: GraphContact) -> ContactCard {
         phones.push(ContactPhone {
             value: mobile,
             kind: Some("mobile".to_string()),
-            is_primary: phones.is_empty(),
+            // Graph has no primary flag on any phone, so none is claimed:
+            // a lone number is not a stated preference, and the write
+            // doors refuse a primary flag they cannot store. A card cached
+            // from before this projection may still carry `true` on a lone
+            // mobile; writing it back is refused until the card is re-read.
+            is_primary: false,
         });
     }
     ContactCard {
@@ -1476,48 +1647,333 @@ fn contact_from_graph(contact: GraphContact) -> ContactCard {
     }
 }
 
-fn graph_contact_from_create(contact: &ContactCreate) -> GraphContactPatch {
-    GraphContactPatch {
-        display_name: contact.display_name.clone(),
-        email_addresses: non_empty(contact.emails.iter().map(|email| GraphContactEmail {
+/// Graph's three phone properties. A phone `kind` maps here only when the
+/// slot means the same thing: unlabelled defaults to business (Outlook's
+/// first phone), `work` is business, `home` and `mobile` are themselves.
+/// Any other label (`fax`, `pager`, `other`, ...) has no Graph property, and
+/// filing it under business would hand back a number whose meaning changed,
+/// so it is a violation, not a relabel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhoneSlot {
+    Business,
+    Home,
+    Mobile,
+}
+
+fn phone_slot(kind: Option<&str>) -> Option<PhoneSlot> {
+    match kind {
+        None | Some("business" | "work") => Some(PhoneSlot::Business),
+        Some("home") => Some(PhoneSlot::Home),
+        Some("mobile") => Some(PhoneSlot::Mobile),
+        Some(_) => None,
+    }
+}
+
+/// Graph's three single-valued address properties. Unlabelled defaults to
+/// `otherAddress`, as does `other`; `work` / `business` is
+/// `businessAddress`. Any other label is a violation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddressSlot {
+    Home,
+    Business,
+    Other,
+}
+
+fn address_slot(kind: Option<&str>) -> Option<AddressSlot> {
+    match kind {
+        Some("home") => Some(AddressSlot::Home),
+        Some("work" | "business") => Some(AddressSlot::Business),
+        None | Some("other") => Some(AddressSlot::Other),
+        Some(_) => None,
+    }
+}
+
+fn map_emails(
+    emails: &[ContactEmail],
+    violations: &mut Vec<bifrost_types::FieldViolation>,
+) -> Vec<GraphContactEmail> {
+    primary_violation(
+        bifrost_types::PayloadField::Emails,
+        emails.iter().map(|email| email.is_primary),
+        violations,
+    );
+    emails
+        .iter()
+        .map(|email| GraphContactEmail {
             // The outbound half of the accepted `kind` <-> `name` conflation
             // documented at the inbound projection in `contact_from_graph`.
             name: email.kind.clone(),
             address: Some(email.value.clone()),
-        })),
-        business_phones: non_empty(
-            contact
-                .phones
-                .iter()
-                .filter(|phone| !matches!(phone.kind.as_deref(), Some("mobile") | Some("home")))
-                .map(|phone| phone.value.clone()),
-        ),
-        home_phones: non_empty(
-            contact
-                .phones
-                .iter()
-                .filter(|phone| phone.kind.as_deref() == Some("home"))
-                .map(|phone| phone.value.clone()),
-        ),
-        mobile_phone: contact
-            .phones
-            .iter()
-            .find(|phone| phone.kind.as_deref() == Some("mobile"))
-            .map(|phone| phone.value.clone()),
-        home_address: graph_address_from_shared(contact, "home"),
-        business_address: graph_address_from_shared(contact, "work"),
-        other_address: contact
-            .addresses
-            .iter()
-            .find(|address| !matches!(address.kind.as_deref(), Some("home" | "work")))
-            .map(graph_address),
-        company_name: contact.organizations.first().map(|org| org.name.clone()),
-        job_title: contact
-            .organizations
-            .first()
-            .and_then(|org| org.title.clone()),
-        personal_notes: contact.notes.clone(),
+        })
+        .collect()
+}
+
+fn map_phones(
+    phones: &[ContactPhone],
+    violations: &mut Vec<bifrost_types::FieldViolation>,
+) -> PhoneBuckets {
+    use bifrost_types::{FieldConstraint, FieldViolation, PayloadField};
+    primary_violation(
+        PayloadField::Phones,
+        phones.iter().map(|phone| phone.is_primary),
+        violations,
+    );
+    let mut unlabelled = Vec::new();
+    let (mut business, mut home, mut mobile) = (Vec::new(), Vec::new(), Vec::new());
+    for (index, phone) in phones.iter().enumerate() {
+        match phone_slot(phone.kind.as_deref()) {
+            Some(PhoneSlot::Business) => business.push(phone.value.clone()),
+            Some(PhoneSlot::Home) => home.push(phone.value.clone()),
+            Some(PhoneSlot::Mobile) => mobile.push((index, phone.value.clone())),
+            None => unlabelled.push(index),
+        }
     }
+    if !unlabelled.is_empty() {
+        violations.push(FieldViolation::items(
+            PayloadField::Phones,
+            unlabelled,
+            FieldConstraint::LabelUnsupported,
+        ));
+    }
+    if mobile.len() > 1 {
+        violations.push(FieldViolation::items(
+            PayloadField::Phones,
+            mobile.iter().map(|(index, _)| *index).collect(),
+            FieldConstraint::MaxItems {
+                slot: Some(bifrost_types::ContactSlot::MobilePhone),
+                max: 1,
+            },
+        ));
+    }
+    (
+        business,
+        home,
+        mobile.into_iter().next().map(|(_, value)| value),
+    )
+}
+
+type AddressBuckets = (
+    Option<GraphPhysicalAddress>,
+    Option<GraphPhysicalAddress>,
+    Option<GraphPhysicalAddress>,
+);
+
+fn map_addresses(
+    addresses: &[ContactAddress],
+    violations: &mut Vec<bifrost_types::FieldViolation>,
+) -> AddressBuckets {
+    use bifrost_types::{ContactSlot, FieldConstraint, FieldViolation, PayloadField};
+    primary_violation(
+        PayloadField::Addresses,
+        addresses.iter().map(|address| address.is_primary),
+        violations,
+    );
+    let formatted: Vec<usize> = addresses
+        .iter()
+        .enumerate()
+        .filter(|(_, address)| address.formatted.is_some())
+        .map(|(index, _)| index)
+        .collect();
+    if !formatted.is_empty() {
+        violations.push(FieldViolation::items(
+            PayloadField::Addresses,
+            formatted,
+            FieldConstraint::FormattedUnsupported,
+        ));
+    }
+    let mut unlabelled = Vec::new();
+    let mut slots: [(AddressSlot, ContactSlot, Vec<usize>); 3] = [
+        (AddressSlot::Home, ContactSlot::HomeAddress, Vec::new()),
+        (
+            AddressSlot::Business,
+            ContactSlot::BusinessAddress,
+            Vec::new(),
+        ),
+        (AddressSlot::Other, ContactSlot::OtherAddress, Vec::new()),
+    ];
+    for (index, address) in addresses.iter().enumerate() {
+        match address_slot(address.kind.as_deref()) {
+            Some(slot) => {
+                if let Some((_, _, members)) = slots.iter_mut().find(|(s, _, _)| *s == slot) {
+                    members.push(index);
+                }
+            }
+            None => unlabelled.push(index),
+        }
+    }
+    if !unlabelled.is_empty() {
+        violations.push(FieldViolation::items(
+            PayloadField::Addresses,
+            unlabelled,
+            FieldConstraint::LabelUnsupported,
+        ));
+    }
+    for (_, contact_slot, members) in &slots {
+        if members.len() > 1 {
+            violations.push(FieldViolation::items(
+                PayloadField::Addresses,
+                members.clone(),
+                FieldConstraint::MaxItems {
+                    slot: Some(*contact_slot),
+                    max: 1,
+                },
+            ));
+        }
+    }
+    let first = |slot: usize| {
+        slots[slot]
+            .2
+            .first()
+            .map(|index| graph_address(&addresses[*index]))
+    };
+    (first(0), first(1), first(2))
+}
+
+fn map_organizations(
+    organizations: &[ContactOrganization],
+    violations: &mut Vec<bifrost_types::FieldViolation>,
+) -> Option<ContactOrganization> {
+    if organizations.len() > 1 {
+        violations.push(bifrost_types::FieldViolation::items(
+            bifrost_types::PayloadField::Organizations,
+            (0..organizations.len()).collect(),
+            bifrost_types::FieldConstraint::MaxItems { slot: None, max: 1 },
+        ));
+    }
+    organizations.first().cloned()
+}
+
+/// Graph has no primary flag on contact emails, phones or addresses, so an
+/// explicit preference cannot be stored. The order of `emailAddresses` is
+/// not documented as a primacy carrier either, and the reader never claims
+/// one, so writing primary-first would only fake a round trip.
+fn primary_violation(
+    field: bifrost_types::PayloadField,
+    flags: impl Iterator<Item = bool>,
+    violations: &mut Vec<bifrost_types::FieldViolation>,
+) {
+    let primary: Vec<usize> = flags
+        .enumerate()
+        .filter(|(_, is_primary)| *is_primary)
+        .map(|(index, _)| index)
+        .collect();
+    if !primary.is_empty() {
+        violations.push(bifrost_types::FieldViolation::items(
+            field,
+            primary,
+            bifrost_types::FieldConstraint::PrimaryUnsupported,
+        ));
+    }
+}
+
+/// The repeated contact fields mapped onto Graph's properties, or the
+/// reasons they cannot be. One mapper serves create and patch, so the two
+/// write doors store and refuse exactly the same things. A `None`
+/// collection maps to `None`: untouched on a patch, empty on a create.
+///
+/// Graph holds one mobile phone, one address per slot, one organization,
+/// and has no carrier for an `is_primary` preference or an address's free
+/// `formatted` text. The contract is that a write is never acknowledged
+/// with part of it unwritten, so each of these is a `FieldViolation`
+/// naming the submitted positions, and the write is refused whole before
+/// any I/O. A card read from Graph never trips them: the reader emits
+/// only labels these slots accept, at most one value per slot, no
+/// `formatted`, and no primary flag.
+fn map_graph_fields(
+    emails: Option<&[ContactEmail]>,
+    phones: Option<&[ContactPhone]>,
+    organizations: Option<&[ContactOrganization]>,
+    addresses: Option<&[ContactAddress]>,
+    violations: &mut Vec<bifrost_types::FieldViolation>,
+) -> MappedFields {
+    MappedFields {
+        emails: emails.map(|emails| map_emails(emails, violations)),
+        phones: phones.map(|phones| map_phones(phones, violations)),
+        organization: organizations.map(|orgs| map_organizations(orgs, violations)),
+        addresses: addresses.map(|addresses| map_addresses(addresses, violations)),
+    }
+}
+
+type PhoneBuckets = (Vec<String>, Vec<String>, Option<String>);
+
+/// `map_graph_fields`'s output; each `None` is a collection the payload
+/// did not carry.
+struct MappedFields {
+    emails: Option<Vec<GraphContactEmail>>,
+    phones: Option<PhoneBuckets>,
+    organization: Option<Option<ContactOrganization>>,
+    addresses: Option<AddressBuckets>,
+}
+
+/// Graph's documented contact-photo upload accepts JPEG up to 4 MB.
+const GRAPH_PHOTO_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Checks the photo for the upload leg, by its JPEG start-of-image
+/// signature. A signature check rejects obvious non-JPEGs before any write;
+/// a truncated JPEG can still be refused by Graph after earlier legs
+/// committed, which the partial-commit record reports.
+fn check_photo(
+    photo: &bifrost_types::ContactPhoto,
+    violations: &mut Vec<bifrost_types::FieldViolation>,
+) {
+    use bifrost_types::{FieldConstraint, FieldViolation, PayloadField};
+    if !photo.data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        violations.push(FieldViolation::field(
+            PayloadField::Photo,
+            FieldConstraint::MediaType(crate::client::JPEG_CONTENT_TYPE),
+        ));
+    }
+    if u64::try_from(photo.data.len()).unwrap_or(u64::MAX) > GRAPH_PHOTO_MAX_BYTES {
+        violations.push(FieldViolation::field(
+            PayloadField::Photo,
+            FieldConstraint::MaxBytes(GRAPH_PHOTO_MAX_BYTES),
+        ));
+    }
+}
+
+fn graph_contact_from_create(
+    contact: &ContactCreate,
+) -> Result<GraphContactPatch, Vec<bifrost_types::FieldViolation>> {
+    let mut violations = Vec::new();
+    // Graph has no URL-addressed contact photo, so a create naming one
+    // would land a contact without the photo the user set.
+    if contact.photo_url.is_some() {
+        violations.push(bifrost_types::FieldViolation::field(
+            bifrost_types::PayloadField::PhotoUrl,
+            bifrost_types::FieldConstraint::Unwritable,
+        ));
+    }
+    let MappedFields {
+        emails,
+        phones,
+        organization,
+        addresses,
+    } = map_graph_fields(
+        Some(&contact.emails),
+        Some(&contact.phones),
+        Some(&contact.organizations),
+        Some(&contact.addresses),
+        &mut violations,
+    );
+    if !violations.is_empty() {
+        return Err(violations);
+    }
+    let (business_phones, home_phones, mobile_phone) = phones.unwrap_or_default();
+    let (home_address, business_address, other_address) = addresses.unwrap_or_default();
+    let organization = organization.flatten();
+    Ok(GraphContactPatch {
+        display_name: contact.display_name.clone(),
+        email_addresses: emails.filter(|emails| !emails.is_empty()),
+        business_phones: (!business_phones.is_empty()).then_some(business_phones),
+        home_phones: (!home_phones.is_empty()).then_some(home_phones),
+        mobile_phone,
+        home_address,
+        business_address,
+        other_address,
+        company_name: organization.as_ref().map(|org| org.name.clone()),
+        job_title: organization.and_then(|org| org.title),
+        personal_notes: contact.notes.clone(),
+    })
 }
 
 fn graph_addresses(contact: &GraphContact) -> Vec<ContactAddress> {
@@ -1547,14 +2003,6 @@ fn graph_addresses(contact: &GraphContact) -> Vec<ContactAddress> {
     .collect()
 }
 
-fn graph_address_from_shared(contact: &ContactCreate, kind: &str) -> Option<GraphPhysicalAddress> {
-    contact
-        .addresses
-        .iter()
-        .find(|address| address.kind.as_deref() == Some(kind))
-        .map(graph_address)
-}
-
 fn graph_address(address: &ContactAddress) -> GraphPhysicalAddress {
     GraphPhysicalAddress {
         street: (!address.street.is_empty()).then(|| address.street.join("\n")),
@@ -1572,7 +2020,62 @@ fn graph_address(address: &ContactAddress) -> GraphPhysicalAddress {
 /// so the server actually drops the old value; a present repeated field
 /// replaces the corresponding Graph property (or properties) wholesale,
 /// emitting `null` / `[]` for buckets the new collection leaves empty.
-fn graph_contact_from_patch(patch: &ContactPatch) -> GraphContactPatchBody {
+///
+/// Also validates the photo actions, so one pass yields every violation:
+/// `photo_url` has no Graph carrier (set and clear both `Unwritable`), a
+/// raw photo can be uploaded but not removed (`ClearUnsupported`; Graph
+/// documents photo deletion for users and groups, not contacts), must be a
+/// JPEG within the upload limit, and cannot ride a caller version (the
+/// photo PUT has no documented `If-Match`). Returns the field body and the
+/// JPEG bytes for the photo leg.
+fn graph_contact_from_patch(
+    patch: &ContactPatch,
+) -> Result<(GraphContactPatchBody, Option<Vec<u8>>), Vec<bifrost_types::FieldViolation>> {
+    use bifrost_types::{FieldConstraint, FieldViolation, PayloadField};
+    let mut violations = Vec::new();
+    // A reader's `photo_url: None` is not a clear: callers leave the patch
+    // field omitted unless they mean one.
+    if patch.photo_url.is_some() {
+        violations.push(FieldViolation::field(
+            PayloadField::PhotoUrl,
+            FieldConstraint::Unwritable,
+        ));
+    }
+    let photo = match &patch.photo {
+        None => None,
+        Some(None) => {
+            violations.push(FieldViolation::field(
+                PayloadField::Photo,
+                FieldConstraint::ClearUnsupported,
+            ));
+            None
+        }
+        Some(Some(photo)) => {
+            check_photo(photo, &mut violations);
+            if patch.expected_version.is_some() {
+                violations.push(FieldViolation::field(
+                    PayloadField::Photo,
+                    FieldConstraint::ExclusiveWith(PayloadField::ExpectedVersion),
+                ));
+            }
+            Some(photo.data.clone())
+        }
+    };
+    let MappedFields {
+        emails,
+        phones,
+        organization,
+        addresses,
+    } = map_graph_fields(
+        patch.emails.as_deref(),
+        patch.phones.as_deref(),
+        patch.organizations.as_deref(),
+        patch.addresses.as_deref(),
+        &mut violations,
+    );
+    if !violations.is_empty() {
+        return Err(violations);
+    }
     let mut body = GraphContactPatchBody::default();
     if let Some(display_name) = &patch.display_name {
         body.display_name = Some(scalar_or_null(display_name.clone()));
@@ -1580,86 +2083,33 @@ fn graph_contact_from_patch(patch: &ContactPatch) -> GraphContactPatchBody {
     if let Some(notes) = &patch.notes {
         body.personal_notes = Some(scalar_or_null(notes.clone()));
     }
-    if let Some(emails) = &patch.emails {
-        let addresses = emails
-            .iter()
-            .map(|email| GraphContactEmail {
-                // Same accepted `kind` <-> `name` conflation as the create
-                // path; see `contact_from_graph`.
-                name: email.kind.clone(),
-                address: Some(email.value.clone()),
-            })
-            .collect::<Vec<_>>();
-        body.email_addresses = Some(json!(addresses));
+    if let Some(emails) = emails {
+        body.email_addresses = Some(json!(emails));
     }
-    if let Some(phones) = &patch.phones {
-        body.business_phones = Some(json!(
-            phones
-                .iter()
-                .filter(|phone| !matches!(phone.kind.as_deref(), Some("mobile") | Some("home")))
-                .map(|phone| phone.value.clone())
-                .collect::<Vec<_>>()
+    if let Some((business, home, mobile)) = phones {
+        body.business_phones = Some(json!(business));
+        body.home_phones = Some(json!(home));
+        body.mobile_phone = Some(scalar_or_null(mobile));
+    }
+    if let Some(organization) = organization {
+        body.company_name = Some(scalar_or_null(
+            organization.as_ref().map(|org| org.name.clone()),
         ));
-        body.home_phones = Some(json!(
-            phones
-                .iter()
-                .filter(|phone| phone.kind.as_deref() == Some("home"))
-                .map(|phone| phone.value.clone())
-                .collect::<Vec<_>>()
-        ));
-        body.mobile_phone = Some(
-            phones
-                .iter()
-                .find(|phone| phone.kind.as_deref() == Some("mobile"))
-                .map(|phone| Value::String(phone.value.clone()))
-                .unwrap_or(Value::Null),
-        );
+        body.job_title = Some(scalar_or_null(organization.and_then(|org| org.title)));
     }
-    if let Some(organizations) = &patch.organizations {
-        let first = organizations.first();
-        body.company_name = Some(
-            first
-                .map(|org| Value::String(org.name.clone()))
-                .unwrap_or(Value::Null),
-        );
-        body.job_title = Some(
-            first
-                .and_then(|org| org.title.clone())
-                .map(Value::String)
-                .unwrap_or(Value::Null),
-        );
+    if let Some((home, business, other)) = addresses {
+        let bucket = |address: Option<GraphPhysicalAddress>| {
+            address.map_or(Value::Null, |address| json!(address))
+        };
+        body.home_address = Some(bucket(home));
+        body.business_address = Some(bucket(business));
+        body.other_address = Some(bucket(other));
     }
-    if let Some(addresses) = &patch.addresses {
-        body.home_address = Some(address_bucket(addresses, "home"));
-        body.business_address = Some(address_bucket(addresses, "work"));
-        body.other_address = Some(
-            addresses
-                .iter()
-                .find(|address| !matches!(address.kind.as_deref(), Some("home" | "work")))
-                .map(graph_address)
-                .map(|address| json!(address))
-                .unwrap_or(Value::Null),
-        );
-    }
-    body
+    Ok((body, photo))
 }
 
 fn scalar_or_null(value: Option<String>) -> Value {
     value.map(Value::String).unwrap_or(Value::Null)
-}
-
-fn address_bucket(addresses: &[ContactAddress], kind: &str) -> Value {
-    addresses
-        .iter()
-        .find(|address| address.kind.as_deref() == Some(kind))
-        .map(graph_address)
-        .map(|address| json!(address))
-        .unwrap_or(Value::Null)
-}
-
-fn non_empty<T>(iter: impl Iterator<Item = T>) -> Option<Vec<T>> {
-    let values = iter.collect::<Vec<_>>();
-    (!values.is_empty()).then_some(values)
 }
 
 fn contact_matches(contact: &ContactCard, needle: &str) -> bool {
@@ -2130,8 +2580,6 @@ mod tests {
         }
     }
 
-    /// A move-only patch sends one PATCH carrying only `parentFolderId`,
-    /// under the source read's etag, and accepts the answer's parent.
     #[tokio::test]
     async fn create_with_a_photo_url_is_refused_before_io() {
         let (client, account) = test_account();
@@ -2149,7 +2597,213 @@ mod tests {
             *error.kind(),
             bifrost_types::AccountErrorKind::Unsupported(AccountOperation::ContactCreate)
         );
+        assert_eq!(
+            error.unsupported_reason(),
+            Some(bifrost_types::UnsupportedReason::DataRepresentation)
+        );
+        assert_eq!(
+            error.field_violations(),
+            [FieldViolation::field(
+                PayloadField::PhotoUrl,
+                FieldConstraint::Unwritable
+            )]
+        );
         assert!(client.take_rest_requests().is_empty());
+    }
+
+    use bifrost_types::{ContactSlot, FieldConstraint, FieldViolation, PayloadField};
+
+    fn phone(value: &str, kind: Option<&str>, is_primary: bool) -> ContactPhone {
+        ContactPhone {
+            value: value.into(),
+            kind: kind.map(str::to_string),
+            is_primary,
+        }
+    }
+
+    fn address(kind: Option<&str>, formatted: Option<&str>) -> ContactAddress {
+        ContactAddress {
+            kind: kind.map(str::to_string),
+            formatted: formatted.map(str::to_string),
+            street: vec!["1 Example St".into()],
+            locality: Some("London".into()),
+            region: None,
+            postal_code: None,
+            country: None,
+            is_primary: false,
+        }
+    }
+
+    fn org(name: &str) -> ContactOrganization {
+        ContactOrganization {
+            name: name.into(),
+            title: None,
+        }
+    }
+
+    /// A create carrying values Graph's single-valued properties cannot
+    /// hold is refused whole before any I/O, and the refusal names every
+    /// violation at its submitted positions in one pass.
+    #[tokio::test]
+    async fn create_refuses_every_value_graph_cannot_store() {
+        let (client, account) = test_account();
+        let error = create(
+            account,
+            ContactCreate {
+                emails: vec![ContactEmail {
+                    value: "ada@example.test".into(),
+                    kind: None,
+                    is_primary: true,
+                }],
+                phones: vec![
+                    phone("+1", Some("mobile"), false),
+                    phone("+2", Some("fax"), false),
+                    phone("+3", None, false),
+                    phone("+4", Some("mobile"), false),
+                ],
+                organizations: vec![org("A"), org("B")],
+                addresses: vec![
+                    address(Some("home"), None),
+                    address(Some("postal"), None),
+                    address(None, None),
+                    address(Some("other"), Some("1 Example St, London")),
+                ],
+                ..ContactCreate::default()
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error.unsupported_reason(),
+            Some(bifrost_types::UnsupportedReason::DataRepresentation)
+        );
+        assert_eq!(
+            error.field_violations(),
+            [
+                FieldViolation::items(
+                    PayloadField::Emails,
+                    vec![0],
+                    FieldConstraint::PrimaryUnsupported
+                ),
+                FieldViolation::items(
+                    PayloadField::Phones,
+                    vec![1],
+                    FieldConstraint::LabelUnsupported
+                ),
+                FieldViolation::items(
+                    PayloadField::Phones,
+                    vec![0, 3],
+                    FieldConstraint::MaxItems {
+                        slot: Some(ContactSlot::MobilePhone),
+                        max: 1
+                    }
+                ),
+                FieldViolation::items(
+                    PayloadField::Organizations,
+                    vec![0, 1],
+                    FieldConstraint::MaxItems { slot: None, max: 1 }
+                ),
+                FieldViolation::items(
+                    PayloadField::Addresses,
+                    vec![3],
+                    FieldConstraint::FormattedUnsupported
+                ),
+                // The refused `postal` address is not counted toward a slot
+                // it would never occupy.
+                FieldViolation::items(
+                    PayloadField::Addresses,
+                    vec![1],
+                    FieldConstraint::LabelUnsupported
+                ),
+                FieldViolation::items(
+                    PayloadField::Addresses,
+                    vec![2, 3],
+                    FieldConstraint::MaxItems {
+                        slot: Some(ContactSlot::OtherAddress),
+                        max: 1
+                    }
+                ),
+            ]
+        );
+        assert!(client.take_rest_requests().is_empty());
+    }
+
+    /// The patch door runs the same mapper: what create refuses, an update
+    /// replacing the collection refuses too, before any read.
+    #[tokio::test]
+    async fn update_refuses_values_graph_cannot_store_before_io() {
+        let (client, account) = test_account();
+        let error = update(
+            account,
+            ContactId("contact-1".into()),
+            ContactPatch {
+                phones: Some(vec![
+                    phone("+1", Some("mobile"), false),
+                    phone("+2", Some("mobile"), false),
+                ]),
+                ..ContactPatch::default()
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error.field_violations(),
+            [FieldViolation::items(
+                PayloadField::Phones,
+                vec![0, 1],
+                FieldConstraint::MaxItems {
+                    slot: Some(ContactSlot::MobilePhone),
+                    max: 1
+                }
+            )]
+        );
+        assert!(client.take_rest_requests().is_empty());
+    }
+
+    /// A card read from Graph passes the write validator: the reader emits
+    /// only labels the slots accept, one value per slot, and no primary
+    /// flag. (Whether every value survives the trip is a separate question;
+    /// a title without a company does not, which is filed on its own.)
+    #[test]
+    fn a_graph_card_round_trips_through_the_patch_encoder() {
+        let card = contact_from_graph(GraphContact {
+            id: "contact-1".to_string(),
+            etag: None,
+            display_name: None,
+            email_addresses: Some(vec![GraphContactEmail {
+                name: Some("Ada".into()),
+                address: Some("ada@example.test".into()),
+            }]),
+            business_phones: None,
+            home_phones: None,
+            mobile_phone: Some("+456".into()),
+            home_address: Some(graph_address(&address(None, None))),
+            business_address: Some(graph_address(&address(None, None))),
+            other_address: Some(graph_address(&address(None, None))),
+            company_name: Some("Analytical Engines".into()),
+            job_title: None,
+            personal_notes: None,
+            parent_folder_id: None,
+        });
+        assert!(
+            card.phones.iter().all(|phone| !phone.is_primary),
+            "a lone mobile is not a stated preference"
+        );
+
+        let (body, photo) = graph_contact_from_patch(&ContactPatch {
+            emails: Some(card.emails),
+            phones: Some(card.phones),
+            organizations: Some(card.organizations),
+            addresses: Some(card.addresses),
+            ..ContactPatch::default()
+        })
+        .expect("a Graph card is storable on Graph");
+        assert!(photo.is_none());
+        let value = serde_json::to_value(&body).expect("patch json");
+        assert_eq!(value["mobilePhone"], "+456");
+        assert!(value["otherAddress"].is_object());
     }
 
     #[tokio::test]
@@ -2179,6 +2833,228 @@ mod tests {
         }
     }
 
+    const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+
+    fn jpeg_patch() -> ContactPatch {
+        ContactPatch {
+            photo: Some(Some(bifrost_types::ContactPhoto {
+                data: JPEG.to_vec(),
+                media_type: None,
+            })),
+            ..ContactPatch::default()
+        }
+    }
+
+    fn put_is_photo_upload(request: &crate::client::RestRequest, id: &str) {
+        assert_eq!(request.method, "PUT");
+        assert!(
+            request
+                .url
+                .ends_with(&format!("/contacts/{id}/photo/$value")),
+            "{}",
+            request.url
+        );
+        assert_eq!(request.content_type, "image/jpeg");
+        assert_eq!(request.raw_body.as_deref(), Some(JPEG));
+    }
+
+    /// A photo-only edit is one PUT of the JPEG bytes: no read, no field
+    /// PATCH.
+    #[tokio::test]
+    async fn photo_only_patch_is_one_jpeg_put() {
+        let (client, account) = test_account();
+        client.script_rest([crate::client::ScriptedRestResponse::empty(
+            reqwest::StatusCode::OK,
+        )]);
+
+        update(account, ContactId("contact-1".into()), jpeg_patch())
+            .await
+            .expect("photo uploaded");
+
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 1);
+        put_is_photo_upload(&requests[0], "contact-1");
+    }
+
+    /// Photo actions Graph cannot perform are refused before any I/O and
+    /// named together: a removal, a non-JPEG, and an upload riding a caller
+    /// version (the photo PUT has no documented If-Match).
+    #[tokio::test]
+    async fn unstorable_photo_actions_are_refused_before_io() {
+        let version = || {
+            Some(bifrost_types::ServerVersion::etag(
+                bifrost_types::Protocol::Graph,
+                bifrost_types::ObjectType::Contact,
+                "W/\"v\"",
+            ))
+        };
+        for (patch, expected) in [
+            (
+                ContactPatch {
+                    photo: Some(None),
+                    ..ContactPatch::default()
+                },
+                vec![FieldViolation::field(
+                    PayloadField::Photo,
+                    FieldConstraint::ClearUnsupported,
+                )],
+            ),
+            (
+                ContactPatch {
+                    photo: Some(Some(bifrost_types::ContactPhoto {
+                        data: b"\x89PNG\r\n".to_vec(),
+                        media_type: Some("image/png".into()),
+                    })),
+                    expected_version: version(),
+                    ..ContactPatch::default()
+                },
+                vec![
+                    FieldViolation::field(
+                        PayloadField::Photo,
+                        FieldConstraint::MediaType("image/jpeg"),
+                    ),
+                    FieldViolation::field(
+                        PayloadField::Photo,
+                        FieldConstraint::ExclusiveWith(PayloadField::ExpectedVersion),
+                    ),
+                ],
+            ),
+            (
+                ContactPatch {
+                    photo: Some(Some(bifrost_types::ContactPhoto {
+                        data: [JPEG, &vec![0; 4 * 1024 * 1024][..]].concat(),
+                        media_type: None,
+                    })),
+                    ..ContactPatch::default()
+                },
+                vec![FieldViolation::field(
+                    PayloadField::Photo,
+                    FieldConstraint::MaxBytes(4 * 1024 * 1024),
+                )],
+            ),
+        ] {
+            let (client, account) = test_account();
+            let error = update(account, ContactId("contact-1".into()), patch)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                *error.kind(),
+                bifrost_types::AccountErrorKind::Unsupported(AccountOperation::ContactUpdate)
+            );
+            assert_eq!(error.field_violations(), expected);
+            assert!(client.take_rest_requests().is_empty());
+        }
+    }
+
+    /// Fields then photo: a failed upload reports the field write that
+    /// already landed.
+    #[tokio::test]
+    async fn photo_failure_after_field_patch_records_the_committed_fields() {
+        let (client, account) = test_account();
+        client.script_rest([
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"id": "contact-1", "@odata.etag": "W/\"fresh\""}),
+            ),
+            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::FORBIDDEN),
+        ]);
+        let patch = ContactPatch {
+            display_name: Some(Some("Ada".into())),
+            ..jpeg_patch()
+        };
+
+        let error = update(account, ContactId("contact-1".into()), patch)
+            .await
+            .expect_err("the upload failed");
+
+        let record = error.partial_commit().expect("the fields landed");
+        assert_eq!(
+            record.primary().effect,
+            Some(bifrost_types::StepEffect::Updated)
+        );
+        assert_eq!(record.steps().len(), 1);
+        assert_eq!(
+            record.steps()[0].effect(),
+            Some(bifrost_types::StepEffect::Updated)
+        );
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].method, "PATCH");
+        put_is_photo_upload(&requests[2], "contact-1");
+    }
+
+    /// Move, fields, then photo: a failed upload on the moved contact
+    /// reports both committed legs, the move as never replayable.
+    #[tokio::test]
+    async fn photo_failure_after_move_and_fields_records_both_committed_legs() {
+        let (client, account) = test_account();
+        client.script_rest([
+            source_read("folder-1"),
+            move_answer("folder-2"),
+            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::FORBIDDEN),
+        ]);
+        let patch = ContactPatch {
+            photo: jpeg_patch().photo,
+            ..move_patch(Some("Ada"))
+        };
+
+        let error = update(account, ContactId("contact-1".into()), patch)
+            .await
+            .expect_err("the upload failed");
+
+        let record = error.partial_commit().expect("move and fields landed");
+        let effects: Vec<_> = record
+            .steps()
+            .iter()
+            .map(bifrost_types::Step::effect)
+            .collect();
+        assert_eq!(
+            effects,
+            [
+                Some(bifrost_types::StepEffect::Moved),
+                Some(bifrost_types::StepEffect::Updated)
+            ]
+        );
+        assert_eq!(
+            record.steps()[0].replay(),
+            bifrost_types::StepReplay::Blocking
+        );
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 4);
+        put_is_photo_upload(&requests[3], "contact-2");
+    }
+
+    /// Move then photo alone: the PUT needs only the answered id, so an
+    /// answer without an etag still reaches the upload.
+    #[tokio::test]
+    async fn move_then_photo_needs_only_the_answered_id() {
+        let (client, account) = test_account();
+        client.script_rest([
+            source_read("folder-1"),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"id": "contact-2", "parentFolderId": "folder-2"}),
+            ),
+            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::OK),
+        ]);
+        let patch = ContactPatch {
+            photo: jpeg_patch().photo,
+            ..move_patch(None)
+        };
+
+        update(account, ContactId("contact-1".into()), patch)
+            .await
+            .expect("moved and uploaded");
+
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 3);
+        put_is_photo_upload(&requests[2], "contact-2");
+    }
+
+    /// A move-only patch sends one PATCH carrying only `parentFolderId`,
+    /// under the source read's etag, and accepts the answer's parent.
     #[tokio::test]
     async fn contact_move_patches_only_the_parent_folder() {
         let (client, account) = test_account();
@@ -2784,13 +3660,13 @@ mod tests {
             emails: vec![ContactEmail {
                 value: "ada@example.test".to_string(),
                 kind: Some("work".to_string()),
-                is_primary: true,
+                is_primary: false,
             }],
             phones: vec![
                 ContactPhone {
                     value: "+456".to_string(),
                     kind: Some("mobile".to_string()),
-                    is_primary: true,
+                    is_primary: false,
                 },
                 ContactPhone {
                     value: "+123".to_string(),
@@ -2810,7 +3686,8 @@ mod tests {
                 is_primary: false,
             }],
             ..ContactCreate::default()
-        });
+        })
+        .expect("every value has a Graph slot");
 
         assert_eq!(payload.display_name.as_deref(), Some("Ada"));
         assert_eq!(
@@ -2836,7 +3713,9 @@ mod tests {
             notes: Some(None),
             organizations: Some(Vec::new()),
             ..ContactPatch::default()
-        });
+        })
+        .expect("storable patch")
+        .0;
         let value = serde_json::to_value(&body).expect("patch json");
 
         assert!(value.get("displayName").is_some_and(Value::is_null));
@@ -2850,7 +3729,9 @@ mod tests {
         let body = graph_contact_from_patch(&ContactPatch {
             display_name: Some(Some("Ada".to_string())),
             ..ContactPatch::default()
-        });
+        })
+        .expect("storable patch")
+        .0;
         let value = serde_json::to_value(&body).expect("patch json");
 
         assert_eq!(
@@ -2877,7 +3758,9 @@ mod tests {
             }]),
             addresses: Some(Vec::new()),
             ..ContactPatch::default()
-        });
+        })
+        .expect("storable patch")
+        .0;
         let value = serde_json::to_value(&body).expect("patch json");
 
         assert_eq!(

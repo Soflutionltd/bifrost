@@ -161,10 +161,18 @@ pub(crate) struct Organization {
     pub(crate) department: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Photo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) url: Option<String>,
+    /// People's `default`: true for a generated placeholder (the letter
+    /// avatar), false for a photo someone provided. People speaks proto3
+    /// JSON, which omits a false bool, so an absent key is the server
+    /// saying "provided" and decodes as `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) metadata: Option<FieldMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

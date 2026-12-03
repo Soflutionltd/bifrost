@@ -439,7 +439,12 @@ pub struct PimMethodSupport {
     pub filter_update: bool => [FilterUpdate],
     pub filter_delete: bool => [FilterDelete],
     pub filter_validate: bool => [FilterValidate],
-    // Contact primitives and conveniences.
+    // Contact primitives and conveniences. Which contact FIELDS a provider
+    // can store (a photo URL, a raw photo, a second mobile number) has no
+    // flag here by design: a boolean cannot say "set but not clear" or
+    // "one per slot", so a write that cannot store part of its payload is
+    // refused before I/O with `AccountError::field_violations` naming the
+    // parts, and `AddressBook::can_create_contacts` answers the book side.
     pub address_books_list: bool => [AddressBooksList],
     pub contacts_list: bool => [ContactsList],
     pub contact_get: bool => [ContactGet],

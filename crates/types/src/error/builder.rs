@@ -9,6 +9,7 @@ use super::kind::{AccountErrorKind, UnsupportedReason};
 use super::message_key;
 use super::recovery;
 use super::scope::{AccountOperation, ErrorScope, Protocol, Provider};
+use super::violation::FieldViolation;
 
 /// Identity of the API or transport leg that owns an error boundary.
 /// Composed accounts keep a separate context for each failing leg.
@@ -77,6 +78,9 @@ pub enum AccountErrorBuildError {
     ThrottleNotApplicable { kind: AccountErrorKind },
     /// A local unsupported reason is meaningful only on Unsupported errors.
     UnsupportedReasonNotApplicable { kind: AccountErrorKind },
+    /// Field violations describe a refusal made before any write leg: they
+    /// are meaningful only on Unsupported errors without a partial commit.
+    FieldViolationsNotApplicable { kind: AccountErrorKind },
     /// `Transport(_)` kind combined with an `Attempt(Acknowledged)`
     /// classification cause. Transport failures by definition mean no complete
     /// server response was received; an acknowledged transmission
@@ -101,6 +105,10 @@ impl fmt::Display for AccountErrorBuildError {
             Self::UnsupportedReasonNotApplicable { kind } => {
                 write!(f, "unsupported reason is not applicable to {kind:?}")
             }
+            Self::FieldViolationsNotApplicable { kind } => write!(
+                f,
+                "field violations are not applicable to {kind:?} or a partial commit"
+            ),
             Self::EmptyChain => write!(f, "AccountError chain is empty"),
             Self::TransportAcknowledged => write!(
                 f,
@@ -125,6 +133,7 @@ pub(crate) struct RebuildParts {
     pub diagnostics: DiagnosticInfo,
     pub idempotency_override: Option<bool>,
     pub unsupported_reason: Option<UnsupportedReason>,
+    pub field_violations: Vec<FieldViolation>,
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +152,7 @@ pub struct AccountErrorBuilder {
     diagnostics: DiagnosticInfo,
     idempotency_override: Option<bool>,
     unsupported_reason: Option<UnsupportedReason>,
+    field_violations: Vec<FieldViolation>,
 }
 
 impl AccountErrorBuilder {
@@ -184,6 +194,7 @@ impl AccountErrorBuilder {
             },
             idempotency_override: None,
             unsupported_reason: None,
+            field_violations: Vec::new(),
         }
     }
 
@@ -212,6 +223,7 @@ impl AccountErrorBuilder {
             diagnostics: parts.diagnostics,
             idempotency_override: parts.idempotency_override,
             unsupported_reason: parts.unsupported_reason,
+            field_violations: parts.field_violations,
         }
     }
 
@@ -382,6 +394,20 @@ impl AccountErrorBuilder {
         self
     }
 
+    /// Name the payload parts a local refusal could not store, appending to
+    /// any already attached. Only a refusal made before any write leg may
+    /// carry them: `try_build` rejects violations on any kind but
+    /// `Unsupported` and alongside a partial-commit record, so a consumer
+    /// can edit and resubmit the payload without duplicating an effect.
+    #[must_use]
+    pub fn field_violations(
+        mut self,
+        violations: impl IntoIterator<Item = FieldViolation>,
+    ) -> Self {
+        self.field_violations.extend(violations);
+        self
+    }
+
     /// Construct the `AccountError`. Returns `Err` only on producer-bug
     /// invariants (see [`AccountErrorBuildError`]); protocol-crate
     /// translation boundaries call `.expect("valid account error
@@ -405,6 +431,12 @@ impl AccountErrorBuilder {
         // any primary family, while a refusal reason is meaningful only here.
         if self.unsupported_reason.is_some() && !matches!(kind, AccountErrorKind::Unsupported(_)) {
             return Err(AccountErrorBuildError::UnsupportedReasonNotApplicable { kind });
+        }
+        // A violation list promises the write was refused before any leg ran.
+        if !self.field_violations.is_empty()
+            && (!matches!(kind, AccountErrorKind::Unsupported(_)) || self.partial_commit.is_some())
+        {
+            return Err(AccountErrorBuildError::FieldViolationsNotApplicable { kind });
         }
         // Records describe several independently supplied legs and references.
         // A primary cause cannot prove their consistency or unique attachment;
@@ -487,6 +519,7 @@ impl AccountErrorBuilder {
             message_key,
             idempotency_override: self.idempotency_override,
             unsupported_reason: self.unsupported_reason,
+            field_violations: self.field_violations,
         }))
     }
 }
@@ -786,6 +819,66 @@ mod refusal_contract_tests {
         assert!(matches!(
             error,
             Err(AccountErrorBuildError::UnsupportedReasonNotApplicable { .. })
+        ));
+    }
+
+    fn photo_url_violation() -> crate::FieldViolation {
+        crate::FieldViolation::field(
+            crate::PayloadField::PhotoUrl,
+            crate::FieldConstraint::Unwritable,
+        )
+    }
+
+    #[test]
+    fn field_violations_survive_decoration_and_accumulate() {
+        let error = AccountError::unsupported(AccountOperation::ContactCreate, Protocol::Graph)
+            .into_builder()
+            .field_violations([photo_url_violation()])
+            .try_build()
+            .expect("violations on a local refusal");
+        let decorated = error
+            .into_builder()
+            .scope(ErrorScope::Account)
+            .field_violations([crate::FieldViolation::items(
+                crate::PayloadField::Phones,
+                vec![1],
+                crate::FieldConstraint::LabelUnsupported,
+            )])
+            .try_build()
+            .expect("decoration");
+        assert_eq!(decorated.field_violations().len(), 2);
+        assert_eq!(decorated.field_violations()[0], photo_url_violation());
+    }
+
+    /// A violation list promises nothing was written, so it is refused on
+    /// any other kind and beside a partial-commit record.
+    #[test]
+    fn field_violations_are_rejected_off_a_pre_write_refusal() {
+        let other_kind = AccountError::account_closed(AccountOperation::Send, Protocol::Jmap)
+            .into_builder()
+            .field_violations([photo_url_violation()])
+            .try_build();
+        assert!(matches!(
+            other_kind,
+            Err(AccountErrorBuildError::FieldViolationsNotApplicable { .. })
+        ));
+
+        let mut record =
+            PartialCommitBuilder::new(crate::PrimaryLeg::effectless(crate::StepTargets::unknown()));
+        record.committed(
+            crate::StepEffect::Updated,
+            crate::StepTargets::unknown(),
+            crate::StepReplay::Blocking,
+        );
+        let after_a_write =
+            AccountError::unsupported(AccountOperation::ContactUpdate, Protocol::Graph)
+                .into_builder()
+                .partial_commit(record)
+                .field_violations([photo_url_violation()])
+                .try_build();
+        assert!(matches!(
+            after_a_write,
+            Err(AccountErrorBuildError::FieldViolationsNotApplicable { .. })
         ));
     }
 }

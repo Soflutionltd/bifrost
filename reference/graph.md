@@ -569,12 +569,45 @@ Contact and calendar patches accept `expected_version: Option<ServerVersion>`.
 A read-minted Graph ETag of the matching object type is sent verbatim as
 `If-Match`; a 412 is `ConcurrencyConflict`. Wrong-protocol and wrong-type
 versions are refused locally as Unsupported before I/O.
-Contact reads never project a photo (`photo_url` is always `None`), and a
-contact update carrying any `photo` or `photo_url` action, set or clear, is
-refused as `Unsupported(ContactUpdate)` before any move or field write: Graph
-has no URL-addressed contact photo, and an unwritten change must not be
-acknowledged. A create carrying `ContactCreate.photo_url` is refused as
-`Unsupported(ContactCreate)` before the POST for the same reason.
+Contact writes are validated whole before any I/O by one mapper shared by
+create and update (`map_graph_fields` in `account/contacts.rs`). Graph's
+contact holds `businessPhones` and `homePhones` lists, ONE `mobilePhone`, one
+each of `homeAddress` / `businessAddress` / `otherAddress`, one
+`companyName` + `jobTitle`, and no carrier for an `is_primary` preference or
+an address's free `formatted` text. Phone kinds map only to slots meaning the
+same thing (unlabelled or `work`/`business` to business, `home`, `mobile`);
+address kinds `home`, `work`/`business`, and unlabelled or `other` to
+`otherAddress`. Anything else - a second mobile or second address for a slot,
+a second organization, a `fax`/`pager`/custom label, a primary flag, a
+`formatted` address - is refused `Unsupported` with
+`UnsupportedReason::DataRepresentation` and `AccountError::field_violations`
+naming every offending position at once (only values accepted for a slot
+count toward its capacity). Before this, the extra values were dropped and the
+create acknowledged; an Outlook user whose second mobile number vanished on
+save is worse off than one told Exchange holds one. A card read from Graph
+writes back cleanly: the reader emits only accepted labels, one value per slot
+and no primary flag (it used to mark a lone mobile primary; a card cached from
+then is refused on write until re-read). Emails keep the accepted `kind` <->
+`name` conflation documented at `contact_from_graph`.
+Contact reads never project a photo (`photo_url` is always `None`).
+`photo_url` has no Graph carrier, so a create or update carrying it, set or
+clear, is refused with a `PhotoUrl` / `Unwritable` violation. A raw
+`ContactPatch::photo` upload is a `PUT .../contacts/{id}/photo/$value` of the
+bytes as `image/jpeg`, the only type Graph documents: non-JPEG bytes (checked
+by the start-of-image signature), more than 4 MB, a removal (Graph documents
+photo deletion for users and groups, not contacts), or a photo alongside
+`expected_version` (the PUT has no documented `If-Match`) are refused before
+any I/O as `Photo` violations. The photo leg runs last, on the final id: move,
+then fields, then photo. A photo-only edit is the PUT alone, with no read. A
+move followed only by a photo needs the answered id but not its etag. A
+same-folder request with a photo holds the folder check and field edit under
+the read's etag, while the unguarded PUT targets that contact identity: two
+separate guarantees. A failed upload carries a partial-commit record of every
+committed leg: `Moved` (`Blocking`), the field write (`Blocking` after a move,
+`Repeatable` without one), with the photo leg itself `Repeatable`.
+A public-folder book refuses creates and updates with
+`UnsupportedReason::ContainerKind` and no field violations: no payload edit
+makes the book writable.
 A versioned contact update no longer fetches a validator, except to move: a
 patch with `address_book_id` moves the contact (`move_contact` in
 `account/contacts.rs`). Graph has no contact `move` action, so the move is a
