@@ -45,6 +45,8 @@ impl WriterHandle {
 
     /// Start a standalone account writer for inventory and repair producers.
     /// Engine attachments create the same writer as a slot-owned worker.
+    /// Await a successful `get_ledger` before issuing walk generations against
+    /// a restored store. The first successful writer load seeds proof order.
     /// Drop every handle to drain the task, then await its join handle.
     #[must_use]
     pub fn spawn(

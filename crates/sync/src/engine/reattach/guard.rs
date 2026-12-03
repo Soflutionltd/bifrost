@@ -84,15 +84,11 @@ pub(super) async fn unwind_replacement_subscriptions(
 /// and close what is owed. The runtime captured at construction owns this
 /// cleanup even if a plain thread drops the reattach future.
 ///
-/// Orphans are retried against whatever account is current when they are
-/// retried, not against the replacement that created them. That is an accepted
-/// limit, benign in this workspace because no provider rejects a handle it does
-/// not know (the retry clears the orphan and cannot fail forever), and it is the
-/// reason the spawned task tries the replacement itself first. It is not a
-/// guarantee of deletion: Graph, IMAP and JMAP keep a handle's server state in
-/// the account instance, so a retry that reaches a newer connection is a no-op
-/// and the provider-side subscription then lives until it expires. See
-/// `reference/sync.md`.
+/// Orphan retries use whichever account instance is current. The cleanup task
+/// tries the replacement first because IMAP and JMAP only recognize random
+/// handles in their owning instance. Graph webhook handles can still reach
+/// server rows through their subscription ids and factory-shared leases.
+/// Unknown EWS handles are a no-op. See `reference/sync.md`.
 ///
 /// Known residue: a drop parked INSIDE `push_subscribe` may have created a
 /// subscription whose handle never reached this guard. That is the account

@@ -342,6 +342,25 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
 }
 
 #[tokio::test]
+async fn standalone_writer_seeds_generation_on_ledger_load() {
+    let account = AccountId("acct".into());
+    let (boundary, _view) = crate::cancel::Boundary::new();
+    let (priority, _priority_view) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _bandwidth_view) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new(account.clone(), boundary, priority, bandwidth);
+    let coverage = control.publication_ledger();
+    let (writer, task) = WriterHandle::spawn(account, seeded_store().await, control, 1);
+
+    let ledger = writer.get_ledger().await.expect("load the durable ledger");
+    assert!(
+        coverage.next_generation() > ledger.latest_generation(),
+        "the next walk must be able to discharge restored debt"
+    );
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+#[tokio::test]
 async fn a_refused_barrier_write_leaves_no_incident_in_the_writer() {
     use std::sync::atomic::Ordering;
 

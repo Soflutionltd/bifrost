@@ -21,7 +21,7 @@ impl Writer {
     /// recovery does not revoke. A retained `OperatorBlocked` incident keeps
     /// parking the scope's orchestrated backfill until the operator waives it
     /// or a covering proof releases it. The reset drops only the incident's
-    /// `resume_from`, which names a row the clear deleted.
+    /// `resume_from`, so the observation does not survive a checkpoint clear.
     fn admit_walk_request(
         &self,
         stamp: &crate::cursor::coverage::WalkStamp,

@@ -865,20 +865,16 @@ the caller's retry budget after a change that cannot be undone. Pinned by
 `a_subscription_registered_after_detachs_take_is_torn_down_not_inherited` and
 `a_reattach_commit_after_detachs_take_tears_down_what_it_could_not_register`.
 
-Orphans are retried against whichever account is current at that time, not the
-replacement that created them, which is why the cleanup task tries the
-replacement itself first. That is an accepted limit and it is benign in this
-workspace: no provider rejects a handle it does not know (IMAP and JMAP answer
-`Ok` without touching the wire; Graph deletes the ids the handle reaches,
-counting already-gone ones as done; Google re-derives the mailbox's watch
-state), so a retry on a later connection clears the orphan rather than failing
-forever on an unknown handle. It does not always delete anything: IMAP and JMAP keep the handle's
-server state in the account instance, so a retry that reaches a newer
-connection is a no-op and the provider-side subscription then lives until it
-expires. Graph's webhook handles carry their subscription ids, and its factory
-shares the ids its renewal sessions recreated, so a Graph retry on a newer
-connection does delete (and the owning account's `close()`, which the guard
-runs, deletes its webhook rows too).
+Orphan retries use whichever account instance is current. The cleanup task
+tries the replacement that created the handle first. IMAP and JMAP keep
+instance-local registries of random handles and accept an unknown handle
+without a wire request. Graph webhook handles carry subscription ids, and
+their factory-shared leases can reach the current ids after renewal. A delete
+can therefore work across instances, and an already-gone row counts as
+deleted. Graph EWS subscriptions belong to the push session and its owning
+account's release ledger, so unknown EWS handles are accepted without a
+delete. Google re-derives the mailbox's watch state. The engine retains an
+orphan when a retry returns a teardown error.
 Known residue: a drop parked inside `push_subscribe` itself may leave a
 provider-side subscription whose handle the engine never received (the account
 implementation's cancellation contract).
@@ -3153,9 +3149,11 @@ keeps admitting the coverage the user had; an `Err` there aborts and retries
 the reopen, including one attributed to a single scope, since attribution is
 neither an eligibility verdict nor a rollback guarantee. It then asks, best
 effort, for the rest of the intent: an `Err` there is recorded as throttle
-evidence and logged, never fails the reopen (Graph answers an all-refused ask
-with `Err`, and a scope that had no push must not cost the account its
-reopen), and the scopes stay polled and are asked again on the next reopen.
+evidence and logged, never fails the reopen, and the scopes stay polled and
+are asked again on the next reopen. Graph returns a handle-less `Ok` when
+standing per-scope refusals leave nothing subscribed. A whole-request fault
+can return `Err`. Scopes that previously had no push must not cost the
+account its reopen.
 That second ask is bounded by the close budget, so a provider that never
 answers it cannot hold the reopen lock; neither ask starts once detach has
 sealed the slot, and one in flight is left to answer so its handle can be
@@ -4265,9 +4263,10 @@ state, including a barrier carried by terminal `Done`. `InventoryWalk::judge`
 orders waived-barrier crossing and incident recording through the writer, tracks
 whether the walk is degraded, and returns `PageVerdict`. A store refusal is
 logged in this shared path and fails either front end before forwarding or
-announcing the barrier. The incident's `resume_from` is always the last
-checkpoint accepted before the barrier. The
-backfill front end therefore never mints or publishes a positional checkpoint
+announcing the barrier. The incident's `resume_from` records the last
+checkpoint the walk accepted before the barrier, if any. It is an observed
+position that may precede consumer acknowledgement. Later walks resume from
+durable checkpoint rows. The backfill front end therefore never mints or publishes a positional checkpoint
 for a refused page.
 
 **A barrier's identity is its key; everything else is the latest observation.**
@@ -4341,8 +4340,8 @@ from "long before it". The operator's block or waiver is a decision about the
 account's mail that an engine-internal recovery does not revoke: a retained
 `OperatorBlocked` incident keeps parking the scope's orchestrated backfill
 until the operator waives it or a covering proof releases it. The clear's
-staged ledger drops each incident's `resume_from`, which names a row the
-clear deleted, together with every owed deletion purge of either lane.
+staged ledger drops each incident's observed `resume_from` position together
+with every owed deletion purge of either lane.
 
 An `OperatorBlocked` barrier parks the scope's backfill BEFORE any wire work:
 the orchestrator asks the writer (`WriterRequest::ScopeBarrierBlocked`) once
@@ -6106,7 +6105,10 @@ carries `DiscardBackfillProgress`.
 `engine::writer::WriterHandle` is the public opaque endpoint passed to
 `PagePublisher` and `run_repair_pass`. Standalone producers can start the same
 single writer with `WriterHandle::spawn`; engine attachments own its worker
-and hand typed endpoints to their lanes. Standalone consumers acknowledge
+and hand typed endpoints to their lanes. The writer's first successful
+ledger load raises the shared generation allocator above restored debt.
+Standalone producers should await a successful `get_ledger` before issuing
+walk generations against a restored store. Standalone consumers acknowledge
 through `WriterHandle::ack`, inspect authoritative debt through `get_ledger`,
 and preserve debt on their own backfill writes through the helper
 `WriterHandle::backfill_checkpoint_writer` returns (the same permit-bound

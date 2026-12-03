@@ -271,6 +271,10 @@ impl Writer {
                             jiff::Timestamp::now().as_second(),
                         );
                     }
+                    // Standalone controls start with a fresh allocator. Walks
+                    // issued after this load must be able to settle restored debt.
+                    self.coverage
+                        .raise_generation_floor(ledger.latest_generation());
                     self.ledger = Some(ledger);
                 }
                 Err(error) => {

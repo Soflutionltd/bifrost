@@ -491,9 +491,10 @@ pub(in crate::engine) async fn reattach_account_paced(
             // RETRY: the rest of the intent, which held no push on the old
             // instance (refused, missing from its discovery, or left only on
             // an orphan). Asked after, so it never displaces recreated
-            // coverage, and best effort: a provider may answer an ask whose
-            // every scope it refuses with `Err` (Graph does), and a scope that
-            // had no push before must not cost the account its reopen. It
+            // coverage, and best effort. Graph reports standing per-scope
+            // refusals as a handle-less `Ok` when none subscribe, and returns
+            // `Err` for a whole-request fault. A scope that had no push before
+            // must not cost the account its reopen. It
             // stays in intent, polled, for the next reopen. Bounded by the
             // close budget for the same reason: a provider that never answers
             // for an optional ask must not hold the reopen lock, and the
@@ -629,19 +630,11 @@ pub(in crate::engine) async fn reattach_account_paced(
                 // an unknown-handle error on a strict provider.
                 continue;
             }
-            // Accepted limit: a carried orphan is retried here against whatever
-            // account is current, which may be a later connection than the one
-            // that minted the handle. The handle belongs to the same account id
-            // and credentials, and no provider in this workspace rejects a
-            // handle it does not know, so the retry clears the orphan rather
-            // than failing forever. It does not promise a deletion: IMAP and
-            // JMAP hold a handle's server state in the account instance, so a
-            // retry that reaches a newer connection is a no-op and the
-            // provider-side subscription then lives until it expires. Graph's
-            // webhook handles carry their subscription ids, so a retry there
-            // does delete (and its rows are also deleted by the owning
-            // account's `close()`). `unsubscribe_push` retries on the same
-            // terms.
+            // A carried orphan is retried on the current account instance,
+            // which may differ from the one that minted it. IMAP and JMAP
+            // ignore unknown random handles. Graph webhook handles can still
+            // reach server rows, and an unknown EWS handle is a no-op. See
+            // the orphan retry contract in `reference/sync.md`.
             let service = ctx.subscriptions.teardown(&ctx.account_id, &ctx.throttles);
             let teardown = service
                 .delete(previous.as_ref().as_ref(), &record.handle)

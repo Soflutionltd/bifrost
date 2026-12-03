@@ -71,6 +71,8 @@ pub(crate) enum WalkDecision {
 
 #[derive(Default)]
 pub(crate) struct InventoryWalk {
+    // Observed position for barrier diagnostics. Acceptance precedes consumer
+    // acknowledgement, and resume reads use durable checkpoint rows.
     last_accepted: Option<Checkpoint>,
     degraded: bool,
     warned_incomplete: bool,
