@@ -151,8 +151,11 @@ impl LifecycleEpoch {
 #[derive(Debug, Default)]
 pub struct CursorRegistry {
     state: RwLock<RegistryState>,
-    /// Only provider deletion moves this epoch. Drive generations also move on
-    /// restart and reset, which must not revoke the repair obligation itself.
+    /// Moved by retiring a scope: provider deletion and a quarantine
+    /// (`disable_scope`), which retires the scope the same way, so parked and
+    /// deferred obligations recorded before either are revoked. Drive
+    /// generations also move on restart and reset, which must not revoke the
+    /// repair obligation itself.
     lifecycle_epochs: std::sync::Mutex<HashMap<CursorScope, LifecycleEpoch>>,
     drive_leases: RwLock<HashMap<CursorScope, Arc<AsyncMutex<()>>>>,
     next_incarnation: AtomicU64,
@@ -218,7 +221,8 @@ impl CursorRegistry {
         true
     }
 
-    /// Provider-deletion epoch, independent of ordinary drive resets.
+    /// Scope-retirement epoch (provider deletion or quarantine), independent
+    /// of ordinary drive resets.
     pub(crate) fn lifecycle_epoch(&self, scope: &CursorScope) -> LifecycleEpoch {
         self.lifecycle_epochs
             .lock()

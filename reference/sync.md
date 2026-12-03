@@ -2106,8 +2106,10 @@ abandons the walk's pages and withholds its marker, and the cycle repeats for
 the life of the attachment.
 
 `ChangeDelivery` privately owns the raw broadcast sender. Slot, recovery,
-multiplexer and backfill wiring carry no parallel sender. Status publishers use
-`publish_warning`, `publish_terminated` or `publish_unacked`; the last refuses
+multiplexer and backfill wiring carry no parallel sender. `new` takes the
+sender from its caller, so this holds only because the caller keeps no clone
+to send on: attach keeps only the channel's sentinel receiver. Status
+publishers use `publish_warning`, `publish_terminated` or `publish_unacked`; the last refuses
 checkpoint-bearing events. Observers subscribe through `observe`.
 
 `PagePublisher` supplies each inventory walk with required delivery, control,
@@ -5982,10 +5984,15 @@ writer departure during that diagnostic wait is ordinary teardown.
 queries it for subscriber admission, delivery and departure sweeps instead of
 mirroring membership. `subscribe` requires an `Arc<PendingCoverage>`; the first
 numbered subscription binds the ledger and later subscriptions must use that
-same Arc. Unnumbered observers remain available through `observe`. The delivery
+same Arc. A `control` passed alongside must publish to that same ledger; one
+over another ledger is refused before anything is bound, since its lag would
+abandon a different ledger from the one the receiver's receipts and departure
+use. Unnumbered observers remain available through `observe`. The delivery
 lock still orders subscribe, send/stamp and departure, with delivery-to-coverage
 lock order. Receivers retain a weak delivery handle so they cannot keep the
-broadcast sender alive after detach; the ledger retains no delivery handle.
+broadcast sender alive after detach; the ledger retains only the bound gate's
+weak identity, kept after the gate departs so no second gate can reuse its
+receiver numbers.
 
 
 ## Resume ownership and explicit internal phases

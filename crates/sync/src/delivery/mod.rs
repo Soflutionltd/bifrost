@@ -219,7 +219,10 @@ impl Drop for ChangesReceiver {
 ///
 /// The raw broadcast sender is deliberately not exposed (no `sender()` accessor,
 /// no `changes_tx` on the handle): a raw send bypasses the numbered-receiver
-/// delivery guarantee and checkpoint registration. Consumers subscribe through
+/// delivery guarantee and checkpoint registration. [`Self::new`] still takes
+/// the sender from its caller, though, so the guards hold only if the caller
+/// keeps no clone of it to send on; the engine's attach keeps only the
+/// channel's sentinel receiver. Consumers subscribe through
 /// [`ChangeDelivery::observe`]; engine code publishes through `PagePublisher`
 /// or [`Self::publish_unacked`].
 #[derive(Debug)]
@@ -1100,7 +1103,9 @@ impl ChangeDelivery {
     /// The first subscription binds the coverage ledger; all later ones must
     /// use the same Arc. A mismatch is refused with an immediately closed,
     /// unnumbered receiver, leaving the existing ledger and subscribers intact.
-    /// A ledger already bound to another delivery gate is refused the same way.
+    /// A ledger already bound to another delivery gate is refused the same way,
+    /// and so is a `control` that publishes to a ledger other than `coverage`;
+    /// neither refusal binds anything.
     /// Numbered receivers always participate in the bound ledger.
     pub fn subscribe(
         self: &Arc<Self>,
@@ -1118,7 +1123,18 @@ impl ChangeDelivery {
         }
         // One delivery gate cannot number receivers against different ledgers.
         // Binding under the send/depart lock preserves the existing lock order.
-        let refusal = if let Some(bound) = &state.coverage {
+        // The control is checked first, before either side of the gate/ledger
+        // binding is recorded: `bind_delivery` is permanent, so a mismatched
+        // call that bound first would poison the gate for its real ledger and
+        // the ledger for its real gate. A control over another ledger would
+        // make this receiver's lag abandon (and its departure wake) one ledger
+        // while its receipts and departure accounting run on another.
+        let control_mismatch = control
+            .as_ref()
+            .is_some_and(|control| !Arc::ptr_eq(&control.publication_ledger(), &coverage));
+        let refusal = if control_mismatch {
+            Some("refusing change subscription whose control publishes to another coverage ledger")
+        } else if let Some(bound) = &state.coverage {
             (!Arc::ptr_eq(bound, &coverage))
                 .then_some("refusing change subscription with a different coverage ledger")
         } else if !coverage.bind_delivery(self) {

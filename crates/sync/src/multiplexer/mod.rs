@@ -1022,7 +1022,8 @@ async fn handle_drive_outcome(
 /// the fence so a caller that reads the fence and then checks the epoch either
 /// sees the deletion in the epoch or holds a fence the deletion has since moved.
 /// Both deletion front ends (the multiplexer and the reopen listener) call this,
-/// so the sequence is written in exactly one place.
+/// so the sequence is written in exactly one place; a quarantine
+/// (`disable_scope`) retires a scope through it too.
 pub(crate) fn retire_deleted_scope(
     cursors: &CursorRegistry,
     control: &SyncControl,

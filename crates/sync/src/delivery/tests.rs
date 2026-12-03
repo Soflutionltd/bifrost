@@ -65,11 +65,9 @@ pub(crate) fn account_change_checkpoint(state: &[u8]) -> Checkpoint {
     })
 }
 
-/// A scope deletion (or a detach) must CUT SHORT a recovery delay, not wait
-/// it out. The retry sleep used to be un-selected, so a deleted scope or a
-/// detaching account sat through the provider's full hint - and detach then
-/// burned toward `detach_timeout` and aborted the task instead of draining
-/// it.
+/// `try_recv` reports a broadcast lag the same way `recv` does: as an event,
+/// a `ChangeStreamLagged` warning, after abandoning the control's pending
+/// checkpoints.
 #[tokio::test]
 async fn try_recv_takes_the_same_lag_recovery_path() {
     let (tx, sentinel) = broadcast::channel(1);
@@ -359,6 +357,41 @@ async fn numbered_subscribers_cannot_split_between_coverage_ledgers() {
     assert!(second.subscription.is_none());
     assert!(second.coverage.is_none());
     assert!(h.delivery.has_numbered_subscriber());
+}
+
+/// A numbered subscription whose control publishes to ledger A but names
+/// ledger B is refused on an open, unbound gate, and the refusal binds
+/// nothing: the same gate still accepts A's matched pair, and B is still free
+/// for a second gate. Accepting the pair let the receiver's lag abandon A
+/// while its receipts and departure ran on B.
+///
+/// Ablation: dropping the control check numbers the first receiver (and binds
+/// gate and B to each other, so the later matched subscriptions are refused);
+/// moving it after `bind_delivery` refuses the first but fails the follow-ups.
+#[tokio::test]
+async fn a_control_over_another_ledger_is_refused_before_binding() {
+    let a = Arc::new(crate::cursor::PendingCoverage::new());
+    let b = Arc::new(crate::cursor::PendingCoverage::new());
+    let control_a = lag_test_control_over(Arc::clone(&a));
+    let (tx, _sentinel) = broadcast::channel(4);
+    let gate = Arc::new(ChangeDelivery::new(tx));
+
+    let mut refused = gate.subscribe(Some(control_a.clone()), Arc::clone(&b));
+    assert!(refused.subscription.is_none());
+    assert!(refused.control.is_none());
+    assert!(refused.coverage.is_none());
+    assert!(matches!(
+        refused.recv().await,
+        Err(broadcast::error::RecvError::Closed)
+    ));
+    assert!(!gate.has_numbered_subscriber());
+
+    let matched = gate.subscribe(Some(control_a), Arc::clone(&a));
+    assert!(matched.subscription.is_some());
+
+    let (tx2, _sentinel2) = broadcast::channel(4);
+    let other_gate = Arc::new(ChangeDelivery::new(tx2));
+    assert!(other_gate.subscribe(None, b).subscription.is_some());
 }
 
 /// A publisher on ledger A handed a gate whose numbered receivers belong to

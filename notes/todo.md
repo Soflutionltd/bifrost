@@ -637,20 +637,21 @@ Narrow edge cases, audits with no known defect, and design work.
   shape, in `crates/types/src/events.rs`), which changes the consumer
   contract; a terminal `Batch` plus `Done(None)` was considered and rejected,
   since the unacked `Done(None)` can itself evict the batch from a small ring.
-- **`ChangeDelivery::subscribe` stores the control without checking it is the
-  coverage ledger's.** `crates/sync/src/delivery/mod.rs`. Subscribe checks and
-  binds the supplied `coverage` but keeps `control` independently, so a
-  receiver's lag (`on_lag`, `control.abandon_pending_checkpoints()`) can
-  abandon a different ledger from the one its receipt and departure
-  accounting use. Refuse a control whose `publication_ledger()` is not
-  `coverage`, the way the producers claim the pairing. Found working the
-  delivery ledger-pairing items; not reproduced by a test.
 - **`ChangeDelivery::new` takes a cloneable `broadcast::Sender`, so a caller
   keeping a clone bypasses every send guard.** `crates/sync/src/delivery/mod.rs`.
-  The type docs say the raw sender is deliberately not exposed, but the
-  constructor accepts one the caller still holds, and a raw send skips
-  registration, the ledger pairing and the retirement refusal. Constructing the
-  channel inside `new` (taking a capacity) would make the claim true.
+  A raw send on a kept clone skips registration, the ledger pairing and the
+  retirement refusal; the type doc and `reference/sync.md` now say the guards
+  rest on the caller keeping no clone. The fix is `new` taking a capacity and
+  building the channel itself, with the engine's sentinel receiver obtained
+  from the gate (`engine/attach.rs` keeps it on the slot so the channel never
+  closes while subscribers come and go). It touches `engine/attach.rs`, about
+  35 call sites across `crates/sync/src` and `crates/sync/tests` (many read
+  events straight from the receiver they built, and
+  `a_ledger_cannot_share_receiver_numbers_between_delivery_gates` builds two
+  gates over one sender on purpose), so it was left for a pass that owns the
+  engine. The same correct-by-construction pass could replace `subscribe`'s
+  separate `control` and `coverage` arguments (now checked to match) with a
+  door that derives the ledger from the control.
 
 ## Coverage gaps from the October 2026 hunt
 
