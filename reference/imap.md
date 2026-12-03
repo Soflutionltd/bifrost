@@ -1164,8 +1164,12 @@ session of its own and serves every lane of that folder from it.
   guarantee is conditional: a holder's minting lanes must end (the consumer
   drains them), the pool must admit a retained session, and a residency
   counts from the walk's terminal send, so a consumer lagging behind it
-  spends part of the turn. There is no wake: a grant waits for its waiter's
-  next attempt.
+  spends part of the turn. IMAP publishes a best-effort `Account::scope_wakes`
+  hint for a waiting folder when its grant can be claimed. The hint waits
+  for the old session to return when rotation reserved a grant during
+  teardown, so a client can advance the folder's next sync attempt without
+  spending that attempt on a slot that is still draining. The sync engine
+  currently claims grants through its ordinary polling and recovery paths.
 - Caches. A retained selection never reads or writes the MODSEQ cache
   (`FolderWalk::without_modseq_cache`): it is keyed by wire UIDVALIDITY, which
   such a folder can repeat over renumbered mail. Push keeps its own session

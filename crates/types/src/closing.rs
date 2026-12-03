@@ -136,6 +136,8 @@ impl Exempt for crate::cursor::CursorDescriptor {}
 impl Exempt for crate::events::InventoryPartitioning {}
 impl Exempt for crate::FlagTargetState {}
 impl Exempt for Vec<crate::PushLaneSpec> {}
+// Listening for advisory scope hints does not admit provider work.
+impl Exempt for Option<crate::AccountStream<crate::CursorScope>> {}
 // Identity classification reads only the id or cursor spelling, so a closed
 // account still answers it: a consumer applying a retirement after close must
 // classify the rows it holds.

@@ -57,8 +57,8 @@
 //! folders would invalidate each other's handles on every poll. The guarantee
 //! is conditional on the holder's minting lanes ending (the consumer drains
 //! them) and on the pool admitting a retained session (see `establish`); a
-//! grant becomes claimable when its waiter next establishes, normally its
-//! next poll, since a one-shot cursor restarts at every poll. A waiter that
+//! claimable grant raises a scope wake hint after the preceding session
+//! is back. The waiter claims it at its next establishment. A waiter that
 //! stops asking for `WAITER_TTL` leaves the queue; one whose claim's SELECT
 //! fails goes to its back; one found sticky leaves it. Idle release frees a
 //! slot whose entry has had no lease for `IDLE_RELEASE`, so a folder that
@@ -137,6 +137,8 @@ struct Waiter {
     last_asked: Instant,
     /// A slot is reserved for this waiter: no other folder may take it.
     granted: bool,
+    /// A minting lane already missed this turn and took the fallback.
+    awaiting_wake: bool,
 }
 
 /// An entry removed but whose session is not back yet.
@@ -196,6 +198,7 @@ struct State {
     barriers: Vec<(u64, MailboxName, Option<char>)>,
     /// Folders waiting for a slot, oldest first.
     waiters: Vec<Waiter>,
+    wakes: Option<tokio::sync::broadcast::Sender<bifrost_types::CursorScope>>,
     closed: bool,
 }
 
@@ -470,12 +473,30 @@ impl RetainedSelections {
             pool,
             folders,
             timeout,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                wakes: (slots > 0).then(|| tokio::sync::broadcast::channel(64).0),
+                ..State::default()
+            }),
             retiring: Mutex::default(),
             next_teardown: std::sync::atomic::AtomicU64::new(0),
             clock: Arc::default(),
             sweeper: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn scope_wakes(
+        &self,
+    ) -> Option<bifrost_types::AccountStream<bifrost_types::CursorScope>> {
+        let mut rx = self.lock().wakes.as_ref()?.subscribe();
+        Some(Box::pin(async_stream::stream! {
+            loop {
+                match rx.recv().await {
+                    Ok(scope) => yield scope,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => (),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }))
     }
 
     fn now(&self) -> Instant {
@@ -591,6 +612,7 @@ impl RetainedSelections {
             registry: registry.cloned(),
             last_asked: now,
             granted: false,
+            awaiting_wake: false,
         });
     }
 
@@ -607,6 +629,7 @@ impl RetainedSelections {
         if let Some(at) = state.waiters.iter().position(|w| &w.folder == folder) {
             let mut waiter = state.waiters.remove(at);
             waiter.granted = false;
+            waiter.awaiting_wake = false;
             state.waiters.push(waiter);
         }
     }
@@ -648,7 +671,19 @@ impl RetainedSelections {
         }
         self.want(&mut state, folder, registry);
         self.sweep_idle(&mut state);
-        self.admits(&state, folder)
+        let admitted = self.admits(&state, folder);
+        if !admitted {
+            Self::await_wake(&mut state, folder, registry);
+        }
+        admitted
+    }
+
+    fn await_wake(state: &mut State, folder: &MailboxName, registry: Option<&Arc<FolderEntry>>) {
+        if let Some(waiter) = state.waiters.iter_mut().find(|waiter| {
+            &waiter.folder == folder && same_incarnation(waiter.registry.as_ref(), registry)
+        }) {
+            waiter.awaiting_wake = true;
+        }
     }
 
     /// The live generation retained for this folder incarnation, if any.
@@ -800,6 +835,7 @@ impl RetainedSelections {
                     .iter()
                     .any(|(_, root, delimiter)| covers(root, *delimiter, &walk.name))
             {
+                Self::await_wake(&mut state, &key, walk.entry.as_ref());
                 return Ok(Established::Unavailable);
             }
             let epoch = state.barrier_epoch;
@@ -1105,7 +1141,7 @@ impl RetainedSelections {
                     retiring.unselecting();
                     idle.push(async move {
                         self.release_closed(held, gate).await;
-                        drop(retiring);
+                        retiring.finish();
                     });
                 }
                 Err(_) => self.retire((held, retiring)),
@@ -1128,6 +1164,7 @@ impl RetainedSelections {
     pub(crate) fn close(self: &Arc<Self>) {
         let mut state = self.lock();
         state.closed = true;
+        state.wakes = None;
         state.entries.clear();
     }
 
@@ -1156,7 +1193,30 @@ impl RetainedSelections {
                 self.retire(taken);
             }
         }
-        self.rotate(state, now);
+        if !state.closed {
+            self.rotate(state, now);
+            self.wake_claimable(state);
+        }
+    }
+
+    /// A grant can be assigned while the previous session is still draining.
+    /// Wake only the waiters that can claim now, and only after a lane has
+    /// missed its slot. An immediately successful first ask needs no wake.
+    fn wake_claimable(&self, state: &mut State) {
+        let Some(wakes) = &state.wakes else {
+            return;
+        };
+        let available = self.slots.saturating_sub(self.occupied(state));
+        for waiter in state
+            .waiters
+            .iter_mut()
+            .filter(|waiter| waiter.granted && !state.establishing.contains_key(&waiter.folder))
+            .take(available)
+        {
+            if std::mem::take(&mut waiter.awaiting_wake) {
+                let _ = wakes.send(super::folder_scope(&waiter.folder));
+            }
+        }
     }
 
     /// Serve the waiter queue: prune waiters that left, grant every slot
@@ -1234,7 +1294,7 @@ impl RetainedSelections {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 owner.release(held, &retiring).await;
-                drop(retiring);
+                retiring.finish();
             });
         }
     }
@@ -1290,6 +1350,16 @@ impl Retiring {
             },
         );
         Self(Arc::clone(owner), id)
+    }
+
+    /// Once the session is back, grants reserved against this teardown can
+    /// be claimed. Recheck the queue before sending in case a waiter left
+    /// while the teardown awaited the wire.
+    fn finish(self) {
+        let owner = Arc::clone(&self.0);
+        let mut state = owner.lock();
+        drop(self);
+        owner.sweep_idle(&mut state);
     }
 
     /// The release holds the gate: no lane is left on the session.

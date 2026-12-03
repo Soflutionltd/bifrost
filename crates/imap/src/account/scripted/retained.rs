@@ -801,3 +801,48 @@ async fn a_barrier_takes_the_folders_it_covers_out_of_the_queue() {
     );
     account.close().await.unwrap();
 }
+
+/// A reserved turn becomes useful only after the old lease and session drain.
+#[tokio::test]
+async fn a_granted_waiter_wakes_once_its_slot_can_be_claimed() {
+    use crate::account::retained::MIN_RESIDENCY;
+    use futures::FutureExt;
+
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "INBOX", "Sent"], &server).await;
+    let mut wakes = account.scope_wakes().expect("retention can wake scopes");
+    let _ = inventory(&account, "INBOX").await;
+    let folder = inbox();
+    let entry = account.folders.get(&folder);
+    let generation = account.retained.current(&folder, entry.as_ref()).unwrap();
+    let lease = account
+        .retained
+        .lease(&folder, entry.as_ref(), Some(generation))
+        .await
+        .expect("a read lease can outlast rotation");
+    let _ = inventory(&account, "Archive").await;
+    let _ = inventory(&account, "Sent").await;
+    assert!(wakes.next().now_or_never().is_none());
+
+    account.retained.advance(MIN_RESIDENCY * 2);
+    assert!(!retained(&account, "INBOX"));
+    assert!(
+        wakes.next().now_or_never().is_none(),
+        "the slot is still draining"
+    );
+    drop(lease);
+
+    let scope = tokio::time::timeout(Duration::from_secs(2), wakes.next())
+        .await
+        .expect("the teardown wakes the oldest granted waiter");
+    assert_eq!(scope, Some(crate::account::folder_scope(&name("Archive"))));
+    assert!(wakes.next().now_or_never().is_none());
+    let _ = inventory(&account, "Archive").await;
+    assert!(retained(&account, "Archive"));
+    assert!(
+        wakes.next().now_or_never().is_none(),
+        "claiming needs no second wake"
+    );
+    account.close().await.unwrap();
+    assert_eq!(wakes.next().await, None);
+}

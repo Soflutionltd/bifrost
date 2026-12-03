@@ -402,6 +402,18 @@ pub trait Account: Send + Sync {
         None
     }
 
+    /// Subscribe to advisory requests to bring a scope's next sync attempt
+    /// forward. Returns `None` if the provider has no such signal.
+    ///
+    /// Subscriptions receive future hints only. Hints may be dropped under
+    /// load or become stale before delivery. They convey neither a scope
+    /// lifecycle change nor a failure, and consumers must keep normal
+    /// polling in place. Subscribing does no provider I/O.
+    #[admission(exempt)]
+    fn scope_wakes(&self) -> Option<AccountStream<CursorScope>> {
+        None
+    }
+
     /// Which inventory partition shape this account can serve for
     /// `scope`. Implementations that do not override this keep the
     /// original full-pass behavior.

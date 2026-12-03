@@ -480,6 +480,7 @@ fn exempt_methods_are_named_and_stay_live_after_close() {
             "push_lanes",
             "push_restore_scope",
             "push_withdraw_scope",
+            "scope_wakes",
             "set_bandwidth_cap",
             "set_priority",
             "throttle_keys",

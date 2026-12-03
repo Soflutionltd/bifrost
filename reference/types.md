@@ -83,6 +83,13 @@ connections and workers. It does not delete durable server-side push
 subscriptions unless the provider documents that it does (Graph deletes its
 webhook rows); explicit teardown uses `push_unsubscribe`.
 
+Providers can expose future-only advisory scope wake hints through
+`Account::scope_wakes`. Subscribing is local and does no provider I/O.
+Hints ask a consumer to bring forward a scope's next sync attempt. They
+may be skipped under load or arrive after the scope has moved on, so
+consumers still poll normally and apply lifecycle checks to any work they
+schedule from a hint.
+
 ## Closed-account stream policy
 
 The wrapper is `bifrost_types::ClosingAccount`, with its `Account` impl

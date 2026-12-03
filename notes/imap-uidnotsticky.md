@@ -5,7 +5,8 @@ admission guard (below). The engine emits `MembershipGeneration` under a
 durable scope lineage ("Durable lineage ruling"); a not-sticky folder is
 served from a retained selection whose generation is stable across polls
 ("Link 2b/2c ruling"), and slots rotate fairly when such folders outnumber
-them ("Link 3 ruling"). Links 3b to 3d remain, with the smaller gaps listed
+them ("Link 3 ruling"). Link 3b-i is built; 3b-ii, 3c and 3d remain,
+with the smaller gaps listed
 under "Not built".
 Owner of the item: BUG-048 in
 `notes/bugs.md`.
@@ -157,9 +158,29 @@ collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
    needs no engine outcome, because a folder without a slot falls back
    rather than being refused.
    3a. **Fair rotation inside `RetainedSelections`. Built 2026-12-03.**
-   3b. **Provider-raised wake for a granted waiter.** Latency only: a grant
-       waits for its waiter's next poll today. An `Account`-to-engine signal
-       asking for the scope's next establishment now. Not built.
+   3b. **Provider-raised wake for a granted waiter.** Latency only. Split
+       at the account boundary because publishing slot readiness and
+       consuming it across engine attachment and scope lifecycles can be
+       built and verified independently.
+       - **3b-i, built.** `Account::scope_wakes` exposes an optional,
+         bounded, future-only stream of advisory scope hints. IMAP sends
+         one when a queued folder that missed a slot has a claimable
+         grant, after any prior selection's teardown returns its session.
+         The provider does no work for a subscriber and polling is still
+         the fallback. The hermetic transcript
+         `a_granted_waiter_wakes_once_its_slot_can_be_claimed` covers
+         silence during the old lease, oldest waiter delivery, and claim.
+         Removing the send failed the transcript at wake receipt, and
+         restoring it passed.
+       - **3b-ii, remaining.** Consume the signal on initial attachment
+         and after cutover. Bring the registered scope's next sync attempt
+         forward using its current drive and lifecycle fences (a one-shot
+         cursor already requests ordinary establishment on its next
+         poll). Fence retired account streams, drop stale or redundant
+         hints, and keep normal polling after missed signals. A hint
+         carries no recovery error or lifecycle creation. Verify that
+         a waiting folder establishes before its next scheduled poll
+         and that an old account's signal cannot act on its replacement.
    3c. **Park a waiting folder that already had a turn.** A churn
        optimization: instead of a one-shot re-walk (new lineage, consumer
        sweep and redelivery) every poll while it waits, keep its last
@@ -220,9 +241,12 @@ optimization: written back as 3c.
   default `poll_max`, so a quiet held folder backed off to 30 minutes could
   be released between its polls, contrary to the comment claiming "longer
   than any poll interval".
-- No wake: with a durable grant a missing wake is latency, bounded by the
-  waiter's poll interval (3b). Direct-call `RestartScope` is best effort, so
-  a click on a one-shot row is not a reliable wake either.
+- A missing wake costs latency, bounded by the waiter's poll interval.
+  Direct-call `RestartScope` is best effort, so a click on a one-shot row
+  is not a reliable wake either. Link 3b-i sends only claimable-grant
+  hints: sending at reservation would race a draining session and could
+  spend the wake on another fallback walk. A bounded advisory stream lets
+  slow or absent subscribers leave retention and teardown independent.
 
 **Built.** `retained.rs`: `Clock` (test skew), waiter queue with grants,
 `rotate` in `sweep_idle`, `admits`, minting pins, `walk_completed` (called by
@@ -504,7 +528,7 @@ retained while a slot is free).
 
 **Not built (later links or filed).**
 - Fair rotation across more not-sticky folders than slots: built as link
-  3a; its wake, parking and foreground pieces are 3b to 3d.
+  3a; engine wake consumption, parking and foreground are 3b-ii to 3d.
 - Part handles carry no generation; when a per-part reader is wired, minting
   them on a not-sticky folder needs a held spelling (comment at `parts.rs`).
 - UID-watermark polling (`observe`, `list_uids`) of a retained selection.

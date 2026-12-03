@@ -1002,6 +1002,10 @@ impl Account for ImapAccount {
 
     // A folder renumbered under a new UIDVALIDITY gives every message a new
     // id; the generation is the UIDVALIDITY the id or cursor was minted under.
+    fn scope_wakes(&self) -> Option<AccountStream<CursorScope>> {
+        self.retained.scope_wakes()
+    }
+
     fn identity_generation(
         &self,
         id: &ObjectId,
