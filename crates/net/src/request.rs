@@ -1572,7 +1572,12 @@ pub(crate) async fn send_streaming_inner(
                         final_response: evidence,
                     });
                 }
-                if policy.statuses.contains(&status) || status.is_server_error() {
+                let throttled_at_deadline =
+                    status == StatusCode::TOO_MANY_REQUESTS && deadline.check_body().is_err();
+                if throttled_at_deadline
+                    || policy.statuses.contains(&status)
+                    || status.is_server_error()
+                {
                     // Resolve HTTP-date hints only when choosing the actual
                     // wait. An elapsed date means no server-imposed wait;
                     // dropping it as an absent duration would select local
@@ -1581,7 +1586,8 @@ pub(crate) async fn send_streaming_inner(
                     if let Some(ra) = retry_after {
                         retry_after_history.push(ra);
                     }
-                    if attempt >= policy.max_attempts
+                    if throttled_at_deadline
+                        || attempt >= policy.max_attempts
                         || !status_error_is_replayable(status, replayable)
                     {
                         pending_response = None;
@@ -2001,7 +2007,12 @@ async fn read_capped_response_body_observed(
                     STATUS_BODY_CONNECTION_MARKER
                 };
                 append_status_marker(&mut buf, marker);
-                if let Some(error) = total_error {
+                // A 429 proves the server refused this attempt. Keep its
+                // diagnostic prefix and retry hint so users can retry a
+                // throttled save with a definite outcome for this attempt.
+                if let Some(error) = total_error
+                    && status != StatusCode::TOO_MANY_REQUESTS
+                {
                     observe(&crate::error::cap_status_body(Bytes::from(buf)));
                     return Err(error);
                 }
@@ -3471,6 +3482,45 @@ mod tests {
         };
 
         assert!(matches!(error.terminal(), Error::Timeout { .. }));
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn total_deadline_during_429_drain_preserves_refusal() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("30"));
+        let script = ScriptedDispatch::new([Canned::StreamThenStall {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            headers,
+            chunks: vec![Bytes::from_static(b"partial")],
+        }]);
+        let account = scripted_account(&script, NetConfig::default(), Vec::new(), two_attempts());
+        let started = tokio::time::Instant::now();
+
+        let error = account
+            .post("https://deadline.test/mutate")
+            .replay(ReplayPolicy::Never)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .err()
+            .expect("a stalled 429 is still a refusal");
+
+        assert!(error.proves_refusal(), "{error:?}");
+        let Error::RateLimited {
+            retry_after,
+            final_response,
+        } = error.terminal()
+        else {
+            panic!("expected a rate limit, got {error:?}");
+        };
+        assert_eq!(
+            *retry_after,
+            Some(bifrost_types::RetryHint::After(Duration::from_secs(30)))
+        );
+        assert!(final_response.body.starts_with(b"partial"));
+        assert!(final_response.body.ends_with(STATUS_BODY_TIMEOUT_MARKER));
         assert_eq!(started.elapsed(), Duration::from_secs(5));
         assert_eq!(script.requests().len(), 1);
     }

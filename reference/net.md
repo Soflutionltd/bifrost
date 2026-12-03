@@ -311,8 +311,12 @@ request's gate, observer, cost and concurrency attribution on one API surface.
 any truncation or read-failure marker, rather than an unlimited body. The same
 read supplies the eventual error evidence; the body is not drained twice.
 A total deadline expiring during the diagnostic drain still invokes the
-observer with the buffered prefix and timeout marker, then retains the original acknowledged timeout as the terminal error alongside
-its attempt evidence. Successes and 3xx responses are never observed,
+observer with the buffered prefix and timeout marker. A 429 remains a terminal
+rate-limit error with its captured prefix and `Retry-After` hint, and the
+expired request dispatches no retry. Enterprise users can treat the throttled
+attempt as refused, subject to any earlier possible commit. Other diagnostic
+drains retain the acknowledged timeout as the terminal error alongside attempt
+evidence. Successes and 3xx responses are never observed,
 preserving redirect and pass-through streaming behavior. Headers are available
 before those bodies finish; the observer does not pre-drain their prefix.
 Protocol observers can record a provider hold before net attempts a retry. A response that cannot be classified from the
@@ -367,8 +371,8 @@ Expiry before dispatch of the replacement attempt is `Timeout { Unsent }` and
 replay-safe for any method; a response-header bound expiring while awaiting
 headers is `Timeout { InFlight }` - bytes may have gone out, so a
 non-replayable request reconciles instead of replaying even under an idempotent
-operation. Expiry *after* headers
-arrived is `Timeout { Acknowledged }`, which converts to
+operation. Body expiry after headers arrived normally yields
+`Timeout { Acknowledged }`, which converts to
 `Protocol(PartialResponse)` - the same class an inactivity `read_timeout`
 mid-body produces. Replayable requests use the operation default; a
 non-replayable possible commit narrows to `Reconcile(PartialCompletionSignal)`. The distinction is
