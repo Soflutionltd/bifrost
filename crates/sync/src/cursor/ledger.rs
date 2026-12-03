@@ -592,13 +592,9 @@ impl AccruingLedger<'_> {
     pub(crate) fn replay_ack_debt(&mut self, report: &DebtLedger, now: i64) {
         self.0.replay_ack_report(report, now, false);
     }
-
-    pub(crate) fn record_barrier(&mut self, incident: BarrierIncident) {
-        self.0.record_barrier(incident);
-    }
 }
 
-/// Proof and policy are private candidates until their store operation succeeds.
+/// Incidents, proof and policy are private candidates until their store operation succeeds.
 #[must_use]
 pub(crate) struct StagedLedger(DebtLedger);
 

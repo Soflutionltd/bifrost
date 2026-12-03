@@ -567,7 +567,11 @@ mod tests {
             .await
             .expect("campaign accounting");
         assert_eq!(
-            outcome.targets,
+            outcome
+                .targets
+                .iter()
+                .map(|row| (row.id.clone(), row.outcome.clone()))
+                .collect::<Vec<_>>(),
             vec![
                 (
                     ObjectId("one".into()),

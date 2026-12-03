@@ -29,6 +29,8 @@ event for resubmission after pause or saturation. Invalidations are retained as
 bounded intent and may widen into a full reconcile; controls are handled
 synchronously and may overtake pending invalidations. `AccountControl` reports
 capability changes, pause reasons, and resume signals to the consumer.
+`PauseReason::TenantThrottle` is reserved and has no producer. The engine
+honors tenant throttles through throttle holds.
 
 ## Architecture
 
@@ -611,7 +613,8 @@ errors.
 
 What the engine adds is an announcement, not a record.
 `announce_page_loss` emits a `SyncEvent::Warning`
-(`OperatorAttentionNeeded`, with a `next_action` pointing at the lanes) on
+(`WarningKind::Engine(EngineNotice::IncompletePage { skipped_scopes, failed_ids })`,
+with a `next_action` pointing at the lanes) on
 the account's normal change stream when a forwarded page comes back with
 either lane non-empty. The message carries COUNTS only - `failed_ids`
 holds native provider identifiers, which are not user-safe text. A page
@@ -795,10 +798,9 @@ the seal, which moves the unit to the stranded tally in the same update. A
 cleanup task dropped before it settles moves what it still owes to the
 stranded tally. Pending and stranded live in one watched value, so a reader
 never counts a handle twice or not at all.
-With no runtime to spawn on the handles are registered as undeleted orphans
-without the lock (Drop cannot await, the dropping reattach usually still holds
-it, and with no runtime nothing can be running a concurrent reattach) and the
-close cannot run.
+The reattach guard captures its runtime when it is built. That runtime owns
+cleanup and any fallback writer send even when a plain thread drops the
+future. It must remain alive to run the cleanup.
 
 Each attachment owns its subscription registry and its shutdown token. Late
 writes cannot reach a fresh attachment under the same account id. Registry
@@ -2646,8 +2648,10 @@ backoff. A lane going `Down` while no lane of its generation is `Down` or
 `Parked` broadcasts the "push transport disconnected" warning
 (`EngineNotice::PushDisconnected`; a parking lane broadcasts only its
 `PushDegraded`, while a backing-off lane whose failure was terminal may send
-both, since each states a distinct fact); recovery broadcasts nothing (the owed
-reconcile is the signal).
+both, since each states a distinct fact). A registration lane ending
+`Incomplete` updates health and backs off without broadcasting
+`PushDisconnected`, since other registrations may still be delivering.
+Recovery broadcasts nothing (the owed reconcile is the signal).
 
 Lane directives are `Recovery { scope, error, stamp: Stamp::Incarnation(generation) }` and
 validated under the reopen lock before effects, like every stamped recovery
@@ -2983,11 +2987,12 @@ delivery after those resources are released. The existing `CohortPhase` enum
 and shared admission primitive remain in use.
 
 Every bulk entry point returns `MutationReport`. Its `targets` field holds one
-`(ObjectId, TargetOutcome)` row per distinct selected target, in
-first-occurrence selection order, and the counts (`applied()`, `downgraded()`,
-`skipped()`, `failed_terminal()`, `blocked_by_engine()`, `pending()`) are
-methods derived from those rows, so a count can never disagree with the ids
-behind it. A user who moved forty messages and saw three fail expects to be
+`MutationTargetReport` row per distinct selected target in first-occurrence
+selection order. Each row carries its id, outcome, and the classified
+`AccountError` for a terminal failure or engine block. Targets stopped before
+submission carry the engine error that stopped further writes. The report
+counts (`applied()`, `downgraded()`, `skipped()`, `failed_terminal()`,
+`blocked_by_engine()`, `pending()`) are derived from those rows. A user who moved forty messages and saw three fail expects to be
 told which three, and a client offering "retry the failed ones" needs their
 ids; that settled the per-target shape.
 
@@ -3727,6 +3732,8 @@ the writer's inner result, and BOTH front ends refuse to announce a barrier they
 could not persist: the backfill partition fails (the scope stays `Pending` and
 the walk is retried), and the fusion walk returns the error instead of
 `NoCursor`, so establishment retries under its ordinary error contract.
+The writer commits the staged incident only after the ledger write succeeds,
+so a refusal also leaves scope blocking and later ledger writes unaffected.
 Accepting the failure would announce a barrier that a restart forgets, leaving
 an operator with no durable object to block or waive. A writer that is GONE
 (detach, shutdown) is a different case and is not a failure - there is nothing to
@@ -4699,9 +4706,14 @@ because the in-memory store keys on it.
 
 ## Read-back guard
 
-The read-back report preserves requested ids and partial progress through a
-stream termination. The engine checks envelope and hydrated identity, then
-requires FlagsOnly for flags and Metadata for moves. The account's pure
+The campaign's internal read-back report preserves requested ids and partial
+progress through a stream termination. The public flag, move, and destroy
+read-back guards return a stream termination as an error. A successful guard
+returns one `MutationTargetReport` per distinct requested id in first-occurrence
+order. Satisfied, unsatisfied and unresolved observations yield `Skipped`,
+`ObservedUnsatisfied` and `Unconfirmed` rows respectively, with the existing
+counts summarized from the rows. The engine checks envelope and hydrated
+identity, then requires FlagsOnly for flags and Metadata for moves. The account's pure
 `flag_target` judges flag state in its own write vocabulary. Move observations
 check destination membership with `MembershipScope::same_container`, including
 the explicit Folder/Mailbox bridge and excluding Owner tags. Destroy treats
@@ -4895,9 +4907,9 @@ exercise the bounded reopen schedule under the shared jitter envelope.
 
 `EngineDirective::OperatorOverrideRequired { reason }` auto-pauses
 the account with `PauseReason::OperatorOverrideRequired` and emits
-a `Warning::OperatorAttentionNeeded` carrying the protocol-supplied
-reason. The reason rides on the warning's free-form fields; the
-`PauseReason` enum is bounded.
+`WarningKind::Engine(EngineNotice::OperatorOverrideRequired(reason))`.
+The notice carries the typed reason and the warning carries support-only
+detail.
 
 `crate::throttle::ThrottleBucket` is engine-wide (one per
 `SyncEngine`, shared by every slot): deadlines keyed by
@@ -5736,9 +5748,9 @@ still record their own shareable targets.
 
 
 Ledger mutations in the account writer have two persistence disciplines.
-`DebtLedger::accrue` exposes only debt ingestion and barrier recording: these
-remain in memory after a failed store write so later requests cannot forget
-unresolved work. `DebtLedger::stage` creates a `StagedLedger` for proof,
+`DebtLedger::accrue` exposes debt ingestion. Accrued debt remains in memory
+after a failed store write so later requests cannot forget unresolved work.
+`DebtLedger::stage` creates a `StagedLedger` for new barrier incidents, proof,
 operator policy and repair outcomes; the writer commits it only after the
 corresponding store operation succeeds. A failed acknowledgement therefore
 retains its debt but cannot discharge debt through a later unrelated write.

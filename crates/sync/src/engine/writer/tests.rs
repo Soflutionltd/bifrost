@@ -273,6 +273,63 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
     store
 }
 
+#[tokio::test]
+async fn a_refused_barrier_write_leaves_no_incident_in_the_writer() {
+    use std::sync::atomic::Ordering;
+
+    let store = seeded_store().await;
+    let scope = email_scope();
+    let coverage = Arc::new(PendingCoverage::new());
+    let stamp = crate::cursor::coverage::WalkStamp {
+        scope: scope.clone(),
+        fence: coverage.scope_fence(&scope),
+    };
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), coverage);
+    let writer = WriterHandle::new(tx);
+    let bifrost_types::InventoryObligation::Object { error, .. } = unrepresentable("blocked")
+    else {
+        unreachable!();
+    };
+    let incident = crate::cursor::BarrierIncident {
+        key: bifrost_types::ObligationKey(b"blocked".to_vec()),
+        domain: bifrost_types::CoverageDomain::full(scope.clone()),
+        generation: crate::cursor::WalkGeneration::for_test(2),
+        failure_label: "blocked-region".into(),
+        evidence: error.into(),
+        policy: crate::cursor::BarrierPolicy::Undecided,
+        resume_from: None,
+    };
+
+    store.fail_writes.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        writer.record_barrier(incident.clone(), stamp.clone()).await,
+        Ok(Err(Error::CheckpointStore(_)))
+    ));
+    assert_eq!(writer.get_ledger().await.unwrap().barriers().count(), 0);
+
+    store.fail_writes.store(false, Ordering::SeqCst);
+    let debt = bifrost_types::InventoryCoverageReport::degraded(
+        bifrost_types::CoverageDomain::full(scope),
+        vec![unrepresentable("another")],
+    );
+    writer
+        .record_debt(debt, crate::cursor::WalkGeneration::for_test(2))
+        .await
+        .unwrap()
+        .unwrap();
+    let durable = store.get_ledger(&AccountId("acct".into())).await.unwrap();
+    assert_eq!(durable.barriers().count(), 0);
+
+    writer
+        .record_barrier(incident, stamp)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(writer.get_ledger().await.unwrap().barriers().count(), 1);
+    drop(writer);
+    task.await.unwrap();
+}
+
 async fn provisional_ack_abort_case(case: &str) {
     let store = seeded_store().await;
     let account = AccountId("acct".into());

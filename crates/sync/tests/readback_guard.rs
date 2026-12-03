@@ -1089,15 +1089,28 @@ async fn readback_guard_marks_applied_as_skipped() {
         campaign: None,
     };
     let ids = vec![
+        ObjectId("c".into()),
         ObjectId("a".into()),
         ObjectId("b".into()),
-        ObjectId("c".into()),
+        ObjectId("a".into()),
     ];
     let outcome = run_readback_guard(&acc, ids, &FlagOp::Add(set(&["\\Seen"])))
         .await
         .expect("guard ok");
     assert_eq!(outcome.skipped, 2);
     assert_eq!(outcome.still_failed, 1);
+    assert_eq!(
+        outcome
+            .targets
+            .iter()
+            .map(|row| (row.id.0.as_str(), &row.outcome))
+            .collect::<Vec<_>>(),
+        vec![
+            ("c", &TargetOutcome::ObservedUnsatisfied),
+            ("a", &TargetOutcome::Skipped),
+            ("b", &TargetOutcome::Skipped),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1368,13 +1381,25 @@ async fn per_item_engine_block_accounts_for_unseen_campaign_ids() {
     // siblings were handed to the provider and may have landed, so the report
     // must not offer them as safely unsent.
     assert_eq!(
-        counters.targets,
+        counters
+            .targets
+            .iter()
+            .map(|row| (row.id.clone(), row.outcome.clone()))
+            .collect::<Vec<_>>(),
         vec![
             (ObjectId("one".into()), TargetOutcome::BlockedByEngine),
             (ObjectId("two".into()), TargetOutcome::Unconfirmed),
             (ObjectId("three".into()), TargetOutcome::Unconfirmed),
         ]
     );
+    assert!(matches!(
+        counters.targets[0]
+            .error
+            .as_ref()
+            .map(AccountError::recovery),
+        Some(bifrost_types::RecoveryClass::Engine(_))
+    ));
+    assert!(counters.targets[1..].iter().all(|row| row.error.is_none()));
     engine.detach(&account_id).await.expect("detach");
 }
 
@@ -3658,7 +3683,11 @@ async fn an_engine_block_keeps_a_ready_reassertion_observed_unsatisfied() {
     // observation that it is unsatisfied. `b` was resubmitted into the round
     // the engine termination cut off unanswered, so it may have landed.
     assert_eq!(
-        counters.targets,
+        counters
+            .targets
+            .iter()
+            .map(|row| (row.id.clone(), row.outcome.clone()))
+            .collect::<Vec<_>>(),
         vec![
             (ObjectId("a".into()), TargetOutcome::ObservedUnsatisfied),
             (ObjectId("a2".into()), TargetOutcome::Unconfirmed),

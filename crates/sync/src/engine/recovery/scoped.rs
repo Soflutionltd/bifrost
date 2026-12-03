@@ -137,7 +137,7 @@ async fn establish_if_absent_inner(
 /// After three consecutive re-establishment failures the scope is
 /// abandoned, a `SyncEvent::Terminated(last_error)` is broadcast for
 /// that scope, and the operator is alerted via
-/// `Warning::OperatorAttentionNeeded`. The other scopes keep running.
+/// `EngineNotice::EstablishRetryBudgetExhausted`. The other scopes keep running.
 /// (sync-D6, sync-D7)
 ///
 /// Returns whether the repair started. `false` means the account was paused or

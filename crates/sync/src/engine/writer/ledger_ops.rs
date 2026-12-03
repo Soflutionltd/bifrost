@@ -46,12 +46,17 @@ impl Writer {
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
 
-        ledger.accrue().record_barrier(incident);
+        // A refused write must leave the walk free to retry the incident.
+        let mut recorded = ledger.stage();
+        recorded.record_barrier(incident);
         // No checkpoint advanced, so there is nothing to write
         // alongside it. The ledger still has to reach disk, or the
         // barrier is forgotten on restart and no operator can act on
         // it. Persisted against the scope's existing durable position.
-        let result = persist_ledger_only(&account_id, &store, ledger).await;
+        let result = persist_ledger_only(&account_id, &store, &recorded).await;
+        if result.is_ok() {
+            recorded.commit(ledger);
+        }
         let _ = done.send(result);
     }
     pub(super) async fn cross_waived_barriers(

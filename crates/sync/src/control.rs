@@ -558,7 +558,7 @@ impl SyncControl {
     /// checkpoint it no longer tracks as pending. The cost is that a
     /// `pause` between the lag and that ack reports the previous
     /// durable checkpoint instead of the newer one - which is exactly
-    /// what the accompanying `OperatorAttentionNeeded` warning tells
+    /// what the accompanying `WarningKind::ChangeStreamLagged` warning tells
     /// the consumer to reconcile from. The durable snapshot is
     /// deliberately not advanced here; nothing became durable.
     ///

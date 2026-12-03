@@ -631,6 +631,18 @@ async fn destroy_readback_requires_message_not_found() {
     assert_eq!(outcome.skipped, 1);
     assert_eq!(outcome.still_failed, 0);
     assert_eq!(outcome.uncertain, (cases.len() - 1) as u64);
+    assert_eq!(outcome.targets.len(), cases.len());
+    for (row, (id, kind)) in outcome.targets.iter().zip(cases) {
+        assert_eq!(row.id.0, id);
+        assert_eq!(
+            row.outcome,
+            if kind == bifrost_types::ResourceKind::Message {
+                crate::mutation::TargetOutcome::Skipped
+            } else {
+                crate::mutation::TargetOutcome::Unconfirmed
+            }
+        );
+    }
 }
 
 #[tokio::test]
@@ -641,10 +653,18 @@ async fn move_readback_bridges_native_mailbox_membership_but_never_owner_tags() 
         (
             folder.clone(),
             MembershipScope::Mailbox(bifrost_types::MailboxId("a".into())),
-            ObjectReadback::Satisfied,
+            crate::mutation::TargetOutcome::Skipped,
         ),
-        (folder, owner.clone(), ObjectReadback::Unsatisfied),
-        (owner.clone(), owner, ObjectReadback::Unsatisfied),
+        (
+            folder,
+            owner.clone(),
+            crate::mutation::TargetOutcome::ObservedUnsatisfied,
+        ),
+        (
+            owner.clone(),
+            owner,
+            crate::mutation::TargetOutcome::ObservedUnsatisfied,
+        ),
     ] {
         let item = ItemOutcome::Succeeded(bifrost_types::BatchSuccess::new(
             bifrost_types::ObjectId("message".into()),
@@ -667,13 +687,20 @@ async fn move_readback_bridges_native_mailbox_membership_but_never_owner_tags() 
                 blobs: Vec::new(),
             },
         ));
-        let report = run_object_readback(
+        let report = run_move_readback_guard(
             &scripted(vec![item]),
-            vec![ObjectId("message".into())],
-            ReadbackTarget::Move(&destination),
-            None,
+            vec![ObjectId("omitted".into()), ObjectId("message".into())],
+            &destination,
         )
-        .await;
-        assert_eq!(report.objects[&ObjectId("message".into())], expected);
+        .await
+        .expect("move read-back");
+        assert_eq!(report.targets.len(), 2);
+        assert_eq!(report.targets[0].id.0, "omitted");
+        assert_eq!(
+            report.targets[0].outcome,
+            crate::mutation::TargetOutcome::Unconfirmed
+        );
+        assert_eq!(report.targets[1].id.0, "message");
+        assert_eq!(report.targets[1].outcome, expected);
     }
 }

@@ -11,14 +11,15 @@ use bifrost_types::{
 };
 use futures::stream::{self, StreamExt};
 
+use super::{MutationTargetReport, TargetOutcome};
 use crate::error::Error;
 
 /// Outcome of a read-back guard pass.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ReadbackOutcome {
-    /// Items whose post-mutation flag state matched the requested
-    /// target. These were applied (possibly by the pre-retry attempt)
-    /// and are downgraded to `Skipped`.
+    /// One row per distinct requested id, in first-occurrence order.
+    pub targets: Vec<MutationTargetReport>,
+    /// Targets observed in the requested state and reported as `Skipped`.
     pub skipped: u64,
     /// Valid observations whose current state does not satisfy the target.
     /// This does not prove that an earlier write never landed.
@@ -37,7 +38,7 @@ pub async fn run_readback_guard(
     ids: Vec<ObjectId>,
     op: &FlagOp,
 ) -> Result<ReadbackOutcome, Error> {
-    run_readback_guard_observed(account, ids, op, None).await
+    guard_outcome(account, ids, ReadbackTarget::Flags(op)).await
 }
 
 /// Where a read-back pass reports every per-item hydration failure it
@@ -61,28 +62,41 @@ fn observe(sink: ReadbackErrorSink<'_>, item: &ItemOutcome<HydratedObject>) {
     }
 }
 
-pub(crate) async fn run_readback_guard_observed(
+/// A stream termination remains the guard's error. Otherwise each requested
+/// id gets a row, including ids omitted by the provider.
+async fn guard_outcome(
     account: &dyn Account,
     ids: Vec<ObjectId>,
-    op: &FlagOp,
-    sink: ReadbackErrorSink<'_>,
+    target: ReadbackTarget<'_>,
 ) -> Result<ReadbackOutcome, Error> {
-    guard_outcome(run_object_readback(account, ids, ReadbackTarget::Flags(op), sink).await)
-}
-
-/// The published guards' accounting over one report: a stream termination is
-/// the guard's `Err`; otherwise every requested id lands in exactly one count.
-fn guard_outcome(report: ReadbackReport) -> Result<ReadbackOutcome, Error> {
+    let mut report = run_object_readback(account, ids.clone(), target, None).await;
     if let Some(error) = report.termination {
         return Err(error);
     }
     let mut outcome = ReadbackOutcome::default();
-    for result in report.objects.values() {
-        match result {
-            ObjectReadback::Satisfied => outcome.skipped += 1,
-            ObjectReadback::Unsatisfied => outcome.still_failed += 1,
-            ObjectReadback::Unresolved => outcome.uncertain += 1,
-        }
+    for id in ids {
+        let Some(result) = report.objects.remove(&id) else {
+            continue;
+        };
+        let target_outcome = match result {
+            ObjectReadback::Satisfied => {
+                outcome.skipped += 1;
+                TargetOutcome::Skipped
+            }
+            ObjectReadback::Unsatisfied => {
+                outcome.still_failed += 1;
+                TargetOutcome::ObservedUnsatisfied
+            }
+            ObjectReadback::Unresolved => {
+                outcome.uncertain += 1;
+                TargetOutcome::Unconfirmed
+            }
+        };
+        outcome.targets.push(MutationTargetReport {
+            id,
+            outcome: target_outcome,
+            error: None,
+        });
     }
     Ok(outcome)
 }
@@ -106,16 +120,7 @@ pub async fn run_move_readback_guard(
     ids: Vec<ObjectId>,
     destination: &MembershipScope,
 ) -> Result<ReadbackOutcome, Error> {
-    run_move_readback_guard_observed(account, ids, destination, None).await
-}
-
-pub(crate) async fn run_move_readback_guard_observed(
-    account: &dyn Account,
-    ids: Vec<ObjectId>,
-    destination: &MembershipScope,
-    sink: ReadbackErrorSink<'_>,
-) -> Result<ReadbackOutcome, Error> {
-    guard_outcome(run_object_readback(account, ids, ReadbackTarget::Move(destination), sink).await)
+    guard_outcome(account, ids, ReadbackTarget::Move(destination)).await
 }
 
 /// Read-back guard for a bulk-destroy campaign.
@@ -141,15 +146,7 @@ pub async fn run_destroy_readback_guard(
     account: &dyn Account,
     ids: Vec<ObjectId>,
 ) -> Result<ReadbackOutcome, Error> {
-    run_destroy_readback_guard_observed(account, ids, None).await
-}
-
-pub(crate) async fn run_destroy_readback_guard_observed(
-    account: &dyn Account,
-    ids: Vec<ObjectId>,
-    sink: ReadbackErrorSink<'_>,
-) -> Result<ReadbackOutcome, Error> {
-    guard_outcome(run_object_readback(account, ids, ReadbackTarget::Destroy, sink).await)
+    guard_outcome(account, ids, ReadbackTarget::Destroy).await
 }
 
 /// Per-object observations retain identity and partial progress even when the

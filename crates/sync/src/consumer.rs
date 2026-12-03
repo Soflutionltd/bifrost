@@ -183,12 +183,12 @@ pub enum PauseReason {
     /// The protocol or engine surfaced `EngineDirective::
     /// OperatorOverrideRequired`. Consumer must resolve the underlying
     /// issue (typically reachable through the account stream's prior
-    /// `Warning::OperatorAttentionNeeded`) before resuming.
+    /// `EngineNotice::OperatorOverrideRequired`) before resuming.
     OperatorOverrideRequired,
     /// Consumer-initiated pause via `Control::pause` or equivalent.
     ConsumerRequested,
-    /// Engine paused this account because a tenant-level throttle
-    /// covers it. Resumes automatically once the throttle clears.
+    /// Reserved for tenant-throttle pauses. The engine never emits this
+    /// reason. Tenant throttles are enforced through throttle holds.
     TenantThrottle,
     /// Engine exhausted its retry budget for a recurring failure;
     /// consumer intervention required before further attempts.

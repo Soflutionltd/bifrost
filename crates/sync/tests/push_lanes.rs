@@ -256,17 +256,34 @@ async fn reconfigure_returns_a_connection_lane_to_starting() {
     engine.shutdown().await.unwrap();
 }
 #[tokio::test(start_paused = true)]
-async fn a_registration_lane_with_a_retired_unit_reads_down() {
+async fn an_incomplete_registration_pass_backs_off_without_a_disconnect_warning() {
+    let finish = Arc::new(tokio::sync::Notify::new());
     let stub = stub(
         PushLaneKind::Registration,
         vec![vec![
             S::Emit(E::Established),
+            S::Park(Arc::clone(&finish)),
             S::Emit(E::UnitFailed(terminal())),
             S::Emit(E::Ended(End::Incomplete)),
         ]],
     );
     let (engine, id) = attach(&stub).await;
+    let mut events = engine.account_changes_stream(&id).unwrap();
+    finish.notify_one();
+    settle().await;
     assert!(engine.push_health(&id).unwrap().borrow().any_down());
+    let event = events.try_recv().expect("unit failure was announced");
+    assert!(matches!(
+        event.event.as_ref(),
+        bifrost_types::SyncEvent::Warning(warning)
+            if warning.kind == WarningKind::Engine(EngineNotice::PushDegraded {
+                lane: Some(PushLane(0)),
+            })
+    ));
+    assert!(
+        events.try_recv().is_err(),
+        "no transport disconnect warning"
+    );
     tokio::time::advance(Duration::from_secs(5)).await;
     settle().await;
     assert!(engine.push_health(&id).unwrap().borrow().any_down());

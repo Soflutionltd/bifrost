@@ -48,7 +48,7 @@ pub use readback::{
 pub struct MutationReport {
     /// One row per distinct selected target, in first-occurrence selection
     /// order. A target selected twice appears once.
-    pub targets: Vec<(bifrost_types::ObjectId, TargetOutcome)>,
+    pub targets: Vec<MutationTargetReport>,
     /// Engine-local identities allocated for the campaign, in allocation order.
     /// Retries and reassertions reuse a cohort identity; rerouting unsent work
     /// may allocate another. These keys never cross the Account boundary.
@@ -60,6 +60,15 @@ pub struct MutationReport {
     /// (such as an unattached account) still use the method's `Err` return.
     pub error: Option<std::sync::Arc<crate::error::Error>>,
     pub dedupe_by_client_id: u64,
+}
+
+/// One selected target's outcome and the error that stopped work on it.
+#[derive(Debug, Clone)]
+pub struct MutationTargetReport {
+    pub id: bifrost_types::ObjectId,
+    pub outcome: TargetOutcome,
+    /// The terminal item error or the engine error that blocked this target.
+    pub error: Option<bifrost_types::AccountError>,
 }
 
 /// Where one campaign target ended.
@@ -121,10 +130,7 @@ impl TargetOutcome {
 
 impl MutationReport {
     fn count(&self, pick: impl Fn(&TargetOutcome) -> bool) -> u64 {
-        self.targets
-            .iter()
-            .filter(|(_, outcome)| pick(outcome))
-            .count() as u64
+        self.targets.iter().filter(|row| pick(&row.outcome)).count() as u64
     }
     pub fn applied(&self) -> u64 {
         self.count(|outcome| {
@@ -156,12 +162,10 @@ impl MutationReport {
     pub fn effects(
         &self,
     ) -> impl Iterator<Item = (&bifrost_types::ObjectId, &bifrost_types::MutationEffect)> {
-        self.targets
-            .iter()
-            .filter_map(|(id, outcome)| match outcome {
-                TargetOutcome::Downgraded(effect) => Some((id, effect)),
-                _ => None,
-            })
+        self.targets.iter().filter_map(|row| match &row.outcome {
+            TargetOutcome::Downgraded(effect) => Some((&row.id, effect)),
+            _ => None,
+        })
     }
 }
 

@@ -340,8 +340,7 @@ impl WriterHandle {
         &self,
         attempt: crate::engine::ReattachAttempt,
         committed: bool,
-        runtime: Option<&tokio::runtime::Handle>,
-        account_id: &AccountId,
+        runtime: &tokio::runtime::Handle,
     ) {
         let request = if committed {
             WriterRequest::ReattachCommit { attempt }
@@ -352,16 +351,10 @@ impl WriterHandle {
         match self.tx.try_send(request) {
             Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
             Err(mpsc::error::TrySendError::Full(request)) => {
-                if let Some(runtime) = runtime {
-                    let writer = self.clone();
-                    runtime.spawn(async move {
-                        let _ = writer.tx.send(request).await;
-                    });
-                } else {
-                    tracing::error!(target: "bifrost.sync.reopen", account = ?account_id,
-                        "writer queue full and no runtime on a dropped reattach; \
-                         provisional cursor rows keep their state until a later abort or commit");
-                }
+                let writer = self.clone();
+                runtime.spawn(async move {
+                    let _ = writer.tx.send(request).await;
+                });
             }
         }
     }

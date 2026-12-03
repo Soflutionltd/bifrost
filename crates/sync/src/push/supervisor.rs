@@ -148,6 +148,7 @@ impl PushSupervisor {
         index: usize,
         backoff: &mut ReconnectBackoff,
         error: &Option<AccountError>,
+        announce_disconnect: bool,
     ) -> Duration {
         let delay = backoff.record_failure(jitter_seed());
         let mut edge = false;
@@ -158,7 +159,7 @@ impl PushSupervisor {
                 last_error: error.clone(),
             };
         });
-        if edge {
+        if edge && announce_disconnect {
             broadcast(
                 &self.target(),
                 SyncEvent::Warning(
@@ -540,7 +541,7 @@ impl PushSupervisor {
                         }
                         continue;
                     }
-                    let delay = self.down(index, &mut backoff, &last_error).max(hint);
+                    let delay = self.down(index, &mut backoff, &last_error, true).max(hint);
                     if action == LaneAction::Restart {
                         if !self
                             .wait(Duration::ZERO, &mut pending, &stop, &mut boundary)
@@ -557,11 +558,16 @@ impl PushSupervisor {
                     }
                     delay
                 }
-                _ => {
+                end => {
                     if connection {
                         owe = true;
                     }
-                    self.down(index, &mut backoff, &last_error).max(max_hint)
+                    // An incomplete maintenance pass can leave sibling
+                    // registrations live. Report its backoff in health.
+                    let announce_disconnect = !(spec.kind == PushLaneKind::Registration
+                        && matches!(end, PushSessionEvent::Ended(PushSessionEnd::Incomplete)));
+                    self.down(index, &mut backoff, &last_error, announce_disconnect)
+                        .max(max_hint)
                 }
             };
             if !self.wait(delay, &mut pending, &stop, &mut boundary).await {

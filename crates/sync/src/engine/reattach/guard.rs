@@ -81,8 +81,8 @@ pub(super) async fn unwind_replacement_subscriptions(
 /// still provisional. A full channel falls back to a spawned send. Then a task is
 /// spawned to delete the remaining `live` handles on the replacement (the only
 /// account that can be trusted to know them), record every refusal as an orphan,
-/// and close what is owed. With no runtime to spawn on, the handles are
-/// registered as orphans directly, undeleted, and the close cannot run.
+/// and close what is owed. The runtime captured at construction owns this
+/// cleanup even if a plain thread drops the reattach future.
 ///
 /// Orphans are retried against whatever account is current when they are
 /// retried, not against the replacement that created them. That is an accepted
@@ -107,6 +107,7 @@ pub(in crate::engine) struct ReattachGuard {
     reopen_lock: Arc<AsyncMutex<()>>,
     /// The account's writer queue, for the synchronous compensation on drop.
     writer: WriterHandle,
+    runtime: tokio::runtime::Handle,
     /// This attempt's unique id. It rides every provisional insert and the
     /// abort or commit that settles them, so the writer touches only rows this
     /// attempt owns, even when a delayed send from a dropped attempt arrives
@@ -151,6 +152,7 @@ impl ReattachGuard {
             throttles: Arc::clone(&ctx.throttles),
             reopen_lock: Arc::clone(&ctx.reopen_lock),
             writer: ctx.writer.clone(),
+            runtime: tokio::runtime::Handle::current(),
             live: Vec::new(),
             rollback_owed: false,
             commit_owed: false,
@@ -260,22 +262,13 @@ fn spawn_owed_close(
 
 impl Drop for ReattachGuard {
     fn drop(&mut self) {
-        let runtime = tokio::runtime::Handle::try_current().ok();
         if self.rollback_owed {
-            self.writer.settle_reattach_on_drop(
-                self.attempt,
-                false,
-                runtime.as_ref(),
-                &self.account_id,
-            );
+            self.writer
+                .settle_reattach_on_drop(self.attempt, false, &self.runtime);
         }
         if self.commit_owed {
-            self.writer.settle_reattach_on_drop(
-                self.attempt,
-                true,
-                runtime.as_ref(),
-                &self.account_id,
-            );
+            self.writer
+                .settle_reattach_on_drop(self.attempt, true, &self.runtime);
         }
         let live = std::mem::take(&mut self.live);
         let close = self.close_owed.take();
@@ -287,47 +280,21 @@ impl Drop for ReattachGuard {
         let account_id = self.account_id.clone();
         let throttles = Arc::clone(&self.throttles);
         let reopen_lock = Arc::clone(&self.reopen_lock);
-        match runtime {
-            Some(runtime) => {
-                let debt = PendingDebt {
-                    subscriptions: Arc::clone(&subscriptions),
-                    owed: live.len(),
-                };
-                runtime.spawn(retire_stranded(Stranded {
-                    account,
-                    subscriptions,
-                    account_id,
-                    throttles,
-                    reopen_lock,
-                    live,
-                    debt,
-                    close,
-                    delete_wait: self.delete_wait,
-                }));
-            }
-            None => {
-                // No lock here, deliberately. Drop cannot await, and a blocking
-                // acquire would stall a non-async thread on a lock the dropping
-                // reattach itself usually still holds (its reopen guard lives in
-                // a frame that is being torn down around this one). It is also
-                // unnecessary: with no runtime nothing can be running a
-                // concurrent reattach, `unsubscribe_push`, or `subscribe_push`
-                // against this registry, so there is no snapshot to be
-                // overwritten.
-                tracing::warn!(
-                    target: "bifrost.sync.reopen",
-                    account = ?account_id,
-                    stranded = live.len(),
-                    close_owed = close.is_some(),
-                    "reattach dropped with no runtime to clean up on; registering replacement \
-                     handles as orphans, and an account owed a close cannot be closed"
-                );
-                let owed = live.len();
-                subscriptions
-                    .teardown(&account_id, &throttles)
-                    .retain_orphans(live, owed);
-            }
-        }
+        let debt = PendingDebt {
+            subscriptions: Arc::clone(&subscriptions),
+            owed: live.len(),
+        };
+        self.runtime.spawn(retire_stranded(Stranded {
+            account,
+            subscriptions,
+            account_id,
+            throttles,
+            reopen_lock,
+            live,
+            debt,
+            close,
+            delete_wait: self.delete_wait,
+        }));
     }
 }
 
@@ -529,7 +496,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     #[tokio::test(start_paused = true)]
-    async fn dropped_reattach_teardown_records_shared_holds_before_orphaning_and_close() {
+    async fn off_runtime_reattach_drop_closes_and_restores_orphans_under_the_lock() {
         let engine = SyncEngine::builder().build().expect("engine");
         let id = AccountId("dropped-cleanup".into());
         engine
@@ -553,6 +520,7 @@ mod tests {
         replacement.unsubscribe_error_hook = Some(Arc::new(move |_| Some(error.clone())));
         let replacement = Arc::new(replacement);
         let writer = slot.writer();
+        let reopen = slot.reopen_lock.lock().await;
         let mut guard = ReattachGuard::new(
             &slot.recovery(&writer),
             Arc::<StubAccount>::clone(&replacement),
@@ -562,7 +530,12 @@ mod tests {
             scopes: vec![],
             state: crate::push::subscription::SubscriptionState::Live,
         });
-        drop(guard);
+        std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            drop(guard);
+        })
+        .join()
+        .expect("drop on plain thread");
         for _ in 0..1000 {
             if replacement.close_returned.load(Ordering::SeqCst) > 0 {
                 break;
@@ -574,6 +547,14 @@ mod tests {
             crate::throttle::account_throttle_wait(&slot.throttles, &id),
             Some(Duration::from_secs(37))
         );
+        assert!(slot.subscriptions.orphans().is_empty());
+        drop(reopen);
+        for _ in 0..1000 {
+            if !slot.subscriptions.orphans().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         assert_eq!(slot.subscriptions.orphans().len(), 1);
         engine.detach(&id).await.expect("detach");
     }

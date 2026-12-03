@@ -36,7 +36,10 @@ pub(crate) struct Campaign {
     forwarded_directives: HashSet<bifrost_types::EngineDirectiveIdentity>,
     first_error: Option<Error>,
     caller_conflict: Option<Error>,
-    blocked_by_engine: bool,
+    /// The first directive that stopped writes, including for other cohorts.
+    engine_block: Option<AccountError>,
+    /// Errors for terminal refusals and target-specific engine blocks.
+    target_errors: HashMap<bifrost_types::ObjectId, AccountError>,
     cursor: usize,
     max_retries: u32,
 }
@@ -134,7 +137,8 @@ impl Campaign {
             forwarded_directives: HashSet::new(),
             first_error: None,
             caller_conflict: None,
-            blocked_by_engine: false,
+            engine_block: None,
+            target_errors: HashMap::new(),
             cursor: 0,
             max_retries: config.mutation_max_retries,
         }
@@ -144,7 +148,7 @@ impl Campaign {
         self.first_error.is_some()
     }
     pub(crate) fn blocked(&self) -> bool {
-        self.blocked_by_engine
+        self.engine_block.is_some()
     }
     pub(crate) fn fail(&mut self, error: Error) {
         self.first_error.get_or_insert(error);
@@ -234,7 +238,7 @@ impl Campaign {
         let mut directives = Vec::new();
         if let Some(report) = report {
             for error in report.engine_failures {
-                self.blocked_by_engine = true;
+                self.engine_block.get_or_insert_with(|| error.clone());
                 if let bifrost_types::RecoveryClass::Engine(directive) = error.recovery()
                     && should_forward_engine_recovery(&mut self.forwarded_directives, directive)
                 {
@@ -264,7 +268,7 @@ impl Campaign {
         remaining.retain(|id| {
             if matches!(self.outcomes.get(id), Some(MutationBucket::ReadyReassert))
                 && (self.first_error.is_some()
-                    || self.blocked_by_engine
+                    || self.engine_block.is_some()
                     || !reassertion_declared(&self.op, reassertion))
             {
                 // The observation stands whatever stopped the reassertion: a
@@ -353,7 +357,7 @@ impl Campaign {
                     self.outcomes.insert(id.clone(), MutationBucket::Mismatched);
                 }
             }
-            if self.blocked_by_engine && self.first_error.is_none() {
+            if self.engine_block.is_some() && self.first_error.is_none() {
                 for id in &cohort.targets {
                     if matches!(self.outcomes.get(id), Some(MutationBucket::PendingRetry)) {
                         self.outcomes
@@ -455,7 +459,7 @@ impl Campaign {
                 ) && !self.expected_versions.contains_key(id)
                     && reassertion_declared(&self.op, reassertion)
                     && self.first_error.is_none()
-                    && !self.blocked_by_engine
+                    && self.engine_block.is_none()
                     && retry_available(self.cohorts[index].attempt, self.max_retries)
                     && (self.retry_owners.contains(id) || self.retry_slots > 0);
                 use crate::mutation::readback::ObjectReadback;
@@ -540,6 +544,7 @@ impl Campaign {
             {
                 // A read-back can observe the requested state without proving
                 // that this caller's precondition ever held. Keep the refusal.
+                self.target_errors.insert(id.clone(), failure.error.clone());
                 self.outcomes.insert(id, MutationBucket::FailedTerminal);
                 self.caller_conflict
                     .get_or_insert(Error::Account(failure.error.clone()));
@@ -578,14 +583,20 @@ impl Campaign {
             account_id,
             &mut submission.item_retry_advice,
         ) {
+            self.engine_block.get_or_insert_with(|| error.clone());
             if should_forward_engine_recovery(&mut self.forwarded_directives, &directive) {
                 submission
                     .directives
                     .push((directive.target_scope(), error));
             }
-            self.blocked_by_engine = true;
         }
         if let Some(error) = error {
+            if matches!(
+                self.outcomes.get(&item_id),
+                Some(MutationBucket::FailedTerminal | MutationBucket::BlockedByEngine)
+            ) {
+                self.target_errors.insert(item_id.clone(), error.clone());
+            }
             // Classification records every failed leg once, including
             // uncertain outcomes; timing here gates only read-back.
             let delay = if matches!(
@@ -771,17 +782,18 @@ impl Campaign {
                 }
             }
             RecoveryPlan::Engine(directive) => {
+                self.engine_block.get_or_insert_with(|| original.clone());
                 if should_forward_engine_recovery(&mut self.forwarded_directives, &directive) {
                     submission
                         .directives
-                        .push((directive.target_scope(), original));
+                        .push((directive.target_scope(), original.clone()));
                 }
-                self.blocked_by_engine = true;
                 for id in &submission.targets {
                     if matches!(
                         self.outcomes.get(id),
                         Some(MutationBucket::InFlight | MutationBucket::PendingRetry)
                     ) {
+                        self.target_errors.insert(id.clone(), original.clone());
                         self.outcomes
                             .insert(id.clone(), MutationBucket::BlockedByEngine);
                     }
@@ -846,7 +858,7 @@ impl Campaign {
                     id.clone(),
                     if shutting_down {
                         MutationBucket::Unresolved
-                    } else if self.blocked_by_engine {
+                    } else if self.engine_block.is_some() {
                         MutationBucket::BlockedByEngine
                     } else {
                         MutationBucket::PendingReadback(ReadbackOrigin::Reassertable)
@@ -868,7 +880,7 @@ impl Campaign {
                 next.push(id);
             }
         }
-        if self.first_error.is_some() || self.blocked_by_engine || next.is_empty() {
+        if self.first_error.is_some() || self.engine_block.is_some() || next.is_empty() {
             self.cohorts[index].phase = CohortPhase::Readback;
         } else {
             self.cohorts[index].remaining = next;
@@ -933,7 +945,15 @@ impl Campaign {
                         self.effects.remove(&id),
                     )
                 };
-                (id, outcome)
+                let error = match outcome {
+                    super::TargetOutcome::FailedTerminal => self.target_errors.remove(&id),
+                    super::TargetOutcome::BlockedByEngine => self
+                        .target_errors
+                        .remove(&id)
+                        .or_else(|| self.engine_block.clone()),
+                    _ => None,
+                };
+                super::MutationTargetReport { id, outcome, error }
             })
             .collect();
         super::MutationReport {
@@ -1799,7 +1819,11 @@ mod campaign_tests {
         use crate::mutation::TargetOutcome;
         assert_eq!(report.applied(), 2);
         assert_eq!(
-            report.targets,
+            report
+                .targets
+                .iter()
+                .map(|row| (row.id.clone(), row.outcome.clone()))
+                .collect::<Vec<_>>(),
             vec![
                 (targets[0].clone(), TargetOutcome::Moved { replacement }),
                 (
@@ -1977,7 +2001,11 @@ mod campaign_tests {
             .expect("campaign");
         assert!(counters.error.is_none(), "{:?}", counters.error);
         assert_eq!(
-            counters.targets,
+            counters
+                .targets
+                .iter()
+                .map(|row| (row.id.clone(), row.outcome.clone()))
+                .collect::<Vec<_>>(),
             vec![(
                 ObjectId("twice".into()),
                 crate::mutation::TargetOutcome::Applied
@@ -2071,6 +2099,58 @@ mod campaign_tests {
             ReadbackOrigin::Reassertable
         );
     }
+    #[test]
+    fn campaign_report_preserves_distinct_terminal_and_engine_errors() {
+        use crate::mutation::TargetOutcome;
+        use bifrost_types::{AccountOperation, BatchFailure, PrimaryCause, Protocol, ProtocolKind};
+
+        let account_id = AccountId("row-errors".into());
+        let vendor = super::super::IdempotencyVendor::with_run_id(
+            bifrost_types::RunId("row-errors".into()),
+            Box::new(|_| String::new()),
+        );
+        let mut targets = vec![ObjectId("terminal".into()), ObjectId("blocked".into())];
+        let mut campaign = Campaign::new(
+            targets.clone().into(),
+            BulkPipelineOp::Destroy,
+            &crate::test_common::StubAccount::new(Vec::new()),
+            &account_id,
+            &vendor,
+            ProtocolKind::Imap,
+            &crate::types::EngineConfig::default(),
+        );
+        let mut submission = campaign
+            .begin_submission(0, &mut targets, &Default::default())
+            .expect("submission");
+        let throttles = crate::throttle::ThrottleBucket::new();
+        let terminal = AccountError::unsupported(AccountOperation::BulkDestroy, Protocol::Imap);
+        let blocked = origin_error(PrimaryCause::State(
+            bifrost_types::StateCause::CursorInvalid {
+                scope: CursorScope::Account,
+            },
+        ));
+        for (id, error) in targets.into_iter().zip([terminal.clone(), blocked.clone()]) {
+            assert!(campaign.record_item(
+                ItemOutcome::Failed(BatchFailure::new(id, error)),
+                &mut submission,
+                &throttles,
+                &account_id,
+            ));
+        }
+        campaign.finish_submission(0, submission, false);
+        let report = campaign.finalize();
+        assert_eq!(report.targets[0].outcome, TargetOutcome::FailedTerminal);
+        assert_eq!(report.targets[1].outcome, TargetOutcome::BlockedByEngine);
+        assert_eq!(
+            report.targets[0].error.as_ref().unwrap().kind(),
+            terminal.kind()
+        );
+        assert_eq!(
+            report.targets[1].error.as_ref().unwrap().kind(),
+            blocked.kind()
+        );
+    }
+
     #[test]
     fn failed_engine_and_terminal_items_never_enter_read_back() {
         use bifrost_types::*;
@@ -2250,12 +2330,20 @@ mod campaign_tests {
             .await
             .expect("campaign accounting");
         assert_eq!(
-            counters.targets,
+            counters
+                .targets
+                .iter()
+                .map(|row| (row.id.clone(), row.outcome.clone()))
+                .collect::<Vec<_>>(),
             vec![(
                 ObjectId("one".into()),
                 crate::mutation::TargetOutcome::FailedTerminal
             )]
         );
+        assert!(matches!(
+            counters.targets[0].error.as_ref().map(AccountError::kind),
+            Some(bifrost_types::AccountErrorKind::ConcurrencyConflict)
+        ));
         assert!(
             matches!(counters.error.as_deref(), Some(Error::Account(error))
             if matches!(error.kind(), bifrost_types::AccountErrorKind::ConcurrencyConflict))
