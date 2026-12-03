@@ -703,6 +703,7 @@ mod tests {
                         recovery: RegionRecovery::barrier(),
                     }],
                 ),
+                identity: None,
             },
         )])));
         let mut account = crate::test_common::StubAccount::new(vec![scope.clone()]);

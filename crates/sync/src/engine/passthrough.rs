@@ -153,6 +153,35 @@ impl SyncEngine {
         slot.delivery.publish_warning(EventScope::Account, warning);
     }
 
+    /// Classify the membership and identity generation `id` was minted under.
+    ///
+    /// Forwards to [`Account::identity_generation`] on the current
+    /// incarnation. Pure and synchronous: the classification comes from the
+    /// id's own spelling, so a consumer can apply a
+    /// [`bifrost_types::MembershipGeneration`] to rows it already holds, and
+    /// check an edge write against the predicate it installed, without a
+    /// provider round trip.
+    pub fn identity_generation(
+        &self,
+        account_id: &AccountId,
+        id: &bifrost_types::ObjectId,
+    ) -> Result<
+        Option<(
+            bifrost_types::MembershipScope,
+            bifrost_types::IdentityGeneration,
+        )>,
+        Error,
+    > {
+        let slot = self
+            .accounts
+            .get(account_id)
+            .map(|entry| Arc::clone(entry.value()))
+            .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
+        let incarnation = slot.current.load_full();
+        let account: &dyn Account = incarnation.as_ref().as_ref();
+        Ok(account.identity_generation(id))
+    }
+
     /// Hydrate a stream of known ids at a chosen projection.
     ///
     /// Forwards to [`Account::get_stream`]. The input ids are streamed

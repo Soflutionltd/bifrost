@@ -40,7 +40,8 @@ use crate::cursor::{
 use crate::directory::{DirectoryCard, DirectoryGroup, DirectoryGroupId, DirectoryGroupMember};
 use crate::error::{AccountError, AccountOperation, ItemOutcome, MutationSuccess};
 use crate::events::{
-    Change, InventoryEvent, InventoryPartition, InventoryPartitioning, Priority, SyncEvent,
+    Change, IdentityGeneration, InventoryEvent, InventoryPartition, InventoryPartitioning,
+    Priority, SyncEvent,
 };
 use crate::filter::{
     FilterValidation, ServerFilter, ServerFilterCreate, ServerFilterId, ServerFilterPatch,
@@ -370,6 +371,29 @@ pub trait Account: Send + Sync {
     #[admission(exempt)]
     fn is_inventory_cursor(&self, cursor: &ChangeCursor) -> bool {
         self.inventory_resume_stream(cursor.clone()).is_some()
+    }
+
+    /// The membership and identity generation `id` was minted under, for a
+    /// provider whose ids change identity when a membership is renumbered
+    /// (IMAP: the folder and its UIDVALIDITY).
+    ///
+    /// Pure classification of the id's own spelling, free of I/O: it says
+    /// which generation the id belongs to, never which generation the
+    /// membership uses now. `None` means the id carries no generation this
+    /// provider recognizes. Consumers use it to apply a
+    /// [`crate::MembershipGeneration`] to rows they already hold, so it must
+    /// accept every spelling the provider has ever minted.
+    #[admission(exempt)]
+    fn identity_generation(&self, _id: &ObjectId) -> Option<(MembershipScope, IdentityGeneration)> {
+        None
+    }
+
+    /// The identity generation a change cursor was established under, as
+    /// [`Self::identity_generation`] classifies ids. Pure; `None` when the
+    /// cursor carries none.
+    #[admission(exempt)]
+    fn cursor_identity(&self, _cursor: &ChangeCursor) -> Option<IdentityGeneration> {
+        None
     }
 
     /// Which inventory partition shape this account can serve for

@@ -371,6 +371,39 @@ pub(crate) fn encode_object_id(
     ))
 }
 
+/// The identity generation of a folder selection: its UIDVALIDITY, as four
+/// big-endian bytes. One encoding serves ids, cursors and inventory stamps, so
+/// all three compare equal for the same selection.
+pub(crate) fn identity_generation(
+    uidvalidity: crate::types::UidValidity,
+) -> bifrost_types::IdentityGeneration {
+    bifrost_types::IdentityGeneration(uidvalidity.get().to_be_bytes().to_vec())
+}
+
+/// The folder membership and generation an object id was minted under, from
+/// any spelling `decode_object_id` accepts (legacy `imap1` and non-canonical
+/// `imap2` numerals included), so rows a consumer stored long ago classify
+/// without migration.
+pub(crate) fn object_identity(
+    id: &ObjectId,
+) -> Option<(
+    bifrost_types::MembershipScope,
+    bifrost_types::IdentityGeneration,
+)> {
+    let decoded = decode_object_id(id, AccountOperation::Hydrate).ok()?;
+    Some((
+        super::membership_scope(&decoded.folder),
+        identity_generation(decoded.uidvalidity),
+    ))
+}
+
+/// The generation an IMAP folder cursor was established under.
+pub(crate) fn cursor_identity(cursor: &ChangeCursor) -> Option<bifrost_types::IdentityGeneration> {
+    decode_cursor(cursor)
+        .ok()
+        .map(|folder| identity_generation(folder.uidvalidity()))
+}
+
 pub(crate) fn decode_object_id(
     id: &ObjectId,
     op: AccountOperation,
@@ -801,6 +834,51 @@ mod tests {
             let change = encode_cursor(CursorScope::Account, &cursor);
             assert_eq!(decode_cursor(&change).expect("decode"), cursor);
         }
+    }
+
+    /// Every spelling the decoder accepts classifies to its folder and
+    /// UIDVALIDITY, so consumer rows stored under legacy or non-canonical ids
+    /// need no migration; a cursor of the same UIDVALIDITY classifies to the
+    /// same generation, and a different UIDVALIDITY to a different one.
+    #[test]
+    fn ids_and_cursors_classify_to_their_folder_generation() {
+        let inbox = bifrost_types::MembershipScope::Folder(bifrost_types::FolderId("INBOX".into()));
+        let seven = identity_generation(crate::types::UidValidity::new(7).expect("nonzero"));
+        for spelling in [
+            "imap1:5:INBOX:7:9",
+            "imap2:05:INBOX:007:009",
+            "imap2:5:INBOX:7:9",
+        ] {
+            assert_eq!(
+                object_identity(&ObjectId(spelling.into())),
+                Some((inbox.clone(), seven.clone())),
+                "{spelling}"
+            );
+        }
+        let eight = object_identity(&ObjectId("imap2:5:INBOX:8:9".into()))
+            .expect("classifies")
+            .1;
+        assert_ne!(eight, seven);
+        for foreign in ["imap1:INBOX:1:2", "jmap:abc", "imap2:5:INBOX:0:9"] {
+            assert_eq!(
+                object_identity(&ObjectId(foreign.into())),
+                None,
+                "{foreign}"
+            );
+        }
+
+        let cursor = encode_cursor(
+            CursorScope::Folder(bifrost_types::FolderId("INBOX".into())),
+            &FolderCursor::Basic {
+                uidvalidity: crate::types::UidValidity::new(7).expect("nonzero epoch"),
+                uidnext: None,
+                known_uids: UidSet::from_numbers([9]),
+            },
+        );
+        assert_eq!(cursor_identity(&cursor), Some(seven));
+        let mut foreign = cursor;
+        foreign.server_state.protocol = ProtocolKind::Jmap;
+        assert_eq!(cursor_identity(&foreign), None);
     }
 
     #[test]

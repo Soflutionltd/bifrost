@@ -215,6 +215,7 @@ async fn a_page_whose_checkpoint_disagrees_with_its_coverage_fails_the_partition
         bytes_in: 0,
         checkpoint: PageCheckpoint::Advance(Checkpoint::Change(cursor_for(&scope, b"page"))),
         coverage: barrier(&scope),
+        identity: None,
     });
     assert_contract_violation(run(vec![page]).await, "a mislabelled page");
 }
@@ -229,6 +230,7 @@ async fn a_completion_whose_checkpoint_disagrees_with_its_coverage_fails_the_par
         checkpoint: PageCheckpoint::Withheld(None),
         coverage: InventoryCoverageReport::complete(CoverageDomain::full(scope)),
         end: PartitionEnd::Exhausted,
+        identity: None,
     });
     assert_contract_violation(run(vec![done]).await, "a mislabelled completion");
 }

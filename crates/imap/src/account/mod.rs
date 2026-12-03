@@ -639,6 +639,19 @@ impl Account for ImapAccount {
         inventory::inventory_partitioning(self, scope)
     }
 
+    // A folder renumbered under a new UIDVALIDITY gives every message a new
+    // id; the generation is the UIDVALIDITY the id or cursor was minted under.
+    fn identity_generation(
+        &self,
+        id: &ObjectId,
+    ) -> Option<(MembershipScope, bifrost_types::IdentityGeneration)> {
+        envelope::object_identity(id)
+    }
+
+    fn cursor_identity(&self, cursor: &ChangeCursor) -> Option<bifrost_types::IdentityGeneration> {
+        envelope::cursor_identity(cursor)
+    }
+
     fn inventory_partition_stream(
         &self,
         scope: CursorScope,

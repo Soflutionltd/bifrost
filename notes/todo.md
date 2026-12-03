@@ -59,6 +59,18 @@ happen, plus one surface gap that matters if the consumer relies on it.
   `CheckpointStore` contract change. Also unhermetic to test: the detach-side
   join has no bite test, because its window only opens for a poll that blocks
   synchronously on another thread.
+- **A prior attachment's change receipt replayed after a newer persist can
+  rewind the durable cursor (unverified, reported by a review).**
+  `crates/sync/src/cursor/coverage.rs` (receipt replay fallback) and
+  `crates/sync/src/engine/writer/acknowledge.rs`. Claimed shape: two cursor
+  positions p1 and p2 of one scope, a receipt for p1 retained from a prior
+  attachment, p2 persisted by a fresh attachment, then p1 replayed before any
+  fence the fresh attachment raises; the replay lookup deliberately does not
+  apply the fresh attachment's persisted watermark to a foreign receipt, so
+  the writer's fallback can persist p1 over p2. Independent of identity
+  generations. Verify with a hermetic writer test before fixing; if real, the
+  durable write needs a monotonic lineage check (or the receipt an
+  attachment-epoch bound the store compares).
 - **Graph push expiry figure is unverified.** `reference/sync.md` (push
   section: up to seven days for Graph basic notifications) and
   `notes/bugs.md` BUG-190 ("seven-day expiry we request"). The engine comment

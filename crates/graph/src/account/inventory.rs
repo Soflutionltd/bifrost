@@ -346,6 +346,7 @@ pub(crate) fn inventory_batch(
         bytes_in,
         checkpoint: bifrost_types::PageCheckpoint::new(cursor.map(Checkpoint::Change), &coverage),
         coverage,
+        identity: None,
     })
 }
 

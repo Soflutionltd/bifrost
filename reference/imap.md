@@ -1141,6 +1141,18 @@ does not suppress stale inventory after a live removal (see `reference/sync.md`,
 `LiveSupersedes`). Higher UID windows mean later-assigned mail, with server-defined
 response order within each window, rather than strict message-date ordering.
 
+Every inventory page and completion, full walk or UID window, carries
+`identity` set to the UIDVALIDITY of the walk's one selection, recorded before
+the first event is sent so an empty walk names it too.
+`Account::identity_generation` classifies any object id spelling the decoder
+accepts (legacy `imap1`, non-canonical `imap2` numerals) into
+`MembershipScope::Folder` and its UIDVALIDITY, and `cursor_identity` reads the
+UIDVALIDITY out of a folder cursor; ids, cursors and stamps share one
+four-byte big-endian encoding (`envelope::identity_generation`), so the same
+selection compares equal across all three. These are evidence for the
+consumer retirement contract in `reference/sync.md` ("Identity generations");
+the engine does not yet turn them into a retirement.
+
 ### CONDSTORE / QRESYNC strategy
 
 `FolderCursor` has three variants and `changes_stream()` dispatches diff strategy by variant:

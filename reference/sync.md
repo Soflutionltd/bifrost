@@ -1110,6 +1110,59 @@ projection, the walk emits a scoped `Internal(AccountContract)` termination
 before forwarding the batch or its checkpoint. Neither global destruction nor
 dropping the removal is a safe guess.
 
+### Identity generations
+
+A membership whose server renumbers it (an IMAP folder whose UIDVALIDITY
+changes) gives every message a new id. Inventory of the new generation emits no
+removal for ids it never enumerates, and the engine keeps no object index, so
+retiring the old ids is a consumer-applied predicate rather than a list of
+removals.
+
+- `Account::identity_generation(id)` classifies an id into the membership and
+  `IdentityGeneration` it was minted under; `SyncEngine::identity_generation`
+  forwards it. `Account::cursor_identity(cursor)` does the same for a change
+  cursor. Both are pure, stay answerable after close, and accept every
+  spelling the provider ever minted, so stored rows classify without
+  migration. They say what an id or cursor belongs to, never what a membership
+  uses now. Providers without generations answer `None`; IMAP answers the
+  folder and its UIDVALIDITY.
+- `InventoryBatch::identity` and `InventoryCompletion::identity` name the
+  selection a page or an empty walk came from. They are evidence, not
+  authority: they never retire anything on their own.
+- `Change::MembershipGeneration { membership, generation }` is the
+  authoritative retirement. Applying it, in the transaction of the batch that
+  carries it and in commit order, deletes every edge of `membership` whose id
+  classifies to a different generation (an object left with no edge is gone,
+  sibling memberships stay) and stores `generation` as the membership's
+  predicate. Every later write of an edge of that membership, from a stream
+  batch or a hydration result, is refused at commit when the id classifies to
+  another generation: that is what stops a hydration result for an old id,
+  already outside the engine, from reinserting a retired message. Edges are
+  admitted while no predicate is stored. In a participating membership an id
+  that does not classify is refused. A refused hydration result is the
+  "no longer available while the folder refreshes" outcome, never a different
+  message.
+
+**The engine emits no `MembershipGeneration` today.** The sweep is
+destructive: an announcement published out of selection order would roll the
+consumer's predicate back and delete rows no later announcement restores. Two
+establishments of one cursorless scope can run concurrently (a deferred-attach
+walk and a reattach walk both establish under the same scope fence), and a
+walk-attempt number is allocated before the provider selects, so neither the
+fence nor attempt order proves which selection is newer. Emission needs, in one
+change: an exclusive per-scope establishment owner taken before the provider
+walk opens and held through the cursor install, in one lock order with
+scheduler admission; a published-identity register checked in the same
+critical section that admits a send against the scope fence, and never cleared
+by a fence raise, failed establishment or reattach cutover; live and backfill
+publications that only repeat the established identity and are refused
+otherwise, with no progress registered; and backfill completion rows bound to
+the identity they were proved under. Until then a renumbered folder's old
+messages stay in the consumer's store, and hydrating one fails with the
+stale-generation error. `an_identity_stamp_publishes_no_membership_generation`
+pins that stamped inventory, an empty stamped completion included, forwards
+nothing more than its entries.
+
 ### Batch boundary validation
 
 Before anything else, `drive_changes_stream` and `InventoryFusion::run_stream`

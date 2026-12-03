@@ -278,12 +278,16 @@ pub struct InventoryBatch {
     pub bytes_in: u64,
     pub checkpoint: PageCheckpoint,
     pub coverage: InventoryCoverageReport,
+    /// The identity generation of the selection that supplied this page, for a
+    /// provider whose ids carry one. Evidence only: it names where the page
+    /// came from and authorizes no retirement (see [`MembershipGeneration`]).
+    pub identity: Option<IdentityGeneration>,
 }
 
 impl InventoryBatch {
     /// Build a page, deriving the [`PageCheckpoint`] variant from `coverage`.
-    /// Initializes `removed` empty; providers with tombstones fill it before
-    /// emitting the page.
+    /// Initializes `removed` empty and `identity` unset; providers with
+    /// tombstones or identity generations fill them before emitting the page.
     pub fn try_new(
         items: Vec<InventoryEntry>,
         page_boundary: PageBoundary,
@@ -300,6 +304,7 @@ impl InventoryBatch {
             bytes_in,
             checkpoint: PageCheckpoint::new(checkpoint, &coverage),
             coverage,
+            identity: None,
         };
         batch.validate_boundary()?;
         Ok(batch)
@@ -434,6 +439,10 @@ pub struct InventoryCompletion {
     pub coverage: InventoryCoverageReport,
     /// Whether the enumeration continues past this partition.
     pub end: PartitionEnd,
+    /// The identity generation of the selection the walk ran on, as on
+    /// [`InventoryBatch::identity`]. Carried here too so an empty walk still
+    /// names its selection.
+    pub identity: Option<IdentityGeneration>,
 }
 
 impl InventoryCompletion {
@@ -448,6 +457,7 @@ impl InventoryCompletion {
             checkpoint: PageCheckpoint::new(checkpoint, &coverage),
             coverage,
             end,
+            identity: None,
         }
     }
 
@@ -554,6 +564,7 @@ mod inventory_completion_tests {
             bytes_in: 0,
             checkpoint: PageCheckpoint::Advance(checkpoint()),
             coverage: with_barrier(),
+            identity: None,
         };
         assert_eq!(
             advance_over_barrier.validate_boundary(),
@@ -563,6 +574,7 @@ mod inventory_completion_tests {
             checkpoint: PageCheckpoint::Withheld(None),
             coverage: clean.clone(),
             end: PartitionEnd::Exhausted,
+            identity: None,
         };
         assert_eq!(
             withheld_without_barrier.validate(),
@@ -672,6 +684,7 @@ pub fn lift_complete_walk(
                     .checkpoint
                     .map_or(PageCheckpoint::None, PageCheckpoint::Advance),
                 coverage: report(),
+                identity: None,
             })
         }
         SyncEvent::Progress(progress) => InventoryEvent::Progress(progress),
@@ -768,6 +781,34 @@ pub enum ScopeChangeKind {
     Removed,
 }
 
+/// The identity generation an object id or a cursor was minted under.
+///
+/// Opaque bytes, compared for equality only: a generation is an identity, not
+/// a version, so two generations have no order. IMAP uses the folder's
+/// UIDVALIDITY; a provider whose ids never change identity under a stable
+/// membership has none. Produced by [`crate::Account::identity_generation`],
+/// [`crate::Account::cursor_identity`] and the `identity` stamp on inventory
+/// pages and completions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IdentityGeneration(pub Vec<u8>);
+
+/// An authoritative statement that `membership` now holds only ids of
+/// `generation`.
+///
+/// Applying it retires every edge of `membership` whose id classifies (through
+/// [`crate::Account::identity_generation`]) to a different generation, and
+/// installs `generation` as the membership's predicate that every later edge
+/// write is checked against. The sweep is destructive, so only the engine's
+/// establishment authority may emit it; an inventory page's `identity` stamp
+/// is evidence of which selection supplied the page and confers no such
+/// authority. `reference/sync.md` ("Identity generations") states the
+/// consumer contract and what the engine emits today.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipGeneration {
+    pub membership: MembershipScope,
+    pub generation: IdentityGeneration,
+}
+
 /// Sum type yielded by `changes_stream`. Consumers that care only
 /// about object state filter to `ObjectChange`.
 #[derive(Debug, Clone)]
@@ -775,6 +816,8 @@ pub enum ScopeChangeKind {
 pub enum Change {
     ObjectChange(ObjectChange),
     ScopeChange(ScopeChange),
+    /// Identity retirement for one membership. See [`MembershipGeneration`].
+    MembershipGeneration(MembershipGeneration),
 }
 
 /// Inventory entry yielded by `inventory_stream`.

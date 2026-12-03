@@ -470,8 +470,10 @@ fn exempt_methods_are_named_and_stay_live_after_close() {
         exempt,
         [
             "capabilities",
+            "cursor_identity",
             "describe_cursor",
             "flag_target",
+            "identity_generation",
             "inventory_partitioning",
             "is_inventory_cursor",
             "protocol",

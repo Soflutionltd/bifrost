@@ -630,6 +630,7 @@ mod tests {
                     bifrost_types::CoverageDomain::full(CursorScope::Account),
                 )
             },
+            identity: None,
         })
     }
     #[tokio::test]
@@ -1025,6 +1026,7 @@ mod tests {
             bytes_in: 0,
             checkpoint: bifrost_types::PageCheckpoint::Withheld(None),
             coverage,
+            identity: None,
         };
         let (mut fusion, delivery, mut observer, _views) = guarded_fusion();
         fusion.publisher.writer = crate::engine::writer::WriterHandle::new(tx);
@@ -1164,6 +1166,54 @@ mod tests {
         );
     }
 
+    /// An inventory page's `identity` stamp is evidence of which selection
+    /// supplied it, not an authoritative retirement. Until the engine owns
+    /// establishment exclusively per scope, a published `MembershipGeneration`
+    /// could roll a consumer's predicate back and destroy rows a later
+    /// announcement cannot restore, so stamped pages and an empty stamped
+    /// completion must forward their entries and nothing more.
+    #[tokio::test]
+    async fn an_identity_stamp_publishes_no_membership_generation() {
+        let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel(4);
+        let mut fusion = fusion_with_writer(writer_tx);
+        let stamp = Some(bifrost_types::IdentityGeneration(vec![0, 0, 0, 5]));
+        let mut page = match page(false, false) {
+            bifrost_types::InventoryEvent::Batch(page) => page,
+            other => panic!("page_event yields a batch, got {other:?}"),
+        };
+        page.identity = stamp.clone();
+        let mut completion = bifrost_types::InventoryCompletion::complete(
+            bifrost_types::CoverageDomain::full(CursorScope::Account),
+            None,
+            bifrost_types::PartitionEnd::Exhausted,
+        );
+        completion.identity = stamp;
+        let stream: bifrost_types::AccountStream<bifrost_types::InventoryEvent> =
+            Box::pin(futures::stream::iter(vec![
+                bifrost_types::InventoryEvent::Batch(page),
+                bifrost_types::InventoryEvent::Done(completion),
+            ]));
+        let (tx, mut changes_rx) = tokio::sync::broadcast::channel(8);
+        fusion.publisher.delivery = Arc::new(ChangeDelivery::new(tx));
+
+        fusion
+            .run_stream(CursorScope::Account, stream)
+            .await
+            .expect("a stamped clean walk completes");
+
+        let mut forwarded = Vec::new();
+        while let Ok(event) = changes_rx.try_recv() {
+            if let SyncEvent::Batch(batch) = event.event.as_ref() {
+                forwarded.extend(batch.items.iter().cloned());
+            }
+        }
+        assert!(
+            matches!(forwarded.as_slice(), [bifrost_types::Change::ObjectChange(change)]
+                if change.id.0 == "observed"),
+            "{forwarded:?}"
+        );
+    }
+
     /// A stream that ends with neither `Done` nor `Terminated` establishes no
     /// cursor, and says why on the change stream - the same warning the
     /// backfill runner emits for the same producer defect.
@@ -1278,11 +1328,13 @@ mod tests {
             bytes_in: 0,
             checkpoint: bifrost_types::PageCheckpoint::Advance(cursor.clone()),
             coverage: barrier_coverage(),
+            identity: None,
         });
         let completion = bifrost_types::InventoryEvent::Done(bifrost_types::InventoryCompletion {
             checkpoint: bifrost_types::PageCheckpoint::Advance(cursor),
             coverage: barrier_coverage(),
             end: bifrost_types::PartitionEnd::Exhausted,
+            identity: None,
         });
         for event in [page, completion] {
             // A departed writer, so a walk that skipped the check would stop at

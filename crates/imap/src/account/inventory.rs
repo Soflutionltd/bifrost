@@ -109,6 +109,12 @@ fn inventory_walk(
     let ticket = QresyncWarningTicket::new(account.clone(), tx.clone());
     let ledger = ObligationLedger::default();
     let task_ledger = ledger.clone();
+    // The walk's one selection names the generation of everything it emits.
+    // Set before the first event is sent, so the adapter below reads it for
+    // every page and the completion (an empty walk included).
+    let identity: std::sync::Arc<std::sync::OnceLock<bifrost_types::IdentityGeneration>> =
+        std::sync::Arc::default();
+    let task_identity = std::sync::Arc::clone(&identity);
     let folder = folder.into_mailbox();
     // Resolved once, before any command: the owner that classifies a
     // failure and the entry the walk's cache writes land on are the same
@@ -123,6 +129,7 @@ fn inventory_walk(
             tx.clone(),
             &ticket,
             &task_ledger,
+            &task_identity,
             window,
         )
         .await
@@ -168,11 +175,13 @@ fn inventory_walk(
                     domain.clone(),
                     &fresh,
                 );
+                page.identity = identity.get().cloned();
             }
             bifrost_types::InventoryEvent::Done(completion) => {
                 walk.extend(ledger.drain());
                 completion.coverage =
                     bifrost_types::InventoryCoverageReport::from_obligations(domain.clone(), &walk);
+                completion.identity = identity.get().cloned();
             }
             _ => {}
         }
@@ -304,6 +313,7 @@ impl From<ChannelDropped> for InventoryError {
 
 const INVENTORY_UID_BAND: u32 = 65_536;
 
+#[allow(clippy::too_many_arguments)]
 async fn run_inventory(
     account: ImapAccount,
     scope: CursorScope,
@@ -311,6 +321,7 @@ async fn run_inventory(
     tx: tokio::sync::mpsc::Sender<SyncEvent<InventoryEntry>>,
     qresync_warning: &QresyncWarningTicket,
     obligations: &ObligationLedger,
+    identity: &std::sync::OnceLock<bifrost_types::IdentityGeneration>,
     window: Option<bifrost_types::UidWindow>,
 ) -> Result<(), InventoryError> {
     if let Some(reason) = qresync_warning.take() {
@@ -362,6 +373,7 @@ async fn run_inventory(
     // with authoritative replacement on each poll and generation-scoped
     // object handles, before this site can stop minting UID cursors safely.
     let uidvalidity = super::selected_uidvalidity(&selected.mailbox)?;
+    let _ = identity.set(super::envelope::identity_generation(uidvalidity));
     if let Some(window) = window
         && (window.uid_validity() != uidvalidity.get() || selected.mailbox.uid_not_sticky)
     {

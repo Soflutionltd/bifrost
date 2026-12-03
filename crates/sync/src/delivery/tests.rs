@@ -299,6 +299,7 @@ fn checkpoint_free_inventory_checks_the_fence_at_the_send() {
             coverage: bifrost_types::InventoryCoverageReport::complete(
                 bifrost_types::CoverageDomain::full(scope.clone()),
             ),
+            identity: None,
         };
         let id = bifrost_types::ObjectId("stale".into());
         let ids = std::iter::once_with(|| {

@@ -2,6 +2,11 @@ use super::test_support::*;
 use bifrost_types::{Account, InventoryEvent};
 use futures::StreamExt;
 
+/// The generation every script below selects INBOX under (`UIDVALIDITY 5`).
+fn epoch_five() -> bifrost_types::IdentityGeneration {
+    bifrost_types::IdentityGeneration(5u32.to_be_bytes().to_vec())
+}
+
 async fn bounded_inventory(uidnext: Option<u32>, fail_last: bool) {
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
     let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
@@ -62,6 +67,15 @@ async fn bounded_inventory(uidnext: Option<u32>, fail_last: bool) {
         match event {
             InventoryEvent::Batch(page) => {
                 pages += 1;
+                // Every page names the selection it was read on, and that is
+                // the generation its ids classify to.
+                assert_eq!(page.identity, Some(epoch_five()));
+                for item in &page.items {
+                    assert_eq!(
+                        account.identity_generation(&item.id),
+                        Some((crate::account::membership_scope(&folder), epoch_five()))
+                    );
+                }
                 if pages == 1 {
                     assert_eq!(
                         page.items[0].id,
@@ -76,6 +90,13 @@ async fn bounded_inventory(uidnext: Option<u32>, fail_last: bool) {
             }
             InventoryEvent::Done(completion) => {
                 assert!(completion.checkpoint.offered().is_some());
+                assert_eq!(completion.identity, Some(epoch_five()));
+                let Some(bifrost_types::Checkpoint::Change(cursor)) =
+                    completion.checkpoint.offered()
+                else {
+                    panic!("a full walk ends on a change cursor");
+                };
+                assert_eq!(account.cursor_identity(cursor), Some(epoch_five()));
                 done = true;
             }
             InventoryEvent::Terminated(_) => terminated = true,
@@ -241,7 +262,11 @@ async fn inventory_partition_empty_windows_validate_epoch_without_fetch() {
             .await;
         let _server = script.await.unwrap();
         assert_eq!(events.len(), 1);
-        assert!(matches!(events[0], InventoryEvent::Done(_)));
+        // An empty walk still names its selection on the completion.
+        let InventoryEvent::Done(completion) = &events[0] else {
+            panic!("an empty window completes");
+        };
+        assert_eq!(completion.identity, Some(epoch_five()));
         assert_eq!(
             account.inventory_partitioning(&scope),
             bifrost_types::InventoryPartitioning::UidRange {

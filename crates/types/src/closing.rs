@@ -136,6 +136,17 @@ impl Exempt for crate::cursor::CursorDescriptor {}
 impl Exempt for crate::events::InventoryPartitioning {}
 impl Exempt for crate::FlagTargetState {}
 impl Exempt for Vec<crate::PushLaneSpec> {}
+// Identity classification reads only the id or cursor spelling, so a closed
+// account still answers it: a consumer applying a retirement after close must
+// classify the rows it holds.
+impl Exempt for Option<crate::events::IdentityGeneration> {}
+impl Exempt
+    for Option<(
+        crate::cursor::MembershipScope,
+        crate::events::IdentityGeneration,
+    )>
+{
+}
 
 pub(crate) fn exempt<T: Exempt>(value: T) -> T {
     value

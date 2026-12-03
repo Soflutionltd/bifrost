@@ -373,6 +373,7 @@ pub(crate) fn inventory_stream_cancellable(
                     bytes_in: tally.take(),
                     checkpoint: bifrost_types::PageCheckpoint::new(checkpoint.clone(), &coverage),
                     coverage: coverage.clone(),
+                    identity: None,
                 });
                 // The listing ran dry: this is a whole-scope walk at its end.
                 yield bifrost_types::InventoryEvent::Done(bifrost_types::InventoryCompletion::new(
@@ -393,6 +394,7 @@ pub(crate) fn inventory_stream_cancellable(
                     bytes_in: tally.take(),
                     checkpoint: bifrost_types::PageCheckpoint::new(None, &coverage),
                     coverage,
+                    identity: None,
                 });
             }
             page_token = page.next_page_token;
