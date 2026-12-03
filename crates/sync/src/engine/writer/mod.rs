@@ -19,6 +19,7 @@ mod repair;
 mod reset;
 use crate::{AckOutcome, AckRejection, CompletionRefusal};
 
+pub(crate) use handle::WeakWriter;
 pub use handle::WriterHandle;
 use ledger_ops::persist_ledger_only;
 pub(crate) use protocol::{AckRequest, BeginFailure, OperatorDecision, ScopeReset, WriterRequest};

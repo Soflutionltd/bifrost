@@ -290,10 +290,9 @@ A writer that exhausts its OWN budget is answered explicitly rather than falling
 through the generic straggler path (`await_ack_writer_until`, not
 `await_worker_until`). It is either blocked in the `CheckpointStore` or still
 waiting on its request channel: every ENGINE-side sender is gone by that point,
-but `BackfillCheckpointWriter` is published and owns a `WriterRequest` sender,
-so a consumer that retains one across the detach keeps the channel open and the
-writer can exhaust the budget with a perfectly responsive store. The diagnostic
-must not name the store as the culprit. Abort is still the only
+and a retained `BackfillCheckpointWriter` holds the writer only weakly (see
+Lifecycle), so the channel stays open only for a consumer call in flight at
+detach. The diagnostic must not name the store as the culprit. Abort is still the only
 available outcome (the account is gone; no caller can reach the writer for a
 retry; waiting longer only lengthens the bound above), but it gets its own log
 line, because the acknowledged work it was carrying is precisely what the drain
@@ -1167,10 +1166,26 @@ work; the method's doc makes that ordering the caller's. A completion partition
 the ledger does not permit (`completion_permitted`) is answered
 `AckOutcome::Withheld(CompletionRefusal::OpenDebt)` with nothing written, on
 both routes: the marker is what makes the next attach skip the scope, and the
-debt it would hide is mail the user is owed. `WriterHandle::persist_backfill`
-is crate-private; the helper is the published door, built by
-`SyncEngine::backfill_checkpoint_writer` or, for a standalone writer, by
-`WriterHandle::backfill_checkpoint_writer`.
+debt it would hide is mail the user is owed. The helper is the published door,
+built by `SyncEngine::backfill_checkpoint_writer` or, for a standalone writer,
+by `WriterHandle::backfill_checkpoint_writer`.
+
+The helper holds the writer WEAKLY (`WeakWriter`, an `mpsc::WeakSender`). The
+writer task exits only when every sender is gone and detach waits for that exit,
+so a strong sender in a helper the consumer forgot to drop used to cost every
+`detach` and `remove_account` its full writer budget against a healthy store,
+then an abort forfeiting accepted checkpoints; an enterprise user removing an
+account expects it gone at once. A `persist` upgrades for the enqueue only and
+drops the strong sender before awaiting the reply. The engine door's helper
+also carries the slot's shutdown token, cancelled synchronously when detach
+claims the slot, so after that its writes answer `Error::ShuttingDown`; a
+write that won the enqueue first is in the ordered queue and served by the
+drain. The standalone door's helper answers `ShuttingDown` once every
+`WriterHandle` is dropped, so a standalone caller keeps a handle while it uses
+the helper. Residue: a `persist` suspended in a capacity wait on a full queue
+holds its strong sender until it is polled or dropped. Pinned by
+`engine::reattach_tests::a_retained_backfill_helper_does_not_hold_detach_open`
+and `a_standalone_backfill_helper_does_not_keep_its_writer_alive`.
 
 The target is a shape change, not a removal: `BackfillCheckpointTarget::direct`
 takes exactly the `Arc<DynCheckpointStore>` the field used to be, so code that
@@ -3616,8 +3631,19 @@ Before every wire action, including read-back, the scheduler waits through
 `SyncControl::wait_until_running` and registers an activity guard.
 A pause that wins registration parks normal campaign work without
 changing its attempt count or frozen key. In-flight mutation accounting
-finishes under its activity guard. During error cleanup, a pause leaves
-remaining submitted work unresolved instead of parking cleanup.
+finishes under its activity guard. During cleanup - after a campaign error OR
+an engine block - a pause or checkpoint boundary leaves remaining submitted
+work unresolved (`Unconfirmed`) instead of parking cleanup, with never-sent
+work bucketed exactly as cleanup would (`BlockedByEngine` after a block). An
+engine block's forwarded `OperatorOverrideRequired` pauses this very account,
+and parking would wait for a consumer resume before returning anything; an
+Outlook user expects the operation to finish and name what it could not
+confirm. A read-back already admitted completes, since the pause waits for its
+activity. Pinned by
+`tests/readback_guard.rs::a_campaign_paused_by_its_own_directive_returns_without_a_resume`.
+The directive handoff itself can still wait on a saturated reopen channel
+behind a parked supervisor dispatch; that is the shared channel's property,
+not the campaign's.
 Detach cancellation interrupts admission, readiness waits, mutation
 streams, and read-back and records `Error::ShuttingDown` in
 `MutationReport::error` unless an earlier error is already being preserved.

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use crate::cursor::store::{CheckpointTransition, DynCheckpointStore};
-use crate::engine::writer::{BackfillPermit, WriterHandle};
+use crate::engine::writer::{BackfillPermit, WeakWriter};
 use crate::error::Error;
 use crate::{AckOutcome, CompletionRefusal};
 use bifrost_types::{AccountId, BackfillCheckpoint, Checkpoint};
@@ -32,14 +32,15 @@ pub struct BackfillCheckpointTarget {
 
 #[derive(Clone)]
 enum TargetRoute {
-    Writer(WriterHandle, BackfillPermit),
+    Writer(WeakWriter, BackfillPermit),
     Store(Arc<DynCheckpointStore>),
 }
 
 impl BackfillCheckpointTarget {
     /// Route writes through the account's single durable writer under a permit
-    /// that writer issued.
-    pub(crate) fn attached(tx: WriterHandle, permit: BackfillPermit) -> Self {
+    /// that writer issued. The route holds the writer weakly (see
+    /// `WeakWriter`), so a retained helper never holds detach open.
+    pub(crate) fn attached(tx: WeakWriter, permit: BackfillPermit) -> Self {
         Self {
             inner: TargetRoute::Writer(tx, permit),
         }
@@ -108,6 +109,11 @@ impl BackfillCheckpointWriter {
     /// was derived from rows the reset invalidated; landing it would undo the
     /// reset. Start the attempt again from a fresh helper. A
     /// change-cursor-only restart revokes nothing, since the rows survive it.
+    ///
+    /// On the attached route, `Error::ShuttingDown` answers a write once the
+    /// account has been detached or removed (or, for the standalone door, once
+    /// every `WriterHandle` is dropped): the helper does not keep the writer
+    /// alive, so holding one never delays a detach.
     pub async fn persist(&self, checkpoint: BackfillCheckpoint) -> Result<AckOutcome, Error> {
         match &self.store.inner {
             TargetRoute::Writer(writer, permit) => {

@@ -143,14 +143,15 @@ impl WriterWitness {
 /// writer that misses its own full budget is carrying acknowledged work the
 /// drain exists to persist, which is a different operator story.
 ///
-/// Do NOT read this as "the store is at fault". The engine's own senders are
-/// gone by this point, but `BackfillCheckpointWriter` is published and owns a
-/// `WriterRequest` sender of its own, so a consumer that retains one keeps the
-/// channel open past the engine: the writer can then exhaust this budget
-/// waiting for closure with a perfectly responsive `CheckpointStore`. Either
-/// way the outcome is the same and bounded - abort is the only thing available,
-/// since the account is gone and nothing can reach the writer for a retry - and
-/// the consequence is redelivery, not loss.
+/// The engine's own senders are gone by this point, and the published
+/// `BackfillCheckpointWriter` holds the writer only weakly (see `WeakWriter`),
+/// so a consumer retaining one does not keep the channel open. What remains is
+/// a writer blocked in the `CheckpointStore`, or a consumer call in flight at
+/// detach: an `ack` or a backfill persist suspended on a full queue holds a
+/// sender for that call. The outcome is the same and bounded either
+/// way - abort is the only thing available, since the account is gone and
+/// nothing can reach the writer for a retry - and the consequence is
+/// redelivery, not loss.
 pub(super) async fn await_ack_writer_until(
     deadline: tokio::time::Instant,
     writer: &WriterWitness,
@@ -183,9 +184,8 @@ pub(super) async fn await_ack_writer_until(
             target: "bifrost.sync.changes",
             account = ?account_id,
             "the ack writer did not finish its final drain within its own detach \
-             budget: it is either blocked in the checkpoint store or still waiting \
-             on a request channel a retained BackfillCheckpointWriter is holding \
-             open. Aborting it forfeits the checkpoints it had accepted but not \
+             budget: it is blocked in the checkpoint store or still serving a \
+             caller that holds its request channel open. Aborting it forfeits the checkpoints it had accepted but not \
              persisted: the account resumes from an older checkpoint on the next \
              attach and redelivers, it does not lose changes"
         );

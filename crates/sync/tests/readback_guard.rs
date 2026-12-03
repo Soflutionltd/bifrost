@@ -3246,7 +3246,7 @@ async fn an_uncertain_terminal_outcome_is_observed_never_reasserted() {
     assert!(counters.error.is_none());
 }
 #[tokio::test(start_paused = true)]
-async fn an_uncertain_engine_outcome_forwards_its_directive_and_is_still_observed() {
+async fn an_uncertain_engine_outcome_forwards_its_directive_and_is_never_reasserted() {
     let mut first = round(&["a"], ItemScript::Uncertain(operator_error()));
     first.items.insert(
         ObjectId("b".into()),
@@ -3261,15 +3261,59 @@ async fn an_uncertain_engine_outcome_forwards_its_directive_and_is_still_observe
         event,
         bifrost_sync::AccountControl::Pause(bifrost_sync::PauseReason::OperatorOverrideRequired)
     ));
-    engine.resume_account(&id).unwrap();
     let counters = task.await.unwrap();
     // The block stops the blind retry of b; a, whose write may have landed,
-    // is still read back exactly once and never reasserted.
+    // is never reasserted. Its read-back is protected cleanup, but the pause
+    // its own directive caused ends cleanup before the read is admitted, so
+    // it is reported Unconfirmed rather than waiting for a resume (see
+    // a_campaign_paused_by_its_own_directive_returns_without_a_resume).
     assert_eq!(state.doors.lock().unwrap().len(), 1);
     let reads = state.reads.lock().unwrap();
-    assert_eq!(reads.iter().flatten().filter(|id| id.0 == "a").count(), 1);
+    assert!(reads.iter().flatten().filter(|id| id.0 == "a").count() <= 1);
+    let a = counters.targets.iter().find(|row| row.id.0 == "a").unwrap();
+    assert_eq!(a.outcome, bifrost_sync::TargetOutcome::Unconfirmed);
     assert_eq!(counters.pending() + counters.blocked_by_engine(), 2);
     assert!(counters.error.is_none());
+}
+/// The engine pause a forwarded `OperatorOverrideRequired` causes must not
+/// park the blocked campaign until a consumer resumes: it returns its partial
+/// report, with the write that may have landed `Unconfirmed`. The retry hint
+/// holds the read-back past the pause, so the pause wins before any read is
+/// admitted; the timeout is shorter than the hint, so a campaign that waited
+/// out either the hint or a resume fails it.
+#[tokio::test(start_paused = true)]
+async fn a_campaign_paused_by_its_own_directive_returns_without_a_resume() {
+    let mut first = round(&["a"], ItemScript::Failed(held_error(None, 30)));
+    first.items.insert(
+        ObjectId("b".into()),
+        ItemScript::Uncertain(operator_error()),
+    );
+    first.termination = Some(dedupe_error());
+    let state = reassert_state(&["a", "b"], vec![first]);
+    let (engine, id) = reassert_engine(&state, 5, 10, true, None).await;
+    let mut controls = engine.account_control_stream(&id).unwrap();
+    let task = spawn_campaign(&engine, &id, &["a", "b"]);
+    let event = controls.recv().await.unwrap();
+    assert!(matches!(
+        event,
+        bifrost_sync::AccountControl::Pause(bifrost_sync::PauseReason::OperatorOverrideRequired)
+    ));
+    let report = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        .await
+        .expect("a paused, engine-blocked campaign returns without a resume")
+        .unwrap();
+    assert!(state.reads.lock().unwrap().is_empty());
+    assert_eq!(state.doors.lock().unwrap().len(), 1);
+    for row in &report.targets {
+        assert_eq!(
+            row.outcome,
+            bifrost_sync::TargetOutcome::Unconfirmed,
+            "{:?}",
+            row.id
+        );
+    }
+    assert_eq!(report.targets.len(), 2);
+    assert!(report.error.is_none());
 }
 #[tokio::test(start_paused = true)]
 async fn a_protected_termination_keeps_an_overridden_retry_hint_on_the_read() {

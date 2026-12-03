@@ -1825,6 +1825,70 @@ async fn account_reset_makes_old_discard_requests_harmless_at_detach() {
     );
 }
 
+fn first_page() -> bifrost_types::BackfillCheckpoint {
+    bifrost_types::BackfillCheckpoint {
+        scope: SCOPE,
+        partition: bifrost_types::Partition(b"page:0:10".to_vec()),
+        progress_marker: None,
+        progress: bifrost_types::BackfillProgress::default(),
+        envelope_version: bifrost_types::TraitEnvelopeVersion::new(crate::cursor::ENGINE_VERSION),
+    }
+}
+
+/// A consumer that keeps the published backfill helper across `detach` must
+/// not hold the account's writer open: detach finishes without waiting out
+/// its writer budget, and the retained helper then answers `ShuttingDown`.
+#[tokio::test]
+async fn a_retained_backfill_helper_does_not_hold_detach_open() {
+    let fixture = Fixture::with_long_detach(Arc::new(common::StubFactory::queue(vec![Arc::new(
+        account(),
+    )])))
+    .await;
+    let (helper, _) = fixture
+        .engine
+        .backfill_checkpoint_writer(&fixture.id, SCOPE)
+        .await
+        .expect("helper");
+    assert!(matches!(
+        helper.persist(first_page()).await,
+        Ok(crate::AckOutcome::Durable)
+    ));
+    fixture.detach_promptly().await;
+    assert!(matches!(
+        helper.persist(first_page()).await,
+        Err(Error::ShuttingDown)
+    ));
+}
+
+/// The standalone door's helper is weak too: dropping the last
+/// `WriterHandle` drains the writer even while the helper lives.
+#[tokio::test]
+async fn a_standalone_backfill_helper_does_not_keep_its_writer_alive() {
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::new(
+        account(),
+    )])))
+    .await;
+    let (handle, task) = WriterHandle::spawn(
+        fixture.id.clone(),
+        Arc::clone(&fixture.engine.checkpoints),
+        fixture.slot.control.clone(),
+        8,
+    );
+    let (helper, _) = handle
+        .backfill_checkpoint_writer(SCOPE)
+        .await
+        .expect("helper");
+    drop(handle);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the writer exits once its last handle drops")
+        .expect("join");
+    assert!(matches!(
+        helper.persist(first_page()).await,
+        Err(Error::ShuttingDown)
+    ));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_scoped_establishment_escalates_schema_failure_without_scope_retries() {
     let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::new(

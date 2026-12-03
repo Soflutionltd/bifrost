@@ -33,7 +33,9 @@ impl SyncEngine {
     ///   directive is forwarded through `ReopenRequest::Recovery` so
     ///   the engine's recovery dispatch handles the restart / downgrade
     ///   / schema clear. The campaign returns with a partial outcome
-    ///   accounting for work seen so far. (sync-D5)
+    ///   accounting for work seen so far, without waiting for a resume when
+    ///   the directive (or anything else) pauses the account: submitted work
+    ///   it could not observe is `Unconfirmed`. (sync-D5)
     /// - terminal recovery -> `failed_terminal`.
     ///
     /// `ItemOutcome::Uncertain` is always queued for read-back. One whose
@@ -264,12 +266,32 @@ impl SyncEngine {
                 break;
             }
             let aborting = campaign.aborting();
+            // A campaign stopped by an error OR by an engine block only cleans
+            // up: it submits nothing new, it read-backs what it already sent.
+            // Neither parks on a pause. An engine block forwards its directive,
+            // and when that directive is `OperatorOverrideRequired` the engine
+            // pauses this very account; parking here would then wait for a
+            // consumer resume before observing anything or returning, possibly
+            // forever. An Outlook user expects the operation to finish and say
+            // which items it could not confirm, so a cleanup campaign meeting a
+            // non-`Run` boundary returns its partial report: never-sent work is
+            // `BlockedByEngine`, submitted work it could not observe is
+            // `Unconfirmed`. A read-back already admitted still completes,
+            // because a pause waits for activity to drain.
+            let cleanup = aborting || campaign.blocked();
             let mut boundary = slot.boundary.subscribe();
             let mut generation = slot.account_generation_tx.subscribe();
-            if aborting && !matches!(boundary.peek(), BoundaryRequest::Run) {
+            // Before any exit, so a boundary exit buckets exactly as a cleanup
+            // run to completion would (untouched cohorts become
+            // `BlockedByEngine`, not `Unsent`). Re-run every iteration; it only
+            // touches cohorts not yet done.
+            if cleanup {
+                campaign.prepare_cleanup();
+            }
+            if cleanup && !matches!(boundary.peek(), BoundaryRequest::Run) {
                 break;
             }
-            if !aborting && !slot.control.wait_until_running(&slot.shutdown).await {
+            if !cleanup && !slot.control.wait_until_running(&slot.shutdown).await {
                 campaign.fail(Error::ShuttingDown);
                 break;
             }
@@ -278,16 +300,13 @@ impl SyncEngine {
             // its declaration. Interning keys gives a canonical BTreeSet without
             // imposing Ord on the published ThrottleKey type.
             let account = slot.current.load_full();
-            if !aborting && !campaign.blocked() {
+            if !cleanup {
                 campaign.reroute_unsent(account.as_ref().as_ref(), account_id, vendor, protocol);
             }
 
             // A campaign schedules ONE ready action at a time. A held cohort
             // yields to siblings; neither a hold nor an admission re-check burns
             // an attempt, and no admission or activity spans a hold wait.
-            if aborting || campaign.blocked() {
-                campaign.prepare_cleanup();
-            }
             let (index, mut remaining) = match campaign.select_action(
                 account.as_ref().as_ref(),
                 account_id,
@@ -296,12 +315,12 @@ impl SyncEngine {
                 CampaignAction::Ready { cohort, targets } => (cohort, targets),
                 CampaignAction::Complete => break,
                 CampaignAction::WaitUntil(deadline) => {
-                    if aborting && slot.control.begin_activity().is_none() {
+                    if cleanup && slot.control.begin_activity().is_none() {
                         break;
                     }
                     tokio::select! {
                         () = slot.shutdown.cancelled() => { campaign.fail(Error::ShuttingDown); break; },
-                        _ = boundary.changed(), if aborting => {},
+                        _ = boundary.changed(), if cleanup => {},
                         _ = generation.changed() => {},
                         () = tokio::time::sleep_until(deadline) => {}
                     }
@@ -311,7 +330,7 @@ impl SyncEngine {
             let gate = slot.drive_start(account_id);
             let admitted = tokio::select! {
                 () = slot.shutdown.cancelled() => { campaign.fail(Error::ShuttingDown); break; },
-                _ = boundary.changed(), if aborting => { continue; },
+                _ = boundary.changed(), if cleanup => { continue; },
                 admitted = gate.admit_keys(crate::scheduler::WorkKind::Mutation, |account| {
                     if campaign.is_readback(index) {
                         crate::throttle::declared_keys(account, account_id, bifrost_types::ThrottleWork::Objects(&remaining))
@@ -325,7 +344,7 @@ impl SyncEngine {
                         break;
                     }
                     Err(super::drive_start::StartRefused::Paused) => {
-                        if aborting { break; }
+                        if cleanup { break; }
                         continue;
                     }
                     Err(super::drive_start::StartRefused::Held { until, .. }) => {

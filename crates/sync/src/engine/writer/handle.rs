@@ -157,9 +157,32 @@ impl WriterHandle {
     /// the same writer turn. The standalone counterpart of
     /// `SyncEngine::backfill_checkpoint_writer`, whose doc states the contract.
     /// The helper's `account_id` is this writer's account.
+    ///
+    /// The helper does not keep the writer alive: it holds a weak reference,
+    /// so once every `WriterHandle` is dropped the writer drains and exits and
+    /// the helper's writes answer `Error::ShuttingDown`. Keep a handle for as
+    /// long as the helper is to be used.
     pub async fn backfill_checkpoint_writer(
         &self,
         scope: CursorScope,
+    ) -> Result<
+        (
+            crate::backfill::BackfillCheckpointWriter,
+            Option<BackfillCheckpoint>,
+        ),
+        Error,
+    > {
+        self.backfill_checkpoint_writer_until(scope, None).await
+    }
+
+    /// [`Self::backfill_checkpoint_writer`] whose helper also stops admitting
+    /// writes once `cutoff` is cancelled. The engine door passes the account
+    /// slot's shutdown token, cancelled synchronously when detach claims the
+    /// slot.
+    pub(crate) async fn backfill_checkpoint_writer_until(
+        &self,
+        scope: CursorScope,
+        cutoff: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<
         (
             crate::backfill::BackfillCheckpointWriter,
@@ -171,7 +194,13 @@ impl WriterHandle {
         Ok((
             crate::backfill::BackfillCheckpointWriter::new(
                 permit.account.clone(),
-                crate::backfill::BackfillCheckpointTarget::attached(self.clone(), permit),
+                crate::backfill::BackfillCheckpointTarget::attached(
+                    WeakWriter {
+                        tx: self.tx.downgrade(),
+                        cutoff,
+                    },
+                    permit,
+                ),
             ),
             resume,
         ))
@@ -188,7 +217,10 @@ impl WriterHandle {
     }
 
     /// Persist consumer backfill progress under `permit`, without making a
-    /// coverage claim. The published door is `BackfillCheckpointWriter`.
+    /// coverage claim. The published door is `BackfillCheckpointWriter`, which
+    /// goes through `WeakWriter::persist_backfill`; this strong form is for
+    /// tests that drive the writer directly.
+    #[cfg(test)]
     pub(crate) async fn persist_backfill(
         &self,
         permit: super::BackfillPermit,
@@ -439,6 +471,55 @@ impl WriterHandle {
             .send(WriterRequest::ReattachCommit { attempt })
             .await
             .map_err(|_| Error::ShuttingDown)
+    }
+}
+
+/// The writer endpoint the published `BackfillCheckpointWriter` holds.
+///
+/// Weak, because the writer task exits only when every sender is gone and
+/// detach waits for that exit: a strong sender in a helper the consumer forgot
+/// to drop cost every detach and `remove_account` its full writer budget
+/// against a healthy store, then an abort that forfeited accepted checkpoints.
+/// An enterprise user removing an account expects it gone at once.
+///
+/// A write upgrades for the enqueue only and drops the strong sender before
+/// awaiting the reply, so a persist future that is never polled again after
+/// enqueueing does not pin the channel either. A write that passed the cutoff
+/// check and won the enqueue is in the ordered queue ahead of channel close
+/// and is served by the drain; one that lost answers `Error::ShuttingDown`.
+/// Not lost either way. The one residue: a future suspended in a capacity wait
+/// on a full queue still holds its strong sender until it is polled or
+/// dropped, and nothing can act inside a future that is not polled.
+#[derive(Debug, Clone)]
+pub(crate) struct WeakWriter {
+    tx: mpsc::WeakSender<WriterRequest>,
+    cutoff: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl WeakWriter {
+    pub(crate) async fn persist_backfill(
+        &self,
+        permit: super::BackfillPermit,
+        checkpoint: BackfillCheckpoint,
+    ) -> Result<crate::AckOutcome, Error> {
+        let cutoff = self.cutoff.clone().unwrap_or_default();
+        if cutoff.is_cancelled() {
+            return Err(Error::ShuttingDown);
+        }
+        let tx = self.tx.upgrade().ok_or(Error::ShuttingDown)?;
+        let (done, recv) = oneshot::channel();
+        let request = WriterRequest::PersistBackfill {
+            permit,
+            checkpoint,
+            done,
+        };
+        tokio::select! {
+            biased;
+            () = cutoff.cancelled() => return Err(Error::ShuttingDown),
+            sent = tx.send(request) => sent.map_err(|_| Error::ShuttingDown)?,
+        }
+        drop(tx);
+        recv.await.map_err(|_| Error::ShuttingDown)?
     }
 }
 

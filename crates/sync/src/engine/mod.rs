@@ -589,10 +589,10 @@ impl DetachingAccount {
         // cannot finish draining inside a full fresh `detach_timeout` is either
         // blocked in the durable store or still waiting on its request channel.
         // The ENGINE's senders are all gone by then - every stream worker has
-        // exited and the teardown sender was dropped above - but
-        // `BackfillCheckpointWriter` is published and owns a sender of its own, so
-        // a consumer that retains one keeps the channel open past the engine and
-        // the writer can exhaust this budget with a healthy store. Either way the
+        // exited and the teardown sender was dropped above - and the published
+        // `BackfillCheckpointWriter` holds the writer only weakly, so a helper the
+        // consumer retains does not keep the channel open; only a consumer call
+        // in flight at that moment does, for that call. Either way the
         // treatment is to abort (nothing else is available: the account is
         // gone, no caller can reach the writer for a retry, and holding the
         // teardown open longer only lengthens the bound above), but the LOG says
@@ -1138,6 +1138,10 @@ impl SyncEngine {
     /// its writes then answer `Error::Superseded`. A helper built AFTER
     /// such a reset for work begun before it cannot be told apart from fresh
     /// work; that ordering is the caller's to keep.
+    ///
+    /// The helper does not keep the account's writer alive. Once `detach` or
+    /// `remove_account` claims the account its writes answer
+    /// `Error::ShuttingDown`, and retaining one costs the detach nothing.
     pub async fn backfill_checkpoint_writer(
         &self,
         account_id: &AccountId,
@@ -1149,9 +1153,9 @@ impl SyncEngine {
         ),
         Error,
     > {
-        self.slot(account_id)?
-            .writer()
-            .backfill_checkpoint_writer(scope)
+        let slot = self.slot(account_id)?;
+        slot.writer()
+            .backfill_checkpoint_writer_until(scope, Some(slot.shutdown.clone()))
             .await
     }
 
