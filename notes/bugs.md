@@ -193,8 +193,15 @@ run.
 success. Graph's PATCH acknowledgment confirms a property write, while the
 contract needs evidence that a pending submission was rescheduled. The
 current handle comes from the pre-submit draft id, and the PATCH carries
-no queued-state guard. Verify the provider mechanism for rescheduling
-before treating a successful property write as a queue update.
+no queued-state guard. The documented Graph message update returns the
+updated message, and message send returns an empty 202. Reading back the
+stamp would still only establish the message property. The remaining work
+needs a provider-backed queue identity and schedule change with confirmation,
+or an owner ruling on withdrawing the existing reschedule capability. No
+live Exchange probe was run.
+
+- [Graph message update](https://learn.microsoft.com/en-us/graph/api/message-update)
+- [Graph message send](https://learn.microsoft.com/en-us/graph/api/message-send)
 
 ## BUG-274 - Graph raw send cannot resume an import whose id was lost
 
@@ -206,133 +213,62 @@ base64 and has no documented per-import correlation field. Message-ID can be
 absent or shared by repeated imports. A recovery design needs provider-backed
 correlation while preserving the caller's MIME bytes and existing Graph access.
 
-## BUG-307 - A foreign acknowledgement receipt is ordered against this ledger's own publications
+## BUG-328 - The pause snapshot tracks acknowledgement writes only
 
-**Reported by:** the cross-restart receipt identity fix (lateral, from a spar
-review; read from source, not reproduced by a test).
+**Reported by:** the cross-issuer token ordering fix (lateral, from a spar
+review; read from source, not reproduced).
 
-Receipt IDENTITY now carries the minting ledger's random issuer, but several
-sites still ORDER tokens by raw publication number across issuers, and a
-foreign receipt (an earlier attachment or an earlier process, whose segment
-can be lower, equal or higher) has no meaningful order against this ledger's
-ids. In `crates/sync/src/cursor/coverage.rs`, `settle_in` raises the
-`persisted` watermark for any same-account token, so a replayed foreign
-receipt with a higher number makes a later local retry with no pending claim
-answer `AlreadyPersisted` for a write that never landed;
-`invalidate_scope_backfill` (a published door) accepts a foreign ceiling and
-compares it numerically; the backfill-only fence in `claim_in` compares
-foreign numbers raw. In `crates/sync/src/control.rs`, `announce_durable` keeps
-the higher token, so a foreign change receipt the writer really persisted can
-lose the snapshot to a lower-ranked local one (the store holds the foreign
-checkpoint while `pause` reports the local one), or keep a later local commit
-out of it. A snapshot fix needs `AckPersistOutcome::Durable` split into a
-committed write and an already-persisted answer, since only a committed write
-may replace the snapshot. The store-side rewind by a foreign replay is the
-separate prior-attachment replay item in `notes/todo.md`.
+`SyncControl`'s durable snapshot (`crates/sync/src/control.rs`) is now the
+latest committed acknowledgement write per lane, but other store mutations
+never reach it. A completion or time-window backfill write compacts sibling
+partition rows, and discards, purge settles, and scope and account resets
+delete rows. A purge settle can delete a row and then fail to persist its
+cleared mark. `persist_backfill`, `persist_established`, and reattach
+provisional inserts, commits and abort deletes also write without an ack. So
+`pause` can list a row the store no longer holds. The open decision is what
+`pause` promises: current durable rows, which would mean applying every
+committed insert and removal to control, or only surviving ack-earned rows,
+which would mean non-ack overwrites and removals invalidate the snapshot
+entries they replace.
 
-## BUG-308 - A ledger that mints 2 to the 32 publications spills into the next segment
+## BUG-329 - Pause can accept a quiescence observed before its boundary took effect
 
-**Reported by:** the cross-restart receipt identity fix scout (lateral; read
-from source, not reproduced or sized).
+**Reported by:** the cross-issuer token ordering fix (lateral, from a spar
+review; read from source, not reproduced).
 
-`PublicationMint::issue` in `crates/sync/src/cursor/coverage.rs` advances the
-whole packed `u64` with `wrapping_add`, and fence burns consume the same
-sequence, so after 2 to the 32 mints in one attachment the counter carries
-into the segment bits, where the next ledger of the process mints, and the
-in-process numeric ordering of fences and snapshots breaks. Identity is not
-affected, since it rides the receipt's issuer. Make the boundary explicit:
-refuse or re-segment at exhaustion rather than spill.
+`pause` in `crates/sync/src/control.rs` bumps the generation before
+installing `Pause`. A concurrent quiescence publisher can read the new
+generation and see an idle account. An operation can then begin while the
+boundary still reads `Run`. The waiter accepts the earlier idle observation as
+certifying its generation. The generation a waiter accepts must come from a
+quiescence check made after its boundary request took effect.
+`checkpoint_now` has the same sequence.
 
-## BUG-309 - A repair acknowledgement whose store write fails is answered Ok on retry
+## BUG-330 - A replayed acknowledgement promotes whatever provisional row its scope holds
 
-**Reported by:** the unloaded-ledger ack fix (lateral, from a spar review;
-verified from source, not reproduced by a test).
+**Reported by:** the cross-issuer token ordering fix (lateral, from a spar
+review; read from source, not reproduced).
 
-`Writer::acknowledge_publication` in `crates/sync/src/engine/writer/repair.rs`
-removes the parked resolutions from `pending_repairs` before
-`apply_repair_resolutions` runs. When that store write fails the consumer gets
-`AckStore`, but a retry of the same acknowledgement replays from its receipt,
-finds no parked resolutions, takes the ack-first branch, records the
-publication as acknowledged and answers `Ok`, so the repair stays owed while
-the consumer believes it landed. The unloaded-ledger path keeps the
-resolutions parked and is not affected.
+On `AlreadyPersisted` the ack writer (`crates/sync/src/engine/writer/acknowledge.rs`)
+still promotes the scope's provisional change row, so a delayed reattach abort
+cannot delete an acknowledged cursor. The watermark proves only that this
+ledger persisted the publication. It does not tie the publication to the
+provisional row now in place. A replay that lands after a reattach has
+installed a different provisional cursor promotes the replacement, and the
+abort can no longer delete it. Promotion on the no-write path needs evidence
+that ties the ack to that row.
 
-## BUG-310 - Gmail draft_send keeps a Date field spelled with whitespace before its colon
+## BUG-319 - An expired 429 retry wait loses the throttle advice
 
-**Reported by:** the SMTP header wire scout (lateral; read from source, not
-reproduced by a test).
-
-`restamp_draft_date` in `crates/google/src/account/pim/compose.rs` prepends a
-fresh `Date:` and drops existing Date lines by comparing the bytes before the
-colon to `date` without trimming, so an obsolete-syntax `Date :` field (RFC 5322
-section 4.5 allows WSP before the colon) survives and the sent message
-carries two Date fields, one of them the stale draft date. IMAP's twin
-(`header_name_is` in `crates/imap/src/account/compose/headers.rs`) trims the
-name and removes it.
-
-## BUG-298 - Editing an explicit-envelope message can reintroduce Bcc without keep_bcc
-
-**Reported by:** the root MIME address fix (lateral; verified from source).
-
-`MessageBuilder::build` in `crates/smtp/src/message/mod.rs` strips Bcc by
-default but does not retain that policy on `Message`. With an explicit
-envelope, `Message::edit_headers` accepts a newly added Bcc and
-`Message::formatted` writes it to every recipient, even though the builder
-never opted into `keep_bcc`. Decide how to carry the default privacy policy
-through edits while preserving the explicit opt-in for EML and transports
-that route from headers.
-
-## BUG-299 - Invalid UTF-8 in a raw Message-ID can supply a different submission receipt ID
-
-**Reported by:** the MIME header decoding fix (lateral; verified from source).
-
-`HeaderMap::message_ids` in `crates/mime/src/header.rs` extracts identifiers
-from the display view. IMAP's `parse_draft_for_submission` in
-`crates/imap/src/account/compose/headers.rs` uses that value for the receipt
-while copying the original header bytes into the outgoing message. A value
-such as `<id\xff@example.test>` can therefore produce an identifier whose
-UTF-8 spelling does not occur in the transmitted or saved message. Resolve
-how a raw submission should report an unusable caller-supplied Message-ID.
-
-## BUG-304 - A JMAP problem document overrides the wire status in recovery advice
-
-**Reported by:** the JMAP write-leg classifier fix (lateral; found in spar,
-verified from source).
-
-`convert_problem` in `crates/jmap/src/sync/error.rs` prefers the problem
-body's `status` member over the HTTP status, and a recognized problem `type`
-(such as `notRequest`) selects a protocol leaf before the HTTP status is
-consulted at all. A wire 429 whose body is a JMAP problem document therefore
-loses its throttle recovery and `Retry-After` hint, even when both statuses
-say 429. Write-leg application is unaffected (the leg classifier reads the
-wire), but retry advice is wrong. The wire response should drive HTTP
-recovery and a consistent problem document only refine the diagnosis.
-
-## BUG-305 - A JMAP write refused with 429 reads uncertain if the deadline fires while its body drains
-
-**Reported by:** the JMAP write-leg classifier fix (lateral; found in spar,
-not reproduced by a run).
-
-When a total deadline expires while bifrost-net drains a 429's diagnostic
-body, net returns an acknowledged `Timeout` inside `AttemptHistory` with the
-429 kept as earlier evidence and an `Acknowledged` verdict.
-`bifrost_net::Error::proves_refusal` looks at the terminal `Timeout` and says
-false, so the JMAP write leg reads Uncertain for a write the server refused.
-Conservative, so no duplicate can result, but the user is told to check a
-save that never ran. A fix belongs in net's completion evidence (the refusal
-must survive into the classification), not in a JMAP-side reconstruction.
-
-## BUG-306 - JMAP immediate send still reads every HTTP 5xx on a submission as uncertain
-
-**Reported by:** the JMAP write-leg classifier fix (lateral; verified from
+**Reported by:** the diagnostic-drain deadline fix (lateral; verified from
 source).
 
-The reschedule replacement create now follows the shared write-leg classifier,
-where a 501 is a proven refusal (`bifrost_net::is_proven_refusal`). The
-immediate-send boundary (`submission_create_error` in
-`crates/jmap/src/sync/pim/submission.rs`) still uses
-`Application::from_http_submission`, which raises every 5xx, including 501,
-and takes the status from a problem body when the wire gives none. Two JMAP
-submission paths therefore disagree on a 501. Decide whether immediate send
-adopts the write-leg rule; `from_http_submission` is in `crates/types` and has
-other providers' callers.
+In `crates/net/src/request.rs`, a fully drained 429 eligible for retry is
+saved in earlier attempt evidence before `deadline.sleep(wait)`. If the
+remaining request deadline is shorter than the wait, the terminal error is an
+`Unsent` timeout even though the original attempt received a 429. The net
+account translator uses that timeout for recovery and keeps the 429 as an
+earlier cause, so the terminal retry advice loses the server's `Retry-After`.
+A typical case is a five-second deadline and a completed 429 with a
+30-second retry hint. Preserve the throttle advice when the deadline expires
+in this wait, while retaining earlier possible-commit evidence.
