@@ -451,10 +451,10 @@ impl PagePublisher {
             bifrost_types::Checkpoint::Backfill(cursor) => cursor.scope.clone(),
             _ => return false,
         };
-        // Refuse a foreign gate before minting: a registration can supersede
-        // an entry already outstanding on this ledger, and retiring the new
+        // Claim the pairing before minting: a registration can supersede an
+        // entry already outstanding on this ledger, and retiring the new
         // token afterwards would not restore it.
-        if !self.delivery.admits_ledger(&self.coverage) {
+        if !self.delivery.claim_ledger(&self.coverage) {
             return false;
         }
         let Ok(id) = self
@@ -537,11 +537,11 @@ impl PagePublisher {
                 return PagePublish::Refused(claim);
             }
         };
-        // Refuse a foreign gate before minting: registration can supersede an
+        // Claim the pairing before minting: registration can supersede an
         // entry already outstanding on this ledger, and retiring the new token
-        // afterwards would not restore it. The send rechecks under the
-        // delivery lock for a gate that binds in between.
-        if !self.delivery.admits_ledger(&self.coverage) {
+        // afterwards would not restore it. Once claimed, the gate cannot bind
+        // elsewhere before the send.
+        if !self.delivery.claim_ledger(&self.coverage) {
             return PagePublish::LedgerMismatch(claim);
         }
         let generation = claim.generation;
@@ -739,22 +739,48 @@ impl ChangeDelivery {
         ));
     }
 
-    /// Whether a publication minted on `coverage` may go through this gate:
-    /// the gate is unbound or bound to that same ledger. A refusal is a
+    /// Claim this gate and `coverage` as one pair for a producer about to
+    /// register on `coverage`, answering whether it may. A refusal is a
     /// producer wiring fault and is logged here, once per refused call.
+    ///
+    /// A gate bound to `coverage` admits. A gate bound to another ledger
+    /// refuses. An UNBOUND gate is bound to `coverage` here, exactly as a first
+    /// numbered subscription would bind it, and refuses if `coverage` already
+    /// belongs to another gate. The pairing is established by the producer
+    /// handing the two over together, independently of fence admission,
+    /// receiver presence, open or closed delivery, and send success: a
+    /// later subscriber with another ledger, or another gate on this ledger,
+    /// is refused like any second pairing.
     ///
     /// Producers ask this before they register, because a registration can
     /// supersede an entry already outstanding on the ledger and retiring the
-    /// new token afterwards does not restore it. The guarded sends ask again
-    /// under the delivery lock for a gate whose first subscriber binds in
-    /// between.
+    /// new token afterwards does not restore it. Merely checking an unbound
+    /// gate left two holes: a ledger already delivering through its real gate
+    /// could have an outstanding page folded by a registration sent through a
+    /// second, receiverless gate; and a foreign first subscriber could bind the
+    /// gate between the check and the send. Binding here closes both: once the
+    /// pair is claimed no other gate can hold outstanding deliveries on the
+    /// ledger, and the gate cannot be bound elsewhere. Lock order is the one
+    /// `subscribe` takes, delivery lock then the ledger's owner slot.
     #[must_use]
-    pub(crate) fn admits_ledger(&self, coverage: &crate::cursor::PendingCoverage) -> bool {
-        let foreign = self.guard().bound_elsewhere(coverage);
-        if foreign {
+    pub(crate) fn claim_ledger(
+        self: &Arc<Self>,
+        coverage: &Arc<crate::cursor::PendingCoverage>,
+    ) -> bool {
+        let mut state = self.guard();
+        let admitted = match &state.coverage {
+            Some(bound) => Arc::ptr_eq(bound, coverage),
+            None if coverage.bind_delivery(self) => {
+                state.coverage = Some(Arc::clone(coverage));
+                true
+            }
+            None => false,
+        };
+        drop(state);
+        if !admitted {
             tracing::error!("refusing a publication minted on a different coverage ledger");
         }
-        !foreign
+        admitted
     }
 
     /// Broadcast a backfill batch and stamp its publication with the receiver
@@ -1056,7 +1082,7 @@ impl ChangeDelivery {
         // receiver read is settled by its departure; a page it never read stops
         // being charged to it, so a producer parked behind a slow reader that
         // walked away resumes instead of waiting out the attachment. The sweep
-        // The sweep then judges, in the same ledger transition, what no
+        // then judges, in the same ledger transition, what no
         // remaining receiver can acknowledge at all. Run while still holding
         // this lock, so no concurrent subscribe can make that answer stale and
         // no concurrent publish can stamp a batch against a numbering the sweep

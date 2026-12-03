@@ -6158,25 +6158,33 @@ per scope, so scopes handled before the refused one keep what they applied.
 
 Every other door that counts a gate's numbered receivers for a token holds the
 same line, because `PagePublisher::new` and `drive_changes_stream` take the
-gate and the control separately and the gate binds lazily at its first
-subscription. Publishing a token minted on ledger A through a gate bound to B
-would report it delivered on B's receivers, so departure sweeps B while A's
+gate and the control separately and the gate binds lazily, at its first
+subscription or first producer claim. Publishing a token minted on ledger A
+through a gate bound to B would report it delivered on B's receivers, so departure sweeps B while A's
 entry waits for an acknowledgement nobody can send, and `checkpoint_now` on A
 never returns. The page and marker doors (`PagePublisher::publish_page`, the
-inventory walks, fusion) and a live drive with a control check the binding
-before they register, since a registration can supersede an entry already
-outstanding on A and retiring the new token afterwards does not restore it;
-the guarded send rechecks under the delivery lock for a gate bound in between.
-A refused page is not sent and its claim is handed back (the public
+inventory walks, fusion) and a live drive with a control claim the pairing
+before they register (`ChangeDelivery::claim_ledger`), since a registration can
+supersede an entry already outstanding on A and retiring the new token
+afterwards does not restore it. A gate bound to A admits; one bound elsewhere
+refuses; an unbound gate is bound to A on the spot, exactly as a first
+subscriber would bind it, and refuses when A already belongs to another gate.
+Supplying the gate and the control together is the pairing declaration, so the
+claim holds whatever the fence, receiver presence, open or closed delivery,
+or send outcome: a later subscriber with another ledger, or another gate on A,
+is refused like any second pairing. Only checking that a gate was unbound let a
+receiverless second gate on A supersede a page A had outstanding through its
+real gate, and let a foreign first subscriber bind the gate between the check
+and the send. The guarded send still checks the binding under the delivery
+lock, for the doors that do not claim first. A refused page is not sent and
+its claim is handed back (the public
 `publish_page` answers `Err(claim)`); the partition runner and fusion record
 that debt, send no invalidation warning through the foreign gate, and fail the
 walk with `Error::DeliveryLedgerMismatch`. A live drive returns the same error,
 installs no cursor and sends no `Terminated`. `ChangeDelivery::publish_backfill`
 sends nothing and answers `false` when the gate is bound elsewhere or the token
 was not minted by the ledger passed with it; its caller retires the token on
-the ledger that minted it. The pre-check cannot stop a gate that is still
-unbound at the check: a registration on A may supersede an entry A already
-has outstanding through another gate before the send is refused.
+the ledger that minted it.
 
 ### Close and publication outcomes
 

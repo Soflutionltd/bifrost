@@ -170,9 +170,10 @@ pub async fn drive_changes_stream(
     // against cannot publish here at all: every checkpoint it registered
     // would be counted against receivers that can never acknowledge it. Only
     // a standalone caller can pair them wrongly, so it gets the wiring error
-    // before the provider stream is opened.
+    // before the provider stream is opened. An unbound gate is claimed for
+    // this ledger here, so the pair holds for the whole drive.
     if let Some((coverage, _)) = &gate
-        && !delivery.admits_ledger(coverage)
+        && !delivery.claim_ledger(coverage)
     {
         return Err(Error::DeliveryLedgerMismatch);
     }
@@ -380,10 +381,10 @@ pub async fn drive_changes_stream(
                 }
                 return Some((delivery.publish_acknowledgeable(me.clone()), None));
             };
-            // Recheck before the lead and the mint: a first subscriber may
-            // have bound the gate while this drive waited on the provider,
-            // and a registration can supersede an entry already outstanding.
-            if !delivery.admits_ledger(coverage) {
+            // The claim before the stream opened already bound the pair, so
+            // this repeat only admits; it stays as the check nearest the mint,
+            // since a registration can supersede an entry already outstanding.
+            if !delivery.claim_ledger(coverage) {
                 mismatch.set(true);
                 return None;
             }

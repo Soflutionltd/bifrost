@@ -231,25 +231,34 @@ committed insert and removal to control, or only surviving ack-earned rows,
 which would mean non-ack overwrites and removals invalidate the snapshot
 entries they replace.
 
-## BUG-358 - A page registration on ledger A can supersede an outstanding entry before the gate is refused
+## BUG-366 - A close between the ledger claim and the send can drop a superseded page on the same gate
 
-**Reported by:** the spar of the page and backfill ledger-binding fix (lateral;
-traced from source, not reproduced).
+**Reported by:** the spar of the producer ledger-claim fix (lateral; traced
+from source, not reproduced).
 
-The page, marker and live doors now check that the delivery gate is unbound or
-bound to the publisher's own ledger before they register, and the guarded send
-rechecks under the delivery lock. A gate that is still UNBOUND at the check
-passes it, so a publisher on ledger A paired with a second gate G can still
-register a page on A. Registration can supersede an entry A already has
-outstanding for the same stream through its real gate H, folding that entry's
-claim and reader bookkeeping into the new one. The new token is then retired
-(G has no numbered receiver, or G was bound to another ledger by a first
-subscriber in between), and retirement carries the debt forward but does not
-restore the superseded entry. Only a standalone producer that feeds one ledger
-through two gates reaches this. A fix would make an unbound gate mint nothing
-acknowledgeable (observer-only delivery without registration), or make
-validation and registration atomic under the delivery lock; the latter alone
-closes only the foreign-bind interleaving.
+`ChangeDelivery::claim_ledger` settles which gate a ledger pairs with, but not
+whether the gate is still open. A page or marker on gate H and ledger A that
+passes the claim, then loses a race with `ChangeDelivery::close` before the
+guarded send, still registers: a same-stream registration supersedes and folds
+an older entry whose event already sits readable in H's buffer, the send fails
+on the closed sender, and retirement carries the debt but does not restore the
+folded entry. A consumer draining the buffer after close holds a page it can no
+longer acknowledge. Closing it needs close ordered against the publication
+commit, or the destructive fold deferred until the replacement is known to
+reach a numbered receiver.
+
+## BUG-367 - A live drive on a closed gate installs the change cursor of an event it never broadcast
+
+**Reported by:** the spar of the producer ledger-claim fix (lateral; traced
+from source, not reproduced).
+
+In `drive_changes_stream` (`crates/sync/src/multiplexer/changes.rs`) the
+guarded send's callback answers `false` when the gate's sender is gone, which
+returns `FencedSend::Sent(false)`, the same as an open gate with no numbered
+receiver. The publish closure then answers `Some`, and the caller installs the
+change cursor. Undecided whether that is wrong: an open, receiverless gate
+installs the cursor the same way today, so the question is whether a closed
+gate (detach in flight) should be distinguished and install nothing.
 
 ## BUG-361 - JMAP search thread projection does not correlate its Email rows
 

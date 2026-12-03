@@ -457,6 +457,127 @@ fn page_marker_inventory_and_backfill_doors_refuse_a_gate_bound_to_another_ledge
     assert_eq!(h.coverage.pending_checkpoints(), 0);
 }
 
+fn backfill_page_event(partition: &str) -> MultiplexerEvent {
+    let checkpoint = Delivery::backfill_page(partition);
+    MultiplexerEvent {
+        scope: EventScope::Cursor(CursorScope::Account),
+        event: Arc::new(SyncEvent::Done(Some(checkpoint.clone()))),
+        checkpoint: Some(checkpoint),
+        publication: None,
+    }
+}
+
+fn full_account_claim(coverage: &crate::cursor::PendingCoverage) -> crate::cursor::CoverageClaim {
+    crate::cursor::CoverageClaim::new(
+        bifrost_types::InventoryCoverageReport::complete(bifrost_types::CoverageDomain::full(
+            CursorScope::Account,
+        )),
+        coverage.next_generation(),
+    )
+}
+
+/// A ledger delivering through its own gate H keeps an outstanding page when
+/// a producer pairs the same ledger with a second, unbound gate G and
+/// publishes on the same stream. Merely checking that G was unbound let the
+/// registration supersede H's outstanding page, fold its claim into the new
+/// one, and then retire the new token when G reached nobody, so the page
+/// H's subscriber held could no longer be acknowledged. G refuses before
+/// minting and stays unbound, free for a pairing of its own.
+///
+/// Ablation: letting an unbound gate admit without claiming it drops the
+/// outstanding page.
+#[test]
+fn a_second_gate_on_a_delivering_ledger_refuses_before_superseding() {
+    let h = delivery_harness(4);
+    let mut receiver = h.subscribe();
+    let (writer_tx, writer_rx) = mpsc::channel(4);
+    drop(writer_rx);
+    let fence = h.coverage.scope_fence(&CursorScope::Account);
+    let on_h = PagePublisher::new(
+        Arc::clone(&h.delivery),
+        h.control.clone(),
+        writer_tx.clone(),
+        CancellationToken::new(),
+    );
+    assert!(
+        on_h.publish_page(
+            backfill_page_event("page:0:10"),
+            full_account_claim(&h.coverage),
+            fence
+        )
+        .expect("current fence")
+    );
+    assert_eq!(h.coverage.pending_checkpoints(), 1);
+
+    let (g_tx, _g_sentinel) = broadcast::channel(4);
+    let g = Arc::new(ChangeDelivery::new(g_tx));
+    let on_g = PagePublisher::new(
+        Arc::clone(&g),
+        h.control.clone(),
+        writer_tx,
+        CancellationToken::new(),
+    );
+    assert!(
+        on_g.publish_page(
+            backfill_page_event("page:0:10"),
+            full_account_claim(&h.coverage),
+            fence
+        )
+        .is_err()
+    );
+    assert_eq!(
+        h.coverage.pending_checkpoints(),
+        1,
+        "the page outstanding through H survives"
+    );
+    assert!(receiver.try_recv().expect("H's page").publication.is_some());
+
+    let other = Arc::new(crate::cursor::PendingCoverage::new());
+    assert!(g.subscribe(None, other).subscription.is_some());
+}
+
+/// The pairing is claimed by the producer, whether or not delivery is open:
+/// a closed, never subscribed gate claims a fresh ledger, its page takes the
+/// existing closed path (nothing pending, the walk loss recorded), and a
+/// later gate on that ledger is refused like any second pairing.
+#[test]
+fn a_closed_unbound_gate_claims_the_ledger_it_publishes_on() {
+    let h = delivery_harness(4);
+    h.delivery.close();
+    let (writer_tx, writer_rx) = mpsc::channel(4);
+    drop(writer_rx);
+    let publisher = PagePublisher::new(
+        Arc::clone(&h.delivery),
+        h.control.clone(),
+        writer_tx,
+        CancellationToken::new(),
+    );
+    let before = h.coverage.undelivered_watermark(&CursorScope::Account);
+    assert!(
+        !publisher
+            .publish_page(
+                backfill_page_event("page:0:10"),
+                full_account_claim(&h.coverage),
+                h.coverage.scope_fence(&CursorScope::Account),
+            )
+            .expect("current fence")
+    );
+    assert_eq!(h.coverage.pending_checkpoints(), 0);
+    assert_ne!(
+        h.coverage.undelivered_watermark(&CursorScope::Account),
+        before
+    );
+
+    let (tx, _sentinel) = broadcast::channel(4);
+    let second = Arc::new(ChangeDelivery::new(tx));
+    assert!(
+        second
+            .subscribe(None, Arc::clone(&h.coverage))
+            .subscription
+            .is_none()
+    );
+}
+
 /// The raw backfill door also refuses a token the supplied ledger did not
 /// mint, even when the gate is bound to that ledger: stamping it would number
 /// a publication the ledger cannot sweep.
