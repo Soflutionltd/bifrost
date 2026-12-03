@@ -1052,6 +1052,10 @@ impl Account for ImapAccount {
         changes::defer_changes(self, cursor)
     }
 
+    fn set_viewed_scopes(&self, scopes: &[CursorScope]) {
+        changes::set_viewed_scopes(self, scopes);
+    }
+
     // Account: advances opaque cursors; direct users call sync_fetch() or UID commands.
     fn changes_stream(&self, cursor: ChangeCursor) -> AccountStream<SyncEvent<Change>> {
         changes::changes_stream(self.clone(), cursor)

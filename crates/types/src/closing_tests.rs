@@ -485,6 +485,7 @@ fn exempt_methods_are_named_and_stay_live_after_close() {
             "scope_wakes",
             "set_bandwidth_cap",
             "set_priority",
+            "set_viewed_scopes",
             "throttle_keys",
         ]
     );

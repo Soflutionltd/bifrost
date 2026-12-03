@@ -1170,6 +1170,26 @@ session of its own and serves every lane of that folder from it.
   counting parked members and unused permits, since one must remain for
   ordinary work. The sync engine uses the hint to bring forward the
   waiting folder's ordinary poll.
+- Viewed folders. `Account::set_viewed_scopes` replaces the set of folders
+  the user is viewing; each is bound to the registry incarnation current at
+  the call, so a folder deleted and recreated under the same name is not
+  promoted, and a folder the registry does not know is ignored. The next
+  vacancy goes to the oldest viewed waiter without a grant, ahead of older
+  waiters without one, unless one of those older waiters was already jumped
+  while it held its place: a place held continuously without a grant has at
+  most one younger grant ahead of it, however often the view changes. An
+  enterprise Outlook user expects the folder in front of them to become
+  readable first, and every other folder still to get its turn. The jump is
+  committed only when a grant is actually assigned, so a view that ends
+  before a slot comes free spends nobody's place. A jumping grant moves in
+  front of the waiters it jumped, so claims (and wake hints) follow grant
+  order. Grants already made, a holder's residency, minting pins, pool
+  readiness, first visibility and zero slots are unchanged. The setter only
+  records the set; it takes effect at the next grant decision (any lookup,
+  establishment or sweep). A failed claim's requeue and the end of its
+  reservation happen under one lock, so no sweep sees the folder queued
+  again while still counted as establishing; its new place at the back
+  starts unjumped.
 - Live drive deferral. Once a folder incarnation completes an inventory
   walk on a retained selection, an installed cursor waits on a capacity
   miss through `Account::defer_changes`. This preserves its last committed

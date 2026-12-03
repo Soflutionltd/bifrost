@@ -556,6 +556,20 @@ pub trait Account: Send + Sync {
         false
     }
 
+    /// Replace the set of scopes the user is viewing now; an empty slice
+    /// clears it, and several scopes may be viewed at once. A provider that
+    /// rations a local resource between scopes may serve viewed scopes
+    /// earlier, within whatever fairness bound it documents. Advisory: the
+    /// set takes effect at the provider's next allocation decision, with no
+    /// promise about when that is, and changes no scope's lifecycle.
+    ///
+    /// The same prompt, no-I/O and post-close rules as `defer_changes`
+    /// apply. A provider binds each scope to the object it names at the
+    /// call, so a scope later replaced under the same id is not served
+    /// early on the strength of a view of its predecessor.
+    #[admission(exempt)]
+    fn set_viewed_scopes(&self, _scopes: &[CursorScope]) {}
+
     /// Post-cursor diff. Yields `Change` (the sum of `ObjectChange`
     /// and `ScopeChange`).
     ///

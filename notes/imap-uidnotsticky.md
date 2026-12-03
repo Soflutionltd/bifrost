@@ -6,8 +6,8 @@ durable scope lineage ("Durable lineage ruling"); a not-sticky folder is
 served from a retained selection whose generation is stable across polls
 ("Link 2b/2c ruling"), and slots rotate fairly when such folders outnumber
 them ("Link 3 ruling"). Both halves of link 3b and links 3c-i, 3c-ii, and 3c-iii-a
-through 3c-iii-c are built. Link 3d remains, with the smaller gaps
-listed under "Not built".
+through 3c-iii-c are built. Link 3d is ruled; 3d-i is built and 3d-ii (the
+engine door) remains. Smaller gaps are listed under "Not built".
 Owner of the item: BUG-048 in
 `notes/bugs.md`.
 
@@ -276,8 +276,37 @@ collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
          made both new tests fail at the premature-establishment assertions.
          The check was restored. The shared supervisor's bounded
          undelivered inventory retries are filed separately in `notes/todo.md`.
-   3d. **Foreground priority.** A folder the user is viewing gets no
-       earlier grant. Not built.
+   3d. **Foreground priority.** Ruled (see "Link 3d ruling"): the rotation
+       ruling is amended with a bounded bypass. Split at the account
+       boundary:
+       - **3d-i, provider policy. Built.** `Account::set_viewed_scopes`
+         (default no-op, admission exempt, records only). IMAP binds each
+         folder to its registry incarnation; the next grant goes to the
+         oldest viewed ungranted waiter unless an older ungranted waiter it
+         would jump was already jumped; the grant commits the marks and
+         moves the grantee in front, so claims and wakes follow grant
+         order. A failed claim's requeue now ends its reservation under the
+         same lock. Tests (each ablated and biting):
+         `a_viewed_folder_jumps_each_older_waiter_at_most_once` (bypass
+         mark ignored),
+         `a_view_cleared_before_a_vacancy_leaves_the_oldest_waiter_first`
+         (grant committed when no slot was free),
+         `a_viewed_folder_claims_the_first_slot_that_comes_back` (grantee
+         not moved). Not pinned by a test: the atomic requeue.
+       - **3d-ii, engine door. Not built.** A `SyncEngine` setter the
+         consumer calls (no engine-only consumer can express a view until
+         then). Constraints from the ruling: (1) do not replay a view across
+         account replacement unless folder continuity is established;
+         IMAP scope ids are mailbox names, so a folder deleted and recreated
+         while disconnected would be promoted on the old view's strength;
+         otherwise require a fresh assertion against the new topology.
+         (2) Order view updates against cutover so a clear during reattach
+         is not overwritten by an older snapshot. (3) Reattach can stage
+         establishments on the replacement before publishing it; if the
+         view is to count there, apply it after discovery and before staged
+         establishment. (4) Bring forward an ordinary, coalesced drive for a
+         newly viewed scope (subject to admission and deferral), so the
+         folder asks, and is queued, before the next vacancy is decided.
 
 ## Link 3 ruling (2026-12-03)
 
@@ -362,6 +391,87 @@ incarnation's or a lapsed place is not inherited. A folder found sticky on
 the ordinary path kept its grant: waiters whose incarnation was last
 observed sticky are pruned. A refused edit's barrier left covered waiters
 queued: the barrier dequeues them at once. Two P3 test gaps are filed.
+
+## Link 3d ruling (2026-12-03)
+
+Sparred to consensus with codex (session
+01a23b7b-9be1-7b92-9080-1df6ff30edcd). Binding description:
+`reference/imap.md` "Retained selections" (Viewed folders).
+
+**Shapes considered.** (A) strict FIFO, 3d narrowed to claim latency:
+rejected, because the 3b wakes already deliver claim latency, so 3d would
+deliver nothing and drop the property it exists for. (B, chosen) a bounded
+bypass in the provider behind a declarative account hook. (C) an engine
+door that stores the view and reapplies it: needed for engine-only
+consumers, written back as 3d-ii.
+
+**Rulings.**
+- The Link 3 rotation ruling is amended, not overturned: a vacancy goes to
+  the oldest ungranted waiter, except that a viewed waiter goes first,
+  jumping each older ungranted waiter at most once while it keeps its
+  place. Product yardstick: an Outlook user expects the folder in front of
+  them to become readable first, and every other folder still to get a turn
+  however often the view changes. The guarantee is "at most one younger
+  grant ahead of a continuously ungranted place"; an unclaimed grant, a
+  draining lease, pool starvation or a holder still in its turn can still
+  cost more elapsed time, as before.
+- A jump is spent only when a grant is assigned (codex's counterexample: a
+  sweep that marks B and finds no slot, then the view clears, would let C
+  win a grant decided after the view ended).
+- Claims follow grant order. Codex found that `admits` and
+  `wake_claimable` enumerate grants in queue order, so with two grants and
+  one returned session the jumped waiter would claim first. Granted
+  waiters always form a prefix of the queue, so moving the jumping grantee
+  in front of the waiters it jumped keeps queue order equal to grant order
+  with no separate sequence.
+- The setter records only, no sweep: a sweep can retire a holder, and
+  `retire` spawns the release only on a Tokio runtime, which a synchronous
+  UI caller need not be on. Rotation already runs on every lookup.
+- Views bind to the registry incarnation at the call; an unknown folder
+  makes no pending name-based view. Grants are never revoked; residency,
+  minting pins, pool readiness, first visibility and zero slots are
+  unchanged.
+- A failed claim SELECT requeued the waiter, then ended its reservation
+  separately; in between a sweep could grant it again while its grant was
+  uncounted (it was still "establishing"). Both now happen under one lock.
+  The requeued place starts without a bypass mark (codex, in the review of
+  the build): the old place's protection does not move to the tail.
+
+## Link 3d handback (2026-12-03, answered by the ruling above)
+
+Decide whether viewing a folder should change who gets the next unassigned
+slot, or only how quickly the viewed folder claims a slot it already owns.
+Link 3d calls out the lack of an earlier grant. The Link 3 ruling explicitly
+assigns every vacancy to the oldest ungranted waiter. With one slot, a holder
+A whose turn has ended, and B queued before viewed folder C, granting C
+first changes that ruling. Waking C alone cannot change it:
+`RetainedSelections::rotate` assigns the slot to B and `admits` protects
+B's grant. The existing provider wake is emitted after a grant becomes
+claimable. Engine foreground priority applies to whole-account work admission
+and provides no signal that C is being viewed. A stale-handle read can ask
+for recovery but does not indicate whether or how long the consumer is
+viewing that folder.
+
+Suggested ruling for spar: allow the viewed folder to bypass older
+ungranted waiters at most once per older waiter. Spend that allowance on
+assignment, so repeated focus changes and a failed foreground SELECT cannot
+repeatedly postpone the same older waiter. Keep existing grants, the
+resident's turn, minting pins and actual pool readiness. If strict FIFO is
+required, narrow 3d to claim latency and state explicitly that viewing a
+folder cannot advance its place in line. An enterprise Outlook user expects
+the folder they are viewing to become readable promptly, and other folders
+still need a readable turn if the user repeatedly changes views.
+
+For a grant-order change, settle the consumer signal's lifetime before
+choosing the API: when leaving a folder clears the signal, whether
+simultaneous views are represented, and whether committed account
+replacement reapplies focus to a still-current folder. A signal attached to
+an old folder incarnation must not promote a replacement that reuses the
+same name. Scope-control and retention changes can be separate links if
+needed once the contract is settled. Verify B and C on a single slot with
+repeated focus changes, an existing grant, a draining lease, and deletion or
+reattach before a queued signal can take effect. Keep first visibility and
+the zero-slot fallback.
 
 ## Link 3 handback (2026-12-03, answered by the ruling above)
 
@@ -619,12 +729,13 @@ retained while a slot is free).
   3a, with engine wake consumption in 3b and live drive deferral in 3c-i
   and 3c-ii. Cursorless scoped recovery is in 3c-iii-a and deferred attach
   and post-clear waits are in 3c-iii-b. Reattach is in 3c-iii-c.
-  Foreground priority remains in 3d.
+  Foreground priority is 3d: the provider policy is built (3d-i), the
+  engine door remains (3d-ii).
 - Part handles carry no generation; when a per-part reader is wired, minting
   them on a not-sticky folder needs a held spelling (comment at `parts.rs`).
 - UID-watermark polling (`observe`, `list_uids`) of a retained selection.
-- A per-folder foreground signal: a folder the user is viewing gets no
-  priority for a slot.
+- A per-folder foreground signal reachable through the sync engine (3d-ii);
+  the account hook exists.
 
 ## Link 1 implementation decisions
 

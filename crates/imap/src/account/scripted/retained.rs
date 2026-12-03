@@ -777,6 +777,122 @@ async fn a_rotated_slot_goes_to_the_oldest_waiter() {
     account.close().await.unwrap();
 }
 
+fn view(account: &ImapAccount, folders: &[&str]) {
+    let scopes: Vec<_> = folders
+        .iter()
+        .map(|folder| crate::account::folder_scope(&name(folder)))
+        .collect();
+    account.set_viewed_scopes(&scopes);
+}
+
+/// The folder the user is viewing takes the next vacancy ahead of an older
+/// waiter, but no waiter is jumped twice: viewing another folder later does
+/// not postpone the jumped one again.
+#[tokio::test]
+async fn a_viewed_folder_jumps_each_older_waiter_at_most_once() {
+    use crate::account::retained::MIN_RESIDENCY;
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "Drafts", "INBOX", "Sent"], &server).await;
+    let _ = inventory(&account, "INBOX").await;
+    let _ = inventory(&account, "Archive").await;
+    let _ = inventory(&account, "Sent").await;
+    let _ = inventory(&account, "Drafts").await;
+
+    view(&account, &["Sent"]);
+    account.retained.advance(MIN_RESIDENCY * 2);
+    assert!(!retained(&account, "INBOX"));
+    settle(&account).await;
+    let _ = inventory(&account, "Archive").await;
+    assert!(
+        !retained(&account, "Archive"),
+        "the slot is the viewed folder's"
+    );
+    let _ = inventory(&account, "Sent").await;
+    assert!(retained(&account, "Sent"), "the viewed folder claims it");
+
+    view(&account, &["Drafts"]);
+    account.retained.advance(MIN_RESIDENCY * 2);
+    assert!(!retained(&account, "Sent"));
+    settle(&account).await;
+    let _ = inventory(&account, "Drafts").await;
+    assert!(
+        !retained(&account, "Drafts"),
+        "Archive was jumped once already and is next"
+    );
+    let _ = inventory(&account, "Archive").await;
+    assert!(retained(&account, "Archive"));
+    account.close().await.unwrap();
+}
+
+/// A view that ends before any slot could be granted leaves the order as it
+/// was: deciding that no slot is free spends nobody's place.
+#[tokio::test]
+async fn a_view_cleared_before_a_vacancy_leaves_the_oldest_waiter_first() {
+    use crate::account::retained::MIN_RESIDENCY;
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "INBOX", "Sent"], &server).await;
+    let _ = inventory(&account, "INBOX").await;
+    let _ = inventory(&account, "Archive").await;
+    let _ = inventory(&account, "Sent").await;
+    view(&account, &["Sent"]);
+    let _ = inventory(&account, "Sent").await;
+    assert!(retained(&account, "INBOX"), "the holder's turn is not over");
+    view(&account, &[]);
+
+    account.retained.advance(MIN_RESIDENCY * 2);
+    assert!(!retained(&account, "INBOX"));
+    settle(&account).await;
+    let _ = inventory(&account, "Sent").await;
+    assert!(!retained(&account, "Sent"), "the slot is Archive's");
+    let _ = inventory(&account, "Archive").await;
+    assert!(retained(&account, "Archive"));
+    account.close().await.unwrap();
+}
+
+/// With two vacancies granted at once and only one session back, the viewed
+/// folder, granted first, is the one woken and admitted: claims follow the
+/// order of grants, not of first asking.
+#[tokio::test]
+async fn a_viewed_folder_claims_the_first_slot_that_comes_back() {
+    use crate::account::retained::MIN_RESIDENCY;
+    use futures::FutureExt;
+
+    let server = Renumbering::new();
+    let account = account(3, &["Archive", "Drafts", "INBOX", "Sent"], &server).await;
+    let mut wakes = account.scope_wakes().expect("retention can wake scopes");
+    let _ = inventory(&account, "INBOX").await;
+    let _ = inventory(&account, "Archive").await;
+    let archive = name("Archive");
+    let entry = account.folders.get(&archive);
+    let generation = account.retained.current(&archive, entry.as_ref()).unwrap();
+    let lease = account
+        .retained
+        .lease(&archive, entry.as_ref(), Some(generation))
+        .await
+        .expect("a read lease can outlast rotation");
+    let _ = inventory(&account, "Sent").await;
+    let _ = inventory(&account, "Drafts").await;
+    assert!(!retained(&account, "Sent") && !retained(&account, "Drafts"));
+
+    view(&account, &["Drafts"]);
+    account.retained.advance(MIN_RESIDENCY * 2);
+    assert!(!retained(&account, "INBOX") && !retained(&account, "Archive"));
+    let scope = tokio::time::timeout(Duration::from_secs(2), wakes.next())
+        .await
+        .expect("INBOX's teardown wakes the first grant");
+    assert_eq!(scope, Some(crate::account::folder_scope(&name("Drafts"))));
+    assert!(wakes.next().now_or_never().is_none(), "one slot is back");
+    let _ = inventory(&account, "Sent").await;
+    assert!(
+        !retained(&account, "Sent"),
+        "the slot that is back belongs to the first grant"
+    );
+    let _ = inventory(&account, "Drafts").await;
+    assert!(retained(&account, "Drafts"));
+    drop(lease);
+    account.close().await.unwrap();
+}
+
 /// A hierarchy edit over a waiting folder takes it out of the queue at once,
 /// even when the edit is refused and its barrier gone before any sweep: the
 /// next waiter gets the turn instead.

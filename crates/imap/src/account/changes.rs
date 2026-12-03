@@ -121,6 +121,27 @@ pub(super) fn defer_establishment(account: &ImapAccount, scope: &CursorScope) ->
     }
 }
 
+/// Record the folders the user is viewing, each bound to its registry
+/// incarnation now, for retained-slot grant order. Folders the registry
+/// does not know and scopes owned by a sub-account are ignored: only the
+/// retained-selection owner rations anything by scope.
+pub(super) fn set_viewed_scopes(account: &ImapAccount, scopes: &[CursorScope]) {
+    let viewed = scopes
+        .iter()
+        .filter_map(|scope| {
+            match route_scope(
+                account,
+                scope,
+                bifrost_types::AccountOperation::EstablishCursor,
+            ) {
+                Ok(ScopeHandler::Folder(folder)) => account.folders.get(&folder),
+                _ => None,
+            }
+        })
+        .collect();
+    account.retained.set_viewed(viewed);
+}
+
 pub(crate) fn changes_stream(
     account: ImapAccount,
     cursor: ChangeCursor,

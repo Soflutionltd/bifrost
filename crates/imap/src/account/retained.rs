@@ -48,7 +48,12 @@
 //! in the order they first asked: every vacancy is granted to the oldest
 //! waiter without a grant, and a grant is claimed by that folder's next
 //! establishment, however late, so no other folder can take the opportunity
-//! first. While a waiter has no grant and the slots are full, the owner
+//! first. One exception: a folder the user is viewing (`set_viewed`, bound
+//! to its registry incarnation) takes the grant ahead of older waiters
+//! without one, except that no waiter is jumped twice while it keeps its
+//! place, so view changes delay any folder by at most one turn. Grants
+//! already made, residency, minting pins and pool readiness are untouched.
+//! While a waiter has no grant and the slots are full, the owner
 //! expires a live entry that has had its turn: `MIN_RESIDENCY` after the
 //! first completed inventory walk on its generation, or `MAX_HOLD` after
 //! establishment when no walk ever completed. An entry with a minting lane
@@ -139,6 +144,9 @@ struct Waiter {
     granted: bool,
     /// A minting lane already missed this turn and took the fallback.
     awaiting_wake: bool,
+    /// A viewed folder was granted ahead of this place once; no later one
+    /// may jump it again while it keeps the place.
+    bypassed: bool,
 }
 
 /// An entry removed but whose session is not back yet.
@@ -196,8 +204,13 @@ struct State {
     /// Folder names under a hierarchy barrier, with their delimiter so the
     /// barrier covers the subtree.
     barriers: Vec<(u64, MailboxName, Option<char>)>,
-    /// Folders waiting for a slot, oldest first.
+    /// Folders waiting for a slot, oldest first, except that a viewed folder
+    /// granted ahead of older waiters is moved in front of them: granted
+    /// waiters always precede ungranted ones, in the order of their grants,
+    /// which is the order `admits` and `wake_claimable` serve claims in.
     waiters: Vec<Waiter>,
+    /// The folder incarnations the user is viewing (`set_viewed`).
+    viewed: Vec<Arc<FolderEntry>>,
     wakes: Option<tokio::sync::broadcast::Sender<bifrost_types::CursorScope>>,
     closed: bool,
 }
@@ -613,7 +626,15 @@ impl RetainedSelections {
             last_asked: now,
             granted: false,
             awaiting_wake: false,
+            bypassed: false,
         });
+    }
+
+    /// Replace the folders the user is viewing. Records only: the next grant
+    /// decision (any lookup, an establishment, the sweeper) reads it, and
+    /// grants already made stand.
+    pub(crate) fn set_viewed(&self, viewed: Vec<Arc<FolderEntry>>) {
+        self.lock().viewed = viewed;
     }
 
     /// Take `folder` out of the queue; its grant, if any, passes on at the
@@ -624,14 +645,23 @@ impl RetainedSelections {
 
     /// Send `folder` to the back of the queue without a grant: its claim
     /// failed, and a folder that cannot be served must not hold the queue.
-    fn requeue(&self, folder: &MailboxName) {
+    /// The reservation ends under the same lock, so no sweep sees the folder
+    /// both at the back of the queue and still establishing (it would be
+    /// granted again with its grant uncounted).
+    fn requeue(&self, mut reservation: Reservation) {
         let mut state = self.lock();
+        let folder = &reservation.key;
         if let Some(at) = state.waiters.iter().position(|w| &w.folder == folder) {
             let mut waiter = state.waiters.remove(at);
             waiter.granted = false;
             waiter.awaiting_wake = false;
+            // A new place: the protection of the old one does not move with it.
+            waiter.bypassed = false;
             state.waiters.push(waiter);
         }
+        reservation.end(&mut state);
+        drop(state);
+        reservation.signal.notify_waiters();
     }
 
     /// Whether `folder` may take a slot now: its grant is backed by a free
@@ -912,12 +942,14 @@ impl RetainedSelections {
                     selected
                 }
                 Err(_) => {
-                    self.requeue(&key);
+                    drop(conn);
+                    self.requeue(reservation);
                     return Ok(Established::Unavailable);
                 }
             },
             Err(_) => {
-                self.requeue(&key);
+                drop(conn);
+                self.requeue(reservation);
                 return Ok(Established::Unavailable);
             }
         };
@@ -1288,7 +1320,7 @@ impl RetainedSelections {
             .waiters
             .retain(|waiter| !entries.contains_key(&waiter.folder));
         loop {
-            let Some(next) = state.waiters.iter().position(|waiter| !waiter.granted) else {
+            let Some(next) = Self::next_grantee(state) else {
                 return;
             };
             // A granted waiter whose establishment is under way already
@@ -1304,7 +1336,7 @@ impl RetainedSelections {
                 .slots
                 .saturating_sub(state.entries.len() + state.establishing.len());
             if granted < coming {
-                state.waiters[next].granted = true;
+                Self::grant(state, next);
                 continue;
             }
             let victim = state
@@ -1319,8 +1351,52 @@ impl RetainedSelections {
             if let Some(taken) = self.take(state, &victim) {
                 self.retire(taken);
             }
-            state.waiters[next].granted = true;
+            Self::grant(state, next);
         }
+    }
+
+    /// The waiter the next grant goes to: the oldest without a grant, unless
+    /// a younger one is a folder the user is viewing and no waiter it would
+    /// jump has been jumped before. An enterprise Outlook user expects the
+    /// folder in front of them to become readable first, and every other
+    /// folder still to get its turn however often the view changes: a place
+    /// held continuously without a grant has at most one younger grant
+    /// ahead of it. Read only; `grant` commits the choice, so a decision
+    /// that finds no slot to give spends no place's bypass.
+    fn next_grantee(state: &State) -> Option<usize> {
+        let mut oldest = None;
+        for (at, waiter) in state.waiters.iter().enumerate() {
+            if waiter.granted {
+                continue;
+            }
+            oldest.get_or_insert(at);
+            let viewed = waiter
+                .registry
+                .as_ref()
+                .is_some_and(|entry| state.viewed.iter().any(|seen| Arc::ptr_eq(seen, entry)));
+            if viewed {
+                return Some(at);
+            }
+            if waiter.bypassed {
+                break;
+            }
+        }
+        oldest
+    }
+
+    /// Grant the waiter at `at`. A waiter granted ahead of older ungranted
+    /// ones marks them bypassed and moves in front of them, so the queue
+    /// stays in grant order for claims.
+    fn grant(state: &mut State, at: usize) {
+        let Some(first) = state.waiters.iter().position(|waiter| !waiter.granted) else {
+            return;
+        };
+        let mut waiter = state.waiters.remove(at);
+        for skipped in &mut state.waiters[first..at] {
+            skipped.bypassed = true;
+        }
+        waiter.granted = true;
+        state.waiters.insert(first, waiter);
     }
 
     /// Release a removed entry on an owned task, so a caller cancelled after
@@ -1429,17 +1505,27 @@ struct Reservation {
     armed: bool,
 }
 
+impl Reservation {
+    /// Remove this reservation under a held state lock and disarm it; the
+    /// caller raises the signal once the lock is released.
+    fn end(&mut self, state: &mut State) {
+        if state
+            .establishing
+            .get(&self.key)
+            .is_some_and(|(_, signal)| Arc::ptr_eq(signal, &self.signal))
+        {
+            state.establishing.remove(&self.key);
+        }
+        self.armed = false;
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         if self.armed {
-            let mut state = self.owner.lock();
-            if state
-                .establishing
-                .get(&self.key)
-                .is_some_and(|(_, signal)| Arc::ptr_eq(signal, &self.signal))
-            {
-                state.establishing.remove(&self.key);
-            }
+            let owner = Arc::clone(&self.owner);
+            let mut state = owner.lock();
+            self.end(&mut state);
             drop(state);
             self.signal.notify_waiters();
         }
