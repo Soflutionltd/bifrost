@@ -1184,7 +1184,10 @@ session of its own and serves every lane of that folder from it.
   the fallback. Scoped recovery uses the same capacity policy through
   `Account::defer_establishment`, so an expired-handle read can request
   recovery without discarding the last listing while the folder waits.
-  A cursorless recovery scope is rechecked by the engine's timer.
+  A cursorless recovery scope is rechecked by the engine's timer. Deferred
+  attach uses the same policy, keeping its inventory position while sibling
+  scopes proceed. A scope waiting after an account-wide schema clear owes
+  only establishment when capacity returns.
 - Caches. A retained selection never reads or writes the MODSEQ cache
   (`FolderWalk::without_modseq_cache`): it is keyed by wire UIDVALIDITY, which
   such a folder can repeat over renumbered mail. Push keeps its own session

@@ -5,9 +5,8 @@ admission guard (below). The engine emits `MembershipGeneration` under a
 durable scope lineage ("Durable lineage ruling"); a not-sticky folder is
 served from a retained selection whose generation is stable across polls
 ("Link 2b/2c ruling"), and slots rotate fairly when such folders outnumber
-them ("Link 3 ruling"). Both halves of link 3b and links 3c-i, 3c-ii and
-3c-iii-a are built.
-Deferred attach, reattach and link 3d remain, with the smaller gaps
+them ("Link 3 ruling"). Both halves of link 3b and links 3c-i, 3c-ii, 3c-iii-a
+and 3c-iii-b are built. Reattach and link 3d remain, with the smaller gaps
 listed under "Not built".
 Owner of the item: BUG-048 in
 `notes/bugs.md`.
@@ -242,12 +241,22 @@ collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
          Removing the restart capacity check opened establishment on
          the first miss. Removing the incarnation check established on
          the replacement. Both ablations failed and were restored.
-       - **3c-iii-b, deferred attach.** Route a deferred-attach capacity
-         miss into a fenced obligation without losing its Start/Resume
-         position and without resetting rows simply because it waited.
-         Verify another scope can proceed while it is parked. Cover
-         cursorless establishments following an account-wide schema clear
-         as well, where the account reset has already paid the reset cost.
+       - **3c-iii-b, deferred attach. Built.** The deferred inventory
+         queue keeps the Start/Resume item and its scope fence, stamps a
+         capacity miss with the current incarnation, and moves the item
+         behind runnable siblings until a 30 s recheck. Using the worker's
+         queue preserves the numbered-subscriber gate and leaves no scope
+         owner or admission held during the delay. A completed schema clear
+         parks capacity misses in the supervisor's existing scope lane
+         with an establishment-only obligation, since the clear already
+         paid the reset cost. The paused-clock tests cover continued
+         sibling progress, the saved Resume cursor and a schema retry
+         under the fence the clear left. Bypassing each capacity check
+         opened establishment on its first miss and failed its test.
+         Both checks were restored. An unrelated queued attach item
+         invalidated by a schema clear still takes the existing
+         supersession path. The redundant scope reset on that path is
+         filed in `notes/todo.md`.
        - **3c-iii-c, reattach.** Stage cursorless obligations with the
          replacement topology and schedule them only after successful
          cutover, bound to the installed incarnation. Preserve existing
@@ -595,8 +604,9 @@ retained while a slot is free).
 **Not built (later links or filed).**
 - Fair rotation across more not-sticky folders than slots: built as link
   3a, with engine wake consumption in 3b and live drive deferral in 3c-i
-  and 3c-ii. Cursorless scoped recovery is in 3c-iii-a. Deferred attach and
-  reattach remain in 3c-iii-b/c, and foreground priority in 3d.
+  and 3c-ii. Cursorless scoped recovery is in 3c-iii-a and deferred attach
+  and post-clear waits are in 3c-iii-b. Reattach remains in 3c-iii-c and
+  foreground priority in 3d.
 - Part handles carry no generation; when a per-part reader is wired, minting
   them on a not-sticky folder needs a held spelling (comment at `parts.rs`).
 - UID-watermark polling (`observe`, `list_uids`) of a retained selection.

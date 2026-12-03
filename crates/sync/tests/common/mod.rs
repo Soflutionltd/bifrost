@@ -489,6 +489,8 @@ pub struct StubAccount {
     /// tokens; the explicit abort there is for the lifecycle task), so they are
     /// not among the workers `detach` waits on.
     pub memberships_stall: Mutex<Option<(Arc<tokio::sync::Notify>, Option<StallProbe>)>>,
+    /// Number of resume streams that were polled.
+    pub inventory_resume_calls: Arc<std::sync::atomic::AtomicUsize>,
     /// Number of inventory walks whose stream has begun, including resumed walks.
     pub inventory_calls: Arc<std::sync::atomic::AtomicUsize>,
     /// When set, `changes_stream` yields `changes_hook`'s events and then
@@ -710,6 +712,7 @@ impl StubAccount {
             inventory_stall: None,
             inventory_stall_probe: Arc::new(Mutex::new(None)),
             memberships_stall: Mutex::new(None),
+            inventory_resume_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             inventory_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             changes_stall: None,
             partition_stall: None,
@@ -937,15 +940,16 @@ impl Account for StubAccount {
             // Construction is also the classifier path, so defer inventory
             // work and its instrumentation until the first poll.
             let calls = Arc::clone(&self.inventory_calls);
+            let resume_calls = Arc::clone(&self.inventory_resume_calls);
             let hook = self.inventory_hook.clone();
             let stall = self.inventory_stall.clone();
             let probe = Arc::clone(&self.inventory_stall_probe);
             let scope = cursor.scope;
-            let stream =
-                stream::once(
-                    async move { stub_inventory_stream(calls, hook, stall, probe, scope) },
-                )
-                .flatten();
+            let stream = stream::once(async move {
+                resume_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                stub_inventory_stream(calls, hook, stall, probe, scope)
+            })
+            .flatten();
             Box::pin(stream) as AccountStream<InventoryEvent>
         })
     }

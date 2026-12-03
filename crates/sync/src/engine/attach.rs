@@ -836,16 +836,28 @@ pub(super) async fn run_deferred_inventory_establishment(
     let shutdown = ctx.shutdown.clone();
     let throttles = Arc::clone(&ctx.throttles);
     let writer_tx = ctx.writer();
-    // The walks run one after another, so a scope held by a throttle on IT
-    // ALONE (a key the account declares for that scope, such as one mailbox's
-    // budget) goes to the back of the queue instead of being slept on: the
-    // scopes behind it are not held and should not wait. Only once every
-    // queued scope has been found held in a row does the worker sleep, until
-    // the earliest of those holds lifts.
-    let mut queue: std::collections::VecDeque<DeferredInventory> = scopes.into();
-    let mut held_in_a_row = 0_usize;
-    let mut earliest_hold: Option<std::time::Duration> = None;
-    'queue: while let Some(mut inventory) = queue.pop_front() {
+    // A delayed item keeps its position and fences, but owns no resources.
+    // Take the first runnable item so a capacity or throttle wait cannot
+    // delay an unrelated folder's initial listing.
+    let mut queue: std::collections::VecDeque<_> = scopes
+        .into_iter()
+        .map(|inventory| (inventory, tokio::time::Instant::now(), None))
+        .collect();
+    'queue: while !queue.is_empty() {
+        let now = tokio::time::Instant::now();
+        let Some(index) = queue.iter().position(|(_, until, _)| *until <= now) else {
+            let until = queue
+                .iter()
+                .map(|(_, until, _)| *until)
+                .min()
+                .expect("nonempty queue");
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep_until(until) => {}
+            }
+            continue;
+        };
+        let (mut inventory, _, parked_generation) = queue.remove(index).expect("ready item");
         // Subscription is not permanent: the last reader may leave during a
         // walk or between scopes. Keep undelivered work here until a reader
         // joins, without spending recovery retries or polling the provider.
@@ -855,6 +867,11 @@ pub(super) async fn run_deferred_inventory_establishment(
         let scope = inventory.scope().clone();
         if shutdown.is_cancelled() {
             return;
+        }
+        if cursors.lifecycle_epoch(&scope) != inventory.epoch
+            || parked_generation.is_some_and(|generation| generation != account.load().generation())
+        {
+            continue;
         }
         // Superseded before it was popped: a reset or deletion of this scope
         // closed since attach recorded the item. Skip the walk and hand the
@@ -866,7 +883,8 @@ pub(super) async fn run_deferred_inventory_establishment(
             let request = SupervisorRequest::EstablishIfAbsent {
                 scope,
                 epoch: inventory.epoch,
-                generation: None,
+                generation: parked_generation,
+                after_schema_reset: false,
             };
             tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -924,7 +942,7 @@ pub(super) async fn run_deferred_inventory_establishment(
             };
             let Some(admission) = admission else {
                 drop(owner_guard);
-                queue.push_back(inventory);
+                queue.push_back((inventory, tokio::time::Instant::now(), parked_generation));
                 continue 'queue;
             };
             let admitted = match admission {
@@ -934,33 +952,25 @@ pub(super) async fn run_deferred_inventory_establishment(
                 Err(super::drive_start::StartRefused::Held { until, .. }) => {
                     // Never sleep out a hold while owning the scope.
                     drop(owner_guard);
-                    let wait = until.saturating_duration_since(tokio::time::Instant::now());
-                    queue.push_back(inventory);
-                    held_in_a_row += 1;
-                    earliest_hold = Some(earliest_hold.map_or(wait, |e| e.min(wait)));
-                    if held_in_a_row >= queue.len() {
-                        let sleep_for = earliest_hold.take().unwrap_or_default();
-                        held_in_a_row = 0;
-                        tokio::select! {
-                            () = shutdown.cancelled() => return,
-                            () = tokio::time::sleep(sleep_for) => {}
-                        }
-                    }
+                    queue.push_back((inventory, until, parked_generation));
                     continue 'queue;
                 }
             };
-            held_in_a_row = 0;
-            earliest_hold = None;
             // Preempted while waiting for admission: give the scope up to the
             // recovery path and come back to it.
             if walk.is_cancelled() && !shutdown.is_cancelled() {
                 drop(admitted);
-                queue.push_back(inventory);
+                queue.push_back((inventory, tokio::time::Instant::now(), parked_generation));
                 continue 'queue;
             }
             let acc_arc = &admitted.incarnation;
             walked_generation = acc_arc.generation();
             let acc: &dyn Account = acc_arc.as_ref().as_ref();
+            if cursors.lifecycle_epoch(&scope) != inventory.epoch
+                || parked_generation.is_some_and(|generation| generation != walked_generation)
+            {
+                continue 'queue;
+            }
             // The pre-walk fence check again, now that every wait above - a
             // pause, a throttle, admission - is behind us. A reset can commit
             // inside any of them (a schema reset parked under a pause runs the
@@ -974,6 +984,14 @@ pub(super) async fn run_deferred_inventory_establishment(
             if coverage.scope_fence(&scope) != inventory.fence {
                 drop(admitted);
                 break Ok(crate::multiplexer::FusionOutcome::Invalidated);
+            }
+            if acc.defer_establishment(&scope) {
+                queue.push_back((
+                    inventory,
+                    tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK,
+                    Some(walked_generation),
+                ));
+                continue 'queue;
             }
             let fusion = crate::multiplexer::InventoryFusion {
                 expected_fence: inventory.fence,
@@ -1010,7 +1028,7 @@ pub(super) async fn run_deferred_inventory_establishment(
                 // Preempted mid-walk by a recovery path. It owns the scope
                 // now; this item comes back round and finds it established,
                 // or walks it again.
-                queue.push_back(inventory);
+                queue.push_back((inventory, tokio::time::Instant::now(), parked_generation));
                 continue 'queue;
             }
             break result;
@@ -1020,7 +1038,7 @@ pub(super) async fn run_deferred_inventory_establishment(
                 // Preserve Start versus Resume and the fence. If a reset or
                 // deletion superseded this walk, the next queue turn hands it
                 // to the listener instead of resurrecting an obsolete cursor.
-                queue.push_back(inventory);
+                queue.push_back((inventory, tokio::time::Instant::now(), parked_generation));
             }
             // A reset or deletion superseded the walk. Hand it to the listener
             // with no admission or activity held; it establishes only if the
@@ -1029,7 +1047,8 @@ pub(super) async fn run_deferred_inventory_establishment(
                 let request = SupervisorRequest::EstablishIfAbsent {
                     scope,
                     epoch: inventory.epoch,
-                    generation: None,
+                    generation: parked_generation,
+                    after_schema_reset: false,
                 };
                 tokio::select! {
                     () = shutdown.cancelled() => return,

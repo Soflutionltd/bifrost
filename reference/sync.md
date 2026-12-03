@@ -1517,6 +1517,16 @@ and the accompanying warning is what tells the consumer to reconcile.
   admission between checks and spends no repair attempts. The supervisor
   checks the captured scope lifecycle epoch and account generation before
   resuming the ordinary recovery path.
+- **Capacity during deferred attach and after a schema clear.** Deferred
+  attach keeps the original Start or Resume item and its scope fence in the
+  inventory queue. A capacity miss delays that item by 30 seconds while
+  runnable sibling scopes proceed. Nothing is reset on a miss, and the
+  retry checks the scope lifecycle and account incarnation before opening
+  inventory. It still requires a numbered subscriber. After an account-wide
+  schema clear, a cursorless scope that misses capacity is rechecked through
+  the supervisor with the same lifecycle and incarnation checks. It owes
+  establishment only and skips the per-scope and account resets. Neither wait
+  holds a scope owner, scheduler admission or the reopen lock.
 - **Scope lifecycle** events from `Account::scope_lifecycle_stream`.
   `Created` and `Renamed` consult the account's cursor model: the shapes
   (`Folder`, each `FolderType` object type, `Query`, wide) that discovery
@@ -2851,8 +2861,10 @@ the completed-reset generation; at listener execution a newer committed reset
 turns the obligation into establish-if-absent work rather than clearing freshly
 rebuilt state again. Provider deletion removes parked scope entries and
 execution rechecks epochs. If another pause declines only the establishments of
-an already completed reset, those entries park as scope repairs; resuming does
-not repeat the clear. Pinned by
+an already completed reset, those entries park as incarnation-bound scope
+repairs. The timer re-offers establishment after 30 seconds once the account
+is running. The retry skips both the account clear and the per-scope reset.
+Pinned by
 `schema_recovery_reaching_a_paused_account_deletes_nothing_and_runs_after_resume`,
 `a_pause_landing_mid_schema_recovery_waits_for_it_instead_of_stranding_scopes`,
 `a_schema_reset_whose_clear_keeps_failing_pauses_and_owes_its_scopes` and
@@ -2871,9 +2883,10 @@ directives and an unbounded pause would hold `RestartAccount` behind it. Under
 the reopen lock the request skips a registered scope (restarting a live cursor
 would reset healthy state; the check is made there, not in the task, so a
 replacement established while the request was queued is safe) and a stale
-epoch, then RESTARTS the scope - its durable row reset, not resumed, since the
-obligation can be a declined `RestartScope` whose row is what must go - with
-the decline check again should the account be paused once more. FIFO plus
+epoch. Ordinary requests restart the scope because a declined `RestartScope`
+can owe deletion of the durable cursor. Requests owed by a completed schema
+clear go directly to establishment. Both paths can defer again under a pause
+or a capacity miss. FIFO plus
 deletion's `unpark` protect deletions preceding the park; the epoch
 additionally protects a deletion after the task has claimed and queued its
 request. Tasks leave through the shutdown token, so detach never waits on one.

@@ -11,8 +11,6 @@ use crate::engine::establish::run_establish;
 /// declined `RestartScope` of a cursorless scope - a deferred inventory whose
 /// stored resume cursor was rejected, say - whose durable row is exactly what
 /// must go; establishing over it would resume the row the directive condemned.
-/// After an account reset the row is already gone and the restart's reset is
-/// a no-op.
 ///
 /// The epoch is checked twice. Before anything moves, so a deleted or
 /// registered scope is not reset at all; and again AFTER the walk fence is
@@ -25,27 +23,10 @@ pub(crate) async fn establish_if_absent(
     scope: CursorScope,
     epoch: crate::cursor::LifecycleEpoch,
 ) -> RecoveryFollowUp {
-    establish_if_absent_inner(ctx, scope, epoch, true).await
-}
-
-pub(super) async fn establish_if_absent_after_schema_reset(
-    ctx: &RecoveryContext<'_>,
-    scope: CursorScope,
-    epoch: crate::cursor::LifecycleEpoch,
-) -> RecoveryFollowUp {
-    establish_if_absent_inner(ctx, scope, epoch, false).await
-}
-
-async fn establish_if_absent_inner(
-    ctx: &RecoveryContext<'_>,
-    scope: CursorScope,
-    epoch: crate::cursor::LifecycleEpoch,
-    allow_schema_reset: bool,
-) -> RecoveryFollowUp {
     if ctx.cursors.lifecycle_epoch(&scope) != epoch || ctx.cursors.snapshot(&scope).is_some() {
         return RecoveryFollowUp::None;
     }
-    if defer_scope_establishment(ctx, &scope, epoch) {
+    if defer_scope_establishment(ctx, &scope, epoch, false) {
         return RecoveryFollowUp::None;
     }
     let Some(activity) = begin_scope_repair(ctx, &scope) else {
@@ -71,18 +52,16 @@ async fn establish_if_absent_inner(
         }
         break stored;
     };
-    let schema_error = match stored {
-        Err(Error::SchemaIncompatible) => Some(crate::engine_errors::cursor_decode_failure(
-            bifrost_types::AccountOperation::EstablishCursor,
-        )),
+    let incompatible = match stored {
+        Err(Error::SchemaIncompatible) => true,
         Ok(Some(cursor)) => crate::engine_errors::classify_envelope(
             &cursor,
             crate::engine_errors::CursorOrigin::Stored,
             bifrost_types::AccountOperation::EstablishCursor,
             &scope,
         )
-        .err(),
-        Ok(None) => None,
+        .is_err(),
+        Ok(None) => false,
         Err(error) => {
             tracing::warn!(target: "bifrost.sync.changes", account = ?ctx.account_id,
                 scope = ?scope, error = %error, "cannot classify stored scope before restart");
@@ -99,19 +78,7 @@ async fn establish_if_absent_inner(
             return RecoveryFollowUp::None;
         }
     };
-    if let Some(error) = schema_error {
-        if !allow_schema_reset {
-            broadcast_terminated(
-                &ctx.delivery,
-                EventScope::Cursor(scope.clone()),
-                crate::engine_errors::recovery_exhaustion_error(
-                    error,
-                    scope,
-                    bifrost_types::AccountOperation::EstablishCursor,
-                ),
-            );
-            return RecoveryFollowUp::None;
-        }
+    if incompatible {
         return Box::pin(super::schema::handle_schema_incompatible(
             ctx,
             HashMap::from([(scope, epoch)]),
@@ -132,7 +99,7 @@ async fn establish_if_absent_inner(
         return RecoveryFollowUp::None;
     }
     let admitted = ctx.control.admitted_by(&activity);
-    re_establish_scope_inner(ctx, scope, &admitted, walk_fence, allow_schema_reset).await;
+    re_establish_scope_with_backoff(ctx, scope, &admitted, walk_fence).await;
     RecoveryFollowUp::None
 }
 
@@ -143,14 +110,24 @@ pub(super) fn defer_scope_establishment(
     ctx: &RecoveryContext<'_>,
     scope: &CursorScope,
     epoch: crate::cursor::LifecycleEpoch,
+    after_schema_reset: bool,
 ) -> bool {
     let current = ctx.current.load();
     if !current.defer_establishment(scope) {
         return false;
     }
     if ctx.cursors.snapshot(scope).is_none() {
-        ctx.deferred_repairs
-            .park(scope.clone(), epoch, Some(current.generation()), ctx.slot);
+        if after_schema_reset {
+            ctx.deferred_repairs.park_after_schema_reset(
+                scope.clone(),
+                epoch,
+                current.generation(),
+                ctx.slot,
+            );
+        } else {
+            ctx.deferred_repairs
+                .park(scope.clone(), epoch, Some(current.generation()), ctx.slot);
+        }
     }
     true
 }

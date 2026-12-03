@@ -15,8 +15,10 @@ pub(super) use scoped::{disable_scope, re_establish_scope_with_backoff};
 
 pub(crate) use dispatch::handle_account_error;
 pub(super) use dispatch::stale_generation;
+pub(super) use parked::CAPACITY_RECHECK;
 pub(crate) use parked::ResetCount;
 pub(crate) use parked::{DeferredSchemaReset, DeferredScopeRepairs};
+pub(super) use schema::establish_if_absent_after_schema_reset;
 pub(crate) use schema::run_parked_schema_reset;
 pub(crate) use scoped::establish_if_absent;
 
@@ -53,9 +55,8 @@ pub(crate) enum RecoveryFollowUp {
     ParkSchemaReset(HashMap<CursorScope, crate::cursor::LifecycleEpoch>),
     /// Several cursorless establishments declined under a pause: what a parked
     /// schema reset, finding a reset already committed since its decline, owes
-    /// when a second pause refuses the establishments it runs instead. Each is
-    /// parked as its own [`RecoveryFollowUp::ParkScope`]; this is only the
-    /// batched form, since one dispatch can decline many.
+    /// when a second pause refuses the establishments it runs instead.
+    /// Each recheck still owes only establishment after the clear.
     ParkScopes(HashMap<CursorScope, crate::cursor::LifecycleEpoch>),
 }
 

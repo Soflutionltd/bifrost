@@ -181,8 +181,10 @@ impl AccountSlot {
                 self.deferred_repairs.park(scope, epoch, None, self);
             }
             RecoveryFollowUp::ParkScopes(scopes) => {
+                let generation = self.current.load().generation();
                 for (scope, epoch) in scopes {
-                    self.deferred_repairs.park(scope, epoch, None, self);
+                    self.deferred_repairs
+                        .park_after_schema_reset(scope, epoch, generation, self);
                 }
             }
             RecoveryFollowUp::ParkSchemaReset(scopes) => self.deferred_schema_reset.park(

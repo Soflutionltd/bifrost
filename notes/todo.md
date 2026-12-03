@@ -736,6 +736,14 @@ Narrow edge cases, audits with no known defect, and design work.
   syntax and parser overhead are outside the literal ceiling. Incremental
   delivery needs a chunk-aware parser and dispatch contract: design work,
   suggested for the technical-specification track.
+- **A schema clear can leave a redundant scope restart for other queued
+  attach work.** Schema recovery in `crates/sync/src/engine/recovery/schema.rs`
+  owes its trigger and registered scopes. A different cursorless item still
+  in the attach queue observes the moved fence in
+  `crates/sync/src/engine/attach.rs` and sends the ordinary establish-if-absent
+  request. That path resets the scope even though the account clear removed
+  its old row. It also handles fences raised by a real scoped restart, so
+  skipping the reset requires evidence of what superseded the queued item.
 - **Ledger-held barrier incidents survive an account schema reset unchanged.**
   The writer now refuses `RecordBarrier` / `CrossWaivedBarriers` from a walk a
   reset replaced, but an incident admitted before the reset stays in the ledger

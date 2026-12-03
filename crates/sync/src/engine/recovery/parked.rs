@@ -22,10 +22,11 @@ pub(crate) struct DeferredScopeRepairs {
 struct RepairStamp {
     epoch: crate::cursor::LifecycleEpoch,
     generation: Option<crate::types::AccountGeneration>,
+    after_schema_reset: bool,
 }
 
 // Ordinary session returns need not produce a provider wake.
-const CAPACITY_RECHECK: Duration = Duration::from_secs(30);
+pub(in crate::engine) const CAPACITY_RECHECK: Duration = Duration::from_secs(30);
 
 impl DeferredScopeRepairs {
     pub(crate) fn new() -> Self {
@@ -59,14 +60,40 @@ impl DeferredScopeRepairs {
         generation: Option<crate::types::AccountGeneration>,
         slot: &AccountSlot,
     ) {
-        let stamp = RepairStamp { epoch, generation };
+        self.park_inner(scope, epoch, generation, false, slot);
+    }
+
+    pub(in crate::engine) fn park_after_schema_reset(
+        &self,
+        scope: CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+        generation: crate::types::AccountGeneration,
+        slot: &AccountSlot,
+    ) {
+        self.park_inner(scope, epoch, Some(generation), true, slot);
+    }
+
+    fn park_inner(
+        &self,
+        scope: CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+        generation: Option<crate::types::AccountGeneration>,
+        after_schema_reset: bool,
+        slot: &AccountSlot,
+    ) {
+        let stamp = RepairStamp {
+            epoch,
+            generation,
+            after_schema_reset,
+        };
         {
             let mut parked = self.guard();
             if parked.get(&scope).is_some_and(|pending| {
                 *pending == stamp
                     || pending.epoch > epoch
                     || (pending.epoch == epoch
-                        && generation.is_none()
+                        && (generation.is_none() || after_schema_reset)
+                        && !pending.after_schema_reset
                         && pending.generation == Some(slot.current.load().generation()))
             }) {
                 return;
@@ -91,7 +118,7 @@ impl DeferredScopeRepairs {
             }
             tokio::select! {
                 () = shutdown.cancelled() => {},
-                _ = reopen_tx.send(SupervisorRequest::EstablishIfAbsent { scope, epoch, generation }) => {},
+                _ = reopen_tx.send(SupervisorRequest::EstablishIfAbsent { scope, epoch, generation, after_schema_reset }) => {},
             }
         });
     }
@@ -248,6 +275,7 @@ mod tests {
         let stamp = RepairStamp {
             epoch: crate::cursor::LifecycleEpoch::for_test(3),
             generation: None,
+            after_schema_reset: false,
         };
         repairs.guard().insert(SCOPE, stamp);
         assert!(!repairs.claim(

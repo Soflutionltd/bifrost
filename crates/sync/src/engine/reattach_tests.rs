@@ -2101,3 +2101,114 @@ async fn cursorless_capacity_waits_retry_without_repair_and_respect_scope_and_ac
     assert!(fixture.slot.cursors.snapshot(&replaced).is_none());
     fixture.engine.detach(&fixture.id).await.expect("detach");
 }
+
+#[tokio::test(start_paused = true)]
+async fn deferred_attach_capacity_wait_preserves_resume_and_serves_its_sibling() {
+    use std::sync::atomic::AtomicBool;
+
+    let waiting = CursorScope::Folder(bifrost_types::FolderId("waiting".into()));
+    let sibling = CursorScope::Folder(bifrost_types::FolderId("sibling".into()));
+    let available = Arc::new(AtomicBool::new(false));
+    let mut account = common::StubAccount::new(vec![waiting.clone(), sibling.clone()]);
+    account.establishment = |_| CursorEstablishment::EstablishViaInventory;
+    account.inventory_hook = Some(common::establishing_inventory());
+    account.resume_inventory = true;
+    account.defer_establishment_hook = Some({
+        let available = Arc::clone(&available);
+        let waiting = waiting.clone();
+        Arc::new(move |scope| scope == &waiting && !available.load(Ordering::SeqCst))
+    });
+    let account = Arc::new(account);
+    let engine = SyncEngine::builder().build().expect("engine");
+    let id = AccountId("capacity-resume".into());
+    let saved = common::cursor_for(&waiting, b"saved");
+    engine
+        .checkpoints
+        .put_change_cursor(&id, saved.clone())
+        .await
+        .expect("seed resume");
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![Arc::clone(&account)])),
+        )
+        .await
+        .expect("attach");
+    let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+    let fence = slot.coverage.scope_fence(&waiting);
+    let _consumer = engine.account_changes_stream(&id).expect("subscribe");
+    turns().await;
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 1);
+    assert!(slot.cursors.snapshot(&sibling).is_some());
+    assert!(slot.cursors.snapshot(&waiting).is_none());
+    step(30).await;
+    assert_eq!(account.inventory_resume_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(slot.coverage.scope_fence(&waiting), fence);
+    assert_eq!(
+        engine
+            .checkpoints
+            .get_change_cursor(&id, &waiting)
+            .await
+            .expect("read resume"),
+        Some(saved),
+    );
+
+    available.store(true, Ordering::SeqCst);
+    step(30).await;
+    assert_eq!(account.inventory_resume_calls.load(Ordering::SeqCst), 1);
+    assert!(slot.cursors.snapshot(&waiting).is_some());
+    engine.detach(&id).await.expect("detach");
+}
+
+#[tokio::test(start_paused = true)]
+async fn schema_clear_capacity_wait_preserves_the_committed_clear_and_serves_its_sibling() {
+    use std::sync::atomic::AtomicBool;
+
+    let waiting = CursorScope::Folder(bifrost_types::FolderId("waiting".into()));
+    let sibling = CursorScope::Folder(bifrost_types::FolderId("sibling".into()));
+    let available = Arc::new(AtomicBool::new(false));
+    let mut account = account();
+    account.defer_establishment_hook = Some({
+        let available = Arc::clone(&available);
+        let waiting = waiting.clone();
+        Arc::new(move |scope| scope == &waiting && !available.load(Ordering::SeqCst))
+    });
+    let account = Arc::new(account);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::clone(
+        &account,
+    )])))
+    .await;
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    let epoch = ctx.cursors.lifecycle_epoch(&waiting);
+    let before = ctx.deferred_schema_reset.completed();
+    {
+        let _lock = ctx.reopen_lock.lock().await;
+        let followup = handle_schema_incompatible(
+            &ctx,
+            HashMap::from([
+                (waiting.clone(), epoch),
+                (sibling.clone(), ctx.cursors.lifecycle_epoch(&sibling)),
+            ]),
+        )
+        .await;
+        ctx.park_followup(followup);
+    }
+    let completed = ctx.deferred_schema_reset.completed();
+    assert!(completed > before);
+    assert!(ctx.cursors.snapshot(&sibling).is_some());
+    assert!(ctx.cursors.snapshot(&waiting).is_none());
+    assert_eq!(calls(&account), 1);
+    let fence = ctx.coverage.scope_fence(&waiting);
+    turns().await;
+    step(30).await;
+    assert_eq!(calls(&account), 1);
+
+    available.store(true, Ordering::SeqCst);
+    step(30).await;
+    assert!(ctx.cursors.snapshot(&waiting).is_some());
+    assert_eq!(calls(&account), 2);
+    assert_eq!(ctx.coverage.scope_fence(&waiting), fence);
+    assert_eq!(ctx.deferred_schema_reset.completed(), completed);
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
