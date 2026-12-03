@@ -37,17 +37,6 @@ not verified against the code. Verification happens when an item is worked.
 Items that leak something or report success for something that did not
 happen, plus one surface gap that matters if the consumer relies on it.
 
-- **A reattach guard dropped off-runtime restores orphans without the lock
-  even when a runtime exists.** `crates/sync/src/engine/reattach/guard.rs`,
-  `ReattachGuard`'s `Drop`. It picks the no-runtime branch with
-  `Handle::try_current()`, which only says whether the DROPPING thread has a
-  runtime entered. A guard dropped on a plain thread while the engine's
-  runtime is live (a future moved to and dropped on a non-runtime thread)
-  skips the deletes and the owed close, and restores the handles unlocked, so
-  a reattach on the runtime between its snapshot and its `replace` can erase
-  them. The branch's comment assumes no runtime means nothing concurrent. A
-  fix would capture the runtime `Handle` when the guard is built (always
-  inside the reattach's async body) and always spawn on it.
 - **An aborted ack writer's store work can outlive its future.**
   `crates/sync/src/engine/teardown.rs`, `crates/sync/src/cursor/store.rs`.
   Detach and failed attach now join an aborted writer before releasing the id,
@@ -94,18 +83,6 @@ happen, plus one surface gap that matters if the consumer relies on it.
 ## 2. Blocked on a live probe
 
 Nothing hermetic can settle these.
-
-- **Graph REST move: does `ErrorItemNotFound` name the source only?**
-  `crates/graph/src/account/mutate.rs` `skips_absent_write` files a move
-  answered with native `ErrorItemNotFound` as `Skipped` (subject gone), on the
-  premise that only the source's absence produces that code and a missing
-  destination answers otherwise. If Graph answers `ErrorItemNotFound` for a
-  destination folder that does not exist (or is not addressable, such as a
-  public folder's bare EWS id sent to REST), a move into it reports a false
-  "already gone" and the message stays where it was. Surfaced by the
-  public-folder write spar. Needs a live probe of `/messages/{id}/move` against
-  a deleted destination; if it fires, absence needs independent source
-  evidence (a by-id read) before `Skipped`.
 
 - **Graph public-folder mail writes over EWS: live Exchange verification.**
   The chain is built and hermetically pinned; these remain unverified and
@@ -355,53 +332,12 @@ face.
   `Application::from_leaf`, reading as `NotApplied` although the write may
   have landed. Both predate the cancel leg's record; found in its spar.
 
-- **EWS release treats a subscription ownership denial as retryable cleanup.**
-  In `crates/graph/src/account/ews_stream.rs`, a buffered Unsubscribe that
-  returns `ErrorSubscriptionAccessDenied` leaves the release entry Orphaned
-  just like a transient failure. The next session and account close can
-  retry that same ID under the same account. Decide how release should retire
-  a permanently denied ID while preserving transient cleanup retries.
-- **IMAP `draft_create` is frozen at open while Drafts resolves live.**
-  `capabilities.rs` sets `draft_create: has_drafts` from the open-time
-  registry, but the door resolves `role_entry(Drafts)` at call time. A Drafts
-  folder created or gaining `\Drafts` mid-session stays refused by the flag
-  until reopen; one that vanishes is refused at runtime with
-  `MissingMailboxRole`, which is fine. Found in the UIDPLUS-gate spar.
-- **JMAP activation-only filter_update reports a clean enable for a missing
-  script.** An activation-only `SieveScript/set` sends no update map and
-  relies on `onSuccessActivateScript`; draft 14 has the server ignore an id
-  that names no script, so the answer carries no `notUpdated` and
-  `filters::update` (`crates/jmap/src/sync/filters.rs`) returns an empty
-  `Updated`. Create already checks `isActive` in `created`; update does not
-  look for activation evidence in `updated`. Found while sparring the IMAP
-  ManageSieve filter doors; not verified against a server.
 - **Partial-commit records on ManageSieve writes cannot name the script.**
   `ErrorScope` has no filter or script variant, so the staged-create records
   in `crates/imap/src/account/sieve.rs` use `StepTargets::unknown()`: a
   caller learns a staging script may be left but not which one. A
   `ErrorScope::Filter` variant would let the record carry the staging and
   destination names. Also a ledger wire-tag addition.
-- **IMAP registry readers outside the container doors ignore the stale
-  mark.** A failed post-write re-LIST marks `FolderRegistry` stale, and
-  `containers_list` plus the name-resolving container doors re-LIST first
-  (`crates/imap/src/account/containers.rs`, `reconcile_if_stale`). Scope
-  discovery (`scopes.rs`) and Sent / Drafts / Trash role resolution read the
-  registry directly, so until someone lists folders they can use pre-edit
-  names, e.g. filing a Sent copy into a mailbox recreated under an old name.
-  The same staleness existed when the door returned the refresh failure as
-  `Err`. Found in the container-refresh spar.
-- **IMAP `container_create` returns the requested name, not the server's.**
-  The id is built from the CREATE argument. An IMAP4rev2 server can normalize
-  the name and report the stored one via LIST `OLDNAME`; the returned
-  `Created::identified` then names a mailbox that does not exist, on the
-  success path as well as after a failed re-LIST. Mapping the re-LIST's
-  answer back to the created mailbox, or returning `Created` without an id
-  when it cannot be established, would fix it.
-- **`replace_personal` keeps stale shared rows after a shared-folder edit.**
-  A rename or delete of a folder under a foreign namespace succeeds, and the
-  successful personal re-LIST retains every shared entry it did not list
-  (`FolderRegistry::replace_personal`), so the old shared row survives until
-  reopen. The container doors do not restrict operands to personal folders.
 - **A Graph send whose draft create lost its id still has no resume handle.**
   A refused Graph send now names its draft by a handle `draft_send` takes
   back, so retries leave one draft (reference/graph.md, "Partial commitment
@@ -412,12 +348,6 @@ face.
   single-value extended property carrying a client token) that a retry can
   look up before creating again; `send_raw_message`'s MIME import path would
   need its own check.
-- **JMAP `draft_send` refuses a schedule.** `pim_methods.scheduled_draft_send`
-  is false on JMAP although `scheduled_send` is true: a held
-  `EmailSubmission` needs an explicit envelope from the identity, which
-  `send_message` builds and `draft_send` does not. Building that envelope
-  from the draft's own headers would let JMAP resume a scheduled send on its
-  draft the way Graph does.
 - **Submission legs read `NotApplied` on a decoded failure that does not prove
   refusal.** `Application::from_leaf` classifies anything without InFlight,
   unreadable-success or Reconcile evidence as `NotApplied`, so a decoded 5xx
@@ -426,46 +356,9 @@ face.
   have queued the message. A consumer that resumes on that evidence can
   submit twice. The question is cross-provider: should a submission leg read
   `Uncertain` unless the answer proves refusal (a 4xx naming the request)?
-- **A campaign target's failure carries no error of its own.**
-  `MutationReport::targets` names each target's outcome, but a
-  `FailedTerminal` or `BlockedByEngine` row has no `AccountError`: the
-  campaign keeps only the first error (`MutationReport::error`) and the
-  partial-commit records. A client that wants to say why one message of forty
-  failed (permission denied versus unsupported) cannot. The fix would retain
-  the latest classified error per target in the row; the cost is one
-  `AccountError` per failed target.
-- **The public read-back guards still report counts only.**
-  `run_readback_guard`, `run_move_readback_guard` and
-  `run_destroy_readback_guard` (`crates/sync/src/mutation/readback.rs`)
-  return `ReadbackOutcome { skipped, still_failed, uncertain }` as bare
-  counts, while the campaign that uses the same observations now reports
-  per target. A consumer driving the guards directly cannot tell which ids
-  were reconciled.
 
 ### Engine behaviour
 
-- **`PauseReason::TenantThrottle` has no producer.** `crates/sync/src/consumer.rs`
-  documents it as "Engine paused this account because a tenant-level throttle
-  covers it. Resumes automatically once the throttle clears", but nothing in
-  the workspace constructs it, and no engine path auto-resumes a pause.
-  Tenant throttles are honoured today as throttle holds, not as a boundary
-  pause. Either an engine path pauses and auto-resumes on a tenant hold (and
-  must then not be undone by a consumer `resume`), or the variant promises a
-  behaviour nobody implements.
-- **Graph and JMAP keep the no-op `push_withdraw_scope`.** `DisableScope` now
-  calls `Account::push_withdraw_scope` and re-establishment calls
-  `push_restore_scope`; only IMAP implements them. Graph webhook: a withdrawn
-  shared folder's row stays leased and renewed; renewal can PATCH or recreate
-  it after 404/410, a nonterminal failure feeds `UnitFailed` and an
-  `Incomplete` renewal-lane end, and a throttle hold checked per row can delay
-  siblings in the same pass (`crates/graph/src/account/push/renewal.rs`). A fix
-  withdraws the scope from this incarnation's lease scope sets under the
-  exchange lock, releases the row's current server id when its last live
-  lease leaves, and keeps a failed DELETE as condemned cleanup debt retried
-  apart from the live group. Graph EWS: drop the folder from the registered
-  sets and bump topology. JMAP (`crates/jmap/src/sync/push.rs`): narrow the
-  WebSocket data-type union when the withdrawn scope was the last user of a
-  type. Google's mailbox-wide `users.watch` correctly stays a no-op.
 - **Reattach loses or over-asks push intent.** `crates/sync/src/engine/reattach/transaction.rs`
   recreation re-subscribes `record.scopes` filtered by raw discovery and
   writes back only what the replacement accepted, dropping a record whose
@@ -484,12 +377,6 @@ face.
   needs the scope's lifecycle epoch carried in the directive and checked at
   dispatch under the reopen lock. Neighbour of the section 5 entry on
   consumer-injected terminations lacking incarnation attribution.
-- **IMAP NOTIFY refusals are pinned on the selected folder.**
-  `crates/imap/src/account/push.rs`, `push_stream`: a `NOTIFY SET` naming
-  several mailboxes that fails with `DisableScope` is classified through
-  `notify_failure(e, &folder, ..)` and excludes the SELECTed folder, whichever
-  listed mailbox the server actually objected to. Check whether the response
-  identifies the mailbox, and attribute to it when it does.
 - **A campaign whose forwarded directive pauses the account parks before
   read-back.** In `run_bulk_pipeline` (`crates/sync/src/engine/bulk.rs`) the
   loop checks `aborting()` and awaits `wait_until_running` before reaching
@@ -566,33 +453,12 @@ face.
   seen because there is no EWS flag writer. Link 2 shipped the shared flag
   projection and the public FlagsOnly verdict now uses that projection.
 
-- **A Graph move whose destination vanishes mid-flight is filed `Skipped`.**
-  Moves now prove the destination before sending, but a folder deleted
-  between that proof and the `$batch` move still answers `ErrorItemNotFound`,
-  which both the bulk classifier (`skips_absent_write`) and the typed path
-  read as subject absence, so the message is reported vanished while it sits
-  in its source folder. Predates the public-folder chain and affects every
-  folder. Candidate fix (sparred, not built): on an ambiguous move 404,
-  check the source directly; only a confirmed-absent source is `Skipped`,
-  otherwise keep `Failed`. Mind the typed progress ledger, which drops
-  skipped legs.
-
 - **Admit Graph rule destinations by mail-folder namespace.**
   `account/filters.rs` copies `FilterAction::MoveTo` directly into the
   Graph rule's `moveToFolder` field. A public container selected from
   discovery would send an EWS folder ID in the Graph rule request. Check
   both create and update and refuse public destinations before REST. This
   is outside the public-folder mail mutation doors.
-
-- **Require source-correlated absence evidence from EWS mail hydration.**
-  EWS single-item reads still use the shared error scan. It can classify an
-  ErrorItemNotFound from a different response message as the requested
-  item's NotFound. A bare EWS endpoint HTTP 404 also inherits the message
-  resource from the request scope through net's status fallback. Both
-  currently look like acknowledged message absence to destroy read-back.
-  Tighten GetItem failure correlation and keep endpoint 404 separate from
-  item absence. The Link 2 write verdict already requires a source-bound
-  response before it skips a write.
 
 ## 5. Low priority
 
@@ -679,31 +545,19 @@ Narrow edge cases, audits with no known defect, and design work.
   check whether any server attaches it to a tagged NO and what recovery that
   would wrongly request.
 
-- **`PushDisconnected` can misstate a partial registration failure.** A
-  Registration lane whose maintenance pass ends `Incomplete` (Graph renewal
-  retiring one row while siblings stay live) goes `Down` through the generic
-  arm of `drive_lane` in `crates/sync/src/push/supervisor.rs`, and the first
-  down edge broadcasts "push transport disconnected" although the transport
-  and the other registrations are fine. The edge fires only on the aggregate
-  first-down transition, so consumers cannot pair it with a preceding
-  `PushDegraded`. A truthful wording, or a distinct notice for "maintenance
-  backing off", would fix it.
-- **JMAP `Projection::FlagsOnly` drops the Email state its flags came from.**
-  `crates/jmap/src/sync/hydrate.rs` mints `fingerprint.server_version` from the
-  `Email/get` state on `Projection::Metadata`, but the flags-only result
-  discards it, so a consumer that refreshes flags before a caller-versioned
-  flag write must use `Metadata` to get a token from the same response. Every
-  advertised JMAP door does have a usable read-side version; this is a
-  projection gap, not an unusable door. Decide whether `FlagsOnly` carries the
-  state too.
-
-- **SMTP submission `SubmissionStatus::Empty` returns `Ok` with nothing
-  accepted.** `Submission::submit` (`crates/smtp/src/submission.rs`) maps a
-  batch whose lanes are all empty to `Ok(SubmissionReceipt)` carrying only the
-  locally failed recipients, so a send that reached no recipient would read as
-  sent. It needs a non-empty wire recipient list, so it is reachable only if
-  the transport resolves a non-empty batch to zero lanes; not shown reachable.
-  If it is, it should be an `Err` (an invariant violation from the transport).
+- **The `DisableScope` doc names a retired warning.**
+  `crates/types/src/error/recovery.rs` documents the `DisableScope` advisory as
+  a scoped `Warning::OperatorAttentionNeeded`; bifrost-sync emits
+  `WarningKind::Engine(EngineNotice::ScopeDisabled)`. Reword the doc to the
+  kind sync emits.
+- **`HydratedObjectKind::FlagsOnly` has no carrier for a server version.**
+  A flags-only hydration (`crates/jmap/src/sync/hydrate.rs`) cannot return the
+  `Email/get` state its flags came from, because the shared
+  `bifrost-types::HydratedObjectKind::FlagsOnly` holds only a `FlagSet`. A
+  consumer refreshing flags before a caller-versioned flag write must use
+  `Metadata` to get a token from the same response. Closing it needs a shared
+  version carrier on the flags-only kind in bifrost-types, which every
+  provider's hydration then fills.
 
 - **`record_proof` still scans within one bucket** (low, performance). Both
   halves are indexed now (`ProofIndex` for discharge, the target index for
@@ -775,26 +629,6 @@ Narrow edge cases, audits with no known defect, and design work.
   in `reference/jmap.md` ("Shared address books and calendars") and at
   `pim_route.rs`. Related: "JMAP send ids are bare when the Submission account
   is not the primary Mail account" above.
-- **JMAP RSVP on the user's own calendar falls back to the sole attendee.**
-  `calendar_mapping::rsvp_participant_id` answers for the only non-owner
-  participant with an email when no `self_emails` address matches. That one
-  attendee may be someone else (an organizer opening their own meeting, or a
-  self_emails lookup that found nothing), so the user's RSVP rewrites another
-  person's status on the user's copy (no reply goes out for a guessed
-  participant). Shared calendars no longer take this path (they match the
-  owner's `ParticipantIdentity` addresses only). Candidate fix: match
-  `calendarAddress` against the primary account's `ParticipantIdentity`
-  addresses as the delegate path does, and refuse rather than guess.
-
-- **Sync reference names retired warning kinds for incomplete pages and
-  operator overrides.** `reference/sync.md` describes both as
-  `OperatorAttentionNeeded`. In `crates/sync/src/engine/passthrough.rs`,
-  `announce_page_loss` emits `WarningKind::Engine(EngineNotice::IncompletePage)`
-  with both lane counts. In `crates/sync/src/engine/recovery/dispatch.rs`,
-  `operator_override_warning` emits
-  `WarningKind::Engine(EngineNotice::OperatorOverrideRequired(reason))` with
-  support-only detail. Update the reference and check related API docs.
-
 - **Lateral findings from the review of the design-hunt batch, unverified.**
   Each wants its own check and, where marked, a ruling.
   - SMTP: a rejected batch DATA reports per-recipient RCPT rejections. Batch
@@ -878,17 +712,6 @@ Narrow edge cases, audits with no known defect, and design work.
   discard passes. Stamping the runner with its backfill attempt's validity
   (fusion stays on the scope fence) would close it. Low impact: the discarded
   attempt's retry re-meets any real barrier.
-- **A barrier incident the store refused stays in the writer's ledger.**
-  `Writer::record_barrier` (`crates/sync/src/engine/writer/ledger_ops.rs`)
-  applies the incident in place through `ledger.accrue()` before
-  `persist_ledger_only`, so when `put_ledger` fails the walk is told the
-  barrier was not recorded while the in-memory ledger keeps it; the next
-  unrelated ledger write persists it, and `scope_barrier_blocked` and
-  completion checks see it meanwhile. Its siblings `cross_waived_barriers` and
-  `operator_decision` stage and commit only after persistence. reference/sync.md
-  ("An incident the store refused is not an incident") covers only the
-  announcement. Likely low impact (the walk retries and re-records
-  idempotently), but staging it would make the writer state match the answer.
 
 ## Coverage gaps from the October 2026 hunt
 

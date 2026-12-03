@@ -146,6 +146,10 @@ impl Submission {
                 return Err(error.clone());
             }
             SubmissionStatus::Empty => {
+                // Unreachable here: the check above requires at least one
+                // wire recipient. SendProgress::resolve finalizes exactly
+                // one lane per submitted id, and attaching payloads only
+                // changes the lane keys.
                 return Ok(SubmissionReceipt {
                     recipients_not_accepted: locally_failed,
                 });

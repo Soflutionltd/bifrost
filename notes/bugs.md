@@ -111,52 +111,18 @@ enumerating a safe superset (`hasAttachment` is not a proven one; a message
 with no attachment satisfies `Not(Name)`), and thread collapse must follow
 matching.
 
-## BUG-216 - JMAP date-range search sends non-standard `sentBefore` / `sentAfter`
-
-**Reported by:** the JMAP attachment-name search work (lateral).
-
-`SearchFilter::DateRange` in `crates/jmap/src/sync/pim/search.rs` becomes
-`sentBefore` / `sentAfter`, which are not RFC 8621 conditions (RFC 8621 has
-`before` / `after` on `receivedAt`) and are sent with no capability gate.
-Stalwart accepts them; whether Cyrus does, and whether a server that does not
-answers `unsupportedFilter` rather than ignoring them (returning every date),
-is unverified. Candidate: gate on a server dialect the way `attachmentName`
-is, or map to `before` / `after` and document that the range is on received
-time.
-
-## BUG-217 - JMAP search refusals name `Search` when the caller was `search_messages`
-
-**Reported by:** the JMAP attachment-name search work (lateral).
-
-`search_filter_to_jmap` and `build_search_query` hardcode
-`AccountOperation::Search` in every refusal (`Unsupported` leaves, blank
-operands, a bad label keyword, an out-of-range cursor position), so a
-`search_messages` call reports the wrong operation. Not checked whether a
-consumer keys on it. Fix: thread the caller's `op` through.
-
 ## BUG-209 - Graph contact reads never show the photo Graph now uploads
 
 **Reported by:** the Graph contact photo upload work (spar lateral).
 
-`ContactPatch::photo` now uploads through `PUT .../contacts/{id}/photo/$value`,
-but `contact_from_graph` (`crates/graph/src/account/contacts.rs`) projects
-`photo: None` and `photo_url: None`, so an Outlook user who sets a photo and
-reopens the card sees none, and an uncertain upload cannot be checked. Graph
-documents `GET .../photo/$value`. Fetching it on every list read is costly; an
-on-demand photo read (a new door, or an opt-in on `contact_get`) needs a
-ruling on its shape across providers.
-
-## BUG-210 - Graph contact reads drop a job title that has no company
-
-**Reported by:** the Graph contact single-valued mapping work (lateral).
-
-`contact_from_graph` builds `organizations` only from `companyName`, so a
-contact with a `jobTitle` and no company reads with no organization. Writing
-that card back with `organizations: Some(vec![])` (a read-modify-write of the
-whole card) then sends `jobTitle: null` and erases the title. Candidate: an
-organization with an empty `name` and the title, if `ContactOrganization.name`
-may be empty, or a ruling that the encoder leaves `jobTitle` alone when the
-read card carried none.
+`contact_from_graph` (`crates/graph/src/account/contacts.rs`) projects
+`photo: None` and `photo_url: None`, so a photo set through
+`ContactPatch::photo` is not visible on a reopened card, and an uncertain
+upload cannot be checked. Graph documents `GET .../photo/$value`, but fetching
+it on every list read is costly. The residue is an API decision in
+bifrost-types: a dedicated on-demand photo-read method on `Account`, or an
+opt-in on `contact_get`, shaped to work across providers. Graph's read wiring
+follows that ruling.
 
 ## BUG-211 - The create-then-upload photo two-step has no identity when a create answers without one
 
@@ -181,18 +147,6 @@ payload the write succeeds. A dry-run door backed by the same mapper (Graph's
 `map_graph_fields`) would close it; whether it is a trait method or a
 per-provider validator needs a ruling.
 
-## BUG-214 - Google contact writes send a primary flag People ignores
-
-**Reported by:** the contact field-violation work (cold review, lateral).
-
-The Google create and update encoders (`crates/google/src/account/contacts.rs`)
-write `ContactEmail` / `ContactPhone` / `ContactAddress.is_primary` as
-`metadata.primary`, which People documents as output only; the writable
-per-source flag is `metadata.sourcePrimary`. A preference the user set is
-therefore acknowledged and not stored, the shape the shared `ContactCreate`
-/ `ContactPatch` contract forbids. Candidate: write `sourcePrimary`, and pin
-it with an encoder test. Unverified against a live account.
-
 ## BUG-215 - Graph refuses a primary email it may be able to store
 
 **Reported by:** the contact field-violation work (cold review, lateral).
@@ -206,15 +160,72 @@ here, and the reader would have to project the same property for a round
 trip. If they hold, the refusal could become a write. Needs a live probe
 before build.
 
-## BUG-213 - JMAP and CardDAV contact write refusals carry no field violations
+## BUG-218 - Google custom contact labels are written to an output-only field
 
-**Reported by:** the contact field-violation work (lateral).
+**Reported by:** the Google `sourcePrimary` work (lateral).
 
-Google and Graph contact refusals now name their offending fields through
-`AccountError::field_violations`. JMAP's raw-photo refusal
-(`crates/jmap/src/sync/contacts.rs`, `UnsupportedReason::DataRepresentation`)
-does not, and neither the JMAP JSContact nor the CardDAV vCard encoder has
-been audited for values it maps lossily (labels without a carrier, primary
-flags, `formatted` addresses) the way Graph's was. A copy flow targeting those
-providers gets no field-level signal yet.
+The Google create and update encoders (`crates/google/src/account/contacts.rs`)
+write a custom email, phone or address label as `type: "custom"` with the label
+in `formattedType`. People documents `formattedType` as output only, so the
+submitted label can be dropped while the write reports success. Which
+writable field carries a custom label needs checking against the People
+documentation; unverified against a live account.
+
+## BUG-219 - CardDAV patching one photo representation erases the other
+
+**Reported by:** the CardDAV field-violation work (lateral).
+
+The CardDAV patch writer (`crates/carddav/src/vcard.rs`) replaces every `PHOTO`
+line when either `ContactPatch::photo` or `ContactPatch::photo_url` is patched.
+A card carrying both an inline photo and a URI photo loses the untouched one
+when the caller updates or clears only the other.
+
+## BUG-220 - CardDAV organization reader can attach a standalone title to the wrong organization
+
+**Reported by:** the CardDAV field-violation work (lateral).
+
+The vCard organization reader (`crates/carddav/src/vcard.rs`) can attach a
+standalone title to the preceding named organization, overwriting that
+organization's own title in the read projection; a read-modify-write then
+persists the merge. Not reproduced by a test yet.
+
+## BUG-221 - JMAP draft create and update ignore `DraftPatch::identity`
+
+**Reported by:** the JMAP scheduled `draft_send` work (lateral).
+
+The JMAP draft writers (`crates/jmap/src/sync/pim/`) do not apply
+`DraftPatch::identity`. A caller that saves a draft choosing only a sending
+identity (no explicit `from`) gets a draft with no usable `From`, which
+scheduled `draft_send` now refuses because it resolves the identity from the
+draft's own `From`. Applying the identity's address as `From` on save would
+close it.
+
+## BUG-222 - IMAP account-wide search reads a stale folder registry
+
+**Reported by:** the IMAP stale-registry-reader work (lateral).
+
+Container doors, scope discovery and Sent / Drafts / Trash resolution now
+re-LIST first when a committed hierarchy write left `FolderRegistry` stale.
+Account-wide search (`crates/imap/src/account/`) still reads the registry
+directly, so after a failed post-write refresh it can search the pre-edit
+folder set, including a renamed folder's old name, or miss a new folder.
+
+## BUG-223 - Renaming a shared IMAP parent can leave cached descendants under old paths
+
+**Reported by:** the IMAP shared-row refresh work (lateral).
+
+A shared-folder edit now re-LISTs the exact shared names it touched
+(`crates/imap/src/account/containers.rs`, `refresh_folders`). Renaming a shared
+parent moves its descendants too, and when the server omits that namespace from
+the personal LIST, their cached rows keep the old paths until reopen.
+
+## BUG-224 - An IMAP NOTIFY partial registration reads as full coverage
+
+**Reported by:** the IMAP NOTIFY refusal attribution work (lateral).
+
+RFC 5465 lets a server answer `NOTIFY SET` with a tagged OK while reporting
+`\NoAccess` LIST rows for mailboxes it will not watch. The push path
+(`crates/imap/src/account/push.rs`, `register_notify`) attributes `\NoAccess`
+rows only on a tagged refusal; on OK it treats the registration as covering
+every watched folder, so those folders get no push and no warning.
 
