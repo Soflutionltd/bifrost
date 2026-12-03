@@ -122,6 +122,39 @@ fn chooser_keeps_text_and_bytes_apart() {
     );
 }
 
+/// Literal legality is the wire rule, not the chooser's 76-octet preference:
+/// 998 octets before the CRLF fit, 999 do not.
+#[test]
+fn literal_fit_is_the_998_octet_wire_rule() {
+    let fits = format!("{}\r\nend", "a".repeat(998));
+    let long = format!("{}\r\nend", "a".repeat(999));
+    for encoding in [OutboundEncoding::SevenBit, OutboundEncoding::EightBit] {
+        assert!(encoding_fits(EncodingInput::Text(&fits), encoding));
+        assert!(encoding_fits(
+            EncodingInput::Bytes(fits.as_bytes()),
+            encoding
+        ));
+        assert!(!encoding_fits(EncodingInput::Text(&long), encoding));
+        assert!(!encoding_fits(
+            EncodingInput::Bytes(long.as_bytes()),
+            encoding
+        ));
+        // A bare LF is a line break in text only; a bare CR and NUL never fit.
+        assert!(encoding_fits(EncodingInput::Text("a\nb"), encoding));
+        assert!(!encoding_fits(EncodingInput::Bytes(b"a\nb"), encoding));
+        assert!(!encoding_fits(EncodingInput::Text("a\rb"), encoding));
+        assert!(!encoding_fits(EncodingInput::Text("a\0b"), encoding));
+    }
+    assert!(!encoding_fits(
+        EncodingInput::Text("\u{e9}"),
+        OutboundEncoding::SevenBit
+    ));
+    assert!(encoding_fits(
+        EncodingInput::Text("\u{e9}"),
+        OutboundEncoding::EightBit
+    ));
+}
+
 #[test]
 fn text_canonicalization_only_adds_cr_before_bare_lf() {
     let mut bytes = b"\nfirst\nsecond\r\nthird\rfourth\n".to_vec();

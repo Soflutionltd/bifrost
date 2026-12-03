@@ -89,7 +89,9 @@ impl Body {
     ///
     /// **Generally not you want.**
     ///
-    /// `buf` shouldn't contain non-ascii characters, lines longer than 1000 characters or nul bytes.
+    /// `buf` is emitted as is and never checked. Under `7bit` or `8bit` it
+    /// must already be legal on the wire: CRLF line endings, no line longer
+    /// than 998 octets before its CRLF, no NUL, and ASCII only for `7bit`.
     #[inline]
     pub fn dangerous_pre_encoded(buf: Vec<u8>, encoding: ContentTransferEncoding) -> Self {
         Self {
@@ -203,27 +205,60 @@ impl MaybeString {
         }
     }
 
-    /// Normalize a top-level message body before it reaches the SMTP DATA
-    /// encoder.
-    ///
-    /// Raw byte input that ends up on the wire as literal `7bit`/`8bit` text
-    /// is line-oriented data, so it must obey the same CRLF boundary as
-    /// `String` input: otherwise a bare `LF` reaches the DATA writer, which
-    /// dot-stuffs it defensively and a CRLF-strict relay delivers the extra
-    /// dot as content. Byte input that gets re-encoded (base64, and the
-    /// `binary` extension) is opaque payload - rewriting `0x0A` there would
-    /// corrupt what the peer decodes, so it is left exactly as supplied.
-    fn encode_message_crlf(&mut self, encoding: ContentTransferEncoding) {
+    /// Canonicalize line endings for a payload the caller declared
+    /// line-oriented by asking for a literal `7bit` / `8bit` encoding, bytes
+    /// included. Without it a bare `LF` would reach the DATA writer, which
+    /// dot-stuffs it defensively, and a CRLF-strict relay delivers the extra
+    /// dot as content. Bytes with no such declaration are opaque and are
+    /// never rewritten here.
+    fn canonicalize_lines(&mut self) {
         match self {
             Self::String(string) => in_place_crlf_line_endings(string),
-            Self::Binary(bytes) => {
-                if matches!(
-                    encoding,
-                    ContentTransferEncoding::SevenBit | ContentTransferEncoding::EightBit
-                ) {
-                    canonicalize_text_crlf(bytes);
-                }
-            }
+            Self::Binary(bytes) => canonicalize_text_crlf(bytes),
+        }
+    }
+}
+
+/// What a builder does when the caller set a literal `7bit` or `8bit`
+/// `Content-Transfer-Encoding` the body cannot be carried in: a line past
+/// 998 octets, non-ASCII under `7bit`, a NUL or a bare CR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LiteralFallback {
+    /// Re-encode through the shared chooser (`quoted-printable` or
+    /// `base64`) and publish that encoding instead. Servers mangle or bounce
+    /// an over-long line, which a user sees as a broken message, so a body
+    /// that is delivered encoded beats one that is refused.
+    Reencode,
+    /// Report the body as unusable: the media type allows only identity
+    /// encodings, so re-encoding would produce MIME a recipient must reject.
+    Refuse,
+}
+
+impl LiteralFallback {
+    /// The policy a part's declared `Content-Type` allows. `multipart/*`
+    /// may only be `7bit`, `8bit` or `binary` (RFC 2045 6.4); so may
+    /// `message/rfc822` and the other `message/*` types (RFC 2046 5.2), save
+    /// `message/global` and its `global-*` siblings (`global-headers`,
+    /// `global-delivery-status`, `global-disposition-notification`), which
+    /// RFC 6532 3.7 and RFC 6533 6.3 to 6.5 let carry quoted-printable or
+    /// base64.
+    pub(crate) fn for_content_type(content_type: Option<&ContentType>) -> Self {
+        let Some(content_type) = content_type else {
+            return Self::Reencode;
+        };
+        let mime = content_type.as_ref();
+        let identity_only = mime.type_() == mime::MULTIPART
+            || (mime.type_() == mime::MESSAGE
+                && !mime
+                    .subtype()
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .starts_with("global"));
+        if identity_only {
+            Self::Refuse
+        } else {
+            Self::Reencode
         }
     }
 }
@@ -238,60 +273,66 @@ impl MaybeString {
 /// If `encoding` is `None` the best encoding between `7bit`, `quoted-printable`
 /// and `base64` is chosen based on the input body. **Best option.**
 ///
-/// If `encoding` is `Some` the supplied encoding is used.
-/// **NOTE:** if using the specified `encoding` would result into a malformed
-/// body, this will panic!
+/// If `encoding` is `Some` the supplied encoding is used. A literal `7bit`
+/// or `8bit` request declares the payload line-oriented, so its line endings
+/// are canonicalized to CRLF (bytes included); when the body still cannot be
+/// carried literally, `fallback` decides between re-encoding and refusing.
 pub trait IntoBody {
-    /// Encode as valid body
-    fn into_body(self, encoding: Option<ContentTransferEncoding>) -> Body;
-
-    /// Encode a top-level message body.
-    fn into_message_body(self, encoding: Option<ContentTransferEncoding>) -> Body
-    where
-        Self: Sized,
-    {
-        self.into_body(encoding)
-    }
+    /// Encode as valid body. `None` when the requested literal encoding
+    /// cannot carry the body and `fallback` is [`LiteralFallback::Refuse`].
+    fn into_body(
+        self,
+        encoding: Option<ContentTransferEncoding>,
+        fallback: LiteralFallback,
+    ) -> Option<Body>;
 }
 
 impl<T> IntoBody for T
 where
     T: Into<MaybeString>,
 {
-    fn into_body(self, encoding: Option<ContentTransferEncoding>) -> Body {
+    fn into_body(
+        self,
+        encoding: Option<ContentTransferEncoding>,
+        fallback: LiteralFallback,
+    ) -> Option<Body> {
+        let mut buf: MaybeString = self.into();
         match encoding {
-            Some(encoding) => Body::new_with_encoding(self, encoding).expect("invalid encoding"),
-            None => Body::new(self),
+            // The chooser only picks 7bit for input that is legal as it
+            // stands (its own line cutoff is 76 octets), so nothing here can
+            // need a fallback.
+            None => Some(Body::new(buf)),
+            Some(
+                encoding @ (ContentTransferEncoding::SevenBit | ContentTransferEncoding::EightBit),
+            ) => {
+                buf.canonicalize_lines();
+                if encoding_fits(buf.encoding_input(), outbound(encoding)) {
+                    let default_content_type = buf.default_content_type();
+                    return Some(Body::new_impl(buf.into(), encoding, default_content_type));
+                }
+                // The caller's literal encoding cannot carry this body. The
+                // product answer is to deliver it encoded rather than refuse
+                // it; the builder publishes the encoding actually used.
+                match fallback {
+                    LiteralFallback::Reencode => Some(Body::new(buf)),
+                    LiteralFallback::Refuse => None,
+                }
+            }
+            // quoted-printable, base64 and binary carry any payload.
+            Some(encoding) => Body::new_with_encoding(buf, encoding).ok(),
         }
-    }
-
-    fn into_message_body(self, encoding: Option<ContentTransferEncoding>) -> Body {
-        let mut body: MaybeString = self.into();
-        // The encoding that will actually be applied below decides whether the
-        // buffer is line-oriented text or opaque payload.
-        let effective = encoding.unwrap_or_else(|| body.encoding(false));
-        body.encode_message_crlf(effective);
-
-        // ONE decision governs both steps. `Body::new` would choose again,
-        // from the already-normalized bytes, and a buffer that was CRLF
-        // rewritten because `effective` said "line-oriented text" must not
-        // then be encoded as opaque payload - that rewrite would have mutated
-        // bytes the caller handed over untouchable. The two choices cannot
-        // currently disagree (normalization only ever splits or lengthens
-        // terminators, never a line), which
-        // `crlf_normalization_never_changes_the_chosen_encoding` pins; passing
-        // `effective` through means a future change to `MaybeString::encoding`
-        // cannot quietly reintroduce the gap either.
-        let chosen = encoding.unwrap_or(effective);
-        Body::new_with_encoding(body, chosen).expect("invalid encoding")
     }
 }
 
 impl IntoBody for Body {
-    fn into_body(self, encoding: Option<ContentTransferEncoding>) -> Body {
-        let _ = encoding;
-
-        self
+    /// A pre-encoded body is never inspected or rewritten.
+    fn into_body(
+        self,
+        encoding: Option<ContentTransferEncoding>,
+        fallback: LiteralFallback,
+    ) -> Option<Body> {
+        let _ = (encoding, fallback);
+        Some(self)
     }
 }
 
@@ -350,7 +391,8 @@ fn in_place_crlf_line_endings(string: &mut String) {
 mod test {
 
     use super::{
-        Body, ContentTransferEncoding, canonicalize_text_crlf, in_place_crlf_line_endings,
+        Body, ContentTransferEncoding, IntoBody, LiteralFallback, canonicalize_text_crlf,
+        in_place_crlf_line_endings,
     };
 
     #[test]
@@ -362,53 +404,143 @@ mod test {
         assert_eq!(bytes, b"first\r\nsecond\r\nthird\r\n");
     }
 
-    /// Finding 8: `into_message_body` decides whether the buffer is
-    /// line-oriented text from the PRE-normalization bytes, then normalizes.
-    /// If a second choice made from the post-normalization bytes could
-    /// disagree - text going in, opaque payload coming out - the normalization
-    /// would have mutated bytes the caller handed over untouchable. The driver
-    /// now carries the one decision through, and this pins the property that
-    /// made the old two-decision shape safe in the first place, so a change to
-    /// `MaybeString::encoding` that breaks it is caught here rather than in
-    /// somebody's mail.
+    /// With no requested encoding, every input yields a body and never a
+    /// literal one that is illegal on the wire. A `String` of 75 octets plus
+    /// a bare LF chooses 7bit before CRLF canonicalization and used to be
+    /// re-checked against the chooser's 76-octet cutoff afterwards, which
+    /// panicked.
     #[test]
-    fn crlf_normalization_never_changes_the_chosen_encoding() {
-        use super::MaybeString;
+    fn unrequested_encoding_never_fails_or_emits_illegal_literal() {
+        use bifrost_mime::entity::{EncodingInput, encoding_fits};
 
         let long_line = "a".repeat(1500);
-        let long_line_high = "\u{e9}".repeat(700);
-        let cases: Vec<Vec<u8>> = vec![
-            b"plain ascii".to_vec(),
-            b"bare\nlf\nlines".to_vec(),
-            b"bare\rcr\rlines".to_vec(),
-            b"mixed\r\nand\nand\rterminators\n".to_vec(),
-            b"high \xc3\xa9 bytes\nwith bare lf\n".to_vec(),
-            b"high \xc3\xa9 bytes\rwith bare cr\r".to_vec(),
-            b"trailing bare cr\r".to_vec(),
-            b"trailing bare lf\n".to_vec(),
-            b"\r".to_vec(),
-            b"\n".to_vec(),
-            b"\0nul byte\n".to_vec(),
-            long_line.clone().into_bytes(),
-            format!("{long_line}\nsecond line").into_bytes(),
-            format!("{long_line}\rsecond line").into_bytes(),
-            long_line_high.clone().into_bytes(),
-            format!("{long_line_high}\nsecond").into_bytes(),
-            Vec::new(),
+        let cases: Vec<super::MaybeString> = vec![
+            format!("{}\n", "a".repeat(75)).into(),
+            format!("{}\nb", "a".repeat(76)).into(),
+            b"bare\nlf\nlines".to_vec().into(),
+            b"bare\rcr\rlines".to_vec().into(),
+            b"\0nul byte\n".to_vec().into(),
+            long_line.clone().into(),
+            long_line.into_bytes().into(),
+            "\u{e9}".repeat(700).into(),
         ];
-
         for case in cases {
-            let before = MaybeString::Binary(case.clone()).encoding(false);
-            let mut normalized = MaybeString::Binary(case.clone());
-            normalized.encode_message_crlf(before);
-            let after = normalized.encoding(false);
+            let body = case
+                .clone()
+                .into_body(None, LiteralFallback::Refuse)
+                .expect("no requested encoding is never refused");
+            if matches!(
+                body.encoding(),
+                ContentTransferEncoding::SevenBit | ContentTransferEncoding::EightBit
+            ) {
+                assert!(encoding_fits(
+                    EncodingInput::Bytes(body.as_ref()),
+                    super::outbound(body.encoding())
+                ));
+            }
+        }
+    }
+
+    /// A literal request whose lines fit within 998 octets is honoured even
+    /// past the chooser's 76-octet preference, and one past 998 octets is
+    /// re-encoded rather than refused or emitted long.
+    #[test]
+    fn literal_request_is_honoured_to_998_octets_then_reencoded() {
+        for encoding in [
+            ContentTransferEncoding::SevenBit,
+            ContentTransferEncoding::EightBit,
+        ] {
+            let fits = format!("{}\nend", "a".repeat(998));
+            let body = fits
+                .into_body(Some(encoding), LiteralFallback::Reencode)
+                .unwrap();
+            assert_eq!(body.encoding(), encoding);
             assert_eq!(
-                before,
-                after,
-                "normalization changed the chosen encoding for {:?}",
-                String::from_utf8_lossy(&case)
+                body.as_ref(),
+                format!("{}\r\nend", "a".repeat(998)).as_bytes()
+            );
+
+            let long = format!("{}\nend", "a".repeat(999));
+            let body = long
+                .clone()
+                .into_body(Some(encoding), LiteralFallback::Reencode)
+                .unwrap();
+            assert_eq!(body.encoding(), ContentTransferEncoding::QuotedPrintable);
+            // Only soft line breaks were added: the input needs no escapes.
+            let encoded = std::str::from_utf8(body.as_ref()).unwrap();
+            assert!(encoded.split("\r\n").all(|line| line.len() <= 76));
+            assert_eq!(
+                encoded.replace("=\r\n", ""),
+                format!("{}\r\nend", "a".repeat(999))
+            );
+
+            assert!(
+                long.into_body(Some(encoding), LiteralFallback::Refuse)
+                    .is_none()
             );
         }
+    }
+
+    /// A literal request declares bytes line-oriented: a bare LF becomes a
+    /// CRLF line break whether the body stays literal or is re-encoded.
+    #[test]
+    fn literal_request_canonicalizes_byte_line_endings() {
+        let body = b"one\ntwo\n"
+            .to_vec()
+            .into_body(
+                Some(ContentTransferEncoding::SevenBit),
+                LiteralFallback::Reencode,
+            )
+            .unwrap();
+        assert_eq!(body.encoding(), ContentTransferEncoding::SevenBit);
+        assert_eq!(body.as_ref(), b"one\r\ntwo\r\n");
+
+        let mut long = vec![b'a'; 999];
+        long.extend_from_slice(b"\nend\xff");
+        let body = long
+            .into_body(
+                Some(ContentTransferEncoding::EightBit),
+                LiteralFallback::Reencode,
+            )
+            .unwrap();
+        assert_eq!(body.encoding(), ContentTransferEncoding::Base64);
+        let mut expected = vec![b'a'; 999];
+        expected.extend_from_slice(b"\r\nend\xff");
+        let text: String = std::str::from_utf8(body.as_ref())
+            .unwrap()
+            .split("\r\n")
+            .collect();
+        use base64::Engine as _;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn identity_only_media_types_refuse_the_fallback() {
+        use super::super::header::ContentType;
+        for (content_type, expected) in [
+            ("message/rfc822", LiteralFallback::Refuse),
+            ("message/delivery-status", LiteralFallback::Refuse),
+            ("multipart/mixed; boundary=x", LiteralFallback::Refuse),
+            ("message/global", LiteralFallback::Reencode),
+            ("message/global-headers", LiteralFallback::Reencode),
+            ("text/plain", LiteralFallback::Reencode),
+            ("application/octet-stream", LiteralFallback::Reencode),
+        ] {
+            let content_type = ContentType::parse(content_type).unwrap();
+            assert_eq!(
+                LiteralFallback::for_content_type(Some(&content_type)),
+                expected
+            );
+        }
+        assert_eq!(
+            LiteralFallback::for_content_type(None),
+            LiteralFallback::Reencode
+        );
     }
 
     #[test]

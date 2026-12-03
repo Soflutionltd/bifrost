@@ -1107,15 +1107,24 @@ quoted-printable for byte input, where a bare LF stays a line break.
 
 `SinglePartBuilder::body(String)` and `MessageBuilder::body(String)` infer `Content-Type: text/plain; charset=utf-8` when no content type is set.
 
-`MessageBuilder::body` CRLF-normalizes bare LF at the builder boundary, so a byte body never reaches the DATA writer's defensive bare-LF dot-stuffing and gains a literal extra dot on a CRLF-strict relay. Normalization is scoped by the encoding that will actually be emitted: `String` input always normalizes, and `Vec<u8>` input normalizes only when it goes on the wire as literal `7bit`/`8bit` text. Byte input that is re-encoded (base64, `binary`) is opaque payload and is passed through untouched, so `0x0A` inside a binary attachment survives the round trip. The DKIM signer and the DATA writer both read the formatted bytes, so they see the same normalized buffer. A pre-encoded `Body` is never rewritten.
+Both builders share one body path (`IntoBody::into_body`). `String` input always CRLF-normalizes bare LF. With no requested encoding, the chooser only picks a literal encoding for `Vec<u8>` input that already has CRLF line endings; bytes it re-encodes as base64 (and any requested base64 or `binary`) are passed through untouched, so `0x0A` inside a binary attachment survives the round trip, while bytes it re-encodes as quoted-printable get the builder's bare-LF-is-a-line-break canonicalization described above. A caller-set `Content-Transfer-Encoding: 7bit` or `8bit` declares the payload line-oriented, so byte input is CRLF-normalized too, and a byte body never reaches the DATA writer's defensive bare-LF dot-stuffing and gains a literal extra dot on a CRLF-strict relay. The DKIM signer and the DATA writer both read the formatted bytes, so they see the same normalized buffer. A pre-encoded `Body` is never rewritten or checked.
 
-One encoding decision governs both steps: the encoding chosen from the input
-decides whether the buffer is normalized, and that same encoding is what the
-resulting `Body` carries. Choosing again from the post-normalization bytes
-would leave a window - narrow, and not reachable today - where a buffer was
-CRLF-rewritten as text and then encoded as opaque payload, mutating bytes the
-caller handed over untouchable. `crlf_normalization_never_changes_the_chosen_encoding`
-pins the property the old two-decision shape rested on.
+A literal `7bit` / `8bit` request is honoured when the normalized body is
+legal under it (`bifrost_mime::entity::encoding_fits`: no line past 998
+octets before its CRLF, no NUL, no bare CR, ASCII only for `7bit`). That is
+a legality check, not the chooser's preference, which re-encodes lines from
+76 octets. When the body is not legal, the builder re-encodes it through the
+chooser (`quoted-printable` or `base64`) and rewrites the header to the
+encoding used: servers silently mangle or bounce an over-long line, and an
+enterprise user expects the message delivered intact, not refused. The one
+exception is a `Content-Type` that allows only identity encodings:
+`multipart/*` (RFC 2045 6.4) and `message/*` other than `message/global`
+and its `global-*` siblings (RFC 2046 5.2, RFC 6532 3.7, RFC 6533). Re-encoding there would build MIME a recipient
+must reject, so `MessageBuilder::body` and `SinglePartBuilder::body` return
+`InvalidInput` instead (`LiteralFallback`). `Body::new_with_encoding` stays
+strict and returns the buffer instead. With no encoding requested, the
+builder does not yet check the media type: a `message/rfc822` part can
+still be given `quoted-printable` by the chooser.
 
 `Headers` cannot represent REPEATED header fields. `insert_raw` overwrites by
 name, so a second `Received`, `Comments` or other repeated trace header

@@ -201,7 +201,17 @@ use std::{io::Write, iter, time::SystemTime};
 // pub: users attach files and inline parts through the message builder.
 pub use attachment::Attachment;
 // pub: users provide raw, string, or pre-encoded message bodies.
-pub use body::{Body, IntoBody, MaybeString};
+pub use body::{Body, IntoBody, LiteralFallback, MaybeString};
+
+/// The error for a literal `7bit` / `8bit` request a body cannot be carried
+/// in, under a media type that forbids re-encoding it.
+pub(crate) fn literal_refused(encoding: Option<ContentTransferEncoding>) -> EmailError {
+    let token = encoding.map_or_else(String::new, |encoding| encoding.to_string());
+    EmailError::InvalidInput(format!(
+        "the body cannot be sent as Content-Transfer-Encoding {token} (a line past 998 octets, \
+         non-ASCII under 7bit, a NUL or a bare CR) and its Content-Type allows no other encoding"
+    ))
+}
 #[cfg(feature = "dkim")]
 // pub: users opt into DKIM signing types when the feature is enabled.
 pub use dkim::*;
@@ -543,15 +553,32 @@ impl MessageBuilder {
 
     /// Create [`Message`] using a [`Vec<u8>`], [`String`], or [`Body`] body.
     ///
-    /// `Vec<u8>` and `String` inputs normalize bare LF line endings to CRLF
-    /// before encoding. A pre-encoded [`Body`] remains unchanged.
+    /// `String` input normalizes bare LF line endings to CRLF before
+    /// encoding. `Vec<u8>` input does so under a requested `7bit` / `8bit`
+    /// encoding and when the chooser picks `quoted-printable`; under `base64`
+    /// and `binary` its bytes are preserved. A pre-encoded [`Body`] remains
+    /// unchanged.
     ///
     /// Automatically gets encoded with `7bit`, `quoted-printable` or `base64`
     /// `Content-Transfer-Encoding`, based on the most efficient and valid encoding
-    /// for `body`.
+    /// for `body`. A `7bit` or `8bit` encoding set beforehand is honoured
+    /// when the body is legal under it; otherwise the body is re-encoded and
+    /// the header rewritten (see [`LiteralFallback`]).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when a `7bit` / `8bit` request cannot carry the body
+    /// and the `Content-Type` allows no other encoding (`multipart/*`,
+    /// `message/*` other than `message/global`).
     pub fn body<T: IntoBody>(mut self, body: T) -> Result<Message, EmailError> {
         let maybe_encoding = self.headers.get::<ContentTransferEncoding>();
-        let body = body.into_message_body(maybe_encoding);
+        let content_type = self.headers.get::<header::ContentType>();
+        let body = body
+            .into_body(
+                maybe_encoding,
+                LiteralFallback::for_content_type(content_type.as_ref()),
+            )
+            .ok_or_else(|| literal_refused(maybe_encoding))?;
 
         if self.headers.get::<header::ContentType>().is_none()
             && let Some(content_type) = body.default_content_type()
@@ -907,7 +934,8 @@ mod test {
                 "alice@example.org".parse::<Mailbox>().unwrap(),
             )))
             .unwrap()
-            .body(String::from("hi"));
+            .body(String::from("hi"))
+            .unwrap();
         let part = MultiPart::mixed()
             .header(header::Bcc::from(Mailboxes::from(
                 "hidden@example.org".parse::<Mailbox>().unwrap(),
@@ -935,7 +963,8 @@ mod test {
                 "alice@example.org".parse::<Mailbox>().unwrap(),
             )))
             .unwrap()
-            .body(String::from("hi"));
+            .body(String::from("hi"))
+            .unwrap();
         let message = Message::builder()
             .from("me@example.org".parse().unwrap())
             .singlepart(part)
@@ -1407,6 +1436,65 @@ mod test {
                 Err(crate::error::Error::InvalidInput(_))
             ));
         }
+    }
+
+    /// A caller's `7bit` request on a body with a line past 998 octets is
+    /// delivered re-encoded, with the header naming the encoding used; it
+    /// used to panic in the builder.
+    #[test]
+    fn literal_request_past_998_octets_is_reencoded_in_both_builders() {
+        let long = format!("{}\nend", "a".repeat(999));
+        let message = Message::builder()
+            .from("NoBody <nobody@domain.tld>".parse().unwrap())
+            .to("NoBody <nobody@domain.tld>".parse().unwrap())
+            .header(header::ContentTransferEncoding::SevenBit)
+            .body(long.clone())
+            .unwrap();
+        let wire = String::from_utf8(message.formatted()).unwrap();
+        assert!(wire.contains("Content-Transfer-Encoding: quoted-printable\r\n"));
+        assert!(wire.split("\r\n").all(|line| line.len() <= 998));
+
+        let part = SinglePart::builder()
+            .header(header::ContentTransferEncoding::EightBit)
+            .unwrap()
+            .body(long.clone())
+            .unwrap();
+        assert_eq!(
+            part.headers().get::<header::ContentTransferEncoding>(),
+            Some(header::ContentTransferEncoding::QuotedPrintable)
+        );
+
+        // An identity-only media type cannot be re-encoded: refused, not
+        // emitted as invalid MIME.
+        let refused = SinglePart::builder()
+            .header(header::ContentType::parse("message/rfc822").unwrap())
+            .unwrap()
+            .header(header::ContentTransferEncoding::SevenBit)
+            .unwrap()
+            .body(long.clone());
+        assert!(matches!(refused, Err(crate::error::Error::InvalidInput(_))));
+        let refused = Message::builder()
+            .from("NoBody <nobody@domain.tld>".parse().unwrap())
+            .to("NoBody <nobody@domain.tld>".parse().unwrap())
+            .header(header::ContentType::parse("message/rfc822").unwrap())
+            .header(header::ContentTransferEncoding::SevenBit)
+            .body(long);
+        assert!(matches!(refused, Err(crate::error::Error::InvalidInput(_))));
+    }
+
+    /// 75 octets plus a bare LF choose 7bit before CRLF canonicalization;
+    /// the builder used to re-check the canonical bytes against the
+    /// chooser's 76-octet cutoff and panic.
+    #[test]
+    fn short_text_line_gaining_a_cr_stays_7bit() {
+        let message = Message::builder()
+            .from("NoBody <nobody@domain.tld>".parse().unwrap())
+            .to("NoBody <nobody@domain.tld>".parse().unwrap())
+            .body(format!("{}\n", "a".repeat(75)))
+            .unwrap();
+        let wire = String::from_utf8(message.formatted()).unwrap();
+        assert!(wire.contains("Content-Transfer-Encoding: 7bit\r\n"));
+        assert!(wire.ends_with(&format!("\r\n\r\n{}\r\n", "a".repeat(75))));
     }
 
     /// An internationalized author domain is spelled as its A-label in a

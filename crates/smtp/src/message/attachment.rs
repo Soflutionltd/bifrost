@@ -127,7 +127,8 @@ impl Attachment {
     /// # Errors
     ///
     /// `InvalidInput` when the content id or content type cannot be encoded
-    /// as a header (an indivisible token past 998 octets, a control octet).
+    /// as a header (an indivisible token past 998 octets, a control octet),
+    /// and as [`SinglePartBuilder::body`](super::SinglePartBuilder::body).
     pub fn body<T: IntoBody>(
         self,
         content: T,
@@ -151,7 +152,7 @@ impl Attachment {
                 .header(header::ContentId::from(format!("<{content_id}>")))?
                 .header(header::ContentDisposition::inline_with_name(&name))?,
         };
-        Ok(builder.header(content_type)?.body(content))
+        builder.header(content_type)?.body(content)
     }
 }
 

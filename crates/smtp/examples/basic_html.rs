@@ -33,13 +33,15 @@ fn main() {
                         .expect("constant header")
                         .body(String::from(
                             "Hello from Bifrost SMTP! A mailer library for Rust",
-                        )), // Every message should have a plain text fallback.
+                        ))
+                        .expect("text body"), // Every message should have a plain text fallback.
                 )
                 .singlepart(
                     SinglePart::builder()
                         .header(header::ContentType::TEXT_HTML)
                         .expect("constant header")
-                        .body(String::from(html)),
+                        .body(String::from(html))
+                        .expect("html body"),
                 ),
         )
         .expect("failed to build email");

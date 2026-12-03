@@ -203,7 +203,11 @@ Three layers, each with one owner:
   distinction is load-bearing (non-ASCII bytes are opaque and choose base64
   even when they happen to be UTF-8, text may choose quoted-printable or
   8bit) and must not be recovered by trial UTF-8 decoding. The chooser never
-  picks `binary`. `OutboundEncoding` is separate from the inbound
+  picks `binary`, and re-encodes any line from 76 octets on. Whether a
+  caller's literal `7bit` / `8bit` request is legal is a separate question,
+  answered by `encoding_fits` from the wire rules alone (lines within 998
+  octets before CRLF, no NUL, no bare CR, a bare LF only in `Text`, ASCII
+  for `7bit`), never from the chooser's preference. `OutboundEncoding` is separate from the inbound
   `TransferEncoding`, whose tolerant `Unknown` is never an outbound choice.
   `encode_payload` is pure and never rewrites line endings: quoted-printable
   runs in text mode (an existing CRLF is a hard break, a bare CR or LF is

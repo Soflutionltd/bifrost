@@ -89,23 +89,65 @@ pub fn choose_encoding(input: EncodingInput<'_>, allow_8bit: bool) -> OutboundEn
     }
 }
 
-/// Whether `bytes` may be emitted under `encoding` without re-encoding:
-/// always for the encodings that transform, and for 7bit / 8bit only when the
-/// chooser would accept them.
+/// The RFC 5322 / RFC 2045 line limit for 7bit and 8bit data: 998 octets,
+/// not counting the CRLF that ends the line.
+pub const MAX_LITERAL_LINE_OCTETS: usize = 998;
+
+/// Whether `input` may be emitted under `encoding` without re-encoding:
+/// always for the encodings that transform and for `binary`; for 7bit and
+/// 8bit only when the bytes are legal on the wire as they stand (RFC 2045
+/// 2.7 and 2.8): no NUL, no CR outside a CRLF, every line within
+/// [`MAX_LITERAL_LINE_OCTETS`], and ASCII only for 7bit. A bare LF is a line
+/// break in `Text` (the composer canonicalizes text to CRLF before emitting
+/// it) and illegal in `Bytes`.
+///
+/// This is a legality check, deliberately not the chooser's preference: the
+/// chooser re-encodes a line from 76 octets on, which is a style choice for
+/// what it picks itself, not a reason to refuse a caller's literal request.
 pub fn encoding_fits(input: EncodingInput<'_>, encoding: OutboundEncoding) -> bool {
-    let best = choose_encoding(input, true);
+    let (bytes, lf_is_line_break) = match input {
+        EncodingInput::Text(text) => (text.as_bytes(), true),
+        EncodingInput::Bytes(bytes) => (bytes, false),
+    };
     match encoding {
-        OutboundEncoding::SevenBit => best == OutboundEncoding::SevenBit,
-        OutboundEncoding::EightBit => {
-            matches!(
-                best,
-                OutboundEncoding::SevenBit | OutboundEncoding::EightBit
-            )
+        OutboundEncoding::SevenBit => {
+            bytes.is_ascii() && literal_lines_fit(bytes, lf_is_line_break)
         }
+        OutboundEncoding::EightBit => literal_lines_fit(bytes, lf_is_line_break),
         OutboundEncoding::QuotedPrintable | OutboundEncoding::Base64 | OutboundEncoding::Binary => {
             true
         }
     }
+}
+
+/// No NUL, no bare CR, a bare LF only where it is a line break, and every
+/// line's content within [`MAX_LITERAL_LINE_OCTETS`].
+fn literal_lines_fit(bytes: &[u8], lf_is_line_break: bool) -> bool {
+    let mut line = 0_usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            0 => return false,
+            b'\r' => {
+                if bytes.get(index + 1) != Some(&b'\n') {
+                    return false;
+                }
+            }
+            b'\n' => {
+                let after_cr = index > 0 && bytes[index - 1] == b'\r';
+                if !after_cr && !lf_is_line_break {
+                    return false;
+                }
+                line = 0;
+            }
+            _ => {
+                line += 1;
+                if line > MAX_LITERAL_LINE_OCTETS {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Transfer-encode `bytes`. Pure: no line ending is rewritten under any

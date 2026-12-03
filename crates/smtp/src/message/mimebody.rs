@@ -7,8 +7,9 @@ use bifrost_mime::entity::{
 use mime::Mime;
 
 use crate::message::{
-    EmailFormat, IntoBody,
+    EmailFormat, IntoBody, LiteralFallback,
     header::{self, ContentTransferEncoding, ContentType, Header, Headers},
+    literal_refused,
 };
 
 /// MIME part variants
@@ -98,10 +99,26 @@ impl SinglePartBuilder {
         self.header(content_type)
     }
 
-    /// Build singlepart using body
-    pub fn body<T: IntoBody>(mut self, body: T) -> SinglePart {
+    /// Build singlepart using body.
+    ///
+    /// A `7bit` or `8bit` encoding set beforehand is honoured when the body
+    /// is legal under it; otherwise the body is re-encoded and the header
+    /// rewritten (see [`LiteralFallback`]).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when a `7bit` / `8bit` request cannot carry the body
+    /// and the `Content-Type` allows no other encoding (`multipart/*`,
+    /// `message/*` other than `message/global`).
+    pub fn body<T: IntoBody>(mut self, body: T) -> Result<SinglePart, crate::error::Error> {
         let maybe_encoding = self.headers.get::<ContentTransferEncoding>();
-        let body = body.into_body(maybe_encoding);
+        let content_type = self.headers.get::<ContentType>();
+        let body = body
+            .into_body(
+                maybe_encoding,
+                LiteralFallback::for_content_type(content_type.as_ref()),
+            )
+            .ok_or_else(|| literal_refused(maybe_encoding))?;
 
         if self.headers.get::<ContentType>().is_none()
             && let Some(content_type) = body.default_content_type()
@@ -110,10 +127,10 @@ impl SinglePartBuilder {
         }
         self.headers.set_known(body.encoding());
 
-        SinglePart {
+        Ok(SinglePart {
             headers: self.headers,
             body: body.into_vec(),
-        }
+        })
     }
 }
 
@@ -134,7 +151,7 @@ impl Default for SinglePartBuilder {
 /// # fn main() -> Result<(), Box<dyn Error>> {
 /// let part = SinglePart::builder()
 ///     .header(header::ContentType::TEXT_PLAIN)?
-///     .body(String::from("Текст письма в уникоде"));
+///     .body(String::from("Текст письма в уникоде"))?;
 /// # Ok(())
 /// # }
 /// ```
@@ -164,7 +181,9 @@ impl SinglePart {
     fn with_known_type<T: IntoBody>(content_type: ContentType, body: T) -> Self {
         let mut builder = Self::builder();
         builder.headers.set_known(content_type);
-        builder.body(body)
+        builder
+            .body(body)
+            .expect("a text part with no requested encoding is never refused")
     }
 
     /// Get the headers from singlepart
@@ -874,7 +893,9 @@ pub(crate) trait BodyOk {
 #[cfg(test)]
 impl BodyOk for Result<SinglePartBuilder, crate::error::Error> {
     fn body<T: IntoBody>(self, body: T) -> SinglePart {
-        self.expect("valid fixture header").body(body)
+        self.expect("valid fixture header")
+            .body(body)
+            .expect("valid fixture body")
     }
 }
 
