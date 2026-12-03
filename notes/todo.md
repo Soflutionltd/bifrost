@@ -72,17 +72,6 @@ happen, plus one surface gap that matters if the consumer relies on it.
   store accepts a write only at the revision it was minted against, and a late
   ack that moves the stored position fences and restarts live sync from it.
   `CheckpointStore` contract change.
-- **A reattach makes a freshly established cursor durable before the
-  consumer commits the walk that produced it.** `crates/sync/src/engine/reattach/transaction.rs`
-  (`newly_established` -> `ReattachInsert`) and `crates/sync/src/multiplexer/fusion.rs`
-  (`finalize` installs the terminal cursor once its publication reached a
-  numbered receiver). The staged cursor is written through the writer before
-  the consumer acknowledges the inventory pages it concludes; a process exit in
-  between leaves a stored cursor the next attach adopts as `Ready`, past a
-  baseline the consumer never committed. Predates scope lineages; since they
-  landed the stored cursor also matches its lineage, so nothing condemns it.
-  Reported by a cold review of the lineage change; verify with a hermetic
-  test (insert, crash before the terminal ack, reattach) before fixing.
 
 ## 2. Blocked on a live probe
 
@@ -269,14 +258,13 @@ face.
 
 ### Engine behaviour
 
-- **Reattach loses or over-asks push intent.** `crates/sync/src/engine/reattach/transaction.rs`
-  recreation re-subscribes `record.scopes` filtered by raw discovery and
-  writes back only what the replacement accepted, dropping a record whose
-  filtered list is empty. So a scope absent from one reopen and back in the
-  next never rejoins push, a scope discovered but refused push is lost from
-  intent, and a scope skipped after a scope-local establishment failure is
-  still asked for. Deciding it needs consumer intent kept separately from a
-  handle's accepted scopes, with `unsubscribe_push` clearing it.
+- **Reattach loses or over-asks push intent.** Keep the consumer's requested
+  push scopes separately from the scopes the provider accepted, through
+  absence, refusal and quarantine, with `unsubscribe_push` clearing them
+  (needs `subscribe_push` / `unsubscribe_push` in
+  `crates/sync/src/engine/mod.rs`). Raw discovery also re-asks push for
+  quarantined scopes, and a top-level scope-local `push_subscribe` error
+  aborts the whole reattach and spends the restart budget.
 - **A queued `DisableScope` can quarantine a cursor restored since.**
   `crates/sync/src/push/supervisor.rs` queues a push `UnitFailed`'s directive
   as `ReopenRequest::Recovery` stamped only with the incarnation; a poll
@@ -365,6 +353,42 @@ face.
 
 ## 5. Low priority
 
+- **`MessageBuilder::body` can emit a non-`7bit` body with no
+  `MIME-Version`.** Only `singlepart` and `multipart` add `MIME-Version:
+  1.0` (`crates/smtp/src/message/mod.rs`); `body` writes
+  `Content-Transfer-Encoding: quoted-printable` or `base64` whenever the
+  chooser picks one, or when a `7bit` / `8bit` request is re-encoded, and
+  RFC 2045 section 4 requires the version field for that. Surfaced by the
+  cold review of the over-long body line change; pre-existing on the
+  automatic path. Fix shape: set it in `body` when the published encoding
+  is not `7bit` (or always), and update the wire fixtures that pin its
+  absence.
+- **Media-type CTE legality is checked only on the literal fallback.** The
+  builders refuse to re-encode a `7bit` / `8bit` request under
+  `multipart/*` or a non-`global` `message/*` type, but with no request the
+  chooser still gives a `message/rfc822` part `quoted-printable` or
+  `base64`, an explicit `quoted-printable` / `base64` CTE on such a part is
+  accepted, and a pre-encoded `Body` is never checked against its type
+  (`crates/smtp/src/message/body.rs` `LiteralFallback`,
+  `SinglePartBuilder::body`). RFC 2046 5.2 allows only identity encodings
+  there; `message/delivery-status` requires `7bit` (RFC 3464 2); RFC 6533
+  gives the `global-*` subtypes their own rules. Wants a permitted-encodings
+  table per media type applied on every builder path, choosing `7bit` /
+  `8bit` when legal and `InvalidInput` otherwise.
+- **Coalesced acks can make an incomplete baseline durable.** A consumer that
+  acknowledges a later change page without committing a walk's earlier pages
+  can leave the store holding a cursor past rows it never committed, so the
+  next attach adopts that baseline as complete. This affects every walk, not
+  only reattach. Needs a ruling on whether an ack covers the pages before it,
+  or whether the engine must refuse a later ack until the earlier pages are
+  committed.
+- **A spawned settlement after a dropped reattach can be overtaken by the next
+  reattach.** The settlement a dropped reattach spawns is not ordered against
+  the next reattach of the same scope. Two cases differ and want separate
+  tests: the abort takeover, where the next reattach overtakes a spawned abort
+  (intended), and the discard takeover, where it overtakes a spawned discard
+  (must not happen, since it can adopt the refused row).
+
 - **A restart condemnation that never reached a durable ledger is forgotten
   at detach.** A failed restart reset now owes a change-lane purge mark in
   the writer's ledger (`reset_scope` in
@@ -377,16 +401,27 @@ face.
   The first needs a record outside the ledger write path (the deletion
   tombstone question below). The second needs the park to send the writer
   a mark, which moves the delete from the restart to the next read.
-- **A parked restart can lose to a deferred walk already past its record
-  check.** A deferred-attach walk in `crates/sync/src/engine/attach.rs` that
-  passed its `owes_purge` check holds the scope preemptibly and is not
-  preempted when recovery parks a `Restart` for the same scope on a pause or
-  capacity decline (`defer_scope_establishment`,
-  `crates/sync/src/engine/recovery/scoped.rs`). The walk can install its
-  cursor, possibly derived from the condemned row. The parked wake then finds
-  the scope registered and exits. Parking a restart takes no establishment
-  owner and raises no fence. Closing it needs the condemnation accepted
-  under the scope's owner, so that it fences the in-flight installer.
+- **A restart of a cursorless scope is dropped when an install lands before
+  its decision.** A deferred-attach walk can finish installing (fusion's final
+  `put_if` checks only the fence) between a `RestartScope` or restart-repair
+  `EstablishIfAbsent` being raised and the recovery path deciding under the
+  scope's owner. Every entry point then treats the registered scope as done:
+  `establish_if_absent`'s first check, `condemn_absent` and the capacity
+  branch of `defer_scope_establishment`
+  (`crates/sync/src/engine/recovery/scoped.rs`), and the `RestartScope` arm
+  in `crates/sync/src/engine/recovery/dispatch.rs`. The installed cursor may
+  descend from the very row the directive rejected, and nothing proves a
+  later poll reproduces the failure. Closing it needs the obligation to carry
+  restart intent separately from ensure-present intent, so a declined or
+  parked restart can restart a scope that became registered at the same
+  epoch. (Restarts declined after the decision are fenced: their record is
+  written under the owner.)
+- **The strategy-downgrade tail ignores a declined scope restart.** After
+  its account restart, the scoped tail in
+  `crates/sync/src/engine/recovery/dispatch.rs` calls `restart_scope` and
+  discards `false`. A pause landing there, with the replacement leaving the
+  scope cursorless, leaves no failing cursor to re-raise the directive and
+  parks nothing, unlike the `RestartScope` arm.
 
 Narrow edge cases, audits with no known defect, and design work.
 
@@ -411,16 +446,17 @@ Narrow edge cases, audits with no known defect, and design work.
   a lineage id on resume cursors or a mirror check on every door; narrowing
   them removes a published capability. Reported by a cold review of the
   lineage change (round 7).
-- **A reattach can insert and install a staged cursor after a provider
-  deletion fenced its scope.** `crates/sync/src/multiplexer/lifecycle.rs`
-  (the lifecycle reader raises the scope fence without the reopen lock),
-  `crates/sync/src/engine/reattach/transaction.rs` (`ReattachInsert`, then
-  cutover with no fence recheck) and `crates/sync/src/engine/supervisor.rs`
-  (the durable purge queues behind the reopen lock). The insert's lineage
-  check passes, since deletion does not move the lineage; the queued purge
-  normally cleans up, but a process exit before it leaves the row durable.
-  Predates scope lineages; reported by a cold review of the lineage change.
-  Recheck each staged scope's fence before its insert and at cutover.
+- **A reattach insert racing a provider deletion has two residual windows.**
+  `crates/sync/src/engine/reattach/transaction.rs` (`ReattachInsert`) and the
+  writer handle and task. (a) A deletion that lands while the reattach insert
+  is queued or mid-write leaves a durable row that only the queued purge
+  removes, so a process exit first keeps it. (b) If a cancelled cutover's
+  discard falls back to a spawned send because the writer channel is full,
+  the next reattach can read and adopt the refused row before the discard
+  arrives; the existing drop-abort fallback has the same shape. Fixing both
+  needs state shared synchronously between the writer handle and task, or a
+  gate the next reattach waits on. There is also no writer-side fence on
+  `ReattachInsert` yet.
 - **Two standalone `InventoryFusion` walks of one scope can overwrite each
   other's terminal cursor.** `crates/sync/src/multiplexer/fusion.rs` (`run`,
   `run_with_broadcast`, `run_resume_with_broadcast` take no establishment
@@ -509,26 +545,26 @@ Narrow edge cases, audits with no known defect, and design work.
 - **Lateral findings from the review of the design-hunt batch, unverified.**
   Each wants its own check and, where marked, a ruling.
   - SMTP: a rejected batch DATA reports per-recipient RCPT rejections. Batch
-    sends have no BDAT entry point (ruling). Header lines are settled: the
-    builder now writes through the shared `bifrost-mime` writer, which
-    encodes where RFC 2047 is legal and refuses an indivisible token past
-    998 octets. What remains open is body lines: a caller `7bit`/`8bit`
-    body line past 998 octets is not re-encoded or refused.
+    sends have no BDAT entry point (ruling).
     **Recommendation (yardstick, not a ruling):** batch DATA rejection is
     reported against every recipient of that batch as a message rejection,
     not as their RCPT results. BDAT for batches: build when CHUNKING is
-    advertised (it is the better path for large mail). 998 octets: encode an
-    over-long body line (quoted-printable or base64) rather than refuse it;
-    servers silently mangle or
-    bounce over-long lines, which a user sees as a broken message.
+    advertised (it is the better path for large mail).
   - sync: the operator-override warning moved from `user_safe` to
     `support_only` (ruling). **Recommendation (yardstick, not a ruling):** keep `support_only`. An
     operator override is admin configuration; an enterprise user is not shown
     their IT department's tuning, and support is.
-  - Calendars: CalDAV and JMAP normalize floating times to UTC.
-    **Recommendation (yardstick, not a ruling):** a defect. A floating 09:00 event must show at
-    09:00 wherever the user is, as Outlook does; preserve `Floating` end to
-    end (the shared `EventTime` already models it).
+
+- **Calendar range reads have no viewer timezone.** Now that CalDAV and JMAP
+  project floating (and JMAP zoned) times as bare wall clocks, a range query
+  still selects floating events against UTC: CalDAV sends no
+  `CALDAV:timezone` in the calendar-query (RFC 4791 s7.3), and JMAP sends
+  `after`/`before` under the default `Etc/UTC` query `timeZone`
+  (`jmap_utc_filter_time`), so a zoneless or zoned caller bound is read as
+  UTC wall clock. A floating 23:30 event can be selected into, or out of, the
+  wrong day for a non-UTC viewer, and the post-hydration range guard cannot
+  recover a row the server excluded. Wants a viewer-timezone input on
+  `EventRange` (or the range call) threaded into both queries.
 
 - **No persistence contract for a `ChangeCursor` held outside the engine.**
   bifrost#3 offered it as the alternative to the UID polling surface; the
