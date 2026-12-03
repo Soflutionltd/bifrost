@@ -10,11 +10,18 @@ impl Writer {
     /// breach, not staleness, and is answered as one: `Superseded` would tell
     /// the walk to stand down quietly and let it retry the same breach.
     ///
-    /// What this does not cover: an incident admitted BEFORE a reset stays in
-    /// the ledger the reset keeps, exactly like debt. Writer order cannot tell
-    /// "admitted just before the reset" from "recorded by a current walk long
-    /// before it". A walk superseded by a lost-page discard is not refused
-    /// either: a discard moves the backfill receipt fence, not the scope fence.
+    /// A backfill walk is also refused once a lost-page discard has replaced
+    /// its attempt (the stamp's backfill floor; see `WalkStamp`).
+    ///
+    /// An incident admitted BEFORE an account schema reset stays in the ledger
+    /// the reset keeps, as debt does, and that is a decision rather than a gap:
+    /// writer order cannot tell "admitted just before the reset" from "recorded
+    /// by a current walk long before it", and the operator's block or waiver
+    /// on it is a decision about the account's mail that an engine-internal
+    /// recovery does not revoke. A retained `OperatorBlocked` incident keeps
+    /// parking the scope's orchestrated backfill until the operator waives it
+    /// or a covering proof releases it. The reset drops only the incident's
+    /// `resume_from`, which names a row the clear deleted.
     fn admit_walk_request(
         &self,
         stamp: &crate::cursor::coverage::WalkStamp,

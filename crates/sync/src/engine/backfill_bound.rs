@@ -574,6 +574,7 @@ mod tests {
                     None => None,
                 },
                 old,
+                None,
             )
             .await;
             assert!(matches!(result, Err(Error::Superseded)));

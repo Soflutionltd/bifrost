@@ -107,6 +107,7 @@ async fn cancelled_partition(with_lane: bool) {
                 None
             },
             bifrost_sync::cursor::PendingCoverage::initial_fence(),
+            None,
         )
         .await
     };

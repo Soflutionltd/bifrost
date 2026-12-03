@@ -402,6 +402,29 @@ pub(super) async fn persist_ack_request(
         }
     }
 
+    // An owed deletion purge is settled before this acknowledgement writes a
+    // backfill row, or a later settle would delete the row the consumer was
+    // told is durable. After the claim lookup, so a receipt that names the
+    // wrong publication keeps its `Rejected` answer, and after the claim's
+    // debt reached the live ledger, so a failed settle (answered as a store
+    // failure, which retires the publication) loses no obligation. The
+    // candidate was staged with the mark; it drops it to match what settling
+    // made durable, or its write would put the mark back over a fresh row.
+    if let Checkpoint::Backfill(b) = &req.checkpoint
+        && ledger.backfill_purge_owed(&b.scope)
+    {
+        super::reset::settle_backfill_purge(
+            account_id,
+            store,
+            ledger,
+            completed_backfills,
+            &b.scope,
+        )
+        .await
+        .map_err(AckFailure::Store)?;
+        candidate.settle_backfill_purge(&b.scope);
+    }
+
     if let Checkpoint::Backfill(b) = &req.checkpoint
         && crate::backfill::marker::BackfillKey::decode(&b.partition).is_completion()
         && let Some(reason) = completion_refusal(coverage, &candidate, b, &req.publication)

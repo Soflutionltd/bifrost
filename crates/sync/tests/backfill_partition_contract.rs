@@ -97,6 +97,7 @@ async fn run(
         walk_generation(0),
         None,
         bifrost_sync::cursor::PendingCoverage::initial_fence(),
+        None,
     )
     .await
 }
@@ -134,6 +135,7 @@ async fn run_observed(
         walk_generation(0),
         None,
         bifrost_sync::cursor::PendingCoverage::initial_fence(),
+        None,
     )
     .await
     .expect("the partition runs");

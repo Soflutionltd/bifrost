@@ -917,10 +917,24 @@ pub(crate) struct BackfillDiscard {
 /// accepting it parks the replacement walk and asks an operator to rule on
 /// it. An Outlook user who reset an account expects the reset to stick, so
 /// the writer refuses such a request before it touches the ledger.
+///
+/// A backfill walk also carries its `backfill_floor`: the publication mint
+/// position when its attempt began. A lost-page discard moves only the backfill
+/// receipt fence, never the scope fence, so the scope fence alone accepted a
+/// barrier from an attempt a discard had already replaced. That is reachable at
+/// detach, which aborts the backfill worker without joining it and then drains
+/// outstanding discards: a poll already past its last await can enqueue its
+/// `RecordBarrier` behind the drained discard. The floor is compared by order,
+/// not equality: an unbounded discard burns a fence above every id minted
+/// before it, so it excludes every attempt that began before it, while a
+/// ceilinged ack-path discard fences only one past an older walk's marker and
+/// leaves a later attempt current. Fusion carries no floor: it publishes
+/// nothing a backfill discard retires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WalkStamp {
     pub(crate) scope: CursorScope,
     pub(crate) fence: ScopeFence,
+    pub(crate) backfill_floor: Option<ScopeFence>,
 }
 
 /// Loss recording takes the primary ledger lock before these locks, so reset
@@ -2148,9 +2162,35 @@ impl PendingCoverage {
     }
 
     /// Whether no scope or account reset has closed since the walk stamped
-    /// `stamp` started.
+    /// `stamp` started, and, for a backfill walk, no lost-page discard that
+    /// replaced its attempt.
     pub(crate) fn walk_is_current(&self, stamp: &WalkStamp) -> bool {
-        self.scope_fence(&stamp.scope) == stamp.fence
+        let ledger = self.guard();
+        ledger.fences.scope_fence(&stamp.scope) == stamp.fence
+            && stamp.backfill_floor.is_none_or(|floor| {
+                ledger
+                    .fences
+                    .fenced_backfill
+                    .get(&stamp.scope)
+                    .is_none_or(|fence| *fence <= floor)
+            })
+    }
+
+    /// The scope fence and backfill floor a backfill walk starts under, read
+    /// under ONE lock so no writer turn can fall between them.
+    pub(crate) fn backfill_walk_start(&self, scope: &CursorScope) -> (ScopeFence, ScopeFence) {
+        let ledger = self.guard();
+        (
+            ledger.fences.scope_fence(scope),
+            ScopeFence(ledger.mint.next),
+        )
+    }
+
+    /// The backfill floor as of now. The writer samples it at the end of a
+    /// discard turn so a retry's own discard does not fence the retry, while
+    /// any later discard still does.
+    pub(crate) fn backfill_floor(&self) -> ScopeFence {
+        ScopeFence(self.guard().mint.next)
     }
 
     /// Snapshot of one scope's undelivered counter. A walk compares two

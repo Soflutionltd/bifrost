@@ -1018,7 +1018,9 @@ fence, snapshots registered scopes and their lifecycle epochs into an owed map,
 seeds that map with a cursorless triggering scope when present, then deletes
 registered cursors to revoke live drives. The writer invalidates all scoped
 publications and folds their debt into its existing ledger, atomically clears
-account checkpoints with that ledger, then invalidates again and persists any
+account checkpoints with that ledger (staged without barrier resume positions
+or owed backfill purges, and committed only if the clear succeeds), then
+invalidates again and persists any
 second-pass debt. A failed clear still attempts a ledger write so first-pass
 debt survives; a failed second-pass write fails the reset. Provisional reattach
 ownership clears only when the transaction commits. Account fences refuse all
@@ -1591,6 +1593,26 @@ and the accompanying warning is what tells the consumer to reconcile.
   plausibly purged the folder's data on `Deleted`, so a marker surviving
   into a folder recreated under the same id would skip the new
   incarnation's entire cold-start walk.
+  A store that refuses the backfill delete does not leave the marker
+  readable. The deletion records the scope in the ledger's
+  `backfill_purges_owed` table, in the same ledger write that carries the
+  retired debt. Every writer path that reads or writes that scope's backfill
+  rows then settles the purge first: `get_backfill`, permit issue, consumer
+  `persist`, and a backfill acknowledgement. A lost-page discard does not:
+  it writes no row, and a settle failure ahead of it would skip the fence it
+  raises. Settling persists the mark, deletes the rows, and only then writes a
+  ledger without the mark. Until it succeeds, the request fails with the store
+  error. The orchestrator walks from scratch on a resume-read error, and an
+  acknowledgement fails as a store failure. The mark is durable, so a later
+  attachment is bound by it too. The deletion itself attempts the change-cursor
+  delete whether or not the backfill delete succeeded. A deletion dequeued
+  while the ledger cannot be loaded revokes permits and is latched into the
+  ledger at its first successful load, and an unloaded writer's backfill read
+  fails closed. What stays open: a mark whose first ledger write never
+  succeeds is lost with the attachment, and the change cursor is not owed
+  through any mark: a refused change-cursor delete, or a deletion rejected
+  because the ledger could not be loaded, leaves the predecessor's cursor in
+  place.
   Not every protocol feeds this stream: IMAP deliberately emits
   no lifecycle events (the stream stays open and yields nothing
   until shutdown). IMAP discovers folders only at open/reopen, and
@@ -3824,11 +3846,25 @@ operator to rule on it; an Outlook user who reset an account expects the reset
 to stick. The backfill runner returns the `Superseded`, and fusion ends as
 `Invalidated`, the way a fence-refused publication ends each. A report whose
 domain names a different scope from the walk's is a producer contract breach
-and fails the walk with `Error::Other`. Two things this does not reach: an
-incident admitted before a reset stays in the ledger the reset keeps, exactly
-as debt does, since writer order cannot tell "just before the reset" from "long
-before it"; and a lost-page discard moves the backfill receipt fence, not the
-scope fence, so a barrier from the discarded attempt is still accepted.
+and fails the walk with `Error::Other`. A backfill walk's stamp also carries
+its `backfill_floor`, the publication mint position when its attempt began. A
+lost-page discard moves only the backfill receipt fence, so the floor is what
+refuses a barrier from an attempt a discard replaced. That is reachable at
+detach, which aborts the worker without joining it and then drains outstanding
+discards. The comparison is by order, not equality. An unbounded discard burns
+a fence above every id minted before it, while a ceilinged ack-path discard
+fences one past an older walk's marker and leaves a later attempt current. A
+retry takes its floor from its own discard's writer reply, so that discard
+does not fence the retry. Fusion carries no floor.
+
+An incident admitted before an account schema reset stays in the ledger the
+reset keeps, as debt does. Writer order cannot tell "just before the reset"
+from "long before it". The operator's block or waiver is a decision about the
+account's mail that an engine-internal recovery does not revoke: a retained
+`OperatorBlocked` incident keeps parking the scope's orchestrated backfill
+until the operator waives it or a covering proof releases it. The clear's
+staged ledger drops each incident's `resume_from`, which names a row the
+clear deleted, together with every owed backfill purge.
 
 An `OperatorBlocked` barrier parks the scope's backfill BEFORE any wire work:
 the orchestrator asks the writer (`WriterRequest::ScopeBarrierBlocked`) once

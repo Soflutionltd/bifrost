@@ -186,9 +186,16 @@ pub(crate) enum WriterRequest {
     /// sends this.
     /// The stamped request is the only carrier of the scope, so the scope and
     /// the stamp checked against it can never disagree.
+    ///
+    /// A turn that ran answers `Ok` with the backfill floor sampled at its end
+    /// (`PendingCoverage::backfill_floor`), stale requests included, so the
+    /// retry that follows its own discard is not fenced by it while any later
+    /// discard still fences that retry. `Err` covers both a turn that never
+    /// ran its delete and a delete the store refused; a caller then samples
+    /// the floor itself.
     DiscardBackfillProgress {
         request: crate::cursor::coverage::BackfillDiscard,
-        done: oneshot::Sender<Result<(), Error>>,
+        done: oneshot::Sender<Result<crate::cursor::ScopeFence, Error>>,
     },
     /// Clear every durable row of the account, completion markers included,
     /// retiring and fencing every scoped publication around the clear. The
@@ -426,8 +433,9 @@ impl std::fmt::Debug for WriterRequest {
 
 impl WriterRequest {
     /// Refuse work without inventing durable state when the initial ledger read
-    /// failed. No provisional rows can exist until that read succeeds. Cursor-only
-    /// reads remain available; the boolean policy query conservatively parks work.
+    /// failed. No provisional rows can exist until that read succeeds. The change
+    /// cursor read remains available; the backfill read and the boolean policy
+    /// query conservatively refuse.
     pub(super) async fn reject_unloaded(
         self,
         error: Error,
@@ -452,11 +460,13 @@ impl WriterRequest {
             }
             WriterRequest::ReattachInsert { done, .. }
             | WriterRequest::PersistEstablished { done, .. }
-            | WriterRequest::DiscardBackfillProgress { done, .. }
             | WriterRequest::ResetScope { done, .. }
             | WriterRequest::RecordBarrier { done, .. }
             | WriterRequest::ResetAccountForSchemaRecovery { done }
             | WriterRequest::ApplyRepair { done, .. } => {
+                let _ = done.send(Err(error));
+            }
+            WriterRequest::DiscardBackfillProgress { done, .. } => {
                 let _ = done.send(Err(error));
             }
             WriterRequest::AcknowledgePublication { done, .. } => {
@@ -488,8 +498,13 @@ impl WriterRequest {
             WriterRequest::IssueBackfillPermit { done, .. } => {
                 let _ = done.send(Err(error));
             }
-            WriterRequest::GetBackfill { scope, done } => {
-                let _ = done.send(store.get_backfill(account, &scope).await);
+            // Fails closed: whether the scope owes a deletion purge is recorded
+            // in the ledger this writer cannot read, and a resume row of a
+            // deleted folder is exactly what must not be handed out. The
+            // orchestrator walks from scratch on a read error, and nothing a
+            // walk publishes can be acknowledged without the ledger anyway.
+            WriterRequest::GetBackfill { done, .. } => {
+                let _ = done.send(Err(error));
             }
             WriterRequest::GetChangeCursor { scope, done, .. } => {
                 let _ = done.send(store.get_change_cursor(account, &scope).await);

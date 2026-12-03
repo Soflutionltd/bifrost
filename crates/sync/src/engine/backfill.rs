@@ -117,7 +117,10 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
             // Read before validating the registry snapshot. A reset between
             // validation and this read must not lend an old scan entry its
             // replacement's fence, especially for pre-retry deletion.
-            let fence_at_entry = coverage.scope_fence(&scope);
+            // The backfill floor is read under the same lock: a discard landing
+            // between two separate reads would be adopted by one and not the
+            // other.
+            let (fence_at_entry, floor_at_entry) = coverage.backfill_walk_start(&scope);
             // The subscriber wait above is indefinite, and the scan snapshot this
             // loop is iterating was taken before it. Re-check that the
             // incarnation is still the live one rather than walking a scope the
@@ -131,6 +134,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 mut pending_partition,
                 undelivered_before,
                 fence_at_walk_start,
+                backfill_floor,
                 labels,
             ) = if let Some(parked) = parked {
                 if coverage.undelivered_watermark(&scope) != parked.undelivered_before {
@@ -149,6 +153,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     Some(parked.pending),
                     parked.undelivered_before,
                     parked.fence_at_walk_start,
+                    parked.backfill_floor,
                     parked.labels,
                 )
             } else {
@@ -226,6 +231,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // Re-emitting acknowledged pages is idempotent, so the cost is
                 // re-work, not correctness.
                 let restart_whole = scan.restarts_from_scratch(&incarnation_key);
+                let mut backfill_floor = floor_at_entry;
                 if restart_whole {
                     // Drop the previous attempt's durable footprint BEFORE walking,
                     // not only when the loss was noticed. The ack-time refusal
@@ -238,12 +244,18 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     // no ids yet. It also SETTLES this scope's outstanding request -
                     // in the writer after deletion succeeds. Keep the original
                     // walk fence: a reset during planning revokes this decision.
-                    discard_backfill_progress(
+                    //
+                    // The retry's backfill floor comes from the discard's own
+                    // writer turn, so its own discard does not fence it and any
+                    // later one does. A discard that did not complete gives no
+                    // such reading; sampling here is then the best available.
+                    backfill_floor = discard_backfill_progress(
                         &writer_tx,
                         &account_id,
                         coverage.backfill_discard_for_walk(&scope, fence_at_walk_start),
                     )
-                    .await;
+                    .await
+                    .unwrap_or_else(|| coverage.backfill_floor());
                 }
                 // The stored checkpoint is read only when it can decide anything. A
                 // restart-from-scratch has already ruled it out as a resume position,
@@ -301,6 +313,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     None,
                     undelivered_before,
                     fence_at_walk_start,
+                    backfill_floor,
                     labels,
                 )
             };
@@ -325,6 +338,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     &backfill_bound,
                     &delivery,
                     fence_at_walk_start,
+                    backfill_floor,
                     &cursors,
                     incarnation,
                     &mut held,
@@ -338,6 +352,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                                 driver,
                                 pending: partition,
                                 fence_at_walk_start,
+                                backfill_floor,
                                 undelivered_before,
                                 labels,
                                 until: tokio::time::Instant::now() + wait,
@@ -514,10 +529,10 @@ pub(super) async fn discard_backfill_progress(
     writer: &WriterHandle,
     account_id: &AccountId,
     request: crate::cursor::coverage::BackfillDiscard,
-) -> bool {
+) -> Option<crate::cursor::ScopeFence> {
     let scope = request.scope.clone();
     match writer.discard_backfill_progress(request).await {
-        Ok(Ok(())) => true,
+        Ok(Ok(floor)) => Some(floor),
         Ok(Err(error)) => {
             tracing::warn!(
                 target: "bifrost.sync.backfill",
@@ -527,12 +542,12 @@ pub(super) async fn discard_backfill_progress(
                 "could not drop the backfill rows of a walk that lost pages; the request \
                  stays outstanding so teardown retries it"
             );
-            false
+            None
         }
         // The writer went away before answering. The request stays outstanding;
         // there is nothing left in this attachment to act on it, and the next one
         // starts from rows that are still there.
-        Err(_) => false,
+        Err(_) => None,
     }
 }
 
@@ -555,6 +570,7 @@ async fn run_backfill_partition_at_boundary(
     bound: &BackfillBound,
     delivery: &Arc<crate::delivery::ChangeDelivery>,
     fence_at_walk_start: crate::cursor::ScopeFence,
+    backfill_floor: crate::cursor::ScopeFence,
     cursors: &CursorRegistry,
     incarnation: crate::cursor::ScopeIncarnation,
     // Report a scope-local hold without retaining admission or a provider stream.
@@ -648,6 +664,7 @@ async fn run_backfill_partition_at_boundary(
             generation,
             Some(backfill_permit),
             fence_at_walk_start,
+            Some(backfill_floor),
         )
         .await;
         if matches!(result, Err(Error::Paused)) {

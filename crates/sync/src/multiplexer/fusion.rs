@@ -313,6 +313,7 @@ impl InventoryFusion {
         let mut stamp = crate::cursor::coverage::WalkStamp {
             scope: scope.clone(),
             fence,
+            backfill_floor: None,
         };
         loop {
             // The shutdown arm wraps the provider poll and nothing else. Every

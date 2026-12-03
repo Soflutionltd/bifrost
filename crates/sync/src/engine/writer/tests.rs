@@ -8,6 +8,8 @@ struct FlakyLedgerStore {
     fail_transitions: std::sync::atomic::AtomicBool,
     fail_writes: std::sync::atomic::AtomicBool,
     wrong_backfill_selection: std::sync::atomic::AtomicBool,
+    fail_backfill_deletes: std::sync::atomic::AtomicBool,
+    fail_clears: std::sync::atomic::AtomicBool,
 }
 
 impl CheckpointStore for FlakyLedgerStore {
@@ -18,6 +20,9 @@ impl CheckpointStore for FlakyLedgerStore {
         account: &'a bifrost_types::AccountId,
         ledger: crate::cursor::DebtLedger,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
+        if self.fail_clears.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async { Err(Error::CheckpointStore("clear failed".into())) });
+        }
         self.inner.clear_account_checkpoints(account, ledger)
     }
 
@@ -107,6 +112,12 @@ impl CheckpointStore for FlakyLedgerStore {
         account: &'a bifrost_types::AccountId,
         scope: &'a CursorScope,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
+        if self
+            .fail_backfill_deletes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async { Err(Error::CheckpointStore("delete failed".into())) });
+        }
         self.inner.delete_backfill(account, scope)
     }
 }
@@ -256,6 +267,8 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
         fail_transitions: std::sync::atomic::AtomicBool::new(false),
         fail_writes: std::sync::atomic::AtomicBool::new(false),
         wrong_backfill_selection: std::sync::atomic::AtomicBool::new(false),
+        fail_backfill_deletes: std::sync::atomic::AtomicBool::new(false),
+        fail_clears: std::sync::atomic::AtomicBool::new(false),
     });
     let report = bifrost_types::InventoryCoverageReport::degraded(
         bifrost_types::CoverageDomain::full(email_scope()),
@@ -283,6 +296,7 @@ async fn a_refused_barrier_write_leaves_no_incident_in_the_writer() {
     let stamp = crate::cursor::coverage::WalkStamp {
         scope: scope.clone(),
         fence: coverage.scope_fence(&scope),
+        backfill_floor: None,
     };
     let (tx, task) = start_flaky_writer_on(Arc::clone(&store), coverage);
     let writer = WriterHandle::new(tx);
@@ -1109,6 +1123,158 @@ async fn a_deletion_reset_that_fails_before_deleting_still_revokes_the_permit() 
             .await,
         Err(Error::Superseded)
     ));
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+/// A provider deletion whose backfill delete the store refuses leaves the
+/// purge owed, durably: neither this writer nor the next attachment's hands
+/// out the deleted folder's completion marker, which would make a folder
+/// recreated under the same id skip its cold-start walk. The first read after
+/// the store recovers completes the purge and answers "nothing stored".
+#[tokio::test]
+async fn a_refused_deletion_purge_keeps_the_old_rows_unreadable_until_it_lands() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    seed_completion(&store, &writer, completion_row(&scope)).await;
+    writer
+        .persist_established(change_cursor(b"deleted-folder"))
+        .await
+        .expect("seed the folder's change cursor");
+
+    store.fail_backfill_deletes.store(true, Ordering::SeqCst);
+    assert!(
+        writer
+            .reset_scope_for_deletion(scope.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .inner
+            .get_change_cursor(&account, &scope)
+            .await
+            .expect("read")
+            .is_none(),
+        "a refused backfill delete must not also keep the change cursor"
+    );
+    assert!(
+        store
+            .inner
+            .get_backfill(&account, &scope)
+            .await
+            .expect("read")
+            .is_some(),
+        "the refused delete left the rows in place"
+    );
+    assert!(
+        store
+            .inner
+            .get_ledger(&account)
+            .await
+            .expect("ledger")
+            .backfill_purge_owed(&scope),
+        "the owed purge is durable"
+    );
+    assert!(matches!(
+        writer.get_backfill(scope.clone()).await,
+        Err(Error::CheckpointStore(_))
+    ));
+    drop(writer);
+    task.await.expect("writer drained");
+
+    // The next attachment inherits the debt of the purge, not its rows.
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    assert!(matches!(
+        writer.issue_backfill_permit(scope.clone()).await,
+        Err(Error::CheckpointStore(_))
+    ));
+    store.fail_backfill_deletes.store(false, Ordering::SeqCst);
+    assert!(
+        writer
+            .get_backfill(scope.clone())
+            .await
+            .expect("the purge lands")
+            .is_none()
+    );
+    assert!(
+        !store
+            .inner
+            .get_ledger(&account)
+            .await
+            .expect("ledger")
+            .backfill_purge_owed(&scope)
+    );
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+/// An account schema clear keeps a barrier incident and the operator's
+/// decision on it, but not its resume position, which names a row the clear
+/// deleted. A clear that failed deleted nothing and keeps the position.
+#[tokio::test]
+async fn an_account_clear_drops_barrier_resume_positions_and_keeps_the_block() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let key = bifrost_types::ObligationKey(b"wall".to_vec());
+    let bifrost_types::InventoryObligation::Object { error, .. } = unrepresentable("wall") else {
+        unreachable!();
+    };
+    let mut ledger = store.inner.get_ledger(&account).await.expect("ledger");
+    ledger.record_barrier(crate::cursor::BarrierIncident {
+        key: key.clone(),
+        domain: bifrost_types::CoverageDomain::full(scope.clone()),
+        generation: crate::cursor::WalkGeneration::for_test(2),
+        failure_label: "wall".into(),
+        evidence: error.into(),
+        policy: crate::cursor::BarrierPolicy::Undecided,
+        resume_from: Some(Checkpoint::Backfill(backfill_row(&scope, b"page:0:10", 10))),
+    });
+    assert!(ledger.block(&key));
+    store
+        .inner
+        .put_ledger(&account, ledger)
+        .await
+        .expect("seed");
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+
+    store.fail_clears.store(true, Ordering::SeqCst);
+    assert!(writer.reset_account_for_schema_recovery().await.is_err());
+    let kept = writer.get_ledger().await.expect("ledger");
+    assert!(
+        kept.barriers()
+            .next()
+            .expect("incident")
+            .resume_from
+            .is_some(),
+        "a failed clear deleted nothing"
+    );
+
+    store.fail_clears.store(false, Ordering::SeqCst);
+    writer
+        .reset_account_for_schema_recovery()
+        .await
+        .expect("clear");
+    for ledger in [
+        writer.get_ledger().await.expect("ledger"),
+        store.inner.get_ledger(&account).await.expect("durable"),
+    ] {
+        let barrier = ledger.barriers().next().expect("the incident survives");
+        assert!(barrier.resume_from.is_none());
+        assert_eq!(
+            barrier.policy,
+            crate::cursor::BarrierPolicy::OperatorBlocked
+        );
+        assert!(ledger.scope_has_blocked_barrier(&scope));
+    }
     drop(writer);
     task.await.expect("writer drained");
 }

@@ -540,7 +540,8 @@ pub struct BarrierIncident {
     pub evidence: ErrorDigest,
     pub policy: BarrierPolicy,
     /// The last checkpoint proved to precede the whole barrier region, if the
-    /// walk accepted one. Where a later walk resumes from.
+    /// walk accepted one. Where a later walk resumes from. An account schema
+    /// clear drops it, since it names a row the clear deleted.
     pub resume_from: Option<bifrost_types::Checkpoint>,
 }
 
@@ -574,6 +575,20 @@ pub struct DebtLedger {
     /// instead of a fresh one. `settle_lineages` restores every invariant on
     /// this table after each mutation.
     lineages: BTreeMap<ObligationKey, LineageBudget>,
+    /// Scopes whose backfill rows a provider deletion retired and whose
+    /// physical delete has not yet been confirmed. A `Vec` for the same reason
+    /// `compacted` is one (`CursorScope` has no `Ord`); one entry per scope.
+    ///
+    /// Durable, and written in the same ledger write that carries the
+    /// deletion's retired debt, because the failure it guards outlives the
+    /// attachment: a folder deleted while the store refused the delete, then
+    /// recreated under the same id, would otherwise read back its predecessor's
+    /// resume row or completion marker and skip its cold-start walk. A mark is
+    /// removed only once the rows are gone AND the removal itself is durable,
+    /// and the writer touches no backfill row of a marked scope before
+    /// settling it, so a settled-late purge can never delete rows written after
+    /// the deletion.
+    backfill_purges_owed: Vec<CursorScope>,
 }
 
 /// Sticky debt admission cannot discharge obligations or change operator policy.
@@ -702,6 +717,7 @@ impl DebtLedger {
         proved: Vec<(crate::cursor::WalkGeneration, CoverageDomain)>,
         compacted: Vec<(CursorScope, DischargeAudit)>,
         lineages: BTreeMap<ObligationKey, LineageBudget>,
+        backfill_purges_owed: Vec<CursorScope>,
     ) -> Self {
         Self {
             entries,
@@ -709,7 +725,49 @@ impl DebtLedger {
             proved,
             compacted,
             lineages,
+            backfill_purges_owed,
         }
+    }
+
+    /// Scopes owed a backfill purge, in their durable order. See the field.
+    #[must_use]
+    pub fn backfill_purges_owed(&self) -> &[CursorScope] {
+        &self.backfill_purges_owed
+    }
+
+    #[must_use]
+    pub fn backfill_purge_owed(&self, scope: &CursorScope) -> bool {
+        self.backfill_purges_owed.contains(scope)
+    }
+
+    /// Record that `scope`'s backfill rows must be gone before anything reads
+    /// or writes them again. Idempotent.
+    pub(crate) fn owe_backfill_purge(&mut self, scope: &CursorScope) {
+        if !self.backfill_purge_owed(scope) {
+            self.backfill_purges_owed.push(scope.clone());
+        }
+    }
+
+    pub(crate) fn settle_backfill_purge(&mut self, scope: &CursorScope) {
+        self.backfill_purges_owed.retain(|owed| owed != scope);
+    }
+
+    /// What an account schema clear does to this ledger, applied to the ledger
+    /// the clear writes atomically with it.
+    ///
+    /// Debt and barrier incidents survive: the operator's block or waiver is a
+    /// decision about the account's mail that an engine-internal recovery does
+    /// not get to revoke, and an incident is released the way debt is, by a
+    /// covering proof or an operator waiver. What cannot survive is anything
+    /// that names a row the clear deleted. A barrier's `resume_from` is such a
+    /// position, under rows that are gone and possibly in the old encoding, so
+    /// it is dropped; the replacement walk refreshes it if it meets the wall
+    /// again. Owed backfill purges are discharged by the clear itself.
+    pub(crate) fn forget_cleared_rows(&mut self) {
+        for barrier in self.barriers.values_mut() {
+            barrier.resume_from = None;
+        }
+        self.backfill_purges_owed.clear();
     }
 
     /// The per-lineage budgets, in their durable order. Crate-private for the
@@ -825,6 +883,7 @@ impl DebtLedger {
             && self.compacted.is_empty()
             && self.proved.is_empty()
             && self.lineages.is_empty()
+            && self.backfill_purges_owed.is_empty()
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {
@@ -3261,6 +3320,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             lineages,
+            Vec::new(),
         )
     }
 

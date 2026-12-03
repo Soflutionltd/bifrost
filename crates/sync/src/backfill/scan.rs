@@ -19,6 +19,8 @@ pub(crate) struct ParkedWalk {
     pub(crate) driver: crate::backfill::ScopeWalkDriver,
     pub(crate) pending: InventoryPartition,
     pub(crate) fence_at_walk_start: crate::cursor::ScopeFence,
+    /// Carried unchanged across the park: the attempt is the same one.
+    pub(crate) backfill_floor: crate::cursor::ScopeFence,
     pub(crate) undelivered_before: crate::cursor::UndeliveredMark,
     pub(crate) labels: &'static WalkLabels,
     pub(crate) until: tokio::time::Instant,

@@ -115,7 +115,7 @@ impl Harness {
                         let _ = done.send(Ok(false));
                     }
                     WriterRequest::DiscardBackfillProgress { done, .. } => {
-                        let _ = done.send(Ok(()));
+                        let _ = done.send(Ok(crate::cursor::ScopeFence::for_test(0)));
                     }
                     _ => panic!("unexpected writer request"),
                 }

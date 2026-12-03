@@ -312,6 +312,11 @@ impl BackfillRunner {
         generation: crate::cursor::WalkGeneration,
         mut admission: Option<crate::engine::backfill_bound::BackfillAdmission<'_>>,
         walk_fence: crate::cursor::ScopeFence,
+        // The mint position when this walk's backfill attempt began, so a
+        // barrier from an attempt a lost-page discard replaced is refused (see
+        // `WalkStamp`). `None` for a caller that runs no discards around its
+        // walk.
+        backfill_floor: Option<crate::cursor::ScopeFence>,
     ) -> Result<BackfillPartitionOutcome, Error> {
         if let Some(pass) = &admission
             && !publisher.shares_bound_ledger(pass.bound())
@@ -332,6 +337,7 @@ impl BackfillRunner {
         let stamp = crate::cursor::coverage::WalkStamp {
             scope: scope.clone(),
             fence: walk_fence,
+            backfill_floor,
         };
         // Every page of this pass is judged against `walk_fence`, the scope
         // fence the WALK started under, never against a reading taken here. A
@@ -751,6 +757,7 @@ mod tests {
             coverage.next_generation(),
             None,
             fence,
+            None,
         )
         .await;
         assert!(matches!(outcome, Err(Error::Superseded)), "{outcome:?}");

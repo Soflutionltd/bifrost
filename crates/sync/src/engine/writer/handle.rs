@@ -120,7 +120,7 @@ impl WriterHandle {
     pub(crate) async fn enqueue_discard(
         &self,
         request: crate::cursor::coverage::BackfillDiscard,
-    ) -> Result<oneshot::Receiver<Result<(), Error>>, Error> {
+    ) -> Result<oneshot::Receiver<Result<crate::cursor::ScopeFence, Error>>, Error> {
         let (done, recv) = oneshot::channel();
         self.tx
             .send(WriterRequest::DiscardBackfillProgress { request, done })
@@ -145,7 +145,7 @@ impl WriterHandle {
     pub(crate) async fn discard_backfill_progress(
         &self,
         request: crate::cursor::coverage::BackfillDiscard,
-    ) -> Result<Result<(), Error>, Error> {
+    ) -> Result<Result<crate::cursor::ScopeFence, Error>, Error> {
         self.enqueue_discard(request)
             .await?
             .await

@@ -129,7 +129,9 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // Version 17 adds the Recipient error-scope tag (16).
 // Version 18 adds the ProxyAuthentication transport error subtag (3).
 // Version 19 adds the Filter error-scope tag (17), carrying ServerFilterId.
-pub const LEDGER_ENVELOPE_VERSION: u32 = 19;
+// Version 20 adds the table of scopes owed a backfill purge, after the lineage
+// budgets; older rows read it as empty.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 20;
 const _: () = assert!(LEDGER_ENVELOPE_VERSION >= bifrost_types::wire::ledger::VOCABULARY_VERSION);
 
 /// Lowest ledger envelope version still readable by this engine.
@@ -157,9 +159,24 @@ pub fn encode_ledger(ledger: &DebtLedger) -> Vec<u8> {
     encode_ledger_with_reasons(ledger, encode_unsupported_reason)
 }
 
+/// The pre-v20 layout (no purge table), for tests that build historical rows
+/// by re-labelling a current encoding.
+#[cfg(test)]
+fn encode_ledger_before_purges(ledger: &DebtLedger) -> Vec<u8> {
+    encode_ledger_layout(ledger, encode_unsupported_reason, false)
+}
+
 fn encode_ledger_with_reasons(
     ledger: &DebtLedger,
     encode_reason: impl Fn(bifrost_types::UnsupportedReason) -> Option<u8>,
+) -> Vec<u8> {
+    encode_ledger_layout(ledger, encode_reason, true)
+}
+
+fn encode_ledger_layout(
+    ledger: &DebtLedger,
+    encode_reason: impl Fn(bifrost_types::UnsupportedReason) -> Option<u8>,
+    purge_table: bool,
 ) -> Vec<u8> {
     let entries: Vec<&LedgerEntry> = ledger.entries().collect();
     let barriers: Vec<&BarrierIncident> = ledger.barriers().collect();
@@ -204,6 +221,14 @@ fn encode_ledger_with_reasons(
         write_bytes(&mut out, &lineage.0);
         out.extend_from_slice(&budget.attempts.to_le_bytes());
         out.push(u8::from(budget.exhausted));
+    }
+    // v20: scopes owed a backfill purge, always present (count may be zero).
+    if purge_table {
+        let purges = ledger.backfill_purges_owed();
+        write_count(&mut out, purges.len(), "backfill purges owed");
+        for scope in purges {
+            write_bytes(&mut out, &encode_scope(scope));
+        }
     }
     // Optional v15 extension, keyed by record identity so historical digest
     // layouts remain readable. No extension is needed when no reason is known.
@@ -332,6 +357,18 @@ pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
         }
     }
 
+    let mut backfill_purges_owed: Vec<bifrost_types::CursorScope> = Vec::new();
+    if version >= 20 {
+        let count = reader.u32()? as usize;
+        for _ in 0..count {
+            let scope = decode_scope(&reader.bytes()?)?;
+            if backfill_purges_owed.contains(&scope) {
+                return Err(duplicate("backfill purge"));
+            }
+            backfill_purges_owed.push(scope);
+        }
+    }
+
     if version >= 15 && !reader.is_finished() {
         let count = reader.u32()?;
         // The reason extension first appeared in v15. Its encoder omits an
@@ -384,7 +421,14 @@ pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
 
     let ledger = migrate_ledger(
         version,
-        DebtLedger::from_parts(entries, barriers, proved, compacted, lineages),
+        DebtLedger::from_parts(
+            entries,
+            barriers,
+            proved,
+            compacted,
+            lineages,
+            backfill_purges_owed,
+        ),
     );
     ledger
         .validate_lineages()
@@ -825,6 +869,28 @@ mod tests {
         assert_eq!(restored.barriers().count(), 0);
     }
 
+    /// An owed deletion purge outlives the attachment, so it must outlive the
+    /// codec; a version-19 row, written before the table existed, owes none.
+    #[test]
+    fn owed_backfill_purges_round_trip_and_older_rows_owe_none() {
+        let scope = CursorScope::Type(bifrost_types::ObjectType::Email);
+        let mut ledger = DebtLedger::new();
+        ledger.owe_backfill_purge(&scope);
+        ledger.owe_backfill_purge(&scope);
+        let restored = decode_ledger(&encode_ledger(&ledger)).expect("decodes");
+        assert_eq!(
+            restored.backfill_purges_owed(),
+            std::slice::from_ref(&scope)
+        );
+        assert!(!restored.is_empty());
+
+        let mut v19 = super::encode_ledger_before_purges(&DebtLedger::new());
+        v19[4..8].copy_from_slice(&19u32.to_le_bytes());
+        let restored = decode_ledger(&v19).expect("a version-19 row decodes");
+        assert!(restored.backfill_purges_owed().is_empty());
+        assert!(restored.is_empty());
+    }
+
     #[test]
     fn an_explicit_empty_reason_table_is_malformed() {
         for ledger in [DebtLedger::new(), refusal_ledger(None)] {
@@ -953,7 +1019,7 @@ mod tests {
             Some(reason)
         );
         assert_eq!(encode_ledger(&restored), encoded);
-        let mut legacy = encode_ledger(&refusal_ledger(None));
+        let mut legacy = super::encode_ledger_before_purges(&refusal_ledger(None));
         legacy[4..8].copy_from_slice(&14u32.to_le_bytes());
         let restored = decode_ledger(&legacy).expect("stored v14 ledger");
         assert_eq!(
@@ -1119,7 +1185,7 @@ mod tests {
         super::encode_domain(&mut prefix, &entry.domain);
         prefix.extend_from_slice(&entry.generation.to_le_bytes());
         super::encode_proof(&mut prefix, &entry.proof);
-        let mut bytes = encode_ledger(ledger);
+        let mut bytes = super::encode_ledger_before_purges(ledger);
         let counter_at = super::HEADER_LEN + prefix.len() + 1;
         bytes.splice(counter_at..counter_at, attempts.to_le_bytes());
         bytes[4..8].copy_from_slice(&version.to_le_bytes());
@@ -1173,7 +1239,7 @@ mod tests {
         super::encode_error(&mut prefix, &incident.evidence);
         ledger.record_barrier(incident);
         for version in super::MIN_MIGRATABLE_LEDGER..12 {
-            let mut bytes = encode_ledger(&ledger);
+            let mut bytes = super::encode_ledger_before_purges(&ledger);
             let counter_at = super::HEADER_LEN + prefix.len() + 1;
             bytes.splice(counter_at..counter_at, u32::MAX.to_le_bytes());
             bytes[4..8].copy_from_slice(&version.to_le_bytes());
@@ -1219,7 +1285,7 @@ mod tests {
             resume_from: None,
         });
         let current = encode_ledger(&ledger);
-        let mut v12 = current.clone();
+        let mut v12 = super::encode_ledger_before_purges(&ledger);
         v12[4..8].copy_from_slice(&12u32.to_le_bytes());
         let restored = decode_ledger(&v12).expect("version 12 ledger decodes");
         assert_eq!(restored.entries().count(), ledger.entries().count());
@@ -1253,8 +1319,8 @@ mod tests {
             crate::cursor::WalkGeneration::for_test(1),
             100,
         );
-        let mut owned_v12 = encode_ledger(&owned);
-        decode_ledger(&owned_v12).expect("current version reads the Owner scope");
+        decode_ledger(&encode_ledger(&owned)).expect("current version reads the Owner scope");
+        let mut owned_v12 = super::encode_ledger_before_purges(&owned);
         owned_v12[4..8].copy_from_slice(&12u32.to_le_bytes());
         assert!(decode_ledger(&owned_v12).is_err());
     }
@@ -1273,9 +1339,11 @@ mod tests {
             100,
         );
         let mut bytes = encode_ledger(&ledger);
-        // The lineage section is the tail: one row of a 4-byte key length, the
-        // 4-byte key, 4 bytes of attempts and the flag byte, after its count.
-        bytes.truncate(bytes.len() - (4 + 4 + 4 + 4 + 1));
+        // The lineage section precedes the empty purge table's 4-byte count:
+        // one row of a 4-byte key length, the 4-byte key, 4 bytes of attempts
+        // and the flag byte, after its count.
+        bytes.truncate(bytes.len() - (4 + 4 + 4 + 4 + 1 + 4));
+        bytes.extend_from_slice(&0u32.to_le_bytes());
         bytes.extend_from_slice(&0u32.to_le_bytes());
         assert!(matches!(decode_ledger(&bytes), Err(Error::Other(_))));
     }
@@ -1299,6 +1367,7 @@ mod tests {
             Vec::new(),
             vec![(CursorScope::Account, audit)],
             BTreeMap::new(),
+            Vec::new(),
         );
 
         let restored = decode_ledger(&encode_ledger(&ledger)).expect("decodes");
@@ -1366,7 +1435,7 @@ mod tests {
         );
         for version in [3, 4, 5] {
             assert!(super::decode_error_scope(&mut super::Reader::new(&bytes, version)).is_err());
-            let mut previous = encode_ledger(&DebtLedger::new());
+            let mut previous = super::encode_ledger_before_purges(&DebtLedger::new());
             previous[4..8].copy_from_slice(&version.to_le_bytes());
             assert!(decode_ledger(&previous).is_ok());
         }
@@ -1401,7 +1470,7 @@ mod tests {
             super::encode_error_scope(&mut scope, error.scope().expect("scope"));
             assert!(super::decode_error_scope(&mut super::Reader::new(&scope, version)).is_err());
         }
-        let mut previous = super::encode_ledger(&DebtLedger::new());
+        let mut previous = super::encode_ledger_before_purges(&DebtLedger::new());
         previous[4..8].copy_from_slice(&4u32.to_le_bytes());
         assert!(super::decode_ledger(&previous).is_ok());
     }
@@ -1410,7 +1479,7 @@ mod tests {
     /// is still read as is.
     #[test]
     fn a_version_three_row_still_decodes() {
-        let mut bytes = encode_ledger(&DebtLedger::new());
+        let mut bytes = super::encode_ledger_before_purges(&DebtLedger::new());
         bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
         assert!(decode_ledger(&bytes).is_ok());
     }
@@ -1478,7 +1547,7 @@ mod partial_commit_scope_tests {
                 assert!(decode_error(&mut Reader::new(&bytes, version)).is_err());
                 assert!(decode_protocol(encode_protocol(protocol), version).is_err());
                 assert!(decode_provider(encode_provider(Provider::Google), version).is_err());
-                let mut legacy = encode_ledger(&DebtLedger::new());
+                let mut legacy = encode_ledger_before_purges(&DebtLedger::new());
                 legacy[4..8].copy_from_slice(&version.to_le_bytes());
                 assert!(decode_ledger(&legacy).is_ok());
             }

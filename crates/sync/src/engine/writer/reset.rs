@@ -17,6 +17,15 @@ impl Writer {
     ) -> Result<Option<BackfillCheckpoint>, Error> {
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        settle_backfill_purge(
+            &account_id,
+            &store,
+            ledger,
+            &mut self.completed_backfills,
+            &scope,
+        )
+        .await?;
 
         store
             .get_backfill(&account_id, &scope)
@@ -80,6 +89,21 @@ impl Writer {
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        // A current permit was issued after any deletion, and issuing it read
+        // the rows, which settled the purge. This is the same rule applied once
+        // more rather than an argument about who could have reached here.
+        if let Err(error) = settle_backfill_purge(
+            &account_id,
+            &store,
+            ledger,
+            &mut self.completed_backfills,
+            &checkpoint.scope,
+        )
+        .await
+        {
+            let _ = done.send(Err(error));
+            return;
+        }
 
         let complete_scope =
             proves_backfill_completion(&checkpoint).then(|| checkpoint.scope.clone());
@@ -111,13 +135,13 @@ impl Writer {
     pub(super) async fn discard_backfill_progress(
         &mut self,
         request: crate::cursor::coverage::BackfillDiscard,
-        done: oneshot::Sender<Result<(), Error>>,
+        done: oneshot::Sender<Result<crate::cursor::ScopeFence, Error>>,
     ) {
         // A producer can wait for queue admission while a reset replaces the walk.
         // A user expects that replacement's earned progress to survive an old
         // loss. Refuse stale requests before touching completion state or debt.
         if !self.coverage.backfill_discard_is_current(&request) {
-            let _ = done.send(Ok(()));
+            let _ = done.send(Ok(self.coverage.backfill_floor()));
             return;
         }
         let scope = request.scope;
@@ -125,6 +149,11 @@ impl Writer {
         let store = Arc::clone(&self.store);
         let coverage = Arc::clone(&self.coverage);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        // No purge settle here, deliberately. A discard deletes rows and writes
+        // none, so it cannot put a row under an owed purge mark, and the mark
+        // it leaves behind is settled by the next read or write. Settling first
+        // would let a settle failure return before the discard raises its
+        // fence, so a late barrier from the discarded attempt would pass.
 
         // The change cursor stays and nothing re-establishes: this is not
         // a reset, the scope is healthy and its walk simply cannot be
@@ -158,7 +187,9 @@ impl Writer {
             &mut self.backfill_permits,
         )
         .await;
-        let _ = done.send(discarded);
+        // Sampled after every fence this turn raised, in this writer turn, so
+        // the retry it precedes is not fenced by its own discard.
+        let _ = done.send(discarded.map(|()| coverage.backfill_floor()));
     }
     pub(super) async fn reset_account_for_schema_recovery(
         &mut self,
@@ -184,9 +215,19 @@ impl Writer {
                 .accrue()
                 .ingest_debt_only(report, debt.generation, now);
         }
+        // What the clear deletes, the ledger written with it stops naming:
+        // barrier resume positions and owed backfill purges. Staged, so a
+        // failed clear - which deleted nothing - keeps both. Incidents and
+        // their operator decisions survive, as debt does (see
+        // `DebtLedger::forget_cleared_rows`).
+        let mut staged = ledger.stage();
+        staged.forget_cleared_rows();
         let cleared = store
-            .clear_account_checkpoints(&account_id, ledger.clone())
+            .clear_account_checkpoints(&account_id, (*staged).clone())
             .await;
+        if cleared.is_ok() {
+            staged.commit(ledger);
+        }
         // The clear deletes every lineage, or may have: nothing the writer
         // remembers about one is authoritative now. Both copies are dropped,
         // so nothing announces until its scope's lineage is read again.
@@ -248,8 +289,15 @@ impl Writer {
         let provisional = &mut self.provisional.rows;
         // Before the first await: the ledger write below can fail before the
         // delete is attempted, and the attempt must be revoked regardless.
+        // The purge is owed from here on, and the mark rides the first ledger
+        // write below with the retired debt. A store that then refuses the
+        // delete leaves the mark durable, so this attachment and every later
+        // one settle it before reading or writing the scope's backfill rows: a
+        // folder recreated under the same id must not read back its
+        // predecessor's completion marker and skip its cold-start walk.
         if delete_backfill {
             self.backfill_permits.revoke_scope(&scope);
+            ledger.owe_backfill_purge(&scope);
         }
 
         // Nothing here touches backfill capacity explicitly, and that is
@@ -277,12 +325,26 @@ impl Writer {
                 .ingest_debt_only(report, debt.generation, now);
         }
         let result = async {
+            // The mark (and the retired debt) is durable before any delete.
             persist_ledger_only(&account_id, &store, ledger).await?;
-            if delete_backfill {
-                store.delete_backfill(&account_id, &scope).await?;
+            if !delete_backfill {
+                return store.delete_change_cursor(&account_id, &scope).await;
+            }
+            // Both deletes are attempted whatever the other answers: a
+            // refused backfill delete is owed through the mark, and must not
+            // also leave the deleted folder's change cursor behind.
+            let backfill = store.delete_backfill(&account_id, &scope).await;
+            if backfill.is_ok() {
                 self.completed_backfills.remove(&scope);
             }
-            store.delete_change_cursor(&account_id, &scope).await?;
+            let cursor = store.delete_change_cursor(&account_id, &scope).await;
+            backfill.and(cursor)?;
+            // Only rows that are gone release the mark, and only durably. A
+            // failure here leaves a mark whose settle finds nothing to delete.
+            let mut settled = ledger.stage();
+            settled.settle_backfill_purge(&scope);
+            persist_ledger_only(&account_id, &store, &settled).await?;
+            settled.commit(ledger);
             Ok(())
         }
         .await;
@@ -330,6 +392,37 @@ impl Writer {
         // stamp. The single settlement point is `discard_backfill`.
         let _ = done.send(result);
     }
+}
+
+/// Complete a provider deletion's backfill purge if `scope` still owes one;
+/// a no-op otherwise.
+///
+/// Every writer path that reads or writes a scope's backfill rows calls this
+/// first, so while the mark stands nothing reads the deleted folder's rows and
+/// nothing writes a row a later settle would then delete. Order: the ledger
+/// with the mark (and any retired debt) is made durable, the rows are deleted,
+/// and only then is a ledger without the mark written and committed. A failure
+/// anywhere leaves the mark, and the caller fails its request with the store
+/// error: a resume read answers an error (the orchestrator then walks from
+/// scratch), an acknowledgement fails as a store failure.
+pub(super) async fn settle_backfill_purge(
+    account_id: &AccountId,
+    store: &Arc<DynCheckpointStore>,
+    ledger: &mut crate::cursor::DebtLedger,
+    completed_backfills: &mut HashSet<CursorScope>,
+    scope: &CursorScope,
+) -> Result<(), Error> {
+    if !ledger.backfill_purge_owed(scope) {
+        return Ok(());
+    }
+    persist_ledger_only(account_id, store, ledger).await?;
+    store.delete_backfill(account_id, scope).await?;
+    completed_backfills.remove(scope);
+    let mut settled = ledger.stage();
+    settled.settle_backfill_purge(scope);
+    persist_ledger_only(account_id, store, &settled).await?;
+    settled.commit(ledger);
+    Ok(())
 }
 
 /// Drop a scope's durable backfill rows AND fence the attempt that produced

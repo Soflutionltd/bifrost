@@ -80,6 +80,7 @@ pub(crate) async fn ack_writer(
         pending_debt: Vec::new(),
         completed_backfills: HashSet::new(),
         backfill_permits: BackfillPermits::default(),
+        latched_purges: HashSet::new(),
         lineages: HashMap::new(),
     };
     while let Some(request) = rx.recv().await {
@@ -189,6 +190,9 @@ struct Writer {
     // resume read detect a broken store ordering without another store read.
     completed_backfills: HashSet<CursorScope>,
     backfill_permits: BackfillPermits,
+    /// Provider deletions dequeued before the ledger loaded, owed into it at
+    /// the first successful load. See `DebtLedger::backfill_purges_owed`.
+    latched_purges: HashSet<CursorScope>,
     /// Durable scope lineages this writer has read or begun, mirrored into
     /// `coverage`. A scope absent here is not known: the next question about
     /// it reads the store. See `crate::cursor::lineage`.
@@ -203,8 +207,25 @@ struct Writer {
 impl Writer {
     async fn dispatch(&mut self, request: WriterRequest) {
         if self.ledger.is_none() {
+            // A provider deletion dequeued while the ledger cannot be read is
+            // rejected below, but what it revokes and owes is latched now: the
+            // attempts that read the deleted folder's rows are stale whatever
+            // the store answers, and the purge is owed from the moment the
+            // deletion is known.
+            if let WriterRequest::ResetScope {
+                scope,
+                delete_backfill: true,
+                ..
+            } = &request
+            {
+                self.backfill_permits.revoke_scope(scope);
+                self.latched_purges.insert(scope.clone());
+            }
             match self.store.get_ledger(&self.account_id).await {
                 Ok(mut ledger) => {
+                    for scope in self.latched_purges.drain() {
+                        ledger.owe_backfill_purge(&scope);
+                    }
                     for (report, generation) in self.pending_debt.drain(..) {
                         ledger.accrue().ingest_debt_only(
                             &report,

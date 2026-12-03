@@ -577,6 +577,7 @@ mod tests {
         crate::cursor::coverage::WalkStamp {
             scope: barrier().domain.scope,
             fence: crate::cursor::ScopeFence::for_test(0),
+            backfill_floor: None,
         }
     }
 
@@ -727,6 +728,7 @@ mod tests {
         let stale = crate::cursor::coverage::WalkStamp {
             scope: scope.clone(),
             fence: coverage.scope_fence(&scope),
+            backfill_floor: None,
         };
         coverage.raise_scope_fence(&scope);
         assert!(matches!(
@@ -750,6 +752,7 @@ mod tests {
         let foreign = crate::cursor::coverage::WalkStamp {
             scope: bifrost_types::CursorScope::Account,
             fence: coverage.scope_fence(&bifrost_types::CursorScope::Account),
+            backfill_floor: None,
         };
         assert!(matches!(
             record_barriers(Some(&writer), &report, generation, None, &foreign).await,
@@ -759,10 +762,92 @@ mod tests {
         let live = crate::cursor::coverage::WalkStamp {
             fence: coverage.scope_fence(&scope),
             scope: scope.clone(),
+            backfill_floor: None,
         };
         record_barriers(Some(&writer), &report, generation, None, &live)
             .await
             .expect("a current walk records its barrier");
+        assert!(
+            !writer
+                .get_ledger()
+                .await
+                .expect("ledger")
+                .completion_permitted(&scope)
+        );
+
+        drop(writer);
+        task.await.expect("writer drained");
+    }
+
+    /// A barrier from a backfill attempt a lost-page discard replaced lands
+    /// nothing, while the retry that follows the discard records its own, and
+    /// a ceilinged discard of an OLDER walk's marker does not refuse a walk
+    /// that began after that marker.
+    #[tokio::test]
+    async fn barrier_requests_from_a_discarded_backfill_attempt_are_refused() {
+        let account = bifrost_types::AccountId("acct".into());
+        let store: std::sync::Arc<crate::cursor::store::DynCheckpointStore> =
+            std::sync::Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+        let coverage = std::sync::Arc::new(crate::cursor::PendingCoverage::new());
+        let (boundary, _view) = crate::cancel::Boundary::new();
+        let (priority, _priority) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+        let (bandwidth, _bandwidth) = tokio::sync::watch::channel(None);
+        let control = crate::control::SyncControl::new_with_publications(
+            account.clone(),
+            boundary,
+            priority,
+            bandwidth,
+            std::sync::Arc::clone(&coverage),
+        );
+        let (writer, task) =
+            crate::engine::writer::WriterHandle::spawn(account, store, control.clone(), 8);
+        let report = barrier();
+        let scope = report.domain.scope.clone();
+        let generation = crate::cursor::WalkGeneration::for_test(7);
+        let old_marker = control.publish_checkpoint_without_report(Checkpoint::Backfill(
+            bifrost_types::BackfillCheckpoint {
+                scope: scope.clone(),
+                partition: bifrost_types::Partition(b"page:0:1".to_vec()),
+                progress_marker: None,
+                progress: bifrost_types::BackfillProgress::default(),
+                envelope_version: bifrost_types::TraitEnvelopeVersion::new(1),
+            },
+        ));
+
+        let (fence, floor) = coverage.backfill_walk_start(&scope);
+        let walk = |backfill_floor| crate::cursor::coverage::WalkStamp {
+            scope: scope.clone(),
+            fence,
+            backfill_floor: Some(backfill_floor),
+        };
+        // A ceilinged discard bounded by a marker minted before this walk
+        // began leaves the walk current.
+        let _ = coverage.invalidate_scope_backfill(&scope, Some(&old_marker));
+        assert!(coverage.walk_is_current(&walk(floor)));
+
+        let retry_floor = writer
+            .discard_backfill_progress(coverage.backfill_discard_for_walk(&scope, fence))
+            .await
+            .expect("writer alive")
+            .expect("discard");
+        assert!(matches!(
+            record_barriers(Some(&writer), &report, generation, None, &walk(floor)).await,
+            Err(Error::Superseded)
+        ));
+        assert!(matches!(
+            cross_waived_barriers(Some(&writer), &report, generation, &walk(floor)).await,
+            Err(Error::Superseded)
+        ));
+        assert!(
+            writer
+                .get_ledger()
+                .await
+                .expect("ledger")
+                .completion_permitted(&scope)
+        );
+        record_barriers(Some(&writer), &report, generation, None, &walk(retry_floor))
+            .await
+            .expect("the retry is not fenced by its own discard");
         assert!(
             !writer
                 .get_ledger()

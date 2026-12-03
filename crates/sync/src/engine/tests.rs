@@ -248,6 +248,60 @@ async fn a_discarded_backfill_attempt_cannot_be_rebuilt_by_a_late_ack() {
     let _ = writer.await;
 }
 
+/// An acknowledgement on a scope that still owes a provider-deletion purge
+/// settles the purge first, and its own write does not put the purge mark
+/// back: the mark would make the next settle delete the very row the consumer
+/// was just told is durable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ack_settles_an_owed_deletion_purge_and_keeps_its_own_row() {
+    use crate::cursor::CheckpointStore;
+    let (account, store, coverage, tx, writer, control) = writer_harness_observed();
+    let scope = email_scope();
+    let bifrost_types::Checkpoint::Backfill(stale) = lane_page(&scope, "page:0:90", 90) else {
+        unreachable!("backfill fixture");
+    };
+    let mut owed = crate::cursor::DebtLedger::default();
+    owed.owe_backfill_purge(&scope);
+    store
+        .apply_transition(
+            &account,
+            crate::cursor::store::CheckpointTransition {
+                checkpoint: bifrost_types::Checkpoint::Backfill(stale),
+                ledger: owed,
+            },
+        )
+        .await
+        .expect("seed a deleted folder's row with its purge owed");
+
+    let fresh = lane_page(&scope, "page:0:10", 10);
+    let publication = publish_a_page(&control, &coverage, &fresh);
+    assert_eq!(
+        ack(&tx, fresh.clone(), publication)
+            .await
+            .expect("the ack lands"),
+        crate::AckOutcome::Durable
+    );
+    let bifrost_types::Checkpoint::Backfill(fresh) = fresh else {
+        unreachable!("backfill fixture");
+    };
+    assert_eq!(
+        store.get_backfill(&account, &scope).await.expect("read"),
+        Some(fresh),
+        "the deleted folder's row is gone and the acknowledged one is durable"
+    );
+    assert!(
+        !store
+            .get_ledger(&account)
+            .await
+            .expect("ledger")
+            .backfill_purge_owed(&scope),
+        "the acknowledgement must not write the settled purge mark back"
+    );
+
+    drop(tx);
+    let _ = writer.await;
+}
+
 /// The discard fences the BACKFILL lane and nothing else.
 ///
 /// Fencing the whole scope refused a replacement consumer's acknowledgement of
@@ -3594,12 +3648,16 @@ async fn a_failed_scope_reset_backfill_delete_preserves_reattach_ownership() {
             .await
             .is_err()
     );
+    // The deleted folder's change cursor goes even though the store refused
+    // the backfill delete (that purge stays owed through the ledger mark).
+    // The reset still failed, so the provisional mark is retained and the
+    // abort below stays harmless.
     assert!(
         inner
             .get_change_cursor(&account, &email_scope())
             .await
             .expect("read")
-            .is_some()
+            .is_none()
     );
     handle
         .reattach_abort(crate::engine::ReattachAttempt::for_test(7))
@@ -4250,7 +4308,10 @@ async fn orchestrator_discard_keeps_its_walk_fence_across_queue_admission() {
             tx.send(queued_rx.recv().await.expect("orchestrator request"))
                 .await
                 .expect("forward to writer");
-            assert!(discard.await, "stale request is a harmless success");
+            assert!(
+                discard.await.is_some(),
+                "stale request is a harmless success"
+            );
             let bifrost_types::Checkpoint::Backfill(expected) = checkpoint else {
                 unreachable!("backfill fixture");
             };
@@ -4291,7 +4352,11 @@ async fn current_orchestrator_discard_survives_a_sibling_reset_and_settles_its_l
         .reset_scope_for_restart(CursorScope::Account)
         .await
         .expect("sibling reset");
-    assert!(super::backfill::discard_backfill_progress(&writer, &account, request).await);
+    assert!(
+        super::backfill::discard_backfill_progress(&writer, &account, request)
+            .await
+            .is_some()
+    );
     assert!(
         store
             .get_backfill(&account, &scope)
