@@ -262,7 +262,10 @@ async fn a_raw_message_read_stops_at_its_byte_budget() {
         crate::account::blob::run_fetch(
             &account,
             &folder,
-            crate::types::UidValidity::new(5).expect("valid protocol test value"),
+            (
+                None,
+                crate::types::UidValidity::new(5).expect("valid protocol test value"),
+            ),
             7,
             bifrost_types::AccountOperation::OpenRawRfc822,
             3,
@@ -333,7 +336,10 @@ async fn a_uid_the_operand_cannot_carry_never_reaches_the_fetch() {
         crate::account::blob::run_fetch(
             &account,
             &folder,
-            crate::types::UidValidity::new(5).expect("valid protocol test value"),
+            (
+                None,
+                crate::types::UidValidity::new(5).expect("valid protocol test value"),
+            ),
             0,
             bifrost_types::AccountOperation::OpenRawRfc822,
             1024,

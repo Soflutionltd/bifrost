@@ -22,6 +22,8 @@ enum ChangePlan {
     QResync,
     Condstore,
     Basic,
+    /// A retained selection's baseline: redeemed inside that selection only.
+    Held,
 }
 
 impl ChangePlan {
@@ -34,6 +36,7 @@ impl ChangePlan {
             FolderCursor::QResync { .. } if qresync_enabled => Self::QResync,
             FolderCursor::QResync { .. } | FolderCursor::Condstore { .. } => Self::Condstore,
             FolderCursor::Basic { .. } => Self::Basic,
+            FolderCursor::Held { .. } => Self::Held,
         }
     }
 }
@@ -64,7 +67,8 @@ pub(crate) fn describe_cursor(account: &ImapAccount, cursor: &ChangeCursor) -> C
     let (cost_class, strategy) = match plan {
         Some(ChangePlan::QResync) => (CostClass::Cheap, SyncStrategy::QResync),
         Some(ChangePlan::Condstore) => (CostClass::Medium, SyncStrategy::Condstore),
-        Some(ChangePlan::Basic) => (CostClass::Expensive, SyncStrategy::Basic),
+        // A retained selection's poll fetches every UID's flags: no MODSEQ.
+        Some(ChangePlan::Basic | ChangePlan::Held) => (CostClass::Expensive, SyncStrategy::Basic),
         Some(ChangePlan::RefuseIncomplete) | None => {
             return CursorDescriptor {
                 cost_class: CostClass::Expensive,
@@ -213,7 +217,45 @@ async fn run_changes(
 ) -> Result<(), ChangeError> {
     let folder = folder.into_mailbox();
     let cursor = decode_cursor(&change_cursor)?;
-    match ChangePlan::for_cursor(&cursor, account.qresync_enabled()) {
+    let plan = ChangePlan::for_cursor(&cursor, account.qresync_enabled());
+    // A wire-epoch cursor on a folder that is now retained was minted by an
+    // ordinary selection the retained one has replaced: advancing it there
+    // would mint ids no selection redeems. The folder re-establishes in its
+    // retained selection instead.
+    if plan != ChangePlan::Held && plan != ChangePlan::RefuseIncomplete {
+        let entry = account.folders.get(&folder);
+        if account.retained.current(&folder, entry.as_ref()).is_some() {
+            return Err(not_sticky_restart(&folder));
+        }
+    }
+    match plan {
+        ChangePlan::Held => match cursor {
+            FolderCursor::Held {
+                generation,
+                uidvalidity,
+                known_uids,
+                flags,
+                undelivered,
+            } => {
+                let walk = account.begin_walk(&folder);
+                let owner = walk.owner();
+                run_held(
+                    account,
+                    walk,
+                    HeldBaseline {
+                        generation,
+                        uidvalidity,
+                        known_uids,
+                        flags,
+                        undelivered,
+                    },
+                    tx,
+                )
+                .await
+                .map_err(|err| walk_error(&folder, owner.as_ref(), err))
+            }
+            _ => unreachable!("the Held plan requires a Held cursor"),
+        },
         ChangePlan::RefuseIncomplete => Err(super::error::incomplete_uid_baseline(&folder).into()),
         ChangePlan::QResync => match cursor {
             FolderCursor::QResync {
@@ -372,6 +414,7 @@ async fn run_qresync_walk(
     };
     let uidvalidity = selected_uidvalidity(&selected.mailbox)?;
     validate_uidvalidity(&folder, expected_uidvalidity, uidvalidity)?;
+    refuse_not_sticky(&folder, &selected.mailbox)?;
     if selected.mailbox.modseq().is_none() {
         send_strategy_downgrade(
             &tx,
@@ -531,6 +574,7 @@ async fn run_condstore_walk(
         .map_err(|err| select_error(&folder, shared_owner.as_ref(), err))?;
     let uidvalidity = selected_uidvalidity(&selected.mailbox)?;
     validate_uidvalidity(&folder, cursor.uidvalidity(), uidvalidity)?;
+    refuse_not_sticky(&folder, &selected.mailbox)?;
     if selected.mailbox.modseq().is_none() {
         send_strategy_downgrade(
             &tx,
@@ -697,6 +741,7 @@ async fn run_basic_walk(
         .map_err(|err| select_error(&folder, shared_owner.as_ref(), err))?;
     let uidvalidity = selected_uidvalidity(&selected.mailbox)?;
     validate_uidvalidity(&folder, cursor.uidvalidity(), uidvalidity)?;
+    refuse_not_sticky(&folder, &selected.mailbox)?;
     let uidnext_unchanged = cursor_uidnext.is_some()
         && selected.mailbox.uid_next == cursor_uidnext
         && usize::try_from(selected.mailbox.exists).ok() == Some(known_uids.uid_count());
@@ -1020,6 +1065,214 @@ fn validate_uidvalidity(
         expected,
         actual,
     })
+}
+
+/// A wire-epoch cursor continues only on a selection whose UIDs are sticky.
+/// A selection reporting UIDNOTSTICKY may have renumbered the mailbox even
+/// under an equal UIDVALIDITY (a timestamp-epoch store reselected within one
+/// clock second), so a delta computed against the cursor's UIDs could name
+/// the wrong messages. The folder restarts instead, which retains it when a
+/// slot is free.
+fn refuse_not_sticky(folder: &MailboxName, selected: &SelectedMailbox) -> Result<(), ChangeError> {
+    if selected.uid_not_sticky {
+        return Err(not_sticky_restart(folder));
+    }
+    Ok(())
+}
+
+/// The stale-generation failure (`CursorInvalid`, `RestartScope`) a changes
+/// poll reports when its cursor's selection is gone or cannot be trusted.
+fn not_sticky_restart(folder: &MailboxName) -> ChangeError {
+    ChangeError::Account(super::error::uidvalidity_changed_error(
+        bifrost_types::AccountOperation::SyncChanges,
+        folder,
+    ))
+}
+
+/// A retained selection's baseline, decoded from a Held cursor.
+struct HeldBaseline {
+    generation: super::envelope::HeldGeneration,
+    uidvalidity: crate::types::UidValidity,
+    known_uids: UidSet,
+    flags: std::collections::BTreeMap<u32, Vec<String>>,
+    undelivered: UidSet,
+}
+
+/// Poll a folder inside the retained selection that minted its cursor.
+///
+/// No SELECT is sent: the selection is the one the cursor's ids belong to,
+/// and only it can redeem them. A cursor whose selection has expired (or
+/// a selection that has since reported another UIDVALIDITY) fails with the
+/// stale-generation error, and the folder re-establishes in a new one.
+///
+/// The delta is one reconciliation scan: UID SEARCH ALL for membership, then
+/// one UID FETCH of FLAGS for every live UID, compared with the canonical
+/// flag set the cursor last delivered. A UID gone from the search is
+/// `Removed`; a new UID, or an undelivered one (the walk could not represent
+/// it) whose FLAGS now arrive, is `Added`, once; a UID whose flags differ
+/// from the last observed, or are observed for the first time, is `Updated`. A live UID the FETCH answers without FLAGS, or does
+/// not answer at all, keeps its last delivered state; one expunged between
+/// the two commands is removed by the next poll. A failed command emits
+/// nothing and installs nothing.
+async fn run_held(
+    account: ImapAccount,
+    walk: super::FolderWalk,
+    baseline: HeldBaseline,
+    tx: tokio::sync::mpsc::Sender<SyncEvent<Change>>,
+) -> Result<(), ChangeError> {
+    let folder = walk.name.clone();
+    let HeldBaseline {
+        generation,
+        uidvalidity,
+        known_uids,
+        flags,
+        undelivered,
+    } = baseline;
+    let Some(lease) = account
+        .retained
+        .lease(&folder, walk.entry.as_ref(), Some(generation))
+        .await
+    else {
+        return Err(not_sticky_restart(&folder));
+    };
+    if lease.uidvalidity() != uidvalidity {
+        return Err(not_sticky_restart(&folder));
+    }
+    let conn = super::PooledConn::leased(&account.pool, lease);
+    let connection = conn.connection();
+    let mut previous_bytes_in = connection.bytes_in();
+    let held = Some(generation);
+    let live = UidSet::from_numbers(search_all(&account, connection).await?);
+    // The search is the membership authority; the FETCH only supplies flags.
+    // A live UID the FETCH does not attribute (no row, or a row without a
+    // UID) keeps its last delivered state rather than reading as a removal.
+    let mut observed: std::collections::BTreeMap<u32, Option<Vec<String>>> =
+        live.iter().map(|uid| (uid, None)).collect();
+    // In groups, as the walk fetches them: one operand for a sparse folder's
+    // every live UID could outgrow what a server accepts on one line.
+    let live_uids: Vec<u32> = live.iter().collect();
+    for group in live_uids.chunks(super::inventory::HELD_UIDS_PER_FETCH) {
+        let Some(operand) =
+            UidSetExpr::from_uids(group.iter().filter_map(|uid| crate::types::Uid::new(*uid)))
+        else {
+            continue;
+        };
+        let fetches = connection
+            .uid_fetch(
+                operand.as_sequence_set(),
+                &[FetchAttr::Uid, FetchAttr::Flags],
+                account.command_timeout(),
+            )
+            .await?;
+        for fetch in fetches {
+            let Some(uid) = fetch.uid.filter(|uid| live.contains(*uid)) else {
+                continue;
+            };
+            let slot = observed.entry(uid).or_insert(None);
+            if let Some(flags) = fetch.flags.as_deref() {
+                *slot = Some(super::envelope::canonical_flags(flags));
+            }
+        }
+    }
+    let mut changes = Vec::with_capacity(BATCH_ITEMS);
+    let mut next_flags = std::collections::BTreeMap::new();
+    for uid in known_uids.iter() {
+        if !observed.contains_key(&uid) {
+            changes.push(held_change(
+                &folder,
+                held,
+                uidvalidity,
+                uid,
+                HeldDelta::Removed,
+            ));
+            flush_page(&tx, &mut changes, connection, &mut previous_bytes_in).await?;
+        }
+    }
+    let mut next_undelivered = Vec::new();
+    for (uid, seen) in &observed {
+        let uid = *uid;
+        let delivered = flags.get(&uid);
+        // Membership is delivered once: a new UID now, a UID the walk could
+        // not represent when its FLAGS first arrive. After that only flag
+        // changes are news, including the first FLAGS of a UID announced
+        // without them.
+        let delta = if !known_uids.contains(uid) {
+            Some(HeldDelta::Added)
+        } else if undelivered.contains(uid) {
+            if seen.is_some() {
+                Some(HeldDelta::Added)
+            } else {
+                next_undelivered.push(uid);
+                None
+            }
+        } else {
+            match (delivered, seen) {
+                (Some(old), Some(new)) if old != new => Some(HeldDelta::Updated),
+                (None, Some(_)) => Some(HeldDelta::Updated),
+                _ => None,
+            }
+        };
+        match (seen, delivered) {
+            (Some(new), _) => {
+                next_flags.insert(uid, new.clone());
+            }
+            (None, Some(old)) => {
+                next_flags.insert(uid, old.clone());
+            }
+            (None, None) => {}
+        }
+        if let Some(delta) = delta {
+            changes.push(held_change(&folder, held, uidvalidity, uid, delta));
+            flush_page(&tx, &mut changes, connection, &mut previous_bytes_in).await?;
+        }
+    }
+    let next = FolderCursor::Held {
+        generation,
+        uidvalidity,
+        known_uids: UidSet::from_numbers(observed.keys().copied()),
+        flags: next_flags,
+        undelivered: UidSet::from_numbers(next_undelivered),
+    };
+    let bytes_in = super::measured_bytes_in(connection, &mut previous_bytes_in);
+    finish_changes(walk, next, changes, tx, bytes_in).await
+}
+
+#[derive(Clone, Copy)]
+enum HeldDelta {
+    Added,
+    Removed,
+    Updated,
+}
+
+fn held_change(
+    folder: &MailboxName,
+    held: Option<super::envelope::HeldGeneration>,
+    uidvalidity: crate::types::UidValidity,
+    uid: u32,
+    delta: HeldDelta,
+) -> Change {
+    let id = super::envelope::mint_object_id(
+        folder,
+        held,
+        uidvalidity,
+        crate::types::Uid::new(uid).expect("wire UID is nonzero"),
+    );
+    match delta {
+        HeldDelta::Added => Change::ScopeChange(ScopeChange {
+            id,
+            membership: membership_scope(folder),
+            kind: ScopeChangeKind::Added,
+        }),
+        HeldDelta::Removed => Change::ScopeChange(ScopeChange {
+            id,
+            membership: membership_scope(folder),
+            kind: ScopeChangeKind::Removed,
+        }),
+        HeldDelta::Updated => Change::ObjectChange(ObjectChange {
+            id,
+            kind: ObjectChangeKind::Updated,
+        }),
+    }
 }
 
 fn selected_uidvalidity(

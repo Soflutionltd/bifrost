@@ -55,6 +55,7 @@ mod parts;
 mod poll;
 mod pool;
 mod push;
+mod retained;
 mod scopes;
 #[cfg(test)]
 #[path = "scripted/mod.rs"]
@@ -82,9 +83,11 @@ pub use submission::{SmtpSubmissionConfig, SubmissionCredentials, SubmissionTls}
 pub(crate) use submission::SubmissionTransport;
 
 pub(crate) use crate::types::set::UidSet;
+#[cfg(test)]
+pub(crate) use envelope::encode_thread_id;
 pub(crate) use envelope::{
     DecodedObjectId, FolderCursor, decode_cursor, decode_object_id, decode_thread_id,
-    encode_cursor, encode_object_id, encode_thread_id,
+    encode_cursor, encode_object_id,
 };
 pub(crate) use folder_registry::FolderRegistry;
 pub(crate) use pool::{Pool, PooledConn};
@@ -96,10 +99,151 @@ const TARGET_BUFFER_ITEMS: usize = 256;
 
 /// Only changes consumes SELECT's replay payload. Reads and writes must not
 /// replay a cached checkpoint that their caller cannot acknowledge.
+#[derive(Clone, Copy)]
 pub(crate) enum SelectPurpose<'a> {
     Sync(&'a FolderCursor),
     Read,
     Mutate,
+}
+
+/// What a folder operation needs from the selection it runs on
+/// (`ImapAccount::checkout_walk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Intent {
+    /// It redeems caller-held ids. `Some(generation)` when they were minted by
+    /// a retained selection, which alone can redeem them.
+    Redeem(Option<envelope::HeldGeneration>),
+    /// It mints ids the caller will hold (inventory, search): it runs on the
+    /// folder's retained selection when the folder needs one.
+    Mint,
+}
+
+/// The session `ImapAccount::checkout_walk` hands a folder operation.
+pub(crate) enum WalkCheckout {
+    /// A retained selection, already selected; the SELECT answer is the
+    /// establishing one with its aging counts withdrawn.
+    Held {
+        conn: PooledConn,
+        selected: SyncSelectResult,
+        generation: envelope::HeldGeneration,
+    },
+    /// An ordinary read-write selection made while trying to retain a folder
+    /// that turned out to be sticky.
+    Selected {
+        conn: PooledConn,
+        selected: SyncSelectResult,
+    },
+    /// An ordinary checkout, not yet selected.
+    Plain(PooledConn),
+}
+
+impl WalkCheckout {
+    fn held(pool: &Pool, lease: retained::HeldLease) -> Self {
+        let selected = lease.selection();
+        let generation = lease.generation();
+        Self::Held {
+            conn: PooledConn::leased(pool, lease),
+            selected,
+            generation,
+        }
+    }
+}
+
+/// A selected session and the generation that names it.
+pub(crate) struct Opened {
+    pub(crate) conn: PooledConn,
+    pub(crate) selected: SyncSelectResult,
+    /// The retained selection's generation; `None` for an ordinary one.
+    pub(crate) held: Option<envelope::HeldGeneration>,
+    /// The session's inbound byte count before the SELECT (or at checkout,
+    /// for a retained selection), so the first page meters the SELECT too.
+    pub(crate) bytes_before: u64,
+}
+
+impl Opened {
+    /// The generation the ids this selection mints carry: the retained
+    /// selection's, or, for an ordinary selection that reported UIDNOTSTICKY
+    /// (no retained slot was free), a one-shot generation that no selection
+    /// will ever own. Wire ids from such a selection would be admitted by a
+    /// later selection of the folder that turned sticky under an equal
+    /// UIDVALIDITY, naming whatever then holds the UID; a one-shot generation
+    /// is refused everywhere instead, as the stale handle it is. Call it once
+    /// per operation and mint everything under that one answer.
+    pub(crate) fn minting_generation(&self) -> Option<envelope::HeldGeneration> {
+        self.held.or_else(|| {
+            self.selected
+                .mailbox
+                .uid_not_sticky
+                .then(envelope::HeldGeneration::random)
+        })
+    }
+}
+
+/// Open the selection a minting lane (inventory, search) runs on: the
+/// folder's retained selection when it has one or can get one, else an
+/// ordinary selection. An ordinary selection that reports UIDNOTSTICKY for
+/// the first time is released before anything is minted from it and the
+/// folder is retained instead, so the first walk of a newly discovered
+/// not-sticky folder already mints redeemable ids. With no free slot the
+/// lane runs on an ordinary selection, as before retention existed.
+pub(crate) async fn open_minting(
+    account: &ImapAccount,
+    walk: &FolderWalk,
+    purpose: SelectPurpose<'_>,
+) -> Result<Opened, Error> {
+    let opened = account.open_walk(walk, purpose, Intent::Mint).await?;
+    retain_discovered(account, walk, purpose, opened).await
+}
+
+/// The second half of `open_minting`, for a lane that opened its selection
+/// itself: retain the folder when `opened` is an ordinary selection that
+/// reported UIDNOTSTICKY and a slot is free, else hand `opened` back.
+pub(crate) async fn retain_discovered(
+    account: &ImapAccount,
+    walk: &FolderWalk,
+    purpose: SelectPurpose<'_>,
+    opened: Opened,
+) -> Result<Opened, Error> {
+    if opened.held.is_some()
+        || !opened.selected.mailbox.uid_not_sticky
+        || !account.retained.may_establish(&walk.name)
+    {
+        return Ok(opened);
+    }
+    // Release the ordinary session first: establishing checks out another,
+    // and holding this one meanwhile could wait on itself at a small cap.
+    drop(opened);
+    let checkout = account.establish_walk(walk).await?;
+    account.open_checkout(walk, purpose, checkout).await
+}
+
+/// Whether an id may be redeemed as a wire UID on a selection: a retained one
+/// (`held`) admits exactly the ids it minted, with the wire UIDVALIDITY it
+/// reported; an ordinary one admits wire-epoch ids under
+/// `admits_earlier_handle` and never a retained selection's.
+pub(crate) fn admits(
+    held: Option<envelope::HeldGeneration>,
+    selected: &crate::types::SelectedMailbox,
+    live: UidValidity,
+    id: &envelope::MessageRef,
+) -> bool {
+    admits_epoch(held, selected, live, id.held, id.uidvalidity)
+}
+
+/// `admits` for a handle given as its generation and wire UIDVALIDITY.
+pub(crate) fn admits_epoch(
+    held: Option<envelope::HeldGeneration>,
+    selected: &crate::types::SelectedMailbox,
+    live: UidValidity,
+    handle_held: Option<envelope::HeldGeneration>,
+    handle: UidValidity,
+) -> bool {
+    match held {
+        Some(generation) => handle_held == Some(generation) && handle == live,
+        None => {
+            handle_held.is_none() && admits_earlier_handle(selected.uid_not_sticky, live, handle)
+        }
+    }
 }
 
 /// One folder operation's identity: the name it addresses and the registry entry
@@ -116,6 +260,10 @@ pub(crate) enum SelectPurpose<'a> {
 pub(crate) struct FolderWalk {
     pub(crate) name: MailboxName,
     entry: Option<Arc<folder_registry::FolderEntry>>,
+    /// Whether the walk reads and writes the MODSEQ cache. Off for work in a
+    /// retained selection: the cache is keyed by wire UIDVALIDITY, which a
+    /// folder whose UIDs are not sticky can repeat over renumbered mail.
+    modseq_cache: bool,
 }
 
 impl FolderWalk {
@@ -123,7 +271,13 @@ impl FolderWalk {
         Self {
             name: folder.clone(),
             entry: folders.get(folder),
+            modseq_cache: true,
         }
+    }
+
+    /// Stop this walk from reading or writing the MODSEQ cache.
+    pub(crate) fn without_modseq_cache(&mut self) {
+        self.modseq_cache = false;
     }
 
     /// The shared owner of the incarnation the walk began on. Captured
@@ -162,6 +316,7 @@ impl FolderWalk {
     ) -> Option<crate::types::ModSeq> {
         self.entry
             .as_ref()
+            .filter(|_| self.modseq_cache)
             .and_then(|entry| entry.modseq(uidvalidity, uid))
     }
 
@@ -172,13 +327,13 @@ impl FolderWalk {
         modseq: impl Into<crate::types::ModSeqValzer>,
     ) -> Result<(), Error> {
         match &self.entry {
-            Some(entry) => entry.record_modseq(uidvalidity, uid, modseq),
-            None => Ok(()),
+            Some(entry) if self.modseq_cache => entry.record_modseq(uidvalidity, uid, modseq),
+            _ => Ok(()),
         }
     }
 
     pub(crate) fn clear_modseqs(&self, uidvalidity: UidValidity, uids: &[u32]) {
-        if let Some(entry) = &self.entry {
+        if let Some(entry) = self.entry.as_ref().filter(|_| self.modseq_cache) {
             entry.clear_modseqs(uidvalidity, uids);
         }
     }
@@ -188,7 +343,7 @@ impl FolderWalk {
         uidvalidity: UidValidity,
         ranges: &[crate::types::UidRange],
     ) {
-        if let Some(entry) = &self.entry {
+        if let Some(entry) = self.entry.as_ref().filter(|_| self.modseq_cache) {
             entry.clear_modseq_ranges(uidvalidity, ranges);
         }
     }
@@ -253,6 +408,9 @@ pub(crate) struct ImapAccountInner {
     capabilities_other_draft_state: bifrost_types::AccountCapabilities,
     pub(crate) pool: Arc<Pool>,
     pub(crate) folders: Arc<FolderRegistry>,
+    /// Folders whose UIDs are not sticky, each held selected on a session of
+    /// its own so the ids it mints stay redeemable (`retained.rs`).
+    pub(crate) retained: Arc<retained::RetainedSelections>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) close_completion: std::sync::OnceLock<close::Completion>,
     pub(crate) send_gate: tokio::sync::RwLock<()>,
@@ -287,15 +445,24 @@ pub(crate) struct ImapAccountParts {
 
 impl ImapAccount {
     pub(crate) fn new(parts: ImapAccountParts) -> Self {
-        let push = push::PushState::new(
-            parts.supports_notify,
-            // Capability admission is fixed from the open-time IDLE profile.
-            // Direct callers must get the same availability as the sync engine.
-            if parts.capabilities.push == bifrost_types::PushCapability::None {
-                0
-            } else {
-                parts.config.push_session_capacity(parts.supports_notify)
-            },
+        // Capability admission is fixed from the open-time IDLE profile.
+        // Direct callers must get the same availability as the sync engine.
+        let push_capacity = if parts.capabilities.push == bifrost_types::PushCapability::None {
+            0
+        } else {
+            parts.config.push_session_capacity(parts.supports_notify)
+        };
+        let push = push::PushState::new(parts.supports_notify, push_capacity);
+        // Retained selections never take the last data session.
+        let retained = retained::RetainedSelections::new(
+            parts
+                .config
+                .session_cap()
+                .saturating_sub(push_capacity)
+                .saturating_sub(1),
+            Arc::clone(&parts.pool),
+            Arc::clone(&parts.folders),
+            parts.config.imap.command_timeout,
         );
         // The QRESYNC policy lives on the pool, which reads it at every dial
         // to bring a new member to the account's QRESYNC state. The pool
@@ -315,6 +482,7 @@ impl ImapAccount {
                 capabilities_other_draft_state,
                 pool: parts.pool,
                 folders: parts.folders,
+                retained,
                 shutdown: CancellationToken::new(),
                 close_completion: std::sync::OnceLock::new(),
                 send_gate: tokio::sync::RwLock::new(()),
@@ -380,6 +548,182 @@ impl ImapAccount {
     ) -> Result<SyncSelectResult, Error> {
         self.select_on(conn, &walk.name, walk.entry.as_ref(), purpose)
             .await
+    }
+
+    /// Check out the session a folder operation runs on.
+    ///
+    /// An operation that redeems ids minted by a retained selection
+    /// (`Intent::Redeem(Some(generation))`) gets that selection, already
+    /// selected, or an ordinary checkout when the generation has expired, in
+    /// which case its fresh selection admits none of those ids. An operation
+    /// that mints ids (`Intent::Mint`) gets the folder's retained selection
+    /// when one is live, or establishes one when the folder is known not to
+    /// be sticky and a slot is free. Every other case is an ordinary
+    /// checkout the caller selects itself with `select_walk`.
+    pub(crate) async fn checkout_walk(
+        &self,
+        walk: &FolderWalk,
+        intent: Intent,
+    ) -> Result<WalkCheckout, Error> {
+        let generation = match intent {
+            Intent::Redeem(None) => return self.plain_checkout(walk).await,
+            Intent::Redeem(Some(generation)) => Some(generation),
+            Intent::Mint => {
+                self.retained.wait_for_establishment(&walk.name).await;
+                None
+            }
+        };
+        if let Some(lease) = self
+            .retained
+            .lease(&walk.name, walk.entry.as_ref(), generation)
+            .await
+        {
+            return Ok(WalkCheckout::held(&self.pool, lease));
+        }
+        if generation.is_some() {
+            return self.plain_checkout(walk).await;
+        }
+        let not_sticky = walk.entry.as_ref().is_some_and(|entry| {
+            entry.uid_stickiness() == folder_registry::UidStickiness::NotSticky
+        });
+        if not_sticky {
+            return self.establish_walk(walk).await;
+        }
+        self.minting_checkout(walk).await
+    }
+
+    /// An ordinary checkout for a minting lane, re-checked for a retained
+    /// selection published while the checkout waited, so the lane does not
+    /// open a competing selection of a folder another lane now holds. The
+    /// re-check does not wait for an establishment under way: the lane holds
+    /// a session that establishment may be waiting for.
+    async fn minting_checkout(&self, walk: &FolderWalk) -> Result<WalkCheckout, Error> {
+        let conn = self.checkout_for_folder(&walk.name).await?;
+        match self.lease_published(walk).await {
+            Some(held) => {
+                drop(conn);
+                Ok(held)
+            }
+            None => Ok(WalkCheckout::Plain(conn)),
+        }
+    }
+
+    /// The retained generation a folder batch should be redeemed in: the
+    /// folder's live one when any id carries it, else the first one any id
+    /// carries (which then fails as stale). One expired id therefore never
+    /// costs a live id beside it its read or write.
+    pub(crate) fn redeeming_generation(
+        &self,
+        walk: &FolderWalk,
+        held: impl IntoIterator<Item = Option<envelope::HeldGeneration>>,
+    ) -> Option<envelope::HeldGeneration> {
+        let live = self.retained.current(&walk.name, walk.entry.as_ref());
+        let mut first = None;
+        for generation in held.into_iter().flatten() {
+            if Some(generation) == live {
+                return live;
+            }
+            first.get_or_insert(generation);
+        }
+        first
+    }
+
+    /// Retain `walk`'s folder now, falling back to an ordinary checkout when
+    /// no slot is free. Used directly by a minting lane whose ordinary
+    /// selection just reported UIDNOTSTICKY for the first time: it releases
+    /// that selection and calls this before minting anything.
+    pub(crate) async fn establish_walk(&self, walk: &FolderWalk) -> Result<WalkCheckout, Error> {
+        match self.retained.establish(self, walk).await? {
+            retained::Established::Held(lease) => Ok(WalkCheckout::held(&self.pool, lease)),
+            retained::Established::Ordinary(conn, selected) => Ok(WalkCheckout::Selected {
+                conn,
+                selected: *selected,
+            }),
+            retained::Established::Unavailable => {
+                match self
+                    .retained
+                    .lease(&walk.name, walk.entry.as_ref(), None)
+                    .await
+                {
+                    Some(lease) => Ok(WalkCheckout::held(&self.pool, lease)),
+                    None => self.minting_checkout(walk).await,
+                }
+            }
+        }
+    }
+
+    async fn plain_checkout(&self, walk: &FolderWalk) -> Result<WalkCheckout, Error> {
+        Ok(WalkCheckout::Plain(
+            self.checkout_for_folder(&walk.name).await?,
+        ))
+    }
+
+    /// `checkout_walk`, then the SELECT an ordinary checkout still needs.
+    /// For lanes with no use for the checkout when the SELECT fails.
+    pub(crate) async fn open_walk(
+        &self,
+        walk: &FolderWalk,
+        purpose: SelectPurpose<'_>,
+        intent: Intent,
+    ) -> Result<Opened, Error> {
+        let checkout = self.checkout_walk(walk, intent).await?;
+        self.open_checkout(walk, purpose, checkout).await
+    }
+
+    /// The folder's live retained selection, leased, without establishing
+    /// one or touching the pool: for a lane that classifies a checkout
+    /// failure apart from a SELECT failure and so checks out itself.
+    /// Call it holding no session: it waits for an establishment under way,
+    /// so the caller does not open a competing selection moments before it
+    /// appears, and that establishment may be waiting for a session.
+    pub(crate) async fn lease_walk(&self, walk: &FolderWalk) -> Option<WalkCheckout> {
+        self.retained.wait_for_establishment(&walk.name).await;
+        self.lease_published(walk).await
+    }
+
+    /// `lease_walk` without waiting for an establishment under way: for a
+    /// lane that already holds a session.
+    pub(crate) async fn lease_published(&self, walk: &FolderWalk) -> Option<WalkCheckout> {
+        self.retained
+            .lease(&walk.name, walk.entry.as_ref(), None)
+            .await
+            .map(|lease| WalkCheckout::held(&self.pool, lease))
+    }
+
+    pub(crate) async fn open_checkout(
+        &self,
+        walk: &FolderWalk,
+        purpose: SelectPurpose<'_>,
+        checkout: WalkCheckout,
+    ) -> Result<Opened, Error> {
+        match checkout {
+            WalkCheckout::Held {
+                conn,
+                selected,
+                generation,
+            } => Ok(Opened {
+                bytes_before: conn.connection().bytes_in(),
+                conn,
+                selected,
+                held: Some(generation),
+            }),
+            WalkCheckout::Selected { conn, selected } => Ok(Opened {
+                bytes_before: conn.connection().bytes_in(),
+                conn,
+                selected,
+                held: None,
+            }),
+            WalkCheckout::Plain(mut conn) => {
+                let bytes_before = conn.connection().bytes_in();
+                let selected = self.select_walk(&mut conn, walk, purpose).await?;
+                Ok(Opened {
+                    conn,
+                    selected,
+                    held: None,
+                    bytes_before,
+                })
+            }
+        }
     }
 
     async fn select_on(
@@ -1366,9 +1710,9 @@ pub(crate) fn selected_uidvalidity(
 /// number (a reselection within the same clock second on a timestamp-epoch
 /// store) has renumbered the mailbox under an equal value, and admitting the id
 /// would read, send or change a different message. Work that mints and uses
-/// UIDs inside one selection does not pass through here. Redeeming a handle
-/// across selections of such a folder needs a retained selection that owns the
-/// handle's generation, which the account does not have yet.
+/// UIDs inside one selection does not pass through here. A handle that must
+/// survive across operations on such a folder is minted by its retained
+/// selection (`retained.rs`) and redeemed there through `admits`.
 pub(crate) fn admits_earlier_handle(
     uid_not_sticky: bool,
     live: UidValidity,

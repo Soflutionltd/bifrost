@@ -98,7 +98,8 @@ fn locally_malformed_message_errors_carry_the_calling_operation() {
             crate::types::UidValidity::new(2).expect("nonzero epoch"),
             crate::types::Uid::new(5).expect("valid protocol test value"),
         )],
-        false,
+        None,
+        &crate::types::SelectedMailbox::default(),
         crate::types::UidValidity::new(3).expect("valid protocol test value"),
         AccountOperation::BulkDestroy,
     )
@@ -111,7 +112,11 @@ fn locally_malformed_message_errors_carry_the_calling_operation() {
             crate::types::UidValidity::new(3).expect("nonzero epoch"),
             crate::types::Uid::new(5).expect("valid protocol test value"),
         )],
-        true,
+        None,
+        &crate::types::SelectedMailbox {
+            uid_not_sticky: true,
+            ..Default::default()
+        },
         crate::types::UidValidity::new(3).expect("valid protocol test value"),
         AccountOperation::HydrateMessage,
     )

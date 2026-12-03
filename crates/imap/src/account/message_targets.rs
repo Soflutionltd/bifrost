@@ -81,25 +81,21 @@ pub(super) async fn resolve_thread_members(
     op: AccountOperation,
 ) -> Result<Vec<DecodedObjectId>, AccountError> {
     let Some(native) = super::envelope::decode_server_thread_id(thread, op)? else {
-        let decoded = decode_thread_id(thread, op)?;
-        return Ok(decoded
-            .uids
-            .identifiers()
-            .map(|uid| DecodedObjectId::canonical(decoded.folder.clone(), decoded.uidvalidity, uid))
-            .collect());
+        return Ok(snapshot_members(&decode_thread_id(thread, op)?));
     };
     let mut members = Vec::new();
     for folder in native_thread_folders(account.folders.entries(), native.kind, scope) {
         let walk = account.begin_walk(&folder);
         let preflight = folder_preflight_err(&walk, op);
-        let mut conn = account
-            .checkout_for_folder(&folder)
+        // The members are ids the action redeems next, so a folder whose
+        // UIDs are not sticky is searched in its retained selection and its
+        // members name that selection; an ordinary selection's members would
+        // be refused by the next one.
+        let opened = super::open_minting(account, &walk, super::SelectPurpose::Read)
             .await
             .map_err(preflight)?;
-        let selected = account
-            .select_walk(&mut conn, &walk, super::SelectPurpose::Read)
-            .await
-            .map_err(preflight)?;
+        let held = opened.minting_generation();
+        let super::Opened { conn, selected, .. } = opened;
         let uidvalidity = selected_uidvalidity(&selected.mailbox).map_err(preflight)?;
         let uids = conn
             .connection()
@@ -108,14 +104,32 @@ pub(super) async fn resolve_thread_members(
             .map_err(preflight)?
             .ids;
         members.extend(uids.into_iter().map(|uid| {
-            DecodedObjectId::canonical(
+            DecodedObjectId::canonical_in(
                 folder.clone(),
+                held,
                 uidvalidity,
                 crate::types::Uid::new(uid).expect("wire UID is nonzero"),
             )
         }));
     }
     Ok(members)
+}
+
+/// The members a snapshot thread handle recorded, under the selection that
+/// minted it (`imapthread3` names a retained one).
+fn snapshot_members(decoded: &super::envelope::DecodedThreadId) -> Vec<DecodedObjectId> {
+    decoded
+        .uids
+        .identifiers()
+        .map(|uid| {
+            DecodedObjectId::canonical_in(
+                decoded.folder.clone(),
+                decoded.held,
+                decoded.uidvalidity,
+                uid,
+            )
+        })
+        .collect()
 }
 
 pub(super) async fn resolved_targets(
@@ -136,16 +150,7 @@ pub(super) fn decoded_targets(
 ) -> Result<Vec<DecodedObjectId>, AccountError> {
     match target {
         MutationTarget::Message(id) => Ok(vec![decode_object_id(id, op)?]),
-        MutationTarget::Thread(thread) => {
-            let decoded = decode_thread_id(thread, op)?;
-            Ok(decoded
-                .uids
-                .identifiers()
-                .map(|uid| {
-                    DecodedObjectId::canonical(decoded.folder.clone(), decoded.uidvalidity, uid)
-                })
-                .collect())
-        }
+        MutationTarget::Thread(thread) => Ok(snapshot_members(&decode_thread_id(thread, op)?)),
         _ => Err(pim_malformed(
             op,
             "unsupported MutationTarget variant for IMAP per-message operation",

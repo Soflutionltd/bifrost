@@ -5,7 +5,7 @@ use bifrost_types::{
 use super::error::raw_message_not_found;
 use bytes::Bytes;
 
-use crate::types::{FetchAttr, MailboxName};
+use crate::types::FetchAttr;
 
 use super::{ImapAccount, batch, decode_object_id, guarded_receiver_stream, terminated_event};
 
@@ -86,7 +86,7 @@ async fn run_raw(
     let outcome = run_fetch(
         &account,
         &decoded.folder.clone(),
-        decoded.uidvalidity,
+        (decoded.held, decoded.uidvalidity),
         decoded.uid.get(),
         AccountOperation::OpenRawRfc822,
         RAW_FETCH_BUDGET,
@@ -127,10 +127,11 @@ pub(super) enum RawFetchOutcome {
     NotSticky,
 }
 
-/// How a UIDNOTSTICKY selection is reported. Both refuse it, since the id was
-/// minted by an earlier selection (`admits_earlier_handle`): polling asks for
-/// the dedicated `NotSticky` outcome before the generation is judged, while a
-/// raw account read reports it as the stale generation it is.
+/// How an ordinary UIDNOTSTICKY selection is reported. Both refuse it, since
+/// the id was minted by an earlier selection (`admits_earlier_handle`):
+/// polling asks for the dedicated `NotSticky` outcome before the generation is
+/// judged, while a raw account read reports it as the stale generation it is.
+/// A retained selection redeeming its own id is neither: it reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub(super) enum UidPersistence {
@@ -159,8 +160,11 @@ fn missing_body(uid: u32) -> crate::Error {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_fetch(
     account: &ImapAccount,
-    folder: &MailboxName,
-    expected_uidvalidity: crate::types::UidValidity,
+    folder: &crate::types::MailboxName,
+    epoch: (
+        Option<super::envelope::HeldGeneration>,
+        crate::types::UidValidity,
+    ),
     uid: u32,
     op: AccountOperation,
     budget: usize,
@@ -168,17 +172,7 @@ pub(super) async fn run_fetch(
     tx: &tokio::sync::mpsc::Sender<SyncEvent<Bytes>>,
 ) -> Result<RawFetchOutcome, BlobError> {
     let walk = account.begin_walk(folder);
-    let result = run_fetch_walk(
-        account,
-        &walk,
-        expected_uidvalidity,
-        uid,
-        op,
-        budget,
-        persistence,
-        tx,
-    )
-    .await;
+    let result = run_fetch_walk(account, &walk, epoch, uid, op, budget, persistence, tx).await;
     result.map_err(|error| match error {
         BlobError::Imap(error)
             if walk.owner().is_some()
@@ -200,7 +194,10 @@ pub(super) async fn run_fetch(
 async fn run_fetch_walk(
     account: &ImapAccount,
     walk: &super::FolderWalk,
-    expected_uidvalidity: crate::types::UidValidity,
+    (handle_held, expected_uidvalidity): (
+        Option<super::envelope::HeldGeneration>,
+        crate::types::UidValidity,
+    ),
     uid: u32,
     op: AccountOperation,
     budget: usize,
@@ -219,35 +216,62 @@ async fn run_fetch_walk(
             Protocol::Imap,
         )));
     }
-    let mut conn = account.checkout_for_folder(folder).await?;
-    let mut previous_bytes_in = conn.connection().bytes_in();
     let shared_owner = walk.owner();
-    let selected = match account
-        .select_walk(&mut conn, walk, super::SelectPurpose::Read)
-        .await
+    let (conn, selected, held, mut previous_bytes_in) = match account
+        .checkout_walk(walk, super::Intent::Redeem(handle_held))
+        .await?
     {
-        Ok(selected) => selected,
-        // A permission denial on a shared folder quarantines just that
-        // scope (`ScopeRevoked`) instead of escalating to account-level
-        // terminal; a personal folder, or any non-permission failure,
-        // flows through the normal mapping.
-        Err(err) if shared_owner.is_some() => {
-            return Err(BlobError::Account(super::error::shared_folder_error(
-                err,
-                folder,
-                shared_owner.as_ref(),
-                super::error::ImapErrorContext::operation(op).with_folder_scope(folder),
-            )));
+        super::WalkCheckout::Held {
+            conn,
+            selected,
+            generation,
+        } => {
+            let before = conn.connection().bytes_in();
+            (conn, selected, Some(generation), before)
         }
-        Err(err) => return Err(err.into()),
+        super::WalkCheckout::Selected { conn, selected } => {
+            let before = conn.connection().bytes_in();
+            (conn, selected, None, before)
+        }
+        super::WalkCheckout::Plain(mut conn) => {
+            let before = conn.connection().bytes_in();
+            match account
+                .select_walk(&mut conn, walk, super::SelectPurpose::Read)
+                .await
+            {
+                Ok(selected) => (conn, selected, None, before),
+                // A permission denial on a shared folder quarantines just that
+                // scope (`ScopeRevoked`) instead of escalating to account-level
+                // terminal; a personal folder, or any non-permission failure,
+                // flows through the normal mapping.
+                Err(err) if shared_owner.is_some() => {
+                    return Err(BlobError::Account(super::error::shared_folder_error(
+                        err,
+                        folder,
+                        shared_owner.as_ref(),
+                        super::error::ImapErrorContext::operation(op).with_folder_scope(folder),
+                    )));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
     };
-    if persistence == UidPersistence::Sticky && selected.mailbox.uid_not_sticky {
+    // A ref minted by a retained selection that has since expired is a
+    // changed generation, not an unsupported folder: the caller learns its
+    // ref is stale, as for any other renumbering.
+    if held.is_none()
+        && handle_held.is_none()
+        && persistence == UidPersistence::Sticky
+        && selected.mailbox.uid_not_sticky
+    {
         return Ok(RawFetchOutcome::NotSticky);
     }
     let uidvalidity = super::selected_uidvalidity(&selected.mailbox)?;
-    if !super::admits_earlier_handle(
-        selected.mailbox.uid_not_sticky,
+    if !super::admits_epoch(
+        held,
+        &selected.mailbox,
         uidvalidity,
+        handle_held,
         expected_uidvalidity,
     ) {
         return Ok(RawFetchOutcome::GenerationChanged {
@@ -402,7 +426,7 @@ mod cancellation_tests {
         let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
         let account = ImapAccount::new(scripted_account_parts(conn, 1));
         let pool = std::sync::Arc::downgrade(&account.pool);
-        let folder = MailboxName::new("INBOX").unwrap();
+        let folder = crate::types::MailboxName::new("INBOX").unwrap();
         let stream = open_raw_rfc822(
             account,
             super::super::encode_object_id(

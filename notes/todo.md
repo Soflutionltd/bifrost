@@ -447,6 +447,72 @@ face.
 
 Narrow edge cases, audits with no known defect, and design work.
 
+- **A retained folder with more than a million UIDs cannot be walked or
+  polled on an ESEARCH server.** Retained inventory takes its ceiling from
+  `UID SEARCH ALL` (the establishing UIDNEXT has aged) and the Held changes
+  poll takes membership from it (`crates/imap/src/account/inventory.rs`,
+  `crates/imap/src/account/changes.rs` `run_held`); an `ESEARCH ALL` answer
+  expanding past the decoder's one-million-UID cap fails both, where the
+  not-sticky walk used to stream `UID FETCH 1:*` (the fallback walk on an
+  ordinary not-sticky selection now enumerates by SEARCH too). Not-sticky stores
+  (mbox/Tenex-style) are unlikely to hold that many messages or speak ESEARCH.
+  A ceiling from `UID FETCH * (UID)` and a membership scan by UID band would
+  avoid the expansion. Reported by the cold review of retained selections.
+- **A batch mixing a live retained id with a valid wire-epoch id of the same
+  folder fails the wire one.** `ImapAccount::redeeming_generation`
+  (`crates/imap/src/account/mod.rs`) routes a folder batch to the live
+  retained selection when any id carries its generation, and a retained
+  selection admits no `imap2` id. A wire id can be valid beside it only when
+  the folder turned sticky while its retained selection stayed usable and a
+  separate ordinary selection minted the wire id. The refused id fails as
+  stale and succeeds on its own. Splitting a folder batch by generation would
+  close it. Reported by the second cold review of retained selections.
+- **Wire-epoch ids and UID partitions of a retained folder still open an
+  ordinary selection before failing.** `Intent::Redeem(None)`
+  (`crates/imap/src/account/mod.rs` `checkout_walk`) goes straight to the
+  pool, so a pre-retention `imap2` id or a stale UID partition for a folder
+  with a live retained selection waits for an ordinary session and sends an
+  EXAMINE before its admission check refuses it. No wrong message is read; the
+  cost is a session and a competing selection. Refusing such input up front
+  when the folder is retained would avoid both. Reported by the final cold
+  review of retained selections.
+- **Busy ordinary sessions can keep a folder from being retained although a
+  slot is free.** `Pool::has_spare_session` (`crates/imap/src/account/pool.rs`)
+  counts only free permits and parked members, so with every other session
+  checked out at that instant an establishment runs on an ordinary selection
+  and mints one-shot ids; the folder is retained at a later walk. A
+  per-account count of sessions outside retention would be exact. Reported by
+  the final cold review of retained selections.
+- **Account instances sharing one session budget each reserve their own push
+  and retention headroom.** `ImapAccountFactory` shares the physical session
+  semaphore by account id (`crates/imap/src/account/factory.rs`), while each
+  `ImapAccount` computes its push carve-out and its retained-selection slots
+  from the whole cap. Two live instances (a reopen overlapping a close) can
+  together hold every permit in push and retained sessions, leaving ordinary
+  work none; retention checks for a spare session only when it publishes.
+  Predates retention for push. A budget-wide reservation for ordinary work
+  would close it. Reported by the fifth and sixth cold reviews of retained
+  selections.
+- **An expired retained id whose fallback SELECT fails reports the SELECT
+  error, not the stale generation.** `ImapAccount::checkout_walk`
+  (`crates/imap/src/account/mod.rs`) falls back to an ordinary checkout when
+  an `imap3` generation has expired, and the redeeming lanes (raw read,
+  batch and single hydration, mutation, `draft_send`) judge admission only
+  after that SELECT succeeds. When the folder was renamed or deleted, the
+  EXAMINE fails first and the id surfaces a mailbox error instead of
+  `CursorInvalid` / `RestartScope`. A batch whose ids all name one expired
+  generation could skip the SELECT and fail them as stale directly. Reported
+  by the fifth cold review of retained selections.
+- **The sticky inventory walk publishes unsolicited and split FETCH rows as
+  records.** `crates/imap/src/account/inventory.rs` `run_inventory` admits any
+  nonzero UID a band's FETCH stream carries (the retained walk instead takes
+  only the UIDs it asked for, merged per UID through
+  `get::merge_requested_fetches`), so an unsolicited `FETCH (UID n FLAGS (...))` from
+  another session's change publishes a metadata-free record of a message
+  another band also delivers, and a server that splits one UID's data across
+  two responses yields two records and a duplicated known UID. Predates
+  retention; noticed while filtering the retained walk.
+
 - **A fusion page checkpoint naming another scope is published before any
   scope check.** `crates/sync/src/multiplexer/fusion.rs` (the page arm checks
   only the envelope; `finalize` checks the terminal cursor's scope after its

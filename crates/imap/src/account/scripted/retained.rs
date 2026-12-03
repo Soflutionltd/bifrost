@@ -1,0 +1,659 @@
+//! A folder whose UIDs are not sticky is served from a retained selection:
+//! walked, polled, read and expired there, without the reselection that would
+//! renumber it.
+
+use super::test_support::*;
+use bifrost_types::{Account, Change, ChangeCursor, InventoryEvent, ObjectId, SyncEvent};
+use futures::StreamExt;
+
+const CAPS: &str = "IMAP4rev1 UNSELECT";
+
+/// One session's server end, serving any folder as a mailbox that renumbers
+/// at every SELECT or EXAMINE: each answers a new UIDVALIDITY and
+/// `NO [UIDNOTSTICKY]`. Within a selection the mailbox holds `messages`
+/// (UID and flag list), which the test may change between polls. Every
+/// command line is recorded.
+#[derive(Clone)]
+struct Renumbering {
+    lines: Arc<std::sync::Mutex<Vec<String>>>,
+    messages: Arc<std::sync::Mutex<Vec<(u32, &'static str)>>>,
+    epoch: Arc<std::sync::atomic::AtomicU32>,
+    /// Answer UID FETCH with rows that carry no UID.
+    unattributed: Arc<std::sync::atomic::AtomicBool>,
+    /// Follow each solicited row with a FLAGS-only row for the same UID and
+    /// an unsolicited one for a UID nobody asked for.
+    extra_rows: Arc<std::sync::atomic::AtomicBool>,
+    /// Refuse read-write SELECT (the account may read the folder only).
+    read_only: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Renumbering {
+    fn new() -> Self {
+        Self {
+            lines: Arc::default(),
+            messages: Arc::new(std::sync::Mutex::new(vec![(1, "\\Seen"), (2, "")])),
+            epoch: Arc::new(std::sync::atomic::AtomicU32::new(10)),
+            unattributed: Arc::default(),
+            extra_rows: Arc::default(),
+            read_only: Arc::default(),
+        }
+    }
+
+    fn serve(&self, mut server: tokio::io::DuplexStream) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let Some(line) = line_or_eof(&mut server).await else {
+                    return;
+                };
+                this.lines.lock().unwrap().push(line.clone());
+                let tag = tag_of(&line).to_owned();
+                let reply = if line.contains(" SELECT ")
+                    && this.read_only.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    format!("{tag} NO [NOPERM] read access only\r\n")
+                } else if line.contains(" SELECT ") || line.contains(" EXAMINE ") {
+                    let epoch = this.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let count = this.messages.lock().unwrap().len();
+                    format!(
+                        "{SELECT_PREAMBLE}* {count} EXISTS\r\n* OK [UIDVALIDITY {epoch}] epoch\r\n\
+                         * OK [UIDNEXT 9] next\r\n* NO [UIDNOTSTICKY] renumbered\r\n\
+                         {tag} OK selected\r\n"
+                    )
+                } else if line.contains(" UID SEARCH ") {
+                    let uids: Vec<String> = this
+                        .messages
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(uid, _)| uid.to_string())
+                        .collect();
+                    format!("* SEARCH {}\r\n{tag} OK searched\r\n", uids.join(" "))
+                } else if line.contains(" UID FETCH ") {
+                    let mut out = String::new();
+                    let bare = this.unattributed.load(std::sync::atomic::Ordering::SeqCst);
+                    for (seq, (uid, flags)) in this.messages.lock().unwrap().iter().enumerate() {
+                        if bare {
+                            out.push_str(&format!("* {} FETCH (FLAGS ({flags}))\r\n", seq + 1));
+                        } else {
+                            out.push_str(&format!(
+                                "* {} FETCH (UID {uid} FLAGS ({flags}))\r\n",
+                                seq + 1
+                            ));
+                        }
+                        if this.extra_rows.load(std::sync::atomic::Ordering::SeqCst) {
+                            out.push_str(&format!(
+                                "* {} FETCH (UID {uid} FLAGS ({flags}))\r\n",
+                                seq + 1
+                            ));
+                        }
+                    }
+                    if this.extra_rows.load(std::sync::atomic::Ordering::SeqCst) {
+                        out.push_str("* 9 FETCH (UID 99 FLAGS (\\Seen))\r\n");
+                    }
+                    format!("{out}{tag} OK fetched\r\n")
+                } else if line.contains(" AUTHENTICATE ") {
+                    format!("{tag} OK [CAPABILITY {CAPS}] done\r\n")
+                } else if line.contains(" LOGOUT") {
+                    respond(&mut server, &format!("* BYE bye\r\n{tag} OK out\r\n")).await;
+                    return;
+                } else {
+                    format!("{tag} OK done\r\n")
+                };
+                respond(&mut server, &reply).await;
+            }
+        })
+    }
+
+    fn selections(&self) -> usize {
+        self.lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains(" SELECT ") || line.contains(" EXAMINE "))
+            .count()
+    }
+
+    fn saw(&self, needle: &str) -> bool {
+        self.lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains(needle))
+    }
+}
+
+/// One CRLF-terminated line, or `None` once the account closed its end.
+async fn line_or_eof(server: &mut tokio::io::DuplexStream) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut line = Vec::new();
+    loop {
+        match server.read_u8().await {
+            Ok(byte) => {
+                line.push(byte);
+                if line.ends_with(b"\r\n") {
+                    return Some(String::from_utf8_lossy(&line).into_owned());
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn registry(names: &[&str]) -> FolderRegistry {
+    FolderRegistry::from_list(
+        names
+            .iter()
+            .map(|name| crate::types::MailboxInfo {
+                name: crate::types::MailboxName::new(*name).unwrap(),
+                delimiter: Some('/'),
+                ..Default::default()
+            })
+            .collect(),
+    )
+}
+
+/// An account with `pool_cap` sessions (no push), so `pool_cap - 1` retained
+/// slots, whose primed session and any dialed one are served by `server`.
+async fn account(pool_cap: usize, folders: &[&str], server: &Renumbering) -> ImapAccount {
+    let (conn, peer) = driver_pair(&preauth_greeting(CAPS)).await;
+    server.serve(peer);
+    let (connector, mut dials) =
+        crate::account::test_support::scripted_connector(vec![SESSION_GREETING.to_vec(); 4]);
+    let dialed = server.clone();
+    tokio::spawn(async move {
+        while let Some(peer) = dials.servers.recv().await {
+            dialed.serve(peer);
+        }
+    });
+    let mut parts = crate::account::test_support::scripted_account_parts_from(
+        conn,
+        crate::account::test_support::scripted_account_config(pool_cap),
+        connector,
+    );
+    parts.folders = Arc::new(registry(folders));
+    ImapAccount::new(parts)
+}
+
+async fn inventory(account: &ImapAccount, folder: &str) -> (Vec<ObjectId>, ChangeCursor) {
+    let scope = crate::account::folder_scope(&crate::types::MailboxName::new(folder).unwrap());
+    let events = tokio::time::timeout(
+        Duration::from_secs(5),
+        account.inventory_stream(scope).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("inventory must finish");
+    let mut ids = Vec::new();
+    let mut cursor = None;
+    for event in events {
+        match event {
+            InventoryEvent::Batch(page) => ids.extend(page.items.into_iter().map(|item| item.id)),
+            InventoryEvent::Done(completion) => {
+                let Some(bifrost_types::Checkpoint::Change(change)) =
+                    completion.checkpoint.offered()
+                else {
+                    panic!("a full walk ends on a change cursor");
+                };
+                assert_eq!(
+                    completion.identity,
+                    account.cursor_identity(change),
+                    "the completion is stamped with its cursor's generation"
+                );
+                cursor = Some(change.clone());
+            }
+            other => panic!("unexpected inventory event: {other:?}"),
+        }
+    }
+    (ids, cursor.expect("a completion"))
+}
+
+async fn changes(account: &ImapAccount, cursor: ChangeCursor) -> Vec<SyncEvent<Change>> {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        account.changes_stream(cursor).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("changes must finish")
+}
+
+fn done_cursor(events: &[SyncEvent<Change>]) -> ChangeCursor {
+    events
+        .iter()
+        .find_map(|event| match event {
+            SyncEvent::Done(Some(bifrost_types::Checkpoint::Change(cursor))) => {
+                Some(cursor.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected a completed poll, got {events:?}"))
+}
+
+/// The whole point of retention: a folder that renumbers at every selection
+/// is walked once, then polled and read across operations in that same
+/// selection. Its ids and cursor keep one generation, so the engine's
+/// lineage does not begin again on each poll, and a message the walk handed
+/// out can still be opened.
+#[tokio::test]
+async fn a_renumbering_folder_is_walked_polled_and_read_in_one_retained_selection() {
+    let server = Renumbering::new();
+    let account = account(2, &["INBOX"], &server).await;
+    let (ids, cursor) = inventory(&account, "INBOX").await;
+    assert_eq!(ids.len(), 2);
+    assert!(
+        ids.iter().all(|id| id.0.starts_with("imap3:")),
+        "the walk mints held ids: {ids:?}"
+    );
+    let generation = account.cursor_identity(&cursor).expect("a held generation");
+    for id in &ids {
+        assert_eq!(
+            account.identity_generation(id).map(|(_, g)| g),
+            Some(generation.clone())
+        );
+    }
+    // The ordinary EXAMINE discovered the renumbering; the retained SELECT
+    // replaced it before anything was minted.
+    let after_walk = server.selections();
+    assert_eq!(after_walk, 2);
+
+    // A flag change elsewhere surfaces as an update of the same id.
+    server.messages.lock().unwrap()[1].1 = "\\Flagged";
+    let events = changes(&account, cursor).await;
+    let updated: Vec<&ObjectId> = events
+        .iter()
+        .filter_map(|event| match event {
+            SyncEvent::Batch(batch) => Some(batch.items.iter()),
+            _ => None,
+        })
+        .flatten()
+        .map(|change| match change {
+            Change::ObjectChange(change) => &change.id,
+            other => panic!("only the flag change is a delta: {other:?}"),
+        })
+        .collect();
+    let uid_two = ids
+        .iter()
+        .find(|id| id.0.ends_with(":2"))
+        .expect("the walk delivered UID 2");
+    assert_eq!(updated, vec![uid_two]);
+    let next = done_cursor(&events);
+    assert_eq!(account.cursor_identity(&next), Some(generation.clone()));
+
+    // The next poll, with nothing changed, is empty and keeps the generation.
+    let quiet = changes(&account, next).await;
+    assert_eq!(
+        account.cursor_identity(&done_cursor(&quiet)),
+        Some(generation)
+    );
+
+    // A message the walk handed out opens in the same selection.
+    let hydrated = crate::account::get::get_stream(
+        account.clone(),
+        Box::pin(futures::stream::iter([ids[0].clone()])),
+        bifrost_types::Projection::FlagsOnly,
+    )
+    .collect::<Vec<_>>()
+    .await;
+    assert!(
+        hydrated.iter().any(|event| matches!(
+            event,
+            SyncEvent::Batch(batch)
+                if batch.items.iter().any(|item| matches!(item, bifrost_types::ItemOutcome::Succeeded(_)))
+        )),
+        "the held id hydrates: {hydrated:?}"
+    );
+    assert_eq!(
+        server.selections(),
+        after_walk,
+        "polls and reads never reselect the folder"
+    );
+    account.close().await.unwrap();
+}
+
+/// Expiry ends a generation for good: the poll that held its cursor asks for
+/// a restart, and an id it minted is refused as stale rather than read from
+/// whatever a new selection numbers the same.
+#[tokio::test]
+async fn an_expired_generation_restarts_its_folder_and_refuses_its_ids() {
+    let server = Renumbering::new();
+    let account = account(2, &["INBOX"], &server).await;
+    let (ids, cursor) = inventory(&account, "INBOX").await;
+    account.retained.barrier(&inbox(), Some('/')).await;
+    assert!(
+        server.saw(" UNSELECT"),
+        "expiry brings the session off the folder"
+    );
+    assert!(
+        account
+            .retained
+            .current(&inbox(), account.folders.get(&inbox()).as_ref())
+            .is_none()
+    );
+    let events = changes(&account, cursor).await;
+    let [SyncEvent::Terminated(error)] = events.as_slice() else {
+        panic!("expected a stale-generation termination, got {events:?}");
+    };
+    assert_eq!(
+        error.recovery(),
+        &bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(
+            crate::account::folder_scope(&inbox())
+        ))
+    );
+    let hydrated = crate::account::get::get_stream(
+        account.clone(),
+        Box::pin(futures::stream::iter([ids[0].clone()])),
+        bifrost_types::Projection::FlagsOnly,
+    )
+    .collect::<Vec<_>>()
+    .await;
+    assert!(
+        hydrated.iter().all(|event| !matches!(
+            event,
+            SyncEvent::Batch(batch)
+                if batch.items.iter().any(|item| matches!(item, bifrost_types::ItemOutcome::Succeeded(_)))
+        )),
+        "a stale id never hydrates: {hydrated:?}"
+    );
+    account.close().await.unwrap();
+}
+
+/// Capacity is first come: a second renumbering folder that finds no free
+/// slot is walked the way it was before retention, and never takes the
+/// first folder's selection away.
+#[tokio::test]
+async fn a_folder_without_a_free_slot_does_not_evict_a_retained_one() {
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "INBOX"], &server).await;
+    let (inbox_ids, inbox_cursor) = inventory(&account, "INBOX").await;
+    let held = account.cursor_identity(&inbox_cursor);
+    let (archive_ids, archive_cursor) = inventory(&account, "Archive").await;
+    let archive = crate::types::MailboxName::new("Archive").unwrap();
+    assert!(
+        account
+            .retained
+            .current(&archive, account.folders.get(&archive).as_ref())
+            .is_none(),
+        "no slot: Archive is not retained"
+    );
+    assert_ne!(
+        account.cursor_identity(&archive_cursor),
+        held,
+        "the fallback walk never mints under the retained generation: {archive_ids:?}"
+    );
+    assert!(inbox_ids.iter().all(|id| id.0.starts_with("imap3:")));
+    let events = changes(&account, inbox_cursor).await;
+    assert_eq!(account.cursor_identity(&done_cursor(&events)), held);
+    account.close().await.unwrap();
+}
+
+/// A folder the account may read but not write is still retained, on a
+/// read-only selection, so the messages its walk hands out stay readable.
+#[tokio::test]
+async fn a_read_only_folder_is_retained_on_its_examine() {
+    let server = Renumbering::new();
+    server
+        .read_only
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let account = account(2, &["INBOX"], &server).await;
+    let (ids, cursor) = inventory(&account, "INBOX").await;
+    let entry = account.folders.get(&inbox());
+    assert!(
+        account.retained.current(&inbox(), entry.as_ref()).is_some(),
+        "the EXAMINE is retained"
+    );
+    let selections = server.selections();
+    let events = changes(&account, cursor).await;
+    let _ = done_cursor(&events);
+    let hydrated = crate::account::get::get_stream(
+        account.clone(),
+        Box::pin(futures::stream::iter([ids[0].clone()])),
+        bifrost_types::Projection::FlagsOnly,
+    )
+    .collect::<Vec<_>>()
+    .await;
+    assert!(
+        hydrated.iter().any(|event| matches!(
+            event,
+            SyncEvent::Batch(batch)
+                if batch.items.iter().any(|item| matches!(item, bifrost_types::ItemOutcome::Succeeded(_)))
+        )),
+        "{hydrated:?}"
+    );
+    assert_eq!(server.selections(), selections, "no reselection");
+    // A write is refused before its first command: no STORE (or a move's
+    // COPY) reaches the read-only selection.
+    let destroyed = crate::account::mutate::bulk_destroy(
+        account.clone(),
+        Box::pin(futures::stream::iter([ids[0].clone()])),
+    )
+    .collect::<Vec<_>>()
+    .await;
+    assert!(
+        destroyed.iter().all(|event| !matches!(
+            event,
+            SyncEvent::Batch(batch)
+                if batch.items.iter().any(|item| matches!(item, bifrost_types::ItemOutcome::Succeeded(_)))
+        )),
+        "{destroyed:?}"
+    );
+    assert!(!server.saw(" UID STORE "), "nothing written");
+    account.close().await.unwrap();
+}
+
+/// Retention never takes the last session that could serve ordinary work,
+/// whatever the slot count says: the session budget may be shared with
+/// other instances of the account, each counting its own slots. With every
+/// other session in use the walk runs on its ordinary selection instead.
+#[tokio::test]
+async fn retention_never_takes_the_last_ordinary_session() {
+    let server = Renumbering::new();
+    let account = account(2, &["INBOX"], &server).await;
+    let busy = account.pool.checkout_any().await.unwrap();
+    let _ = inventory(&account, "INBOX").await;
+    assert!(
+        account
+            .retained
+            .current(&inbox(), account.folders.get(&inbox()).as_ref())
+            .is_none()
+    );
+    drop(busy);
+    account.close().await.unwrap();
+}
+
+/// The search names what is in the folder; a flags FETCH whose rows cannot
+/// be attributed to a UID proves nothing gone. Reading their absence as an
+/// expunge would delete the messages from the consumer and re-add them a
+/// poll later.
+#[tokio::test]
+async fn a_poll_whose_flag_rows_name_no_uid_removes_nothing() {
+    let server = Renumbering::new();
+    let account = account(2, &["INBOX"], &server).await;
+    let (_, cursor) = inventory(&account, "INBOX").await;
+    server
+        .unattributed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let events = changes(&account, cursor).await;
+    let removed: Vec<&Change> = events
+        .iter()
+        .filter_map(|event| match event {
+            SyncEvent::Batch(batch) => Some(batch.items.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|change| {
+            matches!(
+                change,
+                Change::ScopeChange(bifrost_types::ScopeChange {
+                    kind: bifrost_types::ScopeChangeKind::Removed,
+                    ..
+                })
+            )
+        })
+        .collect();
+    assert!(removed.is_empty(), "{removed:?}");
+    let Some(FolderCursor::Held { known_uids, .. }) =
+        crate::account::decode_cursor(&done_cursor(&events)).ok()
+    else {
+        panic!("the poll keeps a Held cursor");
+    };
+    assert_eq!(known_uids, UidSet::from_numbers([1, 2]));
+    account.close().await.unwrap();
+}
+
+/// The retained walk shares its session, which also carries rows nobody asked
+/// for: a repeat for a UID already answered and a UID outside the request.
+/// Each message is one record, and nothing unasked enters the baseline.
+#[tokio::test]
+async fn a_retained_walk_publishes_one_record_per_requested_uid() {
+    let server = Renumbering::new();
+    server
+        .extra_rows
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let account = account(2, &["INBOX"], &server).await;
+    let (ids, cursor) = inventory(&account, "INBOX").await;
+    let mut sorted: Vec<&str> = ids.iter().map(|id| id.0.as_str()).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), 2, "{ids:?}");
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let Some(FolderCursor::Held { known_uids, .. }) = crate::account::decode_cursor(&cursor).ok()
+    else {
+        panic!("a retained walk ends on a Held cursor");
+    };
+    assert_eq!(known_uids, UidSet::from_numbers([1, 2]));
+    account.close().await.unwrap();
+}
+
+/// A folder the registry stops listing gives its retained session back at
+/// the next lookup, whatever folder that lookup is for.
+#[tokio::test]
+async fn a_folder_dropped_from_the_registry_releases_its_selection() {
+    let server = Renumbering::new();
+    let account = account(2, &["INBOX"], &server).await;
+    let _ = inventory(&account, "INBOX").await;
+    account.folders.replace_all(Vec::new());
+    let other = crate::types::MailboxName::new("Archive").unwrap();
+    assert!(account.retained.current(&other, None).is_none());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !server.saw(" UNSELECT") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the dropped folder's session is brought off it");
+    account.close().await.unwrap();
+}
+
+fn deltas(events: &[SyncEvent<Change>]) -> Vec<(String, &'static str)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SyncEvent::Batch(batch) => Some(batch.items.iter()),
+            _ => None,
+        })
+        .flatten()
+        .map(|change| match change {
+            Change::ScopeChange(change) => (
+                change.id.0.rsplit(':').next().unwrap().to_owned(),
+                match change.kind {
+                    bifrost_types::ScopeChangeKind::Added => "added",
+                    bifrost_types::ScopeChangeKind::Removed => "removed",
+                    _ => "other",
+                },
+            ),
+            Change::ObjectChange(change) => (
+                change.id.0.rsplit(':').next().unwrap().to_owned(),
+                "updated",
+            ),
+            _ => (String::new(), "other"),
+        })
+        .collect()
+}
+
+/// A UID the search lists but whose FETCH row never comes is owed, not
+/// absent: the walk keeps it in the baseline as undelivered (with its
+/// obligation), and the first poll that sees it delivers its membership,
+/// once. A UID a poll announced before its FLAGS arrived is not announced
+/// again when they do; that is an update.
+#[tokio::test]
+async fn membership_is_delivered_once_whatever_order_flags_arrive_in() {
+    let server = Renumbering::new();
+    server
+        .unattributed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let account = account(2, &["INBOX"], &server).await;
+    let (ids, cursor) = inventory(&account, "INBOX").await;
+    assert!(ids.is_empty(), "nothing was representable: {ids:?}");
+    let Some(FolderCursor::Held {
+        known_uids,
+        undelivered,
+        ..
+    }) = crate::account::decode_cursor(&cursor).ok()
+    else {
+        panic!("a retained walk ends on a Held cursor");
+    };
+    assert_eq!(known_uids, UidSet::from_numbers([1, 2]));
+    assert_eq!(undelivered, UidSet::from_numbers([1, 2]));
+
+    // A third message arrives while rows still carry no UID.
+    server.messages.lock().unwrap().push((3, ""));
+    let first = changes(&account, cursor).await;
+    assert_eq!(deltas(&first), vec![("3".to_owned(), "added")]);
+
+    // Now every row is attributable: the walk's owed UIDs are added, the
+    // already announced one is only updated.
+    server
+        .unattributed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let second = changes(&account, done_cursor(&first)).await;
+    let mut seen = deltas(&second);
+    seen.sort();
+    assert_eq!(
+        seen,
+        vec![
+            ("1".to_owned(), "added"),
+            ("2".to_owned(), "added"),
+            ("3".to_owned(), "updated"),
+        ]
+    );
+    let quiet = changes(&account, done_cursor(&second)).await;
+    assert!(deltas(&quiet).is_empty(), "{:?}", deltas(&quiet));
+    account.close().await.unwrap();
+}
+
+/// A hierarchy edit never waits on a lane still using the folder's retained
+/// selection: that lane may itself be waiting for the edit's caller to drain
+/// its stream. The generation still ends at once.
+#[tokio::test]
+async fn a_hierarchy_barrier_does_not_wait_for_a_busy_lease() {
+    let server = Renumbering::new();
+    let account = account(2, &["INBOX"], &server).await;
+    let _ = inventory(&account, "INBOX").await;
+    let entry = account.folders.get(&inbox());
+    let busy = account
+        .retained
+        .lease(&inbox(), entry.as_ref(), None)
+        .await
+        .expect("a live retained selection");
+    let barrier = tokio::time::timeout(
+        Duration::from_secs(5),
+        account.retained.barrier(&inbox(), Some('/')),
+    )
+    .await
+    .expect("the barrier must not wait for the busy lease");
+    assert!(account.retained.current(&inbox(), entry.as_ref()).is_none());
+    // The expired selection still holds its session until the lane lets go,
+    // so its slot is not free for another folder: taking it would leave
+    // ordinary work no session while this one waits on that work.
+    let archive = crate::types::MailboxName::new("Archive").unwrap();
+    assert!(!account.retained.may_establish(&archive));
+    drop(barrier);
+    drop(busy);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !account.retained.may_establish(&archive) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the slot frees once the released session is back");
+    account.close().await.unwrap();
+}

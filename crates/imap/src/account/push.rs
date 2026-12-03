@@ -466,7 +466,7 @@ pub(crate) fn push_stream(
             let entries: std::collections::HashMap<_, _> = account.folders.entries().into_iter()
                 .map(|entry| (entry.name.clone(), entry)).collect();
             let retained = |name: &crate::types::MailboxName| super::FolderWalk {
-                name: name.clone(), entry: entries.get(name).cloned(),
+                name: name.clone(), entry: entries.get(name).cloned(), modseq_cache: true,
             };
             let mut walk = retained(&folder);
             let reservation = reserve_push_session(&account);

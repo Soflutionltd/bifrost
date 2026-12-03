@@ -9,8 +9,8 @@ use futures::StreamExt as _;
 use crate::types::{FetchAttr, FetchResponse, MailboxName, UidSetExpr};
 
 use super::{
-    BATCH_ITEMS, ImapAccount, ScopeHandler, UidSet, batch, encode_cursor, encode_object_id,
-    folder_scope, membership_scope, route_scope, terminated_event,
+    BATCH_ITEMS, ImapAccount, ScopeHandler, UidSet, batch, encode_cursor, folder_scope,
+    membership_scope, route_scope, terminated_event,
 };
 
 pub(crate) fn establish_initial_cursor(
@@ -218,12 +218,14 @@ impl ObligationLedger {
 /// not represent it, so its prior state is kept and repaired by id later.
 fn unrepresented_object(
     folder: &MailboxName,
+    held: Option<super::envelope::HeldGeneration>,
     uidvalidity: crate::types::UidValidity,
     uid: u32,
     error: crate::Error,
 ) -> bifrost_types::InventoryObligation {
-    let id = encode_object_id(
+    let id = super::envelope::mint_object_id(
         folder,
+        held,
         uidvalidity,
         crate::types::Uid::new(uid).expect("wire UID is nonzero"),
     );
@@ -312,6 +314,9 @@ impl From<ChannelDropped> for InventoryError {
 }
 
 const INVENTORY_UID_BAND: u32 = 65_536;
+/// How many of a retained selection's UIDs one FETCH asks for. Each FETCH
+/// completes before its pages are sent, so this bounds what is buffered.
+pub(super) const HELD_UIDS_PER_FETCH: usize = 1_024;
 
 #[allow(clippy::too_many_arguments)]
 async fn run_inventory(
@@ -340,40 +345,72 @@ async fn run_inventory(
     }
     let folder = walk.name.clone();
     let shared_owner = walk.owner();
-    let mut conn = account.checkout_for_folder(&folder).await?;
-    let mut previous_bytes_in = conn.connection().bytes_in();
-    let selected = match account
-        .select_walk(&mut conn, &walk, super::SelectPurpose::Read)
-        .await
-    {
-        Ok(selected) => selected,
+    let select_error = |err: crate::Error| match &shared_owner {
         // A permission denial on a shared folder quarantines just that
         // scope (`ScopeRevoked` -> `DisableScope`) instead of escalating
         // account-wide. A personal folder, or any non-permission failure,
         // flows through the normal mapping.
-        Err(err) if shared_owner.is_some() => {
-            return Err(InventoryError::Account(super::error::shared_folder_error(
-                err,
-                &folder,
-                shared_owner.as_ref(),
-                super::error::ImapErrorContext::operation(
-                    bifrost_types::AccountOperation::SyncInventory,
-                )
-                .with_folder_scope(&folder),
-            )));
-        }
-        Err(err) => return Err(err.into()),
+        Some(_) => InventoryError::Account(super::error::shared_folder_error(
+            err,
+            &folder,
+            shared_owner.as_ref(),
+            super::error::ImapErrorContext::operation(
+                bifrost_types::AccountOperation::SyncInventory,
+            )
+            .with_folder_scope(&folder),
+        )),
+        None => InventoryError::Imap(err),
+    };
+    // A full walk mints the ids the consumer will hold, so a folder whose
+    // UIDs are not sticky is walked inside its retained selection, and every
+    // id, the cursor and the identity stamp name that selection's
+    // generation: they stay redeemable for as long as it lives, across
+    // polls. A partition walk redeems the plan's UID window, which no
+    // retained selection can serve (planning is `Full` for such a folder),
+    // so it keeps the ordinary selection and its refusal below.
+    // The checkout's own failures (dialing, authenticating a fresh session)
+    // are account-level, never the share's: only the SELECT gets the
+    // shared-folder mapping.
+    let intent = if window.is_none() {
+        super::Intent::Mint
+    } else {
+        super::Intent::Redeem(None)
+    };
+    let checkout = account
+        .checkout_walk(&walk, intent)
+        .await
+        .map_err(InventoryError::Imap)?;
+    let opened = account
+        .open_checkout(&walk, super::SelectPurpose::Read, checkout)
+        .await
+        .map_err(select_error)?;
+    let opened = if window.is_none() {
+        super::retain_discovered(&account, &walk, super::SelectPurpose::Read, opened)
+            .await
+            .map_err(select_error)?
+    } else {
+        opened
     };
     // UIDNOTSTICKY must keep exposing mail: enterprise users expect the
-    // folder to remain visible. A cursor-free walk cannot be enabled just
-    // here: CursorEstablishment has only Ready and EstablishViaInventory,
-    // and the engine's FusionOutcome::NoCursor does not schedule another
-    // inventory poll. Done(None) would therefore stop ongoing sync rather
-    // than fix it. The shared contract needs a recurring inventory mode,
-    // with authoritative replacement on each poll and generation-scoped
-    // object handles, before this site can stop minting UID cursors safely.
+    // folder to remain visible. When no retained selection could be had (no
+    // free slot), the walk still runs on its ordinary selection, minting
+    // under a one-shot generation (`Opened::minting_generation`) that no
+    // later selection redeems; the folder then re-walks each poll, as it did
+    // before retention existed. A partition window keeps its wire epoch and
+    // is refused below on such a selection.
+    let minting = if window.is_none() {
+        opened.minting_generation()
+    } else {
+        opened.held
+    };
+    let super::Opened {
+        conn,
+        selected,
+        bytes_before: mut previous_bytes_in,
+        ..
+    } = opened;
     let uidvalidity = super::selected_uidvalidity(&selected.mailbox)?;
-    let _ = identity.set(super::envelope::identity_generation(uidvalidity));
+    let _ = identity.set(super::envelope::selection_identity(minting, uidvalidity));
     if let Some(window) = window
         && (window.uid_validity() != uidvalidity.get() || selected.mailbox.uid_not_sticky)
     {
@@ -393,13 +430,36 @@ async fn run_inventory(
     let include_modseq = selected.mailbox.modseq().is_some();
     let mut attrs = inventory_attrs(include_modseq);
     super::hydration::push_native_thread_attrs(&mut attrs, &conn.connection().server_profile());
+    if let Some(generation) = minting {
+        let walked = walk_held(
+            &account,
+            &conn,
+            &attrs,
+            &folder,
+            generation,
+            uidvalidity,
+            shared_owner.as_ref(),
+            obligations,
+            &tx,
+            &mut previous_bytes_in,
+        )
+        .await?;
+        let cursor = super::FolderCursor::Held {
+            generation,
+            uidvalidity,
+            known_uids: UidSet::from_numbers(walked.known),
+            flags: walked.flags,
+            undelivered: UidSet::from_numbers(walked.undelivered),
+        };
+        let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
+        finish_inventory(&walk, cursor, walked.last_page, &tx, bytes_in).await?;
+        return Ok(());
+    }
     // Freeze enumeration at this selection's ceiling. Enterprise users expect
     // later-assigned mail promptly, without publishing a partial folder cursor.
-    // UIDNOTSTICKY retains the existing walk until recurring inventory exists.
+    // Only a sticky selection reaches here: a not-sticky one walked above.
     let mut ceiling = if let Some(window) = window {
         Some(u32::try_from(window.to() - 1).expect("UID window endpoint fits UID"))
-    } else if selected.mailbox.uid_not_sticky {
-        None
     } else {
         Some(match selected.mailbox.uid_next {
             Some(next) => next.get() - 1,
@@ -478,6 +538,7 @@ async fn run_inventory(
                                     Ok(entry) => batch_items.push(entry),
                                     Err(error) => obligations.record(unrepresented_object(
                                         &folder,
+                                        None,
                                         uidvalidity,
                                         uid,
                                         error,
@@ -550,6 +611,129 @@ async fn run_inventory(
     Ok(())
 }
 
+/// What a retained walk enumerated: every UID it represented or owed, the
+/// canonical flags it delivered, and the last page, which carries the
+/// checkpoint.
+struct HeldWalk {
+    known: Vec<u32>,
+    flags: std::collections::BTreeMap<u32, Vec<String>>,
+    /// Known UIDs the walk could not represent (owed by obligation).
+    undelivered: Vec<u32>,
+    last_page: Vec<InventoryEntry>,
+}
+
+/// Walk a retained selection. Its UIDs are stable for as long as it lives,
+/// so the walk enumerates them once (UID SEARCH ALL) and fetches them in
+/// groups of `HELD_UIDS_PER_FETCH`, highest first: as many commands as the
+/// folder has messages to fetch, however sparse its UID space. Each group's
+/// FETCH completes before its pages go out, so the walk never holds a FETCH
+/// open on the shared session while it waits on the consumer. Only rows for
+/// the UIDs asked for are taken, merged per UID: the shared session also
+/// carries unsolicited FETCH data (another lane's flag change, a FLAGS-only
+/// update after the solicited row), which would otherwise publish a second,
+/// metadata-free record of the same message. The canonical flag set of every
+/// delivered entry is recorded for the Held cursor; a listed UID whose row
+/// lacked FLAGS, or never came, gets the inventory obligation and is recorded
+/// as undelivered, so the first poll that sees its FLAGS owes the consumer an
+/// `Added` (and one that no longer lists it, a `Removed`). The MODSEQ
+/// cache is never touched: it is keyed by a UIDVALIDITY such a folder can
+/// repeat.
+#[allow(clippy::too_many_arguments)]
+async fn walk_held(
+    account: &ImapAccount,
+    conn: &super::PooledConn,
+    attrs: &[FetchAttr],
+    folder: &MailboxName,
+    generation: super::envelope::HeldGeneration,
+    uidvalidity: crate::types::UidValidity,
+    shared_owner: Option<&bifrost_types::PrincipalId>,
+    obligations: &ObligationLedger,
+    tx: &tokio::sync::mpsc::Sender<SyncEvent<InventoryEntry>>,
+    previous_bytes_in: &mut u64,
+) -> Result<HeldWalk, InventoryError> {
+    let held = Some(generation);
+    let mut uids = conn
+        .connection()
+        .uid_search("ALL", account.command_timeout())
+        .await?
+        .ids;
+    uids.retain(|uid| *uid != 0);
+    uids.sort_unstable_by(|a, b| b.cmp(a));
+    uids.dedup();
+    let mut walked = HeldWalk {
+        known: Vec::with_capacity(uids.len()),
+        flags: std::collections::BTreeMap::new(),
+        undelivered: Vec::new(),
+        last_page: Vec::new(),
+    };
+    let groups: Vec<&[u32]> = uids.chunks(HELD_UIDS_PER_FETCH).collect();
+    for (index, group) in groups.iter().enumerate() {
+        let Some(operand) =
+            UidSetExpr::from_uids(group.iter().filter_map(|uid| crate::types::Uid::new(*uid)))
+        else {
+            continue;
+        };
+        let fetches = conn
+            .connection()
+            .uid_fetch(operand.as_sequence_set(), attrs, account.command_timeout())
+            .await?;
+        let mut rows =
+            super::get::merge_requested_fetches(fetches, group, |_, _| Ok::<(), crate::Error>(()))
+                .map_err(InventoryError::Imap)?;
+        let mut items = Vec::with_capacity(group.len());
+        for uid in *group {
+            walked.known.push(*uid);
+            // The search listed it, so its absence from the FETCH proves
+            // nothing gone (an unattributable row, or an expunge between the
+            // two commands): it is owed, like a row without FLAGS, and a
+            // later repair or poll settles which.
+            let represented = match rows.remove(uid) {
+                Some(fetch) => {
+                    let delivered = fetch.flags.as_deref().map(super::envelope::canonical_flags);
+                    fetch_to_inventory_in(folder, held, uidvalidity, fetch, shared_owner)
+                        .map(|entry| (entry, delivered))
+                }
+                None => Err(crate::Error::Provider(
+                    crate::error::ProviderFailure::Missing(format!(
+                        "FETCH returned no row for UID {uid}"
+                    )),
+                )),
+            };
+            match represented {
+                Ok((entry, delivered)) => {
+                    items.push(entry);
+                    if let Some(flags) = delivered {
+                        walked.flags.insert(*uid, flags);
+                    }
+                }
+                Err(error) => {
+                    walked.undelivered.push(*uid);
+                    obligations.record(unrepresented_object(
+                        folder,
+                        held,
+                        uidvalidity,
+                        *uid,
+                        error,
+                    ));
+                }
+            }
+        }
+        // Every page but the walk's last goes out at once, sparse or not;
+        // only the final page, with the checkpoint, can certify the baseline.
+        if index + 1 == groups.len() {
+            let tail = items.len().saturating_sub(1) / BATCH_ITEMS * BATCH_ITEMS;
+            walked.last_page = items.split_off(tail);
+        }
+        for page in items.chunks(BATCH_ITEMS) {
+            let bytes_in = super::measured_bytes_in(conn.connection(), previous_bytes_in);
+            tx.send(batch(page.to_vec(), PageBoundary::Page, None, bytes_in))
+                .await
+                .map_err(|_| ChannelDropped)?;
+        }
+    }
+    Ok(walked)
+}
+
 async fn finish_inventory(
     walk: &super::FolderWalk,
     cursor: super::FolderCursor,
@@ -604,6 +788,18 @@ pub(crate) fn fetch_to_inventory(
     fetch: FetchResponse,
     shared_owner: Option<&bifrost_types::PrincipalId>,
 ) -> Result<InventoryEntry, crate::Error> {
+    fetch_to_inventory_in(folder, None, uidvalidity, fetch, shared_owner)
+}
+
+/// `fetch_to_inventory` for a selection that may be retained: the entry's id
+/// names `held` when it does.
+pub(crate) fn fetch_to_inventory_in(
+    folder: &MailboxName,
+    held: Option<super::envelope::HeldGeneration>,
+    uidvalidity: crate::types::UidValidity,
+    fetch: FetchResponse,
+    shared_owner: Option<&bifrost_types::PrincipalId>,
+) -> Result<InventoryEntry, crate::Error> {
     // Missing observation is not an empty flag set: inventing it can make
     // an enterprise client's cached read/flagged state silently regress.
     let uid = fetch.uid.filter(|uid| *uid != 0).ok_or_else(|| {
@@ -626,8 +822,9 @@ pub(crate) fn fetch_to_inventory(
         memberships.push(bifrost_types::MembershipScope::Owner(owner.clone()));
     }
     Ok(InventoryEntry {
-        id: encode_object_id(
+        id: super::envelope::mint_object_id(
             folder,
+            held,
             uidvalidity,
             crate::types::Uid::new(uid).expect("wire UID is nonzero"),
         ),
@@ -1069,7 +1266,7 @@ mod tests {
         );
         assert_eq!(
             personal.id,
-            encode_object_id(
+            super::super::encode_object_id(
                 &folder(),
                 crate::types::UidValidity::new(9).expect("nonzero epoch"),
                 crate::types::Uid::new(42).expect("valid protocol test value")

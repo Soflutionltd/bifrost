@@ -17,7 +17,7 @@ use crate::types::{FetchResponse, MailboxName};
 #[cfg(test)]
 use super::hydration::PREVIEW_FETCH_BYTES;
 use super::hydration::{BodySelection, FetchSelection, decode_selected_body};
-use super::inventory::{fetch_to_inventory, flags_set};
+use super::inventory::flags_set;
 use super::targets::{TargetBatch, Verdict};
 use super::{
     BATCH_ITEMS, DecodedObjectId, ImapAccount, batch, decode_object_id, guarded_receiver_stream,
@@ -231,13 +231,33 @@ async fn run_folder_get(
     tx: &tokio::sync::mpsc::Sender<SyncEvent<ItemOutcome<HydratedObject>>>,
 ) -> Result<(), GetError> {
     let folder = &walk.name;
-    let mut conn = account.checkout_for_folder(folder).await?;
+    // Ids minted by a retained selection are redeemed there; one folder's
+    // window holds ids of one generation in the common case, and any other
+    // id in it fails as stale below rather than reaching the wire.
+    let wanted = account.redeeming_generation(walk, pending.iter().map(|id| id.held));
+    let checkout = account
+        .checkout_walk(walk, super::Intent::Redeem(wanted))
+        .await?;
+    let (mut conn, held, preselected) = match checkout {
+        super::WalkCheckout::Held {
+            conn,
+            selected,
+            generation,
+        } => (conn, Some(generation), Some(selected)),
+        super::WalkCheckout::Selected { conn, selected } => (conn, None, Some(selected)),
+        super::WalkCheckout::Plain(conn) => (conn, None, None),
+    };
     let mut previous_bytes_in = conn.connection().bytes_in();
     let shared_owner = walk.owner();
-    let selected = match account
-        .select_walk(&mut conn, walk, super::SelectPurpose::Read)
-        .await
-    {
+    let selection = match preselected {
+        Some(selected) => Ok(selected),
+        None => {
+            account
+                .select_walk(&mut conn, walk, super::SelectPurpose::Read)
+                .await
+        }
+    };
+    let selected = match selection {
         Ok(selected) => selected,
         // A permission denial on a shared folder quarantines just that
         // scope (`ScopeRevoked`) instead of surfacing as a generic
@@ -275,9 +295,9 @@ async fn run_folder_get(
     let selection = plan.0;
     // `pending` is drained only now: a checkout or SELECT failure above
     // must leave every id in the caller's unresolved set.
-    let (valid, stale): (Vec<_>, Vec<_>) = pending.drain(..).partition(|id| {
-        super::admits_earlier_handle(selected.mailbox.uid_not_sticky, uidvalidity, id.uidvalidity)
-    });
+    let (valid, stale): (Vec<_>, Vec<_>) = pending
+        .drain(..)
+        .partition(|id| super::admits(held, &selected.mailbox, uidvalidity, id));
     // One owner for "requested ids -> wire operand -> outcome attribution".
     // Typed identities all reach the operand; every target gets a permit.
     let target_batch = TargetBatch::new(valid);
@@ -331,8 +351,10 @@ async fn run_folder_get(
     let fetched_by_uid = merge_requested_fetches(fetches, &requested_uids, |uid, fetch| {
         // Observe each accepted fragment in wire order, before later mutable
         // fields replace it. In particular a later ignored MODSEQ 0 must not
-        // erase an earlier valid cache observation.
-        if let Some(modseq) = fetch.mod_seq {
+        // erase an earlier valid cache observation. A retained selection
+        // keeps out of the cache, which is keyed by a UIDVALIDITY its folder
+        // can repeat.
+        if let Some(modseq) = fetch.mod_seq.filter(|_| held.is_none()) {
             walk.record_modseq(uidvalidity, uid, modseq)?;
         }
         Ok::<(), crate::Error>(())
@@ -341,7 +363,14 @@ async fn run_folder_get(
     let hydrated_by_uid: HashMap<u32, Result<HydratedObject, AccountError>> = fetched_by_uid
         .into_iter()
         .map(|(uid, fetch)| {
-            let object = hydrate_planned(folder, uidvalidity, fetch, plan.1, shared_owner.as_ref());
+            let object = hydrate_planned(
+                folder,
+                held,
+                uidvalidity,
+                fetch,
+                plan.1,
+                shared_owner.as_ref(),
+            );
             (
                 uid,
                 object.map_err(|err| {
@@ -490,6 +519,7 @@ fn answer_as(mut object: HydratedObject, id: &bifrost_types::ObjectId) -> Hydrat
 
 fn hydrate_planned(
     folder: &MailboxName,
+    held: Option<super::envelope::HeldGeneration>,
     uidvalidity: crate::types::UidValidity,
     mut fetch: FetchResponse,
     kind: HydrationKind,
@@ -500,8 +530,9 @@ fn hydrate_planned(
             "FETCH response lacked a nonzero UID".into(),
         ))
     })?;
-    let id = super::encode_object_id(
+    let id = super::envelope::mint_object_id(
         folder,
+        held,
         uidvalidity,
         crate::types::Uid::new(uid).expect("wire UID is nonzero"),
     );
@@ -514,12 +545,15 @@ fn hydrate_planned(
             })?;
             HydratedObjectKind::FlagsOnly(flags_set(flags))
         }
-        HydrationKind::Metadata => HydratedObjectKind::Metadata(fetch_to_inventory(
-            folder,
-            uidvalidity,
-            fetch,
-            shared_owner,
-        )?),
+        HydrationKind::Metadata => {
+            HydratedObjectKind::Metadata(super::inventory::fetch_to_inventory_in(
+                folder,
+                held,
+                uidvalidity,
+                fetch,
+                shared_owner,
+            )?)
+        }
         HydrationKind::Mime(selection) => {
             let body = decode_selected_body(&mut fetch, selection).ok_or_else(|| {
                 crate::Error::Provider(crate::error::ProviderFailure::Missing(
@@ -545,7 +579,7 @@ fn fetch_to_hydrated(
     shared_owner: Option<&bifrost_types::PrincipalId>,
 ) -> Option<HydratedObject> {
     let (_, kind) = projection_plan(projection, false)?;
-    hydrate_planned(folder, uidvalidity, fetch, kind, shared_owner).ok()
+    hydrate_planned(folder, None, uidvalidity, fetch, kind, shared_owner).ok()
 }
 
 /// Fold a UID FETCH's collected responses into one response per REQUESTED
@@ -762,6 +796,7 @@ mod tests {
             assert!(matches!(
                 hydrate_planned(
                     &folder(),
+                    None,
                     crate::types::UidValidity::new(9).expect("valid protocol test value"),
                     missing,
                     kind,
@@ -779,6 +814,7 @@ mod tests {
             assert!(
                 hydrate_planned(
                     &folder(),
+                    None,
                     crate::types::UidValidity::new(9).expect("valid protocol test value"),
                     empty,
                     kind,
@@ -798,6 +834,7 @@ mod tests {
         assert!(matches!(
             hydrate_planned(
                 &folder(),
+                None,
                 crate::types::UidValidity::new(9).expect("valid protocol test value"),
                 fetch,
                 HydrationKind::Mime(BodySelection::Whole),

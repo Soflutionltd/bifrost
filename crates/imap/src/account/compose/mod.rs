@@ -429,6 +429,17 @@ pub(super) async fn append_to_sent_or_fallback(
         .append_message(&sent, message, account.command_timeout())
         .await
     {
+        // RFC 4315 forbids APPENDUID for a UIDNOTSTICKY mailbox, so one
+        // arriving while Sent was last selected not sticky cannot name the
+        // copy for any later selection: filed, without an id, as for a
+        // server that gave none.
+        Ok(Some(_))
+            if account.folders.get(&sent).is_some_and(|entry| {
+                entry.uid_stickiness() == super::folder_registry::UidStickiness::NotSticky
+            }) =>
+        {
+            SendReceipt::new(fallback(), SentCopy::Filed { id: None })
+        }
         Ok(Some(crate::types::AppendUid {
             validity: uidvalidity,
             uid,
@@ -483,19 +494,26 @@ async fn fetch_full_message(
 ) -> Result<bytes::Bytes, AccountError> {
     let walk = account.begin_walk(&decoded.folder);
     let err = folder_err(&walk, AccountOperation::DraftSend);
-    let mut conn = account
-        .checkout_for_folder(&decoded.folder)
-        .await
-        .map_err(err)?;
-    let selected = account
-        .select_walk(&mut conn, &walk, super::SelectPurpose::Read)
+    // A draft id minted by a retained selection is read there. The lease ends
+    // with this function, before SMTP: submission never holds the selection.
+    let super::Opened {
+        conn,
+        selected,
+        held,
+        ..
+    } = account
+        .open_walk(
+            &walk,
+            super::SelectPurpose::Read,
+            super::Intent::Redeem(decoded.held),
+        )
         .await
         .map_err(err)?;
     // The draft id was minted by an earlier selection. Without this check a
     // renumbered Drafts folder (UIDVALIDITY changed, or a UIDNOTSTICKY
     // reselection) would submit whatever message now holds the UID.
     let live = super::selected_uidvalidity(&selected.mailbox).map_err(err)?;
-    if !super::admits_earlier_handle(selected.mailbox.uid_not_sticky, live, decoded.uidvalidity) {
+    if !super::admits(held, &selected.mailbox, live, decoded) {
         return Err(super::error::uidvalidity_changed_error(
             AccountOperation::DraftSend,
             &decoded.folder,

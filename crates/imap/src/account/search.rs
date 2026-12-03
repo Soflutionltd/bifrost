@@ -1,10 +1,9 @@
 //! Account search compilation and position-based paging.
 
 use super::containers::folder_from_container;
+use super::envelope::encode_thread_id_in;
 use super::error::{folder_err, or_folder_restriction_error, pim_malformed, search_cursor_voided};
-use super::{
-    ImapAccount, decode_object_id, encode_object_id, encode_thread_id, selected_uidvalidity,
-};
+use super::{ImapAccount, decode_object_id, selected_uidvalidity};
 use crate::types::{MailboxName, SearchCriteria, ThreadNode};
 use bifrost_types::ids::{ObjectId, ThreadId};
 use bifrost_types::page::{Page, SkippedScope};
@@ -36,14 +35,13 @@ pub(crate) fn search(
             let err = folder_err(&walk, AccountOperation::Search);
             // Checkout can authenticate a fresh session: its failures are
             // account-level even when a provider reports permission denial.
-            let mut conn = account.checkout_for_folder(&folder).await.map_err(err)?;
+            let checkout = checkout_for_search(&account, &walk).await.map_err(err)?;
             let outcome = async {
-                let selected = account
-                    .select_walk(&mut conn, &walk, super::SelectPurpose::Read)
+                let (conn, epoch) = open_for_search(&account, &walk, checkout)
                     .await
                     .map_err(err)?;
-                let uidvalidity = selected_uidvalidity(&selected.mailbox).map_err(err)?;
-                pager.check_epoch(&folder, uidvalidity)?;
+                pager.check_epoch(&folder, epoch)?;
+                let uidvalidity = epoch.uidvalidity;
                 let timeout = account.command_timeout();
                 let (roots, matching) = match &plan.query {
                     SearchQuery::Server(criteria) => (
@@ -106,8 +104,13 @@ pub(crate) fn search(
                         threads.push((key, uids));
                     }
                 }
-                pager.accept(&folder, uidvalidity, threads, |uids| {
-                    encode_thread_id(&folder, uidvalidity, &super::UidSet::from_numbers(uids))
+                pager.accept(&folder, epoch, threads, |uids| {
+                    encode_thread_id_in(
+                        &folder,
+                        epoch.held,
+                        uidvalidity,
+                        &super::UidSet::from_numbers(uids),
+                    )
                 })?;
                 Ok(())
             }
@@ -154,14 +157,12 @@ pub(crate) fn search_messages(
             let err = folder_err(&walk, AccountOperation::SearchMessages);
             // Checkout can authenticate a fresh session: its failures are
             // account-level even when a provider reports permission denial.
-            let mut conn = account.checkout_for_folder(&folder).await.map_err(err)?;
+            let checkout = checkout_for_search(&account, &walk).await.map_err(err)?;
             let outcome = async {
-                let selected = account
-                    .select_walk(&mut conn, &walk, super::SelectPurpose::Read)
+                let (conn, epoch) = open_for_search(&account, &walk, checkout)
                     .await
                     .map_err(err)?;
-                let uidvalidity = selected_uidvalidity(&selected.mailbox).map_err(err)?;
-                pager.check_epoch(&folder, uidvalidity)?;
+                pager.check_epoch(&folder, epoch)?;
                 let ids: Vec<u32> = match &plan.query {
                     SearchQuery::Server(criteria) => {
                         conn.connection()
@@ -183,10 +184,11 @@ pub(crate) fn search_messages(
                     .collect(),
                 };
                 let uids = ids.into_iter().map(|uid| (uid, uid)).collect();
-                pager.accept(&folder, uidvalidity, uids, |uid| {
-                    encode_object_id(
+                pager.accept(&folder, epoch, uids, |uid| {
+                    super::envelope::mint_object_id(
                         &folder,
-                        uidvalidity,
+                        epoch.held,
+                        epoch.uidvalidity,
                         crate::types::Uid::new(uid).expect("wire UID is nonzero"),
                     )
                 })?;
@@ -199,6 +201,78 @@ pub(crate) fn search_messages(
         }
         Ok(pager.finish())
     })
+}
+
+/// The selection one folder's results were minted in: a retained selection
+/// (`held`) for a folder whose UIDs are not sticky, else an ordinary one,
+/// which may itself report UIDNOTSTICKY when no retained selection could be
+/// had.
+#[derive(Debug, Clone, Copy)]
+struct FolderEpoch {
+    held: Option<super::envelope::HeldGeneration>,
+    uidvalidity: crate::types::UidValidity,
+    not_sticky: bool,
+}
+
+/// An ordinary, sticky selection at `uidvalidity`.
+impl From<crate::types::UidValidity> for FolderEpoch {
+    fn from(uidvalidity: crate::types::UidValidity) -> Self {
+        Self {
+            held: None,
+            uidvalidity,
+            not_sticky: false,
+        }
+    }
+}
+
+/// The checkout a search runs one folder on: the folder's retained selection
+/// when it has one, else an ordinary pool checkout.
+async fn checkout_for_search(
+    account: &ImapAccount,
+    walk: &super::FolderWalk,
+) -> Result<super::WalkCheckout, crate::Error> {
+    if let Some(held) = account.lease_walk(walk).await {
+        return Ok(held);
+    }
+    Ok(super::WalkCheckout::Plain(
+        account.checkout_for_folder(&walk.name).await?,
+    ))
+}
+
+/// Select for a search. Results are ids and thread handles the caller will
+/// redeem, so a folder found not sticky is retained before anything is
+/// minted, when a slot is free, and its results name that selection.
+async fn open_for_search(
+    account: &ImapAccount,
+    walk: &super::FolderWalk,
+    checkout: super::WalkCheckout,
+) -> Result<(super::PooledConn, FolderEpoch), crate::Error> {
+    // The ordinary checkout may have waited while another lane retained the
+    // folder; use that selection rather than open a competing one. Without
+    // waiting for an establishment still under way: this lane holds a
+    // session that establishment may itself be waiting for.
+    let checkout = match checkout {
+        super::WalkCheckout::Plain(conn) => match account.lease_published(walk).await {
+            Some(held) => {
+                drop(conn);
+                held
+            }
+            None => super::WalkCheckout::Plain(conn),
+        },
+        other => other,
+    };
+    let opened = account
+        .open_checkout(walk, super::SelectPurpose::Read, checkout)
+        .await?;
+    let opened =
+        super::retain_discovered(account, walk, super::SelectPurpose::Read, opened).await?;
+    let uidvalidity = selected_uidvalidity(&opened.selected.mailbox)?;
+    let epoch = FolderEpoch {
+        held: opened.minting_generation(),
+        uidvalidity,
+        not_sticky: opened.selected.mailbox.uid_not_sticky,
+    };
+    Ok((opened.conn, epoch))
 }
 
 /// A compiled filter. Every maximal attachment-free subtree collapses into
@@ -690,23 +764,26 @@ fn sorted_search_folders(registry: &super::folder_registry::FolderRegistry) -> V
 }
 
 /// Prefix of the search page cursor. The payload after it is the canonical
-/// `imap2` object id of the walk position, so the folder rides in the same
-/// length-prefixed wire-identity encoding object ids use.
+/// object id of the walk position (`imap2`, or `imap3` in a retained
+/// selection), so the folder rides in the same length-prefixed wire-identity
+/// encoding object ids use.
 const SEARCH_CURSOR_PREFIX: &str = "imapsearch1:";
 
-/// Where a search walk stands: the folder, its UIDVALIDITY, and the key UID
-/// of the last item handed back (the message UID, or a thread's lowest
-/// member UID).
+/// Where a search walk stands: the folder, the selection its UIDs belong to,
+/// and the key UID of the last item handed back (the message UID, or a
+/// thread's lowest member UID).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SearchPosition {
     folder: MailboxName,
     uidvalidity: crate::types::UidValidity,
+    held: Option<super::envelope::HeldGeneration>,
     key: crate::types::Uid,
 }
 
 impl SearchPosition {
     fn encode(&self) -> Vec<u8> {
-        let id = encode_object_id(&self.folder, self.uidvalidity, self.key);
+        let id =
+            super::envelope::mint_object_id(&self.folder, self.held, self.uidvalidity, self.key);
         format!("{SEARCH_CURSOR_PREFIX}{}", id.0).into_bytes()
     }
 
@@ -715,12 +792,13 @@ impl SearchPosition {
         let payload = std::str::from_utf8(bytes)
             .ok()
             .and_then(|text| text.strip_prefix(SEARCH_CURSOR_PREFIX))
-            .filter(|payload| payload.starts_with("imap2:"))
+            .filter(|payload| payload.starts_with("imap2:") || payload.starts_with("imap3:"))
             .ok_or_else(invalid)?;
         let decoded = decode_object_id(&ObjectId(payload.to_owned()), op).map_err(|_| invalid())?;
         Ok(Self {
             folder: decoded.folder.clone(),
             uidvalidity: decoded.uidvalidity,
+            held: decoded.held,
             key: decoded.uid,
         })
     }
@@ -952,14 +1030,33 @@ impl<T> SearchPager<T> {
     /// when it is the cursor's folder under a different UIDVALIDITY. Call it
     /// straight after SELECT, so a changed epoch is reported as itself rather
     /// than as whatever the following search command did.
+    ///
+    /// The floor is honoured only on the selection that minted it: the same
+    /// retained selection, or an ordinary selection with the same
+    /// UIDVALIDITY that does not report UIDNOTSTICKY (a not-sticky folder
+    /// may have renumbered under an equal value, so its floor names nothing).
     fn check_epoch(
         &self,
         folder: &MailboxName,
-        uidvalidity: crate::types::UidValidity,
+        epoch: impl Into<FolderEpoch>,
     ) -> Result<Option<crate::types::Uid>, AccountError> {
+        let epoch = epoch.into();
         match &self.resume {
             Some(resume) if folder.cmp_account_order(&resume.folder).is_eq() => {
-                if resume.uidvalidity != uidvalidity {
+                let admitted = match epoch.held {
+                    Some(generation) => {
+                        resume.held == Some(generation) && resume.uidvalidity == epoch.uidvalidity
+                    }
+                    None => {
+                        resume.held.is_none()
+                            && super::admits_earlier_handle(
+                                epoch.not_sticky,
+                                epoch.uidvalidity,
+                                resume.uidvalidity,
+                            )
+                    }
+                };
+                if !admitted {
                     return Err(search_cursor_voided(self.op, folder));
                 }
                 Ok(Some(resume.key))
@@ -972,11 +1069,12 @@ impl<T> SearchPager<T> {
     fn accept<K>(
         &mut self,
         folder: &MailboxName,
-        uidvalidity: crate::types::UidValidity,
+        epoch: impl Into<FolderEpoch>,
         mut entries: Vec<(u32, K)>,
         mint: impl Fn(K) -> T,
     ) -> Result<(), AccountError> {
-        let floor = self.check_epoch(folder, uidvalidity)?;
+        let epoch = epoch.into();
+        let floor = self.check_epoch(folder, epoch)?;
         entries.sort_by_key(|(key, _)| *key);
         entries.dedup_by_key(|(key, _)| *key);
         for (key, entry) in entries {
@@ -988,7 +1086,8 @@ impl<T> SearchPager<T> {
             }
             let position = SearchPosition {
                 folder: folder.clone(),
-                uidvalidity,
+                uidvalidity: epoch.uidvalidity,
+                held: epoch.held,
                 key: crate::types::Uid::new(key)
                     .ok_or_else(|| pim_malformed(self.op, "zero search position"))?,
             };

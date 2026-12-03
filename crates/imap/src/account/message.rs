@@ -3,9 +3,7 @@
 use super::error::{expunged_message, folder_err, folder_preflight_err};
 use super::mail_actions::IMPORTANCE_KEYWORD;
 use super::message_targets::{ThreadScope, group_by_folder, pim_operand, resolve_thread_members};
-use super::{
-    DecodedObjectId, ImapAccount, decode_object_id, encode_object_id, selected_uidvalidity,
-};
+use super::{DecodedObjectId, ImapAccount, decode_object_id, selected_uidvalidity};
 use crate::types::{FetchAttr, MailboxName};
 use bifrost_mime::{Defect, MimeLimits, SelectOptions, parse_message, select_body_with};
 use bifrost_types::compose::Address;
@@ -63,11 +61,7 @@ pub(crate) fn message_hydrate(
         // The answer then carries the id as submitted (a legacy `imap1` or
         // non-canonical spelling included), so the caller gets back the key
         // it asked under, matching the batch hydration lane.
-        let wanted = encode_object_id(
-            &decoded.folder,
-            decoded.uidvalidity,
-            crate::types::Uid::new(decoded.uid.get()).expect("wire UID is nonzero"),
-        );
+        let wanted = decoded.message.object_id();
         let messages = hydrate_decoded(
             &account,
             vec![decoded],
@@ -95,17 +89,26 @@ async fn hydrate_decoded(
         let walk = account.begin_walk(&folder);
         let err = folder_err(&walk, op);
         let preflight = folder_preflight_err(&walk, op);
-        let mut conn = account
-            .checkout_for_folder(&folder)
-            .await
-            .map_err(preflight)?;
-        let selected = account
-            .select_walk(&mut conn, &walk, super::SelectPurpose::Read)
+        // Ids a retained selection minted are redeemed there, without a
+        // SELECT; an expired one falls back to a fresh selection that admits
+        // none of them.
+        let wanted = account.redeeming_generation(&walk, ids.iter().map(|id| id.held));
+        let super::Opened {
+            conn,
+            selected,
+            held,
+            ..
+        } = account
+            .open_walk(
+                &walk,
+                super::SelectPurpose::Read,
+                super::Intent::Redeem(wanted),
+            )
             .await
             .map_err(preflight)?;
         let uidvalidity = selected_uidvalidity(&selected.mailbox).map_err(preflight)?;
         let operand = pim_operand(
-            valid_uids(ids, selected.mailbox.uid_not_sticky, uidvalidity, op)?,
+            valid_uids(ids, held, &selected.mailbox, uidvalidity, op)?,
             op,
         )?;
         let Some(uid_set) = operand.uid_set() else {
@@ -129,7 +132,7 @@ async fn hydrate_decoded(
         // Opening shared mail must preserve the mailbox view inventory
         // assigned it, including its discovered owner annotation.
         messages.extend(merged.into_values().filter_map(|fetch| {
-            let mut message = fetch_to_message(&folder, uidvalidity, fetch, projection)?;
+            let mut message = fetch_to_message_in(&folder, held, uidvalidity, fetch, projection)?;
             if let Some(owner) = &shared_owner {
                 message
                     .memberships
@@ -144,13 +147,14 @@ async fn hydrate_decoded(
 
 fn valid_uids(
     ids: Vec<DecodedObjectId>,
-    uid_not_sticky: bool,
+    held: Option<super::envelope::HeldGeneration>,
+    selected: &crate::types::SelectedMailbox,
     uidvalidity: crate::types::UidValidity,
     op: AccountOperation,
 ) -> Result<Vec<u32>, AccountError> {
     let mut uids = Vec::new();
     for id in ids {
-        if !super::admits_earlier_handle(uid_not_sticky, uidvalidity, id.uidvalidity) {
+        if !super::admits(held, selected, uidvalidity, &id) {
             // This is the hydration read guard. Writes use the shared
             // mutation engine's per-target stale-epoch classification.
             return Err(super::error::uidvalidity_changed_error(op, &id.folder));
@@ -185,8 +189,19 @@ fn attrs_for_hydration(projection: HydrationProjection) -> Vec<FetchAttr> {
     .attributes()
 }
 
+#[cfg(test)]
 fn fetch_to_message(
     folder: &MailboxName,
+    uidvalidity: crate::types::UidValidity,
+    fetch: crate::types::FetchResponse,
+    projection: HydrationProjection,
+) -> Option<Message> {
+    fetch_to_message_in(folder, None, uidvalidity, fetch, projection)
+}
+
+fn fetch_to_message_in(
+    folder: &MailboxName,
+    held: Option<super::envelope::HeldGeneration>,
     uidvalidity: crate::types::UidValidity,
     mut fetch: crate::types::FetchResponse,
     projection: HydrationProjection,
@@ -227,7 +242,12 @@ fn fetch_to_message(
         Importance::Normal
     };
     Some(Message {
-        id: encode_object_id(folder, uidvalidity, crate::types::Uid::new(uid)?),
+        id: super::envelope::mint_object_id(
+            folder,
+            held,
+            uidvalidity,
+            crate::types::Uid::new(uid)?,
+        ),
         thread_id: super::envelope::encode_server_thread_id(
             fetch.thread_id.as_deref(),
             fetch.gmail_thread_id,

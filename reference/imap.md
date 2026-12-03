@@ -817,7 +817,7 @@ caller-supplied object id remains strict. Writable custom flag observations
 retain a validated `ImapAtom`; malformed observations remain lossless and are
 refused before output. ENVELOPE projection uses the shared address conversion.
 
-The account layer's string-typed object/thread ids (`imap2:` / `imapthread2:`, with literal-folder v1 decoding)
+The account layer's string-typed object/thread ids (`imap2:` / `imapthread2:`, with literal-folder v1 decoding, and the retained-selection `imap3:` / `imapthread3:` spellings, which additionally require a canonical 32-digit lowercase hex generation)
 enforce the same `nz-number` rule at the decode boundary:
 `decode_object_id` / `decode_thread_id` reject a 0 uid or uidvalidity as
 `Request(Malformed)`. The crate never mints a 0, and accepting one used to
@@ -990,51 +990,163 @@ recovery open is a fresh connection, which is safe whatever this one reached.
 
 `select_for_sync()` takes the same `SelectOptions` (`types/request.rs`) as direct SELECT/EXAMINE, with `SelectAccess` choosing EXAMINE, and returns a `SyncSelectResult` carrying the QRESYNC outcome and the VANISHED ranges parsed off the SELECT response.
 
-Inventory and the three change strategies deliberately do NOT refuse a
-UIDNOTSTICKY folder (only the poller does). Refusing would hide that folder's
-mail from the user entirely, which removes a capability and needs an owner
-ruling. Its UIDs do not persist across selections (RFC 4315 Section 3 says
-its UIDVALIDITY differs on each selection), so a changes poll that re-SELECTs
-reports `CursorInvalid` and the engine's `RestartScope` re-runs inventory. That
-cycle is not a working recurring sync. The restart's walk does retire the old
-generation's object ids, as for a sticky folder whose UIDVALIDITY changed: its
-stamped pages announce the new generation (`Change::MembershipGeneration`,
-`reference/sync.md` "Identity generations") and the engine begins a new scope
-lineage, purging the folder's cursor and backfill rows. On a folder that
-renumbers per selection that happens on every poll, so the consumer's copy is
-swept and re-delivered each poll interval, and since every operation issues a
-fresh SELECT/EXAMINE, hydration and mutation of an id minted under one
-selection fail against the next. Cursor-free recurring
-inventory alone would not fix that: `CursorEstablishment` only has `Ready` and
-`EstablishViaInventory`, `FusionOutcome::NoCursor` schedules no further poll,
-and simply emitting `Done(None)` would stop ongoing synchronization. The
-load-bearing missing piece is an access model for handles that do not survive
-a selection; resolving a stale id by Message-ID is not sound (a different
-message can carry the same Message-ID, or none), and pinning a folder's work
-to one session is not enough either, because RFC 4315 binds the UIDVALIDITY
-change to each selection, not each session. The settled model is a retained
-selection that owns a client-minted generation for the ids it publishes. This
-requires changes outside the IMAP account layer.
+### Retained selections for folders whose UIDs are not sticky (`retained.rs`)
 
-Until then, one admission rule guards every lane that redeems a caller-held
-id as a wire UID - batch and single-message hydration, the raw read, mutation
-preflight and `draft_send`'s fetch of the draft: `admits_earlier_handle`
-admits an id only when its UIDVALIDITY equals the live selection's AND that
-selection did not report UIDNOTSTICKY. Equality alone is not identity on such
-a folder: a store whose UIDVALIDITY is a timestamp can reselect within one
-second under the same value after renumbering, and the id would then read,
-send or change a different message. On a conforming server the value always
-differs, so for the lanes that already compared UIDVALIDITY the rule refuses
-nothing they admitted. A refused id gets the same stale-generation error as a
-mismatch (`CursorInvalid`, `RestartScope`), and no UID command is sent for
-it; on a UIDNOTSTICKY selection that is every id in the batch. Work that
-mints and uses UIDs inside one selection (inventory's walk, a mutation's own
-follow-up commands) does not pass through the rule. `draft_send` had no
-generation check at all before it, so it could submit whatever message held
-the UID; it now refuses a renumbered Drafts folder. The rule depends on the
-new selection reporting UIDNOTSTICKY: a server that drops the marker and
-reuses the value is still admitted by equality. Changes and search resume
-still compare a persisted epoch by equality alone.
+A UIDNOTSTICKY folder (RFC 4315 Section 3) may renumber at every selection,
+even under an equal UIDVALIDITY (a timestamp-epoch store reselected within one
+clock second), so an id minted by one selection names nothing in the next.
+Refusing such a folder would hide its mail, which removes a capability; only
+the poller's UID-watermark calls refuse it. UIDs are stable within one
+selection of one session, so the account keeps the folder selected on a
+session of its own and serves every lane of that folder from it.
+
+- Ownership. `RetainedSelections` (on the account) holds at most one entry per
+  folder: a pool session detached from the parked list (`PooledConn::detach`;
+  its permit stays with its driver, so the physical cap counts it), selected
+  read-write (a `READ-ONLY` answer stays read-only; a folder that refuses
+  SELECT but allows EXAMINE is retained on the EXAMINE, so its mail stays
+  readable; every write on it is refused before its first command, so a move
+  never lands its COPY when the source STORE cannot follow), and a client-minted
+  `HeldGeneration` of 128 random bits that is never reused. Only the owner
+  changes the session's selection, by UNSELECT at expiry. Lanes borrow it with
+  a `HeldLease`, a read guard on the entry's gate checked against the expected
+  generation, the registry incarnation, and the session being reusable and
+  still Selected on the folder. The driver runs commands in submission order,
+  so a command submitted under a lease runs before the owner's UNSELECT even if
+  its caller is cancelled after submitting. Expiry removes the entry, then
+  takes the write guard (waiting out every lease), then UNSELECTs and parks the
+  session, or retires it when UNSELECT is unavailable or fails. A lane holds
+  one lease at a time: asking for a second on the same entry can wait behind a
+  queued expiry forever.
+- Identity. Every id, snapshot thread handle and cursor the selection
+  publishes carries the generation: `imap3:<len>:<folder>:<generation>:<uidvalidity>:<uid>`,
+  `imapthread3:...`, and `FolderCursor::Held`. Their identity generation
+  (`Account::identity_generation` / `cursor_identity`) is a `0xFF` marker byte
+  plus the 128-bit generation, so it never equals the four-byte UIDVALIDITY
+  form, and across polls of one retained selection it does not change: the
+  engine's scope lineage begins once per establishment, not once per poll.
+- Admission. `admits(held, selection, live, id)` replaces the bare rule: a
+  retained selection admits exactly the ids it minted with the UIDVALIDITY it
+  reported; an ordinary selection admits wire-epoch ids under
+  `admits_earlier_handle` (equal UIDVALIDITY and no UIDNOTSTICKY) and never a
+  retained selection's. Batch and single-message hydration, the raw read and
+  the poller's `fetch_raw`, mutation preflight (dispatch and every follow-up
+  command), `draft_send`'s fetch of the draft, thread expansion and search
+  resume all check out through `ImapAccount::checkout_walk`: ids of a live
+  generation run on its selection with no SELECT; ids of an expired one fall
+  back to a fresh selection that admits none of them, so they fail with the
+  stale-generation error (`CursorInvalid`, `RestartScope`) and no UID command
+  is sent for them. An enterprise Outlook user who opens a message whose
+  folder was renumbered sees it as no longer available while the folder
+  refreshes, never a different message, and a queued change to it fails
+  rather than being rebound by guess. Neither a cached-body fallback nor a
+  guaranteed refresh exists: the refresh is the engine supervisor's
+  best-effort reaction to `RestartScope` on direct calls.
+- Minting lanes. Inventory (a full walk), search and native thread expansion
+  mint ids the caller will hold, so they run on the folder's retained
+  selection (`open_minting`). A folder first found not sticky by an ordinary
+  selection gives that selection up before minting anything and is retained
+  in its place. A retained walk enumerates the selection's UIDs once (UID
+  SEARCH ALL; the establishing UIDNEXT has aged) and fetches them in groups of
+  1,024, highest first, so a sparse UID space costs no empty commands. Each
+  FETCH completes before its pages are sent, so the walk never holds a FETCH
+  open on the shared session while it waits on the consumer. Only rows for
+  the UIDs asked for are taken, merged per UID, since the shared session also
+  carries unsolicited FETCH data. A listed UID whose row lacks FLAGS or never
+  comes (an unattributable row, or an expunge between the two commands) is
+  owed: it gets the inventory obligation and stays in the baseline as
+  undelivered, never certified absent. Its cursor records the
+  canonical flag set (sorted, without `\Recent`) of every UID it delivered.
+- Changes. A `Held` cursor is polled inside its selection only: UID SEARCH ALL,
+  then UID FETCH of FLAGS for the live UIDs in groups of 1,024 (one operand
+  for a sparse folder could outgrow a server's line limit), diffed against
+  the cursor's case-folded flag sets. A UID gone is `Removed`. Membership is
+  delivered once: a new UID is `Added`, and so is an undelivered one (the walk
+  could not represent it) when its FLAGS first arrive; after that a UID whose
+  flags differ from the last observed, or are observed for the first time, is
+  `Updated`. The search is the membership authority: a live UID the FETCH
+  answers without FLAGS, or does not attribute at all, keeps its last state
+  and is never read as removed. A failed command emits and installs nothing.
+  An expired generation (or a selection reporting
+  another UIDVALIDITY) is the stale-generation error, and the folder
+  re-establishes. A wire-epoch cursor on a folder that now has a live retained
+  selection, and every wire-epoch strategy whose fresh selection reports
+  UIDNOTSTICKY (even at an equal UIDVALIDITY), restart the folder the same way
+  instead of computing a delta that could name the wrong messages.
+- Expiry causes. Disconnect or an abandoned command, the session leaving the
+  selection, the folder's registry entry being replaced (LIST or NOTIFY
+  reconciliation, deletion and recreation), account close, idle release, and
+  a hierarchy barrier. Generations die with the process, so a persisted Held
+  cursor restarts its folder once per account open. A lease dropped on a
+  session left with an abandoned command ends its generation at once, so a
+  stalled session does not keep its slot and permit.
+- Hierarchy barriers. Container rename, move and delete install one over the
+  source and destination names and their subtrees (matched on wire identity,
+  so names that only display alike stay distinct) before they check out a
+  session, and it is carried into the detached commit task until the write
+  and its refresh end. (A delete refused as non-empty therefore still ends the
+  folder's retained selection.) While it lives no covered folder is retained.
+  An establishment under way below it is waited for; its SELECT straddled the
+  barrier, so it publishes nothing and closes its session rather than parking
+  it selected (the pool's deselection before a rename looks only at the
+  edited name, not a selected descendant). The barrier is taken before the
+  edit's own checkout because that establishment may be waiting for the same
+  session. A covered entry nobody is using is UNSELECTed before the write goes
+  out; one a lane is still using is released when that lane lets go, the rule
+  the pool applies to checked-out members, since waiting for it could wait on
+  a walk that is itself waiting for the edit's caller to drain its stream.
+- Establishment is single-flight per folder: a minting lane, a search, or a
+  barrier that finds one under way waits for it, and a lane then leases what it
+  published. A walk begun on a registry incarnation since replaced never
+  replaces a live entry, and the incarnation is checked under the lock that
+  publishes. A read-write SELECT that fails during establishment hands the
+  lane back to its ordinary path.
+- Mixed batches and mutation. A batch mixing generations is redeemed in the
+  folder's live one, so one expired id never costs a live id beside it. A
+  destroy's deferred partial-commit record names the generation with the
+  UIDVALIDITY, so an expired and a live id that share both are never both
+  reported as marked deleted. Mutations on one retained selection take turns
+  (a per-selection lock held across every command of one mutation): the
+  session is shared, and a destroy's `UID SEARCH DELETED` and plain EXPUNGE
+  must not let another lane's `\Deleted` in between. Ordinary pooled sessions
+  keep that window against each other and against other clients. A mutation
+  whose turn comes after another lane left a command abandoned on the shared
+  session sends nothing and fails its targets unsent.
+- Capacity. Slots are `pool_cap` minus the push carve-out minus one, so
+  ordinary work keeps a session; zero slots disables retention. Each retained
+  folder is one session fewer for ordinary work: at the smallest cap that
+  retains anything, a consumer that awaits a hydration before draining a walk
+  of another folder waits on the walk's own session, as it does at
+  `pool_cap = 1` without retention. A selection is
+  also published only while another session (a free permit or a parked
+  member) would still serve ordinary work, since instances of one account can
+  share a session budget while each counts its own slots; otherwise the lane
+  runs on its ordinary selection. Slots are granted first come and never taken
+  from a live entry for another folder: evicting would let two folders
+  invalidate each other's handles on every poll. An entry stays counted
+  against the slots until its session is back, so a release still waiting on
+  a lease never lets a new establishment take the session ordinary work needs.
+  Every lookup sweeps, and a background sweeper (running while anything is
+  retained) does the same every 15 minutes: an entry with no lease for 30
+  minutes (longer than any poll interval), an unusable one, and one whose
+  folder incarnation the registry no longer lists are released. A not-sticky
+  folder that finds no free slot is served as before retention: a fresh
+  selection per operation and a re-walk with a new lineage each poll. Its
+  minting lanes (inventory, search, thread expansion) mint under a one-shot
+  generation (`Opened::minting_generation`) that no selection ever owns, so
+  their ids and cursors are refused everywhere as stale: wire ids would be
+  admitted by a later selection of the folder that turned sticky under an
+  equal UIDVALIDITY and name whatever then holds the UID. Fair rotation of
+  more not-sticky folders than slots needs an engine park-and-requeue outcome
+  and is not built.
+- Caches. A retained selection never reads or writes the MODSEQ cache
+  (`FolderWalk::without_modseq_cache`): it is keyed by wire UIDVALIDITY, which
+  such a folder can repeat over renumbered mail. Push keeps its own session
+  and SELECT as a wake-up source and never mints identity.
+- Destinations. APPENDUID or COPYUID naming a folder last selected not sticky
+  mints no id (RFC 4315 has the server omit them there): draft create returns
+  `Created` without an id, Sent filing reports `Filed { id: None }`, and a move
+  fallback's partial-commit record names the destination folder only.
 
 `SelectedMailbox` carries `uid_validity`, `uid_next`, `modseq_support` (a `ModSeqSupport` of `Unknown`, `NoModSeq` or `Highest`, read through `modseq()`; `NOMODSEQ` or `HIGHESTMODSEQ 0` anywhere in the SELECT wins over any nonzero `HIGHESTMODSEQ`), and the SELECT-side VANISHED list. A zero `UIDVALIDITY` or `UIDNEXT` is recorded as absent. A missing or zero `UIDVALIDITY` is a protocol error rather than a silent 0: the account layer judges it through one helper, `selected_uidvalidity`, at every site (sync lanes, PIM primitives, search, raw-body read), as `ProviderFailure::Missing` (`Protocol(MissingField)`, `ProviderContractViolation`) - the server's omission, never a caller-blaming `Request(Malformed)`. A tolerated `MODSEQ 0` in a FETCH response is ignored by the opportunistic STORE-guard cache; it does not fail the sync walk.
 
@@ -1048,11 +1160,11 @@ The public account module re-exports the factory and config types (`ImapAccountF
 
 The one published surface beside the factory, added at the owner's request for consumers that track arrivals per folder by UID instead of running change streams (a message moved in with an old INTERNALDATE has a fresh UID, so a UID watermark sees what a date search misses). It is IMAP-specific on purpose: UIDVALIDITY and UID have no meaning on the other providers, so it is not on the `Account` trait.
 
-- `ImapMessageRef::parse(&ObjectId)` is the fallible typed view of a message id: container (the canonical `containers_list` spelling, wire identity preserved), `UidValidity`, `Uid`. It normalises every spelling the decoder accepts (`imap1`, leading zeros); `object_id()` mints the canonical `imap2` id. Equality and hashing use mailbox identity plus UIDVALIDITY and UID, ignoring the cached container spelling, including exact INBOX case. INBOX children remain case-sensitive and distinct noncanonical wire identities remain distinct. The `Account` methods still answer under the exact submitted string; the ref is the place that canonicalises.
+- `ImapMessageRef::parse(&ObjectId)` is the fallible typed view of a message id: container (the canonical `containers_list` spelling, wire identity preserved), `UidValidity`, `Uid`. It normalises every spelling the decoder accepts (`imap1`, leading zeros); `object_id()` mints the canonical id, `imap2`, or `imap3` for a ref parsed from a retained selection's id, which keeps that selection's generation. Equality and hashing use mailbox identity plus UIDVALIDITY, UID and that generation, ignoring the cached container spelling, including exact INBOX case. INBOX children remain case-sensitive and distinct noncanonical wire identities remain distinct. The `Account` methods still answer under the exact submitted string; the ref is the place that canonicalises.
 - `ImapAccountFactory::open_with_poller(account_id)` opens through the same construction path as `open` and returns the `OpenedAccount` plus an `ImapPoller` over the same instance (shared pool and registry). Closing the account closes the poller (each call checks `closed` before checkout); a later open is a new instance an old poller never follows.
-- `ImapPoller::observe` reports UIDVALIDITY, UIDNEXT and EXISTS from one EXAMINE. A missing or zero UIDVALIDITY or UIDNEXT is `ProviderFailure::Missing`, never a guessed 0 (unlike `cursor_from_select`, whose Basic cursor retains absent UIDNEXT and encodes its existing zero sentinel). A `UIDNOTSTICKY` folder (RFC 4315) is `Unsupported(op)` scoped to `Cursor(Folder)`, since UID tracking would see a generation change on every selection.
+- `ImapPoller::observe` reports UIDVALIDITY, UIDNEXT and EXISTS from one EXAMINE. A missing or zero UIDVALIDITY or UIDNEXT is `ProviderFailure::Missing`, never a guessed 0 (unlike `cursor_from_select`, whose Basic cursor retains absent UIDNEXT and encodes its existing zero sentinel). A `UIDNOTSTICKY` folder (RFC 4315) is `Unsupported(op)` scoped to `Cursor(Folder)`, since UID tracking would see a generation change on every selection; a folder the account holds in a retained selection gets that answer without a fresh EXAMINE.
 - `ImapPoller::list_uids(container, UidScan)` enumerates one generation. A UIDVALIDITY other than the scan's answers `UidListing::GenerationChanged` and lists nothing. The bound is `through` clamped to UIDNEXT - 1, and `from` above it returns an empty page with `completed_through: None` without sending a SEARCH, so `*` is never sent and the `n:*` rule (a range past the highest UID still matches it) cannot surface a UID below `from`. Otherwise it searches `UID lo:hi` windows of 65,536 UIDs (so no SEARCH nears the 1,000,000-UID ESEARCH expansion cap), at most 16 per call, filtering each to its window, sorting and deduplicating. The invariant: `refs` are exactly the UIDs the server reported in `from..=completed_through`; when the limit cuts a window, `completed_through` is the last kept UID; `next_from` resumes past it while the bound is not reached. UID-position continuation is expunge-stable. With an open `through` the bound is re-derived per call, so a caller needing a finite pass freezes it.
-- `ImapPoller::fetch_raw(&ImapMessageRef)` answers `RawMessage::{Message(Bytes), Absent, GenerationChanged { observed }}` through the same `run_fetch` core as `open_raw_rfc822` and its 256 MiB budget, refusing a `UIDNOTSTICKY` folder before the generation is judged; every other failure is the classified `Err`.
+- `ImapPoller::fetch_raw(&ImapMessageRef)` answers `RawMessage::{Message(Bytes), Absent, GenerationChanged { observed }}` through the same `run_fetch` core as `open_raw_rfc822` and its 256 MiB budget, refusing an ordinary `UIDNOTSTICKY` selection before the generation is judged; a ref carrying a retained selection's generation is read in that selection while it lives. Every other failure is the classified `Err`.
 - Errors carry `SearchMessages` (observe, list) or `OpenRawRfc822` (fetch); shared-folder permission denials map to `ScopeRevoked` as the raw read does.
 - `(container, UIDVALIDITY, UID)` is unique only within one account; consumers key persisted state by account too. A rename is a container identity change.
 
@@ -1061,7 +1173,8 @@ Submodules:
 - `factory.rs` - `ImapAccountConfig`, `AccountFactory::open(account_id)`, optional `BandwidthMeter`/`MeterSink` wiring, fail-soft CardDAV/CalDAV sub-account open (`DavAttach`), open-time construction of the `DavScopeIndex` from each attached DAV account's collection-folder cursor scopes, `ID` probe, QRESYNC negotiation, folder LIST, and A5c NAMESPACE/ACL shared-folder discovery (`discover_shared_folders`).
 - `pool.rs` - per-folder data checkout under one physical session budget. Every session owns a permit from connector start through driver exit; parked members retain theirs. Checkouts adopt parked members (affinity first) or dial. Returned members go directly to the oldest waiter, parking only when nobody waits, so a re-checkout cannot barge. Fresh acquisition for push and replacement never adopts: it queues once on the session semaphore before retiring its own or a parked member (bounded LOGOUT, then terminate and join) to make room. Both queues are FIFO; a simultaneous member and permit grant keeps the member and releases the permit. The connector seam spawns as its final step, taking the lease handoff without an intervening await and returning immediately, so cancellation cannot leave an unregistered live driver. Every dial receives the account meter and bandwidth budget and is brought to the account's QRESYNC policy before handout; see "CONDSTORE / QRESYNC strategy". At the cap, discarded and non-reusable sessions can delay the next dial through the driver's bounded LOGOUT. Replacement on pre-UNSELECT servers can wait behind older acquisitions; it holds no session while waiting.
 - `folder_registry.rs` - mailbox map plus per-folder cursor and MODSEQ caches (`record_modseq`, `modseq`, `clear_modseqs`, `clear_modseq_ranges`), keyed by `(folder, uidvalidity, uid)`, storing LIST delimiter/attributes, the A5c `shared_owner` tag, discovery's MYRIGHTS set, the SELECT observation (UID stickiness and partition ceiling) and last-seen instant, clearing on UIDVALIDITY change, delete, or rename; it also resolves account folder roles. One `Arc<FolderEntry>` is one folder incarnation: its per-concern locks stay in one entry so a delete or recreate drops every piece of state together, and a command that began on an entry records its observations on that entry (`select_walk` marks the retained entry seen, never a fresh name lookup). Folder operations resolve a `FolderWalk` once before checkout: changes, inventory, hydration, mutation, raw reads, polling, search, thread resolution, draft reads and container commands retain the entry whose owner classifies every later failure and whose SELECT observation and caches receive every effect. An entry absent at admission is never looked up again. Hydration records MODSEQs there; mutations read opportunistic UNCHANGEDSINCE guards and clear affected UIDs there, including patch and destroy partial effects. COPY/MOVE retain both endpoints before checkout and prefer a known shared source, otherwise a shared destination, when classifying permission loss. A write onto an orphaned old entry is invisible to the recreated folder, even when the server reuses UIDVALIDITY; inventory partition planning then reads only the new entry's own observations. Registry cache helpers used for test setup are test-only; unused by-name clear and seen helpers are removed. Push snapshots folder entries before reserving its dedicated session, so a target reassigned during a pending dial uses that admission snapshot too; a target absent from it stays absent for that session. Its SELECT observations, IDLE FETCH/VANISHED cache effects and SELECT/NOTIFY/IDLE failure classifications all retain that identity. Mailbox lifecycle events still update the registry itself. A decision over several listing facts reads one `listing()` snapshot.
-- `envelope.rs` - `FolderCursor` (QResync/Condstore/Basic) plus `encode_cursor`/`decode_cursor` over `OpaqueChangeState`.
+- `envelope.rs` - `FolderCursor` (QResync/Condstore/Basic, and Held for a retained selection) plus `encode_cursor`/`decode_cursor` over `OpaqueChangeState`, and the id and thread-handle codecs (`imap2`/`imap3`, `imapthread2`/`imapthread3`).
+- `retained.rs` - `RetainedSelections`: the held sessions of folders whose UIDs are not sticky, their leases, expiry, hierarchy barriers and slot accounting (see "Retained selections").
 - `capabilities.rs`, `inventory.rs`, `changes.rs`, `get.rs`, `blob.rs`, `mutate.rs`, `push.rs`, `close.rs`, `scopes.rs` - one file per `Account` method group. `mod.rs` holds `route_scope`/`ScopeHandler`; DAV type and qualified collection scopes dispatch by object type, while legacy bare collection folder scopes dispatch through `DavScopeIndex`. New DAV discovery uses `FolderType` qualified by Contact or CalendarEvent, so equal mailbox and collection strings remain independent and route by object type. `DavScopeIndex` retains legacy bare-folder routing only: mailbox collisions and cross-dialect collisions remain classified open-time skips, and losing legacy scopes are filtered from discovery. Push admission consults the same index: an indexed DAV collection scope is a syntactically valid mailbox name but names no mailbox, so it is refused per-item (the DAV sub-accounts have no push lane) instead of being reported as pushed and burning a push slot on a folder no worker can SELECT. `scopes.rs` holds the discovery fan-in.
 - `mail_actions.rs` - direct container-membership and keyword/read/importance mutations, composed thread move/delete actions, and their partial-commit projection over the shared mutation engine. It owns the importance keyword consumed by message hydration.
 - `message_targets.rs` - snapshot and native conversation target resolution, per-folder grouping and the UID operand admission shared by actions, drafts and hydration.
@@ -1088,11 +1201,11 @@ when sparse: an enterprise user expects later-assigned mail promptly. Response
 order inside each band is server-defined, not date order. The known-UID baseline
 and object obligations remain complete across the walk; only terminal completion
 publishes and commits the folder cursor. A failed band cannot commit a partial
-baseline. A windowless UIDNOTSTICKY inventory uses one unbounded
-`UID FETCH 1:*` on its current selection, regardless of UIDNEXT, and offers
-its change cursor at terminal completion. This allows a full snapshot until
-a retained selection owns that folder's handles. Bounded requests do not bound baseline memory or provide
-durable positional resume.
+baseline. A windowless UIDNOTSTICKY inventory walks the way a retained
+selection does (UID SEARCH ALL, then FETCH groups merged per UID; see
+"Retained selections"), on its retained selection, or on its ordinary one
+under a one-shot generation when no slot was free. Bounded requests do not
+bound baseline memory or provide durable positional resume.
 
 ### Inventory partition planning and redemption
 

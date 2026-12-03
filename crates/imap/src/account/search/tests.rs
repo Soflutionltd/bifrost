@@ -318,6 +318,7 @@ fn the_search_position_encoding_is_frozen() {
     let position = SearchPosition {
         folder: MailboxName::new("INBOX").unwrap(),
         uidvalidity: crate::types::UidValidity::new(7).expect("nonzero epoch"),
+        held: None,
         key: crate::types::Uid::new(9).expect("valid protocol test value"),
     };
     let bytes = position.encode();
@@ -325,7 +326,7 @@ fn the_search_position_encoding_is_frozen() {
         String::from_utf8(bytes.clone()).unwrap(),
         format!(
             "imapsearch1:{}",
-            encode_object_id(
+            super::super::encode_object_id(
                 &position.folder,
                 crate::types::UidValidity::new(7).expect("nonzero epoch"),
                 crate::types::Uid::new(9).expect("valid protocol test value")
@@ -726,6 +727,7 @@ fn unbound_search_positions_are_refused_cleanly() {
     let position = SearchPosition {
         folder: MailboxName::new("INBOX").unwrap(),
         uidvalidity: crate::types::UidValidity::new(7).unwrap(),
+        held: None,
         key: crate::types::Uid::new(9).unwrap(),
     };
     let mut request = SearchRequest::default();

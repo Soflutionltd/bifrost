@@ -296,8 +296,15 @@ async fn inventory_full_nonsticky_walk_fetches_all_uids_in_one_selection() {
             ),
         )
         .await;
+        let search = read_line(&mut server).await;
+        assert!(search.contains("UID SEARCH ALL"), "{search}");
+        respond(
+            &mut server,
+            &format!("* SEARCH 1 65537\r\n{} OK found\r\n", tag_of(&search)),
+        )
+        .await;
         let fetch = read_line(&mut server).await;
-        assert!(fetch.contains("UID FETCH 1:* "), "{fetch}");
+        assert!(fetch.contains("UID FETCH 1,65537 "), "{fetch}");
         respond(
             &mut server,
             &format!(
@@ -320,12 +327,30 @@ async fn inventory_full_nonsticky_walk_fetches_all_uids_in_one_selection() {
     else {
         panic!("expected one page and completion, got {events:?}");
     };
-    let ids: Vec<_> = page.items.iter().map(|item| item.id.clone()).collect();
+    // No retained slot at a single-session cap: the walk runs on its own
+    // selection and mints under a one-shot generation, never the wire epoch,
+    // so no later selection of the folder (sticky or not) admits its ids.
+    let decoded: Vec<_> = page
+        .items
+        .iter()
+        .map(|item| {
+            crate::account::decode_object_id(&item.id, bifrost_types::AccountOperation::Hydrate)
+                .unwrap()
+        })
+        .collect();
     assert_eq!(
-        ids,
-        [1, 65537].map(|uid| crate::account::encode_object_id(&folder, nz(5), nz(uid)))
+        decoded.iter().map(|id| id.uid.get()).collect::<Vec<_>>(),
+        [65537, 1]
     );
-    assert_eq!(completion.identity, Some(epoch_five()));
-    assert!(completion.checkpoint.offered().is_some());
+    assert!(
+        decoded
+            .iter()
+            .all(|id| id.held.is_some() && id.uidvalidity == nz(5))
+    );
+    assert_ne!(completion.identity, Some(epoch_five()));
+    let Some(bifrost_types::Checkpoint::Change(cursor)) = completion.checkpoint.offered() else {
+        panic!("a full walk ends on a change cursor");
+    };
+    assert_eq!(completion.identity, account.cursor_identity(cursor));
     assert!(account.folders.get(&folder).unwrap().cursor().is_some());
 }

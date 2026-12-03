@@ -86,9 +86,14 @@ async fn commit_hierarchy_write(
     conn: super::pool::PooledConn,
     op: AccountOperation,
     write: HierarchyWrite,
+    barriers: Vec<super::retained::HierarchyBarrier>,
     map_err: impl FnOnce(crate::error::Error) -> AccountError + Send + 'static,
 ) -> Result<Option<MailboxName>, AccountError> {
     let task = tokio::spawn(async move {
+        // Held until the write and its refresh have finished, committed,
+        // refused or uncertain: no folder under the edited names is retained
+        // meanwhile, and no selection made before the barrier is published.
+        let _barriers = barriers;
         let timeout = account.command_timeout();
         let connection = conn.connection();
         let lane = account.folders.personal_lane().await;
@@ -227,6 +232,7 @@ pub(crate) fn container_create(
             conn,
             AccountOperation::ContainerCreate,
             HierarchyWrite::Create(full_name),
+            Vec::new(),
             move |error| folder_err(&walk, AccountOperation::ContainerCreate)(error),
         )
         .await?;
@@ -260,6 +266,7 @@ pub(crate) fn container_rename(
             renamed_sibling(&account, &folder, &name, AccountOperation::ContainerRename)?;
         let walk = account.begin_walk(&folder);
         let err = folder_err(&walk, AccountOperation::ContainerRename);
+        let barriers = hierarchy_barriers(&account, &[&folder, &new_name]).await;
         let mut conn = account.pool.checkout_any().await.map_err(err)?;
         conn.deselect_target(&folder, account.command_timeout())
             .await
@@ -272,6 +279,7 @@ pub(crate) fn container_rename(
                 from: folder,
                 to: new_name,
             },
+            barriers,
             move |error| folder_err(&walk, AccountOperation::ContainerRename)(error),
         )
         .await
@@ -309,6 +317,7 @@ pub(crate) fn container_move(
             .as_ref()
             .map(|folder| account.begin_walk(folder));
         let err = folder_err(&walk, AccountOperation::ContainerMove);
+        let barriers = hierarchy_barriers(&account, &[&folder, &new_name]).await;
         let mut conn = account.pool.checkout_any().await.map_err(err)?;
         conn.deselect_target(&folder, account.command_timeout())
             .await
@@ -321,6 +330,7 @@ pub(crate) fn container_move(
                 from: folder,
                 to: new_name,
             },
+            barriers,
             move |error| {
                 walk.pair_error(
                     error,
@@ -346,6 +356,12 @@ pub(crate) fn container_delete(
         )?;
         let walk = account.begin_walk(&folder);
         let err = folder_err(&walk, AccountOperation::ContainerDelete);
+        // Before the checkout: the barrier waits for an establishment under
+        // way on this folder, and that establishment may be waiting for the
+        // very session a checkout here would hold. A delete refused below as
+        // non-empty therefore still ends the folder's retained selection;
+        // the folder re-establishes at its next poll.
+        let barriers = hierarchy_barriers(&account, &[&folder]).await;
         let mut conn = account.pool.checkout_any().await.map_err(err)?;
         conn.deselect_target(&folder, account.command_timeout())
             .await
@@ -367,11 +383,42 @@ pub(crate) fn container_delete(
             conn,
             AccountOperation::ContainerDelete,
             HierarchyWrite::Delete(folder),
+            barriers,
             move |error| folder_err(&walk, AccountOperation::ContainerDelete)(error),
         )
         .await
         .map(|_| ())
     })
+}
+
+/// Expire every retained selection under `names` (and their subtrees) and
+/// keep new ones from forming there, before a DELETE or RENAME goes out:
+/// RFC 2683 2.2.2 warns against renaming or deleting a mailbox another
+/// session has selected, and a retained selection outliving the rename would
+/// keep serving ids under a name that no longer exists. The folders' next
+/// polls find their generations expired and re-establish under the new tree.
+/// Take them before checking out a session: they wait for establishments
+/// under way, which may be waiting for a session themselves.
+async fn hierarchy_barriers(
+    account: &ImapAccount,
+    names: &[&MailboxName],
+) -> Vec<super::retained::HierarchyBarrier> {
+    let mut barriers = Vec::with_capacity(names.len());
+    for name in names {
+        let delimiter = account
+            .folders
+            .get(name)
+            .and_then(|entry| entry.delimiter())
+            .or_else(|| {
+                account
+                    .folders
+                    .entries()
+                    .first()
+                    .and_then(|entry| entry.delimiter())
+            });
+        barriers.push(account.retained.barrier(name, delimiter).await);
+    }
+    barriers
 }
 
 pub(super) fn folder_from_container(

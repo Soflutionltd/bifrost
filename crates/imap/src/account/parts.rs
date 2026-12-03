@@ -644,8 +644,11 @@ impl std::ops::Deref for DecodedPartHandle {
 }
 
 // Keep handle decoding independent of selection. When a per-part reader is
-// wired, it must use admits_earlier_handle before issuing a UID FETCH,
-// just as the message and raw readers do.
+// wired, it must use `admits` before issuing a UID FETCH, just as the message
+// and raw readers do. A part handle carries no retained-selection generation
+// (it decodes with `held: None`), so on a folder whose UIDs are not sticky it
+// can never be redeemed; minting part handles there needs a held spelling,
+// like `imap3` ids.
 
 /// Encode a durable part handle.
 ///
@@ -757,6 +760,7 @@ pub(crate) fn decode_part_handle(
             folder,
             uidvalidity,
             uid,
+            held: None,
         },
         path,
         encoding: PartEncoding {

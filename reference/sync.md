@@ -1127,7 +1127,10 @@ removals.
   spelling the provider ever minted, so stored rows classify without
   migration. They say what an id or cursor belongs to, never what a membership
   uses now. Providers without generations answer `None`; IMAP answers the
-  folder and its UIDVALIDITY.
+  folder and its UIDVALIDITY, or, for a folder whose UIDs are not sticky, the
+  client-minted generation of the retained selection that served it, stable
+  across polls while that selection lives (`reference/imap.md` "Retained
+  selections").
 - `InventoryBatch::identity` and `InventoryCompletion::identity` name the
   selection a page or an empty walk came from. They are evidence, not
   authority: they never retire anything on their own.

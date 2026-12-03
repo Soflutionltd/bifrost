@@ -26,7 +26,7 @@ use crate::error::Error;
 use crate::types::{MailboxName, SelectedMailbox};
 
 use super::blob::{BlobError, RawFetchOutcome};
-use super::{ImapAccount, PooledConn, decode_object_id, encode_object_id};
+use super::{ImapAccount, PooledConn, decode_object_id};
 
 /// Width of one `UID SEARCH UID lo:hi` window. A window can match at most
 /// this many UIDs, so no single search approaches the connection layer's
@@ -71,6 +71,12 @@ impl std::error::Error for InvalidImapRef {}
 /// but differ on the wire stay distinct. [`ImapMessageRef::object_id`]
 /// mints the canonical spelling the account itself mints today. The
 /// `Account` methods still answer under the exact string submitted to them.
+///
+/// An id minted by the account's retained selection of a folder whose UIDs
+/// are not sticky (`imap3`) parses too, and keeps that selection's identity:
+/// it equals only refs from the same selection, and
+/// [`ImapPoller::fetch_raw`] redeems it there while the selection lives.
+/// [`ImapMessageRef::new`] builds wire-epoch refs only.
 #[derive(Debug, Clone)]
 pub struct ImapMessageRef {
     container: ContainerId,
@@ -135,6 +141,7 @@ impl ImapMessageRef {
                 folder: folder.clone(),
                 uidvalidity: uid_validity,
                 uid,
+                held: None,
             },
         }
     }
@@ -160,11 +167,7 @@ impl ImapMessageRef {
     /// The canonical `ObjectId` for this message.
     #[must_use]
     pub fn object_id(&self) -> ObjectId {
-        encode_object_id(
-            &self.message.folder,
-            self.message.uidvalidity,
-            self.message.uid,
-        )
+        self.message.object_id()
     }
 
     fn folder(&self) -> MailboxName {
@@ -429,15 +432,14 @@ impl ImapPoller {
     /// discarded.
     pub async fn fetch_raw(&self, message: &ImapMessageRef) -> Result<RawMessage, AccountError> {
         let op = AccountOperation::OpenRawRfc822;
-        let folder = message.folder();
         let (tx, mut rx) = tokio::sync::mpsc::channel(super::STREAM_CAPACITY);
         // Owns the sender so it drops as soon as the read finishes, which is
         // what ends the collector below.
         let read = async move {
             super::blob::run_fetch(
                 &self.account,
-                &folder,
-                message.message.uidvalidity,
+                &message.message.folder,
+                (message.message.held, message.message.uidvalidity),
                 message.message.uid.get(),
                 op,
                 RAW_FETCH_BUDGET,
@@ -504,6 +506,16 @@ async fn examine(
         ));
     }
     let walk = account.begin_walk(folder);
+    // A folder the account holds in a retained selection is known not to be
+    // sticky: answer the refusal without spending an ordinary session on a
+    // fresh EXAMINE.
+    if account
+        .retained
+        .current(folder, walk.entry.as_ref())
+        .is_some()
+    {
+        return Err(not_sticky(folder, op));
+    }
     let mut conn = account
         .checkout_for_folder(folder)
         .await
@@ -611,7 +623,7 @@ mod tests {
         // Two folders that display as "a" but differ on the wire stay two
         // containers through parse and re-mint.
         let folder = MailboxName::from_wire("a".into(), b"&AGE-", false);
-        let id = encode_object_id(
+        let id = super::super::encode_object_id(
             &folder,
             crate::types::UidValidity::new(3).expect("nonzero epoch"),
             crate::types::Uid::new(4).expect("valid protocol test value"),

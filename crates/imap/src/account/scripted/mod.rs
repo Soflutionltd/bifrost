@@ -27,6 +27,8 @@ mod poll;
 
 mod push;
 
+mod retained;
+
 mod search;
 
 mod selection;

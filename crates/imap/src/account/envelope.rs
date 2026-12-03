@@ -33,6 +33,72 @@ pub(crate) enum FolderCursor {
         uidnext: Option<crate::types::Uid>,
         known_uids: UidSet,
     },
+    /// A baseline minted inside a retained selection of a folder whose UIDs
+    /// are not sticky (`retained.rs`). Valid only while that selection lives:
+    /// `generation` names it, and a changes poll redeems it there or asks for
+    /// a restart. `flags` holds the canonical flag set last delivered for
+    /// each UID (a known UID without one has had no FLAGS observed yet).
+    /// `undelivered` holds the known UIDs whose membership was never
+    /// delivered: the walk saw them but could not represent them (their
+    /// FETCH row lacked FLAGS, or was missing), so the first poll that sees
+    /// their FLAGS owes the consumer an `Added`, not an `Updated`.
+    Held {
+        generation: HeldGeneration,
+        uidvalidity: crate::types::UidValidity,
+        known_uids: UidSet,
+        flags: std::collections::BTreeMap<u32, Vec<String>>,
+        undelivered: UidSet,
+    },
+}
+
+/// The client-minted generation of one retained selection: 128 random bits,
+/// never zero, never reused by construction (an account reopen or a process
+/// restart draws again). It is carried in every id and cursor the selection
+/// publishes, and it alone decides which selection may redeem them; the wire
+/// UIDVALIDITY is checked separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct HeldGeneration(std::num::NonZeroU128);
+
+impl HeldGeneration {
+    pub(crate) fn random() -> Self {
+        loop {
+            let mut bytes = [0u8; 16];
+            getrandom::fill(&mut bytes).expect("operating system randomness");
+            if let Some(value) = std::num::NonZeroU128::new(u128::from_le_bytes(bytes)) {
+                return Self(value);
+            }
+        }
+    }
+
+    pub(crate) fn new(value: u128) -> Option<Self> {
+        std::num::NonZeroU128::new(value).map(Self)
+    }
+
+    pub(crate) fn get(self) -> u128 {
+        self.0.get()
+    }
+}
+
+impl std::fmt::Display for HeldGeneration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}", self.0.get())
+    }
+}
+
+/// The canonical flag set a Held baseline compares: ASCII-lowercased (flags
+/// and keywords are case-insensitive, RFC 9051 Section 2.3.2), sorted,
+/// deduplicated, without `\Recent` (a session property that a read-write
+/// selection clears, not a message change).
+pub(crate) fn canonical_flags(flags: &[crate::types::Flag]) -> Vec<String> {
+    let mut out: Vec<String> = flags
+        .iter()
+        .map(crate::types::Flag::as_imap_str)
+        .filter(|flag| !flag.eq_ignore_ascii_case("\\Recent"))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Completeness is retained with the cached set, including legacy partial
@@ -57,14 +123,26 @@ impl FolderCursor {
         match self {
             Self::QResync { uidvalidity, .. }
             | Self::Condstore { uidvalidity, .. }
-            | Self::Basic { uidvalidity, .. } => *uidvalidity,
+            | Self::Basic { uidvalidity, .. }
+            | Self::Held { uidvalidity, .. } => *uidvalidity,
         }
     }
 
     pub(crate) fn known_uids(&self) -> &UidSet {
         match self {
             Self::QResync { baseline, .. } => baseline.uids(),
-            Self::Condstore { known_uids, .. } | Self::Basic { known_uids, .. } => known_uids,
+            Self::Condstore { known_uids, .. }
+            | Self::Basic { known_uids, .. }
+            | Self::Held { known_uids, .. } => known_uids,
+        }
+    }
+
+    /// The retained selection a Held baseline belongs to; `None` for the
+    /// wire-epoch cursors every sticky folder uses.
+    pub(crate) fn held_generation(&self) -> Option<HeldGeneration> {
+        match self {
+            Self::Held { generation, .. } => Some(*generation),
+            _ => None,
         }
     }
 }
@@ -131,8 +209,102 @@ fn encode_folder_cursor(cursor: &FolderCursor) -> Vec<u8> {
             push_u32(&mut out, uidnext.map(crate::types::Uid::get).unwrap_or(0));
             encode_uid_set(&mut out, known_uids);
         }
+        FolderCursor::Held {
+            generation,
+            uidvalidity,
+            known_uids,
+            flags,
+            undelivered,
+        } => {
+            out.push(4);
+            out.extend_from_slice(&generation.get().to_le_bytes());
+            push_u32(&mut out, uidvalidity.get());
+            encode_uid_set(&mut out, known_uids);
+            // Flag sets repeat heavily across a mailbox, so each distinct set
+            // is written once and every UID names it by index.
+            let mut table: Vec<&Vec<String>> = Vec::new();
+            let mut index: std::collections::HashMap<&Vec<String>, u32> =
+                std::collections::HashMap::new();
+            let mut rows = Vec::with_capacity(flags.len());
+            for (uid, set) in flags {
+                let slot = *index.entry(set).or_insert_with(|| {
+                    table.push(set);
+                    u32::try_from(table.len() - 1).unwrap_or(u32::MAX)
+                });
+                rows.push((*uid, slot));
+            }
+            push_u32(&mut out, u32::try_from(table.len()).unwrap_or(u32::MAX));
+            for set in table {
+                push_u32(&mut out, u32::try_from(set.len()).unwrap_or(u32::MAX));
+                for flag in set {
+                    push_u32(&mut out, u32::try_from(flag.len()).unwrap_or(u32::MAX));
+                    out.extend_from_slice(flag.as_bytes());
+                }
+            }
+            push_u32(&mut out, u32::try_from(rows.len()).unwrap_or(u32::MAX));
+            for (uid, slot) in rows {
+                push_u32(&mut out, uid);
+                push_u32(&mut out, slot);
+            }
+            encode_uid_set(&mut out, undelivered);
+        }
     }
     out
+}
+
+fn decode_held_cursor(input: &mut CursorBytes<'_>) -> Result<FolderCursor, AccountError> {
+    let generation_bytes: [u8; 16] = input
+        .take(16)?
+        .try_into()
+        .map_err(|_| schema_incompatible("IMAP held cursor generation malformed"))?;
+    let generation = HeldGeneration::new(u128::from_le_bytes(generation_bytes))
+        .ok_or_else(|| schema_incompatible("IMAP held cursor generation is zero"))?;
+    let uidvalidity = input.take_uidvalidity()?;
+    let known_uids = input.take_uid_set()?;
+    let table_len = input.take_u32()? as usize;
+    let mut table = Vec::with_capacity(table_len.min(input.remaining() / 4));
+    for _ in 0..table_len {
+        let count = input.take_u32()? as usize;
+        let mut set = Vec::with_capacity(count.min(input.remaining() / 4));
+        for _ in 0..count {
+            let len = input.take_u32()? as usize;
+            let flag = std::str::from_utf8(input.take(len)?)
+                .map_err(|_| schema_incompatible("IMAP held cursor flag is not UTF-8"))?;
+            set.push(flag.to_owned());
+        }
+        table.push(set);
+    }
+    let rows = input.take_u32()? as usize;
+    let mut flags = std::collections::BTreeMap::new();
+    for _ in 0..rows {
+        let uid = input.take_u32()?;
+        let slot = input.take_u32()? as usize;
+        if !known_uids.contains(uid) {
+            return Err(schema_incompatible(
+                "IMAP held cursor flags name a UID outside its baseline",
+            ));
+        }
+        let set = table
+            .get(slot)
+            .ok_or_else(|| schema_incompatible("IMAP held cursor flag index out of range"))?;
+        flags.insert(uid, set.clone());
+    }
+    let undelivered = input.take_uid_set()?;
+    if undelivered.iter().any(|uid| !known_uids.contains(uid)) {
+        return Err(schema_incompatible(
+            "IMAP held cursor names an undelivered UID outside its baseline",
+        ));
+    }
+    if input.remaining() != 0 {
+        return Err(schema_incompatible("IMAP held cursor has trailing bytes"));
+    }
+    Ok(FolderCursor::Held {
+        generation,
+        uidvalidity,
+        known_uids,
+        flags,
+        undelivered,
+    })
 }
 
 fn decode_folder_cursor(bytes: &[u8]) -> Result<FolderCursor, AccountError> {
@@ -182,6 +354,7 @@ fn decode_folder_cursor(bytes: &[u8]) -> Result<FolderCursor, AccountError> {
             uidnext: crate::types::Uid::new(input.take_u32()?),
             known_uids: input.take_uid_set()?,
         }),
+        4 => decode_held_cursor(&mut input),
         _ => Err(schema_incompatible("unknown IMAP cursor tag")),
     }
 }
@@ -308,6 +481,18 @@ pub(crate) struct MessageRef {
     pub(crate) folder: MailboxName,
     pub(crate) uidvalidity: crate::types::UidValidity,
     pub(crate) uid: crate::types::Uid,
+    /// The retained selection that minted this id (`imap3`), or `None` for a
+    /// wire-epoch id (`imap1` / `imap2`). A held id is redeemable only inside
+    /// that selection; a wire-epoch id never inside one.
+    pub(crate) held: Option<HeldGeneration>,
+}
+
+impl MessageRef {
+    /// The canonical id for this reference: `imap3` when it names a retained
+    /// selection, `imap2` otherwise.
+    pub(crate) fn object_id(&self) -> ObjectId {
+        mint_object_id(&self.folder, self.held, self.uidvalidity, self.uid)
+    }
 }
 
 impl std::ops::Deref for DecodedObjectId {
@@ -338,15 +523,45 @@ impl DecodedObjectId {
         uidvalidity: crate::types::UidValidity,
         uid: crate::types::Uid,
     ) -> Self {
-        let id = encode_object_id(&folder, uidvalidity, uid);
+        Self::canonical_in(folder, None, uidvalidity, uid)
+    }
+
+    /// A target minted by the selection `held` names (`None`: a wire-epoch
+    /// selection), answering to its canonical id.
+    pub(crate) fn canonical_in(
+        folder: MailboxName,
+        held: Option<HeldGeneration>,
+        uidvalidity: crate::types::UidValidity,
+        uid: crate::types::Uid,
+    ) -> Self {
+        let message = MessageRef {
+            folder,
+            uidvalidity,
+            uid,
+            held,
+        };
         Self {
-            message: MessageRef {
-                folder,
-                uidvalidity,
-                uid,
-            },
-            id,
+            id: message.object_id(),
+            message,
         }
+    }
+}
+
+/// Mint the id of `uid` in a selection: `imap3` inside a retained selection
+/// (`held`), `imap2` in a wire-epoch one.
+pub(crate) fn mint_object_id(
+    folder: &MailboxName,
+    held: Option<HeldGeneration>,
+    uidvalidity: crate::types::UidValidity,
+    uid: crate::types::Uid,
+) -> ObjectId {
+    match held {
+        None => encode_object_id(folder, uidvalidity, uid),
+        Some(generation) => ObjectId(format!(
+            "imap3:{}:{}:{generation}:{uidvalidity}:{uid}",
+            folder.account_id().len(),
+            folder.account_id(),
+        )),
     }
 }
 
@@ -355,6 +570,8 @@ pub(crate) struct DecodedThreadId {
     pub(crate) folder: MailboxName,
     pub(crate) uidvalidity: crate::types::UidValidity,
     pub(crate) uids: UidSet,
+    /// The retained selection a snapshot handle was minted in (`imapthread3`).
+    pub(crate) held: Option<HeldGeneration>,
 }
 
 pub(crate) fn encode_object_id(
@@ -380,6 +597,30 @@ pub(crate) fn identity_generation(
     bifrost_types::IdentityGeneration(uidvalidity.get().to_be_bytes().to_vec())
 }
 
+/// The identity generation of a retained selection: a 0xFF marker byte then
+/// its 128-bit generation, big-endian. Seventeen bytes, so it can never equal
+/// the four-byte UIDVALIDITY form of a wire-epoch selection.
+pub(crate) fn held_identity_generation(
+    generation: HeldGeneration,
+) -> bifrost_types::IdentityGeneration {
+    let mut bytes = Vec::with_capacity(17);
+    bytes.push(0xff);
+    bytes.extend_from_slice(&generation.get().to_be_bytes());
+    bifrost_types::IdentityGeneration(bytes)
+}
+
+/// The identity generation of whichever selection a reference or cursor
+/// names.
+pub(crate) fn selection_identity(
+    held: Option<HeldGeneration>,
+    uidvalidity: crate::types::UidValidity,
+) -> bifrost_types::IdentityGeneration {
+    match held {
+        Some(generation) => held_identity_generation(generation),
+        None => identity_generation(uidvalidity),
+    }
+}
+
 /// The folder membership and generation an object id was minted under, from
 /// any spelling `decode_object_id` accepts (legacy `imap1` and non-canonical
 /// `imap2` numerals included), so rows a consumer stored long ago classify
@@ -393,7 +634,7 @@ pub(crate) fn object_identity(
     let decoded = decode_object_id(id, AccountOperation::Hydrate).ok()?;
     Some((
         super::membership_scope(&decoded.folder),
-        identity_generation(decoded.uidvalidity),
+        selection_identity(decoded.held, decoded.uidvalidity),
     ))
 }
 
@@ -401,13 +642,16 @@ pub(crate) fn object_identity(
 pub(crate) fn cursor_identity(cursor: &ChangeCursor) -> Option<bifrost_types::IdentityGeneration> {
     decode_cursor(cursor)
         .ok()
-        .map(|folder| identity_generation(folder.uidvalidity()))
+        .map(|folder| selection_identity(folder.held_generation(), folder.uidvalidity()))
 }
 
 pub(crate) fn decode_object_id(
     id: &ObjectId,
     op: AccountOperation,
 ) -> Result<DecodedObjectId, AccountError> {
+    if let Some(rest) = id.0.strip_prefix("imap3:") {
+        return decode_held_object_id(id, rest, op);
+    }
     let (folder, rest) = decode_len_prefixed("imap1", "imap2", &id.0, op)?;
     let mut parts = rest.split(':');
     let uidvalidity = crate::types::UidValidity::new(parse_nonzero_u32(
@@ -426,6 +670,50 @@ pub(crate) fn decode_object_id(
             folder,
             uidvalidity,
             uid,
+            held: None,
+        },
+        id: id.clone(),
+    })
+}
+
+/// `imap3:<len>:<folder identity>:<generation hex>:<uidvalidity>:<uid>`, the
+/// spelling a retained selection mints. Only the canonical form is accepted:
+/// the encoder is the one writer, and every field is checked so a malformed
+/// id never reaches a lease lookup.
+fn decode_held_object_id(
+    id: &ObjectId,
+    rest: &str,
+    op: AccountOperation,
+) -> Result<DecodedObjectId, AccountError> {
+    let (folder, after) = length_prefixed(rest, "invalid IMAP id folder length", op)?;
+    let after = after.ok_or_else(|| malformed("invalid IMAP id separator", op))?;
+    let folder = decode_folder_identity(folder, true, op)?;
+    let mut parts = after.split(':');
+    let generation = parts
+        .next()
+        .filter(|hex| {
+            hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .and_then(|hex| u128::from_str_radix(hex, 16).ok())
+        .and_then(HeldGeneration::new)
+        .ok_or_else(|| malformed("invalid IMAP object id generation", op))?;
+    let uidvalidity = crate::types::UidValidity::new(parse_nonzero_u32(
+        parts.next(),
+        "IMAP object id uidvalidity",
+        op,
+    )?)
+    .expect("validated epoch");
+    let uid = crate::types::Uid::new(parse_nonzero_u32(parts.next(), "IMAP object id uid", op)?)
+        .expect("validated UID");
+    if parts.next().is_some() {
+        return Err(malformed("invalid IMAP object id", op));
+    }
+    Ok(DecodedObjectId {
+        message: MessageRef {
+            folder,
+            uidvalidity,
+            uid,
+            held: Some(generation),
         },
         id: id.clone(),
     })
@@ -507,25 +795,62 @@ pub(crate) fn encode_thread_id(
     uidvalidity: crate::types::UidValidity,
     uids: &UidSet,
 ) -> ThreadId {
+    encode_thread_id_in(folder, None, uidvalidity, uids)
+}
+
+/// A snapshot thread handle minted by a selection: `imapthread3` carrying the
+/// retained selection's generation when `held` names one, `imapthread2`
+/// otherwise.
+pub(crate) fn encode_thread_id_in(
+    folder: &MailboxName,
+    held: Option<HeldGeneration>,
+    uidvalidity: crate::types::UidValidity,
+    uids: &UidSet,
+) -> ThreadId {
     let uid_list = uids
         .identifiers()
         .map(|uid| uid.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    ThreadId(format!(
-        "imapthread2:{}:{}:{}:{}",
-        folder.account_id().len(),
-        folder.account_id(),
-        uidvalidity,
-        uid_list
-    ))
+    match held {
+        None => ThreadId(format!(
+            "imapthread2:{}:{}:{}:{}",
+            folder.account_id().len(),
+            folder.account_id(),
+            uidvalidity,
+            uid_list
+        )),
+        Some(generation) => ThreadId(format!(
+            "imapthread3:{}:{}:{generation}:{uidvalidity}:{uid_list}",
+            folder.account_id().len(),
+            folder.account_id(),
+        )),
+    }
 }
 
 pub(crate) fn decode_thread_id(
     id: &ThreadId,
     op: AccountOperation,
 ) -> Result<DecodedThreadId, AccountError> {
-    let (folder, rest) = decode_len_prefixed("imapthread1", "imapthread2", &id.0, op)?;
+    let (folder, rest, held) = if let Some(rest) = id.0.strip_prefix("imapthread3:") {
+        let (folder, after) = length_prefixed(rest, "invalid IMAP id folder length", op)?;
+        let after = after.ok_or_else(|| malformed("invalid IMAP id separator", op))?;
+        let folder = decode_folder_identity(folder, true, op)?;
+        let (generation, rest) = after
+            .split_once(':')
+            .ok_or_else(|| malformed("invalid IMAP thread id generation", op))?;
+        let generation = Some(generation)
+            .filter(|hex| {
+                hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+            .and_then(|hex| u128::from_str_radix(hex, 16).ok())
+            .and_then(HeldGeneration::new)
+            .ok_or_else(|| malformed("invalid IMAP thread id generation", op))?;
+        (folder, rest.to_owned(), Some(generation))
+    } else {
+        let (folder, rest) = decode_len_prefixed("imapthread1", "imapthread2", &id.0, op)?;
+        (folder, rest, None)
+    };
     let mut parts = rest.splitn(2, ':');
     let uidvalidity = crate::types::UidValidity::new(parse_nonzero_u32(
         parts.next(),
@@ -553,6 +878,7 @@ pub(crate) fn decode_thread_id(
         folder,
         uidvalidity,
         uids: UidSet::from_numbers(uids),
+        held,
     })
 }
 
@@ -642,6 +968,72 @@ pub(super) fn parse_nonzero_u32(
 
 #[cfg(test)]
 mod tests {
+    /// A retained selection's id, snapshot thread handle and cursor carry its
+    /// generation through a round trip, classify to that generation and never
+    /// to the wire epoch they share a UIDVALIDITY with.
+    #[test]
+    fn held_ids_threads_and_cursors_round_trip_under_their_generation() {
+        use super::*;
+
+        let folder = MailboxName::new("INBOX").unwrap();
+        let generation = HeldGeneration::new(0x0123_4567_89ab_cdef_0011_2233_4455_6677).unwrap();
+        let epoch = crate::types::UidValidity::new(7).unwrap();
+        let uid = crate::types::Uid::new(9).unwrap();
+        let id = mint_object_id(&folder, Some(generation), epoch, uid);
+        assert_eq!(id.0, "imap3:5:INBOX:0123456789abcdef0011223344556677:7:9");
+        let decoded = decode_object_id(&id, AccountOperation::Hydrate).unwrap();
+        assert_eq!(decoded.held, Some(generation));
+        assert_eq!(decoded.message.object_id(), id);
+        let (_, held_identity) = object_identity(&id).unwrap();
+        let (_, wire_identity) = object_identity(&encode_object_id(&folder, epoch, uid)).unwrap();
+        assert_eq!(held_identity, held_identity_generation(generation));
+        assert_ne!(held_identity, wire_identity);
+        for malformed in [
+            "imap3:5:INBOX:0123:7:9",
+            "imap3:5:INBOX:00000000000000000000000000000000:7:9",
+            "imap3:5:INBOX:0123456789ABCDEF0011223344556677:7:9",
+            "imap3:5:INBOX:0123456789abcdef0011223344556677:7",
+        ] {
+            assert!(
+                decode_object_id(&ObjectId(malformed.into()), AccountOperation::Hydrate).is_err(),
+                "{malformed}"
+            );
+        }
+
+        let thread = encode_thread_id_in(
+            &folder,
+            Some(generation),
+            epoch,
+            &UidSet::from_numbers([3, 9]),
+        );
+        let decoded = decode_thread_id(&thread, AccountOperation::HydrateThread).unwrap();
+        assert_eq!(decoded.held, Some(generation));
+        assert_eq!(decoded.uids, UidSet::from_numbers([3, 9]));
+
+        let cursor = FolderCursor::Held {
+            generation,
+            uidvalidity: epoch,
+            known_uids: UidSet::from_numbers([1, 2, 3, 4]),
+            flags: [
+                (1, vec!["\\Seen".to_owned()]),
+                (3, vec!["\\Seen".to_owned()]),
+                (2, Vec::new()),
+            ]
+            .into_iter()
+            .collect(),
+            undelivered: UidSet::from_numbers([4]),
+        };
+        let encoded = encode_cursor(
+            CursorScope::Folder(bifrost_types::FolderId("INBOX".into())),
+            &cursor,
+        );
+        assert_eq!(decode_cursor(&encoded).unwrap(), cursor);
+        assert_eq!(
+            cursor_identity(&encoded),
+            Some(held_identity_generation(generation))
+        );
+    }
+
     #[test]
     fn persisted_modseq_obeys_live_operand_bounds() {
         use super::*;

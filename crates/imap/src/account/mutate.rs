@@ -454,27 +454,43 @@ struct FolderOpenFailure {
 async fn open_folder_for_mutation(
     account: &ImapAccount,
     walk: &super::FolderWalk,
+    wanted: Option<super::envelope::HeldGeneration>,
 ) -> Result<OpenedFolder, FolderOpenFailure> {
-    let folder = &walk.name;
-    let mut conn = account
-        .checkout_for_folder(folder)
+    // Ids minted by a retained selection are written there, on its
+    // read-write selection, without a SELECT: reselecting would renumber
+    // the folder under them. An expired generation falls back to a fresh
+    // selection that admits none of them, so they fail as stale, unsent.
+    let checkout = account
+        .checkout_walk(walk, super::Intent::Redeem(wanted))
         .await
         .map_err(|error| FolderOpenFailure { error, bytes_in: 0 })?;
+    let (mut conn, held, preselected) = match checkout {
+        super::WalkCheckout::Held {
+            conn,
+            selected,
+            generation,
+        } => (conn, Some(generation), Some(selected)),
+        super::WalkCheckout::Selected { conn, selected } => (conn, None, Some(selected)),
+        super::WalkCheckout::Plain(conn) => (conn, None, None),
+    };
     let previous_bytes_in = conn.connection().bytes_in();
     // Mutation admission needs the live UIDVALIDITY, not a replay of all
     // changes since the consumer's checkpoint. Keep its existing MODSEQ cache
     // as the opportunistic STORE guard rather than refreshing it from a
     // mutation's own QRESYNC SELECT before testing for a conflict.
-    let selected = account
-        .select_walk(&mut conn, walk, super::SelectPurpose::Mutate)
-        .await
-        .map_err(|error| FolderOpenFailure {
-            bytes_in: conn
-                .connection()
-                .bytes_in()
-                .saturating_sub(previous_bytes_in),
-            error,
-        })?;
+    let selected = match preselected {
+        Some(selected) => selected,
+        None => account
+            .select_walk(&mut conn, walk, super::SelectPurpose::Mutate)
+            .await
+            .map_err(|error| FolderOpenFailure {
+                bytes_in: conn
+                    .connection()
+                    .bytes_in()
+                    .saturating_sub(previous_bytes_in),
+                error,
+            })?,
+    };
     let uidvalidity =
         super::selected_uidvalidity(&selected.mailbox).map_err(|error| FolderOpenFailure {
             bytes_in: conn
@@ -489,7 +505,8 @@ async fn open_folder_for_mutation(
         uidvalidity,
         previous_bytes_in,
         has_modseq,
-        uid_not_sticky: selected.mailbox.uid_not_sticky,
+        held,
+        selected: selected.mailbox,
     })
 }
 
@@ -498,8 +515,11 @@ struct OpenedFolder {
     uidvalidity: crate::types::UidValidity,
     previous_bytes_in: u64,
     has_modseq: bool,
-    /// The selection reported UIDNOTSTICKY, so no caller-held id is admitted.
-    uid_not_sticky: bool,
+    /// The retained selection the mutation runs in, if any.
+    held: Option<super::envelope::HeldGeneration>,
+    /// The selection's answer; an ordinary one reporting UIDNOTSTICKY
+    /// admits no caller-held id.
+    selected: crate::types::SelectedMailbox,
 }
 
 async fn run_folder_mutation(
@@ -530,21 +550,23 @@ async fn run_folder_mutation_with(
     kind: &MutationKind,
     move_destination: Option<&MailboxName>,
     operation: AccountOperation,
-    deferred: Option<&mut Vec<(crate::types::UidValidity, Vec<u32>)>>,
+    deferred: Option<&mut Vec<(DestroyEpoch, Vec<u32>)>>,
 ) -> Result<(Vec<ItemOutcome<MutationSuccess>>, u64), FolderMutationFailure> {
-    let walk = account.begin_walk(folder);
+    let mut walk = account.begin_walk(folder);
     let destination = match kind {
         MutationKind::Copy(destination) => Some(destination),
         _ => move_destination,
     }
     .map(|folder| account.begin_walk(folder));
+    let wanted = account.redeeming_generation(&walk, submissions.iter().map(|(id, _)| id.held));
     let OpenedFolder {
         conn,
         uidvalidity,
         previous_bytes_in,
         has_modseq,
-        uid_not_sticky,
-    } = match open_folder_for_mutation(account, &walk).await {
+        held,
+        selected,
+    } = match open_folder_for_mutation(account, &walk, wanted).await {
         Ok(opened) => opened,
         Err(FolderOpenFailure { error, bytes_in }) => {
             return Err(FolderMutationFailure {
@@ -557,9 +579,48 @@ async fn run_folder_mutation_with(
             });
         }
     };
-    let (valid, stale): (Vec<_>, Vec<_>) = submissions.into_iter().partition(|(id, _)| {
-        super::admits_earlier_handle(uid_not_sticky, uidvalidity, id.uidvalidity)
-    });
+    if held.is_some() {
+        walk.without_modseq_cache();
+    }
+    // On a retained selection every command of this mutation runs in the
+    // selection's mutation turn: the session is shared, and a destroy's
+    // SEARCH-to-EXPUNGE must not let another lane's `\Deleted` in between.
+    let _turn = conn.mutation_turn().await;
+    // While this mutation waited for its turn another lane may have left a
+    // command abandoned on the shared session; nothing new is sent on it.
+    if held.is_some()
+        && let Some(error) = unusable_checkout_error(&conn, operation, folder)
+    {
+        return Err(FolderMutationFailure {
+            error: Box::new(error),
+            unaccounted: submissions.into_iter().map(|(id, _)| id).collect(),
+            bytes_in: 0,
+        });
+    }
+    // A retained selection made by EXAMINE (the account may read the folder
+    // but not write it) refuses every write before its first command: an
+    // ordinary checkout's read-write SELECT would have been refused here,
+    // and a move's COPY must not land in its destination when the source
+    // STORE that completes it cannot. An enterprise user moving mail from a
+    // read-only folder expects a refusal, not a duplicate.
+    if held.is_some() && selected.read_only {
+        let refusal = crate::Error::no_with_code(
+            "folder is open read-only".to_owned(),
+            Some(crate::types::ResponseCode::ReadOnly),
+        )
+        .with_attempt(bifrost_types::TransmissionState::Unsent);
+        return Err(FolderMutationFailure {
+            error: Box::new(walk.error(
+                refusal,
+                super::error::ImapErrorContext::operation(operation).with_folder_scope(folder),
+            )),
+            unaccounted: submissions.into_iter().map(|(id, _)| id).collect(),
+            bytes_in: 0,
+        });
+    }
+    let (valid, stale): (Vec<_>, Vec<_>) = submissions
+        .into_iter()
+        .partition(|(id, _)| super::admits(held, &selected, uidvalidity, id));
     let stale_results = failed_all(
         stale.into_iter().map(|(id, _)| id).collect(),
         uidvalidity_changed_error(operation, folder),
@@ -631,6 +692,7 @@ async fn run_folder_mutation_with(
                 uidvalidity,
                 valid,
                 operation,
+                held,
                 deferred,
             )
             .await,
@@ -697,7 +759,23 @@ async fn run_folder_mutation_with(
                     copy,
                     stored_deleted,
                     ..
-                } => Some((copy.clone(), *stored_deleted)),
+                } => {
+                    let mut copy = copy.clone();
+                    // A destination whose UIDs are not sticky names no
+                    // message a later selection could find (RFC 4315
+                    // Section 3 has the server omit COPYUID there); the
+                    // folder target alone reports the copy.
+                    if move_destination
+                        .and_then(|destination| account.folders.get(destination))
+                        .is_some_and(|entry| {
+                            entry.uid_stickiness()
+                                == super::folder_registry::UidStickiness::NotSticky
+                        })
+                    {
+                        copy.copy_uid = None;
+                    }
+                    Some((copy, *stored_deleted))
+                }
                 _ => None,
             };
             let leaf = walk.pair_error(
@@ -769,6 +847,7 @@ fn unusable_checkout_error(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_destroy_mutation_groups(
     account: &ImapAccount,
     conn: &super::PooledConn,
@@ -776,7 +855,8 @@ async fn run_destroy_mutation_groups(
     uidvalidity: crate::types::UidValidity,
     ids: Vec<DecodedObjectId>,
     operation: AccountOperation,
-    mut deferred: Option<&mut Vec<(crate::types::UidValidity, Vec<u32>)>>,
+    held: Option<super::envelope::HeldGeneration>,
+    mut deferred: Option<&mut Vec<(DestroyEpoch, Vec<u32>)>>,
 ) -> Vec<ItemOutcome<MutationSuccess>> {
     let folder = &walk.name;
     let mut results = Vec::new();
@@ -843,7 +923,7 @@ async fn run_destroy_mutation_groups(
             // verdict.
             let leaf = walk.error(err, super::error::ImapErrorContext::operation(operation));
             let expunge_error = if let Some(records) = deferred.as_deref_mut() {
-                records.push((uidvalidity, expunge_uids.clone()));
+                records.push(((held, uidvalidity), expunge_uids.clone()));
                 leaf
             } else {
                 destroy_expunge_record(folder, leaf)
@@ -1411,6 +1491,14 @@ pub(super) fn folder_targets(folder: &MailboxName, role: TargetRole) -> StepTarg
     )])
 }
 
+/// The selection a deferred destroy record's UIDs belong to: the retained
+/// selection's generation, if any, and the wire UIDVALIDITY. Both are
+/// needed, since two generations of one folder can share a UIDVALIDITY.
+pub(super) type DestroyEpoch = (
+    Option<super::envelope::HeldGeneration>,
+    crate::types::UidValidity,
+);
+
 /// Run one bounded Result-lane window through the bulk folder engine. No task
 /// is spawned, so dropping the public future retains its existing cancellation
 /// behavior. Records are deferred only for composition, never re-decided here.
@@ -1423,7 +1511,7 @@ pub(super) async fn result_folder_mutation(
 ) -> Result<
     (
         Vec<ItemOutcome<MutationSuccess>>,
-        Vec<(crate::types::UidValidity, Vec<u32>)>,
+        Vec<(DestroyEpoch, Vec<u32>)>,
     ),
     AccountError,
 > {

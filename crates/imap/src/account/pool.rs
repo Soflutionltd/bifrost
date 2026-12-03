@@ -312,7 +312,55 @@ impl Pool {
         Ok(PooledConn {
             member: Some(self.inner.acquire_member(affinity).await?),
             pool: Arc::clone(&self.inner),
+            lease: None,
         })
+    }
+
+    /// Whether a session outside the caller's would still serve ordinary
+    /// work: a free permit on the (possibly shared) session budget, or a
+    /// live parked member. A retained selection is published only while this
+    /// holds, so retention never takes the last session, also across account
+    /// instances that share one budget.
+    pub(crate) fn has_spare_session(&self) -> bool {
+        if self.inner.sessions.available_permits() > 0 {
+            return true;
+        }
+        self.inner
+            .idle
+            .lock()
+            .expect("pool lock poisoned")
+            .parked
+            .iter()
+            .any(|member| member.conn.is_alive())
+    }
+
+    /// End a detachment (`PooledConn::detach`) by handing the session back:
+    /// parked unselected, or dropped when it is no longer reusable. The
+    /// caller has already brought it off any mailbox.
+    pub(crate) fn adopt(&self, conn: Arc<ImapConnection>) {
+        if !conn.is_reusable()
+            || matches!(
+                conn.session_state(),
+                crate::connection::SessionState::Logout
+            )
+        {
+            return;
+        }
+        self.inner.return_member(PoolMember {
+            conn,
+            selected: None,
+        });
+    }
+
+    /// End a detachment by retiring the session: bounded LOGOUT, then
+    /// terminate, so its permit is back once this returns.
+    pub(crate) async fn retire_detached(&self, conn: Arc<ImapConnection>) {
+        self.inner
+            .retire(PoolMember {
+                conn,
+                selected: None,
+            })
+            .await;
     }
 
     /// Claim only an idle or returned member for shared-budget admission.
@@ -334,6 +382,7 @@ impl Pool {
                     return Ok(PooledConn {
                         member: Some(member),
                         pool: Arc::clone(&inner),
+                        lease: None,
                     });
                 }
                 inner.waiter(&mut idle)
@@ -346,6 +395,7 @@ impl Pool {
             Ok(PooledConn {
                 member: Some(member),
                 pool: Arc::clone(&inner),
+                lease: None,
             })
         }
     }
@@ -859,9 +909,47 @@ pub(crate) async fn enable_qresync(
 pub(crate) struct PooledConn {
     member: Option<PoolMember>,
     pool: Arc<PoolInner>,
+    /// Set when this checkout borrows a retained selection's session
+    /// (`retained.rs`) rather than owning a pool member: the lease keeps the
+    /// selection's generation alive for the borrower, and dropping the
+    /// checkout releases the lease without parking the session, which the
+    /// retained owner keeps.
+    lease: Option<super::retained::HeldLease>,
 }
 
 impl PooledConn {
+    /// A checkout that borrows the retained selection `lease` holds. Its
+    /// connection is the retained session; dropping it gives the lease back
+    /// and never parks the session.
+    pub(crate) fn leased(pool: &Pool, lease: super::retained::HeldLease) -> Self {
+        Self {
+            member: Some(PoolMember {
+                conn: lease.connection(),
+                selected: None,
+            }),
+            pool: Arc::clone(&pool.inner),
+            lease: Some(lease),
+        }
+    }
+
+    /// For a checkout on a retained selection, wait for that selection's
+    /// mutation turn (see `retained.rs`); an ordinary checkout owns its
+    /// session and needs none.
+    pub(crate) async fn mutation_turn(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        match &self.lease {
+            Some(lease) => Some(lease.mutation_turn().await),
+            None => None,
+        }
+    }
+
+    /// Take this checkout's session out of the pool for good: it is never
+    /// parked when the checkout drops. Its session permit stays with its
+    /// driver, so the physical cap still counts it; `Pool::adopt` or
+    /// `Pool::retire_detached` ends the detachment.
+    pub(crate) fn detach(mut self) -> Arc<ImapConnection> {
+        assert!(self.lease.is_none(), "a leased checkout owns no member");
+        self.member.take().expect("pooled connection present").conn
+    }
     /// The live connection of this checkout.
     ///
     /// Panics if the member has been taken: after `discard()`, or after a
@@ -984,6 +1072,10 @@ impl Drop for PooledConn {
         let Some(member) = self.member.take() else {
             return;
         };
+        if self.lease.is_some() {
+            // The retained owner keeps the session; only the lease goes.
+            return;
+        }
         if matches!(
             member.conn.session_state(),
             crate::connection::SessionState::Logout

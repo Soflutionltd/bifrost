@@ -613,7 +613,9 @@ async fn result_mutation(
                 done.push(FolderEffect {
                     ids: window
                         .iter()
-                        .filter(|id| id.uidvalidity == *epoch && uids.contains(&id.uid.get()))
+                        .filter(|id| {
+                            (id.held, id.uidvalidity) == *epoch && uids.contains(&id.uid.get())
+                        })
                         .map(|id| id.id.clone())
                         .collect(),
                     effect: StepEffect::MarkedDeleted,
@@ -635,9 +637,9 @@ async fn result_mutation(
                     .iter()
                     .find(|id| id.id.0 == item.0)
                     .expect("engine answers under submitted identity");
-                let expunge_failed = marked_deleted
-                    .iter()
-                    .any(|(epoch, uids)| *epoch == id.uidvalidity && uids.contains(&id.uid.get()));
+                let expunge_failed = marked_deleted.iter().any(|(epoch, uids)| {
+                    *epoch == (id.held, id.uidvalidity) && uids.contains(&id.uid.get())
+                });
                 let stage = if expunge_failed {
                     Some(StepEffect::Deleted)
                 } else if matches!(
