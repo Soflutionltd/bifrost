@@ -271,13 +271,6 @@ face.
   deployment contract ("this forward proxy is the only authenticator") or
   transport-level attribution of the challenge. Plain-http mail origins are
   rare in enterprise deployments; weigh before building.
-- **Registration push lanes never park on any terminal class.**
-  `crates/sync/src/push/supervisor.rs`, `drive_lane`: the park branch requires
-  a Connection lane, so a Registration lane (Graph subscriptions, Google watch)
-  that fails terminally backs off with `down()` and reruns, for every terminal
-  class. The proxy case is now held by net's latch; whether other terminal
-  classes (AuthLost, permission refusals) should park a Registration lane is an
-  open product question.
 - **Moves, copies and renames still derive DedupeByClientId on a
   PartialResponse.** The destroy family dropped it
   (`AccountOperation::reconcile_dedupes_by_client_id`); `BulkMove`,
@@ -381,15 +374,6 @@ face.
 
 Narrow edge cases, audits with no known defect, and design work.
 
-- **reference/sync.md's Control section names writer and control functions
-  that no longer exist.** It cites `SyncControl::publish_checkpoint` (the code
-  has `publish_checkpoint_if_fence` and its siblings), names `put_change_cursor`
-  and `put_backfill` as the ack write (the ack path writes through
-  `apply_transition`), and says `persist_ack_request` answers `Durable` or
-  `SentinelWithheld` (its outcomes are `Committed`, `AlreadyPersisted` and
-  `Withheld`). Found by the pause-generation scout by grepping
-  `crates/sync/src`.
-
 - **A fusion page checkpoint naming another scope is published before any
   scope check.** `crates/sync/src/multiplexer/fusion.rs` (the page arm checks
   only the envelope; `finalize` checks the terminal cursor's scope after its
@@ -454,10 +438,6 @@ Narrow edge cases, audits with no known defect, and design work.
   snapshot after H acknowledges. Reported by a cold review of the lineage
   change; drop the scope's entries when a begin commits.
 
-- **The JMAP reschedule replacement-create uncertainty has no test.**
-  The `reschedule_send` replacement-create leg in
-  `crates/jmap/src/sync/pim/submission.rs` raises a 5xx to `Uncertain`, and
-  no test fails when that change is reverted.
 - **`HydratedObjectKind::FlagsOnly` has no carrier for a server version.**
   A flags-only hydration (`crates/jmap/src/sync/hydrate.rs`) cannot return the
   `Email/get` state its flags came from, because the shared

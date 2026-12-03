@@ -231,78 +231,79 @@ committed insert and removal to control, or only surviving ack-earned rows,
 which would mean non-ack overwrites and removals invalidate the snapshot
 entries they replace.
 
-## BUG-337 - Overlapping `checkpoint_now` calls can lose the latch under a waiter
+## BUG-349 - Page and backfill publishers can count receivers on a gate bound to another ledger
 
-**Reported by:** the pause-generation fix (lateral, from a spar review; read
+**Reported by:** a cold review of the repair ledger-binding fix (lateral; traced
 from source, not reproduced).
 
-`Boundary::request_checkpoint` in `crates/sync/src/cancel/boundary.rs` hands a
-second concurrent caller `Some(CheckpointNow)` when the latch is already set,
-so that caller owns no installation. When the first caller's
-`CheckpointLatchGuard` (`crates/sync/src/control.rs`) drops, it restores the
-displaced request (say `Run`) while the second waiter still depends on the
-latch. New work is admitted, and the second waiter can then accept a quiescence
-observed while that work runs. `restore_if_current` compares only the enum
-value, so it cannot tell two installations apart either: after an intervening
-`resume` and a third request, the first caller's restore can clear the third
-request's latch. The fix needs latch ownership that survives overlapping
-requests (a holder count or per-installation identity).
+The repair send now refuses a gate bound to a ledger other than the minting
+one (`ChangeDelivery::publish_acknowledgeable_on` in
+`crates/sync/src/delivery/mod.rs`), but the other producer doors do not.
+`PagePublisher::publish_page_claimed` registers on the publisher's own ledger
+and sends through `ChangeDelivery::publish_inventory_if_fence`, which counts the
+gate's numbered receivers whatever ledger the gate is bound to; the public
+`ChangeDelivery::publish_backfill` likewise takes a gate and a ledger
+independently and stamps the supplied ledger with the gate's receiver numbers.
+Sequence: bind the gate to ledger B, build a publisher on control A, publish a
+checkpoint-bearing page. The send reports delivered, so A keeps the checkpoint
+pending; drop every receiver, and departure sweeps B, leaving A's entry with
+nobody who can acknowledge it. `checkpoint_now` on A then waits forever. The
+engine's own wiring pairs one gate with one ledger, so only a standalone
+producer reaches this. Fix: the same identity check under the delivery lock in
+`publish_inventory_if_fence` and `publish_backfill`, refusing before the send.
+The low-level-doors todo entry covers `drive_changes_stream` with
+`control: None`; this is the `control: Some(A)` over a B-bound gate case.
 
-## BUG-338 - A reattach insert overwrites a cursor acknowledged during its own establishment
+## BUG-350 - The orphan retrier's topology bump re-wakes a terminally parked push lane
 
-**Reported by:** the replayed-acknowledgement promotion fix (lateral, from a
-spar review; read from source, not reproduced).
+**Reported by:** the spar and cold review of the Registration-lane park change
+(lateral; traced from source, not reproduced).
 
-`crates/sync/src/engine/reattach/transaction.rs` writes the replacement's
-cursors through `ReattachInsert` only for scopes that had no stored cursor when
-the reattach began, and says its abort can therefore compensate by plain
-deletion. But the same code notes that a replacement inventory pass broadcasts
-checkpoint-bearing batches before the insert. The consumer can acknowledge one
-of those batches, and the writer commits cursor X. `reattach_insert`
-(`crates/sync/src/engine/writer/provisional.rs`) then overwrites X with the
-replacement cursor Y and marks it provisional. If the reattach aborts, the
-abort deletes Y, and the acknowledged position X is gone. The next attach
-re-inventories the scope. That cost is a re-inventory, not lost mail. The insert
-needs a writer-ordered check that the scope is still eligible for a provisional
-insert, and a disposition for a durable row that won the race.
+`PushSupervisor::park` (`crates/sync/src/push/supervisor.rs`) wakes a lane
+parked on a terminal session failure (every kind but
+`ProxyCredentialsRejected`) on any engine topology bump.
+`run_orphan_teardown_retrier` (`crates/sync/src/engine/orphan_teardown.rs`)
+bumps topology around each delete attempt, including one that fails and leaves
+the orphan registered. So with an orphan outstanding, a lane parked on, say, a
+revoked permission reopens its session on the orphan timer, re-sends the
+refused request and broadcasts `PushDegraded` again, with nothing about its
+credentials or subscriptions changed. True for Connection lanes since the park
+existed, and now for Registration lanes too (which before re-ran on every
+backoff, so this is fewer retries than they made). Fix direction: wake only on a
+topology change that could repair the failure - a successful subscribe or
+unsubscribe - not on a failed orphan delete.
 
-## BUG-339 - A standalone repair pass can publish through a gate bound to another ledger
+## BUG-352 - JMAP thread-target mutations expand an uncorrelated Thread row
 
-**Reported by:** the repair-pairing rework (lateral, from a spar review; read
-from source, not reproduced).
+The `MutationTarget::Thread` arm in `crates/jmap/src/sync/pim/mail_mutation.rs`
+requests one Thread id and takes the last returned row with
+`GetResponse::pop`, without checking the row's id or the `notFound` lane. A
+reply carrying an unrelated Thread hands its `emailIds` to the mutation, so a
+move, flag or destroy can land on a different conversation; a silent or
+contradictory answer is not distinguished from a miss. The same uncorrelated
+`pop` reads the single Thread and Email in `crates/jmap/src/sync/pim/message.rs`
+(read paths, so a wrong row is shown rather than written). Correlate through
+`GetResponse::answer` the way `reschedule_send` now does, and test an
+unrelated-only answer.
 
-`run_repair_pass` (`crates/sync/src/repair.rs`) hands the writer a delivery
-gate. The writer mints the repair token on its own coverage ledger, which
-`WriterHandle::spawn` takes from its `SyncControl`. `ChangeDelivery::subscribe`
-binds the gate to whatever ledger its first numbered subscriber supplied. A
-standalone caller can pair a writer on ledger A with a gate bound to ledger B.
-`publish_acknowledgeable` then counts B's receivers and reports a token minted
-by A as delivered, so lag and departure act on B while the claim and the parked
-proof live on A. Before the rework the pass minted on a caller-supplied
-coverage, which had the same mismatch. The writer turn should check the gate's
-binding against its own ledger under the delivery lock before sending.
+## BUG-353 - JMAP reschedule races a concurrent reschedule into two live replacements
 
-## BUG-340 - JMAP reschedule can use a different submission's Email
+`reschedule_send` in `crates/jmap/src/sync/pim/submission.rs` reads the
+submission without requiring `undoStatus: pending` and cancels it without
+`ifInState`. Two callers rescheduling the same handle can both read the
+pending row; a server that acknowledges the second `canceled` patch as an
+already-satisfied update lets both create a replacement, so the message is
+sent twice. Require `pending` on the read and guard the cancel with the read's
+state, retrying on `stateMismatch` only after a fresh read.
 
-`reschedule_send` in `crates/jmap/src/sync/pim/submission.rs` requests
-one EmailSubmission id but takes the last row with `GetResponse::pop`
-without correlating it to that id or the `notFound` lane. It then reads
-the returned row's Email and envelope, cancels the requested submission,
-and creates a replacement from the returned row. A reply containing an
-unrelated submission can therefore replace the requested schedule with a
-different message. Correlate the submission read before any write and
-exercise unrelated, missing and contradictory answers in process.
+## BUG-354 - GetResponse::answer picks the first of duplicate matching rows
 
-## BUG-341 - JMAP reschedule drops the original identity and envelope parameters
-
-`reschedule_send` in `crates/jmap/src/sync/pim/submission.rs` rebuilds
-the replacement from the original envelope's address strings and the new
-`holduntil`. It omits the original `identityId` and all other envelope
-parameters, including recipient parameters. A send scheduled with a selected
-Identity can therefore lose that selection or have its replacement rejected
-after the original was canceled. An Outlook user changing the send time
-expects to keep the original sending identity and delivery options. Preserve
-the returned identity and envelope fields and change only the scheduling
-parameter.
-
-- [RFC 8621, section 7](https://www.rfc-editor.org/rfc/rfc8621.html#section-7)
+`GetResponse::answer` in `crates/jmap/src/core/get.rs` uses `find`, so a reply
+listing the same id twice with different contents silently resolves to the
+first row. Every correlated reader, including the reschedule preflight whose
+row decides which Email is rescheduled, inherits list order as its answer.
+Treat more than one matching row as a contradicted answer. Related, in the
+same function's caller: `reschedule_not_found` in
+`crates/jmap/src/sync/error.rs` reports both a missing submission and a
+missing linked Email as `NotFound(Message)` with no scope, so a caller cannot
+tell which one vanished.
