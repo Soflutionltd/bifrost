@@ -264,35 +264,50 @@ face.
   `Retained` / `PossiblyRetained` / `DestroyFailed`, so a sent message never
   sits sendable in Drafts unseen. The low-priority `.ok()` staging-Email entry
   would fold in as the same record on the failure path. Revisit with the owner.
-- **A proxy 407 on the ordinary HTTP path is not classified.** Only the JMAP
-  WebSocket handshake (net's own `connect_tunnel`) produces
-  `Transport(ProxyAuthentication)` / terminal `ProxyCredentialsRejected`.
-  Every other request goes through reqwest's proxy support, and net has no
-  407 handling there (a grep for `407` in `crates/net` finds only
-  `proxy.rs`). Unexamined how reqwest surfaces a CONNECT 407 for an HTTPS
-  origin; if it is a connect error it likely lands as transient
-  `Transport(Network)`, so the polling lanes would re-send rejected proxy
-  credentials on backoff indefinitely - the directory-lockout loop the
-  WebSocket fix closed. Verify what reqwest returns and, if it is
-  recognisable, map it in net's error classification to the same kind.
-- **Terminal push parking can re-send rejected proxy credentials once per
-  topology wake.** `crates/sync/src/push/supervisor.rs`, the terminal arm of
-  the lane loop: a parked connection lane re-attempts on any push topology
-  change (a consumer `push_subscribe`, or the orphan-teardown worker's bump in
-  `crates/sync/src/engine/orphan_teardown.rs`). For
-  `ProxyCredentialsRejected` each wake is one CONNECT with the same snapshot
-  credentials. Bounded (no loop without a wake; JMAP's unsubscribe of a
-  failed WebSocket settles locally, so the teardown timer does not keep
-  firing), so not fixed with the 407 reclassification. A "park until the
-  transport is rebuilt with fresh proxy settings" rule would need a signal
-  the engine does not have (a reattach can reuse an injected `Net`).
-- **JMAP's handshake mapping flattens future `TunnelError` variants.**
-  `websocket_handshake_error` in `crates/jmap/src/sync/error.rs` ends in
-  `Some(_) | None => Transport(Network)`; `TunnelError` is
-  `#[non_exhaustive]`, so a variant net adds later silently becomes a
-  transient network error with no compiler prompt. Same-workspace crates
-  could match it exhaustively behind a test or a net-side classification
-  helper.
+- **A rejected proxy password has no latch; automatic callers re-send it at
+  their own cadence.** A CONNECT 407 now classifies as the terminal
+  `ProxyCredentialsRejected` on every HTTP path, polling scopes park on it,
+  and a parked push connection lane waits for its generation. What still
+  re-sends the same proxy credentials without a user act: the orphan
+  teardown retrier (`crates/sync/src/engine/orphan_teardown.rs`, every
+  interval, a teardown request through the same proxy); Registration push
+  lanes, which back off and rerun on a terminal failure instead of parking
+  (`crates/sync/src/push/supervisor.rs`); the automatic `RestartAccount`
+  reopen loop (`crates/sync/src/engine/reattach/transaction.rs`), which can
+  retry `factory.open` and installs a replacement generation that redials;
+  and the OAuth refresher (`crates/net/src/auth.rs`), where the terminal
+  pacing is a quiet interval for one coordinator, not a minimum gap: a
+  forced refresh after an origin 401 bypasses `refresh_not_before`, token
+  expiry ends the fallback deferral early, and several coordinators can share
+  one proxy. A latch keyed to the effective proxy route and credentials,
+  owned where the routing snapshot lives (net's `proxy::Routing`), with a
+  reset when the issuer transport is rebuilt, would close all of them; no
+  such reset signal exists today, and a latch without one strands a consumer
+  that reuses a token source across a `Net` rebuild. Enterprise expectation:
+  surface the proxy-settings problem once and keep paths that bypass the
+  proxy working, without re-sending a directory password into a lockout.
+- **A forced refresh joining a failing proactive flight is handed the token
+  the origin just rejected.** `crates/net/src/auth.rs`, `drive_refresh`: the
+  flight's initiator decides whether a fallback token exists and the driver
+  fans one result out to every waiter. A request that got a 401 calls
+  `refresh_if_unchanged` with the rejected token; if it joins a proactive
+  refresh whose issuer call fails transiently (or with a proxy 407), it
+  receives the cached fallback - the same rejected token - spends its auth
+  retry on it, and the second 401 reports `AuthLost`, a reauthorization
+  prompt for what was an issuer outage or a proxy refusal. A forced waiter
+  needs the flight's failure, not the fallback. Independent of proxies.
+- **A 407 arriving as a response is not classified as a proxy refusal.** A
+  plain-http origin reached through a forward proxy gets the proxy's 407 as
+  an ordinary response, which `classify_status` sends to
+  `Server(Error { status: 407 })`. Mapping 407 to
+  `Transport(ProxyAuthentication)` in the status table is not the fix: every
+  response path stamps `Attempt(Acknowledged)`, which the builder refuses with
+  a Transport kind (`TransportAcknowledged`, and net's `finish` panics). It
+  also needs provenance - a 407 over a direct or already-tunnelled connection
+  does not prove the configured proxy refused - and it must be intercepted
+  before the retry loop (`RetryPolicy.statuses` is configurable) and before
+  DAV's 4xx-as-data pass-through. Needs the request's routing decision at the
+  response site.
 - **Moves, copies and renames still derive DedupeByClientId on a
   PartialResponse.** The destroy family dropped it
   (`AccountOperation::reconcile_dedupes_by_client_id`); `BulkMove`,

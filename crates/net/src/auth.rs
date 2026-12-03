@@ -559,6 +559,13 @@ impl OAuthRefresher {
             }
             Err(err) => {
                 let terminal = is_terminal_auth_error(&err);
+                // A proxy refusing CONNECT with 407 does not end the cached
+                // token (a route that bypasses the proxy may still serve it),
+                // but every retry re-sends the rejected proxy password, so
+                // both the fallback deferral and the backoff take the
+                // terminal pacing rather than the short proactive retry.
+                // This paces one coordinator; it is not a latch.
+                let proxy_rejected = err.is_proxy_authentication_refusal();
                 let can_fallback = !terminal
                     && fallback
                         .as_ref()
@@ -570,7 +577,12 @@ impl OAuthRefresher {
                         token: token.clone(),
                         refreshed_at,
                         refresh_not_before: Some(
-                            tokio::time::Instant::now() + PROACTIVE_REFRESH_RETRY_DELAY,
+                            tokio::time::Instant::now()
+                                + if proxy_rejected {
+                                    TERMINAL_REFRESH_RETRY_DELAY
+                                } else {
+                                    PROACTIVE_REFRESH_RETRY_DELAY
+                                },
                         ),
                     };
                     drop(state);
@@ -587,7 +599,7 @@ impl OAuthRefresher {
                 *state = RefreshState::Backoff {
                     error: Arc::clone(&shared),
                     retry_at: tokio::time::Instant::now()
-                        + failed_refresh_delay(consecutive, terminal),
+                        + failed_refresh_delay(consecutive, terminal || proxy_rejected),
                 };
                 drop(state);
                 for waiter in waiters {
@@ -1219,6 +1231,84 @@ mod tests {
             "a hard refusal must not be re-asked before the long interval"
         );
 
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(refresher.token().await.is_err());
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+    }
+
+    struct ProxyRefusedRefreshSource {
+        calls: AtomicUsize,
+    }
+
+    impl TokenSource for ProxyRefusedRefreshSource {
+        fn current(&self) -> AccountFuture<Result<AccessToken, Error>> {
+            self.refresh()
+        }
+
+        fn refresh(&self) -> AccountFuture<Result<AccessToken, Error>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(Error::ProxyAuthentication) })
+        }
+    }
+
+    /// The token endpoint sits behind the same proxy. A CONNECT 407 there
+    /// is the proxy refusing the user's proxy password: re-asking at the
+    /// one-second transient floor re-sends it into a directory lockout, and
+    /// reporting it as a transient refresh failure keeps the engine polling.
+    /// It takes the long interval and projects to the terminal proxy
+    /// verdict, with no attempt evidence for the outer request.
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_refused_refresh_is_paced_and_projects_to_the_proxy_verdict() {
+        use bifrost_types::{AccountErrorKind, Cause, RecoveryClass, TransportErrorKind};
+        let source = Arc::new(ProxyRefusedRefreshSource {
+            calls: AtomicUsize::new(0),
+        });
+        let refresher = OAuthRefresher::new(Arc::clone(&source) as Arc<dyn TokenSource>);
+
+        let error = refresher.token().await.expect_err("the proxy refused");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        let error = crate::token_source_account_error(
+            error,
+            bifrost_types::Protocol::Graph,
+            bifrost_types::AccountOperation::SyncChanges,
+        );
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Transport(TransportErrorKind::ProxyAuthentication)
+        );
+        assert_eq!(error.recovery(), &RecoveryClass::ProxyCredentialsRejected);
+        assert_eq!(error.telemetry_fields().status, Some(407));
+        assert!(
+            !error
+                .chain()
+                .iter()
+                .any(|cause| matches!(cause, Cause::Attempt(_)))
+        );
+
+        // A token source that wraps an inner refresher's failure again must
+        // not flatten the refusal back into a transient refresh failure.
+        let nested = Error::RefreshFailed {
+            retry_after: None,
+            source: Arc::new(Error::RefreshFailed {
+                retry_after: None,
+                source: Arc::new(Error::ProxyAuthentication),
+            }),
+        };
+        assert!(nested.is_proxy_authentication_refusal());
+        let nested = crate::token_source_account_error(
+            nested,
+            bifrost_types::Protocol::Graph,
+            bifrost_types::AccountOperation::SyncChanges,
+        );
+        assert_eq!(nested.recovery(), &RecoveryClass::ProxyCredentialsRejected);
+
+        tokio::time::advance(TERMINAL_REFRESH_RETRY_DELAY - Duration::from_millis(1)).await;
+        assert!(refresher.token().await.is_err());
+        assert_eq!(
+            source.calls.load(Ordering::SeqCst),
+            1,
+            "a rejected proxy password must not be re-sent at the transient cadence"
+        );
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(refresher.token().await.is_err());
         assert_eq!(source.calls.load(Ordering::SeqCst), 2);

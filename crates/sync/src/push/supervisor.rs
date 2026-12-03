@@ -270,6 +270,46 @@ impl PushSupervisor {
             }
         }
     }
+    /// Hold a parked connection lane. Returns `true` when a topology change
+    /// (only when `wake_on_topology`) should re-attempt the session, `false`
+    /// when the lane must stop. Queued recovery directives keep flowing while
+    /// parked: a `UnitFailed` can enqueue one just before the session's
+    /// terminal failure, and a park that only watched topology stranded it
+    /// for the life of the generation.
+    async fn park(
+        &self,
+        wake_on_topology: bool,
+        topology: &mut watch::Receiver<crate::engine::PushTopologyGeneration>,
+        topo_seen: crate::engine::PushTopologyGeneration,
+        pending: &mut VecDeque<ReopenRequest>,
+        stop: &CancellationToken,
+        boundary: &mut BoundaryView,
+    ) -> bool {
+        if wake_on_topology && *topology.borrow_and_update() != topo_seen {
+            return true;
+        }
+        let mut topology_live = wake_on_topology;
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return false,
+                permit = self.reopen_tx.reserve(), if !pending.is_empty() && boundary.peek() == BoundaryRequest::Run => {
+                    let Ok(permit) = permit else { return false; };
+                    permit.send(pending.pop_front().expect("pending directive").into());
+                }
+                _ = boundary.changed(), if !pending.is_empty() => {},
+                changed = topology.changed(), if topology_live => {
+                    if changed.is_ok() {
+                        return true;
+                    }
+                    // The slot dropped its topology sender: nothing can
+                    // unpark this lane except its generation.
+                    topology_live = false;
+                }
+            }
+        }
+    }
+
     /// Run one lane until its generation stops; returns the lane's final
     /// consecutive-failure count, which seeds the same lane id on the next
     /// generation. A lane that stops outside a live session (in a backoff,
@@ -466,16 +506,37 @@ impl PushSupervisor {
                     }
                     // `failure` already set Parked for a terminal connection.
                     if action == LaneAction::Terminal && connection {
-                        if *topology.borrow_and_update() == topo_seen {
-                            tokio::select! {
-                                () = stop.cancelled() => return backoff.failures(),
-                                changed = topology.changed() => if changed.is_err() {
-                                    // The slot dropped its topology sender: nothing
-                                    // can unpark this lane except its generation.
-                                    stop.cancelled().await;
-                                    return backoff.failures();
-                                },
-                            }
+                        // A topology change (a subscribe, or the orphan
+                        // retrier's bump, which fires on its own timer even
+                        // when teardown fails) can repair some terminal
+                        // conditions, so it re-attempts the session. It cannot
+                        // repair a proxy refusing the user's credentials:
+                        // proxy settings live in the `Net`, fixed at
+                        // construction, so only a new generation can carry
+                        // new ones. Waking on topology re-sent the rejected
+                        // (often directory) password once per wake, so that
+                        // lane stays parked for the life of its generation.
+                        // A replacement generation may reuse an injected
+                        // `Net` and try once more; this is one park per
+                        // generation, not a latch.
+                        let wake_on_topology = !last_error.as_ref().is_some_and(|e| {
+                            matches!(
+                                e.recovery(),
+                                bifrost_types::RecoveryClass::ProxyCredentialsRejected
+                            )
+                        });
+                        if !self
+                            .park(
+                                wake_on_topology,
+                                &mut topology,
+                                topo_seen,
+                                &mut pending,
+                                &stop,
+                                &mut boundary,
+                            )
+                            .await
+                        {
+                            return backoff.failures();
                         }
                         continue;
                     }

@@ -468,14 +468,19 @@ impl DavDispatch {
     /// DAV's explicit account throttle scope to
     /// `bifrost_net::into_account_error_with_throttle_scope`. It maps `AuthLost`
     /// to `Auth(ReauthorizationRequired)` and `RefreshFailed` to
-    /// `Auth(RefreshTransient)`. Only the remainder keeps the `Unsent` transport
+    /// `Auth(RefreshTransient)`. A token source whose own issuer request met a
+    /// proxy CONNECT 407 (`ProxyAuthentication`, possibly under attempt history)
+    /// goes there too, to the terminal `Transport(ProxyAuthentication)`: folded
+    /// into the generic transport error it would retry and re-send the rejected
+    /// proxy password. Only the remainder keeps the `Unsent` transport
     /// classification, which is correct for it: no request left this process and
     /// there is nothing at the target to reconcile against.
     fn token_read_error(&self, error: NetError, operation: AccountOperation) -> AccountError {
         if matches!(
             error,
             NetError::AuthLost { .. } | NetError::RefreshFailed { .. }
-        ) {
+        ) || error.is_proxy_authentication_refusal()
+        {
             return into_account_error(error, self.protocol, operation);
         }
         transport_error(
@@ -2849,6 +2854,19 @@ mod tests {
             "a failed refresh is transient auth, not transport: {:?}",
             refresh.kind()
         );
+
+        // A token source whose own issuer request met a proxy CONNECT 407:
+        // folded into the generic transport error it would retry and re-send
+        // the rejected proxy password.
+        let proxy = bearer_dispatch(|| NetError::ProxyAuthentication)
+            .auth_headers(&format!("{BASE}/cal/"), AccountOperation::EventUpdate)
+            .await
+            .expect_err("a proxy-refused token read cannot mint a credential");
+        assert_eq!(
+            proxy.kind(),
+            &AccountErrorKind::Transport(bifrost_types::TransportErrorKind::ProxyAuthentication)
+        );
+        assert_eq!(proxy.recovery(), &RecoveryClass::ProxyCredentialsRejected);
 
         let other = bearer_dispatch(|| NetError::Cancelled)
             .auth_headers(&format!("{BASE}/cal/"), AccountOperation::EventUpdate)

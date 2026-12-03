@@ -92,6 +92,10 @@ fn translate(error: Error, ctx: NetErrorContext, policy: &HttpErrorPolicy) -> Ac
             let commit = evidence.verdict();
             let (attempts, mut ledger) = evidence.into_parts();
             ledger.record_error(&source, true);
+            // `ProxyAuthentication` is deliberately absent: a CONNECT refusal
+            // is Unsent, so a MayHaveCommitted ledger beside it can only come
+            // from an earlier attempt, and must still project to a partial
+            // response (the proxy cause and status ride along in the chain).
             let lone_transport = attempts.is_empty()
                 && matches!(
                     source.as_ref(),
@@ -210,6 +214,7 @@ fn translate(error: Error, ctx: NetErrorContext, policy: &HttpErrorPolicy) -> Ac
             message,
             transmission_state,
         } => transport_or_partial(&ctx, TransportErrorKind::Tls, message, transmission_state),
+        Error::ProxyAuthentication => proxy_authentication(&ctx),
         Error::Status {
             code,
             body,
@@ -402,6 +407,26 @@ fn transport_or_partial(
     finish(push_attempt(builder, transmission_state), ctx)
 }
 
+/// The selected proxy refused CONNECT with 407. The kind derives the
+/// terminal `ProxyCredentialsRejected`: an enterprise user whose proxy
+/// refuses their directory password expects a proxy-settings prompt, not a
+/// mail-password prompt and not a background loop re-sending the rejected
+/// password into a lockout. Status 407 is kept as structured evidence, the
+/// same as the WebSocket handshake's mapping.
+fn proxy_authentication(ctx: &NetErrorContext) -> AccountError {
+    let text = DiagnosticText::support_only(Error::ProxyAuthentication.to_string());
+    let builder = base_builder(
+        ctx,
+        PrimaryCause::Transport(TransportCause::new(
+            TransportErrorKind::ProxyAuthentication,
+            Some(text.clone()),
+        )),
+    )
+    .status(Some(407))
+    .text(text);
+    finish(push_attempt(builder, TransmissionState::Unsent), ctx)
+}
+
 fn auth_lost(
     ctx: &NetErrorContext,
     transmission_state: Option<TransmissionState>,
@@ -424,6 +449,25 @@ fn refresh_failed(
     retry_after: Option<RetryHint>,
     source: &Error,
 ) -> AccountError {
+    // The token endpoint sits behind the same proxy. A CONNECT 407 there is
+    // the proxy refusing the user's proxy credentials, not a transient token
+    // problem: project it to the terminal ProxyCredentialsRejected so the
+    // engine stops re-sending them. No Attempt cause is pushed: the issuer's
+    // CONNECT says nothing about the outer request, which may already hold a
+    // 401 or earlier attempt evidence of its own.
+    if source.is_proxy_authentication_refusal() {
+        let text = DiagnosticText::support_only("OAuth refresh failed: proxy refused CONNECT");
+        let builder = base_builder(
+            ctx,
+            PrimaryCause::Transport(TransportCause::new(
+                TransportErrorKind::ProxyAuthentication,
+                Some(text.clone()),
+            )),
+        )
+        .status(Some(407))
+        .text(text);
+        return finish(builder, ctx);
+    }
     let mut builder = base_builder(ctx, PrimaryCause::Auth(AuthCause::RefreshTransient))
         .text(DiagnosticText::support_only("OAuth refresh failed"));
 
@@ -763,6 +807,12 @@ fn support_cause_from_source(error: &Error) -> Option<Cause> {
         Error::Tls { .. } => Some(Cause::Transport(TransportCause::new(
             TransportErrorKind::Tls,
             Some(DiagnosticText::support_only("token source TLS failure")),
+        ))),
+        Error::ProxyAuthentication => Some(Cause::Transport(TransportCause::new(
+            TransportErrorKind::ProxyAuthentication,
+            Some(DiagnosticText::support_only(
+                "token source proxy authentication failure",
+            )),
         ))),
         Error::AuthLost { .. } => Some(Cause::Auth(AuthCause::ReauthorizationRequired)),
         Error::RefreshFailed { .. } => Some(Cause::Auth(AuthCause::RefreshTransient)),

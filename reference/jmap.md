@@ -1729,7 +1729,9 @@ arrived) and, unless its primary cause already is one, the typed
   require reconciliation.
 - A handshake routed through a proxy CONNECT tunnel keeps net's typed
   `TunnelError` in the source chain, and it is classified before the generic
-  handshake mapping: a 407 -> `Transport(ProxyAuthentication)`, which derives
+  handshake mapping, by net's own `TunnelError::primary_cause` (exhaustive
+  inside net, so a variant net adds cannot fall into JMAP's generic network
+  arm; JMAP attaches only its fixed labels): a 407 -> `Transport(ProxyAuthentication)`, which derives
   the terminal `ProxyCredentialsRejected` with `CheckProxySettings`, never
   `AuthLost`: the proxy refused, not the JMAP origin, so the user is asked to
   fix the proxy credentials rather than reauthorize the mail account, and the

@@ -1728,6 +1728,8 @@ fn transport_error_is_replayable(error: &Error, idempotent: bool) -> bool {
             transmission_state, ..
         }
         | Error::Timeout { transmission_state } => transmission_state,
+        // `ProxyAuthentication` (a CONNECT 407) lands here deliberately: a
+        // retry re-sends the rejected proxy password.
         _ => return false,
     };
     idempotent || *state == TransmissionState::Unsent
@@ -1742,6 +1744,9 @@ pub(crate) fn send_error_to_error(e: reqwest::Error) -> Error {
             field: "request",
             detail: message,
         };
+    }
+    if connect_proxy_authentication_refused(&e) {
+        return Error::ProxyAuthentication;
     }
     if native_tls_error_in_source_chain(&e) {
         return Error::Tls {
@@ -1771,6 +1776,37 @@ pub(crate) fn send_error_to_error(e: reqwest::Error) -> Error {
         transmission_state: TransmissionState::InFlight,
         source: Some(Box::new(e)),
     }
+}
+
+/// The text hyper-util renders for its CONNECT 407 tunnel error.
+///
+/// reqwest tunnels an HTTPS origin through an HTTP proxy with hyper-util's
+/// `Tunnel`, whose `TunnelError::ProxyAuthRequired` lives in a private module:
+/// the type is unnameable, so it cannot be downcast and its `Display` is the
+/// only handle. `connect_407_through_reqwest_is_proxy_authentication` drives
+/// the real `Tunnel` through a real reqwest client, so a hyper-util upgrade
+/// that rewords this fails that test rather than silently reclassifying a
+/// rejected proxy password as a transient network error.
+const HYPER_UTIL_TUNNEL_407: &str = "tunnel error: proxy authorization required";
+
+/// Whether reqwest's connect failure is the selected proxy refusing CONNECT
+/// with 407. Only the direct source of hyper-util's typed connect error is
+/// compared, so a matching string elsewhere in an unrelated connector chain
+/// does not qualify.
+fn connect_proxy_authentication_refused(e: &reqwest::Error) -> bool {
+    if !e.is_connect() {
+        return false;
+    }
+    let mut current: Option<&(dyn StdError + 'static)> = Some(e);
+    while let Some(err) = current {
+        if let Some(client) = err.downcast_ref::<hyper_util::client::legacy::Error>() {
+            return client.is_connect()
+                && StdError::source(client)
+                    .is_some_and(|source| source.to_string() == HYPER_UTIL_TUNNEL_407);
+        }
+        current = err.source();
+    }
+    false
 }
 
 // RFC 9113 section 8.7: REFUSED_STREAM guarantees no processing. Wrapped
@@ -2504,6 +2540,198 @@ mod tests {
             max_backoff: Duration::ZERO,
             ..RetryPolicy::default()
         }
+    }
+
+    type BoxError = Box<dyn StdError + Send + Sync>;
+
+    /// Hands hyper-util's `Tunnel` one end of an in-memory duplex.
+    #[derive(Clone)]
+    struct DuplexConnector(Arc<std::sync::Mutex<Option<tokio::io::DuplexStream>>>);
+
+    impl tower::Service<http::Uri> for DuplexConnector {
+        type Response = hyper_util::rt::TokioIo<tokio::io::DuplexStream>;
+        type Error = std::io::Error;
+        type Future = std::future::Ready<Result<Self::Response, std::io::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), std::io::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: http::Uri) -> Self::Future {
+            let io = self.0.lock().unwrap().take().expect("one CONNECT per test");
+            std::future::ready(Ok(hyper_util::rt::TokioIo::new(io)))
+        }
+    }
+
+    /// The error hyper-util's real CONNECT tunnel returns when the proxy
+    /// answers `answer`. Its type is private to hyper-util, so it is only
+    /// ever handled boxed - exactly as reqwest handles it.
+    async fn hyper_util_tunnel_error(answer: &'static [u8]) -> BoxError {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut proxy) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let _ = proxy.write_all(answer).await;
+            let mut sink = Vec::new();
+            let _ = proxy.read_to_end(&mut sink).await;
+        });
+        let mut tunnel = hyper_util::client::legacy::connect::proxy::Tunnel::new(
+            http::Uri::from_static("http://proxy.test:3128"),
+            DuplexConnector(Arc::new(std::sync::Mutex::new(Some(client)))),
+        );
+        match tower::Service::call(&mut tunnel, http::Uri::from_static("https://origin.test/"))
+            .await
+        {
+            Ok(_) => panic!("the proxy refused CONNECT"),
+            Err(error) => Box::new(error),
+        }
+    }
+
+    /// A reqwest connector layer that never dials: it fails every connect
+    /// with the real hyper-util tunnel error for `answer`, so reqwest wraps
+    /// it the way its own proxy path does. Generic over the inner service so
+    /// the response type is reqwest's unnameable connection type.
+    #[derive(Clone)]
+    struct FailingConnect<S> {
+        _inner: S,
+        answer: &'static [u8],
+        ran: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl<S, R> tower::Service<R> for FailingConnect<S>
+    where
+        S: tower::Service<R>,
+        S::Response: Send + 'static,
+    {
+        type Response = S::Response;
+        type Error = BoxError;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<S::Response, BoxError>> + Send>,
+        >;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), BoxError>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: R) -> Self::Future {
+            let answer = self.answer;
+            let ran = Arc::clone(&self.ran);
+            Box::pin(async move {
+                ran.store(true, Ordering::SeqCst);
+                Err(hyper_util_tunnel_error(answer).await)
+            })
+        }
+    }
+
+    async fn reqwest_connect_failure(answer: &'static [u8]) -> reqwest::Error {
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let layer_ran = Arc::clone(&ran);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connector_layer(tower::layer::layer_fn(move |inner| FailingConnect {
+                _inner: inner,
+                answer,
+                ran: Arc::clone(&layer_ran),
+            }))
+            .build()
+            .expect("client");
+        let error = client
+            .get("https://origin.test/")
+            .send()
+            .await
+            .expect_err("the connector refuses");
+        assert!(ran.load(Ordering::SeqCst), "the injected connector ran");
+        error
+    }
+
+    /// The bite test for `HYPER_UTIL_TUNNEL_407`: hyper-util's own tunnel,
+    /// wrapped by reqwest, must classify as the terminal proxy refusal, and
+    /// any other CONNECT refusal must stay an ordinary connect failure.
+    #[tokio::test]
+    async fn connect_407_through_reqwest_is_proxy_authentication() {
+        let refused =
+            reqwest_connect_failure(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").await;
+        assert!(matches!(
+            send_error_to_error(refused),
+            Error::ProxyAuthentication
+        ));
+
+        let failed = reqwest_connect_failure(b"HTTP/1.1 500 Internal Server Error\r\n\r\n").await;
+        assert!(matches!(
+            send_error_to_error(failed),
+            Error::Network {
+                transmission_state: TransmissionState::Unsent,
+                ..
+            }
+        ));
+    }
+
+    /// A retry would re-send the rejected proxy password, so a CONNECT 407
+    /// ends the request on its first dispatch, and classifies as the terminal
+    /// proxy-credential failure with status 407.
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_authentication_refusal_is_never_retried() {
+        use bifrost_types::{
+            AccountErrorKind, AccountOperation, RecoveryClass, TransportErrorKind,
+        };
+        let script = ScriptedDispatch::new([
+            Canned::Error(Error::ProxyAuthentication),
+            canned(StatusCode::OK, b"must remain unused"),
+        ]);
+        let account = scripted_account(&script, NetConfig::default(), vec![], two_attempts());
+        let Err(error) = account.get("https://proxied.test/resource").send().await else {
+            panic!("the proxy refused");
+        };
+        assert!(matches!(error.terminal(), Error::ProxyAuthentication));
+        assert_eq!(script.requests().len(), 1);
+
+        let error = crate::token_source_account_error(
+            error,
+            bifrost_types::Protocol::Graph,
+            AccountOperation::SyncChanges,
+        );
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Transport(TransportErrorKind::ProxyAuthentication)
+        );
+        assert_eq!(error.recovery(), &RecoveryClass::ProxyCredentialsRejected);
+        assert_eq!(error.telemetry_fields().status, Some(407));
+    }
+
+    /// A CONNECT refusal is Unsent, so possible-commit evidence beside it
+    /// came from an earlier attempt and must still read back the write, with
+    /// the proxy refusal kept as evidence rather than erasing the earlier one.
+    #[test]
+    fn a_proxy_refusal_after_a_possible_commit_still_projects_a_partial_response() {
+        use bifrost_types::{
+            AccountErrorKind, AccountOperation, ProtocolErrorKind, TransportErrorKind,
+        };
+        let error = crate::token_source_account_error(
+            Error::AttemptHistory {
+                source: Box::new(Error::ProxyAuthentication),
+                evidence: crate::RequestEvidence::new(
+                    Vec::new(),
+                    crate::CommitEvidence::MayHaveCommitted,
+                ),
+            },
+            bifrost_types::Protocol::Graph,
+            AccountOperation::SyncChanges,
+        );
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse)
+        );
+        assert_eq!(error.telemetry_fields().status, Some(407));
+        assert!(error.chain().iter().any(|cause| matches!(
+            cause,
+            bifrost_types::Cause::Transport(transport)
+                if transport.kind == TransportErrorKind::ProxyAuthentication
+        )));
     }
 
     /// A request declared `credential_url` returns no error text naming its

@@ -101,6 +101,11 @@ impl AttemptLedger {
             | Error::Tls {
                 transmission_state, ..
             } => self.record(AttemptOutcome::Transport(*transmission_state), replayable),
+            // The proxy refused CONNECT: nothing reached the origin.
+            Error::ProxyAuthentication => self.record(
+                AttemptOutcome::Transport(TransmissionState::Unsent),
+                replayable,
+            ),
             Error::Status { code, .. } => self.record(AttemptOutcome::Response(*code), replayable),
             Error::UnexpectedResponse { response } => {
                 self.record(AttemptOutcome::Response(response.status), replayable);

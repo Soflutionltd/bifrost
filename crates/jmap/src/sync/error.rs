@@ -2319,44 +2319,23 @@ fn websocket_handshake_error(err: tokio_websockets::Error, ctx: JmapErrorContext
         .and_then(std::io::Error::get_ref)
         .and_then(|source| source.downcast_ref::<bifrost_net::proxy::TunnelError>());
 
+    // A typed proxy refusal is classified by net, exhaustively over its own
+    // enum (a 407 is the terminal ProxyCredentialsRejected, never AuthLost: the
+    // proxy refused, not the JMAP origin, so the push lane parks instead of
+    // re-sending a rejected, often directory, password). Only the absence of a
+    // typed tunnel source falls to the generic network arm, so a variant net
+    // adds later cannot silently become a transient network error here.
     let (primary, status, detail) = match tunnel_error {
-        Some(bifrost_net::proxy::TunnelError::ProxyAuthenticationRequired) => {
-            // The proxy, not the JMAP origin, refused the credentials. Never
-            // AuthLost/Reauthorize: asking an Outlook user for the mail
-            // password when the proxy refused is the wrong remedy. The kind
-            // derives the terminal ProxyCredentialsRejected, so the push lane
-            // parks instead of re-sending a rejected (often directory)
-            // password on backoff.
+        Some(tunnel) => {
+            let (primary, status) =
+                tunnel.primary_cause(DiagnosticText::support_only(message.clone()));
             (
-                PrimaryCause::Transport(TransportCause::new(
-                    TransportErrorKind::ProxyAuthentication,
-                    Some(DiagnosticText::support_only(message.clone())),
-                )),
-                Some(407),
-                format!("proxy authentication failed for WebSocket CONNECT: {message}"),
+                primary,
+                status,
+                format!("proxy CONNECT failed for WebSocket: {message}"),
             )
         }
-        Some(bifrost_net::proxy::TunnelError::ProxyTls { .. }) => (
-            PrimaryCause::Transport(TransportCause::new(
-                TransportErrorKind::Tls,
-                Some(DiagnosticText::support_only(message.clone())),
-            )),
-            None,
-            message,
-        ),
-        Some(bifrost_net::proxy::TunnelError::ProxyRefused { status }) => {
-            // CONNECT returned an HTTP response. Retaining its status in the
-            // existing server-error lane lets central recovery distinguish
-            // permanent refusals from transient 5xx proxy failures.
-            (
-                PrimaryCause::Server(ServerCause::Error {
-                    status: Some(*status),
-                }),
-                Some(*status),
-                format!("proxy refused WebSocket CONNECT: {message}"),
-            )
-        }
-        Some(_) | None => (
+        None => (
             PrimaryCause::Transport(TransportCause::new(
                 TransportErrorKind::Network,
                 Some(DiagnosticText::support_only(message.clone())),

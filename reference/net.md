@@ -1780,7 +1780,25 @@ informational responses before a successful final response, and leaves tunnel
 bytes unread. TLS failures to an HTTPS proxy, HTTP 407, and other non-2xx CONNECT
 responses carry a `proxy::TunnelError` source inside the returned `io::Error`;
 callers can inspect it with
-`error.get_ref().and_then(|source| source.downcast_ref::<proxy::TunnelError>())`.
+`error.get_ref().and_then(|source| source.downcast_ref::<proxy::TunnelError>())`,
+and classify it with `TunnelError::primary_cause`, which owns the exhaustive
+mapping (407 -> `Transport(ProxyAuthentication)`, proxy TLS ->
+`Transport(Tls)`, other refusals -> `Server(Error { status })`).
+
+Ordinary requests tunnel an HTTPS origin through reqwest, which uses
+hyper-util's `Tunnel`. A CONNECT 407 there becomes `Error::ProxyAuthentication`:
+hyper-util's tunnel error type is private, so `send_error_to_error` recognises
+it by the `Display` of the direct source of hyper-util's typed connect error,
+pinned by a test that drives the real `Tunnel` through a reqwest connector
+layer. It is never replayed by the retry loop (a retry re-sends the rejected
+proxy password), records an `Unsent` attempt, and translates to the terminal
+`Transport(ProxyAuthentication)` with status 407. Other CONNECT refusals carry
+no status through hyper-util and stay `Network { Unsent }`; a 407 arriving as a
+response (plain-http origin through a forward proxy) stays on the status path.
+The OAuth refresher paces a proxy-refused refresh at the terminal interval for
+both its fallback deferral and its backoff; this paces one coordinator and is
+not a latch.
+
 Connection setup uses Net's connect timeout; JMAP also bounds the complete
 upgrade with its own timeout.
 

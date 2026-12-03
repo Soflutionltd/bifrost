@@ -381,6 +381,20 @@ operation is treated idempotent). The rules at altitude (read
   question. Its severity ranks above `AuthLost`, because the failure precedes
   the provider and makes any provider verdict on the account untrustworthy;
   partial-commit projection treats it as a barrier like `AuthLost`.
+  Producers: JMAP's WebSocket handshake (net's own `connect_tunnel`, typed
+  `proxy::TunnelError`, classified by `TunnelError::primary_cause` inside net
+  so the match is exhaustive), and every ordinary HTTP request through net
+  (`bifrost_net::Error::ProxyAuthentication`, recognised from reqwest's
+  CONNECT 407 for an HTTPS origin, never replayed inside the request). A
+  token-endpoint CONNECT 407 (`RefreshFailed` whose source, through any
+  nesting of `RefreshFailed` and `AttemptHistory`, is `ProxyAuthentication`:
+  `Error::is_proxy_authentication_refusal`) projects to the same kind rather
+  than `Auth(RefreshTransient)`, with no attempt cause for the outer request.
+  A CONNECT refusal after earlier possible-commit evidence still projects to
+  `Protocol(PartialResponse)`, keeping the proxy cause and status 407.
+  The guarantee is about a recognised CONNECT refusal: a 407 that arrives as a
+  response (a plain-http origin through a forward proxy) stays on the status
+  path.
 - **Transport** (every other kind) -> transient. `transient_retry_or_reconcile`:
   `Unsent`/`Acknowledged`, or `InFlight`+idempotent -> `Retry(SameRequest,
   Transport)`; `InFlight`+non-idempotent ->

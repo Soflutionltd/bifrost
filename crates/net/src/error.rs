@@ -170,6 +170,18 @@ pub enum Error {
         transmission_state: TransmissionState,
     },
 
+    /// The selected HTTP proxy answered the CONNECT for an HTTPS origin with
+    /// 407: it requires, or refused, the proxy credentials. Nothing reached
+    /// the origin. Never replayed: a retry re-sends the rejected (often
+    /// directory) password and risks a lockout, so this classifies as the
+    /// terminal `Transport(ProxyAuthentication)`, not a transient network
+    /// failure. Carries no foreign source, which could quote the request URL.
+    ///
+    /// Only the CONNECT refusal is recognised. A 407 arriving as a response
+    /// (a plain-http origin through a forward proxy) stays on the status path.
+    #[error("proxy authentication required for CONNECT (HTTP 407)")]
+    ProxyAuthentication,
+
     /// Terminal status outside the retry-candidate set. A selected status stopped
     /// by budget or replay policy uses RetryBudgetExhausted (429 uses RateLimited).
     #[error("HTTP {code}")]
@@ -416,6 +428,7 @@ impl std::fmt::Debug for Error {
                 .field("message", message)
                 .field("transmission_state", transmission_state)
                 .finish(),
+            Self::ProxyAuthentication => f.write_str("ProxyAuthentication"),
             Self::UnexpectedResponse { response } => std::fmt::Debug::fmt(response, f),
             Self::RetryBudgetExhausted {
                 final_response,
@@ -489,6 +502,19 @@ impl Error {
         match self {
             Self::AttemptHistory { source, .. } => source.terminal(),
             error => error,
+        }
+    }
+
+    /// Whether this failure is, at bottom, the selected proxy refusing
+    /// CONNECT with 407. Follows both `AttemptHistory` and `RefreshFailed`,
+    /// so a token source that wraps an inner refresher's failure again does
+    /// not flatten the refusal back into a transient refresh failure.
+    #[must_use]
+    pub fn is_proxy_authentication_refusal(&self) -> bool {
+        match self.terminal() {
+            Self::ProxyAuthentication => true,
+            Self::RefreshFailed { source, .. } => source.is_proxy_authentication_refusal(),
+            _ => false,
         }
     }
 

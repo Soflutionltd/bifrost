@@ -64,6 +64,57 @@ pub enum TunnelError {
     },
 }
 
+impl TunnelError {
+    /// The account-error primary cause and structured status this refusal
+    /// classifies as. Kept here, beside the enum, so the match is exhaustive:
+    /// `TunnelError` is `#[non_exhaustive]`, so a consumer in another crate
+    /// could only match it with a wildcard, and a variant added later would
+    /// silently fall into that consumer's generic transient-network arm. A
+    /// variant added here fails to compile until it is classified.
+    ///
+    /// - `ProxyAuthenticationRequired` is the terminal
+    ///   `Transport(ProxyAuthentication)` (recovery `ProxyCredentialsRejected`),
+    ///   status 407. Never `AuthLost`: the proxy, not the mail origin, refused
+    ///   the credentials, and a retry re-sends the rejected proxy password.
+    /// - `ProxyTls` is `Transport(Tls)`.
+    /// - `ProxyRefused` keeps the CONNECT status in the server-error lane, so
+    ///   central recovery tells a permanent refusal from a transient 5xx. It
+    ///   is never fed through the origin status table, where a proxy 401 or
+    ///   403 would read as a mail reauthorization or permission error.
+    ///
+    /// `diagnostic` is caller-authored support text; foreign error text from
+    /// the proxy path can echo credentials and is not included.
+    #[must_use]
+    pub fn primary_cause(
+        &self,
+        diagnostic: bifrost_types::DiagnosticText,
+    ) -> (bifrost_types::PrimaryCause, Option<u16>) {
+        use bifrost_types::{PrimaryCause, ServerCause, TransportCause, TransportErrorKind};
+        match self {
+            Self::ProxyAuthenticationRequired => (
+                PrimaryCause::Transport(TransportCause::new(
+                    TransportErrorKind::ProxyAuthentication,
+                    Some(diagnostic),
+                )),
+                Some(407),
+            ),
+            Self::ProxyTls { .. } => (
+                PrimaryCause::Transport(TransportCause::new(
+                    TransportErrorKind::Tls,
+                    Some(diagnostic),
+                )),
+                None,
+            ),
+            Self::ProxyRefused { status } => (
+                PrimaryCause::Server(ServerCause::Error {
+                    status: Some(*status),
+                }),
+                Some(*status),
+            ),
+        }
+    }
+}
+
 fn proxy_tls_error(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::other(TunnelError::ProxyTls {
         source: Box::new(error),

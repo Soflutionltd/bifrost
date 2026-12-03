@@ -2457,7 +2457,13 @@ start. Every terminal unit or session failure broadcasts
 `EngineNotice::PushDegraded { lane: Some(..) }` with the error; it promises only
 that push failed while polling stays in place, not that the unit is never
 retried. Terminal Connection failures park (health reads `Parked` before the
-warning is sent) and broadcast once until topology or generation changes;
+warning is sent) and broadcast once until topology or generation changes,
+except a `ProxyCredentialsRejected` park, which only the generation ends: a
+topology change cannot repair a proxy refusing the user's credentials (they
+live in the `Net`, fixed at construction), and each topology wake re-sent the
+rejected password. That is one park per generation, not a latch; a
+replacement that reuses an injected `Net` tries once more. A parked lane keeps
+forwarding its queued recovery directives;
 other lanes back off and rerun. Blind reconfiguration is paced from the fourth attempt.
 A session failing `Engine(RestartAccount)` waits, once its stamped request is
 submitted, up to 30 seconds for the generation it asked for before its own

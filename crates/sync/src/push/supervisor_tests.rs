@@ -318,6 +318,88 @@ async fn a_topology_bump_during_the_failing_session_prevents_parking() {
     assert_eq!(f.opens(), 2);
     f.finish().await;
 }
+fn proxy_rejected() -> bifrost_types::AccountError {
+    let error = bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Transport(
+        bifrost_types::TransportCause::new(
+            bifrost_types::TransportErrorKind::ProxyAuthentication,
+            None,
+        ),
+    ))
+    .try_build()
+    .unwrap();
+    assert_eq!(
+        error.recovery(),
+        &bifrost_types::RecoveryClass::ProxyCredentialsRejected
+    );
+    error
+}
+// A topology change cannot repair a proxy refusing the user's credentials;
+// every wake was one more CONNECT re-sending the rejected password. The lane
+// stays parked for its generation, whether the bump lands during the failing
+// session or after it parked.
+#[tokio::test(start_paused = true)]
+async fn a_proxy_rejected_connection_lane_ignores_topology_wakes() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let f = Fixture::new(
+        PushLaneKind::Connection,
+        vec![
+            vec![
+                S::Park(Arc::clone(&release)),
+                S::Emit(E::Failed(proxy_rejected())),
+            ],
+            vec![S::Emit(E::Established), S::AwaitStop],
+        ],
+        0,
+        false,
+        false,
+    )
+    .await;
+    f.topology
+        .send_modify(crate::engine::PushTopologyGeneration::changed);
+    release.notify_one();
+    settle().await;
+    assert_eq!(f.opens(), 1);
+    for _ in 0..3 {
+        f.topology
+            .send_modify(crate::engine::PushTopologyGeneration::changed);
+        settle().await;
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        settle().await;
+    }
+    assert_eq!(f.opens(), 1, "no topology wake may redial the proxy");
+    assert!(matches!(
+        f.health.borrow().lanes[0].state,
+        health::PushLaneState::Parked { .. }
+    ));
+    f.finish().await;
+}
+// A directive queued by a unit failure just before the session's terminal
+// failure still reaches the engine while the lane is parked.
+#[tokio::test(start_paused = true)]
+async fn a_parked_lane_still_flushes_a_queued_directive() {
+    let mut f = Fixture::new(
+        PushLaneKind::Connection,
+        vec![vec![
+            S::Emit(E::UnitFailed(restart())),
+            S::Emit(E::Failed(proxy_rejected())),
+        ]],
+        0,
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(f.opens(), 1);
+    // The pre-filled request held the one-slot channel; freeing it lets the
+    // parked lane hand over its own.
+    assert!(f.recovery.try_recv().is_ok());
+    settle().await;
+    assert!(matches!(
+        f.recovery.try_recv(),
+        Ok(SupervisorRequest::Worker(ReopenRequest::Recovery { .. }))
+    ));
+    assert_eq!(f.opens(), 1);
+    f.finish().await;
+}
 #[tokio::test(start_paused = true)]
 async fn unit_failures_record_every_throttle_and_incomplete_waits_the_longest_hint() {
     let f = Fixture::new(
