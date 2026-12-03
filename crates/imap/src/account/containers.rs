@@ -4,7 +4,7 @@ use super::error::{folder_err, op_err, pim_malformed};
 use super::folder_registry::folder_role;
 use super::{ImapAccount, factory};
 use crate::connection::ImapConnection;
-use crate::types::{MailboxName, MailboxRights, StatusItem};
+use crate::types::{Capability, MailboxAttribute, MailboxName, MailboxRights, StatusItem};
 use bifrost_types::container::{
     Container, ContainerId, ContainerKind, ContainerList, ContainerNamespace, ContainerRights,
     Provenance,
@@ -30,6 +30,23 @@ enum HierarchyWrite {
     Create(MailboxName),
     Rename { from: MailboxName, to: MailboxName },
     Delete(MailboxName),
+}
+
+impl HierarchyWrite {
+    fn queue_shared(
+        &self,
+        lane: &super::folder_registry::PersonalRelist<'_>,
+        stored_name: Option<&MailboxName>,
+    ) {
+        match self {
+            Self::Create(name) => lane.queue_shared(stored_name.unwrap_or(name)),
+            Self::Rename { from, to } => {
+                lane.queue_shared(from);
+                lane.queue_shared(to);
+            }
+            Self::Delete(name) => lane.queue_shared(name),
+        }
+    }
 }
 
 /// Run a hierarchy write and the personal re-LIST that must follow it on a
@@ -68,32 +85,64 @@ async fn commit_hierarchy_write(
     op: AccountOperation,
     write: HierarchyWrite,
     map_err: impl FnOnce(crate::error::Error) -> AccountError + Send + 'static,
-) -> Result<(), AccountError> {
+) -> Result<Option<MailboxName>, AccountError> {
     let task = tokio::spawn(async move {
         let timeout = account.command_timeout();
         let connection = conn.connection();
+        let lane = account.folders.personal_lane().await;
         let written = match &write {
-            HierarchyWrite::Create(name) => connection.create(name, timeout).await,
-            HierarchyWrite::Rename { from, to } => connection.rename(from, to, timeout).await,
-            HierarchyWrite::Delete(name) => connection.delete(name, timeout).await,
-        };
-        if let Err(error) = written {
-            let error = map_err(error);
-            if outcome_unknown(&error) {
-                account.folders.mark_personal_stale();
+            HierarchyWrite::Create(name) => {
+                connection.create_result(name, timeout).await.map(|result| {
+                    let crate::connection::dispatch::CreateResult {
+                        mailbox_id: _mailbox_id,
+                        stored_name,
+                    } = result;
+                    stored_name
+                })
             }
-            return Err(error);
-        }
-        if let Err(error) = refresh_folders(&account, connection, op).await {
-            account.folders.mark_personal_stale();
-            tracing::warn!(
-                operation = ?op,
-                error = %error,
-                "IMAP folder re-LIST after a committed hierarchy write failed; \
-                 the folder list re-LISTs at the next look"
-            );
-        }
-        Ok(())
+            HierarchyWrite::Rename { from, to } => {
+                connection.rename(from, to, timeout).await.map(|()| None)
+            }
+            HierarchyWrite::Delete(name) => connection.delete(name, timeout).await.map(|()| None),
+        };
+        let stored_name = match written {
+            Ok(stored_name) => stored_name,
+            Err(error) => {
+                let error = map_err(error);
+                if outcome_unknown(&error) {
+                    write.queue_shared(&lane, None);
+                    account.folders.mark_personal_stale();
+                }
+                return Err(error);
+            }
+        };
+        write.queue_shared(&lane, stored_name.as_ref());
+        let requested = match &write {
+            HierarchyWrite::Create(name) => Some(name),
+            _ => None,
+        };
+        let refreshed = refresh_folders(&account, connection, op, &lane, requested).await;
+        let listed_name = match refreshed {
+            Ok(name) => name,
+            Err(error) => {
+                account.folders.mark_personal_stale();
+                tracing::warn!(
+                    operation = ?op,
+                    error = %error,
+                    "IMAP folder re-LIST after a committed hierarchy write failed; \
+                     the folder list re-LISTs at the next look"
+                );
+                None
+            }
+        };
+        // Outlook users need an id that can address the stored folder. Rev2
+        // allows normalization, so without OLDNAME or a matching listing we
+        // can confirm creation but cannot confirm that the requested id works.
+        Ok(stored_name.or(listed_name).or_else(|| {
+            (!connection.server_profile().supports(Capability::Imap4Rev2))
+                .then(|| requested.cloned())
+                .flatten()
+        }))
     });
     match task.await {
         Ok(result) => result,
@@ -119,15 +168,18 @@ fn outcome_unknown(error: &AccountError) -> bool {
 /// Re-LIST before reading hierarchy facts when a committed write left the
 /// registry stale. The re-LIST repeats no edit; if it fails, the reader
 /// fails with nothing committed, and the next look tries again.
-async fn reconcile_if_stale(
+pub(super) async fn reconcile_if_stale(
     account: &ImapAccount,
     op: AccountOperation,
 ) -> Result<(), AccountError> {
-    if !account.folders.personal_stale() {
-        return Ok(());
+    if account.folders.personal_stale() {
+        let conn = account.pool.checkout_any().await.map_err(op_err(op))?;
+        let lane = account.folders.personal_lane().await;
+        if account.folders.personal_stale() {
+            refresh_folders(account, conn.connection(), op, &lane, None).await?;
+        }
     }
-    let conn = account.pool.checkout_any().await.map_err(op_err(op))?;
-    refresh_folders(account, conn.connection(), op).await
+    Ok(())
 }
 
 pub(crate) fn container_create(
@@ -168,8 +220,7 @@ pub(crate) fn container_create(
             .checkout_any()
             .await
             .map_err(folder_err(&walk, AccountOperation::ContainerCreate))?;
-        let id = ContainerId(full_name.account_id());
-        commit_hierarchy_write(
+        let stored_name = commit_hierarchy_write(
             account.clone(),
             conn,
             AccountOperation::ContainerCreate,
@@ -177,7 +228,15 @@ pub(crate) fn container_create(
             move |error| folder_err(&walk, AccountOperation::ContainerCreate)(error),
         )
         .await?;
-        Ok(bifrost_types::Created::identified(id))
+        Ok(bifrost_types::Created::from_option(
+            stored_name.map(|name| ContainerId(name.account_id())),
+            || {
+                bifrost_types::DiagnosticText::user_safe(
+                    "Folder created, but its stored name could not be confirmed.",
+                )
+            },
+            || None,
+        ))
     })
 }
 
@@ -214,6 +273,7 @@ pub(crate) fn container_rename(
             move |error| folder_err(&walk, AccountOperation::ContainerRename)(error),
         )
         .await
+        .map(|_| ())
     })
 }
 
@@ -268,6 +328,7 @@ pub(crate) fn container_move(
             },
         )
         .await
+        .map(|_| ())
     })
 }
 
@@ -307,6 +368,7 @@ pub(crate) fn container_delete(
             move |error| folder_err(&walk, AccountOperation::ContainerDelete)(error),
         )
         .await
+        .map(|_| ())
     })
 }
 
@@ -457,7 +519,7 @@ fn leaf_name(account: &ImapAccount, folder: &MailboxName) -> String {
     crate::types::mailbox::SpecialUse::leaf_name(folder.as_str(), delimiter).to_owned()
 }
 
-/// Re-LIST the personal namespace over a connection the caller already holds.
+/// Re-LIST personal folders and pending shared names over the held connection.
 ///
 /// The connection is a parameter rather than a fresh checkout on purpose: every
 /// caller is mid-mutation and still holds a pooled checkout, so acquiring a
@@ -468,19 +530,36 @@ async fn refresh_folders(
     account: &ImapAccount,
     conn: &ImapConnection,
     op: AccountOperation,
-) -> Result<(), AccountError> {
+    lane: &super::folder_registry::PersonalRelist<'_>,
+    requested: Option<&MailboxName>,
+) -> Result<Option<MailboxName>, AccountError> {
     let err = op_err(op);
     let profile = conn.server_profile();
-    let lane = account.folders.personal_lane().await;
     let folders = factory::list_folders(conn, &account.config, &profile)
         .await
         .map_err(err)?;
-    // Personal-root re-LIST only. `replace_all` would clear the shared /
-    // other-user entries NAMESPACE discovery installed at open, taking their
-    // owner tags and MYRIGHTS with them, so every container mutation would
-    // blank the shared half of `containers_list` until the next reopen.
-    lane.publish(folders);
-    Ok(())
+    let mut shared = Vec::new();
+    for target in lane.pending_shared() {
+        let listed = conn
+            .list("", &target, account.command_timeout())
+            .await
+            .map_err(err)?;
+        // LIST interprets wildcard characters even inside a quoted pattern.
+        // Only an exact typed mailbox identity answers this targeted refresh.
+        let row = listed.into_iter().find(|row| {
+            row.name == target && !row.attributes.contains(&MailboxAttribute::NonExistent)
+        });
+        shared.push((target, row));
+    }
+    let observed = requested.and_then(|requested| {
+        let row = match shared.iter().find(|(target, _)| target == requested) {
+            Some((_, row)) => row.as_ref(),
+            None => folders.iter().find(|row| &row.name == requested),
+        }?;
+        (!row.attributes.contains(&MailboxAttribute::NonExistent)).then(|| row.name.clone())
+    });
+    lane.publish_with_shared(folders, shared);
+    Ok(observed)
 }
 
 #[cfg(test)]

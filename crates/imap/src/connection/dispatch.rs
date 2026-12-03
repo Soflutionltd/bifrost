@@ -36,7 +36,7 @@ pub(crate) use fetch::{
 pub(crate) use list::{
     ListConsumer, ListExtendedConsumer, ListStatusConsumer, LsubConsumer, StatusConsumer,
 };
-pub(crate) use notify::NotifySetConsumer;
+pub(crate) use notify::{NotifyAccessReports, NotifySetConsumer};
 pub(crate) use quota::{
     AclConsumer, ListRightsConsumer, MetadataConsumer, MyRightsConsumer, QuotaConsumer,
     QuotaRootConsumer,
@@ -374,19 +374,38 @@ impl Consumer for LogoutConsumer {
 /// (RFC 8474 Section4.1). Servers advertising `OBJECTID` MUST include it;
 /// others may omit it.
 #[derive(Default)]
-pub(crate) struct CreateConsumer {}
+pub(crate) struct CreateConsumer {
+    stored_name: Option<crate::types::MailboxName>,
+}
+
+pub(crate) struct CreateResult {
+    pub(crate) mailbox_id: Option<String>,
+    pub(crate) stored_name: Option<crate::types::MailboxName>,
+}
 
 impl Consumer for CreateConsumer {
-    type Output = Option<String>;
+    type Output = CreateResult;
 
     fn on_response(
         &mut self,
         resp: UntaggedResponse,
         _notify_snapshot: NotifyFlags,
-        _ctx: &ConsumerContext,
+        ctx: &ConsumerContext,
     ) -> Option<UntaggedResponse> {
-        // CREATE has no untagged responses of its own. Buffer
-        // everything for reclassification.
+        // RFC 9051 Section 6.3.4 correlates a normalized name via OLDNAME.
+        if let UntaggedResponse::List(info) = &resp
+            && info
+                .old_name
+                .as_ref()
+                .zip(ctx.command_target())
+                .is_some_and(|(old, target)| old.matches_mailbox(target))
+            && !info
+                .attributes
+                .contains(&crate::types::MailboxAttribute::NonExistent)
+        {
+            self.stored_name = Some(info.name.clone());
+            return None;
+        }
         Some(resp)
     }
 
@@ -394,8 +413,7 @@ impl Consumer for CreateConsumer {
         self: Box<Self>,
         tagged: TaggedResponse,
         _ctx: &ConsumerContext,
-    ) -> Finalized<Option<String>> {
-        // CREATE holds nothing but `Either` data; surrendered on both arms.
+    ) -> Finalized<CreateResult> {
         let tagged = match tagged.require_ok() {
             Ok(t) => t,
             Err(e) => return Finalized::failure(e, Vec::new()),
@@ -405,7 +423,13 @@ impl Consumer for CreateConsumer {
             Some(ResponseCode::MailboxId(id)) => Some(id),
             _ => None,
         };
-        Finalized::success(mailbox_id, Vec::new())
+        Finalized::success(
+            CreateResult {
+                mailbox_id,
+                stored_name: self.stored_name,
+            },
+            Vec::new(),
+        )
     }
 }
 

@@ -506,7 +506,8 @@ pub(in crate::connection) fn is_notify_selection_mismatch(
 /// subscription change) as LIST responses. Reliable markers:
 ///
 /// - **OLDNAME** (RFC 9051 Section 6.3.9.7): present on rename events.
-///   A solicited LIST lists current mailbox state and never includes OLDNAME.
+///   A LIST command lists current mailbox state. CREATE's own LIST reply
+///   can carry OLDNAME and is correlated by the CREATE consumer.
 ///   Always treated as a NOTIFY marker.
 /// - **`\NonExistent`** (RFC 9051 Section 7.2.2): present on delete events.
 ///   A solicited plain LIST only returns existing mailboxes so `\NonExistent`

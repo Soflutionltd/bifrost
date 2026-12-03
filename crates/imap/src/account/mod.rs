@@ -250,6 +250,7 @@ pub(crate) struct ImapAccount {
 pub(crate) struct ImapAccountInner {
     pub(crate) config: Arc<ImapAccountConfig>,
     pub(crate) capabilities: bifrost_types::AccountCapabilities,
+    capabilities_other_draft_state: bifrost_types::AccountCapabilities,
     pub(crate) pool: Arc<Pool>,
     pub(crate) folders: Arc<FolderRegistry>,
     pub(crate) shutdown: CancellationToken,
@@ -301,10 +302,17 @@ impl ImapAccount {
         // dials nothing before the account exists, so seeding it here is
         // seen by every dial.
         parts.pool.set_qresync_negotiation(parts.qresync);
+        // The Account trait lends capabilities by reference. Keep both
+        // immutable answers and select using the same live role as APPEND,
+        // so Outlook can offer saving drafts as soon as Drafts is discovered.
+        let mut capabilities_other_draft_state = parts.capabilities.clone();
+        capabilities_other_draft_state.pim_methods.draft_create =
+            !parts.capabilities.pim_methods.draft_create;
         Self {
             inner: Arc::new(ImapAccountInner {
                 config: parts.config,
                 capabilities: parts.capabilities,
+                capabilities_other_draft_state,
                 pool: parts.pool,
                 folders: parts.folders,
                 shutdown: CancellationToken::new(),
@@ -521,9 +529,16 @@ impl Account for ImapAccount {
         bifrost_types::Protocol::Imap
     }
 
-    // Account: exposes the factory-built capability snapshot; direct users call server_profile().
     fn capabilities(&self) -> &bifrost_types::AccountCapabilities {
-        &self.capabilities
+        let has_drafts = self
+            .folders
+            .role_folder(bifrost_types::container::FolderRole::Drafts)
+            .is_some();
+        if self.capabilities.pim_methods.draft_create == has_drafts {
+            &self.capabilities
+        } else {
+            &self.capabilities_other_draft_state
+        }
     }
 
     // Account: stores the engine priority hint; direct ImapConnection calls remain caller scheduled.

@@ -342,7 +342,16 @@ async fn incarnation_push_vanished_clears_original_entry() {
 }
 
 #[tokio::test]
-async fn incarnation_notify_retains_failure_owner() {
+async fn incarnation_notify_attributes_refusal_to_named_nonselected_share() {
+    notify_refusal(true).await;
+}
+
+#[tokio::test]
+async fn notify_refusal_without_a_named_folder_is_unscoped() {
+    notify_refusal(false).await;
+}
+
+async fn notify_refusal(named: bool) {
     use bifrost_types::{Account, PushGate, PushLane, PushSessionEvent as E, SessionStop};
     let (account, peer, mut dials) = session_account(2, 1, true).await;
     account
@@ -357,7 +366,7 @@ async fn incarnation_notify_retains_failure_owner() {
             namespace_prefix: "Shared/".into(),
         }]);
     account
-        .push_subscribe(&[push_folder("Shared/Box"), push_folder("Z")])
+        .push_subscribe(&[push_folder("INBOX"), push_folder("Shared/Box")])
         .await
         .unwrap();
     let mut session = account.push_stream(PushLane(0), SessionStop::never(), PushGate::open());
@@ -365,7 +374,7 @@ async fn incarnation_notify_retains_failure_owner() {
         let mut server = dials.servers.recv().await.unwrap();
         let auth = read_line(&mut server).await;
         session_auth_with(&mut server, &auth, "IMAP4rev1 IDLE UNSELECT NOTIFY").await;
-        session_select(&mut server, "Shared/Box").await;
+        session_select(&mut server, "INBOX").await;
         let notify = read_line(&mut server).await;
         assert!(notify.contains("NOTIFY SET"), "{notify}");
         account.folders.apply_mailbox_event(deleted(shared_box()));
@@ -373,6 +382,9 @@ async fn incarnation_notify_retains_failure_owner() {
             name: shared_box(),
             ..Default::default()
         }]);
+        if named {
+            respond(&mut server, "* LIST (\\NoAccess) \"/\" \"Shared/Box\"\r\n").await;
+        }
         respond(
             &mut server,
             &format!("{} NO [NOPERM] revoked\r\n", tag_of(&notify)),
@@ -381,7 +393,25 @@ async fn incarnation_notify_retains_failure_owner() {
         server
     };
     let (events, server) = tokio::join!(session.by_ref().collect::<Vec<_>>(), setup);
-    assert!(events.iter().any(|e| matches!(e, E::UnitFailed(error) if matches!(error.kind(), AccountErrorKind::SyncState(bifrost_types::SyncStateErrorKind::ScopeRevoked)))), "{events:?}");
+    if named {
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                E::UnitFailed(error)
+                    if matches!(error.recovery(), bifrost_types::RecoveryClass::Engine(
+                        bifrost_types::EngineDirective::DisableScope(scope)
+                    ) if *scope == push_folder("Shared/Box"))
+            )),
+            "{events:?}"
+        );
+    } else {
+        assert!(
+            events.iter().any(|event| matches!(
+                event, E::Failed(error) if error.scope().is_none()
+            )),
+            "{events:?}"
+        );
+    }
     drop(session);
     drop(server);
     drop(peer);

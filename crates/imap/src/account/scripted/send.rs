@@ -42,20 +42,7 @@ async fn draft_create_observed(
         ..scripted_account_parts(conn, 1)
     });
     let script = tokio::spawn(async move {
-        let header = read_line(&mut server).await;
-        assert!(
-            header.contains("APPEND \"Drafts\""),
-            "expected APPEND, got {header}"
-        );
-        let tag = tag_of(&header).to_owned();
-        let open = header.rfind('{').expect("a literal follows");
-        let len: usize = header[open + 1..]
-            .trim_end_matches(['}', '+', '\r', '\n'])
-            .trim_end_matches(['}', '+'])
-            .parse()
-            .expect("literal length");
-        let _body = crate::connection::test_support::read_exact(&mut server, len).await;
-        let _trailer = read_line(&mut server).await;
+        let tag = read_draft_append(&mut server).await;
         during(&during_folders);
         respond(&mut server, &format!("{tag} {reply}\r\n")).await;
         server
@@ -69,6 +56,59 @@ async fn draft_create_observed(
     .expect("a tagged OK is a saved draft");
     let _server = script.await.unwrap();
     created
+}
+
+async fn read_draft_append(server: &mut tokio::io::DuplexStream) -> String {
+    let header = read_line(server).await;
+    assert!(
+        header.contains("APPEND \"Drafts\""),
+        "expected APPEND, got {header}"
+    );
+    let tag = tag_of(&header).to_owned();
+    let open = header.rfind('{').expect("a literal follows");
+    let len: usize = header[open + 1..]
+        .trim_end_matches(['}', '+', '\r', '\n'])
+        .trim_end_matches(['}', '+'])
+        .parse()
+        .expect("literal length");
+    let _body = crate::connection::test_support::read_exact(server, len).await;
+    let _trailer = read_line(server).await;
+    tag
+}
+
+#[tokio::test]
+async fn draft_create_resolves_a_role_added_by_the_stale_registry_refresh() {
+    use bifrost_types::Account;
+
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 LITERAL+ UIDPLUS")).await;
+    let account = scripted_account(conn, 1);
+    assert!(!account.capabilities().pim_methods.draft_create);
+    account.folders.mark_personal_stale();
+    let script = async {
+        let list = read_line(&mut server).await;
+        assert!(list.contains("LIST"), "{list}");
+        respond(
+            &mut server,
+            &format!(
+                "* LIST (\\Drafts) \"/\" Drafts\r\n{} OK listed\r\n",
+                tag_of(&list)
+            ),
+        )
+        .await;
+        let tag = read_draft_append(&mut server).await;
+        respond(&mut server, &format!("{tag} OK [APPENDUID 5 42] saved\r\n")).await;
+    };
+    let save = account.draft_create(bifrost_types::DraftPatch::default());
+    tokio::pin!(save);
+    let created = tokio::select! {
+        result = &mut save => result,
+        () = script => save.await,
+    }
+    .unwrap();
+    assert!(created.id().is_some());
+    assert!(account.capabilities().pim_methods.draft_create);
+    account.folders.replace_personal(Vec::new());
+    assert!(!account.capabilities().pim_methods.draft_create);
 }
 
 /// RFC 4315 forbids APPENDUID for a `UIDNOTSTICKY` mailbox and a server may
@@ -463,4 +503,46 @@ async fn send_raw_message_with_every_recipient_refused_files_nothing() {
         panic!("no recipient accepted the message");
     };
     assert_eq!(err.operation(), Some(AccountOperation::Send));
+}
+
+#[tokio::test]
+async fn sent_filing_reconciles_the_stale_role_before_appending() {
+    let folders = FolderRegistry::from_list(vec![crate::types::MailboxInfo {
+        name: crate::types::MailboxName::new("PreviousSent").unwrap(),
+        attributes: vec![crate::types::MailboxAttribute::Sent],
+        ..Default::default()
+    }]);
+    folders.mark_personal_stale();
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 LITERAL+")).await;
+    let account = scripted_sync_account(conn, 1, false, None, folders);
+    let script = async {
+        let list = read_line(&mut server).await;
+        assert!(list.contains("LIST"), "{list}");
+        respond(
+            &mut server,
+            &format!(
+                "* LIST (\\Sent) \"/\" CurrentSent\r\n{} OK listed\r\n",
+                tag_of(&list)
+            ),
+        )
+        .await;
+        let append = read_line(&mut server).await;
+        assert!(append.contains("APPEND \"CurrentSent\""), "{append}");
+        let _body = crate::connection::test_support::read_exact(&mut server, 5).await;
+        let _trailer = read_line(&mut server).await;
+        respond(&mut server, &format!("{} OK saved\r\n", tag_of(&append))).await;
+    };
+    let (receipt, ()) = tokio::join!(
+        crate::account::compose::append_to_sent_or_fallback(
+            &account,
+            bytes::Bytes::from_static(b"HELLO"),
+            true,
+            "m1@example.com",
+        ),
+        script,
+    );
+    assert!(matches!(
+        receipt.sent_copy,
+        bifrost_types::SentCopy::Filed { .. }
+    ));
 }

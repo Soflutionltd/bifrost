@@ -285,3 +285,171 @@ async fn container_delete_of_a_non_empty_mailbox_is_a_precondition_failure() {
     assert_eq!(error.operation(), Some(AccountOperation::ContainerDelete));
     let _server = script.await.unwrap();
 }
+
+#[tokio::test]
+async fn container_create_returns_oldname_mapping_even_when_relist_fails() {
+    let created = create_rev2_with_failed_relist(true).await;
+    assert_eq!(created.id(), Some(&ContainerId("Stored".into())));
+}
+
+#[tokio::test]
+async fn container_create_rev2_without_identity_succeeds_with_warning() {
+    let created = create_rev2_with_failed_relist(false).await;
+    assert!(created.id().is_none());
+    assert_eq!(
+        created.warnings()[0].kind,
+        bifrost_types::WarningKind::CreatedWithoutIdentity
+    );
+}
+
+async fn create_rev2_with_failed_relist(named: bool) -> bifrost_types::Created<ContainerId> {
+    use bifrost_types::Account;
+
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev2")).await;
+    let account = scripted_account(conn, 1);
+    let script = async {
+        let create = read_line(&mut server).await;
+        assert!(create.contains("CREATE \"Requested\""), "{create}");
+        if named {
+            respond(
+                &mut server,
+                "* LIST () \"/\" Stored (\"OLDNAME\" (\"Requested\"))\r\n",
+            )
+            .await;
+        }
+        respond(&mut server, &format!("{} OK created\r\n", tag_of(&create))).await;
+        let list = read_line(&mut server).await;
+        assert!(list.contains("LIST"), "{list}");
+        respond(
+            &mut server,
+            &format!("{} NO [UNAVAILABLE] later\r\n", tag_of(&list)),
+        )
+        .await;
+    };
+    let (created, ()) = tokio::join!(
+        account.container_create(ContainerKind::Folder, "Requested".into(), None, None),
+        script
+    );
+    assert!(account.folders.personal_stale());
+    created.unwrap()
+}
+
+#[tokio::test]
+async fn container_rename_refreshes_the_edited_shared_names() {
+    use crate::account::folder_registry::{NamespaceKnowledge, SharedFolderEntry};
+    use crate::types::response::NamespaceDescriptor;
+    use crate::types::{MailboxInfo, MailboxName, NamespaceResponse};
+    use bifrost_types::Account;
+
+    let shared_entry = |name| SharedFolderEntry {
+        info: MailboxInfo {
+            name: MailboxName::new(name).unwrap(),
+            delimiter: Some('/'),
+            ..Default::default()
+        },
+        owner: bifrost_types::PrincipalId("Shared/".into()),
+        rights: Some(crate::types::MailboxRights::parse("lr")),
+        namespace_prefix: "Shared/".into(),
+    };
+    let namespaces = NamespaceKnowledge::from_response(&NamespaceResponse {
+        shared: vec![NamespaceDescriptor {
+            prefix: "Shared/".into(),
+            delimiter: Some('/'),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let folders = FolderRegistry::from_discovery(
+        Vec::new(),
+        vec![shared_entry("Shared/Old"), shared_entry("Shared/Other")],
+        namespaces,
+    );
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_sync_account(conn, 1, false, None, folders);
+    let other = MailboxName::new("Shared/Other").unwrap();
+    let retained = account.folders.get(&other).unwrap();
+    let script = async {
+        let rename = read_line(&mut server).await;
+        assert!(
+            rename.contains("RENAME \"Shared/Old\" \"Shared/New\""),
+            "{rename}"
+        );
+        respond(&mut server, &format!("{} OK renamed\r\n", tag_of(&rename))).await;
+        let list = read_line(&mut server).await;
+        assert!(list.contains("LIST \"\" \"*\""), "{list}");
+        respond(&mut server, &format!("{} OK personal\r\n", tag_of(&list))).await;
+        let new = read_line(&mut server).await;
+        assert!(new.contains("LIST \"\" \"Shared/New\""), "{new}");
+        respond(
+            &mut server,
+            &format!(
+                "* LIST () \"/\" \"Shared/New\"\r\n{} OK shared\r\n",
+                tag_of(&new)
+            ),
+        )
+        .await;
+        let old = read_line(&mut server).await;
+        assert!(old.contains("LIST \"\" \"Shared/Old\""), "{old}");
+        respond(&mut server, &format!("{} OK absent\r\n", tag_of(&old))).await;
+    };
+    let rename = account.container_rename(ContainerId("Shared/Old".into()), "New".into(), None);
+    tokio::pin!(rename);
+    tokio::select! {
+        result = &mut rename => result,
+        () = script => rename.await,
+    }
+    .unwrap();
+    let listed = account.containers_list().await.unwrap();
+    assert!(!listed.containers.iter().any(|row| row.id.0 == "Shared/Old"));
+    assert!(
+        listed
+            .containers
+            .iter()
+            .any(|row| row.id.0 == "Shared/New" && row.owner.is_some())
+    );
+    assert!(Arc::ptr_eq(
+        &retained,
+        &account.folders.get(&other).unwrap()
+    ));
+}
+
+#[tokio::test]
+async fn cursor_discovery_reconciles_stale_folders_before_emitting_scopes() {
+    use crate::types::{MailboxInfo, MailboxName};
+    use bifrost_types::{Account, SyncEvent};
+    use futures::StreamExt as _;
+
+    let folders = FolderRegistry::from_list(vec![MailboxInfo {
+        name: MailboxName::new("Old").unwrap(),
+        ..Default::default()
+    }]);
+    folders.mark_personal_stale();
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_sync_account(conn, 1, false, None, folders);
+    let script = async {
+        // Exit if discovery finishes without reconciling so the test detects
+        // the old behavior without waiting for a command that will never come.
+        let list = read_line(&mut server).await;
+        assert!(list.contains("LIST"), "{list}");
+        respond(
+            &mut server,
+            &format!("* LIST () \"/\" New\r\n{} OK listed\r\n", tag_of(&list)),
+        )
+        .await;
+    };
+    let discovery = account.discover_cursor_scopes().collect::<Vec<_>>();
+    tokio::pin!(discovery);
+    let events = tokio::select! {
+        events = &mut discovery => events,
+        () = script => discovery.await,
+    };
+    let scopes: Vec<_> = events
+        .into_iter()
+        .flat_map(|event| match event {
+            SyncEvent::Batch(batch) => batch.items,
+            SyncEvent::Done(_) => Vec::new(),
+            other => panic!("unexpected discovery event: {other:?}"),
+        })
+        .collect();
+    assert_eq!(scopes, vec![push_folder("New")]);
+}

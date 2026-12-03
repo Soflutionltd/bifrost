@@ -9,70 +9,96 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use bifrost_types::{Account, CursorScope, MembershipScope, SyncEvent, Warning};
+use bifrost_types::{Account, AccountOperation, CursorScope, MembershipScope, SyncEvent, Warning};
+use futures::StreamExt as _;
 
 use super::{ImapAccount, folder_scope, membership_scope};
 
 pub(crate) fn discover_cursor_scopes(
     account: ImapAccount,
 ) -> bifrost_types::AccountStream<SyncEvent<CursorScope>> {
-    let folder_scopes: Vec<CursorScope> = account
-        .folders
-        .entries()
-        .into_iter()
-        .filter(|entry| entry.selectable())
-        .map(|entry| folder_scope(&entry.name))
-        .collect();
-    // The two composable sub-accounts contribute their own typed cursor
-    // collection scopes qualified by object type (legacy scopes remain accepted).
-    let subs: Vec<Arc<dyn Account>> = [account.contacts.clone(), account.calendars.clone()]
-        .into_iter()
-        .flatten()
-        .collect();
-    // Open-time gaps belong to OpenedAccount, not a second warning lane.
-    let contacts = account.contacts.clone();
-    fan_in_discovery(folder_scopes, Vec::new(), subs, move |sub| {
-        use futures::StreamExt as _;
-        let owner = if contacts
-            .as_ref()
-            .is_some_and(|contacts| Arc::ptr_eq(contacts, sub))
-        {
-            super::DavScopeOwner::Contacts
-        } else {
-            super::DavScopeOwner::Calendars
-        };
-        let account = account.clone();
-        Box::pin(sub.discover_cursor_scopes().map(move |event| match event {
-            SyncEvent::Batch(mut batch) => {
-                // Losing legacy collections remain classified open-time skips.
-                // Advertising them would schedule work against the winning mailbox.
-                batch.items.retain(|scope| match scope {
-                    CursorScope::Folder(folder) => account.dav_scopes.owner(folder) == Some(owner),
-                    _ => true,
-                });
-                SyncEvent::Batch(batch)
-            }
-            event => event,
-        }))
+    Box::pin(async_stream::stream! {
+        // A discovery snapshot must describe the same current folders as listing.
+        if let Err(error) = super::containers::reconcile_if_stale(
+            &account,
+            AccountOperation::DiscoverCursorScopes,
+        ).await {
+            yield SyncEvent::Terminated(error);
+            return;
+        }
+        let folder_scopes: Vec<CursorScope> = account
+            .folders
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.selectable())
+            .map(|entry| folder_scope(&entry.name))
+            .collect();
+        // The two composable sub-accounts contribute their own typed cursor
+        // collection scopes qualified by object type (legacy scopes remain accepted).
+        let subs: Vec<Arc<dyn Account>> = [account.contacts.clone(), account.calendars.clone()]
+            .into_iter()
+            .flatten()
+            .collect();
+        // Open-time gaps belong to OpenedAccount, not a second warning lane.
+        let contacts = account.contacts.clone();
+        let mut stream = fan_in_discovery(folder_scopes, Vec::new(), subs, move |sub| {
+            let owner = if contacts
+                .as_ref()
+                .is_some_and(|contacts| Arc::ptr_eq(contacts, sub))
+            {
+                super::DavScopeOwner::Contacts
+            } else {
+                super::DavScopeOwner::Calendars
+            };
+            let account = account.clone();
+            Box::pin(sub.discover_cursor_scopes().map(move |event| match event {
+                SyncEvent::Batch(mut batch) => {
+                    // Losing legacy collections remain classified open-time skips.
+                    // Advertising them would schedule work against the winning mailbox.
+                    batch.items.retain(|scope| match scope {
+                        CursorScope::Folder(folder) => account.dav_scopes.owner(folder) == Some(owner),
+                        _ => true,
+                    });
+                    SyncEvent::Batch(batch)
+                }
+                event => event,
+            }))
+        });
+        while let Some(event) = stream.next().await {
+            yield event;
+        }
     })
 }
 
 pub(crate) fn discover_memberships(
     account: ImapAccount,
 ) -> bifrost_types::AccountStream<SyncEvent<MembershipScope>> {
-    let mut shared_owners = HashSet::new();
-    let folder_memberships: Vec<MembershipScope> = account
-        .folders
-        .entries()
-        .into_iter()
-        .flat_map(|entry| memberships_for_entry(&entry, &mut shared_owners))
-        .collect();
-    let subs: Vec<Arc<dyn Account>> = [account.contacts.clone(), account.calendars.clone()]
-        .into_iter()
-        .flatten()
-        .collect();
-    fan_in_discovery(folder_memberships, Vec::new(), subs, |sub| {
-        sub.discover_memberships()
+    Box::pin(async_stream::stream! {
+        // A discovery snapshot must describe the same current folders as listing.
+        if let Err(error) = super::containers::reconcile_if_stale(
+            &account,
+            AccountOperation::DiscoverMemberships,
+        ).await {
+            yield SyncEvent::Terminated(error);
+            return;
+        }
+        let mut shared_owners = HashSet::new();
+        let folder_memberships: Vec<MembershipScope> = account
+            .folders
+            .entries()
+            .into_iter()
+            .flat_map(|entry| memberships_for_entry(&entry, &mut shared_owners))
+            .collect();
+        let subs: Vec<Arc<dyn Account>> = [account.contacts.clone(), account.calendars.clone()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut stream = fan_in_discovery(folder_memberships, Vec::new(), subs, |sub| {
+            sub.discover_memberships()
+        });
+        while let Some(event) = stream.next().await {
+            yield event;
+        }
     })
 }
 
@@ -118,10 +144,10 @@ fn memberships_for_entry(
 /// open (so the engine's lifecycle worker does not treat an early close as
 /// a fault) and yields nothing until shutdown.
 ///
-/// This is a deliberate limitation, not a missing feature. IMAP discovers
-/// folders only at open/reopen (NAMESPACE + LIST in `factory.rs`), and the
-/// engine re-runs `discover_cursor_scopes` / `discover_memberships` on
-/// every account reopen. Folder mutations observed mid-session via push
+/// Full namespace enumeration runs at open/reopen (NAMESPACE + LIST in
+/// `factory.rs`). Explicit discovery reads the current registry, refreshing
+/// it after a stale hierarchy write. The engine re-runs discovery on every
+/// account reopen. Folder mutations observed mid-session via push
 /// IDLE (`TypedEvent::MailboxEvent` -> `FolderRegistry::apply_mailbox_event`,
 /// in `push.rs`) update the in-memory registry and surface as
 /// `WatchEvent::Invalidated`, which drives a reconcile rather than a

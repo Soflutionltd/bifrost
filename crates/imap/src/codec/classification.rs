@@ -71,7 +71,7 @@ macro_rules! solicited_rows {
 solicited_rows! {
     UR::Capability(_) => [CK::Capability],
     UR::Exists(_) | UR::Recent(_) | UR::Flags(_) => [CK::Select, CK::Examine],
-    UR::List(_) => [CK::List, CK::ListStatus],
+    UR::List(_) => [CK::List, CK::ListStatus, CK::Create, CK::NotifySet],
     UR::Lsub(_) => [CK::Lsub],
     UR::MailboxStatus { .. } => [CK::ListStatus, CK::Status],
     UR::Expunge(_) => [CK::Close, CK::Expunge],
@@ -236,8 +236,8 @@ impl CommandKind {
     ///   Sections 4.2-4.4).
     /// * `SEARCH` and `ESEARCH` by every search form, tagless `SEARCH` with no
     ///   correlator at all (RFC 3501 Section 7.2.5, RFC 4731, RFC 5182).
-    /// * `LIST` by LIST and LIST-STATUS, and `STATUS` by LIST-STATUS and STATUS
-    ///   (RFC 5819 Section 2), so all three share one key.
+    /// * `LIST` by LIST, LIST-STATUS, CREATE and NOTIFY SET, and `STATUS` by
+    ///   LIST-STATUS and STATUS (RFC 5819 Section 2).
     /// * `VANISHED (EARLIER)` by FETCH and EXPUNGE (RFC 7162 Section 3.2.10).
     ///
     /// The classifier derives this key from its solicited-response owner sets.

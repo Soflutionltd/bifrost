@@ -445,6 +445,7 @@ pub(crate) fn delete_thread(
     current: Option<ContainerId>,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
+        super::containers::reconcile_if_stale(&account, AccountOperation::BulkMove).await?;
         if let Some(current) = current {
             let folder =
                 folder_from_container(&account.dav_scopes, &current, AccountOperation::BulkMove)?;

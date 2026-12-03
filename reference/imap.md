@@ -1225,7 +1225,7 @@ Their outer results intentionally differ: generic hydration can return raw MIME
 and has flags-only/metadata/text-only modes, while PIM hydration always carries
 message metadata and parses selected bytes through `bifrost-mime`.
 
-`capabilities.rs` fills `AccountCapabilities::pim_methods` and `conveniences` at open time, and sets `AccountCapabilities::discovers_foreign_namespaces_on_rediscovery` from the open-time NAMESPACE response (`namespaces_advertise_foreign`, pure, `factory.rs`): true when any `other`/`shared` descriptor carries a non-empty prefix, independent of whether any folders are currently shared; also true when NAMESPACE fails, since the foreign surface is then unknown. IMAP emits no scope-lifecycle events and discovers foreign folders only at open, so consumers read this flag to decide whether a periodic `SyncEngine::reattach` (the only way a post-open ACL grant becomes visible) can ever surface anything on this server. IMAP advertises real support for:
+`capabilities.rs` initializes `AccountCapabilities::pim_methods` and `conveniences` at open time. The live accessor adjusts `draft_create` as the registry changes. The factory sets `AccountCapabilities::discovers_foreign_namespaces_on_rediscovery` from the open-time NAMESPACE response (`namespaces_advertise_foreign`, pure, `factory.rs`): true when any `other`/`shared` descriptor carries a non-empty prefix, independent of whether any folders are currently shared; also true when NAMESPACE fails, since the foreign surface is then unknown. IMAP emits no scope-lifecycle events and enumerates foreign namespaces at open. Consumers read this flag to decide whether a periodic `SyncEngine::reattach` can discover shares granted after open. IMAP advertises real support for:
 
 - Container membership: `add_to_container` via UID COPY, `remove_from_container` via `+FLAGS.SILENT \Deleted` plus UID EXPUNGE, or the guarded plain-EXPUNGE fallback below; it is advertised on every server. `add_to_container` and `message_hydrate` check their own `pim_methods` flag first and answer `Unsupported` when it is false, like the other primitives.
 
@@ -1784,7 +1784,7 @@ it is excluded from cursor discovery. Discovery does not issue SELECT itself.
 Two registry rules keep the shared tagging (and therefore the owner and the rights) attached to the entry:
 
 - **Overlap precedence** (`shared_overrides_personal`, pure). RFC 2342 leaves `LIST "" "*"` free to include the non-personal namespaces and several servers do, so the same path can arrive from both the personal LIST and its own namespace LIST. `ingest_shared` lets the namespace candidate WIN that overlap when its path actually lies under its non-empty NAMESPACE prefix (discovery now hands it only classified foreign candidates, carrying the winning prefix) - the server's own declaration that the path is not personal. Skipping the overlap (the prior rule) left the folder registered bare: no owner, no `Shared` namespace, and `Container::rights == None` for a folder whose MYRIGHTS had been parsed and then discarded. A candidate NOT under its prefix is still skipped, which is what stops a reference-ignoring server from demoting a real personal INBOX.
-- **Personal-only refresh** (`FolderRegistry::replace_personal`). A mid-session re-LIST after a create / rename / move / delete enumerates only the personal root, so `refresh_folders` must not `replace_all`: clearing the map would drop every shared entry, its owner tag, and its rights, blanking the shared half of `containers_list` until the next reopen. The refresh is also IN PLACE for the personal half, on the same reasoning as `apply_mailbox_event`: a personal folder whose name survives the re-LIST keeps its existing `Arc<FolderEntry>` with only `refresh_listing` applied, so its cursor and 50k-entry MODSEQ cache are not zeroed on every folder CRUD and no concurrently held entry is orphaned mid-run. Only names the re-LIST no longer reports are removed, and only names it newly reports are added.
+- **Hierarchy refresh**. The personal re-LIST refreshes surviving personal entries in place, preserving their cursor and MODSEQ state. Exact-name LIST probes also refresh shared names directly affected by an edit. An absent old name is removed, while a returned placeholder keeps its row. Pending shared probes survive a failed refresh. Unrelated shares keep their entries and MYRIGHTS because the personal re-LIST may omit them. An enterprise user expects a renamed or deleted share to disappear under its old name as soon as the server confirms its absence.
 
 Revocation quarantines, not escalates. Mailbox command failures in inventory,
 changes, hydration, raw reads, polling, PIM primitives and conveniences, search,
@@ -2290,28 +2290,37 @@ record.
 
 ### Hierarchy writes and the stale registry
 
-Each container door runs its CREATE / RENAME / DELETE and the personal re-LIST
-after it on an account-owned task, the caller awaiting the outcome. Checkout,
+Each container door runs its CREATE / RENAME / DELETE and the hierarchy
+refresh after it on an account-owned task, the caller awaiting the outcome. Checkout,
 `deselect_target` and the DELETE emptiness check stay in the caller's future,
 so a caller leaving during them withdraws the edit; from the handoff onward
 the write and its refresh-or-mark complete even if the caller leaves, so an
 invalidation is never lost to cancellation. The handoff precedes driver
 admission only by the spawn.
 
-Every personal re-LIST, post-write or lazy, runs inside
-`FolderRegistry::personal_lane` from the LIST command through publication,
-so snapshots publish in the order they were taken. A failed post-write re-LIST
+Hierarchy commands and their post-write refresh run inside
+`FolderRegistry::personal_lane`. Lazy refreshes hold the same lane from LIST
+through publication so snapshots publish in the order they were taken. A failed post-write re-LIST
 is logged and bumps the registry's stale generation; a write whose own outcome
 is unknown (`InFlight`) bumps it too, as a best-effort refresh trigger only,
 since the returned error carries the uncertainty. Definite refusals and unsent
 failures mark nothing. A re-LIST clears only the generation it sampled inside
 the lane, so a mark made while it runs survives its publication.
-`containers_list`, and the doors that resolve registry names (create under a
-parent, rename, move), re-LIST first while the registry is stale; a failure
-there fails that call with nothing committed, and the next one tries again.
-The registry is never patched from the request itself: a tagged OK does not
-tell the resulting tree (an INBOX rename leaves INBOX in place, DELETE can
-leave a `\Noselect` parent, CREATE can make ancestors).
+Container listing, name-resolving hierarchy edits, scope and membership
+discovery, and Sent, Drafts and Trash resolution re-LIST a stale registry
+before using it. A failed refresh prevents the dependent operation. A message
+already sent keeps its submission receipt with an unfiled Sent copy and an
+advisory detail. The next look retries the refresh. The registry publishes
+server listings because DELETE can leave a `\Noselect` parent, CREATE can
+make ancestors, and an INBOX rename leaves INBOX in place.
+
+On CREATE, a LIST with a matching OLDNAME identifies the stored name even
+if the post-write refresh fails. Without that mapping, a matching refreshed
+LIST identifies the folder. A rev2 create whose name cannot be confirmed
+returns a successful `Created` without an id and a `CreatedWithoutIdentity`
+warning. Rev1 retains the acknowledged requested name as a fallback.
+An enterprise user needs the id to open the actual folder and a successful
+result when the provider has acknowledged the write.
 
 ## Date and Message-ID helpers
 
@@ -2348,10 +2357,12 @@ Sent copies, drafts or Trash moves. Enterprise users expect those effects in
 their own mailbox. SPECIAL-USE beats name fallback; stable mailbox identity
 breaks ties. INBOX is exclusively the case-insensitive top-level name, even
 when another folder claims a custom `\Inbox` attribute. Containers in shared
-namespaces have no account role. Capabilities resolve Drafts after shared
-namespace ownership is installed, through the same resolver used by submission,
-drafts, trash, quota and push's INBOX fallback. Refreshes resolve against the
-current registry rather than retaining a stale role address.
+namespaces have no account role. The live capability accessor chooses its
+`draft_create` value using the current registry and the same Drafts role
+resolver as APPEND. After a registry refresh adds or removes the role,
+Outlook can update the draft action on the same open account. The accessor
+performs no I/O. Draft creation reconciles a stale registry before resolving
+its target and reports `MissingMailboxRole` when no Drafts folder resolves.
 
 One exception to the single resolver: `delete_thread` deletes in place when the
 current folder's OWN role is Trash (SPECIAL-USE or name fallback), including a
@@ -2719,6 +2730,12 @@ with healthy surfaces. Strategy warnings carry `Warning::strategy_downgrade`
 report the effective strategy without parsing diagnostic text. UID-count
 mismatches carry expected and actual counts. A refused NOTIFY setup retains its
 `AccountError` on `WarningKind::NotifyRefused` while the existing fallback runs.
+A tagged NOTIFY refusal attributes RFC 5465 `\NoAccess` LIST rows to the
+matching requested folders, using their retained admission identities.
+A shared-folder permission denial excludes that named folder from future
+registrations at the current subscription version. When the server supplies
+no matching mailbox the refusal carries no folder scope. Enterprise users
+expect healthy folders to stay watched when a different share loses access.
 
 ## Connection ownership and transmission evidence
 

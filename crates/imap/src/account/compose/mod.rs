@@ -47,10 +47,7 @@ pub(crate) fn draft_create(
     patch: DraftPatch,
 ) -> AccountFuture<Result<bifrost_types::Created<DraftHandle>, AccountError>> {
     Box::pin(async move {
-        account
-            .capabilities
-            .pim_methods
-            .gate(AccountOperation::DraftCreate, bifrost_types::Protocol::Imap)?;
+        super::containers::reconcile_if_stale(&account, AccountOperation::DraftCreate).await?;
         let drafts = account
             .folders
             .role_entry(FolderRole::Drafts)
@@ -274,7 +271,7 @@ pub(super) fn draft_send_with_clock(
         };
 
         let decoded = decode_object_id(&ObjectId(draft.0.clone()), AccountOperation::DraftSend)?;
-        require_draft_folder(&account, &decoded, AccountOperation::DraftSend)?;
+        require_draft_folder(&account, &decoded, AccountOperation::DraftSend).await?;
         let raw = fetch_full_message(&account, &decoded).await?;
         // Finalize: the saved `Date` is the save time; the message is ready
         // for delivery now. Both the transmitted body and the Sent copy
@@ -371,6 +368,18 @@ pub(super) async fn append_to_sent_or_fallback(
         |reason, detail| SendReceipt::new(fallback(), SentCopy::NotFiled { reason, detail });
     if !save {
         return SendReceipt::new(fallback(), SentCopy::NotRequested);
+    }
+    // A sent message stays sent when refreshing the filing target fails.
+    // Outlook users expect an explicit filing gap and no repeat submission.
+    if let Err(error) = super::containers::reconcile_if_stale(account, AccountOperation::Send).await
+    {
+        return not_filed(
+            SentCopyNotFiled::NoSentFolder,
+            Some(sent_copy_warning(
+                &error,
+                "the Sent folder could not be refreshed",
+            )),
+        );
     }
     let Some(sent) = account.folders.role_folder(FolderRole::Sent) else {
         tracing::warn!(
@@ -521,11 +530,12 @@ fn restamp_recipients(
 // A draft action must never submit or expunge ordinary mail. An enterprise
 // Outlook user expects these actions to address Drafts. Use the same cheap
 // registry role knowledge as draft creation, including shared Drafts folders.
-fn require_draft_folder(
+async fn require_draft_folder(
     account: &ImapAccount,
     id: &DecodedObjectId,
     op: AccountOperation,
 ) -> Result<(), AccountError> {
+    super::containers::reconcile_if_stale(account, op).await?;
     let entry = account.folders.get(&id.folder);
     let attributes = entry
         .as_deref()
@@ -560,7 +570,7 @@ pub(crate) fn draft_discard(
             bifrost_types::Protocol::Imap,
         )?;
         let id = decode_object_id(&ObjectId(draft.0), AccountOperation::DraftDiscard)?;
-        require_draft_folder(&account, &id, AccountOperation::DraftDiscard)?;
+        require_draft_folder(&account, &id, AccountOperation::DraftDiscard).await?;
         delete_messages(&account, vec![id], AccountOperation::DraftDiscard)
             .await
             .map(|_| ())

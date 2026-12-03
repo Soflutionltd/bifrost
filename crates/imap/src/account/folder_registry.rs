@@ -593,6 +593,8 @@ pub(crate) struct FolderRegistry {
     /// it, a LIST taken before a hierarchy write committed could publish
     /// after one taken since, and silently drop the new folder.
     personal_lane: tokio::sync::Mutex<()>,
+    /// Exact shared names a personal LIST cannot settle, retained across failures.
+    shared_refresh: std::sync::Mutex<std::collections::HashSet<MailboxName>>,
     /// Bumped when a hierarchy write may have changed the server's personal
     /// tree and no re-LIST after it published (its refresh failed, or the
     /// write's outcome is unknown). Stale while it exceeds `reconciled`.
@@ -613,8 +615,50 @@ impl PersonalRelist<'_> {
     /// Publish a personal LIST taken while this lane was held. Clears only
     /// the staleness marked before the lane was entered: a write that marks
     /// while the LIST is running keeps the registry stale.
+    #[cfg(test)]
     pub(crate) fn publish(self, folders: Vec<MailboxInfo>) {
-        self.registry.replace_personal(folders);
+        self.publish_with_shared(folders, Vec::new());
+    }
+
+    pub(crate) fn queue_shared(&self, name: &MailboxName) {
+        if self
+            .registry
+            .get(name)
+            .is_some_and(|entry| entry.shared_owner.is_some())
+            || self.registry.derived_owner(name).is_some()
+        {
+            self.registry
+                .shared_refresh
+                .lock()
+                .expect("shared refresh lock poisoned")
+                .insert(name.clone());
+        }
+    }
+
+    pub(crate) fn pending_shared(&self) -> Vec<MailboxName> {
+        let mut names: Vec<_> = self
+            .registry
+            .shared_refresh
+            .lock()
+            .expect("shared refresh lock poisoned")
+            .iter()
+            .cloned()
+            .collect();
+        names.sort_by(MailboxName::cmp_account_order);
+        names
+    }
+
+    pub(crate) fn publish_with_shared(
+        &self,
+        folders: Vec<MailboxInfo>,
+        shared: Vec<(MailboxName, Option<MailboxInfo>)>,
+    ) {
+        self.registry.replace_listing(folders, shared);
+        self.registry
+            .shared_refresh
+            .lock()
+            .expect("shared refresh lock poisoned")
+            .clear();
         self.registry
             .reconciled
             .fetch_max(self.generation, std::sync::atomic::Ordering::AcqRel);
@@ -826,8 +870,34 @@ impl FolderRegistry {
     /// longer in the map. Only the names that disappeared are removed and
     /// the names that are new are added; the re-LIST is not a new
     /// UIDVALIDITY epoch, so nothing else about a surviving entry changes.
+    #[cfg(test)]
     pub(crate) fn replace_personal(&self, folders: Vec<MailboxInfo>) {
+        self.replace_listing(folders, Vec::new());
+    }
+
+    fn replace_listing(
+        &self,
+        mut folders: Vec<MailboxInfo>,
+        shared: Vec<(MailboxName, Option<MailboxInfo>)>,
+    ) {
         let mut map = self.by_name.write().expect("folder registry lock poisoned");
+        // An enterprise user expects an edited share to disappear under its
+        // old name. Only the targeted LIST establishes absence or a retained
+        // placeholder. An unrelated share keeps its listing and ACL.
+        for (name, info) in shared {
+            folders.retain(|row| row.name != name);
+            match info {
+                Some(info) => {
+                    if let Some(existing) = map.get(&name) {
+                        existing.refresh_listing(&info);
+                    }
+                    folders.push(info);
+                }
+                None => {
+                    map.remove(&name);
+                }
+            }
+        }
         let listed: std::collections::HashSet<MailboxName> =
             folders.iter().map(|info| info.name.clone()).collect();
         map.retain(|name, entry| entry.shared_owner.is_some() || listed.contains(name));

@@ -199,7 +199,7 @@ impl<'conn, T> Pipeline<'conn, T> {
 
     pipeline_method! {
         /// CREATE command (RFC 3501 Section6.3.3).
-        fn create(mailbox: MailboxName) -> Option<String>;
+        fn create(mailbox: MailboxName) -> super::dispatch::CreateResult;
         request = request::Create { mailbox };
     }
 
@@ -208,7 +208,7 @@ impl<'conn, T> Pipeline<'conn, T> {
         fn create_special_use(
             mailbox: MailboxName,
             special_use: Vec<MailboxAttribute>,
-        ) -> Option<String>;
+        ) -> super::dispatch::CreateResult;
         request = request::CreateSpecialUse { mailbox, special_use };
     }
 
@@ -463,7 +463,7 @@ impl<'conn, T> Pipeline<'conn, T> {
     pipeline_method! {
         /// NOTIFY SET command (RFC 5465 Section3).
         fn notify_set(params: NotifySetParams) -> bool;
-        request = request::NotifySet { params };
+        request = request::NotifySet { params, access_reports: None };
     }
 
     pipeline_method! {

@@ -1,8 +1,15 @@
+use std::sync::{Arc, Mutex};
+
 use crate::connection::NotifyFlags;
 use crate::error::Error;
 use crate::types::response::{ResponseCode, StatusKind, TaggedResponse, UntaggedResponse};
+use crate::types::{MailboxAttribute, MailboxName};
 
 use super::{Consumer, ConsumerContext, Finalized};
+
+// The execute_request error path keeps the tagged failure as an Error.
+// Share just the bounded per-target LIST observations with the caller.
+pub(crate) type NotifyAccessReports = Arc<Mutex<Vec<(MailboxName, bool)>>>;
 
 /// Consumer for NOTIFY SET (RFC 5465 Section3).
 ///
@@ -15,6 +22,16 @@ use super::{Consumer, ConsumerContext, Finalized};
 pub(crate) struct NotifySetConsumer {
     /// Whether NOTIFICATIONOVERFLOW was seen in untagged responses.
     saw_overflow: bool,
+    access_reports: Option<NotifyAccessReports>,
+}
+
+impl NotifySetConsumer {
+    pub(crate) fn new(access_reports: Option<NotifyAccessReports>) -> Self {
+        Self {
+            access_reports,
+            ..Self::default()
+        }
+    }
 }
 
 impl Consumer for NotifySetConsumer {
@@ -39,7 +56,18 @@ impl Consumer for NotifySetConsumer {
         ) {
             self.saw_overflow = true;
         }
-        // All responses from the implicit NOOP are unsolicited.
+        // RFC 5465 Section 3 supplies the denied mailbox as a LIST row.
+        // Keep publishing the row as a mailbox lifecycle event as well.
+        if let (Some(reports), UntaggedResponse::List(info)) = (&self.access_reports, &resp)
+            && info.attributes.contains(&MailboxAttribute::NoAccess)
+            && let Some((_, denied)) = reports
+                .lock()
+                .expect("NOTIFY access reports lock poisoned")
+                .iter_mut()
+                .find(|(target, _)| info.name.matches_mailbox(target))
+        {
+            *denied = true;
+        }
         Some(resp)
     }
 

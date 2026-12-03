@@ -59,9 +59,19 @@ impl ImapConnection {
     pub async fn notify_set(
         &self,
         params: NotifySetParams,
+        targets: impl IntoIterator<Item = MailboxName>,
         timeout: Duration,
-    ) -> Result<(), Error> {
-        let cmd = super::request::NotifySet { params };
+    ) -> Result<(), (Error, Vec<MailboxName>)> {
+        let reports = std::sync::Arc::new(std::sync::Mutex::new(
+            targets
+                .into_iter()
+                .map(|name| (name, false))
+                .collect::<Vec<_>>(),
+        ));
+        let cmd = super::request::NotifySet {
+            params,
+            access_reports: Some(std::sync::Arc::clone(&reports)),
+        };
 
         // Driver arms NOTIFY SET before sending; apply_tagged updates
         // notify flags on tagged OK. NOTIFICATIONOVERFLOW clears them.
@@ -69,7 +79,20 @@ impl ImapConnection {
         // `Finalized::output`, so the consumer's `reclassified_as_events` is
         // emitted on that path too, and the caller no longer unwraps a second
         // inner `Result` to find out.
-        let overflow = self.execute_request(cmd, timeout).await?;
+        let overflow = self.execute_request(cmd, timeout).await.map_err(|error| {
+            let denied =
+                std::mem::take(&mut *reports.lock().expect("NOTIFY access reports lock poisoned"))
+                    .into_iter()
+                    .filter_map(|(name, denied)| denied.then_some(name))
+                    .collect();
+            let denied = match error {
+                Error::ServerStatus(
+                    crate::error::ServerStatus::No { .. } | crate::error::ServerStatus::Bad { .. },
+                ) => denied,
+                _ => Vec::new(),
+            };
+            (error, denied)
+        })?;
 
         if overflow {
             // RFC 5465 Section 5.8: server cannot keep up. Notify flags

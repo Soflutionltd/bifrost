@@ -220,14 +220,13 @@ impl ImapConnection {
     }
 
     /// CREATE a mailbox (RFC 3501 Section 6.3.3).
+    #[cfg(test)]
     pub async fn create(
         &self,
         mailbox: &(impl crate::types::MailboxInput + ?Sized),
         timeout: Duration,
     ) -> Result<(), Error> {
-        self.create_with_mailbox_id(mailbox, timeout)
-            .await
-            .map(|_| ())
+        self.create_result(mailbox, timeout).await.map(|_| ())
     }
 
     /// CREATE a mailbox and return the server-assigned `MAILBOXID` when present
@@ -237,11 +236,11 @@ impl ImapConnection {
     /// tagged `MAILBOXID` response code on successful CREATE. Servers without
     /// `OBJECTID` support, or non-conformant servers, may omit it, so this
     /// method returns `Ok(None)` in that case.
-    pub async fn create_with_mailbox_id(
+    pub(crate) async fn create_result(
         &self,
         mailbox: &(impl crate::types::MailboxInput + ?Sized),
         timeout: Duration,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<super::dispatch::CreateResult, Error> {
         let cmd = super::request::Create {
             mailbox: mailbox.mailbox_name()?,
         };
@@ -301,7 +300,7 @@ impl ImapConnection {
             mailbox: mailbox.mailbox_name()?,
             special_use: special_use.to_vec(),
         };
-        self.execute_request(cmd, timeout).await
+        Ok(self.execute_request(cmd, timeout).await?.mailbox_id)
     }
 
     /// DELETE a mailbox (RFC 3501 Section 6.3.4).

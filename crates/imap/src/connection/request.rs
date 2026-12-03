@@ -176,10 +176,10 @@ request! {
 }
 
 request! {
-    NotifySet { params: crate::types::NotifySetParams } =>
+    NotifySet { params: crate::types::NotifySetParams, access_reports: Option<dispatch::NotifyAccessReports> } =>
     Command::NotifySet(params),
     dispatch::NotifySetConsumer,
-    dispatch::NotifySetConsumer::default()
+    dispatch::NotifySetConsumer::new(access_reports)
 }
 
 request! {

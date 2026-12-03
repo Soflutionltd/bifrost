@@ -49,10 +49,13 @@ impl PushScopes {
     }
 
     /// Every subscribed folder a lane may watch: the admission ledger minus
-    /// what bifrost-sync withdrew.
+    /// what bifrost-sync withdrew or this subscription version refused.
     fn watched_folders(&self) -> Vec<crate::types::MailboxName> {
         let mut folders = subscribed_idle_folders(&self.by_handle);
-        folders.retain(|f| !self.withdrawn.contains(&f.account_id()));
+        folders.retain(|folder| {
+            let id = folder.account_id();
+            !self.withdrawn.contains(&id) && self.exclusions.get(&id) != Some(&self.version)
+        });
         folders
     }
 }
@@ -404,20 +407,21 @@ fn select_excludes(error: &AccountError, folder: &crate::types::MailboxName) -> 
 /// warning that keeps selected-mailbox IDLE coverage.
 fn notify_failure(
     error: crate::Error,
-    folder: &crate::types::MailboxName,
-    shared_owner: Option<&bifrost_types::PrincipalId>,
+    target: Option<(
+        &crate::types::MailboxName,
+        Option<&bifrost_types::PrincipalId>,
+    )>,
 ) -> (AccountError, bool) {
     let refused = matches!(
         error,
         crate::Error::ServerStatus(crate::error::ServerStatus::No { .. })
             | crate::Error::ServerStatus(crate::error::ServerStatus::Bad { .. })
     );
-    let error = super::error::folder_error(
-        error,
-        folder,
-        shared_owner,
-        ImapErrorContext::operation(AccountOperation::PushStream),
-    );
+    let ctx = ImapErrorContext::operation(AccountOperation::PushStream);
+    let error = match target {
+        Some((folder, owner)) => super::error::folder_error(error, folder, owner, ctx),
+        None => super::account_error_with(error, ctx),
+    };
     notify_classified_failure(error, refused)
 }
 
@@ -488,7 +492,6 @@ pub(crate) fn push_stream(
             let Some((current, stamp)) = choose_assignment(&account, slot) else { drop(conn); continue; };
             if current != folder { walk = retained(&current); }
             let folder = current;
-            drop(entries);
             let observation = walk.entry.as_ref().map(|entry| (entry, entry.begin_selection()));
             let selected = tokio::select! {
                 () = stop.stopped() => break,
@@ -523,17 +526,45 @@ pub(crate) fn push_stream(
                 let notify = tokio::select! { () = stop.stopped() => break 'assignment, () = account.shutdown.cancelled() => break 'assignment, result = register_notify(&conn, &folder, &watched, registered_others, account.push.supports_notify, account.command_timeout()) => result };
                 let registered = match notify {
                     Ok(registered) => registered,
-                    Err(e) => {
-                        let owner = walk.owner();
-                        let (e, degrade) = notify_failure(e, &folder, owner.as_ref());
-                        if matches!(e.recovery(), bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::DisableScope(_))) {
-                            drop(conn);
-                            if exclude(&account, &folder, notify_stamp) { yield E::UnitFailed(e); }
-                            yield E::Ended(End::Reconfigure); return;
+                    Err((error, named)) => {
+                        // Evidence belongs to this NOTIFY list and the folder
+                        // incarnations retained at admission. A bare refusal
+                        // must never quarantine the unrelated SELECTed folder.
+                        let mut failures = Vec::new();
+                        if named.is_empty() {
+                            failures.push((None, notify_failure(error, None)));
+                        } else {
+                            for target in &named {
+                                let owner = entries.get(target).and_then(|entry| entry.shared_owner.as_ref());
+                                failures.push((Some(target), notify_failure(error.clone(), Some((target, owner)))));
+                            }
                         }
-                        if e.recovery().is_retryable() || e.recovery().requires_reconciliation() { yield E::UnitFailed(e); }
-                        else if degrade { yield E::Warning(bifrost_types::Warning::support_only(bifrost_types::WarningKind::NotifyRefused, format!("NOTIFY SET refused: {}", e.message_key())).with_error(e)); }
-                        else { drop(conn); yield E::Failed(e); return; }
+                        let mut excluded = Vec::new();
+                        let mut reconfigure = false;
+                        for (target, (error, degrade)) in failures {
+                            if let Some(target) = target
+                                && matches!(error.recovery(), bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::DisableScope(scope)) if *scope == folder_scope(target))
+                            {
+                                reconfigure = true;
+                                if exclude(&account, target, notify_stamp) {
+                                    excluded.push(error);
+                                }
+                            } else if error.recovery().is_retryable() || error.recovery().requires_reconciliation() {
+                                yield E::UnitFailed(error);
+                            } else if degrade {
+                                yield E::Warning(bifrost_types::Warning::support_only(bifrost_types::WarningKind::NotifyRefused, format!("NOTIFY SET refused: {}", error.message_key())).with_error(error));
+                            } else {
+                                drop(conn);
+                                yield E::Failed(error);
+                                return;
+                            }
+                        }
+                        if reconfigure {
+                            drop(conn);
+                            for error in excluded { yield E::UnitFailed(error); }
+                            yield E::Ended(End::Reconfigure);
+                            return;
+                        }
                         false
                     }
                 };
@@ -773,7 +804,7 @@ async fn register_notify(
     registered_others: bool,
     account_notify: bool,
     timeout: std::time::Duration,
-) -> Result<bool, crate::Error> {
+) -> Result<bool, (crate::Error, Vec<crate::types::MailboxName>)> {
     let others: Vec<crate::types::MailboxArgument> = watched
         .iter()
         .filter(|folder| *folder != selected)
@@ -785,7 +816,9 @@ async fn register_notify(
         // the registration the previous round made, or the server keeps
         // pushing for a folder nobody watches any more.
         if registered_others {
-            conn.notify_none(timeout).await?;
+            conn.notify_none(timeout)
+                .await
+                .map_err(|error| (error, Vec::new()))?;
         }
         return Ok(true);
     }
@@ -801,15 +834,20 @@ async fn register_notify(
         );
         return Ok(false);
     }
-    match conn.notify_set(notify_params(others), timeout).await {
+    let targets = std::iter::once(selected.clone())
+        .chain(watched.iter().filter(|folder| *folder != selected).cloned());
+    match conn
+        .notify_set(notify_params(others), targets, timeout)
+        .await
+    {
         Ok(()) => Ok(true),
-        Err(err) => {
+        Err((error, named)) => {
             tracing::warn!(
-                error = %err,
+                error = %error,
                 selected = selected.as_str(),
                 "NOTIFY SET rejected; IDLE push covers only the selected mailbox"
             );
-            Err(err)
+            Err((error, named))
         }
     }
 }
@@ -1130,19 +1168,22 @@ mod session_classification_tests {
                 code: None,
                 text: "unsupported filter".into(),
             }),
-            &folder,
             None,
         );
         assert!(degrade);
-        let (_, degrade) = notify_failure(
+        let (unnamed, degrade) = notify_failure(
             crate::Error::ServerStatus(crate::error::ServerStatus::No {
                 code: Some(crate::types::ResponseCode::NoPerm),
                 text: "denied".into(),
             }),
-            &folder,
             None,
         );
         assert!(!degrade);
+        assert!(unnamed.scope().is_none());
+        assert!(!matches!(
+            unnamed.recovery(),
+            bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::DisableScope(_))
+        ));
         // On a shared folder the denial is a scoped revocation, the class the
         // stream answers by excluding just that folder; it never degrades.
         let (revoked, degrade) = notify_failure(
@@ -1150,8 +1191,7 @@ mod session_classification_tests {
                 code: Some(crate::types::ResponseCode::NoPerm),
                 text: "denied".into(),
             }),
-            &folder,
-            Some(&bifrost_types::PrincipalId("alice".into())),
+            Some((&folder, Some(&bifrost_types::PrincipalId("alice".into())))),
         );
         assert!(!degrade);
         assert!(matches!(
