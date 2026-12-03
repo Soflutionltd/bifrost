@@ -146,8 +146,21 @@ pub(crate) struct PeopleAddress {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FieldMetadata {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub(crate) primary: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source_primary: Option<bool>,
+}
+
+impl FieldMetadata {
+    // A contact write sets the preference on its source. People computes the
+    // merged primary field across all sources when it returns the person.
+    pub(crate) fn for_preference(primary: bool) -> Option<Self> {
+        primary.then_some(Self {
+            primary: None,
+            source_primary: Some(true),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

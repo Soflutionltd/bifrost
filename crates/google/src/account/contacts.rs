@@ -969,17 +969,13 @@ fn person_from_create(contact: &ContactCreate) -> Person {
             value: Some(email.value.clone()),
             kind: people_type(email.kind.as_deref()).map(ToString::to_string),
             formatted_type: people_formatted_type(email.kind.as_deref()).map(ToString::to_string),
-            metadata: email.is_primary.then_some(FieldMetadata {
-                primary: Some(true),
-            }),
+            metadata: FieldMetadata::for_preference(email.is_primary),
         })),
         phone_numbers: non_empty(contact.phones.iter().map(|phone| PhoneNumber {
             value: Some(phone.value.clone()),
             kind: people_type(phone.kind.as_deref()).map(ToString::to_string),
             formatted_type: people_formatted_type(phone.kind.as_deref()).map(ToString::to_string),
-            metadata: phone.is_primary.then_some(FieldMetadata {
-                primary: Some(true),
-            }),
+            metadata: FieldMetadata::for_preference(phone.is_primary),
         })),
         organizations: non_empty(contact.organizations.iter().map(|org| Organization {
             name: Some(org.name.clone()),
@@ -1026,9 +1022,7 @@ fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) {
             value: Some(email.value.clone()),
             kind: people_type(email.kind.as_deref()).map(ToString::to_string),
             formatted_type: people_formatted_type(email.kind.as_deref()).map(ToString::to_string),
-            metadata: email.is_primary.then_some(FieldMetadata {
-                primary: Some(true),
-            }),
+            metadata: FieldMetadata::for_preference(email.is_primary),
         }));
     }
     if let Some(phones) = &patch.phones {
@@ -1036,9 +1030,7 @@ fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) {
             value: Some(phone.value.clone()),
             kind: people_type(phone.kind.as_deref()).map(ToString::to_string),
             formatted_type: people_formatted_type(phone.kind.as_deref()).map(ToString::to_string),
-            metadata: phone.is_primary.then_some(FieldMetadata {
-                primary: Some(true),
-            }),
+            metadata: FieldMetadata::for_preference(phone.is_primary),
         }));
     }
     if let Some(organizations) = &patch.organizations {
@@ -1218,9 +1210,7 @@ fn address_to_people(address: &bifrost_types::ContactAddress) -> PeopleAddress {
         country: address.country.clone(),
         kind: people_type(address.kind.as_deref()).map(ToString::to_string),
         formatted_type: people_formatted_type(address.kind.as_deref()).map(ToString::to_string),
-        metadata: address.is_primary.then_some(FieldMetadata {
-            primary: Some(true),
-        }),
+        metadata: FieldMetadata::for_preference(address.is_primary),
     }
 }
 
@@ -1711,6 +1701,7 @@ mod tests {
                     formatted_type: None,
                     metadata: Some(FieldMetadata {
                         primary: Some(true),
+                        source_primary: None,
                     }),
                 },
                 EmailAddress {
@@ -1742,6 +1733,7 @@ mod tests {
                 formatted_type: None,
                 metadata: Some(FieldMetadata {
                     primary: Some(true),
+                    source_primary: None,
                 }),
             }]),
             photos: Some(vec![Photo {
@@ -1809,12 +1801,60 @@ mod tests {
         assert_eq!(email.kind.as_deref(), Some("home"));
         assert_eq!(email.formatted_type.as_deref(), None);
         assert_eq!(
-            email.metadata.as_ref().and_then(|meta| meta.primary),
+            email.metadata.as_ref().and_then(|meta| meta.source_primary),
             Some(true)
         );
         let address = &payload.addresses.unwrap()[0];
         assert_eq!(address.kind.as_deref(), Some("work"));
         assert_eq!(address.street_address.as_deref(), Some("1 Analytical Way"));
+    }
+
+    #[test]
+    fn contact_writes_serialize_source_primary_for_each_preferred_field() {
+        let contact = ContactCreate {
+            emails: vec![ContactEmail {
+                value: "ada@example.test".into(),
+                kind: None,
+                is_primary: true,
+            }],
+            phones: vec![ContactPhone {
+                value: "+123".into(),
+                kind: None,
+                is_primary: true,
+            }],
+            addresses: vec![bifrost_types::ContactAddress {
+                kind: None,
+                formatted: None,
+                street: vec!["1 Analytical Way".into()],
+                locality: None,
+                region: None,
+                postal_code: None,
+                country: None,
+                is_primary: true,
+            }],
+            ..ContactCreate::default()
+        };
+        let created = person_from_create(&contact);
+        let mut updated = person_from_create(&ContactCreate::default());
+        apply_patch_to_person(
+            &mut updated,
+            &ContactPatch {
+                emails: Some(contact.emails),
+                phones: Some(contact.phones),
+                addresses: Some(contact.addresses),
+                ..ContactPatch::default()
+            },
+        );
+
+        for person in [created, updated] {
+            let body = serde_json::to_value(person).unwrap();
+            for field in ["emailAddresses", "phoneNumbers", "addresses"] {
+                assert_eq!(
+                    body[field][0]["metadata"],
+                    serde_json::json!({"sourcePrimary": true})
+                );
+            }
+        }
     }
 
     #[test]
@@ -1973,6 +2013,7 @@ mod tests {
             default,
             metadata: primary.map(|primary| FieldMetadata {
                 primary: Some(primary),
+                source_primary: None,
             }),
         }
     }

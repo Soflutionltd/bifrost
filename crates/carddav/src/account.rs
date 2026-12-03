@@ -25,14 +25,14 @@ use bifrost_types::{
     ContactProvenance, ContactSearchRequest, ContainerId, ContainerKind, ContainerList, CostClass,
     CursorDescriptor, CursorEstablishment, CursorScope, DiagnosticText, DirectoryCard,
     DirectoryGroup, DirectoryGroupId, DirectoryGroupMember, DraftHandle, DraftPatch, ErrorScope,
-    EventCreate, EventId, EventPatch, EventRange, EventSearchRequest, FilterValidation, FlagOp,
-    HostedAttachment, HydratedObject, HydrationProjection, Identity, IdentityId, IdentityPatch,
-    Importance, InternalCause, InternalErrorKind, InventoryEvent, InventoryPartition,
-    InventoryPartitioning, ItemOutcome, MembershipScope, Message, MutationSuccess, MutationTarget,
-    ObjectId, Page, PrimaryCause, Priority, Protocol, ProtocolKind, QuotaInfo, RsvpStatus,
-    SearchRequest, SendReceipt, SendRequest, ServerFilter, ServerFilterCreate, ServerFilterId,
-    ServerFilterPatch, SkippedScope, SubscriptionHandle, SyncEvent, SyncStrategy, ThreadHydration,
-    ThreadId, VacationConfig,
+    EventCreate, EventId, EventPatch, EventRange, EventSearchRequest, FieldViolation,
+    FilterValidation, FlagOp, HostedAttachment, HydratedObject, HydrationProjection, Identity,
+    IdentityId, IdentityPatch, Importance, InternalCause, InternalErrorKind, InventoryEvent,
+    InventoryPartition, InventoryPartitioning, ItemOutcome, MembershipScope, Message,
+    MutationSuccess, MutationTarget, ObjectId, Page, PrimaryCause, Priority, Protocol,
+    ProtocolKind, QuotaInfo, RsvpStatus, SearchRequest, SendReceipt, SendRequest, ServerFilter,
+    ServerFilterCreate, ServerFilterId, ServerFilterPatch, SkippedScope, SubscriptionHandle,
+    SyncEvent, SyncStrategy, ThreadHydration, ThreadId, VacationConfig,
 };
 use bytes::Bytes;
 use futures::{StreamExt, stream};
@@ -49,7 +49,8 @@ use crate::parse::CardDavFetchedVCard;
 #[cfg(test)]
 use crate::parse::CardDavMultigetReport;
 use crate::vcard::{
-    VCardParseError, VCardWriteError, contact_from_vcard, vcard_from_create, vcard_from_patch,
+    VCardParseError, VCardWriteError, contact_field_violations, contact_from_vcard,
+    vcard_from_create, vcard_from_patch,
 };
 
 /// The page size `contacts_list` serves.
@@ -644,6 +645,10 @@ impl Account for CardDavAccount {
                 AccountOperation::ContactCreate,
             )?;
             client.refuse_directory_access(&addressbook, AccountOperation::ContactCreate)?;
+            refuse_unstorable_contact_fields(
+                AccountOperation::ContactCreate,
+                contact_field_violations(&contact.emails, &contact.phones, &contact.addresses),
+            )?;
             // Keep contact identity independent of the resource filename, as
             // CalDAV does: users expect the same contact after a rename or move.
             let uid = Uuid::new_v4().to_string();
@@ -731,6 +736,14 @@ impl Account for CardDavAccount {
             if expected_etag.is_some() && relocation.is_some() {
                 return Err(guarded_relocation_error());
             }
+            refuse_unstorable_contact_fields(
+                AccountOperation::ContactUpdate,
+                contact_field_violations(
+                    patch.emails.as_deref().unwrap_or_default(),
+                    patch.phones.as_deref().unwrap_or_default(),
+                    patch.addresses.as_deref().unwrap_or_default(),
+                ),
+            )?;
             let raw =
                 Self::fetch_contact_resource(&client, &contact, AccountOperation::ContactUpdate)
                     .await?;
@@ -1134,6 +1147,28 @@ fn project_error(operation: AccountOperation, error: &VCardParseError) -> Accoun
         operation,
         format!("CardDAV vCard could not be parsed: {}", error.0),
     )
+}
+
+fn refuse_unstorable_contact_fields(
+    operation: AccountOperation,
+    violations: Vec<FieldViolation>,
+) -> Result<(), AccountError> {
+    if violations.is_empty() {
+        return Ok(());
+    }
+    Err(unstorable_contact_fields(operation, violations))
+}
+
+fn unstorable_contact_fields(
+    operation: AccountOperation,
+    violations: Vec<FieldViolation>,
+) -> AccountError {
+    unsupported_error(operation)
+        .into_builder()
+        .unsupported_reason(bifrost_types::UnsupportedReason::DataRepresentation)
+        .field_violations(violations)
+        .try_build()
+        .expect("valid CardDAV contact representation refusal")
 }
 
 /// A value the vCard writers refuse (`VCardWriteError`) is the caller's own

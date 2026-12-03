@@ -738,7 +738,10 @@ fields named by the shared `ContactPatch`. Display-name updates rewrite the
 first modeled name's given/family split while preserving unmodeled People name
 fields and additional name entries. Custom email and phone labels use People
 `type=custom` plus `formattedType`; postal addresses map through the shared
-`ContactAddress` model. Contact search sends the People empty-query warmup
+`ContactAddress` model. Create and update encode preferred emails, phones and
+postal addresses with `metadata.sourcePrimary`, the People preference for
+the contact source. Readers continue to use the merged `metadata.primary`
+from People responses. Contact search sends the People empty-query warmup
 before `searchContacts` so the cache is populated after mutations; a transient
 warmup failure is ignored because it only primes the cache, while terminal
 failures propagate. If modeled fields are acknowledged but a requested photo

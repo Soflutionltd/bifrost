@@ -305,14 +305,23 @@ its scope and action.
   character (NUL included) has no escape form in TEXT or a parameter and is
   refused: `vcard_from_create` and `vcard_from_patch` return a `VCardWriteError`
   naming the field, which `write_error` in `account.rs` maps to a local
-  `Request(Malformed)` before any request; the value is not echoed into the
+  `Request(Malformed)` before any write request. The value is omitted from the
   message. Before this a control character passed straight through, and the
   data URI media type accepted a line break that injected arbitrary content
   lines. Pinned by `writers_refuse_control_characters_and_still_encode_line_breaks`.
   Parameter values use RFC 6868 caret encoding in both directions, so a
   quote or newline in a parameter survives a write/read round trip. For
   vCard 4 preference ordinals, the lowest valid ordinal within each
-  EMAIL/TEL/ADR group maps to the shared primary flag.
+  EMAIL/TEL/ADR group maps to the shared primary flag. The writer carries
+  explicit primary flags through `PREF=1` in vCard 4.0 and `TYPE=PREF` in
+  vCard 3.0, and uses TYPE for ordinary labels. The shared ADR writer has
+  no mapping for separately supplied formatted postal text. Create and
+  update refuse it before I/O with indexed `FormattedUnsupported` field
+  violations. They also refuse a label consisting entirely of empty TYPE
+  values or containing the reserved `PREF` token with indexed
+  `LabelUnsupported` violations. Both use `UnsupportedReason::DataRepresentation`
+  so a user can correct the submitted fields without losing address text
+  or changing which entry is preferred.
 - `capabilities.rs` - contact-only `AccountCapabilities`. Mutation
   reassertion is `MutationReassertion::NONE`: the account has no mail bulk
   doors.

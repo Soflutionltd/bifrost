@@ -12,7 +12,7 @@ use base64::Engine;
 use bifrost_types::{
     AddressBookId, ContactAddress, ContactCard, ContactCorpus, ContactCreate, ContactEmail,
     ContactId, ContactOrganization, ContactPatch, ContactPhone, ContactPhoto, ContactProvenance,
-    ProtocolKind,
+    FieldConstraint, FieldViolation, PayloadField, ProtocolKind,
 };
 use caldata::LineReader;
 
@@ -141,6 +141,70 @@ fn uri_value<'a>(field: &'static str, value: &'a str) -> Result<&'a str, VCardWr
         });
     }
     Ok(value)
+}
+
+/// Validate before fetching or writing a card. A user copying a contact needs
+/// to know which values would disappear or change meaning on the destination.
+pub(crate) fn contact_field_violations(
+    emails: &[ContactEmail],
+    phones: &[ContactPhone],
+    addresses: &[ContactAddress],
+) -> Vec<FieldViolation> {
+    let mut violations = Vec::new();
+    for (field, indices) in [
+        (
+            PayloadField::Emails,
+            unsupported_labels(emails.iter().map(|item| item.kind.as_deref())),
+        ),
+        (
+            PayloadField::Phones,
+            unsupported_labels(phones.iter().map(|item| item.kind.as_deref())),
+        ),
+        (
+            PayloadField::Addresses,
+            unsupported_labels(addresses.iter().map(|item| item.kind.as_deref())),
+        ),
+    ] {
+        if !indices.is_empty() {
+            violations.push(FieldViolation::items(
+                field,
+                indices,
+                FieldConstraint::LabelUnsupported,
+            ));
+        }
+    }
+
+    // The shared writer emits structured ADR in both versions. It has no
+    // mapping for the separately supplied mailing label.
+    let formatted = addresses
+        .iter()
+        .enumerate()
+        .filter_map(|(index, address)| address.formatted.is_some().then_some(index))
+        .collect::<Vec<_>>();
+    if !formatted.is_empty() {
+        violations.push(FieldViolation::items(
+            PayloadField::Addresses,
+            formatted,
+            FieldConstraint::FormattedUnsupported,
+        ));
+    }
+    violations
+}
+
+fn unsupported_labels<'a>(labels: impl Iterator<Item = Option<&'a str>>) -> Vec<usize> {
+    labels
+        .enumerate()
+        .filter_map(|(index, label)| {
+            // TYPE=PREF changes the item's preference in both versions on read.
+            // An empty label list would lose the caller's explicit label.
+            let label = label?;
+            (label.split(',').all(str::is_empty)
+                || label
+                    .split(',')
+                    .any(|value| value.eq_ignore_ascii_case("pref")))
+            .then_some(index)
+        })
+        .collect()
 }
 
 pub(crate) fn vcard_from_create(

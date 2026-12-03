@@ -780,6 +780,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn contact_writes_refuse_unstorable_fields_with_indices_before_io() {
+        use bifrost_types::account::Account as _;
+        use bifrost_types::{
+            ContactAddress, ContactCreate, ContactEmail, ContactId, ContactPatch, FieldConstraint,
+            FieldViolation, PayloadField, UnsupportedReason,
+        };
+
+        let script = dav_script_empty();
+        let client = Arc::new(CardDavClient::with_account_net(
+            "https://dav.example.test",
+            scripted_dav_net(&script),
+        ));
+        let account =
+            crate::account::CardDavAccount::for_tests(client, "https://dav.example.test/book/");
+        let address = ContactAddress {
+            kind: Some("work".into()),
+            formatted: None,
+            street: vec!["1 Main St".into()],
+            locality: None,
+            region: None,
+            postal_code: None,
+            country: None,
+            is_primary: true,
+        };
+        let contact = ContactCreate {
+            emails: vec![ContactEmail {
+                value: "ada@example.test".into(),
+                kind: Some("work,PrEf".into()),
+                is_primary: false,
+            }],
+            addresses: vec![
+                address.clone(),
+                ContactAddress {
+                    formatted: Some("Mailing address as printed".into()),
+                    ..address
+                },
+            ],
+            ..ContactCreate::default()
+        };
+
+        let create_error = account.contact_create(contact.clone()).await.unwrap_err();
+        let update_error = account
+            .contact_update(
+                ContactId("https://dav.example.test/book/one.vcf".into()),
+                ContactPatch {
+                    emails: Some(contact.emails),
+                    addresses: Some(contact.addresses),
+                    ..ContactPatch::default()
+                },
+            )
+            .await
+            .unwrap_err();
+
+        for (operation, error) in [
+            (AccountOperation::ContactCreate, create_error),
+            (AccountOperation::ContactUpdate, update_error),
+        ] {
+            assert_eq!(*error.kind(), AccountErrorKind::Unsupported(operation));
+            assert_eq!(
+                error.unsupported_reason(),
+                Some(UnsupportedReason::DataRepresentation)
+            );
+            assert_eq!(
+                error.field_violations(),
+                &[
+                    FieldViolation::items(
+                        PayloadField::Emails,
+                        vec![0],
+                        FieldConstraint::LabelUnsupported,
+                    ),
+                    FieldViolation::items(
+                        PayloadField::Addresses,
+                        vec![1],
+                        FieldConstraint::FormattedUnsupported,
+                    ),
+                ]
+            );
+        }
+        assert!(transcripts(&script).is_empty());
+    }
+
+    #[tokio::test]
     async fn caller_contact_version_controls_the_put() {
         use bifrost_types::account::Account as _;
 
