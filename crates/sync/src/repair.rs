@@ -116,6 +116,12 @@ pub enum RepairResolution {
 /// classified them: those become local deferrals, because recording a
 /// conclusion nobody reached is exactly the kind of invented certainty the
 /// coverage model exists to prevent.
+///
+/// `delivery` must be the gate whose numbered receivers count against the
+/// writer's own coverage ledger. A gate bound to another ledger fails the
+/// pass with [`crate::Error::DeliveryLedgerMismatch`] at the first scope with
+/// recovered ids, which applies nothing and charges no attempt for that scope;
+/// scopes the pass handled before it keep what they applied.
 pub async fn run_repair_pass(
     account: &dyn Account,
     account_id: &AccountId,
@@ -450,14 +456,22 @@ pub(crate) struct RepairPublication {
 /// minted, published and THEN asked the writer to park left a window where the
 /// acknowledgement came first and had to be remembered on its own, in a set
 /// nothing could bound without dropping a proof a retry still needed.
+///
+/// The token is minted on `coverage`, the writer's own ledger, and the send is
+/// refused with [`crate::Error::DeliveryLedgerMismatch`] when `delivery`
+/// numbers its receivers against another one (a standalone caller can hand
+/// the pass any gate). The token is then retired on its own ledger, and the
+/// caller must neither park nor charge the pass: nothing was delivered, and
+/// spending the obligations' repair budget on a wiring fault would leave them
+/// unavailable to automatic repair once the wiring is fixed.
 pub(crate) fn publish_recovered(
     delivery: &ChangeDelivery,
     coverage: &crate::cursor::PendingCoverage,
     scope: &CursorScope,
     recovered: &[bifrost_types::ObjectId],
-) -> Option<crate::cursor::AckToken> {
+) -> Result<Option<crate::cursor::AckToken>, crate::Error> {
     if recovered.is_empty() {
-        return None;
+        return Ok(None);
     }
     let scope = scope.clone();
     let changes: Vec<Change> = crate::inventory_walk::created(recovered).collect();
@@ -479,13 +493,18 @@ pub(crate) fn publish_recovered(
         checkpoint: None,
         publication: Some(publication.clone()),
     };
-    if delivery.publish_acknowledgeable(event) {
-        Some(publication)
-    } else {
-        // No numbered receiver can acknowledge it, so nothing may be
-        // discharged on it.
-        coverage.retire(publication);
-        None
+    match delivery.publish_acknowledgeable_on(event, coverage) {
+        crate::delivery::LedgerPublish::Delivered => Ok(Some(publication)),
+        crate::delivery::LedgerPublish::Undelivered => {
+            // No numbered receiver can acknowledge it, so nothing may be
+            // discharged on it.
+            coverage.retire(publication);
+            Ok(None)
+        }
+        crate::delivery::LedgerPublish::LedgerMismatch => {
+            coverage.retire(publication);
+            Err(crate::Error::DeliveryLedgerMismatch)
+        }
     }
 }
 

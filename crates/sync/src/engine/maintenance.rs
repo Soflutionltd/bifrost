@@ -190,7 +190,8 @@ mod tests {
         let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
         // A private boundary channel keeps the account's own control at Run,
         // so only the gate sees the barrier.
-        let (boundary_tx, _boundary_rx) = watch::channel(BoundaryRequest::CheckpointNow);
+        let (boundary_tx, boundary_view) = Boundary::new();
+        boundary_tx.set(BoundaryRequest::CheckpointNow);
         let gate = MaintenanceGate {
             control: &slot.control,
             scheduler: &slot.scheduler,
@@ -198,7 +199,7 @@ mod tests {
             throttles: &slot.throttles,
             account_id: &id,
             shutdown: &slot.shutdown,
-            boundary: Boundary::from(boundary_tx.clone()).subscribe(),
+            boundary: boundary_view,
             wait_for_run: true,
         };
         let mut waiting = Box::pin(gate.acquire(&[]));
@@ -206,10 +207,10 @@ mod tests {
             futures::poll!(&mut waiting).is_pending(),
             "a barrier is waited out, not refused"
         );
-        boundary_tx.send_replace(BoundaryRequest::Run);
+        boundary_tx.set(BoundaryRequest::Run);
         let held = waiting.await.expect("admitted once the barrier lifts");
         drop(held);
-        boundary_tx.send_replace(BoundaryRequest::Stop);
+        boundary_tx.set(BoundaryRequest::Stop);
         assert!(
             matches!(gate.acquire(&[]).await, Err(Error::Paused)),
             "Stop still refuses"
@@ -256,7 +257,7 @@ mod tests {
             .acquire(&id, crate::scheduler::WorkKind::Sync)
             .await
             .expect("hold the only permit");
-        let (boundary_tx, _boundary_rx) = watch::channel(BoundaryRequest::Run);
+        let (boundary_tx, boundary_view) = Boundary::new();
         let gate = MaintenanceGate {
             control: &slot.control,
             scheduler: &scheduler,
@@ -264,7 +265,7 @@ mod tests {
             throttles: &slot.throttles,
             account_id: &id,
             shutdown: &slot.shutdown,
-            boundary: Boundary::from(boundary_tx.clone()).subscribe(),
+            boundary: boundary_view,
             wait_for_run: false,
         };
         let mut queued = Box::pin(gate.acquire(&[]));
@@ -275,7 +276,7 @@ mod tests {
             .map(|lane| lane.depth)
             .sum();
         assert_eq!(depth, 1, "the gate's request occupies the lane's only slot");
-        boundary_tx.send_replace(BoundaryRequest::Pause);
+        boundary_tx.set(BoundaryRequest::Pause);
         assert!(matches!(queued.await, Err(Error::Paused)));
         // The observable: a live request in the same lane is accepted, and it
         // (not the dropped waiter) receives the permit once the budget frees.

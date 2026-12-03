@@ -44,6 +44,13 @@ pub enum Error {
     /// remains unfinished and can be replayed under the owner's retry budget.
     #[error("inventory publication reached no numbered receiver")]
     InventoryUndelivered,
+    /// A publication was refused because the delivery gate counts its
+    /// receivers against a different coverage ledger than the one that
+    /// minted it: lag and departure would act on one ledger while the claim
+    /// lived on the other. Nothing was sent and nothing was charged; this is
+    /// a wiring fault in the caller, not a delivery outcome.
+    #[error("delivery gate is bound to a different coverage ledger")]
+    DeliveryLedgerMismatch,
     /// Checkpoint persistence failed.
     #[error("checkpoint store rejected the write: {0}")]
     CheckpointStore(String),

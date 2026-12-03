@@ -4015,6 +4015,12 @@ async fn an_already_persisted_change_ack_promotes_a_provisional_row() {
             .expect("first ack"),
         crate::AckOutcome::Durable,
     );
+    // The row is gone before the insert, so the insert writes and marks one
+    // (an insert over a row still in place keeps it and marks nothing).
+    store
+        .delete_change_cursor(&account, &email_scope())
+        .await
+        .expect("drop the acknowledged row");
     let handle = WriterHandle::new(tx.clone());
     handle
         .reattach_insert(
@@ -4070,6 +4076,13 @@ async fn a_replayed_ack_does_not_promote_a_replacement_row() {
             .expect("first ack"),
         crate::AckOutcome::Durable,
     );
+    // The acknowledged row is gone before the insert (a purge, say), so the
+    // insert writes a real replacement. Had it still been there, the insert
+    // would have kept it rather than overwrite it.
+    store
+        .delete_change_cursor(&account, &email_scope())
+        .await
+        .expect("drop the acknowledged row");
     let handle = WriterHandle::new(tx.clone());
     handle
         .reattach_insert(

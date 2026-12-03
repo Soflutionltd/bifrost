@@ -786,28 +786,6 @@ impl SyncControl {
     }
 }
 
-/// Restores the boundary request `checkpoint_now` displaced, whichever
-/// way the wait ends: the checkpoint landing, the watch channel
-/// closing, or the caller dropping the future mid-await.
-///
-/// `previous` is `None` only when `request_checkpoint` refused to
-/// install over a `Stop`, in which case there is nothing to restore.
-/// The restore is still conditional on the boundary reading
-/// `CheckpointNow`, so an interleaved pause, stop, or resume wins.
-struct CheckpointLatchGuard<'a> {
-    boundary: &'a Boundary,
-    previous: Option<BoundaryRequest>,
-}
-
-impl Drop for CheckpointLatchGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(previous) = self.previous {
-            self.boundary
-                .restore_if_current(BoundaryRequest::CheckpointNow, previous);
-        }
-    }
-}
-
 pub(crate) struct SyncActivityGuard {
     control: SyncControl,
 }
@@ -855,7 +833,7 @@ impl Control for SyncControl {
             }
             // Read-and-install is one atomic step, so a `Pause` landing
             // between the two is never displaced by this request.
-            // The guard restores on EVERY exit from the wait, not just
+            // The hold releases on EVERY exit from the wait, not just
             // the success one. A `?` here instead would leave
             // `CheckpointNow` latched whenever the watch channel closed
             // under the waiter, and dropping the future would do the
@@ -863,12 +841,14 @@ impl Control for SyncControl {
             // to `wait_until_running`, so backfill, deferred inventory,
             // and `restart_account` all park until some unrelated write
             // moves the boundary.
-            // The guard exists before the generation opens, so no exit leaves
-            // the latch installed without its restore.
-            let (_latch, gen_id) = self.open_boundary_generation(|| CheckpointLatchGuard {
-                boundary: &self.inner.boundary,
-                previous: self.inner.boundary.request_checkpoint(),
-            });
+            // A call overlapping another one joins its latch rather than
+            // installing its own, and the latch stays in force until the last
+            // waiter leaves: the first caller to finish must not admit work
+            // under a second still waiting for its quiescence.
+            // The hold exists before the generation opens, so no exit leaves
+            // the latch in force without its release.
+            let (_latch, gen_id) =
+                self.open_boundary_generation(|| self.inner.boundary.request_checkpoint());
             self.publish_quiescence(gen_id);
             self.wait_for_checkpoint_at_or_after(gen_id).await
         })
@@ -1386,6 +1366,36 @@ mod tests {
             control.wait_until_running(&CancellationToken::new()).await,
             "a dropped checkpoint request must not park the engine's workers"
         );
+    }
+
+    /// Two overlapping `checkpoint_now` calls share one latch. The one that
+    /// installed it, abandoned first, must leave the boundary latched for the
+    /// second, which joined and still waits: reopening it would admit new
+    /// work the second waiter could then certify a quiescence around.
+    #[tokio::test(start_paused = true)]
+    async fn an_overlapping_checkpoint_request_keeps_the_latch_for_the_other() {
+        let control = control();
+        let activity = control.begin_activity().expect("running activity");
+
+        let mut installer = Box::pin(Control::checkpoint_now(&control));
+        assert!(futures::poll!(&mut installer).is_pending());
+        let mut second = Box::pin(Control::checkpoint_now(&control));
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(installer);
+
+        assert_eq!(
+            control.inner.boundary.snapshot(),
+            BoundaryRequest::CheckpointNow,
+            "the remaining waiter still holds the latch"
+        );
+        assert!(
+            control.begin_activity().is_none(),
+            "no new work is admitted under the remaining waiter"
+        );
+
+        drop(activity);
+        second.await.expect("checkpoint");
+        assert_eq!(control.inner.boundary.snapshot(), BoundaryRequest::Run);
     }
 
     /// Ring overflow destroys batches whose acks were already

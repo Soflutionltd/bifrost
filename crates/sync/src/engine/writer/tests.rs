@@ -481,6 +481,72 @@ async fn provisional_ack_abort_case(case: &str) {
     task.await.expect("writer finished");
 }
 
+/// A reattach's own replacement inventory can be acknowledged before the
+/// reattach inserts the scope's staged cursor. The acknowledged row wins: the
+/// insert keeps it out of the attempt's ownership, so an abort leaves the
+/// consumer's position in place instead of deleting it.
+#[tokio::test]
+async fn a_reattach_insert_keeps_a_row_acknowledged_during_its_setup() {
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let coverage = Arc::new(PendingCoverage::new());
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
+
+    let checkpoint = Checkpoint::Change(change_cursor(b"acked"));
+    let publication = coverage.register(
+        checkpoint.clone(),
+        crate::cursor::CoverageClaim {
+            reports: Vec::new(),
+            generation: crate::cursor::WalkGeneration::for_test(0),
+        },
+    );
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::Ack(AckRequest {
+        scope: email_scope(),
+        checkpoint,
+        publication,
+        complete: Some(done),
+    }))
+    .await
+    .expect("writer alive");
+    assert_eq!(
+        wait.await.expect("ack answered").expect("ack durable"),
+        crate::AckOutcome::Durable
+    );
+
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::ReattachInsert {
+        attempt: crate::engine::ReattachAttempt::for_test(72),
+        cursor: change_cursor(b"replacement"),
+        lineage: None,
+        done,
+    })
+    .await
+    .expect("writer alive");
+    wait.await
+        .expect("insert answered")
+        .expect("insert answered ok");
+
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::ReattachAbort {
+        attempt: crate::engine::ReattachAttempt::for_test(72),
+        done,
+    })
+    .await
+    .expect("writer alive");
+    wait.await.expect("abort answered");
+
+    let saved = store
+        .inner
+        .get_change_cursor(&account, &email_scope())
+        .await
+        .expect("read cursor")
+        .expect("the acknowledged row survives the abort");
+    assert_eq!(saved.server_state.bytes, b"acked");
+    drop(tx);
+    task.await.expect("writer finished");
+}
+
 #[tokio::test]
 async fn a_live_read_neither_sees_nor_adopts_an_unsettled_reattach_row() {
     let store = seeded_store().await;

@@ -252,6 +252,17 @@ pub struct PagePublisher {
     pub(crate) shutdown: CancellationToken,
 }
 
+/// What [`ChangeDelivery::publish_acknowledgeable_on`] did with a publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LedgerPublish {
+    /// Sent while a numbered receiver was live.
+    Delivered,
+    /// Sent (or not) with no numbered receiver to acknowledge it.
+    Undelivered,
+    /// Not sent: the gate counts receivers against another ledger.
+    LedgerMismatch,
+}
+
 /// Inventory forwarding keeps checkpoint-free pages under the same walk fence
 /// as checkpoint registration. Broadcast acceptance alone proves no progress.
 pub(crate) enum InventoryPublication {
@@ -723,6 +734,46 @@ impl ChangeDelivery {
         let reached = state.min_live().is_some();
         drop(state);
         reached
+    }
+
+    /// [`Self::publish_acknowledgeable`] for a publication minted on
+    /// `coverage`, refused when this gate numbers its receivers against a
+    /// different ledger.
+    ///
+    /// `subscribe` binds the gate to the ledger its first numbered subscriber
+    /// supplied, but a producer handed a gate and a ledger separately can pair
+    /// ledger A with a gate bound to B. The send would then report a token A
+    /// minted as delivered on B's receiver count, so lag and departure act on
+    /// B while the claim lives on A. The check and the send share the delivery
+    /// lock, so a binding cannot appear between them. An unbound gate has no
+    /// numbered receiver and answers `Undelivered` like the plain publish.
+    pub(crate) fn publish_acknowledgeable_on(
+        &self,
+        event: MultiplexerEvent,
+        coverage: &crate::cursor::PendingCoverage,
+    ) -> LedgerPublish {
+        if carries_retirement(&event) {
+            return LedgerPublish::Undelivered;
+        }
+        let state = self.guard();
+        if let Some(bound) = &state.coverage
+            && !std::ptr::eq(Arc::as_ptr(bound), coverage)
+        {
+            drop(state);
+            tracing::error!("refusing a publication minted on a different coverage ledger");
+            return LedgerPublish::LedgerMismatch;
+        }
+        let Some(tx) = &state.tx else {
+            return LedgerPublish::Undelivered;
+        };
+        let _ = tx.send(event);
+        let reached = state.min_live().is_some();
+        drop(state);
+        if reached {
+            LedgerPublish::Delivered
+        } else {
+            LedgerPublish::Undelivered
+        }
     }
 
     /// Order inventory pages, live changes and checkpoint markers with reset

@@ -31,14 +31,25 @@ impl Writer {
         // of recovered ids. Minted, sent and parked with no await between, so
         // the acknowledgement is processed after the park, by a later turn of
         // this serial writer.
-        let token = publication.and_then(|publication| {
+        // A gate bound to another ledger refuses this turn whole: nothing is
+        // applied and no attempt is charged. A pass that spans several scopes
+        // runs one turn per scope, so turns before the refused one keep what
+        // they applied.
+        let token = match publication.map(|publication| {
             crate::repair::publish_recovered(
                 &publication.delivery,
                 &self.coverage,
                 &publication.scope,
                 &publication.ids,
             )
-        });
+        }) {
+            Some(Err(error)) => {
+                let _ = done.send(Err(error));
+                return;
+            }
+            Some(Ok(token)) => token,
+            None => None,
+        };
         if let Some(token) = token {
             park_pending_repair(
                 &account_id,

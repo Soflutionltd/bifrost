@@ -25,7 +25,7 @@ struct Fixture {
     ingress: Arc<PushIngress>,
     generation: watch::Sender<crate::types::AccountGeneration>,
     topology: watch::Sender<crate::engine::PushTopologyGeneration>,
-    boundary: watch::Sender<BoundaryRequest>,
+    boundary: Boundary,
     health: watch::Receiver<health::PushHealth>,
     recovery: mpsc::Receiver<SupervisorRequest>,
     events: tokio::sync::broadcast::Receiver<crate::delivery::MultiplexerEvent>,
@@ -75,10 +75,9 @@ impl Fixture {
         )));
         let (generation, gen_rx) = watch::channel(generation_value);
         let (topology, topo_rx) = watch::channel(crate::engine::PushTopologyGeneration::default());
-        let (b, boundary_view) = Boundary::new();
-        let boundary = b.sender();
+        let (boundary, boundary_view) = Boundary::new();
         if paused {
-            boundary.send_replace(BoundaryRequest::Pause);
+            boundary.set(BoundaryRequest::Pause);
         }
         let (reopen_tx, recovery) = mpsc::channel(1);
         if full {
@@ -181,7 +180,7 @@ async fn a_lane_failing_restart_account_through_a_long_pause_submits_one_request
     settle().await;
     assert_eq!(f.opens(), 1);
     assert!(f.recovery.try_recv().is_err());
-    f.boundary.send_replace(BoundaryRequest::Run);
+    f.boundary.set(BoundaryRequest::Run);
     settle().await;
     assert!(matches!(
         f.recovery.try_recv(),
@@ -295,6 +294,61 @@ async fn a_terminal_parked_connection_lane_owes_a_reconcile_on_restart() {
         f.ingress.take().intent,
         crate::push::InvalidationIntent::Full
     ));
+    f.finish().await;
+}
+// Terminal means no automatic retry for a Registration lane too: it parks
+// instead of re-running on its backoff, and an engine topology change is
+// what wakes it, as for a Connection lane. A terminal UNIT failure still
+// backs off and reruns, so healthy sibling registrations keep renewing.
+#[tokio::test(start_paused = true)]
+async fn a_terminal_registration_session_parks_until_topology_changes() {
+    let f = Fixture::new(
+        PushLaneKind::Registration,
+        vec![
+            vec![S::Emit(E::Failed(terminal()))],
+            vec![S::Emit(E::Healthy), S::AwaitStop],
+        ],
+        0,
+        false,
+        false,
+    )
+    .await;
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    settle().await;
+    assert_eq!(f.opens(), 1, "a terminal session is not retried on backoff");
+    assert!(matches!(
+        f.health.borrow().lanes[0].state,
+        health::PushLaneState::Parked { .. }
+    ));
+    f.topology
+        .send_modify(crate::engine::PushTopologyGeneration::changed);
+    settle().await;
+    assert_eq!(f.opens(), 2);
+    assert!(matches!(
+        f.health.borrow().lanes[0].state,
+        health::PushLaneState::Up
+    ));
+    f.finish().await;
+}
+#[tokio::test(start_paused = true)]
+async fn a_terminal_registration_unit_failure_still_reruns() {
+    let f = Fixture::new(
+        PushLaneKind::Registration,
+        vec![
+            vec![
+                S::Emit(E::UnitFailed(terminal())),
+                S::Emit(E::Ended(End::Incomplete)),
+            ],
+            vec![S::AwaitStop],
+        ],
+        0,
+        false,
+        false,
+    )
+    .await;
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    settle().await;
+    assert_eq!(f.opens(), 2);
     f.finish().await;
 }
 #[tokio::test(start_paused = true)]
@@ -672,7 +726,7 @@ async fn a_scope_repair_failed_during_a_pause_is_submitted_after_resume() {
     tokio::time::advance(Duration::from_secs(3600)).await;
     settle().await;
     assert!(f.recovery.try_recv().is_err());
-    f.boundary.send_replace(BoundaryRequest::Run);
+    f.boundary.set(BoundaryRequest::Run);
     settle().await;
     assert!(
         matches!(f.recovery.try_recv(), Ok(SupervisorRequest::Worker(ReopenRequest::Recovery { scope: Some(s), .. })) if s == scope)
@@ -697,12 +751,12 @@ async fn a_paused_connection_lane_opens_no_session_until_resume() {
     tokio::time::advance(Duration::from_secs(3600)).await;
     settle().await;
     assert_eq!(f.opens(), 0);
-    f.boundary.send_replace(BoundaryRequest::CheckpointNow);
+    f.boundary.set(BoundaryRequest::CheckpointNow);
     settle().await;
     assert_eq!(f.opens(), 0, "a checkpoint inside a pause admits nothing");
-    f.boundary.send_replace(BoundaryRequest::Pause);
+    f.boundary.set(BoundaryRequest::Pause);
     settle().await;
-    f.boundary.send_replace(BoundaryRequest::Run);
+    f.boundary.set(BoundaryRequest::Run);
     settle().await;
     assert_eq!(f.opens(), 1);
     f.finish().await;
@@ -731,7 +785,7 @@ async fn a_live_connection_session_survives_a_pause_and_its_replacement_waits() 
     )
     .await;
     let _ = f.ingress.take();
-    f.boundary.send_replace(BoundaryRequest::Pause);
+    f.boundary.set(BoundaryRequest::Pause);
     settle().await;
     assert!(
         !f.stub.push_session_log.lock().unwrap()[0].ended,
@@ -742,7 +796,7 @@ async fn a_live_connection_session_survives_a_pause_and_its_replacement_waits() 
     tokio::time::advance(Duration::from_secs(3600)).await;
     settle().await;
     assert_eq!(f.opens(), 1);
-    f.boundary.send_replace(BoundaryRequest::Run);
+    f.boundary.set(BoundaryRequest::Run);
     settle().await;
     assert_eq!(f.opens(), 2);
     assert!(matches!(

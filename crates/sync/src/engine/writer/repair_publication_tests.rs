@@ -108,6 +108,7 @@ async fn recovered_ids_are_published_under_their_own_scope() {
                         &publication.scope,
                         &publication.ids,
                     )
+                    .expect("one ledger")
                     .is_some()
                 });
                 applied.push((resolutions.len(), published));
@@ -169,6 +170,40 @@ async fn recovered_ids_are_published_under_their_own_scope() {
         ],
         "every recovered id must be announced under the scope it was recovered from"
     );
+}
+
+/// A repair token minted on one ledger must not be counted as delivered by a
+/// gate that numbers its receivers against another: lag and departure would
+/// act on the gate's ledger while the claim lived on the writer's.
+#[tokio::test]
+async fn a_repair_publication_is_refused_by_a_gate_bound_to_another_ledger() {
+    let gate_ledger = Arc::new(PendingCoverage::new());
+    let writer_ledger = PendingCoverage::new();
+    let (changes_tx, _sentinel) = broadcast::channel::<MultiplexerEvent>(16);
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::new(changes_tx));
+    let mut consumer = delivery.subscribe(None, Arc::clone(&gate_ledger));
+
+    let refused = crate::repair::publish_recovered(
+        &delivery,
+        &writer_ledger,
+        &scope("scope-a"),
+        &[ObjectId("scope-a".into())],
+    );
+    assert!(matches!(refused, Err(crate::Error::DeliveryLedgerMismatch)));
+    assert!(
+        consumer.try_recv().is_err(),
+        "nothing is sent through the mismatched gate"
+    );
+
+    // The gate's own ledger still publishes through it.
+    let delivered = crate::repair::publish_recovered(
+        &delivery,
+        &gate_ledger,
+        &scope("scope-a"),
+        &[ObjectId("scope-a".into())],
+    )
+    .expect("same ledger");
+    assert!(delivered.is_some());
 }
 
 // Mint test proof orders through the same owner as production walks.

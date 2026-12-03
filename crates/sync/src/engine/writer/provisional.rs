@@ -65,6 +65,32 @@ impl Writer {
             let _ = done.send(Err(error));
             return;
         }
+        // The reattach chose this scope because it had no stored cursor when
+        // it began, but its own replacement inventory broadcasts
+        // checkpoint-bearing batches before this insert, and the live
+        // incarnation can persist an establishment for the scope meanwhile.
+        // A row in place that no attempt owns was written by one of those -
+        // an acknowledgement or a live establishment - and is the consumer's
+        // durable position. Overwriting it and marking the replacement
+        // abort-owned would let an abort delete it, so the existing row is
+        // kept, left outside this attempt's ownership, and the insert answers
+        // `Ok`: the staged cursor still cuts over in memory, and a restart
+        // resumes from the kept row. An enterprise user keeps the position
+        // they acknowledged instead of paying a re-inventory for a benign
+        // race. A row an unsettled earlier attempt still owns is overwritten
+        // and taken over, as before. The writer is the scope's only writer,
+        // so nothing moves the row between this read and the write below.
+        match store.get_change_cursor(&account_id, &scope).await {
+            Ok(Some(_)) if !provisional.contains_key(&scope) => {
+                let _ = done.send(Ok(()));
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let _ = done.send(Err(error));
+                return;
+            }
+        }
         // Carries NO coverage report, which means "leave the ledger
         // unchanged" - emphatically not "coverage is complete". A
         // reattach writes a cursor it obtained from establishment; it

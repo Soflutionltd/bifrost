@@ -923,7 +923,14 @@ inserted by an uncommitted reattach and not since claimed by an
 acknowledgement - and an abort deletes exactly those. That makes the rollback a
 conditional delete implemented in the engine, where there is one
 implementation, rather than a compare-and-swap every `CheckpointStore` backend
-would have to get right. `commit_reattach_inserts` clears the marks past the
+would have to get right. The order also runs the other way: an
+acknowledgement can commit the scope's row BEFORE the insert reaches the
+writer. The insert therefore reads the row in its own writer turn, and a row
+no attempt owns is kept, left unmarked, and answered `Ok` - the staged cursor
+still cuts over in memory, while a restart resumes from the kept
+acknowledged position. Overwriting and marking it let an abort delete the
+consumer's position. A row an unsettled earlier attempt still owns is
+overwritten and taken over. `commit_reattach_inserts` clears the marks past the
 last abort point, so a later reattach's abort cannot delete rows belonging to
 one that succeeded; it runs after the generation bump because the lifecycle
 reader is waiting on that watch and no await belongs between the topology swap
@@ -1788,7 +1795,8 @@ NOT write to `CheckpointStore`: durable persistence is
 consumer-ack-deferred, exactly like `drive_changes_stream`. The
 consumer persists the page items, then calls
 `SyncEngine::ack` with the page's acknowledgement token; the
-ack writer routes that to `CheckpointStore::put_backfill`. This keeps
+ack writer commits it through the store transition
+(`CheckpointStore::apply_transition`, row and ledger together). This keeps
 at-least-once intact for cold-start hydration - a crash between
 broadcast and the consumer's write re-walks the partition on restart
 (the orchestrator always restarts a scope from its first partition),
@@ -1954,7 +1962,7 @@ synthetic empty `Batch` whose `BackfillCheckpoint` sits on the
 `completion_partition` sentinel key (`partitioner::completion_partition`,
 distinct from every `page:F:T` / `uid:E:F:T` / `time:F:T` key). It rides
 the same consumer-ack path as the page batches (`emit_backfill_complete`
--> broadcast -> consumer persist+ack -> ack writer `put_backfill`), and
+-> broadcast -> consumer persist+ack -> ack writer `apply_transition`), and
 because it is ordered behind every page it only lands durably after the
 consumer has persisted all of them - a crash before completion re-walks
 rather than recording a false "done". Its `items_estimated` records the
@@ -2000,8 +2008,8 @@ apart between them. A read failure routes through `walk_from_scratch`, which
 is defined as the no-checkpoint answer rather than a second code path.
 
 Pause and checkpoint waiters observe backfill boundaries through the
-ack writer: it calls `SyncControl::record_checkpoint` after the
-consumer-acked `put_backfill` lands, so waiters wake on a durable,
+ack writer: it calls `SyncControl::record_publication` after the
+consumer-acked write commits, so waiters wake on a durable,
 consumer-acknowledged boundary - identical to the change-cursor path.
 
 ### Backfill flow control
@@ -2763,8 +2771,16 @@ at the next establishment; Registration cutover debt is reconciled at lane
 start. Every terminal unit or session failure broadcasts
 `EngineNotice::PushDegraded { lane: Some(..) }` with the error; it promises only
 that push failed while polling stays in place, not that the unit is never
-retried. Terminal Connection failures park (health reads `Parked` before the
-warning is sent) and broadcast once until topology or generation changes,
+retried. A terminal SESSION failure parks the lane, Connection and
+Registration alike (health reads `Parked` before the warning is sent):
+Terminal is the classification that means no automatic retry, and a
+Registration lane that re-ran on backoff re-sent a refused credential or
+permission request at its own cadence for the life of the generation. A
+terminal UNIT failure (a Graph renewal pass failing one registration, which
+reports `UnitFailed` and ends `Incomplete`) does not park: the owner keeps
+that registration out of renewal, and the lane backs off and reruns so
+healthy siblings keep renewing. A parked lane broadcasts once and stays parked
+until an engine topology bump or a generation change wakes it,
 except a `ProxyCredentialsRejected` park, which only the generation ends: a
 topology change cannot repair a proxy refusing the user's credentials (they
 live in the `Net`, fixed at construction), and each topology wake re-sent the
@@ -2772,16 +2788,20 @@ rejected password. The park itself is one per generation; the latch that stops
 a replacement generation, a Registration lane rerun or the orphan teardown
 retrier from re-sending a CONNECT-refused password lives in the `Net` they
 share (reference/net.md, "Proxy routing and upgrades"), so a reused injected
-`Net` fails those locally, while one built afresh tries once more. A parked lane keeps
+`Net` fails those locally, while one built afresh tries once more. The wake
+is the engine's topology watch, so a registration a caller installs on the
+provider outside the engine (calling `Account::push_subscribe` on an account
+object it kept from its factory, rather than through `SyncEngine`) does not
+wake a parked Registration lane; the next generation does. A parked lane keeps
 forwarding its queued recovery directives;
-other lanes back off and rerun. Blind reconfiguration is paced from the fourth attempt.
+other failures back off and rerun. Blind reconfiguration is paced from the fourth attempt.
 A session failing `Engine(RestartAccount)` waits, once its stamped request is
 submitted, up to 30 seconds for the generation it asked for before its own
 backoff. A lane going `Down` while no lane of its generation is `Down` or
 `Parked` broadcasts the "push transport disconnected" warning
 (`EngineNotice::PushDisconnected`; a parking lane broadcasts only its
-`PushDegraded`, while a backing-off lane whose failure was terminal may send
-both, since each states a distinct fact). A registration lane ending
+`PushDegraded`, while a lane backing off after a terminal unit failure may
+send both, since each states a distinct fact). A registration lane ending
 `Incomplete` updates health and backs off without broadcasting
 `PushDisconnected`, since other registrations may still be delivering.
 Recovery broadcasts nothing (the owed reconcile is the signal).
@@ -3652,32 +3672,56 @@ Opening the generation first let an idle observation made while the boundary
 still read `Run` certify the request while work admitted by that `Run` ran.
 
 Every producer registers its checkpoint and its coverage claim as ONE
-publication (`SyncControl::publish_checkpoint`) BEFORE broadcasting the
-batch, and retracts it with `retire_publication` when the send reached
-only the slot's sentinel receiver. Registering after the send would let
+publication BEFORE broadcasting the batch, and retracts it with
+`retire_publication` when the send reached no numbered receiver. Three
+registration doors exist, all fence-checked against the scope:
+`SyncControl::publish_checkpoint_if_fence` (an inventory page's checkpoint
+with its claim), `publish_walk_marker_if_fence` (a completion marker, which
+also stamps the walk's undelivered watermark into the receipt so the writer
+can ask at acknowledgement time whether the walk is still whole), and
+`publish_live_checkpoint` (a report-less live change checkpoint, admitted
+only while the drive's lineage holds). Registering after the send would let
 a consumer that acks in that window strand an entry no ack can match,
 and registering the two halves separately would let a publication exist
 with only one of them.
 
-An entry leaves the pending set three ways, and every broadcast hits
+An entry leaves the pending set by one of these, and every broadcast hits
 one of them:
 
-- `record_publication`, fired by the ack writer after
-  `put_change_cursor` / `put_backfill` succeeds for an `AckRequest`.
-  Removes the entry by PUBLICATION identity and refreshes the durable
-  snapshot. (`record_checkpoint` is the value-identified form, for a
-  caller that holds only a checkpoint.) Both change-cursor and backfill paths are
-  consumer-ack-deferred.
+- `record_publication`, fired by the ack writer when
+  `persist_ack_request` answers `Committed`: the checkpoint's store
+  transition (`CheckpointStore::apply_transition`, row and ledger
+  together) landed for this `AckRequest`. The writer settles the
+  checkpoint on its ledger, then `record_publication` removes the entry
+  by PUBLICATION identity and refreshes the durable snapshot before the
+  broadcast is released. Both change-cursor and backfill paths are
+  consumer-ack-deferred. (`record_checkpoint` is a value-identified
+  form kept for standalone callers that hold only a checkpoint; the
+  engine's ack writer never uses it.)
+- `release_replayed`, when `persist_ack_request` answers
+  `AlreadyPersisted`: the lane's watermark already covers this
+  publication - an earlier acknowledgement wrote it, or acknowledged a
+  later publication on the same lane that superseded it - so nothing is
+  written now and the entry is released without touching the snapshot.
+  The consumer sees `AckOutcome::Durable` for both this and
+  `Committed`.
 - `retire_publication`, fired when the ack was processed but produced
-  nothing durable (store write failed, or the writer could not load its
-  ledger to attempt one; either way only after the request passed its
-  request-only validation, so a receipt naming a sibling retires
-  nothing) or when no real subscriber
+  nothing durable (store write failed, the writer could not load its
+  ledger to attempt one, or `persist_ack_request` answered `Withheld`
+  for a completion sentinel over open debt - that arm may still have
+  written the ledger, never the sentinel row; in every case only after
+  the request passed its request-only validation, so a receipt naming
+  a sibling retires nothing) or when no numbered receiver
   received the batch. The entry stops gating waiters - it is no
   longer in flight - but the durable snapshot is NOT advanced, and
   the consumer learns of a failed write from `ack`'s own
   `Result`. Leaving it pending instead would wedge every later
   `pause` / `checkpoint_now` on the account for the process lifetime.
+- Receiver loss: a numbered receiver's departure (`ChangeDelivery::depart`)
+  retires every published backfill batch no remaining receiver can
+  reach, and a numbered receiver that lags past the ring abandons every
+  outstanding registration (`abandon_pending_checkpoints`), so a
+  delivered page whose acknowledger went away stops gating waiters too.
 - Supersession: a newer broadcast on the same LANE replaces the older
   one, folding its coverage claim in. A lane is one scope's changes
   stream, or one backfill partition of one scope. The shared per-scope
@@ -3701,8 +3745,8 @@ spawned in `attach` when `SyncEngineBuilder::with_bandwidth_meter`
 was set; the task polls `BandwidthMeter::account(id).observed_bps()`
 once per second and calls `control.observe_bandwidth(bps)`.
 
-`Control` itself (the trait re-exported from `bifrost-types`) is
-dyn-safe; `SyncControl` is the engine's concrete implementation.
+`Control` itself (the trait defined in `consumer.rs` and exported by
+`bifrost-sync`) is dyn-safe; `SyncControl` is the engine's concrete implementation.
 Boundary, priority, bandwidth-cap, and checkpoint watch senders use
 `send_replace`, so their canonical snapshots update even when no
 receiver is alive.
@@ -3710,18 +3754,30 @@ receiver is alive.
 Boundary writes from `SyncControl` are compare-and-set, not blind
 writes:
 
-- `checkpoint_now` installs `CheckpointNow` and reads the request it
-  displaced in one atomic step (`Boundary::request_checkpoint`), then
-  restores that value only if the boundary still reads `CheckpointNow`
-  (`Boundary::restore_if_current`). An interleaved pause, stop, or
-  resume wins in both halves - neither the install nor the restore can
-  clobber it. The restore runs from a drop guard, so it fires on every
-  exit from the wait: the checkpoint landing, the watch channel closing
-  under the waiter, and the caller dropping the future mid-await. A
-  latch left installed is not cosmetic - `wait_until_running` reads
-  `CheckpointNow` as not-running, so backfill, deferred inventory, and
-  `restart_account` would park until some unrelated write moved the
-  boundary.
+- `checkpoint_now` installs OR JOINS the `CheckpointNow` latch in one
+  atomic step (`Boundary::request_checkpoint`, which hands back a
+  `CheckpointLatch` hold), before opening its generation. The first
+  request installs it and records the request it displaced; a request
+  overlapping one already in force joins that installation instead.
+  The latch stays in force until its last holder leaves, and only that
+  holder restores the displaced request, so the first waiter to finish
+  cannot reopen admission under a second one still waiting for its
+  quiescence. Every other boundary write (`set`, `set_unless_stopped`,
+  so pause, resume, stop and auto-pause) takes the value away from the
+  installation under the same lock, and a hold whose installation was
+  taken away restores nothing: an interleaved pause, stop, or resume
+  wins, and an old hold cannot clear a later request's latch. A resume
+  still overrides a waiting checkpoint, as it overrides a pause. A plain
+  write of `CheckpointNow` itself is unowned and stays until another
+  write moves it. The hold is released on every exit from the wait: the
+  checkpoint landing, the watch channel closing under the waiter, and
+  the caller dropping the future mid-await. A latch left installed is
+  not cosmetic - `wait_until_running` reads `CheckpointNow` as
+  not-running, so backfill, deferred inventory, and `restart_account`
+  would park until some unrelated write moved the boundary. Every write
+  goes through `Boundary`; it hands out no raw `watch::Sender`, since a
+  write that bypassed the latch's lock would break the ownership it
+  tracks.
 - `Stop` is terminal for consumer-driven writes and engine auto-pause
   (`Boundary::set_unless_stopped`, used by `pause` / `resume`,
   `SyncEngine::resume_account`, and recovery's auto-pause, and
@@ -4127,7 +4183,7 @@ marker if the scope owes anything unwaived. The consumer's acknowledgement still
 succeeds; the marker simply does not become durable, so the next attach re-walks.
 
 A withheld sentinel is NOT reported as a durable checkpoint. `persist_ack_request`
-answers `Durable` or `SentinelWithheld`, and the withheld arm skips both
+answers `Committed`, `AlreadyPersisted` or `Withheld`, and the withheld arm skips both
 `PendingCoverage::settle_checkpoint` and `SyncControl::record_publication`,
 RETIRING the publication instead - the same treatment a failed store write gets.
 Settling would let a retried acknowledgement answer `AlreadyPersisted` for a row
@@ -6078,6 +6134,17 @@ receiver number. The original gate's receiver numbers and outstanding
 publications cannot be attributed to the new gate; users get a refused stream
 rather than misrouted acknowledgement accounting. The refused gate remains free
 to subscribe with its own ledger.
+
+The publish side holds the same line for repair batches. The writer mints a
+repair token on its own ledger, and a standalone `run_repair_pass` caller can
+hand it any gate, so the writer's send (`ChangeDelivery::publish_acknowledgeable_on`)
+refuses under the delivery lock when the gate is bound to another ledger: it
+sends nothing, retires the token on the ledger that minted it, and fails that
+scope's writer turn with `Error::DeliveryLedgerMismatch` without applying its
+resolutions or charging a repair attempt. Charging would spend the
+obligations' budget on a wiring fault and leave them beyond automatic repair
+once the wiring is fixed. A pass spanning several scopes runs one writer turn
+per scope, so scopes handled before the refused one keep what they applied.
 
 ### Close and publication outcomes
 

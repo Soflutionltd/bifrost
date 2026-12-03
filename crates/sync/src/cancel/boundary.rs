@@ -11,6 +11,8 @@
 //! `Stop` via the `Control` surface; the worker reacts at the next
 //! safe boundary.
 
+use std::sync::{Arc, Mutex, MutexGuard};
+
 use tokio::sync::watch;
 
 /// Per-task safe-boundary request.
@@ -32,28 +34,118 @@ pub enum BoundaryRequest {
 }
 
 /// Engine-side handle for flipping the boundary request.
+///
+/// Every write goes through this type, never a raw `watch::Sender`: the
+/// checkpoint latch below is only sound if each write that moves the value
+/// also passes through the latch's lock.
 #[derive(Debug, Clone)]
 pub struct Boundary {
     tx: watch::Sender<BoundaryRequest>,
+    latch: Arc<Mutex<LatchState>>,
+}
+
+/// Who owns a `CheckpointNow` currently in force.
+///
+/// Invariant: `installation` is `Some` only while the watch reads
+/// `CheckpointNow`. Every other write clears it under the same lock, so a
+/// holder whose installation is gone owns nothing and its drop writes nothing.
+#[derive(Debug, Default)]
+struct LatchState {
+    installation: Option<Installation>,
+    next_id: u64,
+}
+
+#[derive(Debug)]
+struct Installation {
+    id: u64,
+    /// Waiters still depending on this installation. Overlapping
+    /// `checkpoint_now` calls JOIN the installation in force rather than
+    /// install their own, and only the last one to leave restores, so no
+    /// waiter loses the latch while it still waits for its quiescence.
+    holders: usize,
+    /// The request the installation displaced, restored by its last holder.
+    previous: BoundaryRequest,
+}
+
+/// One waiter's hold on the `CheckpointNow` latch, from
+/// [`Boundary::request_checkpoint`]. Dropping it leaves the latch; the last
+/// holder of an installation still in force restores the request that
+/// installation displaced. A hold whose installation was superseded - by a
+/// pause, resume or stop written since, or by a later installation after
+/// one of those - restores nothing, so it can neither clobber that write
+/// nor clear a later request's latch.
+#[derive(Debug)]
+#[must_use = "dropping the hold releases the checkpoint latch at once"]
+pub struct CheckpointLatch {
+    boundary: Boundary,
+    installation: u64,
+}
+
+impl Drop for CheckpointLatch {
+    fn drop(&mut self) {
+        let mut latch = self.boundary.lock_latch();
+        let Some(installation) = latch.installation.as_mut() else {
+            return;
+        };
+        if installation.id != self.installation {
+            return;
+        }
+        installation.holders -= 1;
+        if installation.holders > 0 {
+            return;
+        }
+        let previous = installation.previous;
+        latch.installation = None;
+        // The invariant says the watch still reads `CheckpointNow`; the
+        // comparison is the belt to it, never a second owner.
+        self.boundary.tx.send_if_modified(|current| {
+            if *current == BoundaryRequest::CheckpointNow && previous != *current {
+                *current = previous;
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 impl Boundary {
     #[must_use]
     pub fn new() -> (Self, BoundaryView) {
         let (tx, rx) = watch::channel(BoundaryRequest::Run);
-        (Self { tx }, BoundaryView { rx })
+        (
+            Self {
+                tx,
+                latch: Arc::default(),
+            },
+            BoundaryView { rx },
+        )
+    }
+
+    fn lock_latch(&self) -> MutexGuard<'_, LatchState> {
+        // The critical sections only move plain values, so a poisoned lock
+        // still holds a consistent state.
+        self.latch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Unconditional write. `Stop` is not special here: the engine's
     /// own teardown path needs to be able to write it over anything.
     /// All non-teardown writes, including engine recovery, should go through
     /// [`Self::set_unless_stopped`] instead.
+    ///
+    /// A plain write takes the value away from any checkpoint latch, even
+    /// when it writes `CheckpointNow` itself: the latch's holders then own
+    /// nothing, and the value stays until another write moves it.
     pub fn set(&self, req: BoundaryRequest) {
+        let mut latch = self.lock_latch();
+        latch.installation = None;
         self.tx.send_replace(req);
     }
 
     /// Write `req` unless a stop has already been requested. Returns
-    /// whether the write happened.
+    /// whether the value changed.
     ///
     /// `Stop` is terminal: the account is tearing down and its workers
     /// are meant to flush a final checkpoint and exit. A consumer
@@ -61,9 +153,20 @@ impl Boundary {
     /// must not resurrect them - a `Pause` written over `Stop` parks
     /// the workers instead of letting them drain, and `detach` waits out its whole
     /// timeout.
+    ///
+    /// Like [`Self::set`], a write that is not refused takes the value away
+    /// from any checkpoint latch, including one that writes the value already
+    /// in force: a plain `CheckpointNow` over a latched one is that writer's
+    /// request from then on, and the latch's last holder must not restore
+    /// over it.
     pub fn set_unless_stopped(&self, req: BoundaryRequest) -> bool {
+        let mut latch = self.lock_latch();
         self.tx.send_if_modified(|current| {
-            if *current == BoundaryRequest::Stop || *current == req {
+            if *current == BoundaryRequest::Stop {
+                return false;
+            }
+            latch.installation = None;
+            if *current == req {
                 return false;
             }
             *current = req;
@@ -71,9 +174,8 @@ impl Boundary {
         })
     }
 
-    /// Install `CheckpointNow`, returning the request it displaced so
-    /// the caller can restore it once the checkpoint lands. `None`
-    /// means nothing was installed and nothing should be restored.
+    /// Put `CheckpointNow` in force and hold it for the caller. `None`
+    /// means the boundary reads `Stop` and nothing was installed.
     ///
     /// Reading the previous value and installing the request in one
     /// atomic step matters: a separate `snapshot()` + `set()` pair
@@ -81,45 +183,51 @@ impl Boundary {
     /// `CheckpointNow` and then restored as the stale pre-pause value,
     /// silently undoing the pause. `Stop` is refused outright (see
     /// [`Self::set_unless_stopped`]).
-    pub fn request_checkpoint(&self) -> Option<BoundaryRequest> {
-        let mut previous = None;
+    ///
+    /// A request made while an installation is in force joins it instead
+    /// of reporting `CheckpointNow` as the value to restore: the latch then
+    /// stays in force until every holder has left, so the first waiter to
+    /// finish cannot reopen admission under a second one still waiting. A
+    /// `CheckpointNow` that no installation owns (a plain write) is
+    /// displaced like any other value and restored as itself.
+    pub fn request_checkpoint(&self) -> Option<CheckpointLatch> {
+        let mut latch = self.lock_latch();
+        let mut held = None;
         self.tx.send_if_modified(|current| {
             if *current == BoundaryRequest::Stop {
                 return false;
             }
-            previous = Some(*current);
+            if let Some(installation) = latch.installation.as_mut() {
+                // In force: by the invariant the watch reads `CheckpointNow`.
+                // No write, so no spurious wakeup for parked workers.
+                installation.holders += 1;
+                held = Some(installation.id);
+                return false;
+            }
+            let id = latch.next_id;
+            latch.next_id += 1;
+            latch.installation = Some(Installation {
+                id,
+                holders: 1,
+                previous: *current,
+            });
+            held = Some(id);
             if *current == BoundaryRequest::CheckpointNow {
-                // Already latched by a concurrent request; no write, so
-                // no spurious wakeup for parked workers.
                 return false;
             }
             *current = BoundaryRequest::CheckpointNow;
             true
         });
-        previous
-    }
-
-    /// Restore `replacement` only while the current request still
-    /// equals `expected`. An interleaved pause, stop, or resume wins.
-    pub fn restore_if_current(&self, expected: BoundaryRequest, replacement: BoundaryRequest) {
-        self.tx.send_if_modified(|current| {
-            if *current == expected {
-                *current = replacement;
-                true
-            } else {
-                false
-            }
-        });
+        drop(latch);
+        held.map(|installation| CheckpointLatch {
+            boundary: self.clone(),
+            installation,
+        })
     }
 
     #[must_use]
     pub fn snapshot(&self) -> BoundaryRequest {
         *self.tx.borrow()
-    }
-
-    #[must_use]
-    pub fn sender(&self) -> watch::Sender<BoundaryRequest> {
-        self.tx.clone()
     }
 
     pub fn subscribe(&self) -> BoundaryView {
@@ -132,12 +240,6 @@ impl Boundary {
 impl Default for Boundary {
     fn default() -> Self {
         Self::new().0
-    }
-}
-
-impl From<watch::Sender<BoundaryRequest>> for Boundary {
-    fn from(tx: watch::Sender<BoundaryRequest>) -> Self {
-        Self { tx }
     }
 }
 
@@ -194,28 +296,62 @@ mod tests {
         assert_eq!(b.snapshot(), BoundaryRequest::Stop);
         assert!(!b.set_unless_stopped(BoundaryRequest::Run));
         assert_eq!(b.snapshot(), BoundaryRequest::Stop);
-        assert_eq!(b.request_checkpoint(), None);
+        assert!(b.request_checkpoint().is_none());
         assert_eq!(b.snapshot(), BoundaryRequest::Stop);
     }
 
     #[test]
-    fn request_checkpoint_reports_the_request_it_displaced() {
+    fn the_latch_holds_until_its_last_overlapping_holder_leaves() {
         let (b, _v) = Boundary::new();
-        assert_eq!(b.request_checkpoint(), Some(BoundaryRequest::Run));
+        let first = b.request_checkpoint().expect("installed");
+        let second = b.request_checkpoint().expect("joined");
+        // The first waiter finishing must not reopen admission under the
+        // second, which still waits for its own quiescence.
+        drop(first);
         assert_eq!(b.snapshot(), BoundaryRequest::CheckpointNow);
-        // A second, concurrent request sees the latch and reports it,
-        // so its restore is a no-op against the first one's.
-        assert_eq!(b.request_checkpoint(), Some(BoundaryRequest::CheckpointNow));
-        assert_eq!(b.snapshot(), BoundaryRequest::CheckpointNow);
+        drop(second);
+        assert_eq!(b.snapshot(), BoundaryRequest::Run);
     }
 
     #[test]
-    fn request_checkpoint_preserves_a_pause_for_restoration() {
+    fn a_superseded_holder_cannot_clear_a_later_installation() {
+        let (b, _v) = Boundary::new();
+        let first = b.request_checkpoint().expect("installed");
+        assert!(b.set_unless_stopped(BoundaryRequest::Run));
+        let third = b.request_checkpoint().expect("a fresh installation");
+        drop(first);
+        assert_eq!(
+            b.snapshot(),
+            BoundaryRequest::CheckpointNow,
+            "the resumed-over holder owns nothing"
+        );
+        drop(third);
+        assert_eq!(b.snapshot(), BoundaryRequest::Run);
+    }
+
+    #[test]
+    fn the_last_holder_restores_a_pause_it_displaced() {
         let (b, _v) = Boundary::new();
         b.set(BoundaryRequest::Pause);
-        let previous = b.request_checkpoint().expect("checkpoint installed");
-        assert_eq!(previous, BoundaryRequest::Pause);
-        b.restore_if_current(BoundaryRequest::CheckpointNow, previous);
+        let held = b.request_checkpoint().expect("installed");
+        assert_eq!(b.snapshot(), BoundaryRequest::CheckpointNow);
+        drop(held);
         assert_eq!(b.snapshot(), BoundaryRequest::Pause);
+    }
+
+    #[test]
+    fn a_write_during_the_latch_wins_over_its_restore() {
+        let (b, _v) = Boundary::new();
+        let held = b.request_checkpoint().expect("installed");
+        assert!(b.set_unless_stopped(BoundaryRequest::Pause));
+        drop(held);
+        assert_eq!(b.snapshot(), BoundaryRequest::Pause);
+
+        // A plain write of the latched value itself is that writer's request
+        // from then on; the latch's last holder must not restore over it.
+        let held = b.request_checkpoint().expect("installed over the pause");
+        assert!(!b.set_unless_stopped(BoundaryRequest::CheckpointNow));
+        drop(held);
+        assert_eq!(b.snapshot(), BoundaryRequest::CheckpointNow);
     }
 }

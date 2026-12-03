@@ -271,7 +271,7 @@ impl PushSupervisor {
             }
         }
     }
-    /// Hold a parked connection lane. Returns `true` when a topology change
+    /// Hold a parked lane. Returns `true` when a topology change
     /// (only when `wake_on_topology`) should re-attempt the session, `false`
     /// when the lane must stop. Queued recovery directives keep flowing while
     /// parked: a `UnitFailed` can enqueue one just before the session's
@@ -501,12 +501,25 @@ impl PushSupervisor {
                     let LaneDisposition {
                         delay: hint,
                         action,
-                    } = self.failure(e, generation, &mut pending, index, connection);
+                    } = self.failure(e, generation, &mut pending, index, true);
                     if connection {
                         owe = true;
                     }
-                    // `failure` already set Parked for a terminal connection.
-                    if action == LaneAction::Terminal && connection {
+                    // `failure` already set Parked for a terminal session.
+                    // Every lane kind parks: Terminal is the classification
+                    // that says no automatic retry, and a Registration lane
+                    // (Graph subscriptions, Gmail watch) that re-ran on
+                    // backoff re-sent a refused credential or permission
+                    // request at its own cadence for as long as the
+                    // generation lived. An enterprise user whose sign-in was
+                    // revoked expects push to stop asking until they fix it,
+                    // with polling carrying the mailbox meanwhile; a re-auth
+                    // is a new generation, which restarts every lane. Only
+                    // the terminal SESSION parks: a Graph renewal pass that
+                    // fails one registration terminally reports it as
+                    // `UnitFailed` and ends `Incomplete`, and its healthy
+                    // siblings keep renewing on the backoff below.
+                    if action == LaneAction::Terminal {
                         // A topology change (a subscribe, or the orphan
                         // retrier's bump, which fires on its own timer even
                         // when teardown fails) can repair some terminal
