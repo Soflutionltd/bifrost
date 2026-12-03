@@ -679,21 +679,6 @@ Narrow edge cases, audits with no known defect, and design work.
   owner's `ParticipantIdentity` addresses only). Candidate fix: match
   `calendarAddress` against the primary account's `ParticipantIdentity`
   addresses as the delegate path does, and refuse rather than guess.
-- **JMAP true-direction capability tests cover only Sieve and
-  VacationResponse.** `true_sieve_and_vacation_flags_reach_the_wire` in
-  `sync/capability_contract_tests.rs` opens the account through
-  `JmapAccountFactory::with_net` (so flags and registry families come from one
-  discovery), asserts the flags true, and drives each method to a named
-  milestone call answered `forbidden` (deterministic: no retry, no
-  rediscovery, never mapped to `Unsupported`), with prerequisites such as the
-  blob upload succeeding. Remaining families, each needing its own milestone
-  script: submission (ordinary send, scheduled send needing positive
-  `maxDelayedSend`, send-as needing a seeded foreign submission account),
-  contacts, calendars (also in the calendars-off sweep), quota, identities,
-  mail mutation and hydration doors, and push streams (polled to their
-  outcome, not merely constructed). Probes must use supported request shapes
-  and effective patches; add targeted capability omissions where family
-  independence matters.
 
 - **Sync reference names retired warning kinds for incomplete pages and
   operator overrides.** `reference/sync.md` describes both as

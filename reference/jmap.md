@@ -565,7 +565,21 @@ does not serve panics, as an exhausted script does. The engine-facing
 whose session discovery, open probes and later `Account` doors all cross the
 scripted wire. Only the WebSocket push lane keeps a seam of its own
 (`sync/push.rs::PushTransport`), because its frames do not cross the HTTP
-dispatch a scripted net replaces.
+dispatch a scripted net replaces. The lane's dial does: a scripted net records
+and refuses every upgrade dial, so the account's push stream can be polled to
+its outcome without a socket.
+
+The capability snapshot is checked against the doors in both directions.
+`sync/capability_contract_tests.rs` proves every `false` flag refuses without
+wire contact on a hand-built account. `sync/capability_true_direction_tests.rs`
+opens accounts through the factory (so flags and registry families come from
+one discovery), destructures `PimMethodSupport` exhaustively so a new flag must
+be classified there, and drives every `true` flag through a strict per-door
+plan to a milestone call answered `forbidden`, asserting the fields that carry
+a flag's meaning (`sentAt`, `holduntil`, the send batch's back-reference). The
+push lane's milestone is the dial. Omission fixtures pin family independence:
+a zero `maxDelayedSend`, a shared account without Submission, and send-as with
+no primary Submission.
 
 ## Protocol test layout
 

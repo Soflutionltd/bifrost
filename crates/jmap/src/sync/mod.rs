@@ -14,6 +14,8 @@ mod calendar_ops;
 mod capabilities;
 #[cfg(test)]
 mod capability_contract_tests;
+#[cfg(test)]
+mod capability_true_direction_tests;
 mod changes;
 #[cfg(feature = "contacts")]
 mod contacts;

@@ -425,6 +425,15 @@ responses or typed transport errors. This covers retry,
 authentication, redirect, range, metering, and cancellation behavior
 without sockets or listeners.
 
+The same seam owns the raw TCP dial beneath `AccountNet::connect_tunnel`
+(`Dispatch::dial`: the upgrade origin when routed directly, the proxy when one
+is selected; proxy selection, proxy TLS, CONNECT and the setup timeout stay in
+`connect_tunnel`). It is a required method rather than a real-TCP default, so a
+double that replaces `send` cannot inherit a path to a socket.
+`ScriptedDispatch` records every dial (`dials()`) and refuses it with
+`ConnectionRefused`, so a WebSocket connect driven through a scripted `Net`
+fails at the dial boundary instead of reaching DNS or a real server.
+
 ### The `test-support` feature
 
 The scripted dispatcher is published to downstream crates under the
@@ -1772,7 +1781,8 @@ config.proxy = Some(proxy);
 
 `AccountNet::connect_tunnel` opens a raw stream for a WebSocket upgrade or a
 caller-managed HTTP(S) session. It maps ws/wss to HTTP/HTTPS routing and either
-opens TCP directly or establishes HTTP CONNECT through the selected HTTP(S)
+opens TCP directly (through the Net's dispatch seam, so a scripted Net never
+dials) or establishes HTTP CONNECT through the selected HTTP(S)
 proxy. It does not send an origin request or perform origin TLS. Proxy TLS and
 `upgrade_tls_connector` use the owning Net's roots and certificate policy.
 CONNECT sends proxy credentials only, caps response headers at 16 KiB, accepts

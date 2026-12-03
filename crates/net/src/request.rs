@@ -190,6 +190,19 @@ pub(crate) trait Dispatch: Send + Sync + 'static {
         &self,
         request: reqwest::RequestBuilder,
     ) -> AccountFuture<Result<reqwest::Response, Error>>;
+
+    /// Open the raw TCP connection beneath an upgrade tunnel: the WebSocket
+    /// origin when routed directly, the proxy when one is selected. Proxy
+    /// selection, proxy TLS, CONNECT and the setup timeout stay in
+    /// `AccountNet::connect_tunnel`; only the socket itself comes from here.
+    ///
+    /// Required rather than defaulted to real TCP, so a test double that
+    /// replaces `send` cannot inherit a path to a real socket through `dial`.
+    fn dial(
+        &self,
+        host: String,
+        port: u16,
+    ) -> AccountFuture<std::io::Result<crate::proxy::TunnelStream>>;
 }
 
 pub(crate) struct ReqwestDispatch;
@@ -200,6 +213,17 @@ impl Dispatch for ReqwestDispatch {
         request: reqwest::RequestBuilder,
     ) -> AccountFuture<Result<reqwest::Response, Error>> {
         Box::pin(async move { request.send().await.map_err(send_error_to_error) })
+    }
+
+    fn dial(
+        &self,
+        host: String,
+        port: u16,
+    ) -> AccountFuture<std::io::Result<crate::proxy::TunnelStream>> {
+        Box::pin(async move {
+            let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+            Ok(Box::pin(tcp) as crate::proxy::TunnelStream)
+        })
     }
 }
 

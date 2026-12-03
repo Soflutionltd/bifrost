@@ -472,6 +472,13 @@ mod tests {
                     result
                 })
             }
+            fn dial(
+                &self,
+                host: String,
+                port: u16,
+            ) -> crate::AccountFuture<std::io::Result<crate::proxy::TunnelStream>> {
+                crate::request::Dispatch::dial(&*self.script, host, port)
+            }
         }
         let script = ScriptedDispatch::new([Canned::Error(Error::Network {
             message: "earlier inflight reset".into(),
@@ -590,6 +597,13 @@ mod tests {
                         .record(deadline(60), HoldKind::QuotaExhausted);
                     response
                 })
+            }
+            fn dial(
+                &self,
+                host: String,
+                port: u16,
+            ) -> crate::AccountFuture<std::io::Result<crate::proxy::TunnelStream>> {
+                crate::request::Dispatch::dial(&*self.script, host, port)
             }
         }
         let mut headers = reqwest::header::HeaderMap::new();

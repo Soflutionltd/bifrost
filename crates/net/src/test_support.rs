@@ -162,6 +162,7 @@ pub struct ScriptedDispatch {
     in_flight: Arc<AtomicUsize>,
     peak_in_flight: Arc<AtomicUsize>,
     yield_before_answering: bool,
+    dials: Arc<Mutex<Vec<(String, u16)>>>,
 }
 
 /// The future a [`ScriptedDispatch::responding`] callback returns.
@@ -180,6 +181,7 @@ impl ScriptedDispatch {
             in_flight: Arc::new(AtomicUsize::new(0)),
             peak_in_flight: Arc::new(AtomicUsize::new(0)),
             yield_before_answering: false,
+            dials: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -211,6 +213,7 @@ impl ScriptedDispatch {
             in_flight: Arc::new(AtomicUsize::new(0)),
             peak_in_flight: Arc::new(AtomicUsize::new(0)),
             yield_before_answering: false,
+            dials: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -231,6 +234,7 @@ impl ScriptedDispatch {
             in_flight: Arc::new(AtomicUsize::new(0)),
             peak_in_flight: Arc::new(AtomicUsize::new(0)),
             yield_before_answering: true,
+            dials: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -275,6 +279,20 @@ impl ScriptedDispatch {
             .clone()
     }
 
+    /// Every raw upgrade dial (`AccountNet::connect_tunnel`) the dispatcher
+    /// refused, as the `(host, port)` the tunnel asked for, in order.
+    ///
+    /// A scripted `Net` never opens a socket: each dial is recorded and
+    /// answered `ConnectionRefused`, so a WebSocket connect driven through it
+    /// fails at the dial boundary instead of reaching DNS or a real server.
+    #[must_use]
+    pub fn dials(&self) -> Vec<(String, u16)> {
+        self.dials
+            .lock()
+            .expect("scripted dial lock poisoned")
+            .clone()
+    }
+
     /// How many scripted outcomes remain unconsumed. A test that
     /// wants to prove the pipeline stopped early asserts on this. An outcome is
     /// consumed at arrival, including for a dispatch that is later cancelled.
@@ -301,6 +319,23 @@ fn headers_content_length(request: &reqwest::Request) -> Option<u64> {
 }
 
 impl Dispatch for ScriptedDispatch {
+    fn dial(
+        &self,
+        host: String,
+        port: u16,
+    ) -> AccountFuture<std::io::Result<crate::proxy::TunnelStream>> {
+        self.dials
+            .lock()
+            .expect("scripted dial lock poisoned")
+            .push((host, port));
+        Box::pin(async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "scripted net refuses every upgrade dial",
+            ))
+        })
+    }
+
     fn send(
         &self,
         request: reqwest::RequestBuilder,

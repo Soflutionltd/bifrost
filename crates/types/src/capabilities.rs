@@ -308,8 +308,11 @@ pim_method_support! {
 /// crate, which drives every gated entry point and asserts the flag agrees.
 /// That coverage is mainly false-direction: a `false` flag is proven to refuse
 /// without wire contact. A `true` flag reaching the network needs an account
-/// opened over a scripted network; `bifrost-jmap` has that seam and asserts
-/// the true direction for some method families, and no crate covers it fully.
+/// opened over a scripted network: `bifrost-jmap` has that seam and drives
+/// every flag of this struct in the true direction
+/// (`capability_true_direction_tests.rs`, which destructures it exhaustively
+/// so a new flag must be classified there). The other protocol crates assert
+/// the false direction only.
 ///
 /// Ruled 2026-10-03: the struct stays. The rejected alternative replaced it
 /// with a runtime `supports(&self, op: AccountOperation)` query defaulted from

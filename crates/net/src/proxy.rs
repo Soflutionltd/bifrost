@@ -207,11 +207,9 @@ impl crate::AccountNet {
     /// SOCKS, fail closed rather than bypassing the proxy. TLS and CONNECT
     /// refusal errors retain a [`TunnelError`] source.
     pub async fn connect_tunnel(&self, destination: &str) -> io::Result<TunnelStream> {
-        self.connect_tunnel_with(destination, |host, port| async move {
-            let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
-            Ok(Box::pin(tcp) as TunnelStream)
-        })
-        .await
+        let dispatch = std::sync::Arc::clone(self.inner.net.dispatch());
+        self.connect_tunnel_with(destination, move |host, port| dispatch.dial(host, port))
+            .await
     }
 
     async fn connect_tunnel_with<F, Fut>(
