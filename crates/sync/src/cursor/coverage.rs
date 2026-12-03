@@ -79,6 +79,18 @@ pub struct PublicationReceipt {
     /// replayed across a restart, before it reads a claim or the ledger: a
     /// position of a retired lineage describes rows the consumer has swept.
     pub(crate) lineage: Option<crate::cursor::LineageId>,
+    /// The random identity of the `PendingCoverage` that minted this receipt,
+    /// part of the token's identity. `None` for a token decoded from a codec
+    /// version older than 5, which predates the field: such a token was minted
+    /// by an earlier process and is foreign to every ledger alive now.
+    ///
+    /// The publication number alone cannot carry this. Its segment counts
+    /// ledgers from zero in each process, so a receipt the consumer saved
+    /// before a restart carries the same segment, and can carry the same
+    /// number, as a live publication of the new process. Comparing that number
+    /// made the old receipt answer for the live claim, skip the foreign
+    /// backfill withhold, and retire the live publication on a store failure.
+    pub(crate) issuer: Option<u128>,
 }
 
 /// Which lineage a publication claims, checked under the coverage lock in the
@@ -185,10 +197,13 @@ impl std::fmt::Display for PublicationNumber {
 /// what lets an acknowledgement replay after the issuing writer restarts, and
 /// a bare `u64` cannot. Accepted residual, not a regression to undo.
 ///
-/// The id's high 32 bits are a per-`PendingCoverage`-instance segment, so a
-/// stale pre-reattach id can never outrank a current one in the durable-stream
-/// ordering, and [`PendingCoverage::minted_here`] can tell a replay from a
-/// prior attachment apart from anything this one issued.
+/// The id's high 32 bits are a per-`PendingCoverage`-instance segment, so
+/// within one process a stale pre-reattach id can never outrank a current one
+/// in the durable-stream ordering. Segments restart at zero with the process,
+/// so identity across restarts comes from the receipt's random issuer instead:
+/// equality, hashing and [`PendingCoverage::minted_here`] all include it, which
+/// is what tells a replay from a prior attachment or a prior process apart
+/// from anything this one issued.
 ///
 /// Account writers bind the receipt to an account before publishing. Replay
 /// checks that identity before resolving either live or restored evidence.
@@ -225,7 +240,7 @@ impl AckToken {
 
 impl PartialEq for AckToken {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0 && self.1.account == other.1.account
+        self.0 == other.0 && self.1.account == other.1.account && self.1.issuer == other.1.issuer
     }
 }
 impl Eq for AckToken {}
@@ -233,6 +248,7 @@ impl std::hash::Hash for AckToken {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.0.hash(state);
         self.1.account.hash(state);
+        self.1.issuer.hash(state);
     }
 }
 impl PartialOrd for AckToken {
@@ -248,6 +264,7 @@ impl Ord for AckToken {
                 .as_ref()
                 .map(|account| &account.0)
                 .cmp(&other.1.account.as_ref().map(|account| &account.0))
+                .then_with(|| self.1.issuer.cmp(&other.1.issuer))
         })
     }
 }
@@ -764,9 +781,9 @@ struct Fences {
     /// also refuses every scoped id this ledger did not mint. Segments come
     /// from a process-global counter, so a foreign id from an earlier
     /// attachment in THIS process carries a lower segment and is already below
-    /// the bound; the `minted_here` clause is for a foreign id with a HIGHER
-    /// segment - a receipt persisted by a previous process (segments restart
-    /// at 0) - which the bound alone would admit. Any foreign id was minted by
+    /// the bound; the `minted_here` clause is for a foreign id with an equal
+    /// or HIGHER segment - a receipt persisted by a previous process (segments
+    /// restart at 0) - which the bound alone would admit. Any foreign id was minted by
     /// an attachment that ended before this reset, so none may land after it.
     /// Repair receipts carry no scope and stay acknowledgeable.
     fenced_account: ScopeFence,
@@ -886,6 +903,10 @@ pub struct PendingCoverage {
     /// This instance's id segment: the high bits every id it mints carries.
     /// Lets a publication minted by a PRIOR attachment be recognised as such.
     segment: u64,
+    /// This instance's random identity, stamped into every receipt it mints.
+    /// Unlike `segment` it does not restart with the process. See
+    /// [`PublicationReceipt::issuer`].
+    issuer: u128,
     next_generation: AtomicU64,
     loss: LossLedger,
     /// Pulsed whenever backfill capacity is freed, so a producer parked on the
@@ -1001,6 +1022,7 @@ impl Default for PendingCoverage {
             ledger: Mutex::new(Ledger::new(segment)),
             delivery_owner: Mutex::new(None),
             segment,
+            issuer: uuid::Uuid::new_v4().as_u128(),
             // Standalone registries start at zero. The account writer restores
             // durable proof order before installing any producers.
             next_generation: AtomicU64::new(0),
@@ -1138,6 +1160,7 @@ impl PendingCoverage {
             claim: claim.clone(),
             walk_watermark: None,
             lineage: None,
+            issuer: Some(self.issuer),
         };
         let mut ledger = self.guard();
         let id = self.mint(&mut ledger, receipt);
@@ -1246,6 +1269,7 @@ impl PendingCoverage {
             claim: claim.clone(),
             walk_watermark,
             lineage: admitted,
+            issuer: Some(self.issuer),
         };
         let mut id = self.mint(&mut ledger, receipt);
         let mut claim = claim;
@@ -1619,8 +1643,8 @@ impl PendingCoverage {
     /// re-attach still carries a reading - taken against a per-scope counter
     /// that no longer exists, in a `PendingCoverage` that starts every scope at
     /// zero. Comparing it there would refuse a marker that is legitimately
-    /// durable and delete the scope's rows with it. The id's high bits are a
-    /// per-instance segment (see [`AckToken`]), so "another attachment
+    /// durable and delete the scope's rows with it. The receipt names its
+    /// issuing instance (see [`AckToken`]), so "another attachment
     /// minted this" is answerable without keeping any state about the old one,
     /// and the answer is `None`: not a marker this attachment can judge, which
     /// refuses NOTHING rather than assuming the worst.
@@ -1634,12 +1658,14 @@ impl PendingCoverage {
 
     /// Whether THIS ledger issued the publication.
     ///
-    /// The id's high bits are the issuing instance's segment, so an
-    /// acknowledgement replayed across a detach is recognisable without keeping
-    /// any state about the attachment that minted it.
+    /// The receipt carries the issuing instance's random identity, so an
+    /// acknowledgement replayed across a detach or a process restart is
+    /// recognisable without keeping any state about the attachment that minted
+    /// it. The segment is not the test: it restarts at zero with the process,
+    /// so a receipt saved before a restart can carry this ledger's segment.
     #[must_use]
     pub(crate) fn minted_here(&self, id: &AckToken) -> bool {
-        id.1.account == self.account && id.0.0 >> Self::SEGMENT_SHIFT == self.segment
+        id.1.account == self.account && id.1.issuer == Some(self.issuer)
     }
 
     /// Record that a publication's batch has actually been BROADCAST, and how
@@ -3695,6 +3721,40 @@ mod tests {
                 &cp
             ),
             ClaimLookup::Unknown
+        ));
+    }
+
+    /// A receipt saved by a PREVIOUS process can carry this ledger's segment
+    /// and even a live publication's exact number, because segments restart at
+    /// zero. It must still be foreign: not minted here, not equal to the live
+    /// token, and unable to retire the live publication.
+    #[test]
+    fn a_receipt_from_a_previous_process_never_aliases_a_live_publication() {
+        let cp = checkpoint(b"live");
+        let mut current = PendingCoverage::new();
+        current.account = Some(bifrost_types::AccountId("account".into()));
+        let live = current.register(
+            cp.clone(),
+            CoverageClaim::new(degraded("live"), crate::cursor::WalkGeneration::for_test(1)),
+        );
+        // The same number, account and checkpoint, minted by another process's
+        // ledger (a random issuer) and by a pre-issuer token version (none).
+        for issuer in [Some(current.issuer.wrapping_add(1)), None] {
+            let saved = super::AckToken(
+                live.0,
+                std::sync::Arc::new(super::PublicationReceipt {
+                    issuer,
+                    ..(*live.1).clone()
+                }),
+            );
+            assert!(!current.minted_here(&saved));
+            assert_ne!(saved, live);
+            current.retire_publication(saved);
+        }
+        assert!(current.minted_here(&live));
+        assert!(matches!(
+            current.claim_checkpoint(live, &cp),
+            ClaimLookup::Apply(claim) if !claim.reports.is_empty()
         ));
     }
 

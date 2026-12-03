@@ -2433,8 +2433,12 @@ skip the reading, every reset fence and the claim lookup at once, landing a
 change cursor or a backfill resume position past an account reset, so the type
 rules it out rather than a runtime refusal guarding a state no producer creates.
 
-A publication minted by a PRIOR attachment is recognised by the id's instance
-segment (`minted_here`). The arm that actually runs for one is the backfill
+A publication minted by a PRIOR attachment is recognised by its receipt's
+issuer (`minted_here`): a random identity drawn per `PendingCoverage`, which
+token equality and hashing also include. The id's instance segment cannot do
+this job. It counts ledgers from zero in each process, so a receipt the
+consumer saved before a process restart can carry the new process's segment
+and even a live publication's exact number. The arm that actually runs for one is the backfill
 withhold BEFORE the claim lookup, which matches any backfill checkpoint whose
 receipt names the same scope and partition - the completion partition included -
 so a marker replayed across a detach is withheld there, with nothing of the
@@ -2446,7 +2450,7 @@ on it would delete one an earlier attachment earned. All of these ride
 `AckOutcome::Withheld(CompletionRefusal)`: the consumer's acknowledgement succeeds, and only
 the durable row is refused.
 
-The same instance segment bounds the ledger's own watermarks. `claim_checkpoint`
+The same issuer test bounds the ledger's own watermarks. `claim_checkpoint`
 answers from `persisted` and `folded` only for ids THIS ledger minted: both hold
 this instance's ids and both compare by raw id, so a foreign id from an earlier
 instance sits under them and a replay was reported `AlreadyPersisted` the moment
@@ -3639,7 +3643,10 @@ one of them:
   caller that holds only a checkpoint.) Both change-cursor and backfill paths are
   consumer-ack-deferred.
 - `retire_publication`, fired when the ack was processed but produced
-  nothing durable (store write failed) or when no real subscriber
+  nothing durable (store write failed, or the writer could not load its
+  ledger to attempt one; either way only after the request passed its
+  request-only validation, so a receipt naming a sibling retires
+  nothing) or when no real subscriber
   received the batch. The entry stops gating waiters - it is no
   longer in flight - but the durable snapshot is NOT advanced, and
   the consumer learns of a failed write from `ack`'s own
@@ -5807,8 +5814,9 @@ The ledger persists it solely as audit detail inside
 `DischargeEvidence::RepairedAndPublished`, and neither the discharge fingerprint
 (evidence KIND only) nor any reader compares it across passes or restarts. A
 reused value after a restart therefore cannot pair with a stale attempt. If a
-durable reader ever keys on it, give it an instance segment the way publication
-ids carry one.
+durable reader ever keys on it, give it an identity that survives a restart the
+way publication receipts carry a random issuer; a process-local instance
+segment does not, since it restarts at zero too.
 
 These are representation wrappers, not a storage migration. Ledger generation
 fields and discharge fingerprints still use the same eight little-endian bytes;
@@ -5994,10 +6002,12 @@ Cursor and backfill inspection contracts:
   id and check that binding before resolving live claims or restart replay.
   Acknowledgement token format version 2 authenticates this account id,
   version 3 adds the signing key's id, and version 4 adds the scope lineage the
-  publication was admitted under. The decode window is versions 2 to 4: a
-  version 2 token names no key and is tried against every keyring key, and a
+  publication was admitted under, and version 5 adds the random issuer
+  identity of the ledger that minted it. The decode window is versions 2 to
+  5: a version 2 token names no key and is tried against every keyring key, a
   version 2 or 3 token decodes with no lineage, which the writer refuses for a
-  scope that has one (`RetiredLineage`).
+  scope that has one (`RetiredLineage`), and a version 2 to 4 token decodes
+  with no issuer, which makes it foreign to every live ledger.
   Version 1 cannot be migrated safely because it contains no account identity. Standalone unbound coverage registries remain
   usable together, but their receipts are refused by account-bound writers.
 - Standalone `PendingCoverage::supersede` changes live claims only. It cannot

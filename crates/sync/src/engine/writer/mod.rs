@@ -292,6 +292,27 @@ impl Writer {
                                 .remove(&(scope.clone(), PurgeLane::Change));
                         }
                     }
+                    // An acknowledgement that names its publication is a
+                    // valid ack whose write failed, so it retires that
+                    // publication exactly as `Writer::ack` does on a store
+                    // failure: the consumer took delivery, and leaving it
+                    // pending would gate every later pause / checkpoint_now on
+                    // a ledger that may never load. Validation comes first, so
+                    // a receipt naming a sibling is rejected and retires
+                    // nothing; retirement precedes the reply.
+                    if let WriterRequest::Ack(req) = request {
+                        let answer = match acknowledge::validate_ack_request(&self.coverage, &req) {
+                            Err(rejection) => rejection,
+                            Ok(()) => {
+                                self.control.retire_publication(req.publication);
+                                Error::AckStore(Box::new(error))
+                            }
+                        };
+                        if let Some(done) = req.complete {
+                            let _ = done.send(Err(answer));
+                        }
+                        return;
+                    }
                     request.reject_unloaded(error, &mut self.pending_debt).await;
                     return;
                 }

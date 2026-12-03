@@ -96,8 +96,8 @@ impl Writer {
                 // The completion sentinel was deliberately NOT written: the
                 // scope still carries open debt, so only the ledger landed.
                 // Nothing durable was created for this publication, so the
-                // watermark must not move (a retried ack has to report
-                // `Unknown` and be re-evaluated, never `AlreadyPersisted`) and
+                // watermark must not move (a retried ack has to be
+                // re-evaluated from its receipt, never `AlreadyPersisted`) and
                 // the boundary must not be announced durable - the store holds
                 // no such row and the next attach re-walks. The publication is
                 // retired instead, exactly as a failed write retires it, so
@@ -150,9 +150,9 @@ impl Writer {
                 // account. The consumer learns about the store failure
                 // from `ack`'s own `Result`, below. The
                 // watermark deliberately does NOT move: a retry of
-                // this acknowledgement must report `Unknown` and fail
-                // again, never "already persisted" for a write that
-                // never landed.
+                // this acknowledgement replays from its receipt and
+                // writes again, never "already persisted" for a write
+                // that never landed.
                 control.retire_publication(req.publication);
                 if let Some(done) = req.complete {
                     let _ = done.send(Err(Error::AckStore(Box::new(err))));
@@ -189,7 +189,10 @@ impl Writer {
 /// (`PendingCoverage::receipt_binds`). A request that passes
 /// names the publication it acknowledges, so retiring that publication on a
 /// later store failure retires nothing else.
-fn validate_ack_request(coverage: &PendingCoverage, req: &AckRequest) -> Result<(), Error> {
+pub(super) fn validate_ack_request(
+    coverage: &PendingCoverage,
+    req: &AckRequest,
+) -> Result<(), Error> {
     validate_ack_scope(&req.scope, &req.checkpoint)?;
     if let Checkpoint::Change(cursor) = &req.checkpoint {
         cursor

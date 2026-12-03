@@ -1570,6 +1570,79 @@ async fn a_mismatched_receipt_retires_nothing_when_the_lineage_read_fails() {
     task.await.expect("writer drained");
 }
 
+/// A valid acknowledgement dequeued while the ledger cannot be loaded retires
+/// its publication, as a store failure after a loaded ledger does, so it stops
+/// holding backfill capacity and boundary waiters; one whose receipt names a
+/// sibling is refused first and retires nothing.
+#[tokio::test]
+async fn an_ack_refused_by_an_unloaded_ledger_retires_only_its_own_publication() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let coverage = Arc::new(PendingCoverage::new());
+    let (boundary, _view) = crate::cancel::Boundary::new();
+    let (priority, _priority_view) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _bandwidth_view) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new_with_publications(
+        account.clone(),
+        boundary,
+        priority,
+        bandwidth,
+        Arc::clone(&coverage),
+    );
+    let (tx, rx) = mpsc::channel(16);
+    let task = tokio::spawn(ack_writer(
+        account,
+        Arc::clone(&store) as Arc<DynCheckpointStore>,
+        control.clone(),
+        Arc::clone(&coverage),
+        rx,
+    ));
+    let folder = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
+    let sibling = CursorScope::Folder(bifrost_types::FolderId("archive".into()));
+    let x = Checkpoint::Backfill(backfill_row(&folder, b"page:0:10", 10));
+    let y = Checkpoint::Backfill(backfill_row(&sibling, b"page:0:10", 10));
+    let x_id = control.publish_checkpoint_without_report(x.clone());
+    coverage.mark_delivered(&x_id, crate::delivery::ReceiverSequence::for_test(1));
+    let y_id = control.publish_checkpoint_without_report(y.clone());
+    coverage.mark_delivered(&y_id, crate::delivery::ReceiverSequence::for_test(1));
+    let in_flight = coverage.backfill_in_flight();
+
+    store.fail_reads.store(true, Ordering::SeqCst);
+    for (publication, expect_retired) in [(y_id, false), (x_id, true)] {
+        let before = coverage.backfill_in_flight();
+        let (done, wait) = oneshot::channel();
+        tx.send(WriterRequest::Ack(AckRequest {
+            scope: folder.clone(),
+            checkpoint: x.clone(),
+            publication,
+            complete: Some(done),
+        }))
+        .await
+        .expect("writer accepts the request");
+        let answer = wait.await.expect("writer answers");
+        if expect_retired {
+            assert!(matches!(answer, Err(Error::AckStore(_))));
+            assert!(
+                coverage.backfill_in_flight() < before,
+                "the ack's own publication retires"
+            );
+        } else {
+            assert!(matches!(
+                answer,
+                Err(Error::AckRejected(AckRejection::UnknownPublication))
+            ));
+            assert_eq!(
+                coverage.backfill_in_flight(),
+                in_flight,
+                "a sibling must not retire"
+            );
+        }
+    }
+    drop(tx);
+    task.await.expect("writer drained");
+}
+
 /// An account schema clear keeps a barrier incident and the operator's
 /// decision on it, but not its resume position, which names a row the clear
 /// deleted. A clear that failed deleted nothing and keeps the position.

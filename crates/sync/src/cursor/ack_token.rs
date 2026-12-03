@@ -9,6 +9,12 @@ use super::{
 };
 use crate::{AckTokenFault, Error};
 
+// Version 5 appends the random identity of the ledger that minted the
+// publication, which the token's identity includes: publication numbers restart
+// with the process, so without it a receipt saved before a restart could name a
+// live publication of the new process. Earlier versions decode with no issuer
+// and are foreign to every live ledger, which is true of them: none can have
+// been minted by a ledger of this build.
 // Version 4 appends the scope lineage the publication was admitted under, so
 // the writer can refuse a replayed acknowledgement of a retired lineage.
 // Version 3 names the signing key with one id byte after the header, so a
@@ -22,6 +28,7 @@ const PREFIX: &[u8] = b"bifrost-ack";
 const V2: u8 = 2;
 const V3: u8 = 3;
 const V4: u8 = 4;
+const V5: u8 = 5;
 
 /// One application-owned 32-byte token secret and the id tokens name it by.
 #[derive(Clone)]
@@ -115,7 +122,7 @@ impl AckKeyring {
 pub fn encode_ack_token(token: &AckToken, keys: &AckKeyring) -> Vec<u8> {
     let key = keys.current();
     let mut out = PREFIX.to_vec();
-    out.push(V4);
+    out.push(V5);
     out.push(key.id);
     encode_body(&mut out, token);
     match token.1.lineage {
@@ -123,6 +130,13 @@ pub fn encode_ack_token(token: &AckToken, keys: &AckKeyring) -> Vec<u8> {
         Some(lineage) => {
             out.push(1);
             out.extend_from_slice(&lineage.0);
+        }
+    }
+    match token.1.issuer {
+        None => out.push(0),
+        Some(issuer) => {
+            out.push(1);
+            out.extend_from_slice(&issuer.to_le_bytes());
         }
     }
     let tag = authenticate(&key.secret, &out);
@@ -203,7 +217,7 @@ pub fn decode_ack_token(bytes: &[u8], keys: &AckKeyring) -> Result<AckToken, Err
     }
     let version = reader.byte()?;
     match version {
-        V3 | V4 => {
+        V3 | V4 | V5 => {
             let key_id = reader.byte()?;
             let key = keys
                 .key(key_id)
@@ -225,7 +239,7 @@ pub fn decode_ack_token(bytes: &[u8], keys: &AckKeyring) -> Result<AckToken, Err
         }
         _ => return Err(Error::SchemaIncompatible),
     }
-    decode_body(reader, version >= V4)
+    decode_body(reader, version >= V4, version >= V5)
 }
 
 fn tag_matches(secret: &[u8; 32], payload: &[u8], supplied: &[u8]) -> bool {
@@ -237,7 +251,11 @@ fn tag_matches(secret: &[u8; 32], payload: &[u8], supplied: &[u8]) -> bool {
         == 0
 }
 
-fn decode_body(mut reader: Reader<'_>, carries_lineage: bool) -> Result<AckToken, Error> {
+fn decode_body(
+    mut reader: Reader<'_>,
+    carries_lineage: bool,
+    carries_issuer: bool,
+) -> Result<AckToken, Error> {
     let account = match reader.byte()? {
         0 => None,
         1 => Some(bifrost_types::AccountId(
@@ -273,6 +291,17 @@ fn decode_body(mut reader: Reader<'_>, carries_lineage: bool) -> Result<AckToken
     } else {
         None
     };
+    let issuer = if carries_issuer {
+        match reader.byte()? {
+            0 => None,
+            1 => Some(u128::from_le_bytes(
+                reader.take(16)?.try_into().map_err(|_| invalid())?,
+            )),
+            _ => return Err(invalid()),
+        }
+    } else {
+        None
+    };
     if !reader.0.is_empty() {
         return Err(invalid());
     }
@@ -288,6 +317,7 @@ fn decode_body(mut reader: Reader<'_>, carries_lineage: bool) -> Result<AckToken
             walk_watermark,
             replay: Some(reports),
             lineage,
+            issuer,
         }),
     ))
 }
@@ -581,7 +611,15 @@ mod tests {
         v2.extend_from_slice(&tag);
         let keys = AckKeyring::new(AckKey::new(9, [9; 32]), vec![AckKey::new(4, secret)])
             .expect("distinct ids");
-        assert_eq!(decode_ack_token(&v2, &keys).expect("v2 token"), token);
+        // It decodes to the same publication, but with no issuer: a token of
+        // that version was minted by a ledger that no longer exists, so it is
+        // foreign to every live one, its own issuing instance included.
+        let restored = decode_ack_token(&v2, &keys).expect("v2 token");
+        assert_eq!(restored.number(), token.number());
+        assert_eq!(restored.1.account, token.1.account);
+        assert_eq!(restored.1.issuer, None);
+        assert_ne!(restored, token);
+        assert!(!issuing.minted_here(&restored));
         assert!(matches!(
             decode_ack_token(&v2, &AckKeyring::single(AckKey::new(9, [9; 32]))),
             Err(Error::AckToken(AckTokenFault::Corrupt))

@@ -446,6 +446,8 @@ impl WriterRequest {
         )>,
     ) {
         match self {
+            // `Writer::dispatch` answers an Ack itself, since a valid one must
+            // retire its publication; this arm only keeps the refusal total.
             WriterRequest::Ack(req) => {
                 if let Some(done) = req.complete {
                     let _ = done.send(Err(Error::AckStore(Box::new(error))));
@@ -468,6 +470,11 @@ impl WriterRequest {
             WriterRequest::DiscardBackfillProgress { done, .. } => {
                 let _ = done.send(Err(error));
             }
+            // A repair acknowledgement retires nothing here, unlike a
+            // checkpoint ack: a repair publication holds no boundary
+            // registration, so it gates no pause / checkpoint_now, and its
+            // claim and parked resolutions must survive for the retry that
+            // applies them once the ledger loads.
             WriterRequest::AcknowledgePublication { done, .. } => {
                 let _ = done.send(Err(Error::AckStore(Box::new(error))));
             }
