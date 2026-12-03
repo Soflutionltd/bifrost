@@ -560,9 +560,21 @@ pub(super) async fn submit(
                 MutationSuccess::Moved { replacement },
             ))
         }
-        // Only operations whose response proves source absence use this lane.
-        Some(Verdict::Absent) => {
-            ItemOutcome::Succeeded(BatchSuccess::new(id.clone(), MutationSuccess::Skipped))
+        Some(Verdict::Refused(code))
+            if code == "ErrorItemNotFound" && !matches!(write, Write::Move { .. }) =>
+        {
+            // Exchange also returns this code for denied access. Outlook
+            // users expect readable mail to stay visible after a denied write.
+            ItemOutcome::Failed(BatchFailure::new(
+                id.clone(),
+                protocol_violation_on(
+                    context,
+                    ProtocolErrorKind::Unknown,
+                    Some(scope),
+                    AttemptCause::new(bifrost_types::TransmissionState::Acknowledged),
+                    "EWS write refused with ErrorItemNotFound (missing item or denied access)",
+                ),
+            ))
         }
         Some(Verdict::Refused(code)) => {
             // A missing write grant says nothing about the user's read grant.
@@ -710,7 +722,7 @@ pub(super) async fn category_observation(
         .map_err(|error| ews_error_to_account_error(error, context.clone()))?;
     match parse_reply(&xml, None, native) {
         Some(Verdict::Applied) => {}
-        Some(Verdict::Absent) => return Ok(None),
+        Some(Verdict::Refused(code)) if code == "ErrorItemNotFound" => return Ok(None),
         Some(Verdict::Refused(code)) => {
             return Err(ews_error_to_account_error(
                 EwsError::SoapFault {
@@ -774,7 +786,6 @@ const TYPES: &str = "http://schemas.microsoft.com/exchange/services/2006/types";
 enum Verdict {
     Applied,
     Moved(Option<String>),
-    Absent,
     Refused(String),
     SoapRefused(SoapFaultCode),
 }
@@ -786,7 +797,7 @@ fn parse_verdict(xml: &str, write: &Write, native: &str) -> Option<Verdict> {
 }
 
 pub(crate) fn get_item_reply_proves_absence(xml: &str, native: &str) -> bool {
-    matches!(parse_reply(xml, None, native), Some(Verdict::Absent))
+    matches!(parse_reply(xml, None, native), Some(Verdict::Refused(code)) if code == "ErrorItemNotFound")
 }
 
 fn parse_reply(xml: &str, write: Option<&Write>, native: &str) -> Option<Verdict> {
@@ -1022,9 +1033,6 @@ fn parse_reply(xml: &str, write: Option<&Write>, native: &str) -> Option<Verdict
                 && identity.is_some() =>
         {
             None
-        }
-        ("Error", "ErrorItemNotFound") if !matches!(write, Some(Write::Move { .. })) => {
-            Some(Verdict::Absent)
         }
         ("Error", code)
             if code.starts_with("Error")
@@ -1288,6 +1296,10 @@ mod tests {
                 ),
                 (
                     StatusCode::OK,
+                    answer("UpdateItem", "Error", "ErrorItemNotFound", ""),
+                ),
+                (
+                    StatusCode::OK,
                     answer("DeleteItem", "Error", "ErrorAccessDenied", ""),
                 ),
                 (
@@ -1330,7 +1342,7 @@ mod tests {
             .await;
         let ids = || {
             Box::pin(futures::stream::iter(
-                ["a&b", "key"].map(|native| encode_public_item_id(&folder, native)),
+                ["a&b", "key", "flag-refusal"].map(|native| encode_public_item_id(&folder, native)),
             ))
         };
         let events = mutate::bulk_set_flags_stream(
@@ -1353,7 +1365,11 @@ mod tests {
         else {
             panic!("{events:?}");
         };
-        let [ItemOutcome::Succeeded(partial), ItemOutcome::Failed(key)] = batch.items.as_slice()
+        let [
+            ItemOutcome::Succeeded(partial),
+            ItemOutcome::Failed(key),
+            ItemOutcome::Failed(flag_refusal),
+        ] = batch.items.as_slice()
         else {
             panic!("{batch:?}");
         };
@@ -1370,6 +1386,10 @@ mod tests {
             &AccountErrorKind::Unsupported(AccountOperation::UpdateFlags)
         );
         assert_eq!(key.error.protocol(), Some(Protocol::Ews));
+        assert_eq!(
+            flag_refusal.error.kind(),
+            &AccountErrorKind::Protocol(ProtocolErrorKind::Unknown)
+        );
         assert!(batch.bytes_in > 0);
 
         let events = mutate::bulk_destroy_stream(
@@ -1393,7 +1413,7 @@ mod tests {
         };
         let [
             ItemOutcome::Failed(denial),
-            ItemOutcome::Succeeded(absent),
+            ItemOutcome::Failed(refusal),
             ItemOutcome::Uncertain(wrong),
             ItemOutcome::Succeeded(deleted),
             ItemOutcome::Uncertain(_),
@@ -1406,7 +1426,10 @@ mod tests {
             denial.error.kind(),
             AccountErrorKind::Authorization(bifrost_types::AccessErrorKind::PermissionDenied)
         ));
-        assert_eq!(absent.output, MutationSuccess::Skipped);
+        assert_eq!(
+            refusal.error.kind(),
+            &AccountErrorKind::Protocol(ProtocolErrorKind::Unknown)
+        );
         assert_eq!(deleted.output, MutationSuccess::Applied);
         assert_eq!(
             large.error.kind(),
@@ -1425,7 +1448,7 @@ mod tests {
         );
 
         let requests = script.requests();
-        assert_eq!(requests.len(), 8);
+        assert_eq!(requests.len(), 9);
         let request = &requests[0];
         assert_eq!(request.headers["X-AnchorMailbox"], "content@contoso.com");
         assert_eq!(request.headers["X-PublicFolderMailbox"], "pf@contoso.com");
@@ -1441,7 +1464,7 @@ mod tests {
         ] {
             assert!(xml.contains(field), "{xml}");
         }
-        for request in &requests[2..] {
+        for request in &requests[3..] {
             let body =
                 std::str::from_utf8(request.body.as_deref().expect("SOAP body")).expect("UTF-8");
             assert!(body.contains(r#"DeleteType="HardDelete""#), "{body}");

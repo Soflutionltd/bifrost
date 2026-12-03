@@ -441,7 +441,17 @@ fn actions_from_filter_actions(
             FilterAction::Keep => {}
             FilterAction::Delete => graph.delete = Some(true),
             FilterAction::Discard => graph.permanent_delete = Some(true),
-            FilterAction::MoveTo(container) => graph.move_to_folder = Some(container.0.clone()),
+            FilterAction::MoveTo(container) => {
+                // Rules are submitted to the primary Inbox. Outlook users
+                // expect an invalid destination to fail when they save the rule.
+                if container.0.is_empty() || container.0.contains(['\u{1e}', '\u{1f}']) {
+                    return Err(invalid(
+                        op,
+                        "Graph message rules require a primary-mailbox folder destination",
+                    ));
+                }
+                graph.move_to_folder = Some(container.0.clone());
+            }
             FilterAction::AddLabel(container) => {
                 push_unique(&mut graph.assign_categories, &container.0);
             }
@@ -540,6 +550,38 @@ mod tests {
         assert_eq!(graph.actions.move_to_folder.as_deref(), Some("archive"));
         assert_eq!(graph.actions.mark_as_read, Some(true));
         assert_eq!(graph.actions.stop_processing_rules, Some(true));
+    }
+
+    #[test]
+    fn graph_rule_rejects_non_primary_move_destinations() {
+        use super::super::foreign::{encode_foreign, public_folder_id};
+
+        for folder in [
+            public_folder_id("public"),
+            encode_foreign("shared", "folder"),
+        ] {
+            let rule = FilterRuleCreate {
+                name: None,
+                is_enabled: true,
+                condition: FilterCondition::Subject("invoice".into()),
+                actions: vec![FilterAction::MoveTo(ContainerId(folder.0))],
+                stop_processing: false,
+            };
+            let patch = FilterRulePatch {
+                actions: Some(rule.actions.clone()),
+                ..FilterRulePatch::default()
+            };
+            let create = message_rule_from_create(rule, AccountOperation::FilterCreate);
+            let update = message_rule_patch(patch, AccountOperation::FilterUpdate);
+            assert_eq!(
+                create.expect_err("create must refuse").operation(),
+                Some(AccountOperation::FilterCreate)
+            );
+            assert_eq!(
+                update.expect_err("update must refuse").operation(),
+                Some(AccountOperation::FilterUpdate)
+            );
+        }
     }
 
     #[test]

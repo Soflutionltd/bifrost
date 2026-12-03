@@ -308,7 +308,10 @@ that explicit sparse projection.
     policy tests keep their transport builders in `replay.rs`; helpers used by
     one topic stay in that topic.
 - `filters.rs` - Stage 2 Inbox `messageRules` typed-rule
-  list/create/update/delete plus local validation.
+  list/create/update/delete plus local validation. Rule create, update and
+  validation accept native primary-mailbox folder IDs for `MoveTo`. They
+  reject public and shared folder namespaces locally so an Outlook user gets
+  a destination error before submitting a rule to the primary Inbox.
 - `blob.rs` - `open_blob` / `open_blob_range` over Graph
   attachments (`/messages/{id}/attachments/{aid}/$value`),
   including the reference-attachment short-circuit, plus
@@ -2397,9 +2400,11 @@ transcripts pin the request shape and the explicit key-required refusal only.
 
 The EWS flag and destroy verdict requires one response message for the
 submitted operation, a consistent class and response code, and a matching
-native id when the server returns one. A correlated `ErrorItemNotFound`
-skips the single source.
-An explicit refusal fails the item and leaves folder routing intact. Missing,
+native id when the server returns one. A correlated `ErrorItemNotFound` on
+an update or delete is an acknowledged failure with unknown cause. Exchange
+can return it for denied access as well as a missing item. Outlook users
+expect still-readable mail to stay visible when they cannot edit or delete
+it. An explicit refusal fails the item and leaves folder routing intact. Missing,
 contradictory or unreadable verdicts carry non-replayable `PartialResponse`
 evidence for target read-back. Missing source routing fails locally. In
 particular the synthetic, unsent message `NotFound` after discovery cannot
@@ -3400,9 +3405,10 @@ compare ASCII-case-insensitively while writes retain their display spelling.
 This matches shared `Flag` identity: an enterprise Outlook user expects
 equivalent flag spellings to edit the same state regardless of insertion order. Unmodeled tokens
 are Indeterminate, even beside modeled tokens. Completed flags observe as
-unflagged. Public EWS items can judge only seen: their observation carries
-the whole vocabulary (see "Public-folder hydration"), but no EWS flag writer
-exists yet to establish anything else.
+unflagged. The public EWS bulk writer and FlagsOnly observation share this
+projection for read, flagged and absolute category replacement. Public EWS
+incremental category operations are Indeterminate because the bulk writer
+does not perform category read-modify-write.
 
 ## Partial commitment of direct writes
 
