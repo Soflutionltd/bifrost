@@ -1286,19 +1286,51 @@ pub(crate) fn reschedule_send(
         let submission_id = crate::email_submission::EmailSubmissionId::new(native);
         let public_submission_id = submission_account.public_id(native);
 
-        // Fetch the existing submission to recover its emailId and
-        // envelope (the mailFrom we must restamp with the new hold).
-        let mut existing = submission_account
+        // Fetch the existing submission to recover what the replacement must
+        // repeat. The row is correlated to the requested id before anything is
+        // written: an unrelated row would otherwise have its Email scheduled in
+        // place of the user's, and a silent or contradictory answer proves
+        // nothing about the schedule being canceled.
+        let submission_response = submission_account
             .call(crate::email_submission::EmailSubmissionGet::new().ids([submission_id.clone()]))
             .await
             .map_err(to_acct_err(AccountOperation::RescheduleSend))?;
-        let existing = existing
-            .pop()
-            .ok_or_else(|| reschedule_not_found(&public_submission_id))?;
+        let existing = match submission_response.answer(&submission_id, |submission| {
+            submission.id() == Some(&submission_id)
+        }) {
+            crate::core::answer::IdAnswer::NotFound(_) => {
+                return Err(reschedule_not_found(&public_submission_id));
+            }
+            answer => answer
+                .into_result(native, submission_response.answer_context)
+                .map_err(answer_error(AccountOperation::RescheduleSend))?,
+        };
         let email_id = existing
             .email_id()
             .cloned()
             .ok_or_else(|| reschedule_missing_field("the scheduled submission has no emailId"))?;
+        // An Outlook user moving the send time expects the same sending
+        // identity and delivery options, so the replacement repeats the
+        // original's identity and envelope and changes only the hold. RFC 8621
+        // gives `identityId` no default on create, so a row without one cannot
+        // be replayed faithfully: refuse while the original is still queued.
+        let identity_id = existing
+            .identity_id()
+            .filter(|identity| !identity.as_str().is_empty())
+            .cloned()
+            .ok_or_else(|| {
+                reschedule_missing_field("the scheduled submission has no identityId")
+            })?;
+        let mail_from = existing
+            .mail_from()
+            .ok_or_else(|| reschedule_missing_field("the scheduled submission has no envelope"))?
+            .rescheduled_mail_from(hold_until);
+        let rcpt_to = existing.rcpt_to().unwrap_or(&[]).to_vec();
+        if rcpt_to.is_empty() {
+            return Err(reschedule_missing_field(
+                "the scheduled submission has no envelope recipients",
+            ));
+        }
 
         // A save_to_sent=false schedule may have destroyed its Email when
         // the submission was created. Confirm the source still exists before
@@ -1328,18 +1360,6 @@ pub(crate) fn reschedule_send(
                     ))?;
             }
         }
-
-        let mail_from_email = existing
-            .mail_from()
-            .ok_or_else(|| reschedule_missing_field("the scheduled submission has no envelope"))?
-            .email()
-            .to_string();
-        let rcpt_to: Vec<String> = existing
-            .rcpt_to()
-            .unwrap_or(&[])
-            .iter()
-            .map(|a| a.email().to_string())
-            .collect();
 
         // RFC 8620 processes creates before updates within one set call. Keep
         // the cancellation in its own call and verify it before creating the
@@ -1380,10 +1400,9 @@ pub(crate) fn reschedule_send(
         let mut set = EmailSubmissionSet::new();
         {
             let submit = set.create_with_id(SUBMISSION_CREATE_ID);
+            submit.identity_id(identity_id);
             submit.email_id(email_id);
-            let mail_from = SubmissionAddress::new(mail_from_email)
-                .with_parameter("holduntil", Some(hold_until));
-            submit.envelope(mail_from, rcpt_to.into_iter().map(SubmissionAddress::new));
+            submit.envelope(mail_from, rcpt_to);
         }
         // The replacement create's application follows `reschedule_leg_error`
         // alone (a `notCreated` refusal or a proven HTTP refusal such as a

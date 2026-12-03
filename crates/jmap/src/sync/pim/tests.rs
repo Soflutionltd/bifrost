@@ -2487,6 +2487,8 @@ struct SendTransport {
     /// Answer a submission create with this HTTP status for the whole
     /// request.
     create_http_status: Option<u16>,
+    /// Replace the `EmailSubmission/get` answer's `list` and `notFound`.
+    submission_get: Option<(serde_json::Value, serde_json::Value)>,
 }
 
 impl SendTransport {
@@ -2510,6 +2512,7 @@ impl SendTransport {
             implicit_email_state: None,
             implicit_answer: "applied",
             create_http_status: None,
+            submission_get: None,
         }
     }
 
@@ -2604,19 +2607,29 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     "position": 0,
                     "ids": []
                 }),
-                "EmailSubmission/get" => serde_json::json!({
-                    "accountId": account_id,
-                    "state": "submission-state",
-                    "list": [{
-                        "id": "old-submission",
-                        "emailId": "email-old",
-                        "envelope": {
-                            "mailFrom": {"email": "from@example.test", "parameters": null},
-                            "rcptTo": [{"email": "to@example.test", "parameters": null}]
-                        }
-                    }],
-                    "notFound": []
-                }),
+                "EmailSubmission/get" => {
+                    let (list, not_found) = self.submission_get.clone().unwrap_or_else(|| {
+                        (
+                            serde_json::json!([{
+                                "id": "old-submission",
+                                "identityId": "identity-old",
+                                "emailId": "email-old",
+                                "undoStatus": "pending",
+                                "envelope": {
+                                    "mailFrom": {"email": "from@example.test", "parameters": null},
+                                    "rcptTo": [{"email": "to@example.test", "parameters": null}]
+                                }
+                            }]),
+                            serde_json::json!([]),
+                        )
+                    });
+                    serde_json::json!({
+                        "accountId": account_id,
+                        "state": "submission-state",
+                        "list": list,
+                        "notFound": not_found
+                    })
+                }
                 "Email/get" => {
                     let ids = args["ids"].as_array().expect("get ids");
                     if ids.is_empty() {
@@ -4294,6 +4307,161 @@ async fn reschedule_cancels_before_creating_and_preserves_the_email() {
             .is_none()
     );
     assert!(sets[1].get("update").is_none());
+}
+
+async fn reschedule_against(
+    transport: &SendTransport,
+) -> Result<bifrost_types::ScheduledSendHandle, AccountError> {
+    reschedule_send(
+        (send_account(transport.clone()))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        usize::MAX,
+        bifrost_types::ScheduledSendHandle("old-submission".to_string()),
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800),
+    )
+    .await
+}
+
+fn unrelated_submission_row() -> serde_json::Value {
+    serde_json::json!({
+        "id": "other-submission",
+        "identityId": "identity-other",
+        "emailId": "email-other",
+        "envelope": {
+            "mailFrom": {"email": "other@example.test", "parameters": null},
+            "rcptTo": [{"email": "stranger@example.test", "parameters": null}]
+        }
+    })
+}
+
+#[tokio::test]
+async fn reschedule_replays_the_requested_rows_identity_and_envelope() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.submission_get = Some((
+        serde_json::json!([
+            {
+                "id": "old-submission",
+                "identityId": "identity-old",
+                "emailId": "email-old",
+                "envelope": {
+                    "mailFrom": {"email": "from@example.test", "parameters": {
+                        "HOLDUNTIL": "2099-01-01T00:00:00Z",
+                        "ENVID": "old-submission",
+                        "RET": "HDRS"
+                    }},
+                    "rcptTo": [
+                        {"email": "to@example.test", "parameters": {"NOTIFY": "FAILURE,DELAY"}},
+                        {"email": "cc@example.test", "parameters": null}
+                    ]
+                }
+            },
+            unrelated_submission_row()
+        ]),
+        serde_json::json!([]),
+    ));
+    reschedule_against(&transport)
+        .await
+        .expect("replacement submission was committed");
+
+    let email_gets = transport.calls("Email/get");
+    assert_eq!(email_gets[0]["ids"], serde_json::json!(["email-old"]));
+    let sets = transport.calls("EmailSubmission/set");
+    assert_eq!(sets.len(), 2);
+    assert_eq!(
+        sets[1]["create"][SUBMISSION_CREATE_ID],
+        serde_json::json!({
+            "identityId": "identity-old",
+            "emailId": "email-old",
+            "envelope": {
+                "mailFrom": {"email": "from@example.test", "parameters": {
+                    "RET": "HDRS",
+                    "holduntil": "2100-01-01T00:00:00Z"
+                }},
+                "rcptTo": [
+                    {"email": "to@example.test", "parameters": {"NOTIFY": "FAILURE,DELAY"}},
+                    {"email": "cc@example.test", "parameters": null}
+                ]
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn reschedule_writes_nothing_unless_the_read_answers_the_requested_submission() {
+    let requested = serde_json::json!({
+        "id": "old-submission",
+        "identityId": "identity-old",
+        "emailId": "email-old",
+        "envelope": {
+            "mailFrom": {"email": "from@example.test", "parameters": null},
+            "rcptTo": [{"email": "to@example.test", "parameters": null}]
+        }
+    });
+    let mut without_identity = requested.clone();
+    without_identity
+        .as_object_mut()
+        .unwrap()
+        .remove("identityId");
+    let mut empty_identity = requested.clone();
+    empty_identity["identityId"] = serde_json::json!("");
+    let mut without_recipients = requested.clone();
+    without_recipients["envelope"]["rcptTo"] = serde_json::json!([]);
+    let cases = [
+        (
+            "unrelated only",
+            serde_json::json!([unrelated_submission_row()]),
+            serde_json::json!([]),
+            false,
+        ),
+        (
+            "declared missing",
+            serde_json::json!([unrelated_submission_row()]),
+            serde_json::json!(["old-submission"]),
+            true,
+        ),
+        (
+            "found and notFound",
+            serde_json::json!([requested.clone()]),
+            serde_json::json!(["old-submission"]),
+            false,
+        ),
+        (
+            "no identityId",
+            serde_json::json!([without_identity]),
+            serde_json::json!([]),
+            false,
+        ),
+        (
+            "empty identityId",
+            serde_json::json!([empty_identity]),
+            serde_json::json!([]),
+            false,
+        ),
+        (
+            "no recipients",
+            serde_json::json!([without_recipients]),
+            serde_json::json!([]),
+            false,
+        ),
+    ];
+    for (name, list, not_found, declared_missing) in cases {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.submission_get = Some((list, not_found));
+        let error = reschedule_against(&transport).await.expect_err(name);
+        assert_eq!(
+            matches!(
+                error.kind(),
+                bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Message)
+            ),
+            declared_missing,
+            "{name}: {error:?}"
+        );
+        assert!(
+            transport.calls("EmailSubmission/set").is_empty(),
+            "{name}: nothing is canceled"
+        );
+    }
 }
 
 #[tokio::test]

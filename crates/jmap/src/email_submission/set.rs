@@ -88,6 +88,27 @@ impl Address {
             .insert(parameter.into(), value.map(std::convert::Into::into));
         self
     }
+
+    /// The `mailFrom` of a replacement submission that moves an existing
+    /// scheduled send to `hold_until`. Every parameter the server reported is
+    /// kept as returned (NOTIFY, RET, SMTPUTF8 and kin are the user's delivery
+    /// options), except the ones that belong to the old transaction: any
+    /// HOLDFOR or HOLDUNTIL (RFC 4865 makes them mutually exclusive, so the old
+    /// hold must go before the new one is set) and ENVID, which RFC 8621
+    /// section 7 lets the server replace with the old submission's id, so
+    /// echoing it would tie the new transaction's DSNs to the canceled one.
+    /// SMTP parameter names are case-insensitive, so the match is too.
+    pub(crate) fn rescheduled_mail_from(&self, hold_until: String) -> Self {
+        let mut address = self.clone();
+        if let Some(parameters) = address.parameters.as_mut() {
+            parameters.retain(|name, _| {
+                !["holdfor", "holduntil", "envid"]
+                    .iter()
+                    .any(|dropped| name.eq_ignore_ascii_case(dropped))
+            });
+        }
+        address.with_parameter("holduntil", Some(hold_until))
+    }
 }
 
 impl From<String> for Address {

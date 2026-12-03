@@ -36,6 +36,37 @@ mod email_submission_wire {
     }
 
     #[test]
+    fn a_rescheduled_mail_from_replaces_only_the_old_transaction_parameters() {
+        let original: Address = serde_json::from_value(json!({
+            "email": "me@example.com",
+            "parameters": {
+                "HOLDFOR": "600", "HoldUntil": "2026-01-01T00:00:00Z",
+                "Envid": "old-submission", "RET": "HDRS", "SMTPUTF8": null
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(original.rescheduled_mail_from("2026-02-02T00:00:00Z".into()))
+                .unwrap(),
+            json!({
+                "email": "me@example.com",
+                "parameters": {
+                    "RET": "HDRS", "SMTPUTF8": null,
+                    "holduntil": "2026-02-02T00:00:00Z"
+                }
+            })
+        );
+        // No parameters at all still gains the hold.
+        assert_eq!(
+            serde_json::to_value(
+                Address::new("me@example.com").rescheduled_mail_from("2026-02-02T00:00:00Z".into())
+            )
+            .unwrap(),
+            json!({"email": "me@example.com", "parameters": {"holduntil": "2026-02-02T00:00:00Z"}})
+        );
+    }
+
+    #[test]
     fn create_and_on_success_arguments() {
         let mut set = EmailSubmissionSet::new();
         {
