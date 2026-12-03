@@ -422,12 +422,49 @@ impl HeaderValue {
     }
 
     /// Encode through the shared writer: the complete field, without CRLF.
+    ///
+    /// An address field (`ADDRESS_FIELDS`) must reach recipients as the same
+    /// address list its `raw_value` reads as, whatever grammar built it: typed
+    /// getters, the originator rule and the edit freeze read `raw_value`,
+    /// while the header-derived envelope and every recipient read the emitted
+    /// field. A sender expects the message to go exactly where the app says
+    /// it goes, so a value whose encoding would change that list is refused
+    /// rather than sent. A raw value that needs encoding and parses as a
+    /// mailbox list is written by the address writer, because word-wise
+    /// RFC 2047 can swallow a comma or angle bracket into an encoded word.
     fn encode(&self) -> Result<String, crate::error::Error> {
+        let field = self.encode_as(&self.grammar)?;
+        if !is_address_field(&self.name) {
+            return Ok(field);
+        }
+        let field = match &self.grammar {
+            Grammar::Raw if !same_addresses(&self.name, &self.raw_value, &field) => {
+                match self.raw_value.parse::<Mailboxes>() {
+                    Ok(mailboxes) => {
+                        let routed = Self::mailboxes(self.name.clone(), &mailboxes);
+                        self.encode_as(&routed.grammar)?
+                    }
+                    Err(_) => field,
+                }
+            }
+            _ => field,
+        };
+        if same_addresses(&self.name, &self.raw_value, &field) {
+            Ok(field)
+        } else {
+            Err(crate::error::Error::InvalidInput(format!(
+                "{} header would reach recipients as a different address list than it reads as",
+                &*self.name
+            )))
+        }
+    }
+
+    fn encode_as(&self, grammar: &Grammar) -> Result<String, crate::error::Error> {
         use bifrost_mime::HeaderValue as Wire;
         let raw = self.raw_value.as_str();
         let parameters: Vec<(&str, &str)>;
         let addresses: Vec<ComposeAddress>;
-        let value = match &self.grammar {
+        let value = match grammar {
             Grammar::Unstructured => Wire::Unstructured(raw),
             Grammar::MessageIds => Wire::MessageIds(raw),
             Grammar::PhraseList => Wire::PhraseList(raw),
@@ -466,6 +503,39 @@ impl HeaderValue {
             ))
         })
     }
+}
+
+/// Fields whose value is an address list read by recipients and by the
+/// header-derived submission envelope.
+const ADDRESS_FIELDS: [&str; 6] = ["From", "Sender", "Reply-To", "To", "Cc", "Bcc"];
+
+fn is_address_field(name: &str) -> bool {
+    ADDRESS_FIELDS
+        .iter()
+        .any(|field| field.eq_ignore_ascii_case(name))
+}
+
+/// Whether the caller's spelling and the emitted field read as the same
+/// address list. Both go through the same field-value extraction (RFC 5322
+/// unfolding included) and the same checked grammar the envelope uses; byte
+/// identical values need no parse, so a wire-legal raw group stays legal.
+fn same_addresses(name: &str, raw_value: &str, field: &str) -> bool {
+    let read = |field: &str| {
+        bifrost_mime::HeaderMap::parse(field.as_bytes())
+            .get(name)
+            .map(str::to_owned)
+    };
+    let (Some(caller), Some(wire)) = (read(&format!("{name}: {raw_value}")), read(field)) else {
+        return false;
+    };
+    if caller == wire {
+        return true;
+    }
+    let specs = |value: &str| {
+        bifrost_mime::parse_address_list_checked(value)
+            .map(|list| list.into_iter().map(|a| a.address).collect::<Vec<_>>())
+    };
+    matches!((specs(&caller), specs(&wire)), (Ok(a), Ok(b)) if a == b)
 }
 
 #[cfg(test)]
@@ -734,9 +804,13 @@ mod tests {
         assert!(longest_line(&raw) <= 78, "raw To path did not fold");
 
         // The unfoldable case: a giant all-ASCII token beside an encoded word.
+        // On an address field this value is refused outright (its first item
+        // is no address, so the encoded spelling cannot be proven to carry
+        // the same recipients); the raw word encoder is exercised on a field
+        // with no address grammar.
         let mut giant_token = Headers::new();
         giant_token.insert_known(HeaderValue::new(
-            HeaderName::new_from_ascii_str("To"),
+            HeaderName::new_from_ascii_str("X-Contact"),
             format!("{}, Ltd \u{e9} <long@example.com>", "Ivanov".repeat(100)),
         ));
         let longest = longest_line(&giant_token);
@@ -819,6 +893,80 @@ mod tests {
                 " <janis@example.com>, =?UTF-8?B?U2XDoW4gw5MgUnVkYcOt?= <sean@example.com>\r\n",
             )
         );
+    }
+
+    fn wire_recipients(headers: &Headers, name: &str) -> Vec<String> {
+        bifrost_mime::HeaderMap::parse(headers.to_string().as_bytes())
+            .addresses_checked(name)
+            .expect("emitted field parses")
+            .into_iter()
+            .map(|address| address.address)
+            .collect()
+    }
+
+    #[test]
+    fn raw_address_word_touching_structure_keeps_every_recipient() {
+        // Word-wise RFC 2047 would encode `Jäne<alice@example.com>,` whole
+        // and leave only Bob on the wire.
+        let mut headers = Headers::new();
+        headers
+            .insert_raw(HeaderValue::new(
+                HeaderName::new_from_ascii_str("To"),
+                "Jäne<alice@example.com>, <bob@example.com>".to_owned(),
+            ))
+            .expect("a mailbox list is routed through the address writer");
+        assert_eq!(
+            wire_recipients(&headers, "To"),
+            ["alice@example.com", "bob@example.com"]
+        );
+        let to: To = headers.get().expect("typed getter reads the raw value");
+        assert_eq!(to.0.iter().count(), 2);
+    }
+
+    #[test]
+    fn raw_address_group_is_kept_when_encoding_preserves_it_and_refused_otherwise() {
+        let mut headers = Headers::new();
+        headers
+            .insert_raw(HeaderValue::new(
+                HeaderName::new_from_ascii_str("To"),
+                "Équipe : alice@example.com;".to_owned(),
+            ))
+            .expect("a spaced group label encodes without touching structure");
+        assert_eq!(wire_recipients(&headers, "To"), ["alice@example.com"]);
+
+        let swallowed = headers.insert_raw(HeaderValue::new(
+            HeaderName::new_from_ascii_str("To"),
+            "Équipe:alice@example.com;".to_owned(),
+        ));
+        assert!(swallowed.is_err(), "{swallowed:?}");
+        assert_eq!(wire_recipients(&headers, "To"), ["alice@example.com"]);
+    }
+
+    #[test]
+    fn address_field_with_two_spellings_is_refused_whatever_the_grammar() {
+        let mut headers = Headers::new();
+        for value in [
+            HeaderValue::dangerous_new_pre_encoded(
+                HeaderName::new_from_ascii_str("To"),
+                "alice@example.com".to_owned(),
+                "bob@example.com".to_owned(),
+            ),
+            HeaderValue::parameterized(
+                HeaderName::new_from_ascii_str("Cc"),
+                "alice@example.com".to_owned(),
+                "bob@example.com".to_owned(),
+                Vec::new(),
+            ),
+        ] {
+            assert!(headers.insert_raw(value).is_err());
+        }
+        headers
+            .insert_raw(HeaderValue::dangerous_new_pre_encoded(
+                HeaderName::new_from_ascii_str("To"),
+                "Jäne <alice@example.com>".to_owned(),
+                "=?UTF-8?B?SsOkbmU=?= <alice@example.com>".to_owned(),
+            ))
+            .expect("an honest pre-encoded pair is kept");
     }
 
     #[test]

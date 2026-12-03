@@ -414,11 +414,23 @@ impl MessageBuilder {
     }
 
     /// Add mailbox to header
+    ///
+    /// A field already present that the mailbox grammar cannot read (a raw
+    /// group, a comment) is reported by the build step instead of being
+    /// replaced: replacing it would silently drop its recipients, and a
+    /// sender adding one address expects the others to stay addressed.
     pub fn mailbox<H: Header + MailboxesHeader>(self, header: H) -> Self {
         match self.headers.get::<H>() {
             Some(mut header_) => {
                 header_.join_mailboxes(header);
                 self.header(header_)
+            }
+            None if self.headers.get_raw(&H::name()).is_some() => {
+                let error = EmailError::InvalidInput(format!(
+                    "the {} header cannot take another address: its value does not parse as a mailbox list",
+                    &*H::name()
+                ));
+                self.latch(Err(error))
             }
             None => self.header(header),
         }
@@ -867,6 +879,19 @@ mod test {
     /// A derived envelope freezes address identities per header after
     /// build; presentation edits pass, originator rules still hold, and an
     /// explicit envelope allows readdressing.
+    #[test]
+    fn adding_a_mailbox_to_an_unreadable_field_fails_instead_of_dropping_it() {
+        let result = Message::builder()
+            .from("Me <me@example.org>".parse().unwrap())
+            .raw_header(header::HeaderValue::new(
+                header::HeaderName::new_from_ascii_str("To"),
+                String::from("Team: alice@example.org;"),
+            ))
+            .to("bob@example.org".parse().unwrap())
+            .body(String::from("hi"));
+        assert!(result.is_err());
+    }
+
     #[test]
     fn post_build_edits_keep_addresses_and_originators_consistent() {
         let built = || {

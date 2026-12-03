@@ -67,6 +67,10 @@ mailboxes. IMAP submission uses the checked forms through
 `submission_envelope`; Google draft hydration also propagates rejected
 addresses before rewriting. `HeaderMap::parse` accepts a standalone header
 block, unfolding continuations and preserving repeated fields in wire order.
+Unfolding follows RFC 5322 section 2.2.3: only the CRLF is removed, and the
+continuation line's whitespace stays in the value, so a quoted local part or
+a quoted MIME boundary folded before a run of spaces reads back with every
+space. Only the first line's leading whitespace is trimmed.
 Its caller bounds the input; unlike full MIME parsing, it applies no
 header-size limit itself.
 
@@ -135,8 +139,9 @@ stamp their protocol when propagating renderer failures.
 `write_header` and `HeaderValue` own structured outbound header encoding.
 The renderer uses address lists, message-id lists, unstructured text and
 parameterized MIME values. Folding prefers 78 octets (76 for encoded words)
-and occurs only at structural whitespace, never inside a quoted string or
-angle address. Caller CR/LF is sanitized before writer-owned folds are added.
+and, for every grammar except `Unstructured` and `Raw`, occurs only at
+structural whitespace, never inside a quoted string or angle address. Those two
+declare no structure, so they fold at any ASCII whitespace. Caller CR/LF is sanitized before writer-owned folds are added.
 Long or non-ASCII phrases and long indivisible ASCII unstructured words use
 RFC 2047; attachment parameters use UTF-8 RFC 2231 continuations when non-ASCII
 or too long for a short quoted value. Small ASCII parameters remain escaped

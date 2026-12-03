@@ -303,11 +303,12 @@ fn parse_header_block(raw: &[u8]) -> HeaderMap {
             .first()
             .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
         {
+            // RFC 5322 section 2.2.3: unfolding removes the CRLF only. The
+            // continuation whitespace is part of the value, so a quoted local
+            // part folded before a run of spaces keeps every one of them and
+            // the envelope reads the same addr-spec the wire carries.
             if let Some(previous) = map.entries.last_mut() {
-                previous.value.push(' ');
-                previous
-                    .value
-                    .push_str(String::from_utf8_lossy(line).trim());
+                previous.value.push_str(&String::from_utf8_lossy(line));
             }
             continue;
         }

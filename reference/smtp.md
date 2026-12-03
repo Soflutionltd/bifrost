@@ -964,7 +964,30 @@ insertion. Typed getters retain the original input. Long phrase words encode,
 while an overlong identifier fails instead of being encoded as display text.
 
 `dangerous_new_pre_encoded` validates framing only; that its raw and encoded
-values mean the same thing stays the caller's responsibility.
+values mean the same thing stays the caller's responsibility, except on an
+address field.
+
+Address fields (From, Sender, Reply-To, To, Cc and Bcc) carry one more
+insertion rule, whatever constructor built the value: the emitted field must
+read as the same address list as `raw_value`. Typed getters, the originator
+rule and the edit freeze read `raw_value`; recipients and the header-derived
+envelope read the emitted field. A sender expects the message to go exactly
+where the app says it goes, so a value whose encoding would change the list
+is refused at insertion instead of sent. Byte-identical values (wire-legal raw
+text, a group included) pass as written. Otherwise both spellings are unfolded
+and parsed with `bifrost-mime`'s checked grammar and their addr-spec lists
+must match; a pair that does not parse on both sides is refused. A raw value
+that needs encoding and parses as a strict mailbox list is written by the
+address writer rather than word by word, since a word-wise encoded word can
+swallow a comma or angle bracket (`Jäne<alice@example.com>, <bob@example.com>`
+would otherwise reach only Bob). A raw group whose label encodes without
+touching its punctuation (`Équipe : alice@example.com;`) keeps the word
+encoder; one that cannot (`Équipe:alice@example.com;`) is refused.
+
+`MessageBuilder::to`, `cc` and their siblings append to an existing field.
+When the field holds a value the mailbox grammar cannot read (a raw group or
+comment), the build fails instead of the field being replaced, which would
+silently drop its recipients.
 
 Display-name encoding emits RFC 5322 phrase text when the name is atom-shaped, quotes and escapes ASCII names that need it, and uses RFC 2047 encoded words for long or non-ASCII names or names holding control octets.
 

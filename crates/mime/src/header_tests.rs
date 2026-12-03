@@ -13,6 +13,27 @@ fn header_unfolds_continuation_lines() {
 }
 
 #[test]
+fn unfolding_removes_only_the_crlf() {
+    let map = HeaderMap::parse(b"To: \"a\r\n  b\"@example.com\r\nSubject: one\r\n\t two\r\n");
+    assert_eq!(map.get("subject"), Some("one\t two"));
+    let to = map
+        .addresses_checked("to")
+        .expect("quoted local part parses");
+    assert_eq!(to[0].address, "\"a  b\"@example.com");
+}
+
+#[test]
+fn folded_quoted_boundary_keeps_its_spaces() {
+    let raw = b"Content-Type: multipart/mixed; boundary=\"a\r\n  b\"\r\n\r\n--a  b\r\nContent-Type: text/plain\r\n\r\nchild\r\n--a  b--\r\n";
+    let message = crate::parse_message(raw);
+    let crate::PartBody::Multipart(children) = &message.root.body else {
+        panic!("not multipart: {message:?}");
+    };
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].text().as_deref(), Some("child"));
+}
+
+#[test]
 fn header_lookup_is_case_insensitive() {
     assert_eq!(headers(b"X-Test: one\r\n\r\n").get("X-TEST"), Some("one"));
 }
