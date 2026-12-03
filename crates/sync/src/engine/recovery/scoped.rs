@@ -303,9 +303,15 @@ pub(super) async fn defer_scope_establishment(
 /// The record is kept even when a walk installed first: it is inert while the
 /// scope is registered and costs at most one spare reset if the scope becomes
 /// cursorless again at this epoch, never a resume of a condemned row. A
-/// restart whose scope was installed before this decision is not parked; the
-/// install winning before the condemnation is a separate, wider window that
-/// also covers the registered-scope checks at dispatch.
+/// restart whose scope was installed before this decision is not parked, and
+/// that install may descend from the condemned row. The purge record cannot
+/// serve as the restart intent that would catch it: a moved-fence `Restart`
+/// and a `ScopeCreated` reach the same skip with no authority to reset a
+/// registered cursor, and a capacity park bound to its generation dies at a
+/// reattach that carries the registered cursor without consulting the record.
+/// Closing it needs restart intent carried from the producer through parking,
+/// plus a reattach that keeps a carried, condemned cursor's obligation
+/// actionable.
 ///
 /// The owner is taken without admission and without waiting for `Run`, so a
 /// pause cannot hold it, and `scope_owner` gives up on shutdown.

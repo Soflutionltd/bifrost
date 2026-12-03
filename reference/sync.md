@@ -673,10 +673,13 @@ state; there are no independently writable flags. A failed teardown notification
 cannot resurrect a handle already known torn down. The predicates answer
 different questions. `teardown_unconfirmed` says a server-side teardown
 of the handle was attempted and failed, so it may still be live and its
-teardown is retried. `desired` says the consumer still wants the
-coverage, so a reopen recreates it on the replacement. A record is always
-`desired`, `teardown_unconfirmed`, or both, and reopen recreation is
-driven by `desired` alone. The two were once one flag, and a reopen
+teardown is retried. `desired` says the row's accepted coverage is still
+the consumer's, so a reopen recreates it on the replacement first. A record
+is always `desired`, `teardown_unconfirmed`, or both, and which scopes reopen
+recreates first is driven by `desired` alone. What the consumer asked for
+lives beside the rows, as the registry's push INTENT (see `subscribe_push`
+below); a row is only what a provider accepted under one handle. The two were
+once one flag, and a reopen
 aborted by a failed old-side teardown then marked the consumer's live
 subscription as an orphan: the retry carried the old handle but never
 recreated it, and the subscription silently vanished. Such an aborted
@@ -3106,13 +3109,37 @@ provider delete holds off a reattach, a subscribe or a detach waiting on the
 lock. Pinned by `a_dropped_unsubscribe_still_deletes_every_taken_subscription`.
 `SyncEngine::subscribe_push` is the engine-side entry that returns the
 per-scope result and records its handle only when at least one scope succeeded.
+Every scope an `Ok` request named joins the slot's push intent (ordered by
+first request, held in the registry under the same lock as the rows), accepted
+or not, even when nothing was accepted and no handle exists; an `Err` records
+nothing. Only the registry's `take` clears intent: `unsubscribe_push`, detach
+and removal. An enterprise user who asked for push on a folder expects it back
+after a reconnect that briefly lost the folder or once the provider stops
+refusing it, and gone only when they unsubscribe.
 Before calling the provider, it refuses an account with no effective push lanes
 as `Unsupported(PushSubscribe)`, stamped with the account's protocol. Effective
 lanes are empty when `PushCapability::None` disables push or `push_lanes()`
 declares no lanes. Polling remains active: a user must not receive a live
 subscription handle that replacement would silently discard for lack of push
 coverage.
-Reopen likewise recreates and records only accepted scopes. Both entries
+Reopen reads intent and never writes it; both its asks name only intent scopes
+the replacement discovered, so nothing is widened. It first asks for the scopes
+`desired` rows hold as accepted, in row order, so a bounded provider budget
+keeps admitting the coverage the user had; an `Err` there aborts and retries
+the reopen, including one attributed to a single scope, since attribution is
+neither an eligibility verdict nor a rollback guarantee. It then asks, best
+effort, for the rest of the intent: an `Err` there is recorded as throttle
+evidence and logged, never fails the reopen (Graph answers an all-refused ask
+with `Err`, and a scope that had no push must not cost the account its
+reopen), and the scopes stay polled and are asked again on the next reopen.
+That second ask is bounded by the close budget, so a provider that never
+answers it cannot hold the reopen lock; neither ask starts once detach has
+sealed the slot, and one in flight is left to answer so its handle can be
+deleted.
+Discovered scopes the reopen left cursorless are asked too: a quarantine is
+instance-local and discovery re-enables the scope. Intent follows the
+`CursorScope` value, so a reused folder name inherits it. Only accepted scopes
+are recorded in rows. Both entries
 serialize on the slot's reopen lock:
 reattach snapshots the registry, tears old handles down, and installs
 the replacement set wholesale, so a registration or teardown landing
@@ -3196,9 +3223,12 @@ Pinned by
 `a_schema_reset_whose_clear_keeps_failing_pauses_and_owes_its_scopes` and
 `a_parked_schema_reset_after_a_completed_one_only_establishes`.
 
-A `Created` lifecycle scope, or a deferred inventory scope, has no cursor, so a
-repair declined under a pause has nothing for the poll to re-raise the
-directive from. The dispatch returns it as a follow-up, and the reopen
+A `Created` lifecycle scope, a deferred inventory scope, or a scope a strategy
+downgrade's replacement left cursorless has no cursor, so a repair declined
+under a pause has nothing for the poll to re-raise the directive from. (The
+`DowngradeStrategy` tail runs the `RestartScope` repair exactly - capacity
+deferral, decline, park - and parks under the reopen lock it took itself.)
+The dispatch returns it as a follow-up, and the reopen
 listener (directly, or through `AccountSlot::recover`, which the
 deferred-inventory worker also dispatches through) parks it in the slot's `DeferredScopeRepairs` with
 the scope's lifecycle epoch. Each parked scope is a small task that waits for
@@ -3225,6 +3255,7 @@ Pinned by `a_created_scope_declined_under_a_pause_is_established_after_resume`,
 `a_scope_created_request_leaves_a_registered_cursor_alone`,
 `a_parked_scope_is_dropped_by_detach`,
 `establish_if_absent_skips_a_registered_or_deleted_scope`,
+`a_downgrade_tail_declined_under_a_pause_parks_a_cursorless_scope`,
 `a_park_claim_under_a_replaced_revision_takes_nothing` and
 `a_quarantine_revokes_a_reader_wait_and_its_queued_wake`.
 
@@ -3679,9 +3710,20 @@ Outlook user expects the operation to finish and name what it could not
 confirm. A read-back already admitted completes, since the pause waits for its
 activity. Pinned by
 `tests/readback_guard.rs::a_campaign_paused_by_its_own_directive_returns_without_a_resume`.
-The directive handoff itself can still wait on a saturated reopen channel
-behind a parked supervisor dispatch; that is the shared channel's property,
-not the campaign's.
+The directive hand-off never waits on the reopen channel either
+(`DirectiveForwarder` in `engine/bulk.rs`): a directive is enqueued with
+`try_send` while the channel has room, keeping the acceptance point a direct
+send had, and from the first `Full` on, that directive and every later one of
+the campaign go in order to one spawned forwarder that waits on the channel in
+the campaign's place, so a listener parked under a pause with a saturated
+channel cannot keep the partial report from returning. A cancelled send would
+have silently lost the directive. The spill is bounded by the directives the
+campaign computed, gives up at shutdown, and does not hold the directives'
+order against other producers, which a blocked send did not hold either.
+Pinned by `a_paused_saturated_listener_does_not_hold_a_campaign_hand_off`.
+Other producers (the deferred-attach worker's `EstablishIfAbsent`, the
+lifecycle reader) are worker tasks with no caller waiting on them, and still
+wait on the channel as before.
 Detach cancellation interrupts admission, readiness waits, mutation
 streams, and read-back and records `Error::ShuttingDown` in
 `MutationReport::error` unless an earlier error is already being preserved.
@@ -5381,12 +5423,12 @@ self-drains on the next iteration and siblings keep syncing without an
 account pause or an auth-lost state. Push
 withdrawal is the enterprise expectation that a revoked folder stops being
 watched and resumes when access returns: the subscription registry row is
-left alone (it records consumer desire, which reattach recreation reads), and
-a scope re-establishment that commits a live cursor calls
+left alone, and so is the consumer's push intent that reattach recreation
+reads, and a scope re-establishment that commits a live cursor calls
 `Account::push_restore_scope`. Withdrawal is instance-local and unpersisted;
 a reopened account starts with nothing withdrawn. Providers may keep
-coverage at the granularity they support - IMAP implements it, the others
-take the no-op default. `Terminal(Fatal)` is the type-system collapse point
+coverage at the granularity they support; those that take the no-op default
+keep watching the scope. `Terminal(Fatal)` is the type-system collapse point
 that enforces "the engine has nothing left to try"; both the terminal arms
 (multiplexer and engine) emit a structured `TelemetryView` `warn!` rather
 than writing to any built-in queue or dashboard. Any operator-notification

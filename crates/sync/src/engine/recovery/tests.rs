@@ -400,6 +400,92 @@ async fn a_declined_restart_condemns_only_under_the_establishment_owner() {
     harness.engine.detach(&harness.id).await.expect("detach");
 }
 
+/// Serves its accounts in order and requests an engine pause while opening the
+/// last one, so the pause lands while a restart holds its activity: the swap
+/// completes, and the pause takes effect before anything after it.
+struct PausingOnLastOpen {
+    accounts: std::sync::Mutex<std::collections::VecDeque<Arc<common::StubAccount>>>,
+    control: Arc<std::sync::OnceLock<SyncControl>>,
+}
+
+impl bifrost_types::AccountFactory for PausingOnLastOpen {
+    fn open(
+        &self,
+        _account_id: AccountId,
+    ) -> bifrost_types::AccountFuture<Result<bifrost_types::OpenedAccount, AccountError>> {
+        let mut accounts = self.accounts.lock().expect("accounts");
+        let account = accounts.pop_front().expect("an account to open");
+        if accounts.is_empty()
+            && let Some(control) = self.control.get()
+        {
+            control.engine_pause(PauseReason::OperatorOverrideRequired);
+        }
+        Box::pin(async move {
+            let account: Arc<dyn Account> = account;
+            Ok(bifrost_types::OpenedAccount::complete(account))
+        })
+    }
+}
+
+/// A strategy downgrade whose account restart leaves its scope cursorless,
+/// with a pause landing before the trailing scope restart, parks that restart
+/// as a `RestartScope` declined on a cursorless scope does: there is no
+/// failing cursor to re-raise it. After resume the scope is established.
+#[tokio::test(start_paused = true)]
+async fn a_downgrade_tail_declined_under_a_pause_parks_a_cursorless_scope() {
+    let scope = folder("downgraded");
+    let next = Arc::new(inventory_account(vec![]));
+    let control = Arc::new(std::sync::OnceLock::new());
+    let engine = SyncEngine::builder().build().expect("engine");
+    let id = AccountId("downgrade-tail".into());
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(PausingOnLastOpen {
+                accounts: std::sync::Mutex::new(
+                    [Arc::new(inventory_account(vec![])), Arc::clone(&next)].into(),
+                ),
+                control: Arc::clone(&control),
+            }),
+        )
+        .await
+        .expect("attach");
+    let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+    control.set(slot.control.clone()).expect("set once");
+    let _consumer = engine.account_changes_stream(&id).expect("subscribe");
+    let epoch = slot.cursors.lifecycle_epoch(&scope);
+    let error = bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
+        bifrost_types::StateCause::StrategyFailure {
+            downgrade: bifrost_types::StrategyDowngrade::CondstoreToBasic,
+        },
+    ))
+    .operation(bifrost_types::AccountOperation::SyncChanges)
+    .scope(ErrorScope::Cursor(scope.clone()))
+    .try_build()
+    .expect("valid downgrade");
+    {
+        let writer = slot.writer();
+        let ctx = slot.recovery(&writer);
+        let followup = handle_account_error(&ctx, None, error).await;
+        assert!(matches!(followup, RecoveryFollowUp::None));
+        assert!(slot.cursors.snapshot(&scope).is_none());
+        assert_eq!(
+            ctx.deferred_repairs.parked_repair(&scope),
+            Some(ScopeRepair::Restart),
+            "the declined tail parks the cursorless scope's restart"
+        );
+        assert!(ctx.deferred_repairs.owes_purge(&scope, epoch));
+    }
+    assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 0);
+    engine.resume_account(&id).expect("resume");
+    for _ in 0..4 {
+        step(30).await;
+    }
+    assert!(slot.cursors.snapshot(&scope).is_some());
+    assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 1);
+    engine.detach(&id).await.expect("detach");
+}
+
 /// A replacement whose walk of a discovered scope reaches no reader commits
 /// instead of failing the reattach (and spending the account restart budget);
 /// the scope fills in once a reader subscribes.
