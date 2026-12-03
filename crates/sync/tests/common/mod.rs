@@ -322,6 +322,7 @@ pub struct ChangesLane {
 #[derive(Default)]
 pub struct LifecycleLane {
     pub scope_lifecycle_stream: Option<ScopeLifecycleStreamHook>,
+    pub scope_wakes: Option<tokio::sync::broadcast::Sender<CursorScope>>,
     pub close: Option<CloseHook>,
 }
 
@@ -873,6 +874,19 @@ impl Account for StubAccount {
             return stalled(items, gate, probe.as_ref());
         }
         Box::pin(stream::iter(items))
+    }
+
+    fn scope_wakes(&self) -> Option<AccountStream<CursorScope>> {
+        let receiver = self.lanes.lifecycle.scope_wakes.as_ref()?.subscribe();
+        Some(Box::pin(stream::unfold(receiver, |mut receiver| async {
+            loop {
+                match receiver.recv().await {
+                    Ok(scope) => return Some((scope, receiver)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        })))
     }
 
     fn scope_lifecycle_stream(&self) -> AccountStream<ScopeLifecycleEvent> {

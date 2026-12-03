@@ -34,6 +34,7 @@ fn registry_replacement_and_scope_restart_retire_poll_ownership() {
                 generation: ScopeTokenGeneration::mint(),
                 token: token.clone(),
                 drive_generation: Some(cursors.drive_generation(&scope)),
+                wake: mpsc::channel(1).0,
             },
         );
         retire_stale_scope_token(&tokens, &cursors, &scope);
@@ -255,6 +256,7 @@ async fn terminal_drive_outcome_parks_the_scope_instead_of_retiring_it() {
         Arc::new(crate::throttle::ThrottleBucket::default()),
         scheduler,
         scope.clone(),
+        mpsc::channel(1).1,
     )
     .await;
 
@@ -281,6 +283,7 @@ pub(super) fn track(tokens: &ScopeTokens, scope: &CursorScope) -> ScopeTokenGene
             generation,
             token: CancellationToken::new(),
             drive_generation: None,
+            wake: mpsc::channel(1).0,
         },
     );
     generation
@@ -407,6 +410,7 @@ fn cancelling_a_scope_token_also_retires_its_entry() {
             generation: ScopeTokenGeneration(7),
             token: token.clone(),
             drive_generation: None,
+            wake: mpsc::channel(1).0,
         },
     );
 
@@ -431,6 +435,7 @@ fn a_stale_retirement_leaves_the_current_entry_alone() {
             generation: ScopeTokenGeneration(9),
             token: CancellationToken::new(),
             drive_generation: None,
+            wake: mpsc::channel(1).0,
         },
     );
 

@@ -1489,6 +1489,16 @@ and the accompanying warning is what tells the consumer to reconcile.
   `restart_account`, wait through the shared `sleep_unless_shutdown` for the
   same reason. Pinned by `a_cancelled_scope_does_not_wait_out_its_retry_hint`
   and `a_recovery_backoff_is_cut_short_by_shutdown`.
+- **Provider scope wakes** from `Account::scope_wakes` can bring forward an
+  existing scope's ordinary poll. The multiplexer subscribes on attachment
+  and switches streams after account cutover. Each live poll task holds at
+  most one pending hint. Account generation, drive generation and lifecycle
+  epoch fence that hint through scheduler admission. A due poll covers any
+  hint already pending when it starts. A hint for a scope with no live poll
+  task can be dropped. The cadence still runs when hints are missed or the
+  stream ends. The early turn observes the same admission, pause, throttle
+  and recovery rules as a scheduled poll. Only the result of that turn can
+  trigger recovery.
 - **Scope lifecycle** events from `Account::scope_lifecycle_stream`.
   `Created` and `Renamed` consult the account's cursor model: the shapes
   (`Folder`, each `FolderType` object type, `Query`, wide) that discovery

@@ -1887,3 +1887,107 @@ async fn an_establishment_waits_for_the_scope_owner_before_it_reads_or_walks() {
     };
     assert!(matches!(request, WriterRequest::GetChangeCursor { .. }));
 }
+
+#[tokio::test(start_paused = true)]
+async fn scope_wakes_establish_before_poll_and_follow_account_cutover() {
+    use bifrost_types::{AccountErrorBuilder, AccountOperation, ErrorScope, StateCause, SyncEvent};
+    use std::sync::atomic::AtomicBool;
+
+    struct WaitingFolder {
+        account: Arc<common::StubAccount>,
+        hints: tokio::sync::broadcast::Sender<CursorScope>,
+        grant: Arc<AtomicBool>,
+        polls: Arc<AtomicUsize>,
+    }
+
+    fn waiting_folder(scope: &CursorScope) -> WaitingFolder {
+        let mut account = common::StubAccount::new(vec![scope.clone()]);
+        let (hints, _) = tokio::sync::broadcast::channel(4);
+        account.lanes.lifecycle.scope_wakes = Some(hints.clone());
+        account.establishment = |_| CursorEstablishment::EstablishViaInventory;
+        account.inventory_hook = Some(common::establishing_inventory());
+        let grant = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (available, count) = (Arc::clone(&grant), Arc::clone(&polls));
+        account.changes_hook = Some(Arc::new(move |cursor| {
+            count.fetch_add(1, Ordering::SeqCst);
+            if available.swap(false, Ordering::SeqCst) {
+                let scope = cursor.scope.clone();
+                let error =
+                    AccountErrorBuilder::new(PrimaryCause::State(StateCause::CursorInvalid {
+                        scope: scope.clone(),
+                    }))
+                    .operation(AccountOperation::SyncChanges)
+                    .scope(ErrorScope::Cursor(scope))
+                    .try_build()
+                    .expect("cursor-invalid error");
+                vec![SyncEvent::Terminated(error)]
+            } else {
+                vec![]
+            }
+        }));
+        WaitingFolder {
+            account: Arc::new(account),
+            hints,
+            grant,
+            polls,
+        }
+    }
+
+    async fn within_poll_interval(mut done: impl FnMut() -> bool) {
+        for _ in 0..5 {
+            step(1).await;
+            if done() {
+                return;
+            }
+        }
+        panic!("work did not complete within five seconds of virtual time");
+    }
+
+    let scope = CursorScope::Folder(bifrost_types::FolderId("waiting".into()));
+    let initial = waiting_folder(&scope);
+    let replacement = waiting_folder(&scope);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::clone(&initial.account),
+        Arc::clone(&replacement.account),
+    ])))
+    .await;
+    let _consumer = fixture
+        .engine
+        .account_changes_stream(&fixture.id)
+        .expect("subscribe");
+    within_poll_interval(|| initial.polls.load(Ordering::SeqCst) == 1).await;
+    initial.grant.store(true, Ordering::SeqCst);
+    initial
+        .hints
+        .send(scope.clone())
+        .expect("initial subscription");
+    within_poll_interval(|| {
+        initial.account.inventory_calls.load(Ordering::SeqCst) == 2
+            && fixture.slot.cursors.snapshot(&scope).is_some()
+    })
+    .await;
+
+    let writer = fixture.writer();
+    assert!(restart_account(&fixture.ctx(&writer)).await);
+    within_poll_interval(|| replacement.polls.load(Ordering::SeqCst) == 1).await;
+    let before = replacement.account.inventory_calls.load(Ordering::SeqCst);
+    assert!(
+        initial.hints.send(scope.clone()).is_err(),
+        "retired stream is dropped"
+    );
+    step(1).await;
+    assert_eq!(replacement.polls.load(Ordering::SeqCst), 1);
+
+    replacement.grant.store(true, Ordering::SeqCst);
+    replacement
+        .hints
+        .send(scope.clone())
+        .expect("replacement subscription");
+    within_poll_interval(|| {
+        replacement.account.inventory_calls.load(Ordering::SeqCst) == before + 1
+            && fixture.slot.cursors.snapshot(&scope).is_some()
+    })
+    .await;
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}

@@ -1169,7 +1169,9 @@ session of its own and serves every lane of that folder from it.
   for the old session to return when rotation reserved a grant during
   teardown, so a client can advance the folder's next sync attempt without
   spending that attempt on a slot that is still draining. The sync engine
-  currently claims grants through its ordinary polling and recovery paths.
+  uses the hint to bring forward the waiting folder's ordinary poll. Its
+  one-shot cursor then requests re-establishment through normal recovery.
+  A missed hint leaves the next scheduled poll to claim the grant.
 - Caches. A retained selection never reads or writes the MODSEQ cache
   (`FolderWalk::without_modseq_cache`): it is keyed by wire UIDVALIDITY, which
   such a folder can repeat over renumbered mail. Push keeps its own session

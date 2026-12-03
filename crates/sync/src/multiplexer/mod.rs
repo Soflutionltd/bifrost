@@ -34,7 +34,7 @@ use bifrost_types::{
 use futures::stream::StreamExt;
 #[cfg(test)]
 use tokio::sync::broadcast;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::cancel::BoundaryView;
@@ -87,6 +87,7 @@ pub struct ScopeToken {
     generation: ScopeTokenGeneration,
     token: CancellationToken,
     drive_generation: Option<crate::cursor::DriveGeneration>,
+    wake: mpsc::Sender<ScopeWake>,
 }
 
 impl ScopeToken {
@@ -96,6 +97,48 @@ impl ScopeToken {
 
     fn cancel(&self) {
         self.token.cancel();
+    }
+}
+
+/// A hint is only valid for the account and scope that received it.
+#[derive(Clone, Copy, Debug)]
+struct ScopeWake {
+    account: crate::types::AccountGeneration,
+    drive: crate::cursor::DriveGeneration,
+    epoch: crate::cursor::LifecycleEpoch,
+}
+
+impl ScopeWake {
+    fn is_current(
+        self,
+        account: &crate::types::Incarnation,
+        cursors: &CursorRegistry,
+        scope: &CursorScope,
+    ) -> bool {
+        self.account == account.generation()
+            && self.drive == cursors.drive_generation(scope)
+            && self.epoch == cursors.lifecycle_epoch(scope)
+    }
+}
+
+fn wake_scope(
+    tokens: &ScopeTokens,
+    cursors: &CursorRegistry,
+    scope: &CursorScope,
+    account: crate::types::AccountGeneration,
+) {
+    let wake = ScopeWake {
+        account,
+        drive: cursors.drive_generation(scope),
+        epoch: cursors.lifecycle_epoch(scope),
+    };
+    let entries = tokens.lock().expect("poisoned");
+    if let Some(entry) = entries.get(scope)
+        && entry.drive_generation == Some(wake.drive)
+        && !entry.is_cancelled()
+    {
+        // A full mailbox already owes this poll an early turn.
+        let _ = entry.wake.try_send(wake);
     }
 }
 
@@ -182,7 +225,7 @@ impl Multiplexer {
         let Self {
             account_id,
             account,
-            account_generation,
+            mut account_generation,
             cursors,
             config,
             boundary,
@@ -194,6 +237,13 @@ impl Multiplexer {
             throttles,
             scheduler,
         } = self;
+
+        let mut wake_generation = *account_generation.borrow_and_update();
+        let initial = account.load_full();
+        let mut wakes = (initial.generation() == wake_generation)
+            .then(|| initial.as_ref().as_ref().scope_wakes())
+            .flatten();
+        drop(initial);
 
         // Snapshot the known scopes from the registry; the engine has
         // populated it via `establish_one` before spawning us.
@@ -228,7 +278,7 @@ impl Multiplexer {
                 tokens: Arc::clone(&scope_tokens),
                 reopen: reopen_tx.clone(),
                 changes: Arc::clone(&delivery),
-                generation: account_generation,
+                generation: account_generation.clone(),
                 throttles: Arc::clone(&throttles),
                 account_id: account_id.clone(),
                 boundary: boundary.clone(),
@@ -242,23 +292,44 @@ impl Multiplexer {
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
-                _ = scan.tick() => {
-                    spawn_missing_scope_polls(
-                        account_id.clone(),
-                        Arc::clone(&account),
-                        Arc::clone(&cursors),
-                        config,
-                        boundary.clone(),
-                        Arc::clone(&delivery),
-                        control.clone(),
-                        shutdown.clone(),
-                        reopen_tx.clone(),
-                        Arc::clone(&scope_tokens),
-                        Arc::clone(&throttles),
-                        scheduler.clone(),
-                    );
+                Ok(()) = account_generation.changed() => {
+                    wake_generation = *account_generation.borrow_and_update();
+                    let installed = account.load_full();
+                    wakes = (installed.generation() == wake_generation)
+                        .then(|| installed.as_ref().as_ref().scope_wakes())
+                        .flatten();
                 }
+                hint = async {
+                    match &mut wakes {
+                        Some(stream) => stream.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match hint {
+                        Some(scope) if account.load().generation() == wake_generation => {
+                            wake_scope(&scope_tokens, &cursors, &scope, wake_generation);
+                        }
+                        Some(_) => {}
+                        None => wakes = None,
+                    }
+                    continue;
+                }
+                _ = scan.tick() => {}
             }
+            spawn_missing_scope_polls(
+                account_id.clone(),
+                Arc::clone(&account),
+                Arc::clone(&cursors),
+                config,
+                boundary.clone(),
+                Arc::clone(&delivery),
+                control.clone(),
+                shutdown.clone(),
+                reopen_tx.clone(),
+                Arc::clone(&scope_tokens),
+                Arc::clone(&throttles),
+                scheduler.clone(),
+            );
         }
 
         // Cancel every tracked scope token so per-scope polls exit
@@ -328,6 +399,7 @@ fn spawn_and_track_scope_poll(
         .map(|token| token.child_token())
         .unwrap_or_else(|| shutdown.child_token());
     let generation = ScopeTokenGeneration::mint();
+    let (wake, wake_rx) = mpsc::channel(1);
     let drive_generation = cursors.drive_generation(&scope);
     scope_tokens.lock().expect("poisoned").insert(
         scope.clone(),
@@ -335,6 +407,7 @@ fn spawn_and_track_scope_poll(
             generation,
             token: scope_cancel.clone(),
             drive_generation: Some(drive_generation),
+            wake,
         },
     );
     let cleanup_tokens = Arc::clone(&scope_tokens);
@@ -354,6 +427,7 @@ fn spawn_and_track_scope_poll(
             throttles,
             scheduler,
             scope,
+            wake_rx,
         )
         .await;
         // Parking belongs to the registry. Task cleanup only retires this
@@ -471,11 +545,14 @@ async fn spawn_scope_poll_inner(
     throttles: Arc<crate::throttle::ThrottleBucket>,
     scheduler: crate::scheduler::Scheduler,
     scope: CursorScope,
+    mut wake_rx: mpsc::Receiver<ScopeWake>,
 ) -> PollExit {
     let mut cadence = AdaptiveCadence {
         interval: config.poll_initial,
         no_change_streak: 0,
     };
+    let mut early_wake: Option<ScopeWake> = None;
+    let mut next_poll = tokio::time::Instant::now();
     loop {
         if shutdown.is_cancelled() || scope_cancel.is_cancelled() {
             return PollExit::Retire;
@@ -529,6 +606,9 @@ async fn spawn_scope_poll_inner(
         // unrelated scopes. Users expect one serialized drive per scope, with
         // other scopes still able to sync. The lease owner may wait for budget;
         // the other producer waits without a permit.
+        // A turn already due covers any hint received before it starts.
+        let _ = wake_rx.try_recv();
+        let requested = early_wake.take();
         let driven = tokio::select! {
             () = shutdown.cancelled() => return PollExit::Retire,
             () = scope_cancel.cancelled() => return PollExit::Retire,
@@ -561,8 +641,12 @@ async fn spawn_scope_poll_inner(
                     };
                     // The registry checked its generation before invoking us.
                     // Admission can wait, so check it again before the wire.
-                    if drive_cursors.drive_generation(&scope) != registry_generation {
-                        return Err(crate::engine::drive_start::StartRefused::Paused);
+                    if drive_cursors.drive_generation(&scope) != registry_generation
+                        || requested.is_some_and(|wake| {
+                            !wake.is_current(&admitted.incarnation, &drive_cursors, &scope)
+                        })
+                    {
+                        return Ok(None);
                     }
                     let acc_arc = &admitted.incarnation;
                     let acc: &dyn Account = acc_arc.as_ref().as_ref();
@@ -586,7 +670,7 @@ async fn spawn_scope_poll_inner(
                     let advanced = advance_cursors
                         .snapshot(&advance_scope)
                         .is_some_and(|c| c.server_state.bytes != pre_advance_state);
-                    Ok((advanced, outcome, acc_arc.generation(), registry_generation))
+                    Ok(Some((advanced, outcome, acc_arc.generation(), registry_generation)))
                 }
             }) => driven,
         };
@@ -597,15 +681,33 @@ async fn spawn_scope_poll_inner(
             return PollExit::Retire;
         };
         let (advanced, outcome, generation, drive_generation) = match driven {
-            Ok(driven) => driven,
+            Ok(Some(driven)) => driven,
+            Ok(None) if requested.is_some() => {
+                early_wake = wait_for_poll(
+                    &mut wake_rx,
+                    &account,
+                    &cursors,
+                    &scope,
+                    &shutdown,
+                    &scope_cancel,
+                    next_poll,
+                )
+                .await;
+                continue;
+            }
+            Ok(None) => continue,
             Err(crate::engine::drive_start::StartRefused::ShuttingDown) => return PollExit::Retire,
-            Err(crate::engine::drive_start::StartRefused::Paused) => continue,
+            Err(crate::engine::drive_start::StartRefused::Paused) => {
+                early_wake = requested;
+                continue;
+            }
             Err(crate::engine::drive_start::StartRefused::Held { until, .. }) => {
                 tokio::select! {
                     () = shutdown.cancelled() => return PollExit::Retire,
                     () = scope_cancel.cancelled() => return PollExit::Retire,
                     () = tokio::time::sleep_until(until) => {}
                 }
+                early_wake = requested;
                 continue;
             }
         };
@@ -658,10 +760,40 @@ async fn spawn_scope_poll_inner(
                 continue;
             }
         }
+        next_poll = tokio::time::Instant::now() + cadence.interval;
+        early_wake = wait_for_poll(
+            &mut wake_rx,
+            &account,
+            &cursors,
+            &scope,
+            &shutdown,
+            &scope_cancel,
+            next_poll,
+        )
+        .await;
+    }
+}
+
+async fn wait_for_poll(
+    wakes: &mut mpsc::Receiver<ScopeWake>,
+    account: &ArcSwap<crate::types::Incarnation>,
+    cursors: &CursorRegistry,
+    scope: &CursorScope,
+    shutdown: &CancellationToken,
+    scope_cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Option<ScopeWake> {
+    loop {
         tokio::select! {
-            () = shutdown.cancelled() => return PollExit::Retire,
-            () = scope_cancel.cancelled() => return PollExit::Retire,
-            () = tokio::time::sleep(cadence.interval) => {}
+            biased;
+            () = shutdown.cancelled() => return None,
+            () = scope_cancel.cancelled() => return None,
+            () = tokio::time::sleep_until(deadline) => return None,
+            Some(wake) = wakes.recv() => {
+                if wake.is_current(&account.load(), cursors, scope) {
+                    return Some(wake);
+                }
+            }
         }
     }
 }

@@ -5,9 +5,8 @@ admission guard (below). The engine emits `MembershipGeneration` under a
 durable scope lineage ("Durable lineage ruling"); a not-sticky folder is
 served from a retained selection whose generation is stable across polls
 ("Link 2b/2c ruling"), and slots rotate fairly when such folders outnumber
-them ("Link 3 ruling"). Link 3b-i is built; 3b-ii, 3c and 3d remain,
-with the smaller gaps listed
-under "Not built".
+them ("Link 3 ruling"). Both halves of link 3b are built. Links 3c and
+3d remain, with the smaller gaps listed under "Not built".
 Owner of the item: BUG-048 in
 `notes/bugs.md`.
 
@@ -172,15 +171,21 @@ collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
          silence during the old lease, oldest waiter delivery, and claim.
          Removing the send failed the transcript at wake receipt, and
          restoring it passed.
-       - **3b-ii, remaining.** Consume the signal on initial attachment
-         and after cutover. Bring the registered scope's next sync attempt
-         forward using its current drive and lifecycle fences (a one-shot
-         cursor already requests ordinary establishment on its next
-         poll). Fence retired account streams, drop stale or redundant
-         hints, and keep normal polling after missed signals. A hint
-         carries no recovery error or lifecycle creation. Verify that
-         a waiting folder establishes before its next scheduled poll
-         and that an old account's signal cannot act on its replacement.
+       - **3b-ii, built.** The multiplexer subscribes on initial attachment
+         and switches to the installed account's stream after cutover. One
+         pending hint per poll task brings forward the usual admitted drive.
+         Account generation, drive generation and lifecycle epoch fence it
+         through admission. A one-shot cursor still requests establishment
+         through ordinary recovery. A due poll absorbs a pending hint, and
+         scopes without live poll tasks fall back to the usual scan and
+         polling. Hints name only a scope, so the lifecycle stamp is taken
+         when the engine receives one. This is sufficient for an advisory
+         poll through the current cursor. The paused-clock test
+         `scope_wakes_establish_before_poll_and_follow_account_cutover`
+         covers establishment before scheduled polling on both incarnations
+         and retirement of the old stream. Removing wake delivery failed
+         the initial establishment deadline. Keeping the old subscription
+         at cutover failed the retired-stream assertion.
    3c. **Park a waiting folder that already had a turn.** A churn
        optimization: instead of a one-shot re-walk (new lineage, consumer
        sweep and redelivery) every poll while it waits, keep its last
@@ -528,7 +533,8 @@ retained while a slot is free).
 
 **Not built (later links or filed).**
 - Fair rotation across more not-sticky folders than slots: built as link
-  3a; engine wake consumption, parking and foreground are 3b-ii to 3d.
+  3a, with engine wake consumption in 3b. Parking and foreground remain
+  in 3c and 3d.
 - Part handles carry no generation; when a per-part reader is wired, minting
   them on a not-sticky folder needs a held spelling (comment at `parts.rs`).
 - UID-watermark polling (`observe`, `list_uids`) of a retained selection.
