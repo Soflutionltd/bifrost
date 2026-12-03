@@ -573,6 +573,23 @@ face.
 
 Narrow edge cases, audits with no known defect, and design work.
 
+- **IMAP `PartSpec::verify_uidvalidity` has only test callers.**
+  `crates/imap/src/account/parts.rs` keeps a stale-generation check that no
+  production lane calls (live part reads go through `message.rs`
+  `valid_uids`), and it compares by equality alone, so it does not follow the
+  UIDNOTSTICKY admission rule (`admits_earlier_handle`). Either route it
+  through the rule or delete it with its `parts_tests.rs` cases.
+- **No test drives the windowless IMAP inventory walk on a UIDNOTSTICKY
+  folder.** `run_inventory` in `crates/imap/src/account/inventory.rs` takes
+  `ceiling = None` and one `1:*` FETCH loop for a not-sticky selection without
+  a partition window, as `reference/imap.md` documents; only the windowed
+  refusal is pinned (`scripted/inventory.rs` partition tests).
+- **A bare `[UIDNOTSTICKY]` code in a failure classifies as cursor state.**
+  `crates/imap/src/account/error.rs` maps `ResponseCode::UidNotSticky` to
+  `cursor_state(true)`. The code is selection metadata, not a failure reason;
+  check whether any server attaches it to a tagged NO and what recovery that
+  would wrongly request.
+
 - **`PushDisconnected` can misstate a partial registration failure.** A
   Registration lane whose maintenance pass ends `Incomplete` (Graph renewal
   retiring one row while siblings stay live) goes `Down` through the generic

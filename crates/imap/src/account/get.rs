@@ -275,9 +275,9 @@ async fn run_folder_get(
     let selection = plan.0;
     // `pending` is drained only now: a checkout or SELECT failure above
     // must leave every id in the caller's unresolved set.
-    let (valid, stale): (Vec<_>, Vec<_>) = pending
-        .drain(..)
-        .partition(|id| id.uidvalidity == uidvalidity);
+    let (valid, stale): (Vec<_>, Vec<_>) = pending.drain(..).partition(|id| {
+        super::admits_earlier_handle(selected.mailbox.uid_not_sticky, uidvalidity, id.uidvalidity)
+    });
     // One owner for "requested ids -> wire operand -> outcome attribution".
     // Typed identities all reach the operand; every target gets a permit.
     let target_batch = TargetBatch::new(valid);

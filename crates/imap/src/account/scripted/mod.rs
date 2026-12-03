@@ -21,6 +21,8 @@ mod lifecycle;
 
 mod mutations;
 
+mod not_sticky;
+
 mod poll;
 
 mod push;

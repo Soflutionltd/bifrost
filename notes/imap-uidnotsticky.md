@@ -1,6 +1,8 @@
 # IMAP UIDNOTSTICKY folders: design chain
 
-Status: links 0 and 1 built; link 2 is the first unbuilt link.
+Status: links 0 and 1 built, plus the admission guard (below); the access
+model is settled (retained selection) but unbuilt. Link 2a is the first
+unbuilt link.
 Owner of the item: BUG-048 in
 `notes/bugs.md`.
 
@@ -33,7 +35,26 @@ poller did not refuse, and inventory used bounded UID bands and advertised UID
 partitions for the folder. With the flag recognized, inventory takes its
 existing unbounded walk and partition planning stays `Full`.
 
+Admission guard (landed 2026-12-03): `admits_earlier_handle` in
+`crates/imap/src/account/mod.rs` refuses any caller-held id on a selection that
+reports UIDNOTSTICKY, even at equal UIDVALIDITY, in batch and single-message
+hydration, the raw read, mutation preflight and `draft_send` (which had no
+generation check at all). Source evidence for the equal-value case: UW IMAP's
+Tenex driver is `DR_NOSTICKY` and takes UIDVALIDITY from `time(0)` at each
+`mail_open`, so two selections in one second reuse the value over a renumbered
+mailbox. This closes wrong-message reads and writes while the new selection
+reports UIDNOTSTICKY (a server that drops the marker and reuses the value is
+still admitted); it does not make the folder usable. Still trusting equality alone: changes (`changes.rs`, a
+collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
+
 ## Rejected shapes
+
+- **Session pinning** (route every op on a not-sticky folder to one pooled
+  session, trusting RFC 3501 2.3.1.1's "UIDs MUST NOT change during the
+  session"). RFC 4315 Section 3 and RFC 9051 Section 7.1 bind the UIDVALIDITY
+  change to each selection, so reselecting on the pinned session still
+  invalidates handles; Tenex does exactly that. Sparred and rejected
+  2026-12-03.
 
 - **Recurring inventory alone** (a new `CursorEstablishment` variant plus
   engine scheduling of repeated authoritative inventory). Removes the
@@ -71,10 +92,32 @@ existing unbounded walk and partition planning stays `Full`.
    reversed completion order in both directions. No implementation work remains.
    Both new tests were ablated (not-sticky folded into unobserved, and the
    ordering guard removed) and each ablation fails them.
-2. **Access model.** Decide and prove how a not-sticky folder's messages are
-   enumerated, hydrated and mutated. Leading candidate: retained selection -
-   enumerate, hydrate and operate through one held selection, with explicit
-   expiry on disconnect or reselection. Questions it must answer:
+2a. **Engine generation retirement (general, not not-sticky-specific).** A
+   sticky folder going from UIDVALIDITY G holding A to H empty has the same
+   hole: `reset_scope_for_restart` deletes cursors, inventory emits no
+   removal for A. Needs an explicit identity-replacement signal that works
+   when H is empty and fences late G pages, hydration results and acks.
+   `RestartScope` alone is too broad a trigger (a cursor can need repair while
+   identities survive). The generation is opaque to the engine, so this does
+   not depend on 2b and lands first.
+2b. **Retained-selection owner (settled shape, unbuilt).** Behind the
+   `Account`: a budgeted set of held selections (SELECT read-write where
+   granted), each owning a non-reused client generation carried in the ids and
+   cursors it publishes; eviction, disconnect or deselection is expiry.
+   Command leases are released between commands so an inventory producer
+   cannot deadlock against a consumer hydrating through the same selection.
+   Push (IDLE/NOTIFY) stays on its own session as a wake-up source and never
+   feeds identity. Pool paths that retire or UNSELECT a member (push
+   reservation, shared-budget reclaim, DELETE/RENAME) must expire the
+   generation.
+2c. **Route every lane through it**: inventory, changes (selected-state
+   deltas inside the held selection), backfill, hydration, raw read,
+   mutation (first dispatch, retry and read-back on one generation), search
+   resume, native thread resolution. Activation is atomic per folder:
+   publishing ids from a retained selection while any lane still opens a fresh
+   one strands them. APPENDUID/COPYUID on such a folder name no usable
+   destination id; draft create keeps succeeding without identity.
+   Questions it must still answer:
    - Pool pressure: more not-sticky folders than sessions starves others if
      each holds a selection; eviction expires handles, so the model must say
      how a user reads an expired item and how queued mutations settle.
@@ -90,10 +133,9 @@ existing unbounded walk and partition planning stays `Full`.
      and a scope restart does not translate campaign ids; read-back and retry
      need the same treatment as first dispatch.
    This link may itself need engine/types changes. Remaining size: large.
-3. **Engine/types lifecycle contract** that link 2 requires - recurring
-   inventory if that is what it selects, otherwise whatever scheduling and
-   expiry contract it does need. Not committed to a shape until link 2 lands.
-   Remaining size: unknown until link 2 settles the contract.
+3. **Engine/types scheduling contract**, only if 2c proves selected-state
+   sync needs one beyond 2a. Repeated enumeration inside a live selection is
+   allowed; a fresh authoritative inventory per poll is not the shape.
 
 ## Link 1 implementation decisions
 
@@ -112,9 +154,17 @@ existing unbounded walk and partition planning stays `Full`.
   looking up the folder name again. A concurrently recreated folder starts
   unobserved; applying the old folder's result would violate that boundary.
 
-## Open question for the owner
+## Product decision (yardstick)
 
-No decision was handed back by link 1. Link 2 contains a product question an
-Outlook-shaped
-answer may settle (what a user sees when they open a message whose handle
-expired), recorded here rather than decided.
+What a user sees on opening a message whose handle expired: an enterprise
+Outlook user who opens a message that moved out from under them sees the
+cached copy if one is held, and otherwise a "no longer available" item while
+the folder refreshes, never a different message and never a password prompt.
+So an expired handle yields the stale-generation result (`CursorInvalid`,
+`RestartScope`, which already triggers the immediate folder refresh
+`reference/sync.md` describes for direct reads), and a queued mutation on it
+fails rather than being rebound by guess. The admission guard delivers only
+the error part: no cached-body fallback exists, and the refresh is the
+engine supervisor's best-effort reaction to `RestartScope` on direct calls,
+not a guarantee. 2b/2c must keep the error and own the rest. Record at the
+code when 2b lands.

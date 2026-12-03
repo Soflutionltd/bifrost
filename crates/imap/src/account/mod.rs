@@ -1325,6 +1325,29 @@ pub(crate) fn selected_uidvalidity(
     })
 }
 
+/// Whether an object id minted under `handle` by an EARLIER selection may be
+/// redeemed as a wire UID on a selection whose UIDVALIDITY is `live` and which
+/// did or did not report UIDNOTSTICKY (`SelectedMailbox::uid_not_sticky`).
+///
+/// Equal UIDVALIDITY is the admission rule for a folder with persistent UIDs.
+/// A selection that reports UIDNOTSTICKY admits nothing from an earlier
+/// selection, equal or not: RFC 4315 section 3 gives such a mailbox a different
+/// UIDVALIDITY each time it is selected, so on a conforming server equality
+/// never holds and refusing it changes nothing, while a server that reuses the
+/// number (a reselection within the same clock second on a timestamp-epoch
+/// store) has renumbered the mailbox under an equal value, and admitting the id
+/// would read, send or change a different message. Work that mints and uses
+/// UIDs inside one selection does not pass through here. Redeeming a handle
+/// across selections of such a folder needs a retained selection that owns the
+/// handle's generation, which the account does not have yet.
+pub(crate) fn admits_earlier_handle(
+    uid_not_sticky: bool,
+    live: UidValidity,
+    handle: UidValidity,
+) -> bool {
+    !uid_not_sticky && handle == live
+}
+
 /// Convert a crate-private `crate::Error` into a public `AccountError`
 /// at the account-trait boundary, stamping the supplied `ImapErrorContext`.
 ///

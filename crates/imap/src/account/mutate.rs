@@ -454,7 +454,7 @@ struct FolderOpenFailure {
 async fn open_folder_for_mutation(
     account: &ImapAccount,
     walk: &super::FolderWalk,
-) -> Result<(super::PooledConn, crate::types::UidValidity, u64, bool), FolderOpenFailure> {
+) -> Result<OpenedFolder, FolderOpenFailure> {
     let folder = &walk.name;
     let mut conn = account
         .checkout_for_folder(folder)
@@ -484,7 +484,22 @@ async fn open_folder_for_mutation(
             error,
         })?;
     let has_modseq = selected.mailbox.modseq().is_some();
-    Ok((conn, uidvalidity, previous_bytes_in, has_modseq))
+    Ok(OpenedFolder {
+        conn,
+        uidvalidity,
+        previous_bytes_in,
+        has_modseq,
+        uid_not_sticky: selected.mailbox.uid_not_sticky,
+    })
+}
+
+struct OpenedFolder {
+    conn: super::PooledConn,
+    uidvalidity: crate::types::UidValidity,
+    previous_bytes_in: u64,
+    has_modseq: bool,
+    /// The selection reported UIDNOTSTICKY, so no caller-held id is admitted.
+    uid_not_sticky: bool,
 }
 
 async fn run_folder_mutation(
@@ -523,26 +538,28 @@ async fn run_folder_mutation_with(
         _ => move_destination,
     }
     .map(|folder| account.begin_walk(folder));
-    let (conn, uidvalidity, previous_bytes_in, has_modseq) =
-        match open_folder_for_mutation(account, &walk).await {
-            Ok(opened) => opened,
-            Err(FolderOpenFailure { error, bytes_in }) => {
-                return Err(FolderMutationFailure {
-                    error: Box::new(
-                        walk.error(
-                            error.for_unsent_operation(),
-                            super::error::ImapErrorContext::operation(operation)
-                                .with_folder_scope(folder),
-                        ),
-                    ),
-                    unaccounted: submissions.into_iter().map(|(id, _)| id).collect(),
-                    bytes_in,
-                });
-            }
-        };
-    let (valid, stale): (Vec<_>, Vec<_>) = submissions
-        .into_iter()
-        .partition(|(id, _)| id.uidvalidity == uidvalidity);
+    let OpenedFolder {
+        conn,
+        uidvalidity,
+        previous_bytes_in,
+        has_modseq,
+        uid_not_sticky,
+    } = match open_folder_for_mutation(account, &walk).await {
+        Ok(opened) => opened,
+        Err(FolderOpenFailure { error, bytes_in }) => {
+            return Err(FolderMutationFailure {
+                error: Box::new(walk.error(
+                    error.for_unsent_operation(),
+                    super::error::ImapErrorContext::operation(operation).with_folder_scope(folder),
+                )),
+                unaccounted: submissions.into_iter().map(|(id, _)| id).collect(),
+                bytes_in,
+            });
+        }
+    };
+    let (valid, stale): (Vec<_>, Vec<_>) = submissions.into_iter().partition(|(id, _)| {
+        super::admits_earlier_handle(uid_not_sticky, uidvalidity, id.uidvalidity)
+    });
     let stale_results = failed_all(
         stale.into_iter().map(|(id, _)| id).collect(),
         uidvalidity_changed_error(operation, folder),

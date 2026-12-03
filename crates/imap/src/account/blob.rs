@@ -127,8 +127,10 @@ pub(super) enum RawFetchOutcome {
     NotSticky,
 }
 
-/// Polling retains references between selections and therefore needs sticky
-/// UIDs. A raw account read can use the current selection's UID epoch.
+/// How a UIDNOTSTICKY selection is reported. Both refuse it, since the id was
+/// minted by an earlier selection (`admits_earlier_handle`): polling asks for
+/// the dedicated `NotSticky` outcome before the generation is judged, while a
+/// raw account read reports it as the stale generation it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub(super) enum UidPersistence {
@@ -243,7 +245,11 @@ async fn run_fetch_walk(
         return Ok(RawFetchOutcome::NotSticky);
     }
     let uidvalidity = super::selected_uidvalidity(&selected.mailbox)?;
-    if uidvalidity != expected_uidvalidity {
+    if !super::admits_earlier_handle(
+        selected.mailbox.uid_not_sticky,
+        uidvalidity,
+        expected_uidvalidity,
+    ) {
         return Ok(RawFetchOutcome::GenerationChanged {
             observed: uidvalidity,
         });

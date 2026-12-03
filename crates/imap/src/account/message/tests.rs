@@ -98,11 +98,25 @@ fn locally_malformed_message_errors_carry_the_calling_operation() {
             crate::types::UidValidity::new(2).expect("nonzero epoch"),
             crate::types::Uid::new(5).expect("valid protocol test value"),
         )],
+        false,
         crate::types::UidValidity::new(3).expect("valid protocol test value"),
         AccountOperation::BulkDestroy,
     )
     .expect_err("a UIDVALIDITY change is refused");
     assert_eq!(err.operation(), Some(AccountOperation::BulkDestroy));
+
+    let err = valid_uids(
+        vec![DecodedObjectId::canonical(
+            MailboxName::new("INBOX").expect("valid mailbox"),
+            crate::types::UidValidity::new(3).expect("nonzero epoch"),
+            crate::types::Uid::new(5).expect("valid protocol test value"),
+        )],
+        true,
+        crate::types::UidValidity::new(3).expect("valid protocol test value"),
+        AccountOperation::HydrateMessage,
+    )
+    .expect_err("an equal epoch on a UIDNOTSTICKY selection is refused");
+    assert_eq!(err.operation(), Some(AccountOperation::HydrateMessage));
 }
 
 #[test]

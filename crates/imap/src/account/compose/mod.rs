@@ -462,10 +462,20 @@ async fn fetch_full_message(
         .checkout_for_folder(&decoded.folder)
         .await
         .map_err(err)?;
-    account
+    let selected = account
         .select_walk(&mut conn, &walk, super::SelectPurpose::Read)
         .await
         .map_err(err)?;
+    // The draft id was minted by an earlier selection. Without this check a
+    // renumbered Drafts folder (UIDVALIDITY changed, or a UIDNOTSTICKY
+    // reselection) would submit whatever message now holds the UID.
+    let live = super::selected_uidvalidity(&selected.mailbox).map_err(err)?;
+    if !super::admits_earlier_handle(selected.mailbox.uid_not_sticky, live, decoded.uidvalidity) {
+        return Err(super::error::uidvalidity_changed_error(
+            AccountOperation::DraftSend,
+            &decoded.folder,
+        ));
+    }
     let operand = pim_operand([decoded.uid.get()], AccountOperation::DraftSend)?;
     let uids = operand
         .uid_set()

@@ -104,7 +104,10 @@ async fn hydrate_decoded(
             .await
             .map_err(preflight)?;
         let uidvalidity = selected_uidvalidity(&selected.mailbox).map_err(preflight)?;
-        let operand = pim_operand(valid_uids(ids, uidvalidity, op)?, op)?;
+        let operand = pim_operand(
+            valid_uids(ids, selected.mailbox.uid_not_sticky, uidvalidity, op)?,
+            op,
+        )?;
         let Some(uid_set) = operand.uid_set() else {
             continue;
         };
@@ -141,12 +144,13 @@ async fn hydrate_decoded(
 
 fn valid_uids(
     ids: Vec<DecodedObjectId>,
+    uid_not_sticky: bool,
     uidvalidity: crate::types::UidValidity,
     op: AccountOperation,
 ) -> Result<Vec<u32>, AccountError> {
     let mut uids = Vec::new();
     for id in ids {
-        if id.uidvalidity != uidvalidity {
+        if !super::admits_earlier_handle(uid_not_sticky, uidvalidity, id.uidvalidity) {
             // This is the hydration read guard. Writes use the shared
             // mutation engine's per-target stale-epoch classification.
             return Err(super::error::uidvalidity_changed_error(op, &id.folder));

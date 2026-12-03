@@ -993,16 +993,40 @@ ruling. Its UIDs do not persist across selections (RFC 4315 Section 3 says
 its UIDVALIDITY differs on each selection), so a changes poll that re-SELECTs
 reports `CursorInvalid` and the engine's `RestartScope` re-runs inventory. That
 cycle is not a working recurring sync: the restart does not retire the old
-generation's object ids (inventory emits no removals for them), and since
-`select_folder` always issues a fresh SELECT/EXAMINE, hydration and mutation of
-an id minted under one selection fail against the next. Cursor-free recurring
+generation's object ids (inventory emits no removals for them, the same gap a
+sticky folder's UIDVALIDITY change has), and since every operation issues a
+fresh SELECT/EXAMINE, hydration and mutation of an id minted under one
+selection fail against the next. Cursor-free recurring
 inventory alone would not fix that: `CursorEstablishment` only has `Ready` and
 `EstablishViaInventory`, `FusionOutcome::NoCursor` schedules no further poll,
 and simply emitting `Done(None)` would stop ongoing synchronization. The
 load-bearing missing piece is an access model for handles that do not survive
 a selection; resolving a stale id by Message-ID is not sound (a different
-message can carry the same Message-ID, or none), so a retained-selection model
-is the leading candidate. This requires changes outside the IMAP account layer.
+message can carry the same Message-ID, or none), and pinning a folder's work
+to one session is not enough either, because RFC 4315 binds the UIDVALIDITY
+change to each selection, not each session. The settled model is a retained
+selection that owns a client-minted generation for the ids it publishes. This
+requires changes outside the IMAP account layer.
+
+Until then, one admission rule guards every lane that redeems a caller-held
+id as a wire UID - batch and single-message hydration, the raw read, mutation
+preflight and `draft_send`'s fetch of the draft: `admits_earlier_handle`
+admits an id only when its UIDVALIDITY equals the live selection's AND that
+selection did not report UIDNOTSTICKY. Equality alone is not identity on such
+a folder: a store whose UIDVALIDITY is a timestamp can reselect within one
+second under the same value after renumbering, and the id would then read,
+send or change a different message. On a conforming server the value always
+differs, so for the lanes that already compared UIDVALIDITY the rule refuses
+nothing they admitted. A refused id gets the same stale-generation error as a
+mismatch (`CursorInvalid`, `RestartScope`), and no UID command is sent for
+it; on a UIDNOTSTICKY selection that is every id in the batch. Work that
+mints and uses UIDs inside one selection (inventory's walk, a mutation's own
+follow-up commands) does not pass through the rule. `draft_send` had no
+generation check at all before it, so it could submit whatever message held
+the UID; it now refuses a renumbered Drafts folder. The rule depends on the
+new selection reporting UIDNOTSTICKY: a server that drops the marker and
+reuses the value is still admitted by equality. Changes and search resume
+still compare a persisted epoch by equality alone.
 
 `SelectedMailbox` carries `uid_validity`, `uid_next`, `modseq_support` (a `ModSeqSupport` of `Unknown`, `NoModSeq` or `Highest`, read through `modseq()`; `NOMODSEQ` or `HIGHESTMODSEQ 0` anywhere in the SELECT wins over any nonzero `HIGHESTMODSEQ`), and the SELECT-side VANISHED list. A zero `UIDVALIDITY` or `UIDNEXT` is recorded as absent. A missing or zero `UIDVALIDITY` is a protocol error rather than a silent 0: the account layer judges it through one helper, `selected_uidvalidity`, at every site (sync lanes, PIM primitives, search, raw-body read), as `ProviderFailure::Missing` (`Protocol(MissingField)`, `ProviderContractViolation`) - the server's omission, never a caller-blaming `Request(Malformed)`. A tolerated `MODSEQ 0` in a FETCH response is ignored by the opportunistic STORE-guard cache; it does not fail the sync walk.
 
@@ -1056,8 +1080,8 @@ when sparse: an enterprise user expects later-assigned mail promptly. Response
 order inside each band is server-defined, not date order. The known-UID baseline
 and object obligations remain complete across the walk; only terminal completion
 publishes and commits the folder cursor. A failed band cannot commit a partial
-baseline. UIDNOTSTICKY retains the existing unbounded walk pending recurring
-inventory support. Bounded requests do not bound baseline memory or provide
+baseline. UIDNOTSTICKY retains the existing unbounded walk until a retained
+selection owns that folder's handles. Bounded requests do not bound baseline memory or provide
 durable positional resume.
 
 ### Inventory partition planning and redemption
@@ -1068,7 +1092,7 @@ completion. It does not publish an early `Ready` cursor or durable band-position
 checkpoints. Passes that reach the backfill orchestrator, including resumed
 stored-cursor scopes, can instead use UID partitions.
 
-`ImapAccount::select_folder` records successful SELECT/EXAMINE observations in
+`ImapAccount::select_walk` records successful SELECT/EXAMINE observations in
 `FolderEntry::observe_selection` (`account/folder_registry.rs`). The hint is
 local to this account incarnation: factory LIST supplies none and storage does
 not restore it. On resumed attach, `inventory_partitioning` returns `Full`
