@@ -219,10 +219,7 @@ impl<I: crate::types::search::SearchAddress> Consumer for SearchConsumer<I> {
             .chain(&self.tagless_esearch)
             .any(|response| response.skipped_options);
         let mark = |output: Result<SearchResult<I>, Error>| {
-            output.map(|mut result| {
-                result.unmodelled_options = unmodelled;
-                result
-            })
+            output.map(|result| result.with_unmodelled_options(unmodelled))
         };
 
         // Pass 1: tag-correlated ESEARCH.
@@ -935,7 +932,7 @@ mod tests {
             vec![UntaggedResponse::Exists(1), UntaggedResponse::Expunge(2)]
         );
         let result = Box::new(consumer).finalize(tagged(StatusKind::Ok, None), &ctx());
-        assert_eq!(result.output.unwrap().ids, vec![4]);
+        assert_eq!(result.output.unwrap().ids(), vec![4]);
         assert!(result.reclassified_as_events.is_empty());
     }
 
@@ -957,7 +954,7 @@ mod tests {
         );
 
         let result = Box::new(consumer).finalize(tagged(StatusKind::Ok, None), &ctx());
-        assert_eq!(result.output.unwrap().ids, vec![4]);
+        assert_eq!(result.output.unwrap().ids(), vec![4]);
         assert!(result.reclassified_as_events.is_empty());
     }
 
@@ -978,7 +975,7 @@ mod tests {
         }
 
         let result = Box::new(consumer).finalize(tagged(StatusKind::Ok, None), &ctx());
-        assert_eq!(result.output.unwrap().ids, vec![3]);
+        assert_eq!(result.output.unwrap().ids(), vec![3]);
         assert!(result.reclassified_as_events.is_empty());
     }
 
@@ -1016,7 +1013,7 @@ mod tests {
             ranges(Some("A001"), vec![UidRange::single(3), UidRange::single(4)]),
             legacy(vec![4, 3]),
         ]);
-        assert_eq!(agreeing.unwrap().ids, vec![3, 4]);
+        assert_eq!(agreeing.unwrap().ids(), vec![3, 4]);
         for answers in [
             vec![legacy(vec![4]), legacy(vec![3])],
             vec![esearch(Some("A001"), 4), esearch(Some("A001"), 3)],
@@ -1137,19 +1134,19 @@ mod tests {
             assert!(outcome.is_err(), "{label}: {outcome:?}");
         }
         assert_eq!(
-            finalize(Some(4), Some(4), all(), Some(1)).unwrap().ids,
+            finalize(Some(4), Some(4), all(), Some(1)).unwrap().ids(),
             vec![4]
         );
         assert!(
             finalize(None, None, Vec::new(), Some(0))
                 .unwrap()
-                .ids
+                .ids()
                 .is_empty()
         );
         assert!(
             finalize(None, None, Vec::new(), None)
                 .unwrap()
-                .ids
+                .ids()
                 .is_empty()
         );
     }

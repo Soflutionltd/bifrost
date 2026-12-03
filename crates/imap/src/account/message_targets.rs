@@ -97,12 +97,15 @@ pub(super) async fn resolve_thread_members(
         let held = opened.minting_generation();
         let super::Opened { conn, selected, .. } = opened;
         let uidvalidity = selected_uidvalidity(&selected.mailbox).map_err(preflight)?;
+        // The members are the conversation an action applies to, so an
+        // omitted member would be left untouched while the action reports
+        // the conversation done: the answer must be complete membership.
         let uids = conn
             .connection()
             .uid_search(&native.criteria, account.command_timeout())
             .await
-            .map_err(preflight)?
-            .ids;
+            .and_then(crate::types::SearchResult::into_membership)
+            .map_err(preflight)?;
         members.extend(uids.into_iter().map(|uid| {
             DecodedObjectId::canonical_in(
                 folder.clone(),

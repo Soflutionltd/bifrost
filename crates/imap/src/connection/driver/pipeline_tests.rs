@@ -426,7 +426,7 @@ async fn two_pipelined_searches_run_as_sequential_sub_batches() {
         .expect("command #1 completes normally")
         .downcast_ref::<crate::connection::SearchResult>()
         .expect("SEARCH output is a SearchResult");
-    assert_eq!(first.ids, vec![3]);
+    assert_eq!(first.ids(), vec![3]);
     let second = results[1]
         .as_ref()
         .expect("command #2's correlated ESEARCH must reach command #2")

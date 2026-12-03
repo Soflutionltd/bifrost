@@ -332,14 +332,15 @@ pub(super) async fn search_inventory_uids(
         };
         match conn.uid_search(criteria, timeout).await {
             Ok(result) => {
-                if result.ids.iter().any(|uid| !(lo..=hi).contains(uid)) {
+                let result = result.into_membership()?;
+                if result.iter().any(|uid| !(lo..=hi).contains(uid)) {
                     return Err(crate::Error::Provider(
                         crate::error::ProviderFailure::Protocol(
                             "UID SEARCH returned a UID outside its requested inventory band".into(),
                         ),
                     ));
                 }
-                uids.extend(result.ids);
+                uids.extend(result);
             }
             Err(crate::Error::ResultLimit(SearchTruncated {
                 returned: cap,

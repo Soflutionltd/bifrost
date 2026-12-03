@@ -155,7 +155,7 @@ async fn criteria_uids(
         Surface::Messages => Ok(conn
             .uid_search(criteria.clone(), timeout)
             .await?
-            .ids
+            .into_best_effort_ids()
             .into_iter()
             .filter(|uid| *uid != 0)
             .collect()),

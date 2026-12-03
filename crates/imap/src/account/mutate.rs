@@ -1475,9 +1475,15 @@ pub(super) async fn expunge_uids_or_fall_back(
         Err(crate::Error::LocalRefusal(crate::error::LocalRefusal::MissingCapability(_))) => {}
         Err(err) => return Err(err),
     }
-    let deleted = conn.connection().uid_search("DELETED", timeout).await?;
+    // An omitted foreign `\Deleted` UID would pass the subset test, so the
+    // answer must be complete membership.
+    let deleted = conn
+        .connection()
+        .uid_search("DELETED", timeout)
+        .await?
+        .into_membership()?;
     let marked: std::collections::BTreeSet<u32> = expunge_uids.iter().copied().collect();
-    let found: std::collections::BTreeSet<u32> = deleted.ids.into_iter().collect();
+    let found: std::collections::BTreeSet<u32> = deleted.into_iter().collect();
     if !found.is_subset(&marked) {
         return Err(crate::Error::LocalRefusal(
             crate::error::LocalRefusal::MissingCapability("UIDPLUS".into()),

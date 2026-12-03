@@ -217,7 +217,7 @@ fn sort_consumer_empty_result_returns_ok() {
     let consumer = Box::new(SortConsumer::<crate::types::Uid>::default());
     let result = consumer.finalize(tagged_ok(), &default_ctx());
     let sorted = result.output.expect("an empty SORT result is not an error");
-    assert!(sorted.ids.is_empty());
+    assert!(sorted.ids().is_empty());
     assert_eq!(sorted.mod_seq.map(crate::types::ModSeq::get), None);
     assert!(result.reclassified_as_events.is_empty());
 }
@@ -294,7 +294,7 @@ fn search_consumer_drops_the_surplus_esearch_on_success() {
 
     assert_eq!(consumer.take_declined(), vec![UntaggedResponse::Exists(1)]);
     let result = Box::new(consumer).finalize(tagged_ok(), &ctx);
-    assert_eq!(result.output.unwrap().ids, vec![4]);
+    assert_eq!(result.output.unwrap().ids(), vec![4]);
     assert_eq!(
         result.reclassified_as_events,
         Vec::new(),
@@ -348,9 +348,9 @@ fn search_consumer_rejects_a_bare_star_and_counts_overlap_once() {
         .finalize(tagged_ok(), &ctx)
         .output
         .expect("an overlapping set of 600000 UIDs is under the cap");
-    assert_eq!(ids.ids.len(), 600_000);
-    assert_eq!(ids.ids[0], 1);
-    assert_eq!(ids.ids[599_999], 600_000);
+    assert_eq!(ids.ids().len(), 600_000);
+    assert_eq!(ids.ids()[0], 1);
+    assert_eq!(ids.ids()[599_999], 600_000);
 }
 
 // ---------------------------------------------------------------------------

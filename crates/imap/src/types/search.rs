@@ -769,15 +769,16 @@ pub(crate) struct SearchResult<I = super::Uid> {
     addressing: std::marker::PhantomData<I>,
     /// Numeric projection for the account identity boundary. The result's
     /// `I` retains whether these observations identify UIDs or sequences.
-    pub(crate) ids: Vec<u32>,
+    /// Private: a reader states whether it needs complete membership
+    /// ([`Self::into_membership`]) or tolerates omission
+    /// ([`Self::into_best_effort_ids`]).
+    ids: Vec<u32>,
     /// Highest mod-sequence of matching messages, if MODSEQ was used
     /// in the search criteria (RFC 7162 Section 3.1.5).
     pub(crate) mod_seq: Option<crate::types::ModSeq>,
     /// A solicited ESEARCH answer carried a result option the decoder does
     /// not model (`PARTIAL`, ...), which may name matches `ids` lacks.
-    /// Ordinary searches may ignore it; a caller reading `ids` as complete
-    /// membership, where an omission means a message is gone, must not.
-    pub(crate) unmodelled_options: bool,
+    unmodelled_options: bool,
 }
 
 impl<I> SearchResult<I> {
@@ -788,6 +789,53 @@ impl<I> SearchResult<I> {
             unmodelled_options: false,
             addressing: std::marker::PhantomData,
         }
+    }
+
+    /// Record that the answer carried a result option the decoder skipped.
+    pub(crate) fn with_unmodelled_options(mut self, unmodelled: bool) -> Self {
+        self.unmodelled_options = unmodelled;
+        self
+    }
+
+    /// The matches as complete membership: every caller for which an omitted
+    /// UID becomes a removal, a baseline gap, a skipped listing range, a
+    /// conversation member left untouched, or a plain `EXPUNGE` authorized
+    /// against foreign `\Deleted` mail.
+    ///
+    /// Every membership search is a plain `UID SEARCH` with no `RETURN`
+    /// options, so an option the decoder does not model (`PARTIAL`, which names matches, or
+    /// any unknown key) is the server answering a question nobody asked, and
+    /// it may carry the very matches whose omission would read as absence.
+    /// Such an answer is refused rather than trusted, even beside an `ALL`:
+    /// an enterprise user would rather see a folder fail visibly against a
+    /// server that does this than see mail silently vanish. The refusal is
+    /// `Missing` because the reply completed and its framing is sound, so the
+    /// connection stays usable.
+    pub(crate) fn into_membership(self) -> Result<Vec<u32>, crate::Error> {
+        if self.unmodelled_options {
+            return Err(crate::Error::Provider(
+                crate::error::ProviderFailure::Missing(
+                    "SEARCH answered with a result option the client does not model, \
+                     so its matches are not complete membership"
+                        .into(),
+                ),
+            ));
+        }
+        Ok(self.ids)
+    }
+
+    /// The matches for a user query or criteria search, whose results drive
+    /// no removal, baseline or expunge. Unmodelled result options are
+    /// ignored, as RFC 4466 extension data is meant to be; an omission here
+    /// costs a missing result, or a spurious one where the attachment
+    /// search complements a set (`NOT`).
+    pub(crate) fn into_best_effort_ids(self) -> Vec<u32> {
+        self.ids
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ids(&self) -> &[u32] {
+        &self.ids
     }
 }
 

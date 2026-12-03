@@ -164,13 +164,12 @@ pub(crate) fn search_messages(
                     .map_err(err)?;
                 pager.check_epoch(&folder, epoch)?;
                 let ids: Vec<u32> = match &plan.query {
-                    SearchQuery::Server(criteria) => {
-                        conn.connection()
-                            .uid_search(criteria, account.command_timeout())
-                            .await
-                            .map_err(err)?
-                            .ids
-                    }
+                    SearchQuery::Server(criteria) => conn
+                        .connection()
+                        .uid_search(criteria, account.command_timeout())
+                        .await
+                        .map_err(err)?
+                        .into_best_effort_ids(),
                     SearchQuery::Attachment { tree, universe } => attachment::matching_uids(
                         conn.connection(),
                         attachment::Surface::Messages,

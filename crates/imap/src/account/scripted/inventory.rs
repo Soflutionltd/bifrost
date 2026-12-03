@@ -291,6 +291,52 @@ async fn inventory_partition_empty_windows_validate_epoch_without_fetch() {
     }
 }
 
+/// A non-sticky walk's baseline comes from `UID SEARCH ALL`; an ESEARCH
+/// answer carrying a result option the client does not model (`PARTIAL`
+/// naming UID 65537, which the `ALL` omits) is not complete membership, so
+/// the walk fails before any FETCH instead of publishing a baseline missing
+/// a live message.
+#[tokio::test]
+async fn inventory_nonsticky_walk_refuses_a_search_answer_with_an_unmodelled_option() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let folder = crate::types::MailboxName::new("INBOX").unwrap();
+    let scope = crate::account::folder_scope(&folder);
+    let script = async {
+        let select = read_line(&mut server).await;
+        respond(
+            &mut server,
+            &format!(
+                "* FLAGS (\\Seen)\r\n* 2 EXISTS\r\n* 0 RECENT\r\n\
+                 * OK [UIDVALIDITY 5] epoch\r\n* OK [UIDNEXT 65538] next\r\n\
+                 * NO [UIDNOTSTICKY] temporary\r\n{} OK selected\r\n",
+                tag_of(&select)
+            ),
+        )
+        .await;
+        let search = read_line(&mut server).await;
+        assert!(search.contains("UID SEARCH ALL"), "{search}");
+        respond(
+            &mut server,
+            &format!(
+                "* ESEARCH UID ALL 1 COUNT 1 PARTIAL (1:1 65537)\r\n{} OK found\r\n",
+                tag_of(&search)
+            ),
+        )
+        .await;
+        let unexpected = read_line(&mut server).await;
+        panic!("an incomplete membership answer was acted on: {unexpected}");
+    };
+    let events = tokio::select! {
+        events = account.inventory_stream(scope).collect::<Vec<_>>() => events,
+        () = script => unreachable!("server script awaits any unexpected command"),
+    };
+    assert!(
+        matches!(events.as_slice(), [InventoryEvent::Terminated(_)]),
+        "expected the walk to fail without a page, got {events:?}"
+    );
+}
+
 #[tokio::test]
 async fn inventory_full_nonsticky_walk_fetches_all_uids_in_one_selection() {
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;

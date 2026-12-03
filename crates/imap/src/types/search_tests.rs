@@ -878,3 +878,28 @@ fn modseq_refuses_values_above_protocol_ceiling() {
     );
     assert!(SearchCriteria::new().mod_seq(u64::MAX).is_err());
 }
+
+/// A flagged answer is not membership and is refused with the
+/// non-fatal `Missing`: the reply completed with sound framing, so the
+/// connection stays usable. A best-effort reader still gets the matches.
+#[test]
+fn membership_refuses_an_answer_with_an_unmodelled_option() {
+    let flagged =
+        || SearchResult::<crate::types::Uid>::new(vec![4], None).with_unmodelled_options(true);
+    let error = flagged().into_membership().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::Error::Provider(crate::error::ProviderFailure::Missing(_))
+        ),
+        "{error:?}"
+    );
+    assert!(!error.is_connection_fatal());
+    assert_eq!(flagged().into_best_effort_ids(), vec![4]);
+    assert_eq!(
+        SearchResult::<crate::types::Uid>::new(vec![4], None)
+            .into_membership()
+            .unwrap(),
+        vec![4]
+    );
+}

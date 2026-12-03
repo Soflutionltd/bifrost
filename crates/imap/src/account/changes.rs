@@ -893,7 +893,9 @@ async fn search_all(
     account: &ImapAccount,
     conn: &crate::ImapConnection,
 ) -> Result<Vec<u32>, crate::Error> {
-    Ok(conn.uid_search("ALL", account.command_timeout()).await?.ids)
+    conn.uid_search("ALL", account.command_timeout())
+        .await?
+        .into_membership()
 }
 
 /// A run whose residual is empty ends on `[Page, Page]` with no `Final` batch

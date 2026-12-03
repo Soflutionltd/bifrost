@@ -669,6 +669,66 @@ async fn basic_cursor_derives_both_lanes_from_a_uid_search_diff() {
     let _server = script.await.unwrap();
 }
 
+/// The membership diff refuses an ESEARCH answer carrying a result option the
+/// client does not model: `PARTIAL` here names UID 1, which the `ALL` omits,
+/// and trusting the `ALL` would publish UID 1 as removed. Nothing is
+/// published and no checkpoint advances; the folder keeps its connection.
+#[tokio::test]
+async fn basic_diff_refuses_a_search_answer_with_an_unmodelled_option() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        respond(
+            &mut server,
+            &format!(
+                "{SELECT_PREAMBLE}\
+                 * 2 EXISTS\r\n\
+                 * OK [UIDVALIDITY 3] ok\r\n\
+                 * OK [UIDNEXT 11] ok\r\n\
+                 {} OK [READ-ONLY] EXAMINE done\r\n",
+                tag_of(&select)
+            ),
+        )
+        .await;
+
+        let search = read_line(&mut server).await;
+        assert!(search.contains("UID SEARCH ALL"), "got {search}");
+        respond(
+            &mut server,
+            &format!(
+                "* ESEARCH UID ALL 2 COUNT 1 PARTIAL (1:1 1)\r\n{} OK UID SEARCH done\r\n",
+                tag_of(&search)
+            ),
+        )
+        .await;
+        server
+    });
+
+    let events = collect_changes(
+        account,
+        cursor_for(&FolderCursor::Basic {
+            uidvalidity: crate::types::UidValidity::new(3).expect("nonzero epoch"),
+            uidnext: crate::types::Uid::new(10),
+            known_uids: UidSet::from_numbers([1, 2]),
+        }),
+    )
+    .await;
+
+    assert!(
+        matches!(events.last(), Some(SyncEvent::Terminated(_))),
+        "an incomplete membership answer must fail the run: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SyncEvent::Batch(_) | SyncEvent::Done(_))),
+        "nothing may be published from an incomplete membership answer: {events:?}"
+    );
+    let _server = script.await.unwrap();
+}
+
 #[tokio::test]
 async fn basic_unchanged_uidnext_and_count_skip_uid_search() {
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;

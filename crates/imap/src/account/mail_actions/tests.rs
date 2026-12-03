@@ -384,6 +384,19 @@ async fn partial_commit_delete_thread_attaches_once() {
 /// EXPUNGE, and the failure keeps both the COPY and the MarkedDeleted step.
 #[tokio::test]
 async fn bare_server_move_thread_refuses_expunge_over_foreign_deleted() {
+    bare_server_move_thread_refuses_expunge("* SEARCH 1 9").await;
+}
+
+/// The same guard when the `\Deleted` answer carries a result option the
+/// client does not model: the `ALL` alone is a subset of what this batch
+/// marked, but `PARTIAL` names foreign UID 9, so the answer is not complete
+/// membership and authorizes no EXPUNGE.
+#[tokio::test]
+async fn bare_server_move_thread_refuses_expunge_over_an_unmodelled_search_option() {
+    bare_server_move_thread_refuses_expunge("* ESEARCH UID ALL 1 PARTIAL (1:1 9)").await;
+}
+
+async fn bare_server_move_thread_refuses_expunge(deleted_reply: &'static str) {
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
     let mut parts = scripted_account_parts(conn, 1);
     let profile = crate::types::ServerProfile::new(Vec::new(), Vec::new());
@@ -412,7 +425,7 @@ async fn bare_server_move_thread_refuses_expunge_over_foreign_deleted() {
                 assert!(line.contains("UID SEARCH DELETED"), "{line}");
                 respond(
                     &mut server,
-                    &format!("* SEARCH 1 9\r\n{} OK searched\r\n", tag_of(&line)),
+                    &format!("{deleted_reply}\r\n{} OK searched\r\n", tag_of(&line)),
                 )
                 .await;
                 break;

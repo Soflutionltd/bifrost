@@ -381,8 +381,8 @@ impl ImapPoller {
                 .connection()
                 .uid_search(format!("UID {lo}:{hi}"), self.account.command_timeout())
                 .await
-                .map_err(|err| walk.error(err, ImapErrorContext::operation(op)))?
-                .ids;
+                .and_then(crate::types::SearchResult::into_membership)
+                .map_err(|err| walk.error(err, ImapErrorContext::operation(op)))?;
             found.retain(|uid| (lo..=hi).contains(uid));
             found.sort_unstable();
             found.dedup();

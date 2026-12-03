@@ -718,25 +718,19 @@ pub(super) async fn still_present(
     ) else {
         return Ok(HashSet::new());
     };
-    let result = conn.uid_search(format!("UID {operand}"), timeout).await?;
-    if result.unmodelled_options {
-        // The probe asked for no result options; one it cannot read may
-        // name the very matches whose omission would read as absence.
-        return Err(crate::Error::Provider(
-            crate::error::ProviderFailure::Protocol(
-                "UID SEARCH answered with a result option the client does not model".into(),
-            ),
-        ));
-    }
+    let found = conn
+        .uid_search(format!("UID {operand}"), timeout)
+        .await?
+        .into_membership()?;
     let probed: HashSet<u32> = uids.iter().copied().collect();
-    if result.ids.iter().any(|uid| !probed.contains(uid)) {
+    if found.iter().any(|uid| !probed.contains(uid)) {
         return Err(crate::Error::Provider(
             crate::error::ProviderFailure::Protocol(
                 "UID SEARCH returned a UID outside the probed set".into(),
             ),
         ));
     }
-    Ok(result.ids.into_iter().collect())
+    Ok(found.into_iter().collect())
 }
 
 /// The error for a requested UID that exists but whose FETCH answer could
