@@ -537,6 +537,7 @@ impl MessageBuilder {
             body,
             envelope,
             envelope_derived,
+            drop_bcc: res.drop_bcc,
         })
     }
 
@@ -592,6 +593,7 @@ pub struct Message {
     /// `MessageBuilder::envelope`. Recorded, not inferred: a stripped Bcc
     /// makes comparing the envelope with the headers unreliable.
     envelope_derived: bool,
+    drop_bcc: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -630,7 +632,8 @@ impl Message {
     /// header that silently disagrees with delivery is not allowed to
     /// arise; readdressing means rebuilding. With an explicit envelope the
     /// caller has already separated routing from headers, and address edits
-    /// are allowed.
+    /// are allowed, subject to the builder's Bcc policy. Adding a Bcc
+    /// field requires opting in with [`MessageBuilder::keep_bcc`].
     ///
     /// # Errors
     ///
@@ -644,6 +647,13 @@ impl Message {
         edit(&mut candidate)?;
         check_root_entity_owner(&candidate, &self.body)?;
         validate_originators(&candidate)?;
+        // A sender expects blind recipients to stay private when editing
+        // headers, including when routing was supplied separately.
+        if self.drop_bcc && candidate.get_raw(&header::Bcc::name()).is_some() {
+            return Err(EmailError::InvalidInput(
+                "adding a Bcc header after build requires MessageBuilder::keep_bcc".into(),
+            ));
+        }
         if self.envelope_derived {
             for name in [
                 header::From::name(),
@@ -1026,6 +1036,45 @@ mod test {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn explicit_envelope_header_edits_respect_bcc_policy() {
+        for keep_bcc in [false, true] {
+            let builder = Message::builder()
+                .from("me@example.org".parse().unwrap())
+                .envelope(
+                    crate::address::Envelope::new(
+                        None,
+                        vec!["recipient@example.org".parse().unwrap()],
+                    )
+                    .unwrap(),
+                );
+            let builder = if keep_bcc {
+                builder.keep_bcc()
+            } else {
+                builder
+            };
+            let mut message = builder.body(String::from("hi")).unwrap();
+            let envelope = message.envelope().clone();
+            let result = message.edit_headers(|headers| {
+                headers.set(header::Subject::from(String::from("edited")))?;
+                headers.set(header::Bcc("hidden@example.org".parse().unwrap()))
+            });
+
+            assert_eq!(result.is_ok(), keep_bcc);
+            assert_eq!(
+                message.headers().get_raw("Subject"),
+                keep_bcc.then_some("edited")
+            );
+            assert_eq!(
+                String::from_utf8(message.formatted())
+                    .unwrap()
+                    .contains("Bcc: hidden@example.org"),
+                keep_bcc
+            );
+            assert_eq!(message.envelope(), &envelope);
+        }
     }
 
     #[test]

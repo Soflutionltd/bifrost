@@ -99,7 +99,10 @@ angle brackets inside quoted strings and nested comments. The free function
 `first_message_id(raw)` borrows its result from the raw value, uses the same
 scanner and retains a trimmed bare-value fallback when there is no structural
 opening angle bracket. Empty or unfinished structural brackets do not become
-bare identifiers.
+bare identifiers. For outbound correlation, `HeaderMap::submission_message_id`
+selects the first structural ID and returns an error if any Message-ID field
+contains invalid UTF-8. This keeps the tolerant display decoding out of
+submission receipts.
 
 ## Submission envelope
 

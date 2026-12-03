@@ -1595,9 +1595,12 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   its save time as a provisional `Date`.
 - Draft submission reads its header block through `HeaderMap::parse`, with
   shared address-list parsing (quoted-pairs and RFC 2047 display names) and
-  `HeaderMap::message_ids`. `HeaderMap::submission_envelope` validates From,
+  `HeaderMap::submission_message_id`. `HeaderMap::submission_envelope` validates From,
   Sender, To, Cc, and Bcc; any rejected item returns `Request(Malformed)` before
-  SMTP submission. Repeated recipient headers retain wire order. Message IDs
+  SMTP submission. A Message-ID field containing invalid UTF-8 also returns
+  `Request(Malformed)` before SMTP submission, so a sender can correct the
+  field and the receipt never reports a display-decoded ID. Repeated recipient
+  headers retain wire order. Message IDs
   without angle brackets are not recognized and use a fresh sender-domain
   correlation fallback, shared with the MIME renderer. A single From wins over
   Sender so a shared mailbox receives its own bounces; without From, Sender

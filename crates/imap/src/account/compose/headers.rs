@@ -19,14 +19,9 @@ pub(super) fn parse_draft_for_submission(
     default_from: &bifrost_types::Address,
     op: AccountOperation,
 ) -> Result<ParsedDraft, AccountError> {
-    // Operate on bytes end-to-end: the transmitted body must be the
-    // verbatim draft octets. Decoding through `from_utf8_lossy` would
-    // turn any 8-bit / binary octet into U+FFFD on the wire while the
-    // Sent-folder APPEND keeps the original bytes - a silent divergence
-    // between what was sent and what is recorded. Header parsing only
-    // needs the names and the address-list / message-id values, which
-    // are ASCII-structured; we decode those lossily for parsing but
-    // never feed the decoded form back into the transmitted bytes.
+    // Copy the retained headers and body as bytes so SMTP and Sent keep
+    // the same payload. The sender needs a receipt that can be correlated
+    // with that message, so refuse an ID that needs display decoding.
     let (header_end, body_start) = split_header_body(raw);
     let header_block = &raw[..header_end];
 
@@ -38,9 +33,9 @@ pub(super) fn parse_draft_for_submission(
     let from = from.unwrap_or_else(|| default_from.clone());
 
     let message_id = headers
-        .message_ids("message-id")
-        .into_iter()
-        .next()
+        .submission_message_id()
+        .map_err(|detail| pim_malformed(op, detail))?
+        .map(str::to_owned)
         .unwrap_or_else(|| bifrost_mime::generate_message_id(&from));
 
     let body = strip_bcc_header(header_block, &raw[body_start..]);

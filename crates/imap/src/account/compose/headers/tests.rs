@@ -97,6 +97,20 @@ body text\r\n";
 }
 
 #[test]
+fn submission_rejects_message_id_with_invalid_utf8() {
+    let raw = b"To: recipient@example.test\r\nMessage-ID: (comment)\r\n\t<id\xff@example.test>\r\n\r\nbody";
+    for op in [AccountOperation::Send, AccountOperation::DraftSend] {
+        let error = parse_draft_for_submission(raw, &Address::bare("sender@example.test"), op)
+            .expect_err("the receipt must not contain a lossy identifier");
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Request(RequestErrorKind::Malformed)
+        );
+        assert_eq!(error.operation(), Some(op));
+    }
+}
+
+#[test]
 fn raw_submissions_without_message_id_get_distinct_correlation_ids() {
     let raw = b"From: shared@example.test\r\nSender: delegate@example.test\r\nTo: target@example.test\r\n\r\nbody";
     let default_from = Address::bare("default@example.test");

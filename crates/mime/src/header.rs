@@ -144,6 +144,27 @@ impl HeaderMap {
         first_message_id(raw)
     }
 
+    /// First structural Message-ID for a submission receipt.
+    ///
+    /// # Errors
+    ///
+    /// Any Message-ID field with invalid UTF-8 is refused because display
+    /// decoding can produce an identifier absent from the submitted bytes.
+    pub fn submission_message_id(&self) -> Result<Option<&str>, &'static str> {
+        let mut id = None;
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.lower == "message-id")
+        {
+            if entry.non_utf8 {
+                return Err("invalid UTF-8 in Message-ID");
+            }
+            id = id.or_else(|| first_structural_angle_token(&entry.value));
+        }
+        Ok(id)
+    }
+
     /// Extract structural angle-delimited IDs from every occurrence of a field.
     /// Unlike the single-ID convenience parser, lists require angle delimiters.
     pub fn message_ids(&self, name: &str) -> Vec<String> {

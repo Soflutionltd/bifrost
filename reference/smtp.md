@@ -1075,7 +1075,10 @@ was stripped is refused like any other change. The user expectation that
 settled it: mail reaches exactly the people the message shows, so a header
 that silently disagrees with delivery may not arise after build;
 readdressing means rebuilding. With an explicit envelope the caller already
-separated routing from headers, so address edits are allowed. A
+separated routing from headers, so address edits are allowed subject to
+the builder's Bcc policy. Without `keep_bcc()`, an edit that adds a Bcc
+field fails and leaves the headers unchanged. A sender expects blind
+recipients to stay private even when routing is supplied separately. A
 display-name edit after signing still invalidates a DKIM signature, as any
 header edit does.
 
