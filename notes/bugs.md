@@ -145,66 +145,30 @@ before build.
 
 **Reported by:** the JMAP draft replacement work (spar).
 
-Three limits of the JMAP `draft_update` replacement flow
-(`crates/jmap/src/sync/pim/draft_update.rs`, `draft_edit.rs`), each needing a
-ruling rather than a fix in place:
+Two limits of the JMAP `draft_update` replacement flow
+(`crates/jmap/src/sync/pim/draft_update.rs`, `draft_edit.rs`). Each needs a
+public addition to `crates/types`; neither can be closed honestly inside
+bifrost-jmap. The product answer is settled by the yardstick (an Outlook user
+who deletes an inline image expects it not sent; one whose save went
+unanswered expects no duplicate draft), so what remains is building the API.
 
 - A named inline resource (a Content-ID or Content-Location, no attachment
   disposition) cannot be removed. A full attachment list always keeps it,
   because no reading of the HTML proves it unused, so an image the user
-  deleted from the body stays as a hidden part. Removal needs an explicit
-  per-part operation or a `DraftPatch` field naming the parts to drop.
+  deleted from the body stays as a hidden part. `DraftPatch` cannot tell
+  "keep this named part" from "remove it", and reinterpreting the list would
+  silently drop resources callers rely on keeping. Needs an explicit removal
+  keyed to stored part identity, with a defined answer for an ambiguous
+  selector.
 - An uncertain replacement create records a Blocking `Created` with unknown
-  targets. The Message-ID minted for the replacement is not in the evidence,
-  so a consumer cannot find a replacement that may have landed except by hand.
-- The write legs share `write_leg_error` with the reschedule legs, and so
-  inherit the misclassification filed in `notes/todo.md` ("JMAP reschedule leg
-  classifier misjudges two error shapes"). A plain acknowledged HTTP refusal of
-  the replacement create becomes an uncertain Blocking create, and of the
-  destroy becomes `OriginalDraft::Unconfirmed` instead of `Retained`.
-
-## BUG-286 - A root MIME part can carry address fields the message envelope never sees
-
-**Reported by:** the raw-address-header fix (lateral; found in spar).
-
-`MessageBuilder::build` derives the envelope and removes Bcc from the
-message-level `Headers` only, but formatting writes the root `SinglePart` or
-`MultiPart` headers into the same top-level block
-(`crates/smtp/src/message/mod.rs`, root formatting;
-`crates/smtp/src/message/mimebody.rs`, part header builder). A root part
-carrying `To: bob@example.com` beside a message-level `To: alice@example.com`
-puts two To fields on the wire while the envelope holds only Alice, and a
-root-part Bcc escapes Bcc removal and goes to every recipient. Needs an owner
-for top-level address fields when a part becomes the message body. Not
-reproduced by a run.
-
-## BUG-287 - smtp address readers cannot read a group, so a raw group is invisible to the typed side
-
-**Reported by:** the raw-address-header fix (lateral; found in spar).
-
-Typed getters and `address_identities` (originator rule and edit freeze) read
-`raw_value` through strict `Mailboxes`, which rejects groups and comments,
-while the header-derived envelope reads the checked grammar, which accepts
-them. A raw `To: Team: alice@example.com;` therefore sends to Alice, reads as
-absent through `headers.get::<To>()`, and makes any later `edit_headers` call
-(an unrelated Subject edit included) fail because the freeze cannot parse the
-unchanged field. The builder's append now fails the build instead of silently
-replacing such a field; the reading side is still split. The fix shape is one
-checked address representation that keeps groups, used by getters, append,
-the originator rule, the freeze and the envelope. Related: the checked
-grammar accepts an unterminated group (a missing `;` only sets the strict
-error), so `Team: alice@example.com` passes as a recipient list.
-
-## BUG-288 - parse_header_block attaches continuations across skipped lines and decodes lossily
-
-**Reported by:** the raw-address-header fix (lateral; scout inventory).
-
-`parse_header_block` (`crates/mime/src/header.rs`) skips a colon-less line but
-still appends a following continuation line to the entry before it, and drops
-a leading continuation line with no previous entry silently. It also decodes
-with `String::from_utf8_lossy`, so an 8-bit octet in a draft header becomes
-U+FFFD in the envelope IMAP derives while the transmitted bytes keep the
-original octet. Both are view-versus-wire gaps on the inbound header reader.
+  targets. The Message-ID minted for the replacement (`mint_message_id`) is
+  not in the evidence, so a consumer cannot find a replacement that may have
+  landed except by hand. No partial-commit record has a typed slot for a
+  client correlation value, and `ErrorScope::Message` names a server
+  ObjectId, so it cannot carry one. Needs that slot on the uncertain create
+  leg. (JMAP could also query by the Message-ID itself to recover a positive
+  match, but an empty answer cannot authorize replay while the write may
+  still land, so the slot is still needed.)
 
 ## BUG-233 - Permission-masked EWS reads can establish a false destroy outcome
 
@@ -234,71 +198,141 @@ before treating a successful property write as a queue update.
 
 ## BUG-274 - Graph raw send cannot resume an import whose id was lost
 
-`send_raw_message` posts the caller's MIME octets as base64 to
-`/messages`. Graph's MIME create format does not accept the JSON extended
-property used to recover a structured send's draft. An acknowledged import
-without an id or a lost import answer still leaves an unnamed draft, and
-repeating the raw send can create another. Rewriting Message-ID would change
-caller content and can break signed mail. An existing Message-ID is optional
-and can identify several imports of the same MIME. Needs a way to recover a
-specific import while preserving the caller's bytes.
+An acknowledged MIME import without a usable id now records an unidentified,
+blocking Created step. An ambiguous import failure records an uncertain Created
+primary. The remaining gap is a handle that can identify that particular draft
+for `draft_send`. Graph's MIME create body carries the original octets in
+base64 and has no documented per-import correlation field. Message-ID can be
+absent or shared by repeated imports. A recovery design needs provider-backed
+correlation while preserving the caller's MIME bytes and existing Graph access.
 
-## BUG-275 - Graph structured send ignores a selected sending identity
+## BUG-307 - A foreign acknowledgement receipt is ordered against this ledger's own publications
 
-`message_from_send_request` in `crates/graph/src/account/pim/drafts.rs`
-does not project `SendRequest::identity` when `from` is omitted, despite the
-request contract. Before the saved-draft fix it copied the identity into a
-projection that ignored it. Align structured sends with the identity contract
-and check precedence against the shared-mailbox `SendAs` modes.
+**Reported by:** the cross-restart receipt identity fix (lateral, from a spar
+review; read from source, not reproduced by a test).
 
-## BUG-283 - IMAP fresh reservations cannot reclaim sibling idle capacity
+Receipt IDENTITY now carries the minting ledger's random issuer, but several
+sites still ORDER tokens by raw publication number across issuers, and a
+foreign receipt (an earlier attachment or an earlier process, whose segment
+can be lower, equal or higher) has no meaningful order against this ledger's
+ids. In `crates/sync/src/cursor/coverage.rs`, `settle_in` raises the
+`persisted` watermark for any same-account token, so a replayed foreign
+receipt with a higher number makes a later local retry with no pending claim
+answer `AlreadyPersisted` for a write that never landed;
+`invalidate_scope_backfill` (a published door) accepts a foreign ceiling and
+compares it numerically; the backfill-only fence in `claim_in` compares
+foreign numbers raw. In `crates/sync/src/control.rs`, `announce_durable` keeps
+the higher token, so a foreign change receipt the writer really persisted can
+lose the snapshot to a lower-ranked local one (the store holds the foreign
+checkpoint while `pause` reports the local one), or keep a later local commit
+out of it. A snapshot fix needs `AckPersistOutcome::Durable` split into a
+committed write and an already-persisted answer, since only a committed write
+may replace the snapshot. The store-side rewind by a foreign replay is the
+separate prior-attachment replay item in `notes/todo.md`.
 
-**Reported by:** the overlapping IMAP ordinary checkout fix (lateral).
+## BUG-308 - A ledger that mints 2 to the 32 publications spills into the next segment
 
-`PoolInner::reserve_fresh` in `crates/imap/src/account/pool.rs` waits on the
-shared session semaphore and the local pool's idle queue. It backs push and
-selected-member replacement. At cap two, three overlapping opens can leave
-the oldest pool empty and both newer pools holding one parked member each:
-the third open reclaims the oldest primed member. The oldest pool can then
-reserve its shared push slot but cannot start a fresh session while both
-sibling sessions stay parked. The ordinary checkout fix reclaims sibling
-capacity only for ordinary checkout.
+**Reported by:** the cross-restart receipt identity fix scout (lateral; read
+from source, not reproduced or sized).
 
-## BUG-289 - A receipt saved before a process restart can name a live publication of the new process
+`PublicationMint::issue` in `crates/sync/src/cursor/coverage.rs` advances the
+whole packed `u64` with `wrapping_add`, and fence burns consume the same
+sequence, so after 2 to the 32 mints in one attachment the counter carries
+into the segment bits, where the next ledger of the process mints, and the
+in-process numeric ordering of fences and snapshots breaks. Identity is not
+affected, since it rides the receipt's issuer. Make the boundary explicit:
+refuse or re-segment at exhaustion rather than spill.
 
-**Reported by:** the provider-deletion purge and ack-validation fix (lateral,
-from a spar review; verified in source, not reproduced by a test).
+## BUG-309 - A repair acknowledgement whose store write fails is answered Ok on retry
 
-`PendingCoverage`'s instance segment comes from `NEXT_LEDGER_ID` in
-`crates/sync/src/cursor/coverage.rs`, a process-static counter that starts at
-zero, and `AckToken` equality and hashing use only the publication number and
-the account. A consumer persists receipts across a process restart, so a
-receipt minted by the previous process's first ledger carries the same
-segment the new process's first ledger uses: `minted_here` answers true for
-it, and its number can equal a live publication's. Consequences wherever the
-token is looked up by identity: `claim_in` can `Apply` the live publication's
-claim to the old receipt's checkpoint (same stream), the foreign-backfill
-withholding in `persist_ack_request` is skipped, and a store-failure
-retirement (`retire_publication`) can free the live publication's capacity.
-The ack path now binds a receipt to its exact checkpoint before retiring on a
-store failure, which narrows but does not close the last case: an identical
-checkpoint reissued by the new process still collides. Fix: an issuer
-identity that is distinct across restarts (random per `PendingCoverage`, or a
-durable counter) in the receipt and in token equality and lookup.
+**Reported by:** the unloaded-ledger ack fix (lateral, from a spar review;
+verified from source, not reproduced by a test).
 
-## BUG-290 - An acknowledgement refused because the ledger never loaded leaves its publication pending
+`Writer::acknowledge_publication` in `crates/sync/src/engine/writer/repair.rs`
+removes the parked resolutions from `pending_repairs` before
+`apply_repair_resolutions` runs. When that store write fails the consumer gets
+`AckStore`, but a retry of the same acknowledgement replays from its receipt,
+finds no parked resolutions, takes the ack-first branch, records the
+publication as acknowledged and answers `Ok`, so the repair stays owed while
+the consumer believes it landed. The unloaded-ledger path keeps the
+resolutions parked and is not affected.
 
-**Reported by:** the provider-deletion purge scout and a cold review (lateral;
-read from source, consequence not reproduced by a test).
+## BUG-310 - Gmail draft_send keeps a Date field spelled with whitespace before its colon
 
-`WriterRequest::reject_unloaded` in `crates/sync/src/engine/writer/protocol.rs`
-answers an `Ack` with `Error::AckStore` and retires nothing, while `Writer::ack`
-retires the publication on every store failure after a valid
-acknowledgement, and `reference/sync.md` documents `retire_publication` as
-fired when "the ack was processed but produced nothing durable", because a
-pending entry gates every later `pause` / `checkpoint_now`. An acknowledgement
-dequeued while the writer cannot load its ledger therefore keeps its boundary
-registration and backfill capacity charged although the consumer was told the
-write failed. Any fix must run the request-only validation first
-(`validate_ack_request` in `acknowledge.rs`), so a receipt naming a sibling
-still retires nothing.
+**Reported by:** the SMTP header wire scout (lateral; read from source, not
+reproduced by a test).
+
+`restamp_draft_date` in `crates/google/src/account/pim/compose.rs` prepends a
+fresh `Date:` and drops existing Date lines by comparing the bytes before the
+colon to `date` without trimming, so an obsolete-syntax `Date :` field (RFC 5322
+section 4.5 allows WSP before the colon) survives and the sent message
+carries two Date fields, one of them the stale draft date. IMAP's twin
+(`header_name_is` in `crates/imap/src/account/compose/headers.rs`) trims the
+name and removes it.
+
+## BUG-298 - Editing an explicit-envelope message can reintroduce Bcc without keep_bcc
+
+**Reported by:** the root MIME address fix (lateral; verified from source).
+
+`MessageBuilder::build` in `crates/smtp/src/message/mod.rs` strips Bcc by
+default but does not retain that policy on `Message`. With an explicit
+envelope, `Message::edit_headers` accepts a newly added Bcc and
+`Message::formatted` writes it to every recipient, even though the builder
+never opted into `keep_bcc`. Decide how to carry the default privacy policy
+through edits while preserving the explicit opt-in for EML and transports
+that route from headers.
+
+## BUG-299 - Invalid UTF-8 in a raw Message-ID can supply a different submission receipt ID
+
+**Reported by:** the MIME header decoding fix (lateral; verified from source).
+
+`HeaderMap::message_ids` in `crates/mime/src/header.rs` extracts identifiers
+from the display view. IMAP's `parse_draft_for_submission` in
+`crates/imap/src/account/compose/headers.rs` uses that value for the receipt
+while copying the original header bytes into the outgoing message. A value
+such as `<id\xff@example.test>` can therefore produce an identifier whose
+UTF-8 spelling does not occur in the transmitted or saved message. Resolve
+how a raw submission should report an unusable caller-supplied Message-ID.
+
+## BUG-304 - A JMAP problem document overrides the wire status in recovery advice
+
+**Reported by:** the JMAP write-leg classifier fix (lateral; found in spar,
+verified from source).
+
+`convert_problem` in `crates/jmap/src/sync/error.rs` prefers the problem
+body's `status` member over the HTTP status, and a recognized problem `type`
+(such as `notRequest`) selects a protocol leaf before the HTTP status is
+consulted at all. A wire 429 whose body is a JMAP problem document therefore
+loses its throttle recovery and `Retry-After` hint, even when both statuses
+say 429. Write-leg application is unaffected (the leg classifier reads the
+wire), but retry advice is wrong. The wire response should drive HTTP
+recovery and a consistent problem document only refine the diagnosis.
+
+## BUG-305 - A JMAP write refused with 429 reads uncertain if the deadline fires while its body drains
+
+**Reported by:** the JMAP write-leg classifier fix (lateral; found in spar,
+not reproduced by a run).
+
+When a total deadline expires while bifrost-net drains a 429's diagnostic
+body, net returns an acknowledged `Timeout` inside `AttemptHistory` with the
+429 kept as earlier evidence and an `Acknowledged` verdict.
+`bifrost_net::Error::proves_refusal` looks at the terminal `Timeout` and says
+false, so the JMAP write leg reads Uncertain for a write the server refused.
+Conservative, so no duplicate can result, but the user is told to check a
+save that never ran. A fix belongs in net's completion evidence (the refusal
+must survive into the classification), not in a JMAP-side reconstruction.
+
+## BUG-306 - JMAP immediate send still reads every HTTP 5xx on a submission as uncertain
+
+**Reported by:** the JMAP write-leg classifier fix (lateral; verified from
+source).
+
+The reschedule replacement create now follows the shared write-leg classifier,
+where a 501 is a proven refusal (`bifrost_net::is_proven_refusal`). The
+immediate-send boundary (`submission_create_error` in
+`crates/jmap/src/sync/pim/submission.rs`) still uses
+`Application::from_http_submission`, which raises every 5xx, including 501,
+and takes the status from a problem body when the wire gives none. Two JMAP
+submission paths therefore disagree on a 501. Decide whether immediate send
+adopts the write-leg rule; `from_http_submission` is in `crates/types` and has
+other providers' callers.
