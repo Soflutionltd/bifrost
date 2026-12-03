@@ -444,6 +444,9 @@ impl ImapPoller {
                 op,
                 RAW_FETCH_BUDGET,
                 super::blob::UidPersistence::Sticky,
+                // The poller returns one assembled `Bytes`, so ranged reads
+                // would buy it nothing but round trips.
+                super::blob::RawReadMode::Whole,
                 &tx,
             )
             .await

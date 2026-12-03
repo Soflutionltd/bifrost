@@ -627,15 +627,21 @@ The unit of delivery and backpressure is a complete `FetchResponse`, not a
 literal chunk. `WireReader::read_one_limited` waits for
 `response_frame_len_limited` to find the response's final CRLF before invoking
 the complete-mode parser. `dispatch_response_loop` then applies side effects
-and routes that response to the consumer. `account::blob::run_fetch` splits
-that completed response into body sections; `open_raw_rfc822` therefore also
-buffers a whole response before emitting any body bytes. A bounded channel
-limits response count, not the memory or latency of one response.
+and routes that response to the consumer. A bounded channel limits response
+count, not the memory or latency of one response.
 
-Incremental body delivery requires a separate chunk-aware decoding and
-dispatch contract that preserves UID/section identity, response side-effect
-ordering, tagged completion failures, and framing when a receiver disappears
-mid-literal. Removing the framing pre-check alone cannot provide it: the nom
+The one consumer that wants body bytes before the whole message, the raw read
+behind `open_raw_rfc822`, gets them by asking for less per response instead:
+it reads `BODY.PEEK[]<offset.RAW_CHUNK>` ranges (4 MiB), so a compliant server
+can make the reader buffer one range and the first batch arrives after the
+first range (see the blob section). Every other body consumer (hydration,
+drafts, the poller's `fetch_raw`) assembles or parses the whole body anyway.
+Within one literal there is still no incremental delivery, and none is
+planned: a chunk-aware decoding and dispatch contract would have to preserve
+UID/section identity (which a server may send after the literal, since
+FETCH attributes come in any order), response side-effect ordering, tagged
+completion failures, and framing when a receiver disappears mid-literal.
+Removing the framing pre-check alone cannot provide it: the nom
 parser builds an owned response and treats truncated input as a parse error.
 Likewise, standalone borrowed-input parsers must copy body octets to return
 owned `Bytes`; callers with owned backing already have `parse_response_bytes`.
@@ -1768,7 +1774,16 @@ Output ordering is therefore input-window order, then folder display-name order 
 
 ### Blob openers
 
-`AccountCapabilities::blob_range` is `BlobRangeSupport::No` and `open_blob` / `open_blob_range` return `Unsupported`. IMAP can fetch a `BODY[]` section by range, but nothing in inventory or hydration mints a `BlobHandle` for a MIME part, so there is no handle a caller could hand back to an opener. `blob.rs` therefore serves only `open_raw_rfc822`, which streams the whole message via `BODY.PEEK[]`: the FETCH runs through the bounded streaming lane (`uid_fetch_stream_budgeted`), passing the remaining `RAW_FETCH_BUDGET` to the reader. The wire parser charges all literals in each FETCH response against that remaining amount before decoding, so an over-budget response is rejected before the literal is materialized. The consumer's back-pressure still reaches the socket through the driver's `OwnedPermit` reservation. The account drain retains a post-decode `ResultLimit::Fetch` check as a defensive guard. The whole body (`BODY[]`, no origin) of the requested UID is emitted as one `Bytes` page after its FETCH response has been buffered and decoded. The outcome is judged over the whole command after the tagged completion, not per response: responses for other UIDs are ignored, a body-less fragment for the UID (an unsolicited FLAGS update) beside the body is fine, an identical repeated body is emitted once, and a conflicting repeat, a NIL body, or the UID answered with no body at all is `ProviderFailure::Protocol`. A tagged OK with no response for the UID means the message was expunged: the stream terminates `NotFound(Message)` keyed by the submitted id, never `Done` with zero batches. A zero-octet body is a delivered message. The command future stays authoritative for the wire outcome, as in inventory / CONDSTORE. Decoded attachment bytes nevertheless reach `FullWithBlobs` inline; that is not a resumable blob lane. Building the real capability is filed as imap-G1 and is being built in stages.
+`AccountCapabilities::blob_range` is `BlobRangeSupport::No` and `open_blob` / `open_blob_range` return `Unsupported`. IMAP can fetch a `BODY[]` section by range, but nothing in inventory or hydration mints a `BlobHandle` for a MIME part, so there is no handle a caller could hand back to an opener. `blob.rs` therefore serves only `open_raw_rfc822`, which streams the whole message as consecutive `BODY.PEEK[]<offset.RAW_CHUNK>` ranges (`RawReadMode::Chunked`; 4 MiB) on one checkout of the selected folder, each through the bounded streaming lane (`uid_fetch_stream_budgeted`). Against a compliant server each response carries at most one range, and each range is one `Bytes` batch emitted as soon as its response is parsed; the output channel holds two batches, so with one range in flight the read holds at most three ranges while its consumer lags. Rules a consumer relies on:
+
+- A range answer must name the UID, the empty section, the exact requested origin, a non-NIL value and at most the requested octets; anything else is `ProviderFailure::Protocol`, except that an answer whose literal also crosses the command's framing allowance is refused at its marker as `ResultLimit::Fetch`. A shorter range ends the read after its tagged OK; an empty range past the first is the end, not a batch; a zero-octet first range is a delivered empty message (one empty batch).
+- The offset advances only on tagged OK. A failure after a published range terminates the stream, never `Done`, so a prefix never reads as a message. A tagged OK with no response for the UID, on any range, means the message was expunged: `NotFound(Message)` keyed by the submitted id. A user opening a message deleted elsewhere sees it gone, not a truncated download.
+- A server that ignores the range answers `BODY[]` without an origin on the first command. A reply longer than the range cannot be a slice and is accepted as the message. A reply no longer than the range might be a prefix cut without saying so: it is dropped unpublished and the message is re-read with one unranged `BODY.PEEK[]` (a silently truncated download is worse than one buffered read). An originless reply after the first range, or an originless reply beside an exact-origin one, is a protocol violation.
+- `RAW_FETCH_BUDGET` (256 MiB) bounds accepted octets across ranges. The first command's framing allowance is the whole budget (so the whole-body answer above can be framed, and a hostile peer gets today's single-literal bound); later commands get two ranges, capped by the body octets the read has not yet been sent (every body literal of every command, repeats and other UIDs included, is charged against the budget), so identical repeats cannot multiply the read's wire cost. At exactly the budget a one-octet probe (`<offset.1>`, allowance 1) tells an exact-size message (empty answer) from an over-budget one (`ResultLimit::Fetch`; the probe octet is never published).
+- Within one command, responses for other UIDs are ignored, a body-less fragment for the UID beside the body is fine, an identical repeat at the same origin is dropped, and a conflicting repeat, a NIL body, or the UID answered with no body is `ProviderFailure::Protocol`.
+- The output slot is reserved before each command is issued, so a slow consumer delays the next range rather than stalling an in-flight command under its timeout. Each command has the ordinary command timeout; the whole read has none, since a large download over a slow link should finish.
+
+The poller's `fetch_raw` returns one assembled `Bytes`, so it reads with one unranged command (`RawReadMode::Whole`) through the same selection and identity checks. The wire parser charges all literals in each FETCH response against the command's allowance before decoding, so an over-allowance response is rejected before the literal is materialized. The command future stays authoritative for the wire outcome, as in inventory / CONDSTORE. Decoded attachment bytes nevertheless reach `FullWithBlobs` inline; that is not a resumable blob lane. Building the real capability is filed as imap-G1 and is being built in stages.
 
 **imap-G1 stage 1 (`account/parts.rs`) - foundation, deliberately unwired.**
 Two pieces exist and are exercised by tests, but nothing in the blob lane calls

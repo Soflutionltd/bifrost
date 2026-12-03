@@ -1773,7 +1773,7 @@ mod tests {
             respond(
                 &mut peer,
                 &format!(
-                    "* 1 FETCH (UID 1 BODY[] {{4}}\r\ndata)\r\n{} OK fetched\r\n",
+                    "* 1 FETCH (UID 1 BODY[]<0> {{4}}\r\ndata)\r\n{} OK fetched\r\n",
                     tag_of(&command)
                 ),
             )

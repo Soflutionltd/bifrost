@@ -92,8 +92,11 @@ async fn open_raw_rfc822_emits_chunks_before_the_tagged_completion() {
         .await;
 
         let fetch = read_line(&mut server).await;
-        assert!(fetch.contains("FETCH"), "expected UID FETCH, got {fetch}");
-        respond(&mut server, "* 1 FETCH (UID 7 BODY[] {5}\r\nhello)\r\n").await;
+        assert!(
+            fetch.contains("BODY.PEEK[]<0.4194304>"),
+            "expected a ranged UID FETCH, got {fetch}"
+        );
+        respond(&mut server, "* 1 FETCH (UID 7 BODY[]<0> {5}\r\nhello)\r\n").await;
         // Nothing more until the consumer has seen the first chunk.
         gate_rx.await.expect("the consumer must reach the gate");
         respond(
@@ -125,16 +128,21 @@ async fn open_raw_rfc822_emits_chunks_before_the_tagged_completion() {
     gate_tx.send(()).expect("the script is still running");
 
     let mut rest = Vec::new();
+    let mut done = false;
     while let Some(event) = tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await
         .expect("the stream must finish")
     {
         match event {
             SyncEvent::Batch(batch) => rest.extend(batch.items),
-            SyncEvent::Done(_) => break,
+            SyncEvent::Done(_) => {
+                done = true;
+                break;
+            }
             other => panic!("unexpected event: {other:?}"),
         }
     }
+    assert!(done, "a short first range completes the read with Done");
     assert!(rest.is_empty(), "one message body, emitted once: {rest:?}");
     let _server = script.await.unwrap();
 }
@@ -174,8 +182,11 @@ async fn a_raw_read_ignores_responses_for_other_uids() {
 async fn a_raw_read_refuses_a_missing_or_conflicting_body() {
     for answer in [
         "* 1 FETCH (UID 7 FLAGS (\\Seen))\r\n",
-        "* 1 FETCH (UID 7 BODY[] NIL)\r\n",
-        "* 1 FETCH (UID 7 BODY[] {3}\r\nabc)\r\n* 1 FETCH (UID 7 BODY[] {3}\r\nxyz)\r\n",
+        "* 1 FETCH (UID 7 BODY[]<0> NIL)\r\n",
+        "* 1 FETCH (UID 7 BODY[]<0> {3}\r\nabc)\r\n* 1 FETCH (UID 7 BODY[]<0> {3}\r\nxyz)\r\n",
+        // An exact-origin answer beside an originless one for the same UID
+        // is never resolved by the whole-body fallback.
+        "* 1 FETCH (UID 7 BODY[]<0> {3}\r\nabc)\r\n* 1 FETCH (UID 7 BODY[] {3}\r\nabc)\r\n",
     ] {
         let events = raw_read_events(answer).await;
         assert!(
@@ -193,17 +204,317 @@ async fn a_raw_read_refuses_a_missing_or_conflicting_body() {
 /// once.
 #[tokio::test]
 async fn a_raw_read_delivers_an_empty_body_and_tolerates_an_identical_repeat() {
-    let events = raw_read_events("* 1 FETCH (UID 7 BODY[] {0}\r\n)\r\n").await;
+    let events = raw_read_events("* 1 FETCH (UID 7 BODY[]<0> {0}\r\n)\r\n").await;
     assert!(
         matches!(events.as_slice(), [SyncEvent::Batch(b), SyncEvent::Done(_)] if b.items == vec![bytes::Bytes::new()]),
         "{events:?}"
     );
     let events = raw_read_events(
-        "* 1 FETCH (UID 7 BODY[] {3}\r\nabc)\r\n* 1 FETCH (UID 7 BODY[] {3}\r\nabc)\r\n",
+        "* 1 FETCH (UID 7 BODY[]<0> {3}\r\nabc)\r\n* 1 FETCH (UID 7 BODY[]<0> {3}\r\nabc)\r\n",
     )
     .await;
     assert!(
         matches!(events.as_slice(), [SyncEvent::Batch(_), SyncEvent::Done(_)]),
         "{events:?}"
     );
+}
+
+/// Read UID 7 through the ranged raw-read core with a tiny `range`, answering
+/// each command in turn. Each answer is the untagged text plus the tagged
+/// status, with `{tag}` standing for the command's tag. Returns the outcome,
+/// the published batches and the command lines the server saw after EXAMINE.
+async fn ranged_read(
+    budget: usize,
+    range: usize,
+    answers: Vec<&'static str>,
+) -> (
+    Result<crate::account::blob::RawFetchOutcome, crate::account::blob::BlobError>,
+    Vec<bytes::Bytes>,
+    Vec<String>,
+) {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_account(conn, 1);
+    let folder = crate::types::MailboxName::new("INBOX").unwrap();
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        respond(
+            &mut server,
+            &format!(
+                "* FLAGS (\\Seen)\r\n* 1 EXISTS\r\n* 0 RECENT\r\n\
+                 * OK [UIDVALIDITY 5] ok\r\n{} OK [READ-ONLY] done\r\n",
+                tag_of(&select)
+            ),
+        )
+        .await;
+        let mut seen = Vec::new();
+        for answer in answers {
+            let line = read_line(&mut server).await;
+            respond(&mut server, &answer.replace("{tag}", tag_of(&line))).await;
+            seen.push(line);
+        }
+        (server, seen)
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let read = async move {
+        crate::account::blob::run_fetch(
+            &account,
+            &folder,
+            (
+                None,
+                crate::types::UidValidity::new(5).expect("valid protocol test value"),
+            ),
+            7,
+            AccountOperation::OpenRawRfc822,
+            budget,
+            crate::account::blob::UidPersistence::Session,
+            crate::account::blob::RawReadMode::Chunked { range },
+            &tx,
+        )
+        .await
+    };
+    let collect = async {
+        let mut items = Vec::new();
+        while let Some(event) = rx.recv().await {
+            if let SyncEvent::Batch(batch) = event {
+                items.extend(batch.items);
+            }
+        }
+        items
+    };
+    let (outcome, items) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(read, collect)
+    })
+    .await
+    .expect("the ranged read must finish");
+    let (_server, seen) = script.await.unwrap();
+    (outcome, items, seen)
+}
+
+fn is_protocol(
+    outcome: &Result<crate::account::blob::RawFetchOutcome, crate::account::blob::BlobError>,
+) -> bool {
+    matches!(
+        outcome,
+        Err(crate::account::blob::BlobError::Imap(
+            crate::Error::Provider(crate::error::ProviderFailure::Protocol(_))
+        ))
+    )
+}
+
+/// A message longer than one range is read range by range, each published as
+/// its own batch, and a short range ends it.
+#[tokio::test]
+async fn a_raw_read_walks_the_body_in_ranges() {
+    let (outcome, items, seen) = ranged_read(
+        1024,
+        4,
+        vec![
+            "* 1 FETCH (UID 7 BODY[]<0> {4}\r\nhell)\r\n{tag} OK done\r\n",
+            "* 1 FETCH (UID 7 BODY[]<4> {4}\r\no wo)\r\n{tag} OK done\r\n",
+            "* 1 FETCH (UID 7 BODY[]<8> {3}\r\nrld)\r\n{tag} OK done\r\n",
+        ],
+    )
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(crate::account::blob::RawFetchOutcome::Delivered)
+        ),
+        "{:?}",
+        outcome.is_ok()
+    );
+    assert_eq!(
+        items,
+        [&b"hell"[..], b"o wo", b"rld"].map(bytes::Bytes::from_static)
+    );
+    for (line, range) in seen.iter().zip(["<0.4>", "<4.4>", "<8.4>"]) {
+        assert!(line.contains(&format!("BODY.PEEK[]{range}")), "{line}");
+    }
+}
+
+/// A body that is an exact multiple of the range ends on an empty range,
+/// which is not a batch.
+#[tokio::test]
+async fn a_raw_read_ends_on_an_empty_range() {
+    let (outcome, items, seen) = ranged_read(
+        1024,
+        4,
+        vec![
+            "* 1 FETCH (UID 7 BODY[]<0> {4}\r\nabcd)\r\n{tag} OK done\r\n",
+            "* 1 FETCH (UID 7 BODY[]<4> \"\")\r\n{tag} OK done\r\n",
+        ],
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        Ok(crate::account::blob::RawFetchOutcome::Delivered)
+    ));
+    assert_eq!(items, [bytes::Bytes::from_static(b"abcd")]);
+    assert_eq!(seen.len(), 2);
+}
+
+/// A message expunged after a prefix was published is `Absent`, which the
+/// raw read reports as the message having disappeared, never as a complete
+/// download of the prefix. A tagged failure after a published range is an
+/// error for the same reason.
+#[tokio::test]
+async fn a_raw_read_that_loses_its_message_mid_body_is_not_delivered() {
+    let (outcome, items, _) = ranged_read(
+        1024,
+        4,
+        vec![
+            "* 1 FETCH (UID 7 BODY[]<0> {4}\r\nabcd)\r\n{tag} OK done\r\n",
+            "{tag} OK done\r\n",
+        ],
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        Ok(crate::account::blob::RawFetchOutcome::Absent)
+    ));
+    assert_eq!(items, [bytes::Bytes::from_static(b"abcd")]);
+
+    let (outcome, _, _) = ranged_read(
+        1024,
+        4,
+        vec![
+            "* 1 FETCH (UID 7 BODY[]<0> {4}\r\nabcd)\r\n{tag} OK done\r\n",
+            "{tag} NO gone\r\n",
+        ],
+    )
+    .await;
+    assert!(outcome.is_err());
+}
+
+/// A server that ignores the range and answers the whole body: a reply
+/// longer than the range cannot be a slice and is the message; a short
+/// originless reply might be a silently cut prefix, so it is dropped
+/// unpublished and the message is read whole.
+#[tokio::test]
+async fn a_raw_read_survives_a_server_that_ignores_the_range() {
+    let (outcome, items, seen) = ranged_read(
+        1024,
+        4,
+        vec!["* 1 FETCH (UID 7 BODY[] {11}\r\nhello world)\r\n{tag} OK done\r\n"],
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        Ok(crate::account::blob::RawFetchOutcome::Delivered)
+    ));
+    assert_eq!(items, [bytes::Bytes::from_static(b"hello world")]);
+    assert_eq!(seen.len(), 1);
+
+    let (outcome, items, seen) = ranged_read(
+        1024,
+        4,
+        vec![
+            "* 1 FETCH (UID 7 BODY[] {4}\r\nhell)\r\n{tag} OK done\r\n",
+            "* 1 FETCH (UID 7 BODY[] {11}\r\nhello world)\r\n{tag} OK done\r\n",
+        ],
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        Ok(crate::account::blob::RawFetchOutcome::Delivered)
+    ));
+    assert_eq!(items, [bytes::Bytes::from_static(b"hello world")]);
+    assert!(
+        seen[1].contains("BODY.PEEK[]") && !seen[1].contains("BODY.PEEK[]<"),
+        "{}",
+        seen[1]
+    );
+}
+
+/// A ranged answer at the wrong origin, longer than requested, or without
+/// its origin after the first range is the server's protocol violation.
+#[tokio::test]
+async fn a_raw_read_refuses_a_misframed_range() {
+    for second in [
+        "* 1 FETCH (UID 7 BODY[]<5> {4}\r\nefgh)\r\n{tag} OK done\r\n",
+        "* 1 FETCH (UID 7 BODY[]<4> {5}\r\nefghi)\r\n{tag} OK done\r\n",
+        "* 1 FETCH (UID 7 BODY[] {4}\r\nefgh)\r\n{tag} OK done\r\n",
+    ] {
+        let (outcome, _, _) = ranged_read(
+            1024,
+            4,
+            vec![
+                "* 1 FETCH (UID 7 BODY[]<0> {4}\r\nabcd)\r\n{tag} OK done\r\n",
+                second,
+            ],
+        )
+        .await;
+        assert!(is_protocol(&outcome), "{second:?}");
+    }
+}
+
+/// The budget bounds what the whole read may be sent, not only what it
+/// accepts: octets a peer wasted repeating one range are not granted again
+/// to the next.
+#[tokio::test]
+async fn a_raw_read_charges_repeated_ranges_against_its_budget() {
+    let (outcome, items, _) = ranged_read(
+        8,
+        4,
+        vec![
+            "* 1 FETCH (UID 7 BODY[]<0> {4}\r\nabcd)\r\n\
+             * 1 FETCH (UID 7 BODY[]<0> {4}\r\nabcd)\r\n{tag} OK done\r\n",
+            "* 1 FETCH (UID 7 BODY[]<4> {4}\r\nefgh)\r\n{tag} OK done\r\n",
+        ],
+    )
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            Err(crate::account::blob::BlobError::Imap(
+                crate::Error::ResultLimit(crate::error::ResultLimit::Fetch { .. })
+            ))
+        ),
+        "{:?}",
+        outcome.is_ok()
+    );
+    assert_eq!(items, [bytes::Bytes::from_static(b"abcd")]);
+}
+
+/// At the cumulative budget a one-octet probe tells a message of exactly the
+/// budget (empty answer) from one past it, whose extra octet is never
+/// published.
+#[tokio::test]
+async fn a_raw_read_probes_one_octet_at_its_budget() {
+    let (outcome, items, seen) = ranged_read(
+        4,
+        4,
+        vec![
+            "* 1 FETCH (UID 7 BODY[]<0> {4}\r\nabcd)\r\n{tag} OK done\r\n",
+            "* 1 FETCH (UID 7 BODY[]<4> \"\")\r\n{tag} OK done\r\n",
+        ],
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        Ok(crate::account::blob::RawFetchOutcome::Delivered)
+    ));
+    assert_eq!(items, [bytes::Bytes::from_static(b"abcd")]);
+    assert!(seen[1].contains("BODY.PEEK[]<4.1>"), "{}", seen[1]);
+
+    let (outcome, items, _) = ranged_read(
+        4,
+        4,
+        vec![
+            "* 1 FETCH (UID 7 BODY[]<0> {4}\r\nabcd)\r\n{tag} OK done\r\n",
+            "* 1 FETCH (UID 7 BODY[]<4> {1}\r\ne)\r\n{tag} OK done\r\n",
+        ],
+    )
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            Err(crate::account::blob::BlobError::Imap(
+                crate::Error::ResultLimit(crate::error::ResultLimit::Fetch { limit: 4, .. })
+            ))
+        ),
+        "{:?}",
+        outcome.is_ok()
+    );
+    assert_eq!(items, [bytes::Bytes::from_static(b"abcd")]);
 }

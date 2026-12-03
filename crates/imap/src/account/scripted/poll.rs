@@ -270,6 +270,7 @@ async fn a_raw_message_read_stops_at_its_byte_budget() {
             bifrost_types::AccountOperation::OpenRawRfc822,
             3,
             crate::account::blob::UidPersistence::Session,
+            crate::account::blob::RawReadMode::Whole,
             &tx,
         ),
     )
@@ -344,6 +345,7 @@ async fn a_uid_the_operand_cannot_carry_never_reaches_the_fetch() {
             bifrost_types::AccountOperation::OpenRawRfc822,
             1024,
             crate::account::blob::UidPersistence::Session,
+            crate::account::blob::RawReadMode::Whole,
             &tx,
         ),
     )
