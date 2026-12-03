@@ -630,7 +630,11 @@ learns blind recipients:
 - `draft_create`, `draft_update`, `draft_discard`, `draft_send` call
   Gmail drafts endpoints. `draft_update` fetches the draft in `full`,
   projects editable fields into `MailDocument`, applies the patch, then
-  replaces the draft with the re-rendered raw MIME.
+  replaces the draft with the re-rendered raw MIME. A patch selecting a
+  sending identity without a From override saves that identity's send-as
+  address as From, so users see the delegated sender they selected. An
+  explicit From wins, and an explicit clear uses the account default.
+  Omitting both fields preserves the stored From when present.
 - `attachment_upload` returns `Unsupported`; large over-limit
   attachments use `host_attachment` (`cloud.rs`) -> Google Drive.
 
@@ -688,7 +692,7 @@ every projection. Users retain readable mail and see that the recipient list
 is incomplete before relying on reply-all. The checked parser does not expose
 accepted siblings on failure, so rejected fields require a second, tolerant
 parse to retain them. `draft_update` reparses the same five address fields with
-`Address::parse_list_checked` before fetching inline attachments or writing.
+`bifrost_mime::parse_address_list_checked` before fetching inline attachments or writing.
 Any rejected item returns `Request(Malformed)` and leaves the stored draft
 untouched, so an update never writes a shortened address list. Accepted
 addresses preserve quoted commas and escaped quotes without introducing

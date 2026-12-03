@@ -516,11 +516,12 @@ impl MailDocument {
     }
 
     fn apply_patch(&mut self, patch: DraftPatch) {
-        if let Some(identity) = patch.identity {
-            self.identity = Some(identity);
-        }
         if let Some(from) = patch.from {
             self.from = from;
+        } else if let Some(identity) = patch.identity {
+            // Users switching to a delegated sender expect the saved From
+            // to reflect the newly selected Gmail send-as address.
+            self.from = Some(Address::bare(identity.0));
         }
         if let Some(to) = patch.to {
             self.to = to;
@@ -913,6 +914,51 @@ mod tests {
         assert_eq!(parsed[0].name, doc.to[0].name);
         assert_eq!(parsed[1].name, doc.to[1].name);
         assert!(script.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn draft_update_renders_selected_sender() {
+        for (identity, from, expected) in [
+            (Some("alias@example.test"), None, "alias@example.test"),
+            (
+                Some("alias@example.test"),
+                Some(Some(Address::bare("explicit@example.test"))),
+                "explicit@example.test",
+            ),
+            (
+                Some("alias@example.test"),
+                Some(None),
+                "default@example.test",
+            ),
+            (None, None, "stored@example.test"),
+        ] {
+            let draft = br#"{"id":"draft-1","message":{"id":"message-1","threadId":"thread-1","payload":{"mimeType":"text/plain","headers":[{"name":"From","value":"stored@example.test"}]}}}"#;
+            let (client, script) = scripted_client(vec![ok_json(draft), ok_json(draft)]);
+            let mut patch = DraftPatch::default();
+            patch.identity = identity.map(|address| IdentityId(address.to_owned()));
+            patch.from = from;
+            let _updated = draft_update(
+                client,
+                "default@example.test".to_owned(),
+                DraftHandle("draft-1".to_owned()),
+                patch,
+            )
+            .await
+            .expect("draft update");
+
+            let requests = script.requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].method, reqwest::Method::PUT);
+            let body: serde_json::Value =
+                serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
+            let raw = URL_SAFE_NO_PAD
+                .decode(body["message"]["raw"].as_str().unwrap())
+                .unwrap();
+            let headers = bifrost_mime::parse_message(&raw).headers;
+            let addresses = headers.addresses("From");
+            assert_eq!(addresses.len(), 1);
+            assert_eq!(addresses[0].address, expected);
+        }
     }
 
     #[tokio::test]
