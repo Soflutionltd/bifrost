@@ -343,9 +343,9 @@ pub(crate) async fn record_refused_debt(
     claim: crate::cursor::CoverageClaim,
 ) -> Result<(), Error> {
     let claim = claim.debt_only();
-    for report in claim.reports {
+    for stamped in claim.reports {
         let tx = writer_tx.ok_or(Error::ShuttingDown)?;
-        match tx.record_debt(report, claim.generation).await? {
+        match tx.record_debt(stamped.report, stamped.generation).await? {
             Ok(()) => {}
             Err(error) => {
                 tracing::warn!(

@@ -177,11 +177,12 @@ fn encode_body(out: &mut Vec<u8>, token: &AckToken) {
                 .claim
                 .reports
                 .iter()
-                .map(|report| {
+                .map(|stamped| {
                     let mut ledger = DebtLedger::default();
                     // One independent ledger per report preserves both order and
-                    // duplicate keys. Barriers are recorded by the walk, not ack.
-                    ledger.ingest_report_evidence(report, token.1.claim.generation, 0);
+                    // duplicate keys, and each report's own walk generation.
+                    // Barriers are recorded by the walk, not ack.
+                    ledger.ingest_report_evidence(&stamped.report, stamped.generation, 0);
                     ledger
                 })
                 .collect::<Vec<_>>();
@@ -455,7 +456,13 @@ mod tests {
         let token = issuing.register(
             checkpoint(b"saved"),
             CoverageClaim {
-                reports: reports.clone(),
+                reports: reports
+                    .iter()
+                    .map(|report| crate::cursor::coverage::StampedReport {
+                        report: report.clone(),
+                        generation,
+                    })
+                    .collect(),
                 generation,
             },
         );

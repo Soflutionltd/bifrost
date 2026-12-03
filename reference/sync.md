@@ -2296,7 +2296,7 @@ unbounded over the whole scope's backfill: one `AckToken`, its
 `PublicationReceipt` and its coverage claim per page the consumer read and did
 not acknowledge. Each such claim is cumulative, but `CoverageClaim::absorb`
 collapses every maximal run of adjacent `Complete` reports over an identical
-domain to one, so a clean walk over one partition domain holds one proof per
+domain and generation to one, so a clean walk over one partition domain holds one proof per
 claim and the retained evidence grows linearly in pages. Degraded reports, and
 proofs separated by any other report, are never merged, so a walk with debt or
 with distinct clean domains still grows faster.
@@ -2602,10 +2602,9 @@ replay can drop a gap the receipt alone records; the accepted costs are a
 redundant repair per replay, and a delayed receipt's expired token spending
 the lineage budget into an operator-visible block. A repair result cannot
 discharge what an import rebound, because results bind to an entry revision
-(see "Repair and lineage budgets"). The backfill lane stays closed for other
-reasons: a stored completion marker reads the scope back as complete so
-reopened debt would wait on nothing, and an imported generation above walks
-already issued makes `admit_folded_debt` ignore their later folded pages. The position is withheld because nothing orders it
+(see "Repair and lineage budgets"). The backfill lane stays closed for another
+reason: a stored completion marker reads the scope back as complete so
+reopened debt would wait on nothing. The position is withheld because nothing orders it
 against what this attachment made durable since: a change cursor written back
 over a later one rewinds the scope, and a snapshot-diff provider (CardDAV,
 CalDAV without a sync token, the IMAP known-UID diff) then diffs the server
@@ -4381,13 +4380,25 @@ a position committed without the debt of its own prefix resumes the next
 attachment past an object nobody recorded as missing. The debt comes from the
 superseded token's own receipt, frozen after its registration's fold, in
 either representation (a live claim or a decoded replay).
-`DebtLedger::admit_folded_debt` admits it more narrowly than rediscovery:
-it inserts an obligation the ledger does not hold and reopens a discharged one
-only on strictly newer evidence, but leaves an OPEN entry untouched, since it
-is already owed and a rebind would only invalidate a repair already planned
-against it. The survivor's acknowledgement later ingests the same reports through
-the ordinary path. Cumulative reports within one walk make this harmless
-duplication; across partitions it is the only thing keeping partition A's debt
+Every absorbed report keeps the generation of the walk that produced it, and
+every ingestion (acknowledgement, token codec, receipt debt, refused-page debt)
+reads that per-report stamp; one stamp for the whole claim let an older walk's
+proof discharge debt a newer walk observed. `absorb` collapses adjacent equal
+proofs only at equal stamps.
+`DebtLedger::admit_folded_debt` admits the receipt as one observation set: its
+reports are merged in receipt order first (per key, the last report's domain
+and target and the newest stamp, as an unfolded acknowledgement would leave
+it), then each key is admitted: an absent key is inserted; a discharged one
+reopens whatever the stamps, because a generation is not an observation order
+(walks overlap, and an imported receipt can stamp an entry above walks already
+issued) and ignoring a real re-observation lets this acknowledgement commit a
+position past an unrecorded gap; an open one is rebound like an unfolded
+acknowledgement (domain, target, newest stamp, fresh revision) when the merge
+is at least as new, and left alone when it is older, so an older domain never
+replaces a newer observation's. The survivor's acknowledgement later ingests
+the same reports through the ordinary path, so one observation can reopen an
+entry repaired between the two acknowledgements: a redundant repair, accepted
+over loss. Across partitions this is the only thing keeping partition A's debt
 alive when B supersedes it.
 
 ### One atomic transition

@@ -643,7 +643,9 @@ pub struct DebtLedger {
     lineages: BTreeMap<ObligationKey, LineageBudget>,
     /// Scopes a provider deletion retired whose backfill rows are not yet
     /// confirmed gone. A `Vec` for the same reason `compacted` is one
-    /// (`CursorScope` has no `Ord`); one entry per scope.
+    /// (`CursorScope` has no `Ord`); one entry per scope. Only a deletion owes
+    /// this lane; a restart owes the change lane alone (see
+    /// `change_purges_owed`).
     ///
     /// Durable, and written in the same ledger write that carries the
     /// deletion's retired debt, because the failure it guards outlives the
@@ -656,9 +658,12 @@ pub struct DebtLedger {
     /// delete a row written after the deletion.
     backfill_purges_owed: Vec<CursorScope>,
     /// The change-lane twin of `backfill_purges_owed`: scopes whose change
-    /// cursor a provider deletion retired and whose delete is not confirmed.
-    /// A recreated folder that resumed from its predecessor's cursor would
-    /// skip a baseline its consumer never received.
+    /// cursor is condemned and whose delete is not confirmed. Two owners mark
+    /// it: a provider deletion (a recreated folder that resumed from its
+    /// predecessor's cursor would skip a baseline its consumer never
+    /// received), and a restart whose reset could not delete the row (a later
+    /// attachment that resumed from the condemned cursor would skip the
+    /// re-establishment the restart demanded).
     ///
     /// The lanes are owed and settled independently, because one lane's
     /// refused delete must not make the other lane's rows unreadable too: the
@@ -673,7 +678,8 @@ pub struct DebtLedger {
     change_purges_owed: Vec<CursorScope>,
 }
 
-/// One lane of a provider deletion's purge. See
+/// One lane of an owed purge (a provider deletion owes both, a restart the
+/// change lane). See
 /// `DebtLedger::purges_owed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -706,8 +712,8 @@ impl AccruingLedger<'_> {
         self.0.replay_ack_report(report, now, false);
     }
 
-    pub(crate) fn admit_folded_debt(&mut self, report: &DebtLedger, now: i64) {
-        self.0.admit_folded_debt(report, now);
+    pub(crate) fn admit_folded_debt(&mut self, receipt: &[DebtLedger], now: i64) {
+        self.0.admit_folded_debt(receipt, now);
     }
 }
 
@@ -847,7 +853,8 @@ impl DebtLedger {
         }
     }
 
-    /// Scopes whose `lane` a provider deletion still owes a purge, in their
+    /// Scopes whose `lane` still owes a purge (a provider deletion's, or on
+    /// the change lane a restart's), in their
     /// durable order. See the `backfill_purges_owed` and `change_purges_owed`
     /// fields.
     #[must_use]
@@ -889,7 +896,8 @@ impl DebtLedger {
     /// that names a row the clear deleted. A barrier's `resume_from` is such a
     /// position, under rows that are gone and possibly in the old encoding, so
     /// it is dropped; the replacement walk refreshes it if it meets the wall
-    /// again. Owed deletion purges are discharged by the clear itself.
+    /// again. Owed purges, a deletion's or a restart's, are discharged by the
+    /// clear itself.
     pub(crate) fn forget_cleared_rows(&mut self) {
         for barrier in self.barriers.values_mut() {
             barrier.resume_from = None;
@@ -1438,24 +1446,54 @@ impl DebtLedger {
     /// acknowledgement persists a position while its evidence rides in a
     /// successor that may never be acknowledged. Entries only, never proof.
     ///
-    /// Narrower than rediscovery on purpose. The successor's own
-    /// acknowledgement, when it comes, ingests the same reports through the
-    /// ordinary path; this admission exists only so the committed position
-    /// does not cross unrecorded debt. So it inserts an obligation the ledger
-    /// does not hold, and reopens a discharged one only on strictly newer
-    /// evidence. An OPEN entry is left alone: it is already owed, and
-    /// rebinding it to this receipt's target would only invalidate a repair
-    /// already planned against it (`EntryRevision`) for no gain. The strictly
-    /// newer test trusts the RETAINED entry's generation, which a prior
-    /// attachment's imported receipt can have raised above walks this
-    /// attachment had already issued; a folded page of such a walk is then
-    /// ignored against an entry repaired since. A known gap.
-    pub(crate) fn admit_folded_debt(&mut self, report: &Self, now: i64) {
-        for restored in report.entries.values() {
+    /// The receipt is admitted as ONE observation set. Its reports are first
+    /// merged in order with ordinary rediscovery semantics, so per key the
+    /// merge holds the last report's domain and target and the newest
+    /// report's generation: what acknowledging the receipt's debt unfolded
+    /// would have produced for that key. Admitting report by report instead
+    /// lets an older report insert a key that a newer report in the same
+    /// receipt is then refused to update, and an older proof closes it.
+    ///
+    /// Each merged entry is then admitted against the live ledger:
+    ///
+    /// - absent: inserted;
+    /// - discharged: reopened, with no generation test. A generation is not
+    ///   an observation order (walks overlap, and a prior attachment's
+    ///   imported receipt can stamp an entry above walks this attachment had
+    ///   already issued), so "only on strictly newer evidence" ignored a real
+    ///   re-observation folded into a successor that is never acknowledged,
+    ///   while this acknowledgement commits the position past it. Reopening
+    ///   a gap that was already closed costs a redundant repair (or a block,
+    ///   if its lineage budget is spent); ignoring a reopened one loses a
+    ///   message an enterprise user never sees;
+    /// - open, and the merge is at least as new: rebound exactly as the
+    ///   unfolded acknowledgement would rebind it (domain, target, newest
+    ///   generation, fresh revision). Leaving it alone kept its older
+    ///   generation, so an older proof could close the newer observation,
+    ///   and kept its revision, so a repair planned before the re-observation
+    ///   could close it with a result read before it. A bare generation raise
+    ///   without the rebind is worse: a repair proof is stamped with the
+    ///   entry's generation (`replace_obligation`), so it would carry the
+    ///   new stamp over the OLD domain;
+    /// - open, and the merge is older: left alone. Rebinding would trade the
+    ///   newer observation's domain for an older one, and a proof of the
+    ///   older domain would then close the newer debt.
+    ///
+    /// Every key therefore ends either as it would after an unfolded debt
+    /// acknowledgement or as it was. What remains is that one entry holds one
+    /// domain and one target, so two observations of a key in disjoint
+    /// domains cannot both be owed; that is the single-domain model every
+    /// ingestion path shares.
+    pub(crate) fn admit_folded_debt(&mut self, receipt: &[Self], now: i64) {
+        let mut merged = Self::default();
+        for report in receipt {
+            merged.replay_ack_report(report, now, false);
+        }
+        for restored in merged.entries.into_values() {
             match self.entries.get(&restored.key) {
                 Some(existing)
-                    if existing.is_open() || existing.generation >= restored.generation => {}
-                _ => self.upsert_evidence(restored.clone(), now),
+                    if existing.is_open() && existing.generation > restored.generation => {}
+                _ => self.upsert_evidence(restored, now),
             }
         }
         self.compact_if_large();
@@ -2225,26 +2263,25 @@ mod tests {
         }
     }
 
-    /// A folded predecessor's acknowledgement admits only what the ledger does
-    /// not already owe: an absent key is inserted, an open entry keeps the
-    /// domain and target a repair may already be bound to, and a discharged
-    /// one reopens only on strictly newer evidence.
+    fn folded_report(domain: CoverageDomain, keys: &[&str], generation: u64) -> DebtLedger {
+        let mut report = DebtLedger::new();
+        report.ingest_debt_only(
+            &InventoryCoverageReport::degraded(domain, keys.iter().map(|k| object(k)).collect()),
+            crate::cursor::WalkGeneration::for_test(generation),
+            0,
+        );
+        report
+    }
+
+    /// A folded predecessor's acknowledgement admits an absent key, leaves an
+    /// open entry observed more recently than the receipt alone (its domain
+    /// is the newer observation, and a proof of the receipt's older domain
+    /// must not close it), and reopens a discharged one whatever the stamps.
     #[test]
-    fn folded_debt_admission_never_rebinds_an_open_entry() {
+    fn folded_debt_admission_keeps_a_newer_open_entry_and_reopens_a_discharge() {
         let a = ObligationKey(b"a".to_vec());
         let b = ObligationKey(b"b".to_vec());
-        let folded = |generation: u64| {
-            let mut report = DebtLedger::new();
-            report.ingest_debt_only(
-                &InventoryCoverageReport::degraded(
-                    time_domain(0, 10),
-                    vec![object("a"), object("b")],
-                ),
-                crate::cursor::WalkGeneration::for_test(generation),
-                0,
-            );
-            report
-        };
+        let folded = |generation: u64| [folded_report(time_domain(0, 10), &["a", "b"], generation)];
         let mut ledger = DebtLedger::new();
         ledger.ingest(
             &InventoryCoverageReport::degraded(time_domain(30, 90), vec![object("a")]),
@@ -2258,7 +2295,7 @@ mod tests {
         assert_eq!(
             entry.domain,
             time_domain(30, 90),
-            "the open entry is not rebound"
+            "an older observation does not rebind a newer open entry"
         );
         assert!(ledger.entry(&b).expect("absent debt admitted").is_open());
 
@@ -2271,14 +2308,93 @@ mod tests {
         ));
         ledger.admit_folded_debt(&folded(1), 300);
         assert!(
-            !ledger.entry(&a).expect("retained").is_open(),
-            "older evidence does not reopen a discharge"
-        );
-        ledger.admit_folded_debt(&folded(3), 400);
-        assert!(
             ledger.entry(&a).expect("retained").is_open(),
-            "newer evidence is a fresh gap"
+            "a discharged gap re-observed by a folded page is owed again, even \
+             at an older stamp"
         );
+    }
+
+    /// An entry stamped by a prior attachment's receipt can sit above walks
+    /// this attachment issued before the import. Such a walk's folded page
+    /// that sees the key missing again after a repair discharged it must
+    /// reopen it, or the folded acknowledgement commits its position past
+    /// a gap nothing records.
+    #[test]
+    fn a_folded_page_older_than_an_imported_stamp_reopens_a_repaired_entry() {
+        let k = ObligationKey(b"k".to_vec());
+        let mut ledger = DebtLedger::new();
+        ledger.replay_ack_report(&folded_report(time_domain(0, 10), &["k"], 90), 100, false);
+        assert!(ledger.discharge_repaired(
+            &k,
+            crate::cursor::WalkGeneration::for_test(90),
+            DischargeEvidence::ProvedIrrelevant {
+                detail: "repaired".into(),
+            },
+        ));
+        ledger.admit_folded_debt(&[folded_report(time_domain(0, 10), &["k"], 11)], 200);
+        assert!(ledger.entry(&k).expect("retained").is_open());
+    }
+
+    /// The receipt is one observation set, merged in receipt order before it
+    /// meets the live ledger: the newest stamp and the LAST report's domain,
+    /// as an unfolded acknowledgement of the receipt leaves the key. Walks
+    /// overlap, so a later page can carry an older stamp. Admitted report by
+    /// report, the generation-12 report takes the key into its domain and the
+    /// generation-11 report after it is then ignored as older, so a proof of
+    /// the generation-12 domain alone closes a key last seen elsewhere.
+    #[test]
+    fn a_folded_receipt_is_admitted_as_one_observation_set() {
+        let k = ObligationKey(b"k".to_vec());
+        let mut ledger = DebtLedger::new();
+        ledger.ingest(
+            &InventoryCoverageReport::degraded(time_domain(0, 10), vec![object("k")]),
+            crate::cursor::WalkGeneration::for_test(8),
+            100,
+        );
+        ledger.admit_folded_debt(
+            &[
+                folded_report(time_domain(30, 90), &["k"], 12),
+                folded_report(time_domain(0, 10), &["k"], 11),
+            ],
+            200,
+        );
+        let entry = ledger.entry(&k).expect("owed");
+        assert_eq!(entry.domain, time_domain(0, 10));
+        assert_eq!(entry.generation, crate::cursor::WalkGeneration::for_test(12));
+        ledger.ingest(
+            &InventoryCoverageReport::complete(time_domain(30, 90)),
+            crate::cursor::WalkGeneration::for_test(13),
+            300,
+        );
+        assert!(
+            ledger.entry(&k).expect("retained").is_open(),
+            "a proof of a domain the key was not last seen in cannot close it"
+        );
+    }
+
+    /// An open entry re-observed at least as recently is rebound exactly as
+    /// an unfolded acknowledgement would rebind it: the newer domain and
+    /// stamp, and a fresh revision, so a repair planned before the
+    /// re-observation no longer binds.
+    #[test]
+    fn a_newer_folded_observation_rebinds_an_open_entry() {
+        let k = ObligationKey(b"k".to_vec());
+        let mut ledger = DebtLedger::new();
+        ledger.ingest(
+            &InventoryCoverageReport::degraded(time_domain(0, 10), vec![object("k")]),
+            crate::cursor::WalkGeneration::for_test(8),
+            100,
+        );
+        let planned = ledger.entry(&k).expect("owed").repair_binding();
+        ledger.admit_folded_debt(&[folded_report(time_domain(30, 90), &["k"], 12)], 200);
+        let entry = ledger.entry(&k).expect("owed");
+        assert!(entry.is_open());
+        assert_eq!(entry.domain, time_domain(30, 90));
+        assert_eq!(
+            entry.generation,
+            crate::cursor::WalkGeneration::for_test(12)
+        );
+        assert!(!ledger.binds(&k, planned), "a stale repair must not bind");
     }
 
     #[test]

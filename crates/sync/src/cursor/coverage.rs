@@ -285,9 +285,32 @@ pub struct CoverageClaim {
     /// discarded. Within one inventory walk reports are cumulative and this is
     /// harmless duplication; across backfill partitions it is the only thing
     /// that keeps partition A's debt alive when B supersedes it.
-    pub(crate) reports: Vec<InventoryCoverageReport>,
-    /// Walk generation, ordering proof events even when cursor bytes repeat.
+    ///
+    /// Each report keeps the generation of the walk that produced it. Folded
+    /// and carried reports come from other publications, often other walks,
+    /// and stamping them all with one generation would let an older walk's
+    /// proof discharge debt a newer walk observed, or make older debt read as
+    /// newer.
+    pub(crate) reports: Vec<StampedReport>,
+    /// The newest generation any report carries (or the publishing walk's,
+    /// for a claim with none). Only the acknowledgement token's header reads
+    /// it; every ingestion reads the per-report stamp.
     pub(crate) generation: crate::cursor::WalkGeneration,
+}
+
+/// One coverage report and the walk generation that produced it.
+#[derive(Debug, Clone)]
+pub(crate) struct StampedReport {
+    pub(crate) report: InventoryCoverageReport,
+    pub(crate) generation: crate::cursor::WalkGeneration,
+}
+
+impl std::ops::Deref for StampedReport {
+    type Target = InventoryCoverageReport;
+
+    fn deref(&self) -> &Self::Target {
+        &self.report
+    }
 }
 
 impl CoverageClaim {
@@ -297,23 +320,25 @@ impl CoverageClaim {
         generation: crate::cursor::WalkGeneration,
     ) -> Self {
         Self {
-            reports: vec![report],
+            reports: vec![StampedReport { report, generation }],
             generation,
         }
     }
 
     /// Absorb a superseded claim. Order is preserved so the older proof is
-    /// ingested first.
+    /// ingested first, and every report keeps its own generation.
     ///
     /// A maximal run of adjacent `Complete` reports over the SAME
-    /// `CoverageDomain` (snapshot included) collapses to one. A clean
-    /// partition walk stamps every page `Complete(partition)`, so without this
-    /// the survivor of n unacknowledged pages carried n copies of one proof,
-    /// every retained subsumed receipt its own prefix of them, and each saved
-    /// token encoded them all. Ingesting the same proof twice in a row under
-    /// one generation (a claim has one) changes no debt, barrier, policy,
+    /// `CoverageDomain` (snapshot included) AND the same generation collapses
+    /// to one. A clean partition walk stamps every page `Complete(partition)`,
+    /// so without this the survivor of n unacknowledged pages carried n copies
+    /// of one proof, every retained subsumed receipt its own prefix of them,
+    /// and each saved token encoded them all. Ingesting the same proof twice
+    /// in a row under one generation changes no debt, barrier, policy,
     /// lineage or discharge: `record_proof` may keep a redundant duplicate in
-    /// `proved`, which no coverage decision counts. Adjacency is the whole
+    /// `proved`, which no coverage decision counts. Two equal domains at
+    /// different generations are different proofs (the newer one discharges
+    /// debt the older cannot), so both stay. Adjacency is otherwise the whole
     /// condition. Any report between two equal proofs - carried debt, a
     /// degraded page - stays a separator, because `Complete(D); Degraded(a);
     /// Complete(D)` discharges `a` and the shorter sequence would not.
@@ -322,7 +347,10 @@ impl CoverageClaim {
         other.reports.append(&mut self.reports);
         self.reports = other.reports;
         self.reports.dedup_by(|later, earlier| {
-            later.is_complete() && earlier.is_complete() && later.domain == earlier.domain
+            later.is_complete()
+                && earlier.is_complete()
+                && later.domain == earlier.domain
+                && later.generation == earlier.generation
         });
         self.generation = self.generation.max(other.generation);
     }
@@ -3044,9 +3072,9 @@ pub(crate) fn receipt_debt(id: &AckToken) -> Vec<super::DebtLedger> {
             id.1.claim
                 .reports
                 .iter()
-                .map(|report| {
+                .map(|stamped| {
                     let mut debt = super::DebtLedger::default();
-                    debt.ingest_debt_only(report, id.1.claim.generation, 0);
+                    debt.ingest_debt_only(&stamped.report, stamped.generation, 0);
                     debt
                 })
                 .collect()
@@ -3203,10 +3231,10 @@ mod tests {
             )
             .expect_err("stale");
         assert_eq!(refused.generation, claim.generation);
-        let encoded = |reports: &[InventoryCoverageReport]| {
+        let encoded = |reports: &[super::StampedReport]| {
             let mut ledger = crate::cursor::DebtLedger::default();
-            for report in reports {
-                ledger.ingest(report, claim.generation, 1);
+            for stamped in reports {
+                ledger.ingest(&stamped.report, stamped.generation, 1);
             }
             crate::cursor::encode_ledger(&ledger)
         };
@@ -4142,9 +4170,7 @@ mod tests {
             panic!("a superseded batch the consumer received is still acknowledgeable");
         };
         let mut ledger = crate::cursor::DebtLedger::default();
-        for report in &reports {
-            ledger.admit_folded_debt(report, 7);
-        }
+        ledger.admit_folded_debt(&reports, 7);
         let open: Vec<_> = ledger
             .open_debt()
             .map(|entry| entry.key.0.clone())
@@ -4159,6 +4185,48 @@ mod tests {
             panic!("the survivor keeps its own acknowledgement");
         };
         assert_eq!(claim.reports.len(), 2);
+    }
+
+    /// A survivor keeps each folded report at its own walk's generation. One
+    /// stamp for the whole claim (the newest) let a predecessor's older proof
+    /// discharge debt observed after it; and two equal proofs from different
+    /// walks are different proofs, so they do not collapse.
+    #[test]
+    fn a_folded_report_keeps_its_own_generation() {
+        let pending = PendingCoverage::new();
+        let cp = backfill_checkpoint(b"page-a");
+        let proof = || InventoryCoverageReport::complete(CoverageDomain::full(scope()));
+        for generation in [1, 2] {
+            pending.register(
+                cp.clone(),
+                CoverageClaim::new(proof(), crate::cursor::WalkGeneration::for_test(generation)),
+            );
+        }
+        let survivor = pending.register(
+            cp.clone(),
+            CoverageClaim::new(degraded("k"), crate::cursor::WalkGeneration::for_test(3)),
+        );
+        let ClaimLookup::Apply(claim) = pending.claim_checkpoint(survivor, &cp) else {
+            panic!("the survivor is acknowledgeable");
+        };
+        let stamps: Vec<u64> = claim
+            .reports
+            .iter()
+            .map(|stamped| stamped.generation.0)
+            .collect();
+        assert_eq!(stamps, vec![1, 2, 3]);
+        assert_eq!(claim.generation, crate::cursor::WalkGeneration::for_test(3));
+
+        // Ingested in order at their own stamps, the generation-1 proof
+        // cannot close debt a generation-2 walk observed.
+        let mut ledger = crate::cursor::DebtLedger::default();
+        ledger.ingest(
+            &degraded("owed"),
+            crate::cursor::WalkGeneration::for_test(2),
+            1,
+        );
+        ledger.ingest(&claim.reports[0].report, claim.reports[0].generation, 2);
+        assert_eq!(ledger.open_debt().count(), 1);
     }
 
     /// The same for a token that went through the codec: a same-attachment
@@ -4195,9 +4263,7 @@ mod tests {
             panic!("a decoded token of this ledger must take the folded branch");
         };
         let mut ledger = crate::cursor::DebtLedger::default();
-        for report in &reports {
-            ledger.admit_folded_debt(report, 7);
-        }
+        ledger.admit_folded_debt(&reports, 7);
         let open: Vec<_> = ledger
             .open_debt()
             .map(|entry| entry.key.0.clone())
@@ -4317,18 +4383,30 @@ mod tests {
     fn absorb_collapses_only_adjacent_equal_proofs() {
         let clean = || InventoryCoverageReport::complete(CoverageDomain::full(scope()));
         let generation = crate::cursor::WalkGeneration::for_test(1);
+        let stamp = |reports: Vec<InventoryCoverageReport>| {
+            reports
+                .into_iter()
+                .map(|report| super::StampedReport { report, generation })
+                .collect::<Vec<_>>()
+        };
         let mut claim = CoverageClaim {
-            reports: vec![clean(), degraded("a"), degraded("a"), clean(), clean()],
+            reports: stamp(vec![
+                clean(),
+                degraded("a"),
+                degraded("a"),
+                clean(),
+                clean(),
+            ]),
             generation,
         };
         claim.absorb(CoverageClaim {
-            reports: vec![clean(), clean()],
+            reports: stamp(vec![clean(), clean()]),
             generation,
         });
         let shape: Vec<bool> = claim
             .reports
             .iter()
-            .map(InventoryCoverageReport::is_complete)
+            .map(|stamped| stamped.is_complete())
             .collect();
         assert_eq!(shape, vec![true, false, false, true]);
     }

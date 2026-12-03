@@ -374,12 +374,11 @@ pub(super) async fn persist_ack_request(
     // `EntryRevision`, so an import can no longer let a stale result close
     // newer debt) but for what imported backfill debt meets on this lane: a
     // completion marker already stored reads the scope back as complete and
-    // the scanner skips it, so reopened debt there would wait on nothing; and
-    // the receipt's walk generation, raised into the ledger, can sit above
-    // walks already issued, whose later folded pages `admit_folded_debt` then
-    // ignores against an entry repaired meanwhile. Opening this lane needs
-    // both answered first. Why neither lane writes the position is at the
-    // withhold after the lookup.
+    // the scanner skips it, so reopened debt there would wait on nothing.
+    // Opening this lane needs that answered first. (A receipt's generation
+    // raised above walks already issued no longer blinds folded admission:
+    // `admit_folded_debt` reopens a discharged entry whatever its stamp.) Why
+    // neither lane writes the position is at the withhold after the lookup.
     if matches!(&req.checkpoint, Checkpoint::Backfill(_)) && !coverage.minted_here(&req.publication)
     {
         tracing::warn!(
@@ -399,16 +398,20 @@ pub(super) async fn persist_ack_request(
     match coverage.claim_checkpoint(req.publication.clone(), &req.checkpoint) {
         ClaimLookup::Apply(claim) => {
             let now = jiff::Timestamp::now().as_second();
-            for report in &claim.reports {
+            // Each report at its OWN walk generation. A claim that folded or
+            // carried other publications' reports holds evidence from several
+            // walks, and stamping all of it with the newest one would let an
+            // older walk's proof discharge debt a newer walk observed.
+            for stamped in &claim.reports {
                 // Enterprise users expect a failed save to retry owed work,
                 // never to report coverage progress through an unrelated save.
                 // Keep debt sticky, but apply proof only to the candidate.
                 ledger
                     .accrue()
-                    .ingest_debt_only(report, claim.generation, now);
+                    .ingest_debt_only(&stamped.report, stamped.generation, now);
             }
-            for report in &claim.reports {
-                candidate.ingest(report, claim.generation, now);
+            for stamped in &claim.reports {
+                candidate.ingest(&stamped.report, stamped.generation, now);
             }
         }
         ClaimLookup::Replay(reports) => {
@@ -418,12 +421,12 @@ pub(super) async fn persist_ack_request(
                 candidate.replay_ack_report(report, now, true);
             }
         }
+        // The receipt is admitted whole, not report by report: see
+        // `DebtLedger::admit_folded_debt`.
         ClaimLookup::Folded(reports) => {
             let now = jiff::Timestamp::now().as_second();
-            for report in &reports {
-                ledger.accrue().admit_folded_debt(report, now);
-                candidate.admit_folded_debt(report, now);
-            }
+            ledger.accrue().admit_folded_debt(&reports, now);
+            candidate.admit_folded_debt(&reports, now);
         }
         // Already persisted by an earlier acknowledgement of this exact
         // publication. Re-applying would double-ingest; reporting failure would
