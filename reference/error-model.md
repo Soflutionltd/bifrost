@@ -756,7 +756,12 @@ scope-correlated `AccountError` in the failed lane, and the handle is absent
 when no scope was accepted. `SubmissionIndex` keys are the scopes' submission
 positions, because a `CursorScope` is not an id and one request may legitimately
 name the same folder twice. No fourth lane and no parallel contract: an
-`Err(_)` from `push_subscribe` still means no scope was subscribed at all.
+`Err(_)` from `push_subscribe` still means no scope was subscribed at all,
+and is a whole-request fault (push unavailable, an outage or lost
+authorization that left nothing subscribed, a rolled-back create). The
+converse does not hold: a request whose every scope was refused for its own
+standing reason is `Ok` with no handle and every scope on the failed lane, so
+the caller can tell a per-scope verdict from a fault to retry.
 
 `stream.rs`. `ItemOutcome<T, K = ObjectId>` is the streaming counterpart -
 `Succeeded(BatchSuccess<T, K>)` / `Failed(BatchFailure<K>)` /

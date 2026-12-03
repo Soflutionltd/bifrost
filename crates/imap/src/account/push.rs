@@ -1,7 +1,6 @@
 use super::error::rejected_scope_error;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use bifrost_types::{
     AccountError, AccountFuture, AccountOperation, AccountStream, BatchOutcomeBuilder, CursorScope,
@@ -67,7 +66,6 @@ pub(crate) struct PushState {
     push_slots: std::sync::Arc<tokio::sync::Semaphore>,
     assignment: tokio::sync::watch::Sender<u64>,
     leases: Vec<bifrost_types::LaneLease>,
-    next_id: AtomicU64,
 }
 impl PushState {
     pub(crate) fn new(supports_notify: bool, push_capacity: usize) -> Self {
@@ -93,7 +91,6 @@ impl PushState {
             leases: (0..lanes)
                 .map(|_| bifrost_types::LaneLease::new())
                 .collect(),
-            next_id: AtomicU64::new(1),
         }
     }
     #[cfg(test)]
@@ -128,8 +125,9 @@ pub(crate) fn push_subscribe(
     scopes: Vec<CursorScope>,
 ) -> AccountFuture<Result<bifrost_types::PushSubscription, AccountError>> {
     Box::pin(async move {
-        let id = account.push.next_id.fetch_add(1, Ordering::AcqRel);
-        let handle = SubscriptionHandle(format!("imap-idle-{id}"));
+        // Drawn before anything is admitted, so a failing entropy source
+        // leaves the subscription set untouched.
+        let handle = new_push_handle()?;
         // Batch item ids are submission positions, per the cross-crate
         // contract in `reference/error-model.md`.
         let expected: Vec<_> = (0..scopes.len()).map(SubmissionIndex).collect();
@@ -245,6 +243,36 @@ pub(crate) fn push_subscribe(
                 )
             })
     })
+}
+
+/// A push handle no other account instance can have minted:
+/// `imap-idle-<32 hex digits>`, 128 random bits.
+///
+/// The handle is a key into this instance's in-memory subscription map, and
+/// `bifrost-sync` retries an orphaned handle's `push_unsubscribe` against
+/// whichever instance of the account is current, which after a reopen is a
+/// newer one. A per-instance counter restarted at 1 on every instance, so the
+/// replacement had often minted the very same string, and the stale retry
+/// removed the replacement's live watch while the engine still held it as
+/// registered: the user's folder silently stopped pushing. Random handles
+/// make that retry what it is meant to be, a no-op on an instance that never
+/// issued it. A failing entropy source is a persistent host fault, the same
+/// `Internal` runtime failure the SCRAM nonce reports, never a retry.
+fn new_push_handle() -> Result<SubscriptionHandle, AccountError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| {
+        account_error_with(
+            crate::Error::Internal {
+                kind: crate::error::InternalFailure::Runtime(format!(
+                    "push handle entropy source failed: {error}"
+                )),
+                mid_exchange: None,
+            },
+            ImapErrorContext::operation(AccountOperation::PushSubscribe),
+        )
+    })?;
+    let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(SubscriptionHandle(format!("imap-idle-{token}")))
 }
 
 /// IMAP push is folder-granular: IDLE and `NOTIFY SET` both name mailboxes,
@@ -1448,6 +1476,38 @@ mod assignment_tests {
             .await
             .unwrap();
         assert_ne!(*account.push.assignment.borrow(), before);
+    }
+    /// An orphaned handle from an earlier instance, retried against the
+    /// replacement (what the engine's orphan teardown does after a reopen),
+    /// must not remove the replacement's own watch. Both instances' FIRST
+    /// handles used to be `imap-idle-1`, so the stale delete hit the live
+    /// subscription.
+    #[tokio::test]
+    async fn an_earlier_instances_handle_cannot_unsubscribe_the_replacements_watch() {
+        let inbox = CursorScope::Folder(bifrost_types::FolderId("INBOX".into()));
+        let (earlier, _earlier_peer) = account().await;
+        let (replacement, _replacement_peer) = account().await;
+        let orphan = earlier
+            .push_subscribe(std::slice::from_ref(&inbox))
+            .await
+            .unwrap()
+            .handle()
+            .cloned()
+            .expect("the earlier instance watches INBOX");
+        let live = replacement
+            .push_subscribe(std::slice::from_ref(&inbox))
+            .await
+            .unwrap()
+            .handle()
+            .cloned()
+            .expect("the replacement watches INBOX");
+        assert_ne!(orphan, live);
+        replacement.push_unsubscribe(orphan).await.unwrap();
+        let scopes = replacement.push.scopes.lock().unwrap();
+        assert!(
+            scopes.by_handle.contains_key(&live.0),
+            "the replacement's watch survives a stale retry"
+        );
     }
     #[tokio::test]
     async fn an_all_excluded_lane_parks_until_the_subscription_set_changes() {

@@ -8,8 +8,7 @@ use crate::account::{GraphAccount, PushConfig};
 use crate::error::GraphError;
 
 use super::common::{
-    DecodedHandle, decode_handle, no_subscribable_push_scopes, unsupported_push_error,
-    unsupported_push_scope_error,
+    DecodedHandle, decode_handle, unsupported_push_error, unsupported_push_scope_error,
 };
 use super::ews::subscribe_ews;
 use super::ews::unsubscribe_ews;
@@ -29,6 +28,13 @@ pub(crate) async fn push_subscribe(
             AccountOperation::PushSubscribe,
             "push_subscribe requires at least one scope",
         ));
+    }
+    // Push being unavailable on this account is a whole-request answer and is
+    // given before any scope is looked at: whether a direct call learns "this
+    // account has no push" must not depend on the shapes it happened to ask
+    // for.
+    if matches!(account.push_config, PushConfig::None) {
+        return Err(unsupported_push_error());
     }
     let expected = push_item_ids(scopes.len());
     let mut outcomes = bifrost_types::BatchOutcomeBuilder::new();
@@ -50,14 +56,41 @@ pub(crate) async fn push_subscribe(
         };
         eligible.push((item, scope, parsed));
     }
-    // Nothing in the request was ever subscribable. There is no partial
-    // success to report and no handle to hold, so this stays a whole-request
-    // refusal the caller can act on rather than an empty success.
+    // Nothing in the request is subscribable, each scope for its own standing
+    // reason (a poll-only shape, a public folder). That is a per-scope answer,
+    // not a fault: `Ok` with no handle and every scope on the failed lane, so
+    // the engine records the request as push intent and a reopen does not
+    // abort over scopes that were never going to subscribe.
     if eligible.is_empty() {
-        let outcomes = finalize_push_outcomes(outcomes, &expected)?;
-        return Err(no_subscribable_push_scopes(outcomes.failed()));
+        return handle_less(finalize_push_outcomes(outcomes, &expected)?);
     }
     subscribe_eligible(account, eligible, outcomes, &expected).await
+}
+
+/// The answer to a request whose every scope was refused for a reason of its
+/// own. An enterprise user whose calendar consent is missing, or whose folder
+/// has no push resource, expects those folders shown as polled rather than
+/// the account's push reported broken, and expects the reopen of an account
+/// carrying them to go through. Operational faults that left nothing
+/// subscribed never reach here: the arm that met them answers `Err`.
+fn handle_less(
+    outcomes: bifrost_types::BatchOutcome<CursorScope, bifrost_types::SubmissionIndex>,
+) -> Result<bifrost_types::PushSubscription, AccountError> {
+    push_subscription(None, outcomes)
+}
+
+fn push_subscription(
+    handle: Option<SubscriptionHandle>,
+    outcomes: bifrost_types::BatchOutcome<CursorScope, bifrost_types::SubmissionIndex>,
+) -> Result<bifrost_types::PushSubscription, AccountError> {
+    bifrost_types::PushSubscription::new(handle, outcomes).map_err(|failure| {
+        into_account_error(
+            GraphError::Internal {
+                message: format!("push subscription invariant failed: {failure}"),
+            },
+            GraphErrorContext::graph(AccountOperation::PushSubscribe),
+        )
+    })
 }
 
 /// What an arm answers once its ledger is closed: the handle it registered
@@ -92,24 +125,13 @@ pub(super) async fn subscribe_eligible(
         PushConfig::EwsStreaming => subscribe_ews(account, eligible, outcomes, expected).await?,
         PushConfig::None => return Err(unsupported_push_error()),
     };
-    // The arm produced no handle, which it does only when every eligible
-    // scope ended up on the failed lane. That is the same "no scope was
-    // subscribable at all" whole-request fault `push_subscribe`'s
-    // pre-dispatch filter answers with `Err`, and it must answer the same way: a `PushSubscription`
-    // with no handle is not a subscription, and returning one on the `Ok` arm
-    // hands a caller matching on success an all-failed ledger and nothing to
-    // unsubscribe.
-    let Some(handle) = handle else {
-        return Err(no_subscribable_push_scopes(outcomes.failed()));
-    };
-    bifrost_types::PushSubscription::new(Some(handle), outcomes).map_err(|failure| {
-        into_account_error(
-            GraphError::Internal {
-                message: format!("push subscription invariant failed: {failure}"),
-            },
-            GraphErrorContext::graph(AccountOperation::PushSubscribe),
-        )
-    })
+    // An arm answers no handle only when every eligible scope is on the failed
+    // lane for a standing, per-scope reason: the webhook arm lanes nothing
+    // else (a transient create failure rolls the request back as `Err`), and
+    // the EWS arm itself raises `Err` when an operational fault left nothing
+    // translated. So a handle-less answer is the per-scope refusal, never a
+    // disguised outage.
+    push_subscription(handle, outcomes)
 }
 
 /// Positional ids for one `push_subscribe` request's scopes. The lanes are

@@ -597,27 +597,47 @@ pub trait Account: Send + Sync {
     /// before any translation or resolution step, which is where an
     /// all-or-nothing bail last survived a contract fix and kept the
     /// user-visible symptom alive on every path that mattered. A subscribe that
-    /// accepts nothing returns no handle at all.
+    /// accepts nothing returns no handle at all: a request whose every scope
+    /// was refused for a reason of its own (a shape with no push resource, a
+    /// departed share, a folder the user lacks consent for, the provider's
+    /// verdict on that one id) is `Ok` with every scope on the failed lane,
+    /// not `Err`. An enterprise user expects those folders shown as polled,
+    /// not the account's push reported broken.
     ///
-    /// `Err` is reserved for genuine whole-request faults: an empty scope list,
-    /// no endpoint configured, nothing subscribable at all, or a create failure
-    /// that was rolled back.
+    /// `Err` is reserved for genuine whole-request faults, and means no
+    /// subscription was committed for this request: an empty scope list, push
+    /// unavailable on this account (no endpoint configured, no push
+    /// capability), a closed
+    /// account, an operational fault (an outage, lost authorization) that
+    /// left nothing subscribed, or a create failure that was rolled back. A
+    /// provider whose create may have succeeded unseen documents the cleanup
+    /// debt that leaves.
     ///
     /// Implementors differ legitimately in how much of the list they cover.
-    /// caldav, carddav and the IMAP `StubAccount` refuse push outright; google
-    /// (`users.watch` is per mailbox) and jmap (per-account PushSubscription)
-    /// genuinely cover the whole requested list when they return `Ok`; imap
-    /// partially fails by design, since without RFC 5465 NOTIFY it runs a
-    /// bounded budget of dedicated IDLE sessions and reports the excess in the
-    /// failed lane.
+    /// caldav, carddav and the IMAP `StubAccount` refuse push outright. Every
+    /// other implementor reports per scope, so an `Ok` may cover only part of
+    /// the list (or none of it) and the failed lane says which scopes it does
+    /// not cover: a scope with no push resource in that provider, a departed
+    /// share, and for imap, without RFC 5465 NOTIFY, the folders past its
+    /// bounded budget of dedicated IDLE sessions.
     ///
     /// The coupling that makes partial coverage safe lives in `bifrost-sync`:
-    /// push coverage never suppresses polling. `Engine::subscribe_push` records
-    /// only `outcomes.succeeded()`, and that registry is teardown bookkeeping
-    /// with no scheduler path consulting it, so a refused scope stays polled
-    /// rather than becoming invisible. Any future change that lets push
-    /// coverage relax polling must first make the uncovered-scope lane
-    /// explicit, or it silently reintroduces that hole.
+    /// push coverage never suppresses polling. `Engine::subscribe_push`
+    /// registers the handle with the scopes in `outcomes.succeeded()`, and
+    /// keeps every requested scope of an `Ok` answer, accepted or refused, as
+    /// push intent that a reopen asks for again; an `Err` records nothing. No
+    /// scheduler path consults either, so a refused scope stays polled rather
+    /// than becoming invisible. Any future change that lets push coverage
+    /// relax polling must first make the uncovered-scope lane explicit, or it
+    /// silently reintroduces that hole.
+    ///
+    /// A handle must be safe to hand to any later instance of the same
+    /// account: `bifrost-sync` retries an orphaned handle's
+    /// `push_unsubscribe` on whichever instance is current. It may tear down
+    /// its own durable registration there, or be a no-op, but it must never
+    /// name a registration a different instance created. A handle that keys
+    /// in-memory state must therefore be unique across instances (random,
+    /// not a per-instance counter).
     #[admission(PushSubscribe)]
     fn push_subscribe(
         &self,
@@ -625,6 +645,10 @@ pub trait Account: Send + Sync {
     ) -> AccountFuture<Result<PushSubscription, AccountError>>;
 
     /// Server-side push subscription CRUD: destroy.
+    ///
+    /// A handle this instance did not issue and cannot act on is `Ok` and
+    /// touches nothing; see `push_subscribe` for why every handle must target
+    /// safely across account instances.
     #[admission(PushUnsubscribe)]
     fn push_unsubscribe(
         &self,

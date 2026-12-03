@@ -18,7 +18,8 @@ use crate::account::graph_error::{
 };
 
 use super::common::{
-    account_closed_error, ews_handle, new_handle_token, unsupported_push_scope_error,
+    account_closed_error, ews_handle, new_handle_token, operational_push_fault,
+    unsupported_push_scope_error,
 };
 use super::dispatch::{ArmOutcome, finalize_push_outcomes};
 
@@ -113,9 +114,19 @@ pub(super) async fn subscribe_ews(
     if account.shutdown.is_cancelled() {
         return Err(account_closed_error());
     }
-    let scopes = translate_ews_scopes(&account, pending, &mut outcomes).await?;
+    let mut operational = Vec::new();
+    let scopes = translate_ews_scopes(&account, pending, &mut outcomes, &mut operational).await?;
     let outcomes = finalize_push_outcomes(outcomes, expected)?;
     if scopes.is_empty() {
+        // Nothing translated. If an operational fault is among the reasons
+        // (a failed POST, an answer Graph owed and did not give), the
+        // request failed rather than being refused, and the caller is told
+        // so as a whole: a reopen retries, a consumer sees the outage. Only a
+        // request whose every scope was refused for its own standing reason
+        // is the handle-less `Ok`.
+        if let Some(fault) = operational_push_fault(&operational, outcomes.failed()) {
+            return Err(fault);
+        }
         return Ok((None, outcomes));
     }
     // An EWS handle carries no server state: the streaming subscription is
@@ -158,6 +169,7 @@ pub(super) async fn translate_ews_scopes(
     account: &GraphAccount,
     pending: Vec<PendingEwsScope>,
     outcomes: &mut bifrost_types::BatchOutcomeBuilder<CursorScope, bifrost_types::SubmissionIndex>,
+    operational: &mut Vec<bifrost_types::SubmissionIndex>,
 ) -> Result<Vec<EwsSubscriptionScope>, AccountError> {
     let mut translated = Vec::new();
     let mut chunk_failures: HashMap<String, AccountError> = HashMap::new();
@@ -180,11 +192,10 @@ pub(super) async fn translate_ews_scopes(
                 // denied push to folders Graph had successfully translated.
                 // Attribute it to the scopes that chunk carried and let the
                 // rest subscribe - the same per-scope lane rule every other
-                // refusal on this path follows. When it is the ONLY chunk (or
-                // all of them fail) nothing is left subscribable, and the
-                // dispatcher turns the empty result back into this very error
-                // as a whole-request `Err`, which is the behavior that was
-                // there before.
+                // refusal on this path follows. The scopes are also reported
+                // as OPERATIONAL failures: when nothing translated, the arm
+                // turns this error back into a whole-request `Err`, because
+                // an outage is not a refusal.
                 let error = into_account_error(error, translate_error_context());
                 for source_id in &input_ids {
                     chunk_failures.insert(source_id.clone(), error.clone());
@@ -197,6 +208,7 @@ pub(super) async fn translate_ews_scopes(
         translated,
         &chunk_failures,
         outcomes,
+        operational,
     ))
 }
 
@@ -249,6 +261,13 @@ pub(super) fn translation_input_chunks(pending: &[PendingEwsScope]) -> Vec<Vec<S
 ///   violation in a different shape, and the one case where falling through
 ///   would leave a scope with no id at all.
 ///
+/// Every position filed for a failed chunk or a contract violation is also
+/// pushed onto `operational`: those are faults of the request, not verdicts
+/// on the folder, and only a refusal (`errorDetails` carrying a non-blank
+/// code or message) is a standing per-scope answer. An `errorDetails` with
+/// nothing in it is no evidence of a refusal, so it is the contract
+/// violation too.
+///
 /// None of the three may degrade to sending the untranslated `restId`: EWS
 /// cannot parse it, so the Subscribe would fail as an opaque
 /// `SoapFaultCode::Unknown` instead of the diagnosable local error.
@@ -257,6 +276,7 @@ pub(super) fn reconcile_translated_ews_scopes(
     translated: Vec<TranslatedExchangeId>,
     chunk_failures: &HashMap<String, AccountError>,
     outcomes: &mut bifrost_types::BatchOutcomeBuilder<CursorScope, bifrost_types::SubmissionIndex>,
+    operational: &mut Vec<bifrost_types::SubmissionIndex>,
 ) -> Vec<EwsSubscriptionScope> {
     let answers: HashMap<String, TranslatedExchangeId> = translated
         .into_iter()
@@ -279,8 +299,10 @@ pub(super) fn reconcile_translated_ews_scopes(
                     .try_build()
                     .unwrap_or_else(|_| error.clone());
                 outcomes.push_failed(item, error);
+                operational.push(item);
                 continue;
             }
+            operational.push(item);
             outcomes.push_failed(
                 item,
                 protocol_violation(
@@ -306,7 +328,13 @@ pub(super) fn reconcile_translated_ews_scopes(
             });
             continue;
         }
-        let error = match answer.error_details.as_ref() {
+        let refusal = answer.error_details.as_ref().filter(|details| {
+            [&details.code, &details.message]
+                .into_iter()
+                .flatten()
+                .any(|text| !text.trim().is_empty())
+        });
+        let error = match refusal {
             Some(details) => id_translation_refused(
                 AccountOperation::PushSubscribe,
                 error_scope,
@@ -314,13 +342,16 @@ pub(super) fn reconcile_translated_ews_scopes(
                 details.message.as_deref(),
                 bifrost_types::TransmissionState::Acknowledged,
             ),
-            None => protocol_violation(
-                ProtocolErrorKind::ContractViolation,
-                AccountOperation::PushSubscribe,
-                Some(error_scope),
-                bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
-                "translateExchangeIds answered without a target id or error details",
-            ),
+            None => {
+                operational.push(item);
+                protocol_violation(
+                    ProtocolErrorKind::ContractViolation,
+                    AccountOperation::PushSubscribe,
+                    Some(error_scope),
+                    bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+                    "translateExchangeIds answered without a target id or error details",
+                )
+            }
         };
         outcomes.push_failed(item, error);
     }
@@ -373,6 +404,7 @@ mod replay_tests {
                 "f1".into(),
             )],
             &mut outcomes,
+            &mut Vec::new(),
         )
         .await
         .unwrap();

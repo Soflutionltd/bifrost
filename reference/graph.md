@@ -208,7 +208,7 @@ resumes within an over-delivered page (see "Bounded `nextLink` traversal").
     (the subscription-row, scope, translation-input and ledger builders more
     than one arm needs), `webhook.rs`, `renewal.rs`, `ews.rs`, and
     `dispatch.rs` for the mode-agnostic contract - the per-scope lane rules and
-    the whole-request refusals, which run in both push modes and belong to
+    the whole-request faults, which run in both push modes and belong to
     neither arm.
 - `push_stream.rs` - lane declarations and session dispatch by push mode.
 - `push_tasks.rs` - `PushTasks` tracks account-owned effects that survive
@@ -1125,27 +1125,31 @@ those transitions therefore live on the registry holding the relevant lock.
     refusal routes through that lane - a poll-only public folder, a scope with
     no Graph subscription resource, a foreign-mailbox or non-`FolderType` EWS
     scope, and a refused or omitted id translation alike - so one bad scope
-    never disables push for its valid siblings. `Err(_)` is reserved for
-    whole-request faults: an empty scope list, a webhook mode with no endpoint,
-    a request in which no scope was subscribable at all, and a transport
-    failure during subscription creation (which rolls back what it created).
-    The "no scope was subscribable at all" rule covers the scopes that die
-    INSIDE an arm as well as the ones the pre-dispatch poll-only filter
-    catches: an arm that resolved no resource (or whose every id was refused
-    or omitted by `translateExchangeIds`) hands the dispatcher no handle, and
-    the dispatcher turns that into `Err` rather than an `Ok(PushSubscription)`
-    with no handle and an all-failed ledger - a shape a caller matching on
-    success reads as partial coverage it cannot unsubscribe.
-    `push/common.rs no_subscribable_push_scopes` builds that error by
-    PROMOTING the first failed-lane entry verbatim and appending every other
-    entry's causes as secondary chain evidence, so the per-scope diagnosis
-    survives the ledger it is built from. The kind is derived rather than
-    minted: jmap's `no_mappable_push_scopes` can name one kind
-    (`Request(Malformed)`) because its whole population has one failure mode,
-    while these arms mix `Unsupported(PushSubscribe)`, `Request(Malformed)`,
-    `Protocol(ContractViolation)` and transport failures, and flattening a
-    provider contract violation or a retryable 500 into `Request(Malformed)`
-    would derive `ClientBug` for a fault the caller cannot fix.
+    never disables push for its valid siblings. A request whose EVERY scope
+    is refused for a standing reason of its own (poll-only shapes, no
+    resource, a create refused on permission, `translateExchangeIds` refusing
+    the id with a code or message) is `Ok` with no handle and every scope on
+    the failed lane, whether the refusals came from the pre-dispatch filter
+    or from inside an arm: an enterprise user expects those folders shown as
+    polled, and the engine keeps the request as push intent and does not
+    abort a reopen over them. `Err(_)` is reserved for whole-request faults:
+    an empty scope list, push not configured (`PushConfig::None`, answered
+    before any scope is judged so the answer does not depend on the shapes
+    asked for), a closed account, a transient create failure (which rolls
+    back what it created), and an OPERATIONAL fault that left nothing
+    subscribed. The last is decided where the failure is filed, never read
+    back off a `RecoveryClass`: the EWS translation reports the positions it
+    filed for a failed chunk POST or for an answer Graph owed and did not
+    give (omitted, or with neither target nor a non-blank `errorDetails`),
+    and when nothing translated and any such fault exists the arm answers
+    `Err` built by `push/common.rs operational_push_fault`. That PROMOTES
+    one operational failure verbatim and appends every other entry's causes
+    as secondary chain evidence. The pick (`promotion_rank`, lowest
+    submission position among equals): a failure the user must act on
+    (`AuthLost` severity and above) first, then a throttled one, because the
+    engine paces only from the promoted error's own hold and must not retry
+    before Graph's `Retry-After`, then plain `RecoveryClass::severity`. An outage answered with `Ok` would let a reopen commit with
+    push silently gone, where a user who lost the network expects a retry.
 - The built `AccountCapabilities`, `PushConfig`, shared lane lease and shutdown
   token, plus `PushTasks` for effects that survive a dropped session.
 - An `Arc<RwLock<CursorIndex>>` (scope list) and `Arc<RwLock<FolderTree>>`
@@ -1979,8 +1983,8 @@ since it does not show a standing refusal to subscribe. A 409 is not laned
 either: rows are shared, so a 409 now means a row this store does not know
 (left by a previous process, or by a second factory), and whole-request
 failure keeps the caller's earlier coverage installed. When every group is
-refused, the arm returns no handle and the
-dispatcher raises the whole-request refusal. Closing the ledger (`finalize_push_outcomes`) is the
+refused, the arm returns no handle and the request is the handle-less `Ok`
+with every scope on the failed lane. Closing the ledger (`finalize_push_outcomes`) is the
 webhook arm's own step, taken after the last row step and BEFORE any lease is
 committed or visible to a renewal session. It used to run in the dispatcher
 after the arm returned, so a `finalize` failure returned `Err` - no handle -
@@ -1991,8 +1995,8 @@ with no lease, as cleanup debt the next subscribe for that resource retries
 before creating. The EWS arm closes its ledger
 the same way before it installs scopes or bumps the topology; it creates
 nothing server-side beforehand, so there is nothing to undo.
-The arm answers with `(Option<handle>, outcomes)` and the dispatcher only turns
-a handle-less answer into the whole-request `Err`. The handle's random token is
+The arm answers with `(Option<handle>, outcomes)`, and the dispatcher passes a
+handle-less answer through as the per-scope refusal it is. The handle's random token is
 minted BEFORE the first create: `new_handle_token` is fallible (a failed host
 entropy source is `Internal(RuntimeFailure)`, never retried), and a failure
 there has written nothing. Minted afterwards, the same failure would return an
@@ -2277,8 +2281,9 @@ because the request itself has no in-process seam:
   POST is never reported as a contract violation) and the other chunks'
   translations stand. Failing the whole request instead discarded answers
   already collected and denied push to folders Graph had converted
-  successfully. When every chunk fails nothing is left subscribable and the
-  dispatcher's `Err` rule above restores the whole-request failure.
+  successfully. Those scopes are also reported as operational faults, so
+  when nothing translated the arm answers `Err` (the operational-fault rule
+  above) instead of the handle-less `Ok` a pure refusal gets.
 - **Per-id answers, per-id errors** (`reconcile_translated_ews_scopes`).
   Graph's `convertIdResult` reports failure PER id inside an otherwise
   successful 200: a converted id carries `targetId`, a refused one carries
@@ -2292,7 +2297,9 @@ because the request itself has no in-process seam:
   synthesized 400 on a cursor scope would classify `SyncState(CursorInvalid)`
   and send the engine to `RestartScope`, which cannot fix an id the server
   declines to convert. An omitted answer, or one with neither a target nor
-  error details, is `Protocol(ContractViolation)` with the same scope. No
+  error details (an `errorDetails` whose code and message are absent or
+  blank counts as none: it is no evidence of a refusal), is `Protocol(ContractViolation)` with
+  the same scope, and an operational fault rather than a refusal. No
   arm degrades to sending the untranslated `restId`.
 - **Idempotent despite the operation** (`GraphErrorContext::idempotent`). The
   call keeps `operation: PushSubscribe` - that is what the caller asked for -

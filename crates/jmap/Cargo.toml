@@ -25,6 +25,7 @@ bifrost-types = { path = "../types", optional = true }
 bytes = { workspace = true }
 jiff = { workspace = true }
 futures = { workspace = true }
+getrandom = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 native-tls = { workspace = true, optional = true }
 percent-encoding = { workspace = true }
@@ -55,6 +56,7 @@ quota = []
 sync = [
     "dep:bifrost-mime",
     "dep:bifrost-types",
+    "dep:getrandom",
     "dep:sha2",
     "dep:tokio-util",
     "dep:tracing",

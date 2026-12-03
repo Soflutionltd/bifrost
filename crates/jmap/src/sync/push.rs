@@ -374,12 +374,14 @@ pub(crate) async fn disable_for_close<T: PushTransport>(
 /// is nothing that outlives a connection for a handle to name.
 ///
 /// That is why the engine's retry of an orphaned handle against a NEWER
-/// account instance is correct and deletes nothing: the handle is unknown to
-/// the new instance's registry, `prospective` equals the current registry, and
-/// the frame re-sends the union the new connection already holds. It is
-/// idempotent, and no other subscription is narrowed. If a
-/// `PushSubscription`-backed mode is ever added, the handle must carry the
-/// server id so any instance can destroy it.
+/// account instance is correct and deletes nothing: handles are random per
+/// subscribe (`JmapAccount::new_subscription_handle`), so the newer instance's
+/// registry does not hold it, and a handle this registry does not hold
+/// returns `Ok` before any lock past the registry or any frame. Sending the
+/// unchanged union anyway used to put a stale teardown on the live
+/// replacement's socket, where it could wait on or fail a write that had
+/// nothing to do with it. If a `PushSubscription`-backed mode is ever added,
+/// the handle must carry the server id so any instance can destroy it.
 pub(crate) fn unsubscribe<T: PushTransport>(
     client: T,
     handle: SubscriptionHandle,
@@ -389,6 +391,9 @@ pub(crate) fn unsubscribe<T: PushTransport>(
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
         let mut subscriptions_guard = subscriptions.scopes.lock().await;
+        if !subscriptions_guard.contains_key(&handle) {
+            return Ok(());
+        }
         let mut enabled_guard = enabled.lock().await;
         let mut push_state_guard = push_state.lock().await;
         let mut prospective = subscriptions_guard.clone();
@@ -449,6 +454,13 @@ fn commit_push_set(
         *push_state = None;
     }
     *enabled = union;
+}
+
+/// Whether `scope` names a JMAP push data type at all. The `Account` door
+/// files a scope that does not on its failed lane before routing, using this
+/// same mapping `subscribe` admits by.
+pub(crate) fn is_pushable(scope: &CursorScope) -> bool {
+    data_type_for_scope(scope).is_some()
 }
 
 fn data_type_for_scope(scope: &CursorScope) -> Option<DataType> {
@@ -1938,7 +1950,7 @@ mod tests {
 
     /// An orphaned handle retried against a newer instance is unknown there.
     /// Push state is per-connection, so that must delete nothing: the live
-    /// subscription survives and the frame re-sends the union it already held.
+    /// subscription survives and no frame reaches the live socket.
     #[tokio::test]
     async fn unsubscribing_an_unknown_handle_leaves_live_subscriptions_intact() {
         let applied = Arc::new(StdMutex::new(Vec::new()));
@@ -1967,9 +1979,10 @@ mod tests {
         assert!(subscriptions.scopes.lock().await.contains_key(&live));
         assert_eq!(*enabled.lock().await, email);
         assert_eq!(push_state.lock().await.as_deref(), Some("push-3"));
-        let frames = applied.lock().expect("apply log");
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].0, email, "the frame must not narrow the union");
+        assert!(
+            applied.lock().expect("apply log").is_empty(),
+            "a handle this instance never issued puts nothing on its socket"
+        );
     }
 
     /// The replay is only as good as the capture. A frame carrying a

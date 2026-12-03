@@ -43,44 +43,42 @@ pub(super) fn unsupported_push_scope_error(scope: CursorScope) -> AccountError {
         .expect("valid account error classification")
 }
 
-/// The whole-request refusal for a request whose scopes all died INSIDE an
-/// arm: every resource unresolvable in `subscribe_graph`, or every id refused
-/// or omitted by `translateExchangeIds`.
+/// The whole-request `Err` for a request that subscribed nothing because of an
+/// OPERATIONAL fault: a `translateExchangeIds` POST that failed, or an answer
+/// Graph owed and did not give. `operational` names the failed-lane entries
+/// that are such faults; the rest of `failed` are standing per-scope refusals.
+/// `None` when there is no operational fault, in which case the request is
+/// the handle-less `Ok` (see `dispatch::handle_less`).
 ///
-/// `Err(_)` from `push_subscribe` means nothing was subscribed, and the arms
-/// used to answer that case with `Ok(PushSubscription)` carrying no handle and
-/// an all-failed ledger - a shape the documented contract does not have and
-/// which reads to a caller matching on `Ok` as a partial success with an
-/// unusable handle.
+/// The distinction is made where the failure is filed, not read back off its
+/// `RecoveryClass`: a chunk's transport failure is copied onto every scope
+/// that chunk carried and stamped with that scope, and a `ProviderRefused` or
+/// `ClientBug` can as well be an account-wide fault as a per-folder verdict,
+/// so the class alone cannot prove a folder was refused. Answering an outage
+/// with `Ok` would let a reopen commit with push silently gone, where an
+/// enterprise user who lost the network expects a retry.
 ///
-/// The kind is DERIVED from the scopes rather than minted fresh. The jmap
-/// precedent (`no_mappable_push_scopes`) answers `Request(Malformed)` from a
-/// named constructor, and that is right there because its whole population has
-/// exactly one failure mode - the scope names no JMAP data type, which is
-/// always a caller-shape fault. These arms do not: a scope can die as
-/// `Unsupported(PushSubscribe)` (no Graph resource for its shape), as
-/// `Request(Malformed)` (a shared mailbox this account no longer configures,
-/// or an id Graph declines to convert), as `Protocol(ContractViolation)`
-/// (`translateExchangeIds` omitted an answer it owed), or as a transport
-/// failure on the translation POST. Flattening a provider contract violation
-/// or a retryable transport drop into `Request(Malformed)` would tell the
-/// engine the CALLER is buggy and derive `ClientBug` for a fault the caller
-/// cannot fix. So the first failure is promoted verbatim - it is already
-/// classified, already scope-correlated - and every other failure's causes
-/// ride along as secondary chain evidence, so the per-scope diagnosis the
-/// ledger held is not lost with the ledger.
-pub(super) fn no_subscribable_push_scopes(
+/// The promoted failure is chosen by `promotion_rank`, the lowest submission
+/// position among equals, so the answer does not depend on the order chunks
+/// were filed in. It is promoted verbatim - already classified, already
+/// scope-correlated, never flattened into a caller fault - and every other
+/// failure's causes ride along as secondary chain evidence. Only the
+/// promoted error's own throttle hold reaches the engine's pacing; siblings'
+/// causes are diagnostics.
+pub(super) fn operational_push_fault(
+    operational: &[bifrost_types::SubmissionIndex],
     failed: &[bifrost_types::BatchFailure<bifrost_types::SubmissionIndex>],
-) -> AccountError {
-    let Some((first, rest)) = failed.split_first() else {
-        // Unreachable through `push_subscribe`: an arm answers `None` only
-        // when every eligible scope was filed on the failed lane. Answer the
-        // uncorrelated refusal rather than panicking on a lane invariant that
-        // `finalize` already enforces.
-        return unsupported_push_error();
-    };
-    let mut builder = first.error.clone().into_builder();
-    for failure in rest {
+) -> Option<AccountError> {
+    let primary = failed
+        .iter()
+        .filter(|failure| operational.contains(&failure.item))
+        .min_by(|left, right| {
+            promotion_rank(&right.error)
+                .cmp(&promotion_rank(&left.error))
+                .then(left.item.0.cmp(&right.item.0))
+        })?;
+    let mut builder = primary.error.clone().into_builder();
+    for failure in failed.iter().filter(|failure| failure.item != primary.item) {
         for cause in failure.error.chain().iter() {
             builder = builder.push_cause(cause.clone());
         }
@@ -88,9 +86,27 @@ pub(super) fn no_subscribable_push_scopes(
     // Rebuilding preserves the first failure's classification evidence. Sibling
     // attempts describe other scopes, including acknowledged responses beside
     // a transport failure; they must neither reclassify it nor be discarded.
-    builder
-        .try_build()
-        .expect("valid decorated push failure classification")
+    Some(
+        builder
+            .try_build()
+            .expect("valid decorated push failure classification"),
+    )
+}
+
+/// Which operational failure speaks for the request. A failure the user must
+/// act on (lost authorization, a rejected proxy credential, cancellation:
+/// `RecoveryClass::severity` of `AuthLost` and above) comes first, because
+/// retrying past it is pointless. Next a throttled failure, because the
+/// engine paces its retry only from the promoted error's own hold, and
+/// promoting, say, an omitted translation answer over a 429 would let the
+/// reopen retry before Graph's `Retry-After`. Then plain severity.
+fn promotion_rank(error: &AccountError) -> (bool, bool, u8) {
+    let severity = error.recovery().severity();
+    (
+        severity >= bifrost_types::RecoveryClass::AuthLost.severity(),
+        !error.throttle_holds().is_empty(),
+        severity,
+    )
 }
 
 /// A closed account refuses subscription registration in either push mode.
@@ -311,16 +327,120 @@ mod tests {
         .try_build()
         .expect("valid sibling evidence");
         let expected_len = first.chain().iter().count() + sibling.chain().iter().count();
-        let merged = super::no_subscribable_push_scopes(&[
-            BatchFailure::new(SubmissionIndex(0), first.clone()),
-            BatchFailure::new(SubmissionIndex(1), sibling),
-        ]);
+        let merged = super::operational_push_fault(
+            &[SubmissionIndex(0)],
+            &[
+                BatchFailure::new(SubmissionIndex(0), first.clone()),
+                BatchFailure::new(SubmissionIndex(1), sibling),
+            ],
+        )
+        .expect("an operational failure is promoted");
         assert_eq!(merged.kind(), first.kind());
         assert_eq!(merged.recovery(), first.recovery());
         assert_eq!(merged.chain().iter().count(), expected_len);
         assert!(
             matches!(merged.chain().iter().last(), Some(Cause::Attempt(attempt))
             if attempt.transmission_state == TransmissionState::Acknowledged)
+        );
+    }
+
+    /// The promoted fault is the most severe operational one, then the lowest
+    /// position, whatever order the lanes were filed in; a standing refusal
+    /// is never promoted, and without an operational fault there is no `Err`.
+    #[test]
+    fn the_most_severe_operational_failure_is_promoted_and_refusals_never_are() {
+        use bifrost_types::{
+            AccountErrorBuilder, AuthCause, BatchFailure, PrimaryCause, ServerCause,
+            SubmissionIndex,
+        };
+
+        let timeout = AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::Unavailable {
+            retry_hint: None,
+        }))
+        .try_build()
+        .expect("valid timeout");
+        let auth_lost = AccountErrorBuilder::new(PrimaryCause::Auth(AuthCause::Revoked))
+            .try_build()
+            .expect("valid auth loss");
+        assert_eq!(
+            auth_lost.recovery(),
+            &bifrost_types::RecoveryClass::AuthLost
+        );
+        let refusal = super::unsupported_push_scope_error(bifrost_types::CursorScope::Account);
+        let failed = [
+            BatchFailure::new(SubmissionIndex(2), timeout.clone()),
+            BatchFailure::new(SubmissionIndex(0), refusal.clone()),
+            BatchFailure::new(SubmissionIndex(3), auth_lost.clone()),
+            BatchFailure::new(SubmissionIndex(1), timeout.clone()),
+        ];
+        let operational = [SubmissionIndex(2), SubmissionIndex(3), SubmissionIndex(1)];
+        let promoted = super::operational_push_fault(&operational, &failed).expect("promoted");
+        assert_eq!(promoted.recovery(), auth_lost.recovery());
+
+        let scoped = |folder: &str| {
+            let scope = bifrost_types::ErrorScope::Cursor(bifrost_types::CursorScope::Folder(
+                bifrost_types::FolderId(folder.to_string()),
+            ));
+            timeout
+                .clone()
+                .into_builder()
+                .scope(scope.clone())
+                .try_build()
+                .map(|error| (error, scope))
+                .expect("valid scoped timeout")
+        };
+        let (later, _) = scoped("later");
+        let (earlier, earlier_scope) = scoped("earlier");
+        let equal = [
+            BatchFailure::new(SubmissionIndex(2), later),
+            BatchFailure::new(SubmissionIndex(0), refusal.clone()),
+            BatchFailure::new(SubmissionIndex(1), earlier),
+        ];
+        let promoted =
+            super::operational_push_fault(&[SubmissionIndex(2), SubmissionIndex(1)], &equal)
+                .expect("promoted");
+        assert_eq!(promoted.scope(), Some(&earlier_scope));
+
+        // A throttled chunk outranks a more "severe" contract violation: the
+        // engine paces its retry only from the promoted error's own hold.
+        let throttled = AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::RateLimited {
+            retry_hint: Some(bifrost_types::RetryHint::After(
+                std::time::Duration::from_secs(30),
+            )),
+            throttle: bifrost_types::Throttle::default(),
+        }))
+        .try_build()
+        .expect("valid throttle");
+        assert!(!throttled.throttle_holds().is_empty());
+        let omitted = crate::account::graph_error::protocol_violation(
+            bifrost_types::ProtocolErrorKind::ContractViolation,
+            bifrost_types::AccountOperation::PushSubscribe,
+            None,
+            bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+            "translateExchangeIds omitted a subscribed folder",
+        );
+        assert!(omitted.recovery().severity() > throttled.recovery().severity());
+        let mixed = [
+            BatchFailure::new(SubmissionIndex(0), omitted),
+            BatchFailure::new(SubmissionIndex(1), throttled),
+        ];
+        let promoted =
+            super::operational_push_fault(&[SubmissionIndex(0), SubmissionIndex(1)], &mixed)
+                .expect("promoted");
+        assert!(!promoted.throttle_holds().is_empty(), "the hold survives");
+        // ...but lost authorization still outranks the throttle.
+        let with_auth = [
+            BatchFailure::new(SubmissionIndex(0), mixed[1].error.clone()),
+            BatchFailure::new(SubmissionIndex(1), auth_lost.clone()),
+        ];
+        let promoted =
+            super::operational_push_fault(&[SubmissionIndex(0), SubmissionIndex(1)], &with_auth)
+                .expect("promoted");
+        assert_eq!(promoted.recovery(), auth_lost.recovery());
+
+        assert!(
+            super::operational_push_fault(&[], &[BatchFailure::new(SubmissionIndex(0), refusal)])
+                .is_none()
         );
     }
 

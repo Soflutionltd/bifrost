@@ -721,6 +721,10 @@ pub(crate) fn send_as_unknown_account(mailbox: &bifrost_types::PrincipalId) -> A
 /// kind to downgrade push wholesale. What is actually wrong is the
 /// argument - these scopes, which the mixed case already reports
 /// per-scope on the accepted lane.
+///
+/// Only the push layer's own guard: the `Account` door files every
+/// unmappable scope on its failed lane before routing, and answers a request
+/// of nothing else with the handle-less `Ok`, so a consumer never sees this.
 #[must_use]
 pub(crate) fn no_mappable_push_scopes() -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::InvalidArgument {
@@ -1537,6 +1541,26 @@ pub(crate) fn internal_invariant(
     .text(detail)
     .try_build()
     .expect("valid internal invariant error")
+}
+
+/// A local facility of this host failed (the entropy source, say): the
+/// client's own runtime, terminal, never blamed on the network or the server.
+pub(crate) fn internal_runtime_failure(
+    operation: AccountOperation,
+    message: impl Into<String>,
+) -> AccountError {
+    let detail = DiagnosticText::support_only(message.into());
+    let context = JmapErrorContext::new(operation);
+    build(
+        PrimaryCause::Internal(InternalCause::new(
+            InternalErrorKind::RuntimeFailure,
+            Some(detail.clone()),
+        )),
+        &context,
+    )
+    .text(detail)
+    .try_build()
+    .expect("valid internal runtime failure")
 }
 
 fn build(primary: PrimaryCause, ctx: &JmapErrorContext) -> AccountErrorBuilder {

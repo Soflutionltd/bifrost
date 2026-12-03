@@ -1,7 +1,7 @@
 use futures::{FutureExt as _, StreamExt as _};
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bifrost_types::{
     Account, AccountCapabilities, AccountError, AccountFuture, AccountOperation, AccountStream,
@@ -84,7 +84,6 @@ pub(crate) struct JmapAccount {
     /// Shared teardown result. The first polled `close()` starts one
     /// background teardown; later callers join that same completion.
     pub(crate) close_completion: Arc<std::sync::OnceLock<CloseCompletion>>,
-    pub(crate) subscription_seq: AtomicU64,
     // Mailbox observations are not mutation guards. Only the lifecycle walk
     // owns sidebar progress; a local write must never fast-forward it.
     pub(crate) lifecycle_topology: Arc<Mutex<discover::LifecycleTopology>>,
@@ -110,7 +109,6 @@ impl JmapAccount {
             shutdown,
             closed: Arc::new(AtomicBool::new(false)),
             close_completion: Arc::new(std::sync::OnceLock::new()),
-            subscription_seq: AtomicU64::new(1),
             lifecycle_topology: Arc::new(Mutex::new(lifecycle_topology)),
         }
     }
@@ -200,9 +198,26 @@ impl JmapAccount {
         self.registry.memberships()
     }
 
-    pub(crate) fn next_subscription_handle(&self) -> SubscriptionHandle {
-        let next = self.subscription_seq.fetch_add(1, Ordering::AcqRel);
-        SubscriptionHandle(format!("jmap-ws-{next}"))
+    /// A push handle no other account instance can have minted:
+    /// `jmap-ws-<32 hex digits>`, 128 random bits.
+    ///
+    /// The handle keys this instance's in-memory subscription map, and
+    /// `bifrost-sync` retries an orphaned handle's `push_unsubscribe` against
+    /// whichever instance of the account is current. A per-instance counter
+    /// restarted at 1, so a replacement's own handle could equal the orphan
+    /// and the stale retry narrowed the replacement's live push. A failing
+    /// entropy source is a persistent host fault, reported as the client's
+    /// own runtime failure rather than retried.
+    pub(crate) fn new_subscription_handle() -> Result<SubscriptionHandle, AccountError> {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).map_err(|error| {
+            super::error::internal_runtime_failure(
+                AccountOperation::PushSubscribe,
+                format!("push handle entropy source failed: {error}"),
+            )
+        })?;
+        let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(SubscriptionHandle(format!("jmap-ws-{token}")))
     }
 }
 
@@ -490,12 +505,23 @@ impl Account for JmapAccount {
         scopes: &[CursorScope],
     ) -> AccountFuture<Result<bifrost_types::PushSubscription, AccountError>> {
         let scopes = scopes.to_vec();
-        // A departed share cannot produce hints in this session. Outlook users
-        // expect a refusal for that scope, while other requested scopes still
-        // subscribe successfully; never claim a dead share is being watched.
+        // Push being unavailable is the whole request's answer, given before
+        // any scope is judged, so it never depends on the shapes asked for.
+        if !scopes.is_empty() && self.caps.push != bifrost_types::PushCapability::InProcess {
+            return refused(super::error::unsupported_error(
+                AccountOperation::PushSubscribe,
+                None,
+                bifrost_types::UnsupportedReason::CapabilityUnavailable,
+                "JMAP push requires WebSocket subprotocol support",
+            ));
+        }
+        // A departed share cannot produce hints in this session, and a scope
+        // with no JMAP push data type (a query, say) has nothing to enable.
+        // Outlook users expect a refusal for that scope, while other requested
+        // scopes still subscribe successfully; never claim either is watched.
         let registered: Vec<bool> = scopes
             .iter()
-            .map(|scope| !self.is_unregistered_foreign_scope(scope))
+            .map(|scope| !self.is_unregistered_foreign_scope(scope) && push::is_pushable(scope))
             .collect();
         let routed_scopes = scopes
             .iter()
@@ -503,11 +529,12 @@ impl Account for JmapAccount {
             .filter(|(_, registered)| **registered)
             .map(|(scope, _)| scope.clone())
             .collect::<Vec<_>>();
-        // Ruling: when EVERY requested scope is a departed share, report each
-        // scope as refused rather than failing the whole call. An Outlook user
-        // whose share was removed expects that share shown as unwatched, the
-        // same per-scope answer a mixed request gives it, not a generic push
-        // failure. Nothing is registered on the wire, so no handle is minted.
+        // Ruling: when EVERY requested scope is refused (a departed share, an
+        // unmappable shape), report each scope as refused rather than failing
+        // the whole call. An Outlook user whose share was removed expects that
+        // share shown as unwatched, the same per-scope answer a mixed request
+        // gives it, not a generic push failure. Nothing is registered on the
+        // wire, so no handle is minted.
         if !scopes.is_empty() && routed_scopes.is_empty() {
             let expected = (0..scopes.len())
                 .map(bifrost_types::SubmissionIndex)
@@ -538,10 +565,14 @@ impl Account for JmapAccount {
             });
             return Box::pin(async move { result });
         }
+        let handle = match Self::new_subscription_handle() {
+            Ok(handle) => handle,
+            Err(error) => return refused(error),
+        };
         let future = push::subscribe(
             self.client.clone(),
             self.caps.push,
-            self.next_subscription_handle(),
+            handle,
             routed_scopes,
             push::SubscribeState {
                 subscriptions: Arc::clone(&self.subscriptions),
@@ -1754,6 +1785,20 @@ mod tests {
 
     fn folder_scope(account_id: &str) -> CursorScope {
         CursorScope::Folder(foreign::encode_foreign_account(account_id))
+    }
+
+    /// Handles are drawn from no instance state, so two account instances
+    /// cannot both mint the same one: an orphan retried against the
+    /// replacement names nothing there. A per-instance counter made every
+    /// instance's first handle `jmap-ws-1`.
+    #[test]
+    fn push_handles_are_random_and_never_repeat_across_instances() {
+        let first = super::JmapAccount::new_subscription_handle().expect("entropy");
+        let second = super::JmapAccount::new_subscription_handle().expect("entropy");
+        assert_ne!(first, second);
+        let token = first.0.strip_prefix("jmap-ws-").expect("jmap-ws- prefix");
+        assert_eq!(token.len(), 32);
+        assert!(u128::from_str_radix(token, 16).is_ok(), "{token}");
     }
 
     /// A close after a WebSocket drop finds the sink dead. The push

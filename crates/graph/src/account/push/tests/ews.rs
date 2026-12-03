@@ -82,7 +82,7 @@ async fn exchange_id_translation_posts_each_wire_chunk_and_accumulates_answers()
         ),
     ]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::EwsStreaming);
-    let translated = translate_ews_scopes(&account, pending, &mut ledger())
+    let translated = translate_ews_scopes(&account, pending, &mut ledger(), &mut Vec::new())
         .await
         .expect("wire fan-out translates all folders");
     assert_eq!(translated.len(), TRANSLATE_EXCHANGE_IDS_MAX_INPUTS + 1);
@@ -123,6 +123,7 @@ fn translated_ews_ids_stay_paired_with_their_graph_scopes_when_response_is_reord
         translated,
         &no_chunk_failures(),
         &mut ledger(),
+        &mut Vec::new(),
     );
     assert_eq!(resolved[0].ews_folder_id, "ews-inbox");
     assert_eq!(resolved[1].ews_folder_id, "ews-archive");
@@ -135,15 +136,22 @@ fn translated_ews_ids_stay_paired_with_their_graph_scopes_when_response_is_reord
 #[test]
 fn a_missing_ews_translation_rejects_the_subscription() {
     let mut outcomes = ledger();
+    let mut operational = Vec::new();
     let resolved = reconcile_translated_ews_scopes(
         pending(&["rest-inbox"]),
         Vec::new(),
         &no_chunk_failures(),
         &mut outcomes,
+        &mut operational,
     );
     assert!(
         resolved.is_empty(),
         "an unanswered folder is not subscribed"
+    );
+    assert_eq!(
+        operational,
+        push_item_ids(1),
+        "an answer Graph owed is the request's fault, not a refusal"
     );
     let outcomes = outcomes
         .finalize(&push_item_ids(1))
@@ -179,13 +187,16 @@ fn a_per_id_translation_failure_names_its_scope_and_the_provider_code() {
     ];
 
     let mut outcomes = ledger();
+    let mut operational = Vec::new();
     let resolved = reconcile_translated_ews_scopes(
         pending(&["rest-inbox", "rest-stale"]),
         translated,
         &no_chunk_failures(),
         &mut outcomes,
+        &mut operational,
     );
     assert_eq!(resolved.len(), 1, "the accepted sibling still subscribes");
+    assert!(operational.is_empty(), "a refused id is a standing refusal");
     assert_eq!(resolved[0].scope, email_scope("rest-inbox"));
     let outcomes = outcomes
         .finalize(&push_item_ids(2))
@@ -211,30 +222,47 @@ fn a_per_id_translation_failure_names_its_scope_and_the_provider_code() {
     assert!(carries_code, "the provider code must survive to support");
 }
 
-/// The one shape that would otherwise fall through with no id at all.
+/// The one shape that would otherwise fall through with no id at all. An
+/// `errorDetails` object with neither code nor message is the same shape: it
+/// is no evidence that Graph refused the id.
 #[test]
 fn a_translation_answer_with_neither_target_nor_error_is_a_contract_violation() {
-    let translated = vec![TranslatedExchangeId {
-        source_id: "rest-inbox".to_string(),
-        target_id: Some("   ".to_string()),
-        error_details: None,
-    }];
-    let mut outcomes = ledger();
-    let resolved = reconcile_translated_ews_scopes(
-        pending(&["rest-inbox"]),
-        translated,
-        &no_chunk_failures(),
-        &mut outcomes,
-    );
-    assert!(resolved.is_empty());
-    let outcomes = outcomes
-        .finalize(&push_item_ids(1))
-        .expect("every scope is accounted for");
-    let error = &outcomes.failed()[0].error;
-    assert!(matches!(
-        error.kind(),
-        AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation)
-    ));
+    for error_details in [
+        None,
+        Some(ConvertIdError {
+            code: None,
+            message: None,
+        }),
+        Some(ConvertIdError {
+            code: Some(String::new()),
+            message: Some("  ".to_string()),
+        }),
+    ] {
+        let translated = vec![TranslatedExchangeId {
+            source_id: "rest-inbox".to_string(),
+            target_id: Some("   ".to_string()),
+            error_details,
+        }];
+        let mut outcomes = ledger();
+        let mut operational = Vec::new();
+        let resolved = reconcile_translated_ews_scopes(
+            pending(&["rest-inbox"]),
+            translated,
+            &no_chunk_failures(),
+            &mut outcomes,
+            &mut operational,
+        );
+        assert!(resolved.is_empty());
+        assert_eq!(operational, push_item_ids(1));
+        let outcomes = outcomes
+            .finalize(&push_item_ids(1))
+            .expect("every scope is accounted for");
+        let error = &outcomes.failed()[0].error;
+        assert!(matches!(
+            error.kind(),
+            AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation)
+        ));
+    }
 }
 
 /// A `restId` is per folder, not per scope, so one answer serves every
@@ -265,6 +293,7 @@ fn scopes_sharing_a_folder_translate_once_and_both_resolve() {
         vec![converted("rest-shared", "ews-shared")],
         &no_chunk_failures(),
         &mut ledger(),
+        &mut Vec::new(),
     );
     assert_eq!(resolved.len(), 2);
     assert!(resolved.iter().all(|s| s.ews_folder_id == "ews-shared"));
@@ -334,7 +363,8 @@ async fn a_failed_translation_chunk_fails_only_its_own_scopes() {
     ]);
     let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
     let mut outcomes = ledger();
-    let translated = translate_ews_scopes(&account, pending, &mut outcomes)
+    let mut operational = Vec::new();
+    let translated = translate_ews_scopes(&account, pending, &mut outcomes, &mut operational)
         .await
         .expect("a failed chunk is a per-scope failure, not a request failure");
     assert_eq!(
@@ -350,6 +380,13 @@ async fn a_failed_translation_chunk_fails_only_its_own_scopes() {
         TRANSLATE_EXCHANGE_IDS_MAX_INPUTS
     );
     assert_eq!(outcomes.failed().len(), 1);
+    assert_eq!(
+        operational,
+        vec![bifrost_types::SubmissionIndex(
+            TRANSLATE_EXCHANGE_IDS_MAX_INPUTS
+        )],
+        "a failed POST is an outage for its scopes, not a refusal"
+    );
     let failure = &outcomes.failed()[0];
     assert_eq!(
         failure.item,

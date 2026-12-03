@@ -66,25 +66,63 @@ async fn an_unresolvable_scope_is_reported_and_not_covered_by_the_handle() {
     ));
 }
 
-/// Nothing in the request was ever subscribable, so there is no partial
-/// coverage to report and no handle to hold. That stays a whole-request
-/// refusal the caller can act on rather than an empty success.
+fn webhook_account(client: GraphClient) -> GraphAccount {
+    let mut account = GraphAccount::new_for_tests(client, PushMode::GraphSubscriptions);
+    account.push_config = crate::account::PushConfig::Webhook(PushEndpoint {
+        webhook_url: "https://example.test/webhook".to_string(),
+        client_state: "secret".to_string(),
+    });
+    account
+}
+
+/// The handle-less answer: nothing subscribed, every scope on the failed lane.
+fn assert_all_refused(result: &bifrost_types::PushSubscription, scopes: usize) {
+    assert!(result.handle().is_none(), "nothing subscribed, no handle");
+    assert!(result.outcomes().succeeded().is_empty());
+    assert_eq!(result.outcomes().failed().len(), scopes);
+}
+
+/// Every scope in the request refused for its own standing reason is a
+/// per-scope answer, not a fault: `Ok` with no handle, so the engine keeps
+/// the request as push intent and a reopen carrying it does not abort.
 #[tokio::test]
-async fn an_all_poll_only_request_is_still_refused_outright() {
-    let account =
-        GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::GraphSubscriptions);
-    let error = push_subscribe(
-        account,
+async fn an_all_poll_only_request_is_a_handle_less_answer() {
+    let result = push_subscribe(
+        webhook_account(GraphClient::new("token")),
         vec![CursorScope::Folder(
             crate::account::foreign::public_folder_id("public"),
         )],
     )
     .await
-    .expect_err("a request of only poll-only scopes is refused");
+    .expect("a request of only poll-only scopes is refused per scope");
+    assert_all_refused(&result, 1);
     assert!(matches!(
-        error.kind(),
+        result.outcomes().failed()[0].error.kind(),
         AccountErrorKind::Unsupported(AccountOperation::PushSubscribe)
     ));
+}
+
+/// An account with no push configured says so for the whole request, before
+/// any scope is judged: the answer must not depend on which shapes the
+/// caller happened to ask for.
+#[tokio::test]
+async fn unconfigured_push_is_a_request_fault_whatever_the_scopes() {
+    for scopes in [
+        vec![CursorScope::Folder(
+            crate::account::foreign::public_folder_id("public"),
+        )],
+        vec![email_scope("inbox")],
+    ] {
+        let account =
+            GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::GraphSubscriptions);
+        let error = push_subscribe(account, scopes)
+            .await
+            .expect_err("push is not configured on this account");
+        assert_eq!(
+            error.unsupported_reason(),
+            Some(bifrost_types::UnsupportedReason::ConfigurationUnavailable)
+        );
+    }
 }
 
 /// The poll-only public-folder refusal is per scope, not per request.
@@ -126,19 +164,22 @@ async fn a_poll_only_public_folder_does_not_sink_its_valid_siblings() {
 async fn a_public_folder_scope_is_rejected_in_both_push_modes() {
     // Refused before mode dispatch, so neither mode can start a worker
     // for a folder it can never observe. A request made only of such
-    // scopes has no subscribable remainder, so it is refused outright.
-    for mode in [PushMode::GraphSubscriptions, PushMode::EwsStreaming] {
-        let account = GraphAccount::new_for_tests(GraphClient::new("token"), mode);
-        let err = push_subscribe(
+    // scopes has no subscribable remainder: no handle, every lane failed.
+    for account in [
+        webhook_account(GraphClient::new("token")),
+        GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::EwsStreaming),
+    ] {
+        let result = push_subscribe(
             account.clone(),
             vec![CursorScope::Folder(
                 crate::account::foreign::public_folder_id("AAMkPF="),
             )],
         )
         .await
-        .expect_err("public-folder push is unsupported");
+        .expect("public-folder push is refused per scope");
+        assert_all_refused(&result, 1);
         assert!(matches!(
-            err.kind(),
+            result.outcomes().failed()[0].error.kind(),
             AccountErrorKind::Unsupported(AccountOperation::PushSubscribe)
         ));
         assert!(account.webhooks.store().rows_for_tests().is_empty());
@@ -229,27 +270,19 @@ async fn subscribing_to_no_scopes_is_rejected_in_both_modes() {
     }
 }
 
-/// `Err(_)` from `push_subscribe` means nothing was subscribed. That has to
-/// hold for the scopes that die INSIDE an arm too, not only for the
-/// pre-dispatch poll-only filter: when no scope resolves to a Graph
-/// subscription resource the arm has no handle to hand back, and answering
-/// `Ok` with a handle-less `PushSubscription` gave a caller matching on
-/// success an all-failed ledger and nothing to unsubscribe.
+/// Scopes that die INSIDE an arm for their own standing reasons answer the
+/// same way as the pre-dispatch filter: no handle, each scope on its lane
+/// with its own diagnosis, even though they arose at different stages.
 #[tokio::test]
-async fn a_webhook_request_whose_every_scope_dies_in_the_arm_is_a_whole_request_error() {
+async fn a_webhook_request_whose_every_scope_is_refused_in_the_arm_is_a_handle_less_answer() {
     let client = GraphClient::new("token");
     // An empty script: a subscription create here would panic in the
     // dispatcher, which is the assertion that no resource was resolved.
     client.script_rest([]);
-    let mut account = GraphAccount::new_for_tests(client, PushMode::GraphSubscriptions);
-    account.push_config = crate::account::PushConfig::Webhook(PushEndpoint {
-        webhook_url: "https://example.test/webhook".to_string(),
-        client_state: "secret".to_string(),
-    });
+    let account = webhook_account(client);
     // Scope admission refuses the unsupported object type before dispatch.
     // The shared mail shape is admitted, then resource construction refuses
-    // its unconfigured owner. Both diagnoses must survive the whole-request
-    // refusal even though they arose at different stages.
+    // its unconfigured owner.
     let shapeless = CursorScope::FolderType {
         folder: FolderId("inbox".to_string()),
         ty: ObjectType::Mailbox,
@@ -258,23 +291,23 @@ async fn a_webhook_request_whose_every_scope_dies_in_the_arm_is_a_whole_request_
         folder: crate::account::foreign::encode_foreign("other@contoso.com", "AAMk"),
         ty: ObjectType::Email,
     };
-    let error = push_subscribe(account, vec![shapeless.clone(), stale_foreign])
-        .await
-        .expect_err("no scope was subscribable, so nothing was subscribed");
-    // The kind is the first failure's own classification, promoted verbatim,
-    // and it stays correlated to the scope that produced it.
-    assert!(matches!(
-        error.kind(),
-        AccountErrorKind::Unsupported(AccountOperation::PushSubscribe)
-    ));
-    assert_eq!(error.scope(), Some(&ErrorScope::Cursor(shapeless)));
-    // The other scope's diagnosis rides along as secondary chain evidence
-    // rather than dying with the ledger.
-    assert!(
-        error.chain().iter().count() > 1,
-        "the sibling failure's causes must survive: {:?}",
-        error.chain()
-    );
+    let result = push_subscribe(
+        account.clone(),
+        vec![shapeless.clone(), stale_foreign.clone()],
+    )
+    .await
+    .expect("every scope was refused for its own reason");
+    assert_all_refused(&result, 2);
+    let failed = result.outcomes().failed();
+    let scope_of = |index: usize| {
+        failed
+            .iter()
+            .find(|failure| failure.item == bifrost_types::SubmissionIndex(index))
+            .and_then(|failure| failure.error.scope().cloned())
+    };
+    assert_eq!(scope_of(0), Some(ErrorScope::Cursor(shapeless)));
+    assert_eq!(scope_of(1), Some(ErrorScope::Cursor(stale_foreign)));
+    assert!(account.webhooks.store().rows_for_tests().is_empty());
 }
 
 /// A ledger the arm cannot close must fail the request BEFORE anything is
@@ -373,7 +406,7 @@ async fn a_ledger_that_cannot_close_leaves_nothing_registered_in_either_mode() {
 /// The same rule on the EWS arm, where every scope is refused by
 /// `translateExchangeIds` rather than by local resource construction.
 #[tokio::test]
-async fn an_ews_request_whose_every_translation_is_refused_is_a_whole_request_error() {
+async fn an_ews_request_whose_every_translation_is_refused_is_a_handle_less_answer() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
         reqwest::StatusCode::OK,
@@ -383,13 +416,54 @@ async fn an_ews_request_whose_every_translation_is_refused_is_a_whole_request_er
         }]}),
     )]);
     let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
-    let error = push_subscribe(account.clone(), vec![email_scope("inbox")])
+    let result = push_subscribe(account.clone(), vec![email_scope("inbox")])
         .await
-        .expect_err("a request whose only folder cannot be translated subscribes nothing");
+        .expect("a refused id is the folder's verdict, not a request fault");
+    assert_all_refused(&result, 1);
+    let error = &result.outcomes().failed()[0].error;
     assert!(matches!(
         error.kind(),
         AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
     ));
+    assert_eq!(
+        error.scope(),
+        Some(&ErrorScope::Cursor(email_scope("inbox")))
+    );
+    assert!(
+        account
+            .ews
+            .registrations_for_tests()
+            .read()
+            .await
+            .is_empty(),
+        "no registration exists for a request that subscribed nothing"
+    );
+}
+
+/// An OUTAGE that left nothing translated is not a refusal: the request is
+/// the caller's `Err`, carrying the fault's own retryable classification, so
+/// a reopen retries rather than committing with push silently gone. A
+/// refused sibling does not turn it into a refusal, and does not get
+/// promoted over it.
+#[tokio::test]
+async fn an_ews_request_whose_translation_post_fails_is_a_whole_request_error() {
+    let client = GraphClient::new("token");
+    client.script_rest([ScriptedRestResponse::json(
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        serde_json::json!({"error":{"code":"InternalServerError","message":"no"}}),
+    )]);
+    let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
+    let error = push_subscribe(
+        account.clone(),
+        vec![CursorScope::Account, email_scope("inbox")],
+    )
+    .await
+    .expect_err("a failed translation POST subscribed nothing and refused nothing");
+    assert!(
+        error.recovery().is_retryable(),
+        "the outage keeps its retry: {:?}",
+        error.recovery()
+    );
     assert_eq!(
         error.scope(),
         Some(&ErrorScope::Cursor(email_scope("inbox")))
@@ -411,18 +485,23 @@ async fn shared_non_mail_scopes_are_refused_before_either_push_transport() {
         for ty in [ObjectType::CalendarEvent, ObjectType::Contact] {
             let client = GraphClient::new("token");
             client.script_rest([]);
-            let account = GraphAccount::new_for_tests_with_shared(
+            let mut account = GraphAccount::new_for_tests_with_shared(
                 client.clone(),
                 mode,
                 &["shared@example.com".to_string()],
             );
+            if matches!(mode, PushMode::GraphSubscriptions) {
+                account.push_config = webhook_account(GraphClient::new("token")).push_config;
+            }
             let scope = CursorScope::FolderType {
                 folder: crate::account::foreign::encode_foreign("shared@example.com", "collection"),
                 ty,
             };
-            let error = push_subscribe(account.clone(), vec![scope.clone()])
+            let result = push_subscribe(account.clone(), vec![scope.clone()])
                 .await
-                .expect_err("push cannot cover a collection typed reads cannot address");
+                .expect("push cannot cover a collection typed reads cannot address");
+            assert_all_refused(&result, 1);
+            let error = &result.outcomes().failed()[0].error;
             assert!(matches!(
                 error.kind(),
                 AccountErrorKind::Unsupported(AccountOperation::PushSubscribe)

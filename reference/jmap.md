@@ -1206,7 +1206,15 @@ foreign Mailbox/Thread changes are ignored. Unknown payloads invalidate
 broadly and continue. Every successfully read frame reports `Healthy`.
 Subscribe, unsubscribe and close keep their three-lock transaction order
 (subscriptions, enabled union, push state); the desired union is reapplied
-on every new connection. Each handle records its accepted scopes. Withdrawal
+on every new connection. Each handle records its accepted scopes. A handle is
+`jmap-ws-<32 hex>`, 128 random bits (a failed entropy source is `Internal`),
+because bifrost-sync retries an orphaned handle against whichever instance of
+the account is current, and a per-instance counter let a replacement mint the
+orphan's string; an unsubscribe of a handle the registry does not hold is `Ok`
+before any other lock or frame. Push without the WebSocket capability is a
+whole-request `Unsupported`, answered before any scope is judged; a departed
+share or a scope with no JMAP push data type is refused on its failed lane,
+and a request of nothing else is `Ok` with no handle. Withdrawal
 marks a scope ineligible and wakes the live push lane. The WebSocket type union
 shrinks only when its last eligible scope is withdrawn. Hints for an
 ineligible scope are suppressed even when a sibling still needs the same

@@ -1801,14 +1801,19 @@ mod tests {
 
     #[tokio::test]
     async fn public_folder_push_subscribe_unsupported() {
-        let account = account();
+        // Push is configured, so the answer is the scope's own verdict: a
+        // public folder is poll-only, refused on its lane with no handle.
+        let account =
+            GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::EwsStreaming);
         let scope = CursorScope::Folder(foreign::public_folder_id("AAMkPF="));
-        let err = account
+        let result = account
             .push_subscribe(&[scope])
             .await
-            .expect_err("public-folder push is unsupported");
+            .expect("a poll-only scope is a per-scope refusal, not a request fault");
+        assert!(result.handle().is_none());
+        assert!(result.outcomes().succeeded().is_empty());
         assert!(matches!(
-            err.kind(),
+            result.outcomes().failed()[0].error.kind(),
             AccountErrorKind::Unsupported(AccountOperation::PushSubscribe)
         ));
     }
