@@ -1565,6 +1565,27 @@ impl DebtLedger {
             // report overwriting fresh state, but recency alone proves nothing
             // - a newer PARTIAL walk is still partial. The domain has to
             // actually contain the ground the gap was on.
+            //
+            // An EQUAL generation discharges, by decision. Same-walk reports
+            // are not ordered against each other, and need not be, in either
+            // order. A walk's reports are cumulative, so a later clean report
+            // of the same walk that omits a gap says the walk resolved it. And
+            // an earlier same-walk proof of D that meets debt the walk raised
+            // in D afterwards (retained, then swept on another proof) can only
+            // arise if the proof claimed ground the walk had not yet
+            // enumerated - a truthful Complete(D) means the walk is done with
+            // D. Both rest on the producer condition below. Requiring a
+            // strictly newer proof was weighed and refused. It would not
+            // close the hazard behind the question - a page proof whose
+            // domain claims more than the enumeration acknowledged so far
+            // covered (a prefix, or a resumed suffix, reported over the whole
+            // scope) discharges debt it never reached at ANY generation,
+            // the next walk's as easily as this one's - and it would strand
+            // a barrier a split proof at the binding generation clears. The
+            // safety property lives with the producer: a Complete domain
+            // must be covered by what the acknowledged enumeration walked.
+            // Split residue, which is NOT the planning walk's observation, is
+            // stamped above it instead (`replace_obligation`).
             if index.covers(entry.generation, &entry.domain) {
                 entry.proof = ProofStatus::Discharged {
                     evidence: DischargeEvidence::CoveringWalk {
@@ -1864,6 +1885,21 @@ impl DebtLedger {
     /// discharges the parent, so a caller that wants to charge a `Stalled`
     /// result resolves [`Self::open_lineage`] BEFORE calling this.
     ///
+    /// Two generations, because the split makes two kinds of statement.
+    /// `generation` is the binding's: the parent is checked against it and
+    /// `proved` is recorded at it, so the split's proofs discharge no debt
+    /// newer than what the repair planned against. `residue` stamps the
+    /// children, and must be freshly issued by the coverage allocator when the
+    /// result is applied (strictly above `generation`). A child is the
+    /// repair's own observation, not the planning walk's: stamped at the
+    /// binding generation it was dischargeable by the split's own `proved`
+    /// joined with any retained proof that filled the gap, or by a walk issued
+    /// after the binding that proved the parent's extent before the repair
+    /// observed the child - either way debt the split had just reported owed
+    /// closed on evidence that predates it. A fresh stamp admits only proofs
+    /// from walks issued after the residue was recorded, at the cost of a
+    /// redundant repair when an in-flight walk would have covered it.
+    ///
     /// Returns `Err` with a reason when the replacement is refused. A refusal
     /// changes nothing.
     pub fn replace_obligation(
@@ -1872,8 +1908,13 @@ impl DebtLedger {
         proved: &[CoverageDomain],
         children: &[InventoryObligation],
         generation: crate::cursor::WalkGeneration,
+        residue: crate::cursor::WalkGeneration,
         now: i64,
     ) -> Result<ReplacementProgress, ReplacementRefusal> {
+        debug_assert!(
+            residue > generation,
+            "a split's residue must be stamped above the binding generation its proofs carry"
+        );
         let Some(parent) = self.entries.get(key).cloned() else {
             return Err(ReplacementRefusal::UnknownObligation);
         };
@@ -1921,8 +1962,9 @@ impl DebtLedger {
         // would count them as targets and could keep this split's own proofs
         // alive to discharge the residue the split just reported as owed. The
         // parent discharge below is therefore not followed by a prune either.
-        // (Another open target in the scope can still keep them alive; that
-        // residue is a known, separate gap.)
+        // Another open target in the scope can still keep these proofs
+        // alive; the children's `residue` stamp is what stops them, or any
+        // other retained proof, from discharging the residue (see above).
         for domain in proved {
             self.record_proof(domain.clone(), generation);
         }
@@ -1930,7 +1972,7 @@ impl DebtLedger {
             if child.is_barrier() {
                 continue;
             }
-            self.upsert(child, &parent.domain, generation, now);
+            self.upsert(child, &parent.domain, residue, now);
             if let Some(entry) = self.entries.get_mut(child.key()) {
                 entry.parent = Some(root.clone());
             }
@@ -2502,6 +2544,95 @@ mod tests {
         ));
     }
 
+    /// A split's residue is owed on the split's own word, so nothing proved
+    /// before it was recorded may close it. Here another open target keeps
+    /// the split's own `[5,10)` proof and an earlier `[0,5)` proof alive;
+    /// stamped at the binding generation, the child took their union as cover
+    /// on the next unrelated proof.
+    #[test]
+    fn a_split_residue_is_not_discharged_by_its_own_proofs() {
+        let child = ObligationKey(b"child".to_vec());
+        let mut ledger = DebtLedger::new();
+        let binding = crate::cursor::WalkGeneration::for_test(1);
+        ledger.ingest(
+            &InventoryCoverageReport::degraded(time_domain(0, 10), vec![object("parent")]),
+            binding,
+            100,
+        );
+        ledger.ingest(
+            &InventoryCoverageReport::degraded(time_domain(0, 20), vec![object("other")]),
+            binding,
+            100,
+        );
+        ledger.ingest(
+            &InventoryCoverageReport::complete(time_domain(0, 5)),
+            binding,
+            150,
+        );
+        ledger
+            .replace_obligation(
+                &ObligationKey(b"parent".to_vec()),
+                &[time_domain(5, 10)],
+                &[object("child")],
+                binding,
+                crate::cursor::WalkGeneration::for_test(2),
+                200,
+            )
+            .expect("replacement accepted");
+        assert!(ledger.entry(&child).expect("child").is_open());
+
+        ledger.ingest(
+            &InventoryCoverageReport::complete(time_domain(500, 600)),
+            crate::cursor::WalkGeneration::for_test(2),
+            300,
+        );
+        assert!(
+            ledger.entry(&child).expect("child").is_open(),
+            "the split's own proofs must not discharge the residue it reported owed"
+        );
+    }
+
+    /// A walk issued after the repair was planned but before the residue was
+    /// recorded proves nothing about an object the repair observed later.
+    #[test]
+    fn a_split_residue_outlives_a_walk_issued_before_it() {
+        let child = ObligationKey(b"child".to_vec());
+        let mut ledger = DebtLedger::new();
+        let binding = crate::cursor::WalkGeneration::for_test(1);
+        ledger.ingest(
+            &InventoryCoverageReport::degraded(time_domain(0, 10), vec![object("parent")]),
+            binding,
+            100,
+        );
+        // Walk 2 is already running when the split lands, so the residue is
+        // stamped 3.
+        ledger
+            .replace_obligation(
+                &ObligationKey(b"parent".to_vec()),
+                &[],
+                &[object("child")],
+                binding,
+                crate::cursor::WalkGeneration::for_test(3),
+                200,
+            )
+            .expect("replacement accepted");
+        ledger.ingest(
+            &InventoryCoverageReport::complete(time_domain(0, 10)),
+            crate::cursor::WalkGeneration::for_test(2),
+            300,
+        );
+        assert!(ledger.entry(&child).expect("child").is_open());
+        ledger.ingest(
+            &InventoryCoverageReport::complete(time_domain(0, 10)),
+            crate::cursor::WalkGeneration::for_test(4),
+            400,
+        );
+        assert!(
+            !ledger.entry(&child).expect("child").is_open(),
+            "a walk issued after the residue still discharges it"
+        );
+    }
+
     /// A stale report must not reverse newer proof.
     #[test]
     fn an_older_generation_cannot_discharge_newer_debt() {
@@ -2857,6 +2988,7 @@ mod tests {
                 &[],
                 &[replayable("child")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -2897,6 +3029,7 @@ mod tests {
                 &[],
                 &[replayable("a"), replayable("b")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -2936,6 +3069,7 @@ mod tests {
                 &[],
                 &[replayable("a"), replayable("b")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -2943,7 +3077,7 @@ mod tests {
         let b = ObligationKey(b"b".to_vec());
         assert!(ledger.discharge_repaired(
             &b,
-            crate::cursor::WalkGeneration::for_test(1),
+            crate::cursor::WalkGeneration::for_test(2),
             DischargeEvidence::ProvedIrrelevant {
                 detail: "covered".into(),
             },
@@ -2982,6 +3116,7 @@ mod tests {
                 &[],
                 &[replayable("a"), replayable("b")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -3017,6 +3152,7 @@ mod tests {
                 &[],
                 &[replayable("child")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200
             ),
             Err(ReplacementRefusal::PolicyNoLongerRetrying)
@@ -3044,6 +3180,7 @@ mod tests {
                 &[],
                 &[replayable("root")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200
             ),
             Err(ReplacementRefusal::ChildReusesLineageKey)
@@ -3055,6 +3192,7 @@ mod tests {
                 &[],
                 &[replayable("a")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -3064,7 +3202,8 @@ mod tests {
                 &a,
                 &[],
                 &[replayable("a")],
-                crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
+                crate::cursor::WalkGeneration::for_test(3),
                 200
             ),
             Err(ReplacementRefusal::ChildReusesLineageKey)
@@ -3074,7 +3213,8 @@ mod tests {
                 &a,
                 &[],
                 &[replayable("root")],
-                crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
+                crate::cursor::WalkGeneration::for_test(3),
                 200
             ),
             Err(ReplacementRefusal::ChildReusesLineageKey)
@@ -3104,6 +3244,7 @@ mod tests {
                 &[],
                 &[replayable("y")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -3114,6 +3255,7 @@ mod tests {
                 &[],
                 &[replayable("x")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             ),
             Err(ReplacementRefusal::ChildCollidesWithForeignLineage)
@@ -3139,6 +3281,7 @@ mod tests {
                 &[],
                 &[replayable("child")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -3179,6 +3322,7 @@ mod tests {
                 &[],
                 &[replayable("w")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -3186,7 +3330,7 @@ mod tests {
         assert!(ledger.waive(&w, "op".into(), 500));
         assert!(ledger.discharge_repaired(
             &w,
-            crate::cursor::WalkGeneration::for_test(1),
+            crate::cursor::WalkGeneration::for_test(2),
             DischargeEvidence::ProvedIrrelevant {
                 detail: "covered".into(),
             },
@@ -3198,6 +3342,7 @@ mod tests {
                 &[],
                 &[replayable("w")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             ),
             Err(ReplacementRefusal::ChildCollidesWithForeignLineage)
@@ -3223,6 +3368,7 @@ mod tests {
                 &[],
                 &[object("child")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -3254,6 +3400,7 @@ mod tests {
                 &[],
                 &[object("c1"), object("c2")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -3277,6 +3424,7 @@ mod tests {
                 &[],
                 &[replayable("r1"), replayable("r2")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -3342,6 +3490,7 @@ mod tests {
             &[],
             &[replayable("parent-b")],
             crate::cursor::WalkGeneration::for_test(1),
+            crate::cursor::WalkGeneration::for_test(2),
             200,
         );
         assert_eq!(
@@ -3465,6 +3614,7 @@ mod tests {
                 &[],
                 &[replayable("child")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -3498,12 +3648,13 @@ mod tests {
                 &[],
                 &[replayable("child")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
         assert!(ledger.discharge_repaired(
             &ObligationKey(b"child".to_vec()),
-            crate::cursor::WalkGeneration::for_test(1),
+            crate::cursor::WalkGeneration::for_test(2),
             DischargeEvidence::ProvedIrrelevant {
                 detail: "not owed".into(),
             },
@@ -3784,13 +3935,14 @@ mod tests {
                 &[],
                 &[replayable("a"), replayable("b")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
         let a = ObligationKey(b"a".to_vec());
         assert!(ledger.discharge_repaired(
             &a,
-            crate::cursor::WalkGeneration::for_test(1),
+            crate::cursor::WalkGeneration::for_test(2),
             DischargeEvidence::ProvedIrrelevant {
                 detail: "covered".into(),
             },
@@ -3835,6 +3987,7 @@ mod tests {
                 &[],
                 &[replayable("a"), replayable("b")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -3844,7 +3997,7 @@ mod tests {
         };
         assert!(ledger.discharge_repaired(
             &ObligationKey(b"a".to_vec()),
-            crate::cursor::WalkGeneration::for_test(1),
+            crate::cursor::WalkGeneration::for_test(2),
             irrelevant()
         ));
         assert!(
@@ -3854,7 +4007,7 @@ mod tests {
 
         assert!(ledger.discharge_repaired(
             &ObligationKey(b"b".to_vec()),
-            crate::cursor::WalkGeneration::for_test(1),
+            crate::cursor::WalkGeneration::for_test(2),
             irrelevant()
         ));
         assert!(
@@ -3927,12 +4080,13 @@ mod tests {
                 &[],
                 &[replayable("a"), replayable("b")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
         assert!(ledger.discharge_repaired(
             &ObligationKey(b"a".to_vec()),
-            crate::cursor::WalkGeneration::for_test(1),
+            crate::cursor::WalkGeneration::for_test(2),
             DischargeEvidence::ProvedIrrelevant {
                 detail: "covered".into(),
             },

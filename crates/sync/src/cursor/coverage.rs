@@ -1181,6 +1181,19 @@ impl PendingCoverage {
     /// The account lifecycle guard excludes an old writer during this load.
     /// A mail user expects the first covering walk after restart to settle old
     /// debt, regardless of how many walks the previous attachment performed.
+    ///
+    /// Seeded from durable rows only, so a receipt the previous attachment
+    /// minted can carry a generation at or above one this allocator issues.
+    /// That needs no durable high-water mark, because no such receipt's PROOF
+    /// reaches a persisted ledger: every receipt minted before this owner
+    /// existed fails `minted_here` (the issuer is random per owner), a foreign
+    /// backfill receipt is withheld before its claim is looked up, and a
+    /// foreign change receipt contributes only debt - its proof is staged on
+    /// the candidate the writer's foreign withhold drops. Imported debt above
+    /// this allocator raises it through `raise_generation_floor`. A path that
+    /// ever let a foreign receipt's proof persist would reopen this, and
+    /// would need every generation a receipt carries covered by a durable
+    /// mark before the receipt escapes.
     pub(crate) fn from_durable_ledger(ledger: &super::DebtLedger) -> Self {
         let coverage = Self::new();
         coverage.next_generation.store(

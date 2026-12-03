@@ -1222,6 +1222,7 @@ mod tests {
                 &[],
                 &[replayable("a"), replayable("b")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
@@ -1333,6 +1334,7 @@ mod tests {
                 &[],
                 &[replayable("a"), replayable("b")],
                 crate::cursor::WalkGeneration::for_test(1),
+                crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");

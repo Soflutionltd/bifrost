@@ -63,8 +63,15 @@ impl Writer {
         }
         // Never published to a numbered receiver: nothing recovered may
         // discharge.
-        let result =
-            apply_repair_resolutions(&account_id, &store, ledger, resolutions, false).await;
+        let result = apply_repair_resolutions(
+            &account_id,
+            &store,
+            &self.coverage,
+            ledger,
+            resolutions,
+            false,
+        )
+        .await;
         let _ = done.send(result);
     }
     pub(super) async fn acknowledge_publication(
@@ -102,6 +109,7 @@ impl Writer {
                 let outcome = apply_repair_resolutions(
                     &account_id,
                     &store,
+                    &coverage,
                     ledger,
                     resolutions.clone(),
                     true,
@@ -197,6 +205,7 @@ pub(super) fn park_pending_repair(
 pub(super) async fn apply_repair_resolutions(
     account_id: &AccountId,
     store: &Arc<DynCheckpointStore>,
+    coverage: &crate::cursor::PendingCoverage,
     ledger: &mut crate::cursor::DebtLedger,
     resolutions: Vec<crate::repair::RepairResolution>,
     published_and_acknowledged: bool,
@@ -265,7 +274,14 @@ pub(super) async fn apply_repair_resolutions(
                 proof,
                 binding,
             } => {
-                apply_replacement(&mut candidate, &key, &proof, binding.generation(), now);
+                apply_replacement(
+                    &mut candidate,
+                    coverage,
+                    &key,
+                    &proof,
+                    binding.generation(),
+                    now,
+                );
             }
             crate::repair::RepairResolution::Deferred { key, .. } => {
                 candidate.record_attempt(&key, crate::repair::DEFAULT_REPAIR_BUDGET);
@@ -281,6 +297,7 @@ pub(super) async fn apply_repair_resolutions(
 /// Apply a region proof, which either discharges the region or splits it.
 fn apply_replacement(
     ledger: &mut crate::cursor::DebtLedger,
+    coverage: &crate::cursor::PendingCoverage,
     key: &bifrost_types::ObligationKey,
     proof: &bifrost_types::RegionRepairProof,
     generation: crate::cursor::WalkGeneration,
@@ -322,7 +339,17 @@ fn apply_replacement(
             // `key`, and a discharged key is never charged, so resolving after
             // would silently drop the one charge that caps a key-rotating loop.
             let lineage = ledger.open_lineage(key);
-            match ledger.replace_obligation(key, proved, residual, generation, now) {
+            // The residue is stamped with a generation issued NOW, above every
+            // walk already running, so neither this split's own proofs nor a
+            // walk that predates the repair's observation can discharge what
+            // the split just reported owed. See `replace_obligation`. The floor
+            // first: a standalone writer's allocator is not seeded from the
+            // ledger it loads, so it can sit below the binding, or below debt
+            // already recorded, and a residue minted there would be older
+            // than the proofs it must outlive.
+            coverage.raise_generation_floor(ledger.latest_generation().max(generation));
+            let residue = coverage.next_generation();
+            match ledger.replace_obligation(key, proved, residual, generation, residue, now) {
                 Ok(crate::cursor::ReplacementProgress::Stalled) => {
                     // Reshaped without improving anything. Charged against the
                     // lineage so an account cannot loop forever by rotating

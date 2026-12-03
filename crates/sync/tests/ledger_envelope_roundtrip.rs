@@ -350,6 +350,7 @@ fn exhaustive_ledger() -> DebtLedger {
             &[],
             &[object("child-one"), object("child-two")],
             walk_generation(7),
+            walk_generation(8),
             1_700,
         )
         .expect("replacement accepted");

@@ -2371,6 +2371,7 @@ async fn a_repair_result_never_closes_evidence_it_was_not_planned_against() {
     super::repair::apply_repair_resolutions(
         &account,
         &erased,
+        &PendingCoverage::from_durable_ledger(&ledger),
         &mut ledger,
         vec![
             irrelevant(planned),
@@ -2397,6 +2398,7 @@ async fn a_repair_result_never_closes_evidence_it_was_not_planned_against() {
     super::repair::apply_repair_resolutions(
         &account,
         &erased,
+        &PendingCoverage::from_durable_ledger(&ledger),
         &mut ledger,
         vec![irrelevant(current)],
         false,
