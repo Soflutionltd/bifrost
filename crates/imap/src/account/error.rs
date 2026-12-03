@@ -1035,7 +1035,7 @@ fn classify_response_code(code: &ResponseCode, ctx: &ImapErrorContext) -> Option
     // A mailbox response can arrive outside a cursor operation. Without a
     // known folder, rediscover the account instead of inventing a scope. Users
     // expect lost selected state to recover without quarantining another folder.
-    let cursor_state = |capability_lost| {
+    let cursor_state = || {
         let scope = match ctx.scope.as_ref() {
             Some(ErrorScope::Cursor(scope)) => Some(scope.clone()),
             Some(ErrorScope::Mailbox { id }) => {
@@ -1044,9 +1044,6 @@ fn classify_response_code(code: &ResponseCode, ctx: &ImapErrorContext) -> Option
             _ => None,
         };
         match scope {
-            Some(scope) if capability_lost => {
-                PrimaryCause::State(StateCause::ScopeCapabilityLost { scope })
-            }
             Some(scope) => PrimaryCause::State(StateCause::CursorInvalid { scope }),
             None => PrimaryCause::State(StateCause::CapabilityChanged { delta: None }),
         }
@@ -1091,8 +1088,7 @@ fn classify_response_code(code: &ResponseCode, ctx: &ImapErrorContext) -> Option
         }),
 
         // Mailbox / cursor state
-        ResponseCode::ExpungeIssued | ResponseCode::Closed => Translation::new(cursor_state(false)),
-        ResponseCode::UidNotSticky => Translation::new(cursor_state(true)),
+        ResponseCode::ExpungeIssued | ResponseCode::Closed => Translation::new(cursor_state()),
         ResponseCode::NoModSeq => {
             Translation::new(PrimaryCause::State(StateCause::StrategyFailure {
                 downgrade: StrategyDowngrade::CondstoreToBasic,
@@ -1249,7 +1245,7 @@ fn classify_response_code(code: &ResponseCode, ctx: &ImapErrorContext) -> Option
                 detail: DiagnosticText::support_only("[NOTSAVED]"),
             }))
         }
-        ResponseCode::NotificationOverflow(_) => Translation::new(cursor_state(false)),
+        ResponseCode::NotificationOverflow(_) => Translation::new(cursor_state()),
 
         // Other / unknown
         ResponseCode::Other { name, value } => Translation::new(PrimaryCause::Protocol {
@@ -1263,13 +1259,16 @@ fn classify_response_code(code: &ResponseCode, ctx: &ImapErrorContext) -> Option
         }),
 
         // Informational / state-carrying codes that don't change error semantics.
-        // The caller will fall back to status classification.
+        // The caller will fall back to status classification. UIDNOTSTICKY
+        // describes a selection and gives no reason to restart a scope when
+        // a tagged command is refused.
         ResponseCode::Alert
         | ResponseCode::Capability(_)
         | ResponseCode::PermanentFlags(_)
         | ResponseCode::ReadOnly
         | ResponseCode::ReadWrite
         | ResponseCode::UidNext(_)
+        | ResponseCode::UidNotSticky
         | ResponseCode::UidValidity(_)
         | ResponseCode::Unseen(_)
         | ResponseCode::AppendUid { .. }

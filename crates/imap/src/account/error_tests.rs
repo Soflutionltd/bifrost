@@ -1522,3 +1522,17 @@ fn missing_mailbox_role_has_typed_reason() {
         AccountErrorKind::Unsupported(AccountOperation::BulkMove)
     ));
 }
+
+#[test]
+fn tagged_uidnotsticky_refusal_does_not_restart_the_folder() {
+    let folder = mailbox("INBOX");
+    let error = into_account_error(
+        Error::no_with_code("selection refused".into(), Some(ResponseCode::UidNotSticky)),
+        ImapErrorContext::operation(AccountOperation::Discover).with_folder_scope(&folder),
+    );
+    assert_eq!(error.recovery(), &RecoveryClass::ProviderRefused);
+    assert!(error.chain().iter().any(|cause| matches!(
+        cause,
+        Cause::Wire(WireCause::Imap(ImapResponseCode::UidNotSticky))
+    )));
+}

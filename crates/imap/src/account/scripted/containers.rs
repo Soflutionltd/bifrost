@@ -335,7 +335,7 @@ async fn create_rev2_with_failed_relist(named: bool) -> bifrost_types::Created<C
 }
 
 #[tokio::test]
-async fn container_rename_refreshes_the_edited_shared_names() {
+async fn container_rename_refreshes_the_shared_subtree() {
     use crate::account::folder_registry::{NamespaceKnowledge, SharedFolderEntry};
     use crate::types::response::NamespaceDescriptor;
     use crate::types::{MailboxInfo, MailboxName, NamespaceResponse};
@@ -361,7 +361,12 @@ async fn container_rename_refreshes_the_edited_shared_names() {
     });
     let folders = FolderRegistry::from_discovery(
         Vec::new(),
-        vec![shared_entry("Shared/Old"), shared_entry("Shared/Other")],
+        vec![
+            shared_entry("Shared/Old"),
+            shared_entry("Shared/Old/Child"),
+            shared_entry("Shared/Old/Child/Grandchild"),
+            shared_entry("Shared/Other"),
+        ],
         namespaces,
     );
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
@@ -371,7 +376,7 @@ async fn container_rename_refreshes_the_edited_shared_names() {
     let script = async {
         let rename = read_line(&mut server).await;
         assert!(
-            rename.contains("RENAME \"Shared/Old\" \"Shared/New\""),
+            rename.contains("RENAME \"Shared/Old\" \"Shared/New%\""),
             "{rename}"
         );
         respond(&mut server, &format!("{} OK renamed\r\n", tag_of(&rename))).await;
@@ -379,20 +384,45 @@ async fn container_rename_refreshes_the_edited_shared_names() {
         assert!(list.contains("LIST \"\" \"*\""), "{list}");
         respond(&mut server, &format!("{} OK personal\r\n", tag_of(&list))).await;
         let new = read_line(&mut server).await;
-        assert!(new.contains("LIST \"\" \"Shared/New\""), "{new}");
+        assert!(new.contains("LIST \"\" \"Shared/New%\""), "{new}");
         respond(
             &mut server,
             &format!(
-                "* LIST () \"/\" \"Shared/New\"\r\n{} OK shared\r\n",
+                "* LIST () \"/\" \"Shared/New%\"\r\n{} OK shared\r\n",
                 tag_of(&new)
+            ),
+        )
+        .await;
+        let new_children = read_line(&mut server).await;
+        assert!(
+            new_children.contains("LIST \"\" \"Shared/New%/*\""),
+            "{new_children}"
+        );
+        respond(
+            &mut server,
+            &format!(
+                "* LIST () \"/\" \"Shared/New%/Child\"\r\n\
+                 * LIST () \"/\" \"Shared/New%/Child/Grandchild\"\r\n\
+                 * LIST () \"/\" \"Shared/NewSibling/Phantom\"\r\n{} OK listed\r\n",
+                tag_of(&new_children)
             ),
         )
         .await;
         let old = read_line(&mut server).await;
         assert!(old.contains("LIST \"\" \"Shared/Old\""), "{old}");
         respond(&mut server, &format!("{} OK absent\r\n", tag_of(&old))).await;
+        let old_children = read_line(&mut server).await;
+        assert!(
+            old_children.contains("LIST \"\" \"Shared/Old/*\""),
+            "{old_children}"
+        );
+        respond(
+            &mut server,
+            &format!("{} OK absent\r\n", tag_of(&old_children)),
+        )
+        .await;
     };
-    let rename = account.container_rename(ContainerId("Shared/Old".into()), "New".into(), None);
+    let rename = account.container_rename(ContainerId("Shared/Old".into()), "New%".into(), None);
     tokio::pin!(rename);
     tokio::select! {
         result = &mut rename => result,
@@ -400,12 +430,23 @@ async fn container_rename_refreshes_the_edited_shared_names() {
     }
     .unwrap();
     let listed = account.containers_list().await.unwrap();
-    assert!(!listed.containers.iter().any(|row| row.id.0 == "Shared/Old"));
-    assert!(
-        listed
-            .containers
-            .iter()
-            .any(|row| row.id.0 == "Shared/New" && row.owner.is_some())
+    let mut names: Vec<_> = listed
+        .containers
+        .iter()
+        .map(|row| {
+            assert!(row.owner.is_some());
+            row.id.0.as_str()
+        })
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "Shared/New%",
+            "Shared/New%/Child",
+            "Shared/New%/Child/Grandchild",
+            "Shared/Other"
+        ]
     );
     assert!(Arc::ptr_eq(
         &retained,

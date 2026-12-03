@@ -643,26 +643,9 @@ impl std::ops::Deref for DecodedPartHandle {
     }
 }
 
-impl DecodedPartHandle {
-    /// Refuse a handle minted under a different mailbox epoch.
-    ///
-    /// A UIDVALIDITY change renumbers the mailbox, so the UID in a handle
-    /// minted before it names a message that no longer exists - and the same
-    /// UID very likely names a *different* message now. The handle carries
-    /// UIDVALIDITY precisely so this is detectable at redemption time
-    /// instead of quietly streaming the wrong message's bytes.
-    pub(crate) fn verify_uidvalidity(
-        &self,
-        live: crate::types::UidValidity,
-        op: AccountOperation,
-    ) -> Result<(), AccountError> {
-        if self.uidvalidity == live {
-            Ok(())
-        } else {
-            Err(super::error::uidvalidity_changed_error(op, &self.folder))
-        }
-    }
-}
+// Keep handle decoding independent of selection. When a per-part reader is
+// wired, it must use admits_earlier_handle before issuing a UID FETCH,
+// just as the message and raw readers do.
 
 /// Encode a durable part handle.
 ///

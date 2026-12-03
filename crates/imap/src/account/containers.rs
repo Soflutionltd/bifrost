@@ -36,15 +36,17 @@ impl HierarchyWrite {
     fn queue_shared(
         &self,
         lane: &super::folder_registry::PersonalRelist<'_>,
+        registry: &super::folder_registry::FolderRegistry,
         stored_name: Option<&MailboxName>,
     ) {
         match self {
-            Self::Create(name) => lane.queue_shared(stored_name.unwrap_or(name)),
+            Self::Create(name) => lane.queue_shared(stored_name.unwrap_or(name), None),
             Self::Rename { from, to } => {
-                lane.queue_shared(from);
-                lane.queue_shared(to);
+                let delimiter = registry.get(from).and_then(|entry| entry.delimiter());
+                lane.queue_shared(from, delimiter);
+                lane.queue_shared(to, delimiter);
             }
-            Self::Delete(name) => lane.queue_shared(name),
+            Self::Delete(name) => lane.queue_shared(name, None),
         }
     }
 }
@@ -110,13 +112,13 @@ async fn commit_hierarchy_write(
             Err(error) => {
                 let error = map_err(error);
                 if outcome_unknown(&error) {
-                    write.queue_shared(&lane, None);
+                    write.queue_shared(&lane, &account.folders, None);
                     account.folders.mark_personal_stale();
                 }
                 return Err(error);
             }
         };
-        write.queue_shared(&lane, stored_name.as_ref());
+        write.queue_shared(&lane, &account.folders, stored_name.as_ref());
         let requested = match &write {
             HierarchyWrite::Create(name) => Some(name),
             _ => None,
@@ -538,8 +540,8 @@ async fn refresh_folders(
     let folders = factory::list_folders(conn, &account.config, &profile)
         .await
         .map_err(err)?;
-    let mut shared = Vec::new();
-    for target in lane.pending_shared() {
+    let mut shared = std::collections::HashMap::new();
+    for (target, subtree) in lane.pending_shared() {
         let listed = conn
             .list("", &target, account.command_timeout())
             .await
@@ -549,17 +551,57 @@ async fn refresh_folders(
         let row = listed.into_iter().find(|row| {
             row.name == target && !row.attributes.contains(&MailboxAttribute::NonExistent)
         });
-        shared.push((target, row));
+        if let Some(delimiter) = subtree.map(|fallback| {
+            row.as_ref()
+                .and_then(|row| row.delimiter)
+                .unwrap_or(fallback)
+        }) {
+            // Outlook users expect a renamed parent and its children to
+            // move together even when the personal LIST omits the share.
+            let pattern = target
+                .child(delimiter, "*")
+                .map_err(|error| pim_malformed(op, error.to_string()))?;
+            let descendants = conn
+                .list("", &pattern, account.command_timeout())
+                .await
+                .map_err(err)?;
+            for entry in account.folders.entries().into_iter().filter(|entry| {
+                entry.shared_owner.is_some()
+                    && entry.delimiter() == Some(delimiter)
+                    && is_descendant(&entry.name, &target, delimiter)
+            }) {
+                shared.entry(entry.name.clone()).or_insert(None);
+            }
+            for row in descendants.into_iter().filter(|row| {
+                row.delimiter == Some(delimiter)
+                    && !row.attributes.contains(&MailboxAttribute::NonExistent)
+                    && is_descendant(&row.name, &target, delimiter)
+            }) {
+                shared.insert(row.name.clone(), Some(row));
+            }
+        }
+        shared.insert(target, row);
     }
     let observed = requested.and_then(|requested| {
-        let row = match shared.iter().find(|(target, _)| target == requested) {
-            Some((_, row)) => row.as_ref(),
+        let row = match shared.get(requested) {
+            Some(row) => row.as_ref(),
             None => folders.iter().find(|row| &row.name == requested),
         }?;
         (!row.attributes.contains(&MailboxAttribute::NonExistent)).then(|| row.name.clone())
     });
-    lane.publish_with_shared(folders, shared);
+    lane.publish_with_shared(folders, shared.into_iter().collect());
     Ok(observed)
+}
+
+fn is_descendant(name: &MailboxName, root: &MailboxName, delimiter: char) -> bool {
+    let mut parent = name.parent(delimiter).ok().flatten();
+    while let Some(name) = parent {
+        if &name == root {
+            return true;
+        }
+        parent = name.parent(delimiter).ok().flatten();
+    }
+    false
 }
 
 #[cfg(test)]

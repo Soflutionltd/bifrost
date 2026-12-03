@@ -82,3 +82,54 @@ async fn thread_search_pages_by_lowest_member_uid() {
         )]
     );
 }
+
+#[tokio::test]
+async fn account_wide_search_reconciles_stale_folders_before_selecting() {
+    use bifrost_types::{Account, SearchRequest};
+
+    for op in [AccountOperation::Search, AccountOperation::SearchMessages] {
+        let folders = FolderRegistry::from_list(vec![crate::types::MailboxInfo {
+            name: crate::types::MailboxName::new("Old").unwrap(),
+            ..Default::default()
+        }]);
+        folders.mark_personal_stale();
+        let (conn, mut server) =
+            driver_pair(&preauth_greeting("IMAP4rev1 THREAD=REFERENCES")).await;
+        let mut parts = scripted_account_parts(conn, 1);
+        parts.folders = Arc::new(folders);
+        parts.capabilities.pim_methods.search = true;
+        parts.capabilities.pim_methods.search_messages = true;
+        let account = ImapAccount::new(parts);
+        let script = async {
+            let list = read_line(&mut server).await;
+            assert!(list.contains("LIST \"\" \"*\""), "{list}");
+            respond(
+                &mut server,
+                &format!("{} NO refresh refused\r\n", tag_of(&list)),
+            )
+            .await;
+        };
+        let search = async {
+            match op {
+                AccountOperation::Search => {
+                    account.search(SearchRequest::default()).await.unwrap_err()
+                }
+                _ => account
+                    .search_messages(SearchRequest::default())
+                    .await
+                    .unwrap_err(),
+            }
+        };
+        tokio::pin!(search);
+        let error = tokio::select! {
+            error = &mut search => error,
+            () = script => search.await,
+        };
+        assert_eq!(error.operation(), Some(op));
+        assert_eq!(
+            error.recovery(),
+            &bifrost_types::RecoveryClass::ProviderRefused
+        );
+        assert!(account.folders.personal_stale());
+    }
+}

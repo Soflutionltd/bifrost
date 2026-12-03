@@ -507,43 +507,6 @@ fn unrecognised_version_is_refused() {
 }
 
 #[test]
-fn uidvalidity_mismatch_is_reported_not_fetched() {
-    let encoded = encode_part_handle(
-        &folder(),
-        crate::types::UidValidity::new(7).expect("valid protocol test value"),
-        crate::types::Uid::new(42).expect("valid protocol test value"),
-        &PartPath(vec![1]),
-        &canonical(TransferEncoding::Base64),
-    );
-    let decoded = decode_part_handle(&encoded, OP).expect("round trip");
-    assert!(
-        decoded
-            .verify_uidvalidity(
-                crate::types::UidValidity::new(7).expect("valid protocol test value"),
-                OP
-            )
-            .is_ok()
-    );
-    let error = decoded
-        .verify_uidvalidity(
-            crate::types::UidValidity::new(8).expect("valid protocol test value"),
-            OP,
-        )
-        .expect_err("stale epoch refused");
-    assert!(matches!(
-        error.kind(),
-        AccountErrorKind::SyncState(bifrost_types::SyncStateErrorKind::CursorInvalid)
-    ));
-    assert_eq!(error.operation(), Some(OP));
-    assert_eq!(
-        error.recovery(),
-        &bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(
-            super::super::folder_scope(&folder()),
-        ))
-    );
-}
-
-#[test]
 fn malformed_handles_are_refused() {
     for bad in [
         // zero uidvalidity / uid: this crate never mints an `nz-number` 0.

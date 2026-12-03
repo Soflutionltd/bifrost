@@ -593,8 +593,9 @@ pub(crate) struct FolderRegistry {
     /// it, a LIST taken before a hierarchy write committed could publish
     /// after one taken since, and silently drop the new folder.
     personal_lane: tokio::sync::Mutex<()>,
-    /// Exact shared names a personal LIST cannot settle, retained across failures.
-    shared_refresh: std::sync::Mutex<std::collections::HashSet<MailboxName>>,
+    /// Shared refresh targets retained across failed LISTs. A delimiter adds
+    /// a descendant probe to the exact-name probe.
+    shared_refresh: std::sync::Mutex<HashMap<MailboxName, Option<char>>>,
     /// Bumped when a hierarchy write may have changed the server's personal
     /// tree and no re-LIST after it published (its refresh failed, or the
     /// write's outcome is unknown). Stale while it exceeds `reconciled`.
@@ -620,7 +621,7 @@ impl PersonalRelist<'_> {
         self.publish_with_shared(folders, Vec::new());
     }
 
-    pub(crate) fn queue_shared(&self, name: &MailboxName) {
+    pub(crate) fn queue_shared(&self, name: &MailboxName, subtree: Option<char>) {
         if self
             .registry
             .get(name)
@@ -631,20 +632,22 @@ impl PersonalRelist<'_> {
                 .shared_refresh
                 .lock()
                 .expect("shared refresh lock poisoned")
-                .insert(name.clone());
+                .entry(name.clone())
+                .and_modify(|current| *current = subtree.or(*current))
+                .or_insert(subtree);
         }
     }
 
-    pub(crate) fn pending_shared(&self) -> Vec<MailboxName> {
+    pub(crate) fn pending_shared(&self) -> Vec<(MailboxName, Option<char>)> {
         let mut names: Vec<_> = self
             .registry
             .shared_refresh
             .lock()
             .expect("shared refresh lock poisoned")
             .iter()
-            .cloned()
+            .map(|(name, delimiter)| (name.clone(), *delimiter))
             .collect();
-        names.sort_by(MailboxName::cmp_account_order);
+        names.sort_by(|(a, _), (b, _)| a.cmp_account_order(b));
         names
     }
 

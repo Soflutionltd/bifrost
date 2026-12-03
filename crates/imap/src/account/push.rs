@@ -517,15 +517,15 @@ pub(crate) fn push_stream(
             let uidvalidity = selected.uid_validity;
             let mut first = true;
             let mut covered = Vec::new();
+            let mut registered_others = false;
             loop {
                 // Stamped per round: one SELECTed connection re-IDLEs across
                 // topology changes, and a refusal of THIS list is judged
                 // against what the list was built from.
-                let (watched, notify_stamp) = { let scopes = account.push.scopes.lock().expect("push scopes lock poisoned"); (scopes.watched_folders(), scopes.stamp()) };
-                let registered_others = covered.iter().any(|f| f != &folder);
+                let (mut watched, notify_stamp) = { let scopes = account.push.scopes.lock().expect("push scopes lock poisoned"); (scopes.watched_folders(), scopes.stamp()) };
                 let notify = tokio::select! { () = stop.stopped() => break 'assignment, () = account.shutdown.cancelled() => break 'assignment, result = register_notify(&conn, &folder, &watched, registered_others, account.push.supports_notify, account.command_timeout()) => result };
-                let registered = match notify {
-                    Ok(registered) => registered,
+                let (registered, denied) = match notify {
+                    Ok(registration) => registration,
                     Err((error, named)) => {
                         // Evidence belongs to this NOTIFY list and the folder
                         // incarnations retained at admission. A bare refusal
@@ -565,10 +565,22 @@ pub(crate) fn push_stream(
                             yield E::Ended(End::Reconfigure);
                             return;
                         }
-                        false
+                        (false, Vec::new())
                     }
                 };
                 if let Some(event) = signal_notify_coverage_loss(&account.push, registered) { yield event; }
+                // Tagged OK leaves the healthy portion active. Outlook users
+                // still need a scoped signal for each mailbox omitted from it.
+                for target in &denied {
+                    let scope = folder_scope(target);
+                    yield E::Warning(bifrost_types::Warning::support_only(
+                        bifrost_types::WarningKind::NotifyRefused,
+                        "NOTIFY SET reported a mailbox without access",
+                    ).with_scope(bifrost_types::ErrorScope::Cursor(scope.clone())));
+                    yield invalidated(HintPayload::SpecificCursorScope(scope));
+                }
+                registered_others = registered && watched.iter().any(|target| target != &folder);
+                watched.retain(|target| !denied.contains(target));
                 if !first && registered {
                     // Outlook users expect changes made before a new folder's
                     // NOTIFY acknowledgement to appear too. Invalidate only
@@ -577,8 +589,6 @@ pub(crate) fn push_stream(
                         yield invalidated(HintPayload::SpecificCursorScope(folder_scope(added)));
                     }
                 }
-                covered = if registered { watched.clone() } else { Vec::new() };
-
                 if first {
                     if waited {
                         for event in signal_coverage_established(&folder, &watched, registered) { yield event; }
@@ -586,6 +596,7 @@ pub(crate) fn push_stream(
                     yield E::Established;
                     first = false;
                 }
+                covered = if registered { watched } else { Vec::new() };
                 loop {
                     let (result, changed, stopped) = {
                     let round_cancel = CancellationToken::new();
@@ -789,7 +800,8 @@ fn notify_params(others: Vec<crate::types::MailboxArgument>) -> crate::types::No
 /// `signal_notify_coverage_loss` reads as no gap in that topology. Only an
 /// account that planned on NOTIFY and got a session without it warns.
 ///
-/// Returns whether every watched folder is covered. A server without
+/// Returns whether registration took effect and the explicitly denied targets.
+/// A server without
 /// NOTIFY leaves the loop watching only the selected mailbox. A rejected
 /// registration returns the error so the caller can forward non-Retry
 /// recovery; a retryable failure retains selected-only coverage and feeds
@@ -804,7 +816,8 @@ async fn register_notify(
     registered_others: bool,
     account_notify: bool,
     timeout: std::time::Duration,
-) -> Result<bool, (crate::Error, Vec<crate::types::MailboxName>)> {
+) -> Result<(bool, Vec<crate::types::MailboxName>), (crate::Error, Vec<crate::types::MailboxName>)>
+{
     let others: Vec<crate::types::MailboxArgument> = watched
         .iter()
         .filter(|folder| *folder != selected)
@@ -820,10 +833,10 @@ async fn register_notify(
                 .await
                 .map_err(|error| (error, Vec::new()))?;
         }
-        return Ok(true);
+        return Ok((true, Vec::new()));
     }
     if !account_notify {
-        return Ok(false);
+        return Ok((false, Vec::new()));
     }
     if !conn.server_profile().supports_notify() {
         tracing::warn!(
@@ -832,7 +845,7 @@ async fn register_notify(
             "server does not advertise NOTIFY (RFC 5465); IDLE push covers only the \
              selected mailbox and the other subscribed folders will not be pushed"
         );
-        return Ok(false);
+        return Ok((false, Vec::new()));
     }
     let targets = std::iter::once(selected.clone())
         .chain(watched.iter().filter(|folder| *folder != selected).cloned());
@@ -840,7 +853,7 @@ async fn register_notify(
         .notify_set(notify_params(others), targets, timeout)
         .await
     {
-        Ok(()) => Ok(true),
+        Ok(denied) => Ok((true, denied)),
         Err((error, named)) => {
             tracing::warn!(
                 error = %error,
@@ -1466,20 +1479,15 @@ mod assignment_tests {
     #[test]
     fn a_scope_repair_on_select_does_not_exclude_the_folder() {
         let folder = crate::types::MailboxName::new("INBOX").unwrap();
-        for code in [
-            crate::types::ResponseCode::Closed,
-            crate::types::ResponseCode::UidNotSticky,
-        ] {
-            let error = classify(
-                crate::Error::ServerStatus(crate::error::ServerStatus::No {
-                    code: Some(code),
-                    text: "changed".into(),
-                }),
-                &folder,
-            );
-            assert!(error.recovery().requires_engine_action());
-            assert!(!select_excludes(&error, &folder));
-        }
+        let error = classify(
+            crate::Error::ServerStatus(crate::error::ServerStatus::No {
+                code: Some(crate::types::ResponseCode::Closed),
+                text: "changed".into(),
+            }),
+            &folder,
+        );
+        assert!(error.recovery().requires_engine_action());
+        assert!(!select_excludes(&error, &folder));
     }
     #[tokio::test]
     async fn lane_count_follows_notify_and_capacity() {

@@ -276,3 +276,56 @@ async fn inventory_partition_empty_windows_validate_epoch_without_fetch() {
         );
     }
 }
+
+#[tokio::test]
+async fn inventory_full_nonsticky_walk_fetches_all_uids_in_one_selection() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let folder = crate::types::MailboxName::new("INBOX").unwrap();
+    let scope = crate::account::folder_scope(&folder);
+    let script = async {
+        let select = read_line(&mut server).await;
+        assert!(select.contains("EXAMINE"), "{select}");
+        respond(
+            &mut server,
+            &format!(
+                "* FLAGS (\\Seen)\r\n* 2 EXISTS\r\n* 0 RECENT\r\n\
+                 * OK [UIDVALIDITY 5] epoch\r\n* OK [UIDNEXT 65538] next\r\n\
+                 * NO [UIDNOTSTICKY] temporary\r\n{} OK selected\r\n",
+                tag_of(&select)
+            ),
+        )
+        .await;
+        let fetch = read_line(&mut server).await;
+        assert!(fetch.contains("UID FETCH 1:* "), "{fetch}");
+        respond(
+            &mut server,
+            &format!(
+                "* 1 FETCH (UID 1 FLAGS ())\r\n* 2 FETCH (UID 65537 FLAGS (\\Seen))\r\n{} OK fetched\r\n",
+                tag_of(&fetch)
+            ),
+        )
+        .await;
+        let unexpected = read_line(&mut server).await;
+        panic!("full inventory sent an extra command: {unexpected}");
+    };
+    let events = tokio::select! {
+        events = account.inventory_stream(scope).collect::<Vec<_>>() => events,
+        () = script => unreachable!("server script awaits any unexpected command"),
+    };
+    let [
+        InventoryEvent::Batch(page),
+        InventoryEvent::Done(completion),
+    ] = events.as_slice()
+    else {
+        panic!("expected one page and completion, got {events:?}");
+    };
+    let ids: Vec<_> = page.items.iter().map(|item| item.id.clone()).collect();
+    assert_eq!(
+        ids,
+        [1, 65537].map(|uid| crate::account::encode_object_id(&folder, nz(5), nz(uid)))
+    );
+    assert_eq!(completion.identity, Some(epoch_five()));
+    assert!(completion.checkpoint.offered().is_some());
+    assert!(account.folders.get(&folder).unwrap().cursor().is_some());
+}

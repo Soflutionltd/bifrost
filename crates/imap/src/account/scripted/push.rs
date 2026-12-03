@@ -819,3 +819,84 @@ async fn a_refused_notify_registration_invalidates_on_fresh_and_interrupted_roun
         account.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn notify_partial_success_warns_and_keeps_healthy_mailboxes_watched() {
+    use bifrost_types::{
+        Account, ErrorScope, HintPayload, InvalidationHint, PushGate, PushLane,
+        PushSessionEvent as E, SessionStop, WarningKind,
+    };
+
+    let (account, peer, mut dials) = session_account(2, 1, true).await;
+    let denied = push_folder("Denied");
+    let healthy = push_folder("Healthy");
+    account
+        .push_subscribe(&[push_folder("Archive"), denied.clone(), healthy.clone()])
+        .await
+        .unwrap();
+    let mut session = account.push_stream(PushLane(0), SessionStop::never(), PushGate::open());
+    let mut server = None;
+    let script = async {
+        let server = server.insert(dials.servers.recv().await.unwrap());
+        let auth = read_line(server).await;
+        session_auth_with(server, &auth, "IMAP4rev1 IDLE UNSELECT NOTIFY").await;
+        session_select(server, "Archive").await;
+        let notify = read_line(server).await;
+        assert!(notify.contains("NOTIFY SET"), "{notify}");
+        assert!(
+            notify.contains("Denied") && notify.contains("Healthy"),
+            "{notify}"
+        );
+        respond(
+            server,
+            &format!(
+                "* LIST (\\NoAccess) \"/\" Denied\r\n{} OK partially registered\r\n",
+                tag_of(&notify)
+            ),
+        )
+        .await;
+        loop {
+            let idle = read_line(server).await;
+            assert!(idle.contains("IDLE"), "{idle}");
+            respond(server, "+ idling\r\n* STATUS Healthy (MESSAGES 2)\r\n").await;
+            let done = read_line(server).await;
+            assert!(done.contains("DONE"), "{done}");
+            respond(server, &format!("{} OK idle done\r\n", tag_of(&idle))).await;
+        }
+    };
+    let events = tokio::select! {
+        events = next_events_until(&mut session, |event| {
+            matches!(event, E::Invalidated(InvalidationHint {
+                payload: HintPayload::SpecificCursorScope(bifrost_types::CursorScope::Folder(folder)),
+                ..
+            }) if folder.0 == "Healthy")
+        }) => events,
+        () = script => unreachable!("server script runs until the healthy invalidation"),
+    };
+    assert!(
+        events.iter().any(|event| matches!(event,
+            E::Warning(warning) if matches!(warning.kind, WarningKind::NotifyRefused)
+                && warning.scope.as_ref() == Some(&ErrorScope::Cursor(denied.clone()))
+        )),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(event,
+            E::Invalidated(InvalidationHint {
+                payload: HintPayload::SpecificCursorScope(scope),
+                ..
+            }) if scope == &denied
+        )),
+        "{events:?}"
+    );
+    assert!(
+        matches!(events.last(), Some(E::Invalidated(InvalidationHint {
+        payload: HintPayload::SpecificCursorScope(scope), ..
+    })) if scope == &healthy),
+        "{events:?}"
+    );
+    drop(session);
+    drop(server);
+    drop(peer);
+    account.close().await.unwrap();
+}

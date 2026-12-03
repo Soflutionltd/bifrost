@@ -116,6 +116,10 @@ and `message_hydrate`'s result all echo it rather than re-encoding. Consumers
 correlate by exact string, and the decoder also accepts spellings the encoder
 never mints (legacy `imap1`, leading-zero numerals). Inventory and changes keep
 minting `imap2`, which is how stored legacy ids migrate.
+Account-wide thread and message search re-LIST a stale folder registry before
+taking the folder snapshot, including on a continuation. A failed refresh fails
+the search with its own operation context so an enterprise user never receives
+apparently complete results from a known stale folder set.
 Search concatenates selectable folders in display-name order with canonical
 wire octets and mode breaking ties, keeping folder order deterministic across
 registry rebuilds. Search resumes by folder and UID position, not by offset;
@@ -1084,8 +1088,10 @@ when sparse: an enterprise user expects later-assigned mail promptly. Response
 order inside each band is server-defined, not date order. The known-UID baseline
 and object obligations remain complete across the walk; only terminal completion
 publishes and commits the folder cursor. A failed band cannot commit a partial
-baseline. UIDNOTSTICKY retains the existing unbounded walk until a retained
-selection owns that folder's handles. Bounded requests do not bound baseline memory or provide
+baseline. A windowless UIDNOTSTICKY inventory uses one unbounded
+`UID FETCH 1:*` on its current selection, regardless of UIDNEXT, and offers
+its change cursor at terminal completion. This allows a full snapshot until
+a retained selection owns that folder's handles. Bounded requests do not bound baseline memory or provide
 durable positional resume.
 
 ### Inventory partition planning and redemption
@@ -1433,9 +1439,9 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   another `\Deleted` message, and skipping it would leave the sent message live
   in Drafts.
 - `draft_send` finalizes `Date`: before submission every `Date` field (folds
-  included; `Resent-Date` and `X-Date` kept) is dropped and one carrying the
-  send time is inserted first, and both the SMTP body and the Sent copy derive
-  from those bytes. A draft carrying `DKIM-Signature` is left verbatim, keeping
+  included; `Resent-Date` and `X-Date` kept) is dropped. One field carrying
+  the caller's origination instant or the submission second goes first. The
+  SMTP body and the Sent copy derive from those bytes. A draft carrying `DKIM-Signature` is left verbatim, keeping
   its own `Date`, because rewriting it would break the signature. A header block
   that opens with a continuation line is `Request(Malformed)`. `send_raw_message`
   never restamps: caller-supplied raw bytes are sent as given.
@@ -1602,8 +1608,9 @@ defect shape this crate has already paid for once.
   does with an unmodelled token - `bifrost-types`' `BlobEncoding` has no
   unknown variant - is a stage-two decision; stage one owes the information,
   not the policy.
-- `encode_part_handle` / `decode_part_handle` are the durable handle format,
-  now at version 2:
+- `encode_part_handle` / `decode_part_handle` are the durable handle format;
+  the encoder emits the current version and the decoder also accepts the
+  legacy versions the folder-identity encoding paragraph names:
   `imappart<version>:<folder-len>:<folder>:<uidvalidity>:<uid>:<path>:<encoding>:<token-len>:<token>`.
   The version rides in the prefix token so an unknown version is refused as a
   *version* rather than falling through to "not a handle", and it is never
@@ -1622,9 +1629,9 @@ defect shape this crate has already paid for once.
   agree with `from_token` of the original token (catching `base64` paired with
   a token of `b64`), while an `unknown` classification accepts any token, so a
   handle minted by a build that models more encodings than this one is not
-  refused. `verify_uidvalidity` is the redemption check: a handle minted under
-  a prior mailbox epoch names a UID that now means a different message, and is
-  refused rather than fetched.
+  refused. Handle decoding has no live selection context. A per-part opener
+  must apply `admits_earlier_handle` at redemption, as message hydration and
+  raw reads do for caller-held UIDs.
 
 Stage 2 wires it: a hydration/inventory projection that attaches handles, the
 `open_blob` / `open_blob_range` implementations over `BODY.PEEK[<path>]` with
@@ -1784,7 +1791,7 @@ it is excluded from cursor discovery. Discovery does not issue SELECT itself.
 Two registry rules keep the shared tagging (and therefore the owner and the rights) attached to the entry:
 
 - **Overlap precedence** (`shared_overrides_personal`, pure). RFC 2342 leaves `LIST "" "*"` free to include the non-personal namespaces and several servers do, so the same path can arrive from both the personal LIST and its own namespace LIST. `ingest_shared` lets the namespace candidate WIN that overlap when its path actually lies under its non-empty NAMESPACE prefix (discovery now hands it only classified foreign candidates, carrying the winning prefix) - the server's own declaration that the path is not personal. Skipping the overlap (the prior rule) left the folder registered bare: no owner, no `Shared` namespace, and `Container::rights == None` for a folder whose MYRIGHTS had been parsed and then discarded. A candidate NOT under its prefix is still skipped, which is what stops a reference-ignoring server from demoting a real personal INBOX.
-- **Hierarchy refresh**. The personal re-LIST refreshes surviving personal entries in place, preserving their cursor and MODSEQ state. Exact-name LIST probes also refresh shared names directly affected by an edit. An absent old name is removed, while a returned placeholder keeps its row. Pending shared probes survive a failed refresh. Unrelated shares keep their entries and MYRIGHTS because the personal re-LIST may omit them. An enterprise user expects a renamed or deleted share to disappear under its old name as soon as the server confirms its absence.
+- **Hierarchy refresh**. The personal re-LIST refreshes surviving personal entries in place, preserving their cursor and MODSEQ state. Exact-name LIST probes also refresh shared names directly affected by an edit. A shared rename or move with a known hierarchy delimiter also probes descendants below the old and new paths. Results must match the typed hierarchy, even when a mailbox name contains LIST wildcard characters. An absent old name or descendant is removed, while a returned placeholder keeps its row. Pending shared probes survive a failed refresh. Unrelated shares keep their entries and MYRIGHTS because the personal re-LIST may omit them. An enterprise user expects a renamed or deleted share to disappear under its old name as soon as the server confirms its absence.
 
 Revocation quarantines, not escalates. Mailbox command failures in inventory,
 changes, hydration, raw reads, polling, PIM primitives and conveniences, search,
@@ -1867,7 +1874,7 @@ Unrecognized hierarchical detail is read as its longest recognized ancestor (RFC
 
 CHECKSCRIPT is the one path where a `NO` is normally not an error: it IS the validation verdict, so it becomes `FilterValidation` diagnostics. `validation_outcome` keeps that reading only for a `NO` with no code, an advisory code (`WARNINGS`, `TAG`) or an unknown one. A `NO` whose (resolved) code names an operational condition - `TRYLATER`, any `QUOTA` form (RFC 5804 2.12 forbids CHECKSCRIPT from checking quota), authentication, `REFERRAL`, `NONEXISTENT`, `ALREADYEXISTS`, `ACTIVE` - and every `BYE` is an error classified by `classify_sieve`: the server did not judge the script, and reporting it as invalid would tell the user something false and discard the classification. `SieveResponseCode::is_verdict` is an exhaustive match, so a new code must be placed. An `OK` whose code resolves to `WARNINGS` is a valid script the server still has something to say about (RFC 5804 2.12); an enterprise user checking a rule expects to see those warnings rather than a clean result, so the text becomes one `Warning`-severity diagnostic (whole, not split per line, since server text is not a structured list; a generic text when the server sent none), which keeps `is_valid()` true. Any other `OK` text is informational and dropped.
 
-`filter_create` never replaces a script of the same name, which a plain `PUTSCRIPT` would do silently (RFC 5804 2.6). On a server advertising `VERSION` it uploads the script under a unique `bifrost-staging-<hex>` name and moves it into place with `RENAMESCRIPT`, which the server refuses atomically with `ALREADYEXISTS` when the name is taken. A refused rename deletes the staging script and returns the refusal with a partial-commit record (primary `Created`, `Blocking`; a committed `Created` staging step, `Repeatable`; a `Deleted` compensation with its outcome). An unconfirmed rename returns an uncertain primary leg and is never compensated, since the staging script may already be the named filter. An unconfirmed staging upload returns an uncertain `Created` primary leg marked `Repeatable`: the named filter was never written, so a replay cannot duplicate it. Targets are `StepTargets::unknown()`, since `ErrorScope` names no filter. Limits: a staging script left by a lost connection stays listed until deleted, and another client could activate it in the moment before the rename, so a `Created` for an inactive create cannot certify the script was inactive when installed. On a server without `VERSION` (no `RENAMESCRIPT`) the name is checked with `LISTSCRIPTS` and then written directly; a listed name is refused before any write, and a script another client creates between the two is overwritten. Then `SETACTIVE` when the script is active. Once the script is stored under its name the filter exists, so the answer is `Ok(Created)` whatever activation does: an enterprise Outlook user whose rule was saved expects "saved", never a failure that invites saving it again. A `SETACTIVE` answered `NO` (or refused locally) adds a `WarningKind::FilterActivationIncomplete` warning saying the server refused activation; a `BYE`, a lost or timed-out connection or an unreadable answer adds the same kind saying activation could not be confirmed. Neither claims the script is inactive (a replaced script may keep its earlier active status), and both attach the activation leg's classified `AccountError`, whose recovery advice concerns activation, not the save. An `OK (WARNINGS)` on `PUTSCRIPT` or `SETACTIVE` adds a `WarningKind::ServerAdvisory` warning: a user-safe local summary, with the server's text as user-safe `protocol_detail` when it sent any - the same compiler output `filter_validate` would have shown the same user about their own script. Warnings keep wire order. A refused activation's attached error carries `Acknowledged` evidence (nothing changed); an unconfirmed one carries `InFlight` (it may have happened), which is the machine-readable difference: the account layer passes `InFlight` through `ImapErrorContext::with_transmission_state`, and `sieve_account_error` lets it override the `Acknowledged` a tagged `BYE` would otherwise read as. The same evidence rides on every unconfirmed `PUTSCRIPT`, `RENAMESCRIPT` and `SETACTIVE` (`sieve::WriteOutcome`).
+`filter_create` never replaces a script of the same name, which a plain `PUTSCRIPT` would do silently (RFC 5804 2.6). On a server advertising `VERSION` it uploads the script under a unique `bifrost-staging-<hex>` name and moves it into place with `RENAMESCRIPT`, which the server refuses atomically with `ALREADYEXISTS` when the name is taken. A refused rename deletes the staging script and returns the refusal with a partial-commit record (primary `Created`, `Blocking`; a committed `Created` staging step, `Repeatable`; a `Deleted` compensation with its outcome). An unconfirmed rename returns an uncertain primary leg and is never compensated, since the staging script may already be the named filter. An unconfirmed staging upload returns an uncertain `Created` primary leg marked `Repeatable`: the named filter was never written, so a replay cannot duplicate it. Each leg names its scripts as complete `ErrorScope::Filter` targets, since a ManageSieve script name is its filter id: the upload, committed staging step and cleanup name the staging script as `Subject`, and the rename names the staging script as `Source` and the requested name as `Destination`. Limits: a staging script left by a lost connection stays listed until deleted, and another client could activate it in the moment before the rename, so a `Created` for an inactive create cannot certify the script was inactive when installed. On a server without `VERSION` (no `RENAMESCRIPT`) the name is checked with `LISTSCRIPTS` and then written directly; a listed name is refused before any write, and a script another client creates between the two is overwritten. Then `SETACTIVE` when the script is active. Once the script is stored under its name the filter exists, so the answer is `Ok(Created)` whatever activation does: an enterprise Outlook user whose rule was saved expects "saved", never a failure that invites saving it again. A `SETACTIVE` answered `NO` (or refused locally) adds a `WarningKind::FilterActivationIncomplete` warning saying the server refused activation; a `BYE`, a lost or timed-out connection or an unreadable answer adds the same kind saying activation could not be confirmed. Neither claims the script is inactive (a replaced script may keep its earlier active status), and both attach the activation leg's classified `AccountError`, whose recovery advice concerns activation, not the save. An `OK (WARNINGS)` on `PUTSCRIPT` or `SETACTIVE` adds a `WarningKind::ServerAdvisory` warning: a user-safe local summary, with the server's text as user-safe `protocol_detail` when it sent any - the same compiler output `filter_validate` would have shown the same user about their own script. Warnings keep wire order. A refused activation's attached error carries `Acknowledged` evidence (nothing changed); an unconfirmed one carries `InFlight` (it may have happened), which is the machine-readable difference: the account layer passes `InFlight` through `ImapErrorContext::with_transmission_state`, and `sieve_account_error` lets it override the `Acknowledged` a tagged `BYE` would otherwise read as. The same evidence rides on every unconfirmed `PUTSCRIPT`, `RENAMESCRIPT` and `SETACTIVE` (`sieve::WriteOutcome`).
 
 `filter_update` returns `Updated`. An empty patch returns before any I/O. Otherwise the target is listed first and an unlisted one is `NotFound(Filter)` with nothing written, so an update never recreates a script observed absent (ManageSieve has no conditional `PUTSCRIPT`, so one deleted between the listing and the write is still recreated). `is_active: false` is `SETACTIVE ""`, which deactivates whichever script is active, so it is sent only when a listing taken immediately before shows the target active; a different script activated by another client between that listing and the command is still turned off. Once the body is stored the answer is `Ok(Updated)` whatever activation does, with the same `FilterActivationIncomplete` and `ServerAdvisory` warnings as create; an activation-only patch whose `SETACTIVE` fails returns the error.
 
@@ -1970,7 +1977,7 @@ latch remains. Connection sessions ignore the maintenance gate.
 
 Push always dials fresh and never adopts or parks a data member. A previously selected data connection may carry unsolicited mailbox-less FETCH, VANISHED or EXISTS events; adopting it would absorb those into the wrong folder's cache. To make room, fresh acquisition retires a parked member or waits for a checked-out member to return. That wait may be as long as a data stream; polling continues meanwhile. Capacity and worker topology are fixed at open from the admission profile, even if a later dial advertises different capabilities.
 
-Acquisition has two phases. During the capacity wait, subscription changes re-choose the assignment while preserving the same pending reservation, or drop it if no folder remains. During dial and authentication, only shutdown and cancellation interrupt; a subscription change never wastes a dial, and the assignment is re-chosen before SELECT. A session that waited for either a push slot or shared capacity publishes a per-folder invalidation after SELECT and NOTIFY handling for its selected folder and, if registration succeeded, every other watched folder. Immediate acquisition emits no coverage invalidation. The invalidation compensates for the latency window the wait stretched (polling already covers it; bifrost-sync never suppresses polling on push coverage); same-session re-IDLE instead invalidates newly covered non-selected folders after NOTIFY SET acknowledges them. This closes the pre-registration window: an enterprise user expects changes made while adding a watched folder to appear too. A refused registration retains the coarse coverage-loss invalidation; a later successful registration invalidates all newly restored non-selected coverage. A wait, and so this invalidation, is routine in two accepted places: a reassignment redial usually waits for its own previous session's LOGOUT tail and publishes right after the account-wide `Unknown` of the interrupt (redundant, harmless), and a first push session opened while discovery and inventory hold every data session publishes right after subscribe.
+Acquisition has two phases. During the capacity wait, subscription changes re-choose the assignment while preserving the same pending reservation, or drop it if no folder remains. During dial and authentication, only shutdown and cancellation interrupt; a subscription change never wastes a dial, and the assignment is re-chosen before SELECT. A session that waited for either a push slot or shared capacity publishes a per-folder invalidation after SELECT and NOTIFY handling for its selected folder and, if registration succeeded, every other folder accepted by NOTIFY. Immediate acquisition emits no coverage invalidation. The invalidation compensates for the latency window the wait stretched (polling already covers it; bifrost-sync never suppresses polling on push coverage); same-session re-IDLE instead invalidates newly covered non-selected folders after NOTIFY SET acknowledges them. This closes the pre-registration window: an enterprise user expects changes made while adding a watched folder to appear too. A refused registration retains the coarse coverage-loss invalidation; a later successful registration invalidates all newly restored non-selected coverage. A wait, and so this invalidation, is routine in two accepted places: a reassignment redial usually waits for its own previous session's LOGOUT tail and publishes right after the account-wide `Unknown` of the interrupt (redundant, harmless), and a first push session opened while discovery and inventory hold every data session publishes right after subscribe.
 
 Admission is per scope, under the same lock as the insert, so two concurrent subscribes cannot both take the last slot. A folder already pushed costs no new session and is always admitted; without NOTIFY, a new distinct folder is admitted in request order while `covered.len() < push_capacity`; nothing is admitted at zero push capacity. Admission accepts exactly what worker assignment can watch: a folder scope whose name fails `MailboxName::new` (NUL/CR/LF) is refused into the failed lane, because `subscribed_idle_folders` drops such names and admitting one would report it as pushed while burning a slot on a mailbox no worker can SELECT. Every admitted folder always has a worker, because without NOTIFY admission caps the admitted set at the push capacity, which is also the worker count - but the folder-to-slot *index* is recomputed lexically from the whole subscribed set on every wake, so a folder's slot number is not stable across subscription changes even though its coverage is. When push capacity is exhausted, `push_subscribe` puts excess scopes in `PushSubscription::outcomes().failed()` as `Unsupported(PushSubscribe)` carrying budget-specific diagnostic text; a subscribe that accepts nothing returns no handle. bifrost-sync records only the succeeded scopes and keeps the rest in the polling lane - it never suppresses polling on push coverage, which is what keeps a refused folder visible. Unsubscribe frees a folder slot once its last handle leaves.
 
@@ -2618,6 +2625,10 @@ optional operations to survive composition.
 
 ### Account error construction ownership
 
+`UIDNOTSTICKY` describes a mailbox selection. On a failed tagged command it
+leaves recovery to the tagged status. A tagged NO with only that code is
+`ProviderRefused`, so a refused command does not force folder re-inventory.
+
 `account/error.rs` owns IMAP domain error constructors and error decoration,
 including malformed object ids, cursor faults, mutation refusals, search refusal,
 polling and push refusal. Its armed `dead_code` lint covers these helpers as well
@@ -2730,12 +2741,13 @@ with healthy surfaces. Strategy warnings carry `Warning::strategy_downgrade`
 report the effective strategy without parsing diagnostic text. UID-count
 mismatches carry expected and actual counts. A refused NOTIFY setup retains its
 `AccountError` on `WarningKind::NotifyRefused` while the existing fallback runs.
-A tagged NOTIFY refusal attributes RFC 5465 `\NoAccess` LIST rows to the
-matching requested folders, using their retained admission identities.
-A shared-folder permission denial excludes that named folder from future
-registrations at the current subscription version. When the server supplies
-no matching mailbox the refusal carries no folder scope. Enterprise users
-expect healthy folders to stay watched when a different share loses access.
+NOTIFY SET attributes RFC 5465 `\NoAccess` LIST rows to matching requested
+folders using their typed mailbox identities. On tagged OK, each denied folder
+gets a scoped `NotifyRefused` warning and invalidation. Healthy folders keep
+their NOTIFY coverage, which an enterprise user expects when another folder
+loses push access. On a tagged refusal, a named shared-folder permission
+denial excludes that folder from future registrations at the current
+subscription version. A refusal without a matching mailbox has no folder scope.
 
 ## Connection ownership and transmission evidence
 

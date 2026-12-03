@@ -26,7 +26,9 @@ pub(crate) fn search(
         let plan = search_plan(&account.dav_scopes, &request, AccountOperation::Search)?;
         let mut pager = SearchPager::new(&request, plan.folder.as_ref(), AccountOperation::Search)?;
         pager.include_discovery_skips(&account.discovery_skips, plan.folder.as_ref());
-        for folder in pager.folders(search_folders(&account, plan.folder.as_ref())) {
+        let folders =
+            search_folders(&account, plan.folder.as_ref(), AccountOperation::Search).await?;
+        for folder in pager.folders(folders) {
             if pager.is_full() {
                 break;
             }
@@ -138,7 +140,13 @@ pub(crate) fn search_messages(
             AccountOperation::SearchMessages,
         )?;
         pager.include_discovery_skips(&account.discovery_skips, plan.folder.as_ref());
-        for folder in pager.folders(search_folders(&account, plan.folder.as_ref())) {
+        let folders = search_folders(
+            &account,
+            plan.folder.as_ref(),
+            AccountOperation::SearchMessages,
+        )
+        .await?;
+        for folder in pager.folders(folders) {
             if pager.is_full() {
                 break;
             }
@@ -652,17 +660,22 @@ fn imap_date(time: SystemTime) -> String {
     format!("{}-{month}-{}", datetime.day(), datetime.year())
 }
 
-fn search_folders(account: &ImapAccount, restriction: Option<&MailboxName>) -> Vec<MailboxName> {
+async fn search_folders(
+    account: &ImapAccount,
+    restriction: Option<&MailboxName>,
+    op: AccountOperation,
+) -> Result<Vec<MailboxName>, AccountError> {
     if let Some(folder) = restriction {
-        return vec![folder.clone()];
+        return Ok(vec![folder.clone()]);
     }
+    super::containers::reconcile_if_stale(account, op).await?;
     // `entries()` iterates a `HashMap`, so its order is not stable
     // run-to-run. The search page cursor is a position in a walk ordered
     // by folder and then UID, and `SearchPager` resumes by skipping every
     // folder ordered before the cursor's; a nondeterministic folder order
     // would skip folders the walk never visited. Sort by display name and
     // wire identity, the same total order the pager compares by.
-    sorted_search_folders(&account.folders)
+    Ok(sorted_search_folders(&account.folders))
 }
 
 fn sorted_search_folders(registry: &super::folder_registry::FolderRegistry) -> Vec<MailboxName> {

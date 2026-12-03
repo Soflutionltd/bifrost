@@ -49,6 +49,8 @@ impl ImapConnection {
     /// Notifications arrive as typed events on the event queue and can be
     /// retrieved via the event receiver.
     ///
+    /// On success, returns the requested mailboxes the server marked `\NoAccess`.
+    ///
     /// # Errors
     ///
     /// - [`crate::error::LocalRefusal::MissingCapability`] if the server does not advertise `NOTIFY`.
@@ -61,7 +63,7 @@ impl ImapConnection {
         params: NotifySetParams,
         targets: impl IntoIterator<Item = MailboxName>,
         timeout: Duration,
-    ) -> Result<(), (Error, Vec<MailboxName>)> {
+    ) -> Result<Vec<MailboxName>, (Error, Vec<MailboxName>)> {
         let reports = std::sync::Arc::new(std::sync::Mutex::new(
             targets
                 .into_iter()
@@ -79,20 +81,21 @@ impl ImapConnection {
         // `Finalized::output`, so the consumer's `reclassified_as_events` is
         // emitted on that path too, and the caller no longer unwraps a second
         // inner `Result` to find out.
-        let overflow = self.execute_request(cmd, timeout).await.map_err(|error| {
-            let denied =
-                std::mem::take(&mut *reports.lock().expect("NOTIFY access reports lock poisoned"))
-                    .into_iter()
-                    .filter_map(|(name, denied)| denied.then_some(name))
-                    .collect();
-            let denied = match error {
-                Error::ServerStatus(
+        let result = self.execute_request(cmd, timeout).await;
+        let denied =
+            std::mem::take(&mut *reports.lock().expect("NOTIFY access reports lock poisoned"))
+                .into_iter()
+                .filter_map(|(name, denied)| denied.then_some(name))
+                .collect();
+        let overflow = match result {
+            Ok(overflow) => overflow,
+            Err(
+                error @ Error::ServerStatus(
                     crate::error::ServerStatus::No { .. } | crate::error::ServerStatus::Bad { .. },
-                ) => denied,
-                _ => Vec::new(),
-            };
-            (error, denied)
-        })?;
+                ),
+            ) => return Err((error, denied)),
+            Err(error) => return Err((error, Vec::new())),
+        };
 
         if overflow {
             // RFC 5465 Section 5.8: server cannot keep up. Notify flags
@@ -104,7 +107,7 @@ impl ImapConnection {
         }
 
         debug!("NOTIFY SET completed (RFC 5465)");
-        Ok(())
+        Ok(denied)
     }
 
     /// NOTIFY NONE  -  cancel all event subscriptions (RFC 5465 Section 3).
