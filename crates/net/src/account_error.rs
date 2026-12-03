@@ -215,6 +215,7 @@ fn translate(error: Error, ctx: NetErrorContext, policy: &HttpErrorPolicy) -> Ac
             transmission_state,
         } => transport_or_partial(&ctx, TransportErrorKind::Tls, message, transmission_state),
         Error::ProxyAuthentication => proxy_authentication(&ctx),
+        Error::ProxyAuthenticationResponse { .. } => forward_proxy_authentication(&ctx),
         Error::Status {
             code,
             body,
@@ -427,6 +428,27 @@ fn proxy_authentication(ctx: &NetErrorContext) -> AccountError {
     finish(push_attempt(builder, TransmissionState::Unsent), ctx)
 }
 
+/// A forward proxy answered a plain-http request with 407: the same terminal
+/// `ProxyCredentialsRejected` and proxy-settings remediation as a CONNECT
+/// refusal. Unlike CONNECT, a response proves nothing about whether the origin
+/// saw the request (a proxy chain can relay a 407 after forwarding), so no
+/// `Attempt` cause is fabricated here: the request ledger carries the
+/// answered attempt, and a non-replayable write is reclassified to a partial
+/// response that reads back, with this cause kept in its chain.
+fn forward_proxy_authentication(ctx: &NetErrorContext) -> AccountError {
+    let text = DiagnosticText::support_only("forward proxy answered HTTP 407");
+    let builder = base_builder(
+        ctx,
+        PrimaryCause::Transport(TransportCause::new(
+            TransportErrorKind::ProxyAuthentication,
+            Some(text.clone()),
+        )),
+    )
+    .status(Some(407))
+    .text(text);
+    finish(builder, ctx)
+}
+
 fn auth_lost(
     ctx: &NetErrorContext,
     transmission_state: Option<TransmissionState>,
@@ -449,14 +471,15 @@ fn refresh_failed(
     retry_after: Option<RetryHint>,
     source: &Error,
 ) -> AccountError {
-    // The token endpoint sits behind the same proxy. A CONNECT 407 there is
+    // The token endpoint sits behind the same proxy. A proxy 407 there is
     // the proxy refusing the user's proxy credentials, not a transient token
     // problem: project it to the terminal ProxyCredentialsRejected so the
     // engine stops re-sending them. No Attempt cause is pushed: the issuer's
     // CONNECT says nothing about the outer request, which may already hold a
     // 401 or earlier attempt evidence of its own.
     if source.is_proxy_authentication_refusal() {
-        let text = DiagnosticText::support_only("OAuth refresh failed: proxy refused CONNECT");
+        let text =
+            DiagnosticText::support_only("OAuth refresh failed: proxy refused authentication");
         let builder = base_builder(
             ctx,
             PrimaryCause::Transport(TransportCause::new(
@@ -808,12 +831,14 @@ fn support_cause_from_source(error: &Error) -> Option<Cause> {
             TransportErrorKind::Tls,
             Some(DiagnosticText::support_only("token source TLS failure")),
         ))),
-        Error::ProxyAuthentication => Some(Cause::Transport(TransportCause::new(
-            TransportErrorKind::ProxyAuthentication,
-            Some(DiagnosticText::support_only(
-                "token source proxy authentication failure",
-            )),
-        ))),
+        Error::ProxyAuthentication | Error::ProxyAuthenticationResponse { .. } => {
+            Some(Cause::Transport(TransportCause::new(
+                TransportErrorKind::ProxyAuthentication,
+                Some(DiagnosticText::support_only(
+                    "token source proxy authentication failure",
+                )),
+            )))
+        }
         Error::AuthLost { .. } => Some(Cause::Auth(AuthCause::ReauthorizationRequired)),
         Error::RefreshFailed { .. } => Some(Cause::Auth(AuthCause::RefreshTransient)),
         Error::RateLimited { retry_after, .. } => Some(Cause::Server(ServerCause::RateLimited {

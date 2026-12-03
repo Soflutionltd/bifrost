@@ -1319,6 +1319,20 @@ pub(crate) async fn send_streaming_inner(
             // POST into a GET, and the GET that results is replayable even
             // though the request the caller wrote was not.
             let replayable = request_is_replayable(hop.replay, &hop.method, &hop.headers);
+            // A proxy credential this Net already saw refused is never sent
+            // again (see `proxy::Routing`). Checked here, before rate
+            // admission and token lookup, so a known refusal neither waits on
+            // a governor nor starts an issuer call; and again at dispatch.
+            let routing = &account.net().inner.proxy;
+            let route = routing.route(&hop.url, &hop.headers);
+            let route_key = route.as_ref().and_then(|route| route.key.clone());
+            if route_key
+                .as_ref()
+                .is_some_and(|key| routing.is_rejected(key))
+            {
+                ledger.record_error(&Error::ProxyAuthentication, replayable);
+                return Err(Error::ProxyAuthentication);
+            }
             // Acquire a rate-limit slot. No-op if no host is configured.
             // Surfaces `Error::CostExceedsBurst` if the caller asked for
             // more units than the host's bucket can ever hold; that is a
@@ -1401,6 +1415,21 @@ pub(crate) async fn send_streaming_inner(
                 });
             }
 
+            // Final latch check, atomically with the epoch this dispatch runs
+            // in: a refusal learned while the waits above were pending stops
+            // it, and a CONNECT refusal it receives latches only if no clear
+            // happened since. The rate debit guard refunds on this return.
+            let admission = match &route_key {
+                Some(key) => {
+                    let Some(admission) = routing.admit(key) else {
+                        ledger.record_error(&Error::ProxyAuthentication, replayable);
+                        return Err(Error::ProxyAuthentication);
+                    };
+                    Some(admission)
+                }
+                None => None,
+            };
+
             // Record outbound body bytes against the per-account meter
             // before we issue the request. Each retry is another wire
             // transmission, so we count the body once per attempt. We do
@@ -1455,6 +1484,11 @@ pub(crate) async fn send_streaming_inner(
                     r
                 }
                 Err(e) => {
+                    if let Some(admission) = &admission
+                        && matches!(e, Error::ProxyAuthentication)
+                    {
+                        routing.reject(admission);
+                    }
                     ledger.record_error(&e, replayable);
                     if policy.network_errors
                         && attempts.can_retry()
@@ -1470,6 +1504,26 @@ pub(crate) async fn send_streaming_inner(
             };
 
             let status = response.status();
+
+            // A 407 to an absolute-form request is the forward proxy (or a
+            // chain behind it) refusing proxy credentials, whatever the
+            // caller selected as data or as retryable: replaying it re-sends
+            // the refused password, and a DAV caller must not read it as an
+            // origin answer. The body is not read, so a stalled proxy body
+            // cannot turn the refusal into a timeout. Recorded above as the
+            // response it is; it does not latch (see `proxy::Routing`).
+            if status ==StatusCode::PROXY_AUTHENTICATION_REQUIRED
+                && route.as_ref().is_some_and(|route| route.forward)
+            {
+                pending_response = None;
+                let final_response = FinalResponse {
+                    status,
+                    headers: response.headers().clone(),
+                    body: Bytes::new(),
+                };
+                drop(response);
+                return Err(Error::ProxyAuthenticationResponse { final_response });
+            }
 
             if status.as_u16() >= 400 && !statuses_as_data.contains(&status) {
                 let evidence = final_response_from_response(
@@ -2725,6 +2779,166 @@ mod tests {
         );
         assert_eq!(error.recovery(), &RecoveryClass::ProxyCredentialsRejected);
         assert_eq!(error.telemetry_fields().status, Some(407));
+    }
+
+    /// One credentialed proxy for both schemes, with a bypassed host.
+    fn proxied_config() -> NetConfig {
+        NetConfig {
+            proxy: Some(crate::proxy::ProxyConfig {
+                http: "http://user:pass@proxy.test:8080".into(),
+                https: "http://user:pass@proxy.test:8080".into(),
+                no_proxy: "direct.test".into(),
+            }),
+            ..NetConfig::default()
+        }
+    }
+
+    /// A CONNECT 407 latches the credential on this Net: no later request
+    /// through that proxy with it - HTTPS or forward-proxied plain http - is
+    /// dispatched again, a bypassing route still works, and clearing the
+    /// latch lets the next request through. Every automatic caller sharing
+    /// the Net (orphan retries, push registration reruns, reopen, OAuth
+    /// refresh) is held by this one check.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_407_latches_the_proxy_credential_until_cleared() {
+        let script = ScriptedDispatch::new([
+            Canned::Error(Error::ProxyAuthentication),
+            canned(StatusCode::OK, b"bypass"),
+            canned(StatusCode::OK, b"after clear"),
+        ]);
+        let account = scripted_account(&script, proxied_config(), vec![], two_attempts());
+        for url in [
+            "https://mail.test/first",
+            "https://mail.test/second",
+            "http://mail.test/forward",
+        ] {
+            let Err(error) = account.get(url).send().await else {
+                panic!("{url}: the proxy refused this credential");
+            };
+            assert!(matches!(error.terminal(), Error::ProxyAuthentication));
+        }
+        assert_eq!(
+            script.requests().len(),
+            1,
+            "a latched credential is never re-sent"
+        );
+
+        let bypass = account.get("https://direct.test/").send().await;
+        assert!(
+            bypass.is_ok(),
+            "a route that bypasses the proxy keeps working"
+        );
+        assert_eq!(script.requests().len(), 2);
+
+        account.net().clear_proxy_rejections();
+        let retried = account.get("https://mail.test/third").send().await;
+        assert!(retried.is_ok(), "the user's retry dials again");
+        assert_eq!(script.requests().len(), 3);
+    }
+
+    /// A forward proxy's 407 to a plain-http write ends the request on its
+    /// first dispatch even when the caller selected 407 as data and as a
+    /// retryable status. It is a response, so the write may have been
+    /// forwarded: it reads back as a partial response carrying the proxy
+    /// cause, and it does not latch the credential.
+    #[tokio::test(start_paused = true)]
+    async fn a_forward_proxy_407_stops_the_request_without_claiming_it_unsent() {
+        use bifrost_types::{
+            AccountErrorKind, AccountOperation, ProtocolErrorKind, TransportErrorKind,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("proxy-authenticate", hv("Basic realm=\"corp\""));
+        let script = ScriptedDispatch::new([
+            Canned::Response {
+                status: StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                headers,
+                body: Bytes::from_static(b"denied"),
+            },
+            canned(StatusCode::OK, b"not latched"),
+        ]);
+        let retry = RetryPolicy {
+            statuses: vec![StatusCode::PROXY_AUTHENTICATION_REQUIRED],
+            ..two_attempts()
+        };
+        let account = scripted_account(&script, proxied_config(), vec![], retry);
+        let Err(error) = account
+            .post("http://mail.test/send")
+            .body(Bytes::from_static(b"message"))
+            .statuses_as_data([StatusCode::PROXY_AUTHENTICATION_REQUIRED])
+            .send()
+            .await
+        else {
+            panic!("the forward proxy refused");
+        };
+        assert!(matches!(
+            error.terminal(),
+            Error::ProxyAuthenticationResponse { final_response }
+                if final_response.status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        ));
+        assert_eq!(script.requests().len(), 1, "never replayed");
+
+        let error = crate::token_source_account_error(
+            error,
+            bifrost_types::Protocol::Graph,
+            AccountOperation::SyncChanges,
+        );
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse)
+        );
+        assert!(error.chain().iter().any(|cause| matches!(
+            cause,
+            bifrost_types::Cause::Transport(transport)
+                if transport.kind == TransportErrorKind::ProxyAuthentication
+        )));
+
+        let next = account.get("http://mail.test/next").send().await;
+        assert!(
+            next.is_ok(),
+            "a forward 407 cannot be attributed, so it does not latch"
+        );
+    }
+
+    /// The same forward 407 on a replayable read is the terminal proxy
+    /// refusal, without a fabricated "nothing was sent" attempt; on a direct
+    /// route a 407 has no proxy behind it and stays an ordinary status.
+    #[tokio::test(start_paused = true)]
+    async fn a_forward_proxy_407_on_a_read_is_the_proxy_verdict_and_a_direct_407_is_a_status() {
+        use bifrost_types::{
+            AccountErrorKind, AccountOperation, RecoveryClass, TransportErrorKind,
+        };
+        let script = ScriptedDispatch::new([
+            canned(StatusCode::PROXY_AUTHENTICATION_REQUIRED, b""),
+            canned(StatusCode::PROXY_AUTHENTICATION_REQUIRED, b""),
+        ]);
+        let account = scripted_account(&script, proxied_config(), vec![], two_attempts());
+        let Err(error) = account.get("http://mail.test/read").send().await else {
+            panic!("the forward proxy refused");
+        };
+        let error = crate::token_source_account_error(
+            error,
+            bifrost_types::Protocol::Graph,
+            AccountOperation::SyncChanges,
+        );
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Transport(TransportErrorKind::ProxyAuthentication)
+        );
+        assert_eq!(error.recovery(), &RecoveryClass::ProxyCredentialsRejected);
+        assert_eq!(error.telemetry_fields().status, Some(407));
+        assert!(
+            !error
+                .chain()
+                .iter()
+                .any(|cause| matches!(cause, bifrost_types::Cause::Attempt(_))),
+            "a response proves nothing about what reached the origin"
+        );
+
+        let Err(direct) = account.get("http://direct.test/read").send().await else {
+            panic!("the 407 is still an error");
+        };
+        assert!(matches!(direct.terminal(), Error::Status { code, .. }
+            if *code == StatusCode::PROXY_AUTHENTICATION_REQUIRED));
     }
 
     /// A CONNECT refusal is Unsent, so possible-commit evidence beside it

@@ -91,6 +91,26 @@ impl Net {
         crate::SharedHold::new(Arc::clone(&self.inner.holds), key.into())
     }
 
+    /// Lift the latch on proxy credentials a proxy refused.
+    ///
+    /// Once a selected proxy refuses CONNECT with 407, this Net never dials
+    /// that proxy with that credential again: every request and tunnel
+    /// through it fails locally with the terminal proxy refusal, so no
+    /// background retry re-sends a rejected directory password. Call this on
+    /// the user's retry after they have dealt with the proxy problem (a Net
+    /// built with new proxy settings starts unlatched and does not need it).
+    /// Requests admitted before the call cannot relatch; each route that is
+    /// still refused costs one more admitted round of requests before it
+    /// latches again.
+    ///
+    /// Clearing the latch resumes nothing by itself. Work that parked on the
+    /// refusal resumes through the engine (reattach the account), and an
+    /// `OAuthRefresher` reused across the retry may answer from its own
+    /// proxy-refusal backoff until that interval ends.
+    pub fn clear_proxy_rejections(&self) {
+        self.inner.proxy.clear_rejections();
+    }
+
     /// Construct a `Net` from a `NetConfig`. Builds the shared
     /// `reqwest::Client` with the requested pool, HTTP/2 keepalive,
     /// TCP keepalive and trust-store settings. Request timeouts,

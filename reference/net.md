@@ -177,7 +177,9 @@ without widening their locked destination policy.
 A selected status returns immediately through the normal response-body path,
 before diagnostic draining, error observation, 401 refresh, status retries or
 redirect following. This includes explicitly selected 401 and 3xx statuses.
-Unselected statuses keep the existing transport policy. Enterprise consumers
+The one exception is a 407 from this Net's forward proxy to a plain-http
+request: it is the proxy refusing its credentials, not an origin answer, and
+is never data (see "Proxy routing and upgrades"). Unselected statuses keep the existing transport policy. Enterprise consumers
 need complete precondition and fallback responses without pretending a response
 was a transport failure. Selected bodies therefore use the buffered response
 ceiling, inactivity timeout, bandwidth admission and absolute deadline, rather
@@ -699,13 +701,23 @@ When a proactive refresh displaces a cached token with a known expiry,
 failure restores and returns it if it is still valid, and defers the
 next proactive attempt for 30 seconds so an endpoint outage does not
 cause one refresh call per request. Token expiry overrides that delay.
-Forced refreshes after a target 401 and terminal token-endpoint
-authentication failures never use the fallback.
+Terminal token-endpoint authentication failures never use the fallback.
+A target 401 for the very token a flight would fall back to removes that
+fallback for the whole flight, whether the 401 caller started the flight or
+joined one already running, so a failing issuer call reports its failure
+instead of handing every caller the token the origin just rejected (which the
+401 request would spend on its single auth retry and report as `AuthLost`, a
+reauthorization prompt for what was an issuer outage or a proxy refusal). A
+bare forced refresh (no rejected token) is no evidence against the cached
+token: ordinary callers of a failing flight keep the fallback, but the forcing
+caller, which asked for a new token, receives the failure.
 
 The 401 path passes the token used by that request back to the refresher. A
 forced refresh starts only if that token is still cached. If another in-flight
 request already replaced it, the newer token is returned without another
-issuer call. The refresh driver is spawned independently of the requesting
+issuer call while it is still usable (unexpired, or younger than the max age
+for an opaque token); an unusable replacement is refreshed instead. The same
+holds when the replacement is the fallback of a flight in progress. The refresh driver is spawned independently of the requesting
 task, so cancellation of the request that first observed 401 neither poisons
 the state nor strands waiters.
 
@@ -723,7 +735,13 @@ than one per second. A failure the issuer answered authoritatively - a
 itself - takes the sixty-second interval immediately: re-asking cannot
 help, and hammering an IdP that is refusing is how an account gets
 throttled or blocked there. Forced refreshes are subject to the same
-quiet interval; the state, not the caller, decides.
+error backoff (`Backoff::retry_at`); the state, not the caller, decides.
+They are not subject to the proactive deferral that follows a fallback
+restore (`Fresh::refresh_not_before`): a target 401 is new evidence that
+the retained token is dead, so it starts one issuer call, and a failure
+then enters the error backoff that paces the rest. Where that call would
+cross a proxy that already refused the credential, the proxy latch fails
+it locally instead (see "Proxy routing and upgrades").
 
 Note what this does and does not promise. It bounds the issuer call
 RATE, not the number of failing requests: every request during the
@@ -1803,11 +1821,56 @@ pinned by a test that drives the real `Tunnel` through a reqwest connector
 layer. It is never replayed by the retry loop (a retry re-sends the rejected
 proxy password), records an `Unsent` attempt, and translates to the terminal
 `Transport(ProxyAuthentication)` with status 407. Other CONNECT refusals carry
-no status through hyper-util and stay `Network { Unsent }`; a 407 arriving as a
-response (plain-http origin through a forward proxy) stays on the status path.
-The OAuth refresher paces a proxy-refused refresh at the terminal interval for
-both its fallback deferral and its backoff; this paces one coordinator and is
-not a latch.
+no status through hyper-util and stay `Network { Unsent }`.
+
+A 407 answering a plain-http request that this Net sent in absolute form to an
+HTTP(S) forward proxy is `Error::ProxyAuthenticationResponse`. It is caught as
+soon as the response arrives, before the 401, retry-status and
+`statuses_as_data` handling, so neither a configured retry status nor DAV's
+4xx-as-data pass-through replays or swallows it, and its body is not read. It
+translates to the same terminal `Transport(ProxyAuthentication)` with status
+407, but it is a response, not a refusal before dispatch: a proxy chain can
+relay a 407 after forwarding, so the attempt is recorded as answered, no
+`Attempt` cause is fabricated, and a non-replayable write reclassifies to a
+`Protocol(PartialResponse)` that reads back, with the proxy cause in its chain.
+A 407 on a direct route, or inside an HTTPS tunnel, has no proxy behind it on
+this Net and stays `Status`.
+
+**The proxy latch.** A CONNECT 407 (reqwest's tunnel or `connect_tunnel`)
+latches the refused proxy and credential on this Net's routing snapshot. No
+later request or upgrade through that proxy with that credential is dialed:
+each fails locally, before rate admission and token lookup and again at
+dispatch, with the same `Error::ProxyAuthentication` (recorded `Unsent`). An
+enterprise user whose proxy rejects their directory password expects the
+proxy-settings problem surfaced once, not every automatic caller sharing the
+Net - orphan teardown retries, push registration reruns, account reopen, the
+OAuth refresher, several coordinators - re-sending the password into a
+lockout. Bypassed routes and other proxies or credentials are unaffected.
+Limits, by design:
+
+- Only a credentialed route latches: with no proxy password there is nothing
+  to lock out, and per-destination 407 policies exist. A caller's own
+  `Proxy-Authorization` on a forward-proxied request replaces the Net's
+  credential, so that request neither latches nor is held; on CONNECT the
+  configured credential is always sent and the header changes nothing.
+- A forward-proxy 407 does not latch: it cannot be attributed to the
+  credential this Net sent.
+- Requests already in flight when the first refusal arrives still complete
+  against the proxy; the latch holds every later admission.
+- The latch lives as long as the Net. A Net built with new proxy settings
+  starts unlatched; `Net::clear_proxy_rejections` is the user-act door for a
+  retry with the same settings. A refusal from a request admitted before the
+  clear does not relatch; each route still refused costs one more admitted
+  round before it latches again.
+- It protects only callers that reuse the Net. A token source that builds a
+  fresh Net per issuer call, or a reopen that builds a new Net, gets no
+  protection from it.
+- Clearing it resumes nothing: parked work resumes through the engine
+  (reattach), and a reused `OAuthRefresher` may answer from its own
+  proxy-refusal backoff until that interval ends.
+
+The OAuth refresher additionally paces a proxy-refused refresh at the terminal
+interval for both its fallback deferral and its backoff.
 
 Connection setup uses Net's connect timeout; JMAP also bounds the complete
 upgrade with its own timeout.

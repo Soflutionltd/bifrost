@@ -101,12 +101,18 @@ impl AttemptLedger {
             | Error::Tls {
                 transmission_state, ..
             } => self.record(AttemptOutcome::Transport(*transmission_state), replayable),
-            // The proxy refused CONNECT: nothing reached the origin.
+            // The proxy refused CONNECT, or the latch refused to dial it:
+            // nothing reached the origin.
             Error::ProxyAuthentication => self.record(
                 AttemptOutcome::Transport(TransmissionState::Unsent),
                 replayable,
             ),
             Error::Status { code, .. } => self.record(AttemptOutcome::Response(*code), replayable),
+            // A forward proxy's 407 is a response: a chain may have relayed
+            // it after forwarding, so it proves no refusal before the origin.
+            Error::ProxyAuthenticationResponse { final_response } => {
+                self.record(AttemptOutcome::Response(final_response.status), replayable);
+            }
             Error::UnexpectedResponse { response } => {
                 self.record(AttemptOutcome::Response(response.status), replayable);
             }

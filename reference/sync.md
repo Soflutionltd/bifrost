@@ -2723,8 +2723,11 @@ warning is sent) and broadcast once until topology or generation changes,
 except a `ProxyCredentialsRejected` park, which only the generation ends: a
 topology change cannot repair a proxy refusing the user's credentials (they
 live in the `Net`, fixed at construction), and each topology wake re-sent the
-rejected password. That is one park per generation, not a latch; a
-replacement that reuses an injected `Net` tries once more. A parked lane keeps
+rejected password. The park itself is one per generation; the latch that stops
+a replacement generation, a Registration lane rerun or the orphan teardown
+retrier from re-sending a CONNECT-refused password lives in the `Net` they
+share (reference/net.md, "Proxy routing and upgrades"), so a reused injected
+`Net` fails those locally, while one built afresh tries once more. A parked lane keeps
 forwarding its queued recovery directives;
 other lanes back off and rerun. Blind reconfiguration is paced from the fourth attempt.
 A session failing `Engine(RestartAccount)` waits, once its stamped request is

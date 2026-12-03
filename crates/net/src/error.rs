@@ -177,10 +177,26 @@ pub enum Error {
     /// terminal `Transport(ProxyAuthentication)`, not a transient network
     /// failure. Carries no foreign source, which could quote the request URL.
     ///
-    /// Only the CONNECT refusal is recognised. A 407 arriving as a response
-    /// (a plain-http origin through a forward proxy) stays on the status path.
+    /// Also returned without dialing when this Net already latched the
+    /// route's credential as refused (see [`crate::Net::clear_proxy_rejections`]).
+    /// A 407 arriving as a forward-proxy response is
+    /// [`Error::ProxyAuthenticationResponse`].
     #[error("proxy authentication required for CONNECT (HTTP 407)")]
     ProxyAuthentication,
+
+    /// A plain-http request sent in absolute form to the selected forward
+    /// proxy was answered 407. The same terminal
+    /// `Transport(ProxyAuthentication)` as a CONNECT refusal and never
+    /// replayed, but it is a response, not a refusal before dispatch: a
+    /// proxy chain may have relayed it after forwarding, so the attempt is
+    /// recorded as an answered one (a non-replayable write reads back), and
+    /// it does not latch the credential, which it cannot be attributed to.
+    /// A 407 on a direct route or inside an HTTPS tunnel stays `Status`.
+    #[error("forward proxy answered HTTP 407")]
+    ProxyAuthenticationResponse {
+        /// The 407's status and headers; the body is not read.
+        final_response: FinalResponse,
+    },
 
     /// Terminal status outside the retry-candidate set. A selected status stopped
     /// by budget or replay policy uses RetryBudgetExhausted (429 uses RateLimited).
@@ -429,6 +445,10 @@ impl std::fmt::Debug for Error {
                 .field("transmission_state", transmission_state)
                 .finish(),
             Self::ProxyAuthentication => f.write_str("ProxyAuthentication"),
+            Self::ProxyAuthenticationResponse { final_response } => f
+                .debug_struct("ProxyAuthenticationResponse")
+                .field("final_response", final_response)
+                .finish(),
             Self::UnexpectedResponse { response } => std::fmt::Debug::fmt(response, f),
             Self::RetryBudgetExhausted {
                 final_response,
@@ -505,14 +525,14 @@ impl Error {
         }
     }
 
-    /// Whether this failure is, at bottom, the selected proxy refusing
-    /// CONNECT with 407. Follows both `AttemptHistory` and `RefreshFailed`,
+    /// Whether this failure is, at bottom, the selected proxy answering 407,
+    /// on CONNECT or as a forward-proxy response. Follows both `AttemptHistory` and `RefreshFailed`,
     /// so a token source that wraps an inner refresher's failure again does
     /// not flatten the refusal back into a transient refresh failure.
     #[must_use]
     pub fn is_proxy_authentication_refusal(&self) -> bool {
         match self.terminal() {
-            Self::ProxyAuthentication => true,
+            Self::ProxyAuthentication | Self::ProxyAuthenticationResponse { .. } => true,
             Self::RefreshFailed { source, .. } => source.is_proxy_authentication_refusal(),
             _ => false,
         }

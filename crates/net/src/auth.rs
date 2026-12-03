@@ -464,7 +464,15 @@ impl OAuthRefresher {
                     refreshed_at,
                     ..
                 } => {
-                    if rejected.is_some_and(|rejected| rejected.secret != token.secret) {
+                    let rejected_cached = rejected.is_some_and(|r| r.secret == token.secret);
+                    // A 401 for an older token: the cached one replaced it.
+                    // Hand it back only while it is still usable - an expired
+                    // replacement would spend the caller's one auth retry and
+                    // report a false AuthLost - otherwise refresh.
+                    if rejected.is_some()
+                        && !rejected_cached
+                        && token_is_usable(token, *refreshed_at, self.max_age)
+                    {
                         return Ok(token.clone());
                     }
                     // This caller is responsible for spawning the
@@ -473,13 +481,13 @@ impl OAuthRefresher {
                     // future cannot leave the state stuck in
                     // `Refreshing`.
                     let (tx, rx) = oneshot::channel();
-                    let fallback = if force {
-                        None
-                    } else {
-                        Some((token.clone(), *refreshed_at))
-                    };
+                    // Only a target 401 for exactly this token proves it
+                    // unusable. A bare forced refresh keeps it as the
+                    // fallback for ordinary callers; the forcing caller
+                    // itself is answered with the failure (see `Waiter`).
+                    let fallback = (!rejected_cached).then(|| (token.clone(), *refreshed_at));
                     *state = RefreshState::Refreshing {
-                        waiters: vec![tx],
+                        waiters: vec![Waiter::new(tx, force, rejected)],
                         fallback,
                     };
                     DriverRole::Driver(rx)
@@ -487,7 +495,7 @@ impl OAuthRefresher {
                 RefreshState::Empty => {
                     let (tx, rx) = oneshot::channel();
                     *state = RefreshState::Refreshing {
-                        waiters: vec![tx],
+                        waiters: vec![Waiter::new(tx, force, rejected)],
                         fallback: None,
                     };
                     DriverRole::Driver(rx)
@@ -500,14 +508,33 @@ impl OAuthRefresher {
                 RefreshState::Backoff { .. } => {
                     let (tx, rx) = oneshot::channel();
                     *state = RefreshState::Refreshing {
-                        waiters: vec![tx],
+                        waiters: vec![Waiter::new(tx, force, rejected)],
                         fallback: None,
                     };
                     DriverRole::Driver(rx)
                 }
-                RefreshState::Refreshing { waiters, .. } => {
+                RefreshState::Refreshing { waiters, fallback } => {
+                    // A request whose 401 rejected the very token this flight
+                    // would restore on failure proves that fallback unusable
+                    // for every waiter: drop it, so a failing issuer call
+                    // reports its failure instead of handing the rejected
+                    // token back to be spent on a second 401 (a false
+                    // AuthLost, a reauthorization prompt for what was an
+                    // issuer outage or a proxy refusal). Dropped at join, so it
+                    // holds even if this waiter is cancelled. A 401 for an
+                    // older token takes a usable fallback at once, as the
+                    // `Fresh` arm does.
+                    if let Some(rejected) = rejected
+                        && let Some((token, refreshed_at)) = fallback
+                    {
+                        if rejected.secret == token.secret {
+                            *fallback = None;
+                        } else if token_is_usable(token, *refreshed_at, self.max_age) {
+                            return Ok(token.clone());
+                        }
+                    }
                     let (tx, rx) = oneshot::channel();
-                    waiters.push(tx);
+                    waiters.push(Waiter::new(tx, force, rejected));
                     DriverRole::Waiter(rx)
                 }
             }
@@ -553,7 +580,7 @@ impl OAuthRefresher {
                 };
                 drop(state);
                 for waiter in waiters {
-                    let _ = waiter.send(Ok(token.clone()));
+                    let _ = waiter.tx.send(Ok(token.clone()));
                 }
                 Ok(token)
             }
@@ -586,8 +613,17 @@ impl OAuthRefresher {
                         ),
                     };
                     drop(state);
+                    // Ordinary callers keep the remaining token lifetime. A
+                    // caller that forced a refresh asked for a NEW token and
+                    // gets the failure, not the one it already had.
+                    let shared = Arc::new(err);
                     for waiter in waiters {
-                        let _ = waiter.send(Ok(token.clone()));
+                        let answer = if waiter.wants_new_token {
+                            Err(Arc::clone(&shared))
+                        } else {
+                            Ok(token.clone())
+                        };
+                        let _ = waiter.tx.send(answer);
                     }
                     return Ok(token);
                 }
@@ -603,7 +639,7 @@ impl OAuthRefresher {
                 };
                 drop(state);
                 for waiter in waiters {
-                    let _ = waiter.send(Err(Arc::clone(&shared)));
+                    let _ = waiter.tx.send(Err(Arc::clone(&shared)));
                 }
                 Err(arc_err_to_error(shared))
             }
@@ -769,6 +805,20 @@ fn needs_refresh(
     now.saturating_duration_since(refreshed_at) >= max_age
 }
 
+/// Whether a cached token can still be presented: unexpired when the issuer
+/// gave an expiry, younger than `max_age` when it did not.
+fn token_is_usable(
+    token: &AccessToken,
+    refreshed_at: tokio::time::Instant,
+    max_age: Duration,
+) -> bool {
+    let now = tokio::time::Instant::now();
+    match token_expiry(token) {
+        Some(expires_at) => now < expires_at,
+        None => now.saturating_duration_since(refreshed_at) < max_age,
+    }
+}
+
 fn refresh_is_deferred(token: &AccessToken, not_before: Option<tokio::time::Instant>) -> bool {
     let now = tokio::time::Instant::now();
     not_before.is_some_and(|not_before| now < not_before)
@@ -918,14 +968,38 @@ pub enum RefreshState {
         /// Pending oneshot senders, one per waiting caller. The
         /// driving task is NOT in this list - it owns the refresh
         /// future directly.
-        waiters: Vec<oneshot::Sender<Result<AccessToken, Arc<Error>>>>,
-        /// Still-valid cached token displaced by a proactive refresh.
-        /// A transient refresh failure restores this entry so the
-        /// caller can use the remaining token lifetime. Forced
-        /// refreshes never carry a fallback because a target 401 is
-        /// evidence that the cached credential is unusable.
+        waiters: Vec<Waiter>,
+        /// Still-valid cached token displaced by the refresh. A transient
+        /// refresh failure restores this entry so ordinary callers can use
+        /// the remaining token lifetime. Absent once any caller of the
+        /// flight reported a target 401 for exactly this token - that is
+        /// evidence the cached credential is unusable - and never offered
+        /// to a caller that forced a refresh.
         fallback: Option<(AccessToken, tokio::time::Instant)>,
     },
+}
+
+/// One caller parked on a refresh flight.
+pub struct Waiter {
+    tx: oneshot::Sender<Result<AccessToken, Arc<Error>>>,
+    /// The caller forced a refresh without naming a rejected token: it asked
+    /// for a new token, so a fallback restore answers it with the failure.
+    /// A caller that named the rejected token needs no flag: it removed the
+    /// matching fallback when it joined.
+    wants_new_token: bool,
+}
+
+impl Waiter {
+    fn new(
+        tx: oneshot::Sender<Result<AccessToken, Arc<Error>>>,
+        force: bool,
+        rejected: Option<&AccessToken>,
+    ) -> Self {
+        Self {
+            tx,
+            wants_new_token: force && rejected.is_none(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1355,6 +1429,138 @@ mod tests {
             }
             other => panic!("expected a transient RefreshFailed, got {other:?}"),
         }
+    }
+
+    /// Fails every issuer call, each only once the test releases it, so a
+    /// test can park callers on the flight first.
+    struct GatedFailingSource {
+        calls: AtomicUsize,
+        release: Arc<Notify>,
+    }
+
+    impl TokenSource for GatedFailingSource {
+        fn current(&self) -> AccountFuture<Result<AccessToken, Error>> {
+            self.refresh()
+        }
+
+        fn refresh(&self) -> AccountFuture<Result<AccessToken, Error>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                release.notified().await;
+                Err(Error::Network {
+                    message: "issuer unavailable".to_owned(),
+                    transmission_state: bifrost_types::TransmissionState::Unsent,
+                    source: None,
+                })
+            })
+        }
+    }
+
+    /// A refresher whose cached token sits inside the proactive window, with
+    /// a proactive flight already in progress for it.
+    async fn refresher_with_failing_proactive_flight() -> (
+        Arc<GatedFailingSource>,
+        OAuthRefresher,
+        AccessToken,
+        tokio::task::JoinHandle<Result<AccessToken, Error>>,
+    ) {
+        let source = Arc::new(GatedFailingSource {
+            calls: AtomicUsize::new(0),
+            release: Arc::new(Notify::new()),
+        });
+        let refresher = OAuthRefresher::new(Arc::clone(&source) as Arc<dyn TokenSource>);
+        let cached = AccessToken::new("cached", Some(Instant::now() + Duration::from_secs(30)));
+        *refresher.state.lock().await = RefreshState::Fresh {
+            token: cached.clone(),
+            refreshed_at: tokio::time::Instant::now(),
+            refresh_not_before: None,
+        };
+        let proactive = refresher.clone_handle();
+        let proactive = tokio::spawn(async move { proactive.token().await });
+        tokio::task::yield_now().await;
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        (source, refresher, cached, proactive)
+    }
+
+    /// A request whose 401 rejected the cached token joins a proactive
+    /// flight that then fails. It must get the failure, not the token the
+    /// origin just rejected (which it would spend on a second 401 and report
+    /// as AuthLost), and nobody else is handed that token either.
+    #[tokio::test]
+    async fn a_401_joining_a_failing_proactive_flight_gets_the_failure_not_the_rejected_token() {
+        let (source, refresher, cached, proactive) =
+            refresher_with_failing_proactive_flight().await;
+        let forced = refresher.clone_handle();
+        let forced = tokio::spawn(async move { forced.force_refresh_if_unchanged(&cached).await });
+        tokio::task::yield_now().await;
+        source.release.notify_one();
+
+        let forced = forced.await.expect("forced task");
+        assert!(
+            matches!(forced, Err(Error::RefreshFailed { .. })),
+            "the 401 caller gets the issuer failure, got {forced:?}"
+        );
+        assert!(
+            proactive.await.expect("proactive task").is_err(),
+            "the rejected token is no fallback for anyone"
+        );
+        assert!(matches!(
+            &*refresher.state.lock().await,
+            RefreshState::Backoff { .. }
+        ));
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A bare forced refresh is no evidence against the cached token: the
+    /// ordinary caller keeps its remaining lifetime, but the forcing caller
+    /// asked for a new token and is answered with the failure.
+    #[tokio::test]
+    async fn a_bare_forced_refresh_gets_the_failure_while_ordinary_callers_keep_the_fallback() {
+        let (source, refresher, _cached, proactive) =
+            refresher_with_failing_proactive_flight().await;
+        let forced = refresher.clone_handle();
+        let forced = tokio::spawn(async move { forced.force_refresh().await });
+        tokio::task::yield_now().await;
+        source.release.notify_one();
+
+        assert!(forced.await.expect("forced task").is_err());
+        assert_eq!(
+            proactive
+                .await
+                .expect("proactive task")
+                .expect("ordinary caller keeps the fallback")
+                .as_str(),
+            "cached"
+        );
+        assert!(matches!(
+            &*refresher.state.lock().await,
+            RefreshState::Fresh { .. }
+        ));
+    }
+
+    /// A 401 for an older token is answered with the cached replacement only
+    /// while that replacement is usable. An expired one would be spent on the
+    /// request's single auth retry and reported as AuthLost.
+    #[tokio::test]
+    async fn a_stale_401_refreshes_instead_of_returning_an_expired_replacement() {
+        let source = Arc::new(RecoveringRefreshSource {
+            calls: AtomicUsize::new(0),
+            healthy: AtomicBool::new(true),
+        });
+        let refresher = OAuthRefresher::new(Arc::clone(&source) as Arc<dyn TokenSource>);
+        *refresher.state.lock().await = RefreshState::Fresh {
+            token: AccessToken::new("replacement", Some(Instant::now())),
+            refreshed_at: tokio::time::Instant::now(),
+            refresh_not_before: None,
+        };
+        let older = AccessToken::new("older", None);
+        let token = refresher
+            .force_refresh_if_unchanged(&older)
+            .await
+            .expect("refresh succeeds");
+        assert_eq!(token.as_str(), "recovered");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -410,9 +410,15 @@ operation is treated idempotent). The rules at altitude (read
   than `Auth(RefreshTransient)`, with no attempt cause for the outer request.
   A CONNECT refusal after earlier possible-commit evidence still projects to
   `Protocol(PartialResponse)`, keeping the proxy cause and status 407.
-  The guarantee is about a recognised CONNECT refusal: a 407 that arrives as a
-  response (a plain-http origin through a forward proxy) stays on the status
-  path.
+  A 407 that arrives as a response to a plain-http request net sent to a
+  forward proxy (`Error::ProxyAuthenticationResponse`) projects to the same
+  kind with no attempt cause: a response cannot prove the origin never saw the
+  request, so a non-replayable write reclassifies to `Protocol(PartialResponse)`
+  with the proxy cause in its chain, and the proxy-settings remediation reaches
+  the user on the next request rather than on that write. A 407 on a direct
+  route stays on the status path. Net also latches a CONNECT-refused proxy
+  credential and fails later requests through it locally with this kind
+  (reference/net.md, "Proxy routing and upgrades").
 - **Transport** (every other kind) -> transient. `transient_retry_or_reconcile`:
   `Unsent`/`Acknowledged`, or `InFlight`+idempotent -> `Retry(SameRequest,
   Transport)`; `InFlight`+non-idempotent ->

@@ -277,50 +277,48 @@ face.
   `Retained` / `PossiblyRetained` / `DestroyFailed`, so a sent message never
   sits sendable in Drafts unseen. The low-priority `.ok()` staging-Email entry
   would fold in as the same record on the failure path. Revisit with the owner.
-- **A rejected proxy password has no latch; automatic callers re-send it at
-  their own cadence.** A CONNECT 407 now classifies as the terminal
-  `ProxyCredentialsRejected` on every HTTP path, polling scopes park on it,
-  and a parked push connection lane waits for its generation. What still
-  re-sends the same proxy credentials without a user act: the orphan
-  teardown retrier (`crates/sync/src/engine/orphan_teardown.rs`, every
-  interval, a teardown request through the same proxy); Registration push
-  lanes, which back off and rerun on a terminal failure instead of parking
-  (`crates/sync/src/push/supervisor.rs`); the automatic `RestartAccount`
-  reopen loop (`crates/sync/src/engine/reattach/transaction.rs`), which can
-  retry `factory.open` and installs a replacement generation that redials;
-  and the OAuth refresher (`crates/net/src/auth.rs`), where the terminal
-  pacing is a quiet interval for one coordinator, not a minimum gap: a
-  forced refresh after an origin 401 bypasses `refresh_not_before`, token
-  expiry ends the fallback deferral early, and several coordinators can share
-  one proxy. A latch keyed to the effective proxy route and credentials,
-  owned where the routing snapshot lives (net's `proxy::Routing`), with a
-  reset when the issuer transport is rebuilt, would close all of them; no
-  such reset signal exists today, and a latch without one strands a consumer
-  that reuses a token source across a `Net` rebuild. Enterprise expectation:
-  surface the proxy-settings problem once and keep paths that bypass the
-  proxy working, without re-sending a directory password into a lockout.
-- **A forced refresh joining a failing proactive flight is handed the token
-  the origin just rejected.** `crates/net/src/auth.rs`, `drive_refresh`: the
-  flight's initiator decides whether a fallback token exists and the driver
-  fans one result out to every waiter. A request that got a 401 calls
-  `refresh_if_unchanged` with the rejected token; if it joins a proactive
-  refresh whose issuer call fails transiently (or with a proxy 407), it
-  receives the cached fallback - the same rejected token - spends its auth
-  retry on it, and the second 401 reports `AuthLost`, a reauthorization
-  prompt for what was an issuer outage or a proxy refusal. A forced waiter
-  needs the flight's failure, not the fallback. Independent of proxies.
-- **A 407 arriving as a response is not classified as a proxy refusal.** A
-  plain-http origin reached through a forward proxy gets the proxy's 407 as
-  an ordinary response, which `classify_status` sends to
-  `Server(Error { status: 407 })`. Mapping 407 to
-  `Transport(ProxyAuthentication)` in the status table is not the fix: every
-  response path stamps `Attempt(Acknowledged)`, which the builder refuses with
-  a Transport kind (`TransportAcknowledged`, and net's `finish` panics). It
-  also needs provenance - a 407 over a direct or already-tunnelled connection
-  does not prove the configured proxy refused - and it must be intercepted
-  before the retry loop (`RetryPolicy.statuses` is configurable) and before
-  DAV's 4xx-as-data pass-through. Needs the request's routing decision at the
-  response site.
+- **A forward-proxy 407 does not latch, so plain-http automatic callers can
+  still re-send the refused proxy password.** Net now latches a CONNECT-refused
+  proxy credential (`crates/net/src/proxy.rs`, `Routing`), which holds every
+  automatic caller sharing the Net on HTTPS routes and upgrades. A 407 that
+  arrives as a response to a plain-http request (`Error::ProxyAuthenticationResponse`)
+  stops that request but deliberately does not latch: a proxy chain can relay
+  a 407 for one destination while the first hop accepts the credential, so it
+  cannot be attributed to the credential net sent. The orphan retrier,
+  Registration lane reruns and reopen can therefore re-send the password on a
+  plain-http route at their own cadence. Closing it needs either an explicit
+  deployment contract ("this forward proxy is the only authenticator") or
+  transport-level attribution of the challenge. Plain-http mail origins are
+  rare in enterprise deployments; weigh before building.
+- **A forward-proxy 407 on a non-replayable write loses the proxy-settings
+  remediation.** `crates/net/src/account_error.rs`,
+  `forward_proxy_authentication`: the write reclassifies to
+  `Protocol(PartialResponse)` (honest: the response cannot prove the origin
+  never saw it), with the `Transport(ProxyAuthentication)` cause only in the
+  chain, so the user is told to verify the write but not to check proxy
+  settings until a later request fails. The user needs both. Remediation is
+  derived from the recovery class (`crates/types/src/error/recovery.rs`), so
+  carrying both is a bifrost-types model change.
+- **Clearing the proxy latch does not reset a reused OAuthRefresher.**
+  `Net::clear_proxy_rejections` lifts net's latch, but an `OAuthRefresher`
+  that saw the proxy refusal still answers from its `Backoff` (or its deferred
+  `Fresh`) for up to the terminal sixty-second interval. A reattach on the
+  user's retry inside that window fails on the cached refusal, the old
+  generation stays parked, and nothing reattaches when the backoff expires: the
+  user must act again. A refresher reset door (drop a proxy-refusal backoff and
+  deferral), called on the same user act, would close it. Documented as a limit
+  in reference/net.md.
+- **Registration push lanes never park on any terminal class.**
+  `crates/sync/src/push/supervisor.rs`, `drive_lane`: the park branch requires
+  a Connection lane, so a Registration lane (Graph subscriptions, Google watch)
+  that fails terminally backs off with `down()` and reruns, for every terminal
+  class. The proxy case is now held by net's latch; whether other terminal
+  classes (AuthLost, permission refusals) should park a Registration lane is an
+  open product question.
+- **`OAuthRefresher::state` carries a stale "Phase 2, not yet wired" doc and
+  `allow(dead_code)`.** `crates/net/src/auth.rs`: the accessor's doc describes a
+  future wiring that the refresher's own `token_inner` long since made moot.
+  Delete it or give it a caller.
 - **Moves, copies and renames still derive DedupeByClientId on a
   PartialResponse.** The destroy family dropped it
   (`AccountOperation::reconcile_dedupes_by_client_id`); `BulkMove`,

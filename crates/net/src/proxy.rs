@@ -121,18 +121,144 @@ fn proxy_tls_error(error: impl std::error::Error + Send + Sync + 'static) -> io:
     })
 }
 
-pub(crate) struct Routing(Matcher);
+/// The routing snapshot plus the latch on proxy credentials the proxy
+/// refused.
+///
+/// The latch: once a selected proxy refuses CONNECT with 407 for the
+/// credential this Net sends it, no later request or tunnel through that
+/// proxy with that credential is dialed again; each fails locally with the
+/// same terminal proxy refusal. An enterprise user whose proxy rejects their
+/// directory password expects the proxy-settings problem surfaced, not a
+/// background loop (orphan teardown retries, push registration reruns,
+/// account reopen, OAuth refresh, several coordinators on one Net) sending
+/// the rejected password into a lockout. Routes that bypass the proxy, and
+/// other proxies or credentials, are unaffected.
+///
+/// It lives exactly as long as the routing snapshot: proxy settings cannot
+/// change under a Net, so a Net built with new settings starts unlatched, and
+/// [`crate::Net::clear_proxy_rejections`] is the user-act door for a retry
+/// with the same settings. Only a credentialed route latches (no password,
+/// no lockout to protect, and per-destination 407 policies exist), and only a
+/// CONNECT refusal sets it: a 407 relayed as a forward-proxy response cannot
+/// be attributed to the credential this Net sent.
+pub(crate) struct Routing(Matcher, std::sync::Mutex<Rejections>);
+
+/// Refused proxy credentials, and the epoch that orders admissions against
+/// [`Routing::clear_rejections`]: a refusal latches only when the attempt was
+/// admitted in the current epoch, so a request admitted before a clear cannot
+/// relatch a route the user just reset.
+#[derive(Default)]
+struct Rejections {
+    epoch: u64,
+    rejected: Vec<RouteKey>,
+}
+
+/// A proxy and the credential sent to it. The credential is the one the
+/// routing snapshot already holds; it is compared, never logged.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RouteKey {
+    proxy: String,
+    auth: http::HeaderValue,
+}
+
+impl RouteKey {
+    fn of(proxy: &hyper_util::client::proxy::matcher::Intercept) -> Option<Self> {
+        Some(Self {
+            proxy: proxy.uri().to_string(),
+            auth: proxy.basic_auth()?.clone(),
+        })
+    }
+}
+
+/// How a request URL leaves this Net.
+pub(crate) struct Route {
+    /// The latch key, when the route carries this Net's proxy credential.
+    pub(crate) key: Option<RouteKey>,
+    /// A plain-http destination sent in absolute form to an HTTP(S) forward
+    /// proxy, whose own refusal arrives as an ordinary 407 response.
+    pub(crate) forward: bool,
+}
+
+/// Admission into a latched route: the epoch a refusal must match to latch.
+#[derive(Clone)]
+pub(crate) struct Admission {
+    key: RouteKey,
+    epoch: u64,
+}
 
 impl Routing {
     pub(crate) fn new(config: Option<&ProxyConfig>) -> Self {
-        Self(match config {
-            Some(config) => Matcher::builder()
-                .http(config.http.clone())
-                .https(config.https.clone())
-                .no(config.no_proxy.clone())
-                .build(),
-            None => Matcher::from_system(),
+        Self(
+            match config {
+                Some(config) => Matcher::builder()
+                    .http(config.http.clone())
+                    .https(config.https.clone())
+                    .no(config.no_proxy.clone())
+                    .build(),
+                None => Matcher::from_system(),
+            },
+            std::sync::Mutex::default(),
+        )
+    }
+
+    /// Resolve how `url` is routed. `None` for a direct connection.
+    ///
+    /// A caller-supplied `Proxy-Authorization` header replaces this Net's
+    /// credential only on the forward path (reqwest keeps it on an absolute-
+    /// form request); a CONNECT always carries the configured credential, so
+    /// there the header changes nothing.
+    pub(crate) fn route(&self, url: &reqwest::Url, headers: &http::HeaderMap) -> Option<Route> {
+        let uri = url.as_str().parse::<http::Uri>().ok()?;
+        let proxy = self.0.intercept(&uri)?;
+        let forward =
+            url.scheme() == "http" && matches!(proxy.uri().scheme_str(), Some("http" | "https"));
+        let caller_credential = forward && headers.contains_key(http::header::PROXY_AUTHORIZATION);
+        Some(Route {
+            key: if caller_credential {
+                None
+            } else {
+                RouteKey::of(&proxy)
+            },
+            forward,
         })
+    }
+
+    /// Whether the route's credential is latched as refused.
+    pub(crate) fn is_rejected(&self, key: &RouteKey) -> bool {
+        self.rejections().rejected.contains(key)
+    }
+
+    /// Admit one dial through `key`, or `None` when it is latched. Read at the
+    /// final check before dispatch, so the epoch is the one the dial runs in.
+    pub(crate) fn admit(&self, key: &RouteKey) -> Option<Admission> {
+        let rejections = self.rejections();
+        (!rejections.rejected.contains(key)).then(|| Admission {
+            key: key.clone(),
+            epoch: rejections.epoch,
+        })
+    }
+
+    /// Latch the admission's credential as refused by its proxy.
+    pub(crate) fn reject(&self, admission: &Admission) {
+        let mut rejections = self.rejections();
+        if rejections.epoch == admission.epoch && !rejections.rejected.contains(&admission.key) {
+            rejections.rejected.push(admission.key.clone());
+        }
+    }
+
+    /// Forget every refusal and start a new admission epoch.
+    pub(crate) fn clear_rejections(&self) {
+        let mut rejections = self.rejections();
+        rejections.epoch = rejections.epoch.wrapping_add(1);
+        rejections.rejected.clear();
+    }
+
+    fn rejections(&self) -> std::sync::MutexGuard<'_, Rejections> {
+        // The guarded data is plain bookkeeping with no invariant a panic
+        // mid-update could break, so a poisoned lock is still usable.
+        self.1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn reqwest_proxy(self: &Arc<Self>) -> reqwest::Proxy {
@@ -230,9 +356,21 @@ impl crate::AccountNet {
             let port = uri
                 .port_u16()
                 .unwrap_or(if scheme == "https" { 443 } else { 80 });
-            let proxy = self.inner.net.inner.proxy.0.intercept(&uri);
+            let routing = &self.inner.net.inner.proxy;
+            let proxy = routing.0.intercept(&uri);
             let Some(proxy) = proxy else {
                 return dial(unbracket(host).to_owned(), port).await;
+            };
+            // A latched credential is never dialed again: fail with the same
+            // refusal the proxy gave, before any byte leaves.
+            let admission = match RouteKey::of(&proxy) {
+                Some(key) => match routing.admit(&key) {
+                    Some(admission) => Some(admission),
+                    None => {
+                        return Err(io::Error::other(TunnelError::ProxyAuthenticationRequired));
+                    }
+                },
+                None => None,
             };
             let proxy_uri = proxy.uri();
             let proxy_scheme = proxy_uri.scheme_str().unwrap_or("http");
@@ -260,7 +398,20 @@ impl crate::AccountNet {
                 tcp
             };
             let authority = format!("{host}:{port}");
-            establish_connect(&mut stream, &authority, proxy.basic_auth()).await?;
+            if let Err(error) = establish_connect(&mut stream, &authority, proxy.basic_auth()).await
+            {
+                if let Some(admission) = &admission
+                    && matches!(
+                        error
+                            .get_ref()
+                            .and_then(|source| source.downcast_ref::<TunnelError>()),
+                        Some(TunnelError::ProxyAuthenticationRequired)
+                    )
+                {
+                    routing.reject(admission);
+                }
+                return Err(error);
+            }
             Ok(stream)
         };
         match self.inner.net.inner.config.connect_timeout {
@@ -385,6 +536,127 @@ mod tests {
         ] {
             assert!(routing.0.intercept(&url.parse().unwrap()).is_none());
         }
+    }
+
+    /// A refusal received by an attempt admitted before the user cleared the
+    /// latch cannot relatch the route; one admitted after it can.
+    #[test]
+    fn a_refusal_from_before_a_clear_does_not_relatch() {
+        let routing = routing();
+        let url = reqwest::Url::parse("https://mail.test/").unwrap();
+        let key = routing
+            .route(&url, &http::HeaderMap::new())
+            .and_then(|route| route.key)
+            .expect("credentialed route");
+        let stale = routing.admit(&key).expect("unlatched");
+        routing.clear_rejections();
+        routing.reject(&stale);
+        assert!(
+            routing.admit(&key).is_some(),
+            "the late refusal was discarded"
+        );
+        let current = routing.admit(&key).unwrap();
+        routing.reject(&current);
+        assert!(routing.admit(&key).is_none());
+        assert!(routing.is_rejected(&key));
+    }
+
+    /// Only a credential this Net sends is latched. No credential, or a
+    /// caller's own Proxy-Authorization on the forward path, has no key;
+    /// on CONNECT the configured credential is sent regardless of the header.
+    #[test]
+    fn only_the_nets_own_proxy_credential_is_latchable() {
+        let mut caller_auth = http::HeaderMap::new();
+        caller_auth.insert(
+            http::header::PROXY_AUTHORIZATION,
+            http::HeaderValue::from_static("Basic Y2FsbGVyOnB3"),
+        );
+        let routing = routing();
+        let plain = reqwest::Url::parse("http://mail.test/").unwrap();
+        let secure = reqwest::Url::parse("https://mail.test/").unwrap();
+        let forward = routing.route(&plain, &caller_auth).unwrap();
+        assert!(forward.forward && forward.key.is_none());
+        let connect = routing.route(&secure, &caller_auth).unwrap();
+        assert!(!connect.forward && connect.key.is_some());
+        assert!(
+            routing
+                .route(&plain, &http::HeaderMap::new())
+                .unwrap()
+                .key
+                .is_some()
+        );
+
+        let anonymous = Routing::new(Some(&ProxyConfig {
+            https: "http://proxy.test:8080".into(),
+            ..ProxyConfig::default()
+        }));
+        assert!(
+            anonymous
+                .route(&secure, &http::HeaderMap::new())
+                .unwrap()
+                .key
+                .is_none()
+        );
+    }
+
+    /// The upgrade tunnel shares the latch: a CONNECT 407 there latches, and
+    /// the next upgrade fails with the same refusal without dialing.
+    #[tokio::test]
+    async fn a_tunnel_407_latches_and_the_next_upgrade_never_dials() {
+        let config = crate::NetConfig {
+            proxy: Some(ProxyConfig {
+                https: "http://user:pass@proxy.test:8080".into(),
+                ..ProxyConfig::default()
+            }),
+            ..crate::NetConfig::default()
+        };
+        let net = crate::Net::new(config).unwrap();
+        let account = net.attach_account(
+            crate::AccountId("latch-upgrade-test".into()),
+            crate::AccountSpec::new(None),
+        );
+        let (client, mut server) = tokio::io::duplex(1024);
+        let mut client = Some(client);
+        let dial = |_: String, _| {
+            let stream = client.take().expect("one dial");
+            async move { Ok(Box::pin(stream) as TunnelStream) }
+        };
+        let peer = async {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(server.read_u8().await.unwrap());
+            }
+            server
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let caller = async {
+            account
+                .connect_tunnel_with("wss://mail.test/push", dial)
+                .await
+        };
+        let (_, first) = tokio::join!(peer, caller);
+        let refused = |result: io::Result<TunnelStream>| {
+            let Err(error) = result else {
+                panic!("the proxy refused");
+            };
+            matches!(
+                error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<TunnelError>()),
+                Some(TunnelError::ProxyAuthenticationRequired)
+            )
+        };
+        assert!(refused(first));
+        let no_dial = |_: String, _| async {
+            Err::<TunnelStream, _>(io::Error::other("dialed a latched proxy"))
+        };
+        assert!(refused(
+            account
+                .connect_tunnel_with("wss://mail.test/push", no_dial)
+                .await
+        ));
     }
 
     #[test]
