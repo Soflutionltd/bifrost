@@ -216,14 +216,10 @@ async fn fetch_raw_refuses_a_uidnotsticky_folder() {
     );
 }
 
-/// The raw-message lane carries a byte budget like every other body path.
-///
-/// Without one, a corrupt or adversarial server can answer a single
-/// `BODY.PEEK[]` with an unbounded number of octets and this lane forwards
-/// all of them. The budget is exercised at 3 bytes against a 5-byte body;
-/// the reader refuses it at the literal marker before materializing the body;
-/// the connection is retired because the unread literal cannot be skipped.
-#[tokio::test]
+/// A five-byte literal declaration exceeds the three-byte raw-read budget.
+/// Keep the peer open and withhold the payload so only the framing check can
+/// report the limit. A complete literal also exercises the post-decode check.
+#[tokio::test(start_paused = true)]
 async fn a_raw_message_read_stops_at_its_byte_budget() {
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
     let account = scripted_account(conn, 1);
@@ -244,15 +240,8 @@ async fn a_raw_message_read_stops_at_its_byte_budget() {
             ),
         )
         .await;
-        let fetch = read_line(&mut server).await;
-        respond(
-            &mut server,
-            &format!(
-                "* 1 FETCH (UID 7 BODY[] {{5}}\r\nhello)\r\n{} OK FETCH done\r\n",
-                tag_of(&fetch)
-            ),
-        )
-        .await;
+        let _fetch = read_line(&mut server).await;
+        respond(&mut server, "* 1 FETCH (UID 7 BODY[] {5}\r\n").await;
         server
     });
 
@@ -275,7 +264,7 @@ async fn a_raw_message_read_stops_at_its_byte_budget() {
         ),
     )
     .await
-    .expect("the budgeted read must finish");
+    .expect("the literal marker alone must trigger the byte limit");
 
     match outcome {
         Err(crate::account::blob::BlobError::Imap(crate::Error::ResultLimit(
