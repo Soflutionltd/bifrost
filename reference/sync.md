@@ -1509,6 +1509,14 @@ and the accompanying warning is what tells the consumer to reconcile.
   covers capacity changes without a wake, including physical session
   pressure. Scope deletion and account cutover use the ordinary poll
   lifecycle and generation checks.
+- **Capacity during scoped recovery.** `Account::defer_establishment` can
+  defer `RestartScope` or establish-if-absent before any reset, preserving
+  committed rows. An installed cursor keeps its normal poll. A cursorless
+  scope gets one pending establish-if-absent request, rechecked after 30
+  seconds when running. It holds no reopen lock, scope owner or scheduler
+  admission between checks and spends no repair attempts. The supervisor
+  checks the captured scope lifecycle epoch and account generation before
+  resuming the ordinary recovery path.
 - **Scope lifecycle** events from `Account::scope_lifecycle_stream`.
   `Created` and `Renamed` consult the account's cursor model: the shapes
   (`Folder`, each `FolderType` object type, `Query`, wide) that discovery

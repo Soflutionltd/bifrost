@@ -1044,6 +1044,10 @@ impl Account for ImapAccount {
         inventory::imap_flag_target(observed, op)
     }
 
+    fn defer_establishment(&self, scope: &CursorScope) -> bool {
+        changes::defer_establishment(self, scope)
+    }
+
     fn defer_changes(&self, cursor: &ChangeCursor) -> bool {
         changes::defer_changes(self, cursor)
     }

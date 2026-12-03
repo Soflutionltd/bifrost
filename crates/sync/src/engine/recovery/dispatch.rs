@@ -171,6 +171,10 @@ async fn handle_engine_directive(
             // cursor exists - has no failing cursor to re-raise it after
             // resume, so it is handed back for the listener to re-offer. A
             // scope WITH a cursor needs nothing: the poll raises it again.
+            let epoch = ctx.cursors.lifecycle_epoch(&directive_scope);
+            if defer_scope_establishment(ctx, &directive_scope, epoch) {
+                return RecoveryFollowUp::None;
+            }
             if !restart_scope(ctx, directive_scope.clone()).await
                 && ctx.cursors.snapshot(&directive_scope).is_none()
             {

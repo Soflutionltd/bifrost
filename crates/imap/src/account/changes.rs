@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
 use bifrost_types::{
-    AccountError, Change, ChangeCursor, Checkpoint, CostClass, CursorDescriptor, ObjectChange,
-    ObjectChangeKind, PageBoundary, ScopeChange, ScopeChangeKind, SyncEvent, SyncStrategy, Warning,
-    WarningKind,
+    AccountError, Change, ChangeCursor, Checkpoint, CostClass, CursorDescriptor, CursorScope,
+    ObjectChange, ObjectChangeKind, PageBoundary, ScopeChange, ScopeChangeKind, SyncEvent,
+    SyncStrategy, Warning, WarningKind,
 };
 
 use crate::types::{FetchAttr, MailboxName, SelectedMailbox, UidSetExpr};
@@ -95,11 +95,28 @@ pub(super) fn defer_changes(account: &ImapAccount, cursor: &ChangeCursor) -> boo
     ) {
         Ok(ScopeHandler::Delegate(sub)) => sub.defer_changes(cursor),
         Ok(ScopeHandler::Folder(folder)) => account.folders.get(&folder).is_some_and(|entry| {
-            entry.completed_retained_walk()
-                && account.retained.current(&folder, Some(&entry)).is_none()
+            account.retained.current(&folder, Some(&entry)).is_none()
                 && decode_cursor(cursor).is_ok()
-                && account.retained.defer_changes(&entry)
+                && account.retained.defer_capacity(&entry)
         }),
+        Err(_) => false,
+    }
+}
+
+pub(super) fn defer_establishment(account: &ImapAccount, scope: &CursorScope) -> bool {
+    if account.shutdown.is_cancelled() {
+        return false;
+    }
+    match route_scope(
+        account,
+        scope,
+        bifrost_types::AccountOperation::EstablishCursor,
+    ) {
+        Ok(ScopeHandler::Delegate(sub)) => sub.defer_establishment(scope),
+        Ok(ScopeHandler::Folder(folder)) => account
+            .folders
+            .get(&folder)
+            .is_some_and(|entry| account.retained.defer_capacity(&entry)),
         Err(_) => false,
     }
 }

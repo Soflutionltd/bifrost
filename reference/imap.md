@@ -1181,8 +1181,10 @@ session of its own and serves every lane of that folder from it.
   so establishment still checks capacity at checkout and publication.
   The next scheduled poll rechecks capacity if an ordinary checkout
   returns without a hint. First visibility and zero-slot accounts keep
-  the fallback. Establishment paths without an installed cursor still
-  use their ordinary capacity handling.
+  the fallback. Scoped recovery uses the same capacity policy through
+  `Account::defer_establishment`, so an expired-handle read can request
+  recovery without discarding the last listing while the folder waits.
+  A cursorless recovery scope is rechecked by the engine's timer.
 - Caches. A retained selection never reads or writes the MODSEQ cache
   (`FolderWalk::without_modseq_cache`): it is keyed by wire UIDVALIDITY, which
   such a folder can repeat over renumbered mail. Push keeps its own session

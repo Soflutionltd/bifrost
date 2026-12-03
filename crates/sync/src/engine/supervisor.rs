@@ -111,6 +111,7 @@ pub(crate) enum SupervisorRequest {
     EstablishIfAbsent {
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
+        generation: Option<crate::types::AccountGeneration>,
     },
     /// Re-run an account-wide schema reset that was declined under a pause
     /// or exhausted its retry budget, owing re-establishment to
@@ -291,12 +292,28 @@ pub(super) async fn dispatch(
         }
         // The establishment and reset arms take the reopen lock here, like
         // every other scope repair; recovery takes it inside the handler.
-        SupervisorRequest::EstablishIfAbsent { scope, epoch } => {
+        SupervisorRequest::EstablishIfAbsent {
+            scope,
+            epoch,
+            generation,
+        } => {
             let writer = reopen_ctx.writer();
             let recovery = reopen_ctx.recovery(&writer);
             let _guard = reopen_ctx.reopen_lock.lock().await;
+            if generation
+                .is_some_and(|generation| generation != reopen_ctx.current.load().generation())
+            {
+                return;
+            }
             let followup = super::recovery::establish_if_absent(&recovery, scope, epoch).await;
-            reopen_ctx.park_followup(followup);
+            match followup {
+                RecoveryFollowUp::ParkScope { scope, epoch } if generation.is_some() => {
+                    reopen_ctx
+                        .deferred_repairs
+                        .park(scope, epoch, generation, reopen_ctx);
+                }
+                other => reopen_ctx.park_followup(other),
+            }
         }
         // The epoch is read here, under the lock, not by
         // the multiplexer: a deletion queued ahead of

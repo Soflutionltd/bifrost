@@ -5,9 +5,9 @@ admission guard (below). The engine emits `MembershipGeneration` under a
 durable scope lineage ("Durable lineage ruling"); a not-sticky folder is
 served from a retained selection whose generation is stable across polls
 ("Link 2b/2c ruling"), and slots rotate fairly when such folders outnumber
-them ("Link 3 ruling"). Both halves of link 3b and the engine portion of
-3c are built, along with IMAP live-drive deferral. The cursorless
-establishment portion of 3c and link 3d remain, with the smaller gaps
+them ("Link 3 ruling"). Both halves of link 3b and links 3c-i, 3c-ii and
+3c-iii-a are built.
+Deferred attach, reattach and link 3d remain, with the smaller gaps
 listed under "Not built".
 Owner of the item: BUG-048 in
 `notes/bugs.md`.
@@ -226,15 +226,34 @@ collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
          check failed the busy-session assertion. Bypassing the completed
          walk requirement failed the replacement test's first-visit
          assertion. Both changes were restored.
-       - **3c-iii, establishment without a live cursor.** Handle capacity
-         misses during recovery, deferred attach and reattach, including
-         direct reads that request recovery while a scope waits. Park outside
-         the reopen lock and scope establishment owner, preserve committed
-         rows, and bind the retry obligation to scope lifecycle and account
-         incarnation. Reuse the normal establishment path on a grant or
-         bounded recheck, and keep initial listing and zero-slot behavior.
-         Verify scope deletion and replacement cancel stale obligations and
-         repeated misses never expend the repair budget.
+       - **3c-iii-a, scoped recovery. Built.** A scope-based provider check
+         shares IMAP's existing retained-capacity policy. RestartScope
+         (including a foreground read's stale-generation recovery) and
+         establish-if-absent check before reset. With an installed cursor
+         the ordinary poll remains the retry obligation. Without one the
+         existing parked-scope lane re-offers establishment every 30 s
+         while running, stamped with lifecycle epoch and account
+         incarnation. A timer also covers physical session returns that
+         produce no wake. Checks spend no repair budget and the wait
+         holds no reopen lock, activity or establishment owner.
+         The paused-clock regression drives a cursorless read recovery
+         past the repair budget, then verifies a deleted scope stays
+         absent and account replacement discards the old retry.
+         Removing the restart capacity check opened establishment on
+         the first miss. Removing the incarnation check established on
+         the replacement. Both ablations failed and were restored.
+       - **3c-iii-b, deferred attach.** Route a deferred-attach capacity
+         miss into a fenced obligation without losing its Start/Resume
+         position and without resetting rows simply because it waited.
+         Verify another scope can proceed while it is parked. Cover
+         cursorless establishments following an account-wide schema clear
+         as well, where the account reset has already paid the reset cost.
+       - **3c-iii-c, reattach.** Stage cursorless obligations with the
+         replacement topology and schedule them only after successful
+         cutover, bound to the installed incarnation. Preserve existing
+         cursors, provisional row ownership and rollback on abort.
+         Scope deletion or another cutover must cancel those obligations.
+         Preserve first listing and zero-slot fallback across replacement.
    3d. **Foreground priority.** A folder the user is viewing gets no
        earlier grant. Not built.
 
@@ -576,8 +595,8 @@ retained while a slot is free).
 **Not built (later links or filed).**
 - Fair rotation across more not-sticky folders than slots: built as link
   3a, with engine wake consumption in 3b and live drive deferral in 3c-i
-  and 3c-ii. Cursorless obligations remain in 3c-iii and foreground priority
-  in 3d.
+  and 3c-ii. Cursorless scoped recovery is in 3c-iii-a. Deferred attach and
+  reattach remain in 3c-iii-b/c, and foreground priority in 3d.
 - Part handles carry no generation; when a per-part reader is wired, minting
   them on a not-sticky folder needs a held spelling (comment at `parts.rs`).
 - UID-watermark polling (`observe`, `list_uids`) of a retained selection.

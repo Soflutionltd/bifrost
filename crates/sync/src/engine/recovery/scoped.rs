@@ -45,6 +45,9 @@ async fn establish_if_absent_inner(
     if ctx.cursors.lifecycle_epoch(&scope) != epoch || ctx.cursors.snapshot(&scope).is_some() {
         return RecoveryFollowUp::None;
     }
+    if defer_scope_establishment(ctx, &scope, epoch) {
+        return RecoveryFollowUp::None;
+    }
     let Some(activity) = begin_scope_repair(ctx, &scope) else {
         return RecoveryFollowUp::ParkScope { scope, epoch };
     };
@@ -131,6 +134,25 @@ async fn establish_if_absent_inner(
     let admitted = ctx.control.admitted_by(&activity);
     re_establish_scope_inner(ctx, scope, &admitted, walk_fence, allow_schema_reset).await;
     RecoveryFollowUp::None
+}
+
+/// A cursorless scope has no poll task to retry a capacity miss. Record
+/// its obligation before any reset or admission. With a cursor the normal
+/// poll can retry and will request recovery when the provider is ready.
+pub(super) fn defer_scope_establishment(
+    ctx: &RecoveryContext<'_>,
+    scope: &CursorScope,
+    epoch: crate::cursor::LifecycleEpoch,
+) -> bool {
+    let current = ctx.current.load();
+    if !current.defer_establishment(scope) {
+        return false;
+    }
+    if ctx.cursors.snapshot(scope).is_none() {
+        ctx.deferred_repairs
+            .park(scope.clone(), epoch, Some(current.generation()), ctx.slot);
+    }
+    true
 }
 
 /// Restart a single scope with exponential backoff and a retry budget.

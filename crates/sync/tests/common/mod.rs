@@ -179,6 +179,7 @@ pub type RepairHook = Arc<
 
 /// Produces the `SyncEvent<Change>`s one changes drive yields.
 pub type ChangesHook = Arc<dyn Fn(&ChangeCursor) -> Vec<SyncEvent<Change>> + Send + Sync>;
+pub type ScopeDeferralHook = Arc<dyn Fn(&CursorScope) -> bool + Send + Sync>;
 pub type DeferChangesHook = Arc<dyn Fn(&ChangeCursor) -> bool + Send + Sync>;
 
 /// The throttle keys a scope drive consumes.
@@ -401,6 +402,7 @@ pub struct StubAccount {
     /// Hook for `changes_stream`. Default: empty stream.
     pub changes_hook: Option<ChangesHook>,
     /// Local capacity check before a registered changes drive.
+    pub defer_establishment_hook: Option<ScopeDeferralHook>,
     pub defer_changes_hook: Option<DeferChangesHook>,
     /// Throttle keys `throttle_keys` declares for a scope drive. Default:
     /// none, so the engine waits on account-wide holds only - exactly the
@@ -688,6 +690,7 @@ impl StubAccount {
             resume_inventory: false,
             resume_inventory_classifier: None,
             changes_hook: None,
+            defer_establishment_hook: None,
             defer_changes_hook: None,
             scope_keys: None,
             object_keys: None,
@@ -1029,6 +1032,12 @@ impl Account for StubAccount {
             }
             None => Box::pin(stream::empty()),
         }
+    }
+
+    fn defer_establishment(&self, scope: &CursorScope) -> bool {
+        self.defer_establishment_hook
+            .as_ref()
+            .is_some_and(|hook| hook(scope))
     }
 
     fn defer_changes(&self, cursor: &ChangeCursor) -> bool {

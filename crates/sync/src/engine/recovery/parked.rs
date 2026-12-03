@@ -2,38 +2,30 @@
 
 use crate::engine::*;
 
-/// Scope repairs declined under a pause that nothing else will raise again,
-/// re-offered to the reopen listener once the account runs.
+/// Cursorless scope repairs waiting for the account to run or for capacity.
 ///
-/// A repair of a scope that HAS a cursor needs no help: it declines without
-/// touching the cursor, and the poll raises the directive again after resume. A
-/// scope that has none - a lifecycle `Created` establishment, before any cursor
-/// exists, or a deferred inventory scope - is invisible to the
-/// multiplexer, which only polls registered scopes, so a declined repair of it
-/// would simply be lost.
+/// The multiplexer only polls registered scopes. Each parked scope therefore
+/// has a task that re-offers it as [`SupervisorRequest::EstablishIfAbsent`].
+/// A capacity wait sleeps before re-offering and carries the incarnation
+/// that reported the miss. The listener rechecks absence, lifecycle and
+/// incarnation under the reopen lock. The task holds no repair resources
+/// during the wait and leaves on shutdown.
 ///
-/// One instance per slot, owned by the reopen listener. Each parked scope is one
-/// small task that waits for the boundary to read `Run` and then sends
-/// [`SupervisorRequest::EstablishIfAbsent`] back through the listener's own channel,
-/// so the repair runs under the reopen lock with the decline-under-pause check
-/// again, and re-checks absence THERE: a check made here, outside the lock,
-/// could restart a healthy replacement established between it and the dispatch.
-/// It is a task rather than a wait in the listener because the listener is the
-/// serialization point for real directives: blocking it across an unbounded
-/// pause would hold `RestartAccount` behind it. The task leaves through the
-/// shutdown token, so a detach never waits on one.
-///
-/// Each entry maps a scope to the lifecycle epoch its obligation was recorded
-/// under, and only the task that captured that epoch may consume it (`claim`):
-/// a folder deleted and recreated during one pause is parked under a newer
-/// epoch, the older task finds the entry overwritten and exits silently, and
-/// the newer task owns the obligation. Parking the same `(scope, epoch)` again
-/// is a no-op, so repeated `Created` events during a long pause do not stack
-/// tasks.
+/// Only the task whose stamp still matches can claim the obligation. Deletion
+/// removes the entry and another incarnation or epoch can replace it.
 #[derive(Clone)]
 pub(crate) struct DeferredScopeRepairs {
-    parked: Arc<std::sync::Mutex<HashMap<CursorScope, crate::cursor::LifecycleEpoch>>>,
+    parked: Arc<std::sync::Mutex<HashMap<CursorScope, RepairStamp>>>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RepairStamp {
+    epoch: crate::cursor::LifecycleEpoch,
+    generation: Option<crate::types::AccountGeneration>,
+}
+
+// Ordinary session returns need not produce a provider wake.
+const CAPACITY_RECHECK: Duration = Duration::from_secs(30);
 
 impl DeferredScopeRepairs {
     pub(crate) fn new() -> Self {
@@ -42,55 +34,64 @@ impl DeferredScopeRepairs {
         }
     }
 
-    fn guard(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<CursorScope, crate::cursor::LifecycleEpoch>> {
+    fn guard(&self) -> std::sync::MutexGuard<'_, HashMap<CursorScope, RepairStamp>> {
         self.parked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Remove the entry for `scope` only if it still maps to `epoch`, and
-    /// report whether it did. A task whose entry was unparked (its folder was
-    /// deleted) or overwritten by a newer epoch takes nothing.
-    pub(crate) fn claim(&self, scope: &CursorScope, epoch: crate::cursor::LifecycleEpoch) -> bool {
+    /// Consume the obligation only while this task's stamp still owns it.
+    fn claim(&self, scope: &CursorScope, stamp: RepairStamp) -> bool {
         let mut parked = self.guard();
-        if parked.get(scope) != Some(&epoch) {
+        if parked.get(scope) != Some(&stamp) {
             return false;
         }
         parked.remove(scope);
         true
     }
 
-    /// Park `scope` under `epoch` until the account runs, then re-offer it as
-    /// [`SupervisorRequest::EstablishIfAbsent`]. A no-op if exactly this obligation
-    /// is already parked; a different epoch overwrites the entry and spawns the
-    /// task that owns it.
+    /// Park until the account runs. A generation stamp also delays the
+    /// retry for a capacity recheck and binds it to that incarnation.
     pub(crate) fn park(
         &self,
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
-        control: SyncControl,
-        shutdown: CancellationToken,
-        reopen_tx: mpsc::Sender<SupervisorRequest>,
+        generation: Option<crate::types::AccountGeneration>,
+        slot: &AccountSlot,
     ) {
+        let stamp = RepairStamp { epoch, generation };
         {
             let mut parked = self.guard();
-            if parked.get(&scope) == Some(&epoch) {
+            if parked.get(&scope).is_some_and(|pending| {
+                *pending == stamp
+                    || pending.epoch > epoch
+                    || (pending.epoch == epoch
+                        && generation.is_none()
+                        && pending.generation == Some(slot.current.load().generation()))
+            }) {
                 return;
             }
-            parked.insert(scope.clone(), epoch);
+            parked.insert(scope.clone(), stamp);
         }
         let parked = self.clone();
+        let control = slot.control.clone();
+        let shutdown = slot.shutdown.clone();
+        let reopen_tx = slot.reopen_tx.clone();
         tokio::spawn(async move {
+            if generation.is_some() {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(CAPACITY_RECHECK) => {}
+                }
+            }
             // Claimed BEFORE the send, so a repair the listener declines again
             // (a second pause) can park the scope afresh.
-            if !control.wait_until_running(&shutdown).await || !parked.claim(&scope, epoch) {
+            if !control.wait_until_running(&shutdown).await || !parked.claim(&scope, stamp) {
                 return;
             }
             tokio::select! {
                 () = shutdown.cancelled() => {},
-                _ = reopen_tx.send(SupervisorRequest::EstablishIfAbsent { scope, epoch }) => {},
+                _ = reopen_tx.send(SupervisorRequest::EstablishIfAbsent { scope, epoch, generation }) => {},
             }
         });
     }
@@ -244,18 +245,19 @@ mod tests {
     #[test]
     fn a_park_claim_under_a_stale_epoch_takes_nothing() {
         let repairs = DeferredScopeRepairs::new();
-        repairs
-            .parked
-            .lock()
-            .expect("parked")
-            .insert(SCOPE, crate::cursor::LifecycleEpoch::for_test(2));
-        repairs
-            .parked
-            .lock()
-            .expect("parked")
-            .insert(SCOPE, crate::cursor::LifecycleEpoch::for_test(3));
-        assert!(!repairs.claim(&SCOPE, crate::cursor::LifecycleEpoch::for_test(2)));
-        assert!(repairs.claim(&SCOPE, crate::cursor::LifecycleEpoch::for_test(3)));
+        let stamp = RepairStamp {
+            epoch: crate::cursor::LifecycleEpoch::for_test(3),
+            generation: None,
+        };
+        repairs.guard().insert(SCOPE, stamp);
+        assert!(!repairs.claim(
+            &SCOPE,
+            RepairStamp {
+                epoch: crate::cursor::LifecycleEpoch::for_test(2),
+                ..stamp
+            }
+        ));
+        assert!(repairs.claim(&SCOPE, stamp));
     }
 
     #[test]

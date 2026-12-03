@@ -545,6 +545,17 @@ pub trait Account: Send + Sync {
         false
     }
 
+    /// Whether a scope's cursor establishment should wait for local capacity.
+    /// The engine can check before resetting a cursor, even when no cursor
+    /// is installed. A deferred scope is rechecked outside the repair budget.
+    /// The same prompt, no-I/O and post-close rules as `defer_changes` apply.
+    /// For an installed cursor the regular changes drive must be able to
+    /// raise the recovery again once capacity returns.
+    #[admission(exempt)]
+    fn defer_establishment(&self, _scope: &CursorScope) -> bool {
+        false
+    }
+
     /// Post-cursor diff. Yields `Change` (the sum of `ObjectChange`
     /// and `ScopeChange`).
     ///

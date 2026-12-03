@@ -2013,3 +2013,91 @@ async fn scope_wakes_resume_deferred_changes_and_follow_account_cutover() {
     .await;
     fixture.engine.detach(&fixture.id).await.expect("detach");
 }
+
+#[tokio::test(start_paused = true)]
+async fn cursorless_capacity_waits_retry_without_repair_and_respect_scope_and_account() {
+    use bifrost_types::{AccountErrorBuilder, AccountOperation, ErrorScope, StateCause};
+    use std::sync::atomic::AtomicBool;
+
+    let available = Arc::new(AtomicBool::new(false));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let mut initial = account();
+    initial.defer_establishment_hook = Some({
+        let available = Arc::clone(&available);
+        let checks = Arc::clone(&checks);
+        Arc::new(move |_| {
+            checks.fetch_add(1, Ordering::SeqCst);
+            !available.load(Ordering::SeqCst)
+        })
+    });
+    let initial = Arc::new(initial);
+    let replacement = Arc::new(account());
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::clone(&initial),
+        Arc::clone(&replacement),
+    ])))
+    .await;
+    let folder = |name: &str| CursorScope::Folder(bifrost_types::FolderId(name.into()));
+    let waiting = folder("waiting");
+    let deleted = folder("deleted");
+    let replaced = folder("replaced");
+    let writer = fixture.writer();
+
+    for scope in [&waiting, &deleted] {
+        let error = AccountErrorBuilder::new(PrimaryCause::State(StateCause::CursorInvalid {
+            scope: scope.clone(),
+        }))
+        .operation(AccountOperation::Hydrate)
+        .scope(ErrorScope::Cursor(scope.clone()))
+        .try_build()
+        .expect("cursor-invalid read");
+        fixture.slot.recover(Some(scope.clone()), error, None).await;
+    }
+    assert_eq!(
+        calls(&initial),
+        0,
+        "capacity misses defer before establishment"
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+    super::supervisor::dispatch(
+        &fixture.slot,
+        ReopenRequest::ScopeDeleted {
+            scope: deleted.clone(),
+        }
+        .into(),
+        fixture.slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    turns().await;
+
+    for _ in 0..12 {
+        step(30).await;
+    }
+    assert!(
+        checks.load(Ordering::SeqCst) > 6,
+        "kept rechecking beyond repair budget"
+    );
+    assert_eq!(calls(&initial), 0);
+    assert_eq!(fixture.slot.boundary.snapshot(), BoundaryRequest::Run);
+
+    available.store(true, Ordering::SeqCst);
+    step(30).await;
+    assert_eq!(calls(&initial), 1);
+    assert!(fixture.slot.cursors.snapshot(&waiting).is_some());
+    assert!(fixture.slot.cursors.snapshot(&deleted).is_none());
+
+    available.store(false, Ordering::SeqCst);
+    let epoch = fixture.slot.cursors.lifecycle_epoch(&replaced);
+    let followup = establish_if_absent(&fixture.ctx(&writer), replaced.clone(), epoch).await;
+    fixture.slot.park_followup(followup);
+    turns().await;
+    assert!(restart_account(&fixture.ctx(&writer)).await);
+    step(30).await;
+    assert_eq!(
+        calls(&replacement),
+        0,
+        "the retired account's retry was discarded"
+    );
+    assert!(fixture.slot.cursors.snapshot(&replaced).is_none());
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}

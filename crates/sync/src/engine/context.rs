@@ -177,22 +177,12 @@ impl AccountSlot {
     pub(super) fn park_followup(&self, followup: RecoveryFollowUp) {
         match followup {
             RecoveryFollowUp::None => {}
-            RecoveryFollowUp::ParkScope { scope, epoch } => self.deferred_repairs.park(
-                scope,
-                epoch,
-                self.control.clone(),
-                self.shutdown.clone(),
-                self.reopen_tx.clone(),
-            ),
+            RecoveryFollowUp::ParkScope { scope, epoch } => {
+                self.deferred_repairs.park(scope, epoch, None, self);
+            }
             RecoveryFollowUp::ParkScopes(scopes) => {
                 for (scope, epoch) in scopes {
-                    self.deferred_repairs.park(
-                        scope,
-                        epoch,
-                        self.control.clone(),
-                        self.shutdown.clone(),
-                        self.reopen_tx.clone(),
-                    );
+                    self.deferred_repairs.park(scope, epoch, None, self);
                 }
             }
             RecoveryFollowUp::ParkSchemaReset(scopes) => self.deferred_schema_reset.park(

@@ -472,6 +472,7 @@ fn exempt_methods_are_named_and_stay_live_after_close() {
             "capabilities",
             "cursor_identity",
             "defer_changes",
+            "defer_establishment",
             "describe_cursor",
             "flag_target",
             "identity_generation",

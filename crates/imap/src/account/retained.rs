@@ -689,11 +689,11 @@ impl RetainedSelections {
     /// Keep the last listing visible while a folder that has already had a
     /// readable turn waits. First visits still owe a listing, and a live
     /// selection can drive changes or establish its current generation.
-    pub(super) fn defer_changes(self: &Arc<Self>, entry: &Arc<FolderEntry>) -> bool {
+    pub(super) fn defer_capacity(self: &Arc<Self>, entry: &Arc<FolderEntry>) -> bool {
         let folder = &entry.name;
         let registry = Some(entry);
         let mut state = self.lock();
-        if state.closed || self.slots == 0 {
+        if state.closed || self.slots == 0 || !entry.completed_retained_walk() {
             return false;
         }
         self.sweep_idle(&mut state);

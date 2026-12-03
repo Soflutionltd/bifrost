@@ -866,6 +866,7 @@ pub(super) async fn run_deferred_inventory_establishment(
             let request = SupervisorRequest::EstablishIfAbsent {
                 scope,
                 epoch: inventory.epoch,
+                generation: None,
             };
             tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -1028,6 +1029,7 @@ pub(super) async fn run_deferred_inventory_establishment(
                 let request = SupervisorRequest::EstablishIfAbsent {
                     scope,
                     epoch: inventory.epoch,
+                    generation: None,
                 };
                 tokio::select! {
                     () = shutdown.cancelled() => return,
