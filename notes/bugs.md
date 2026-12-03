@@ -37,25 +37,6 @@ or was refused; one design item remains.
   between receipts (persistent list) so memory is linear while each token
   still encodes standalone; serialized size stays cumulative.
 
-## BUG-048 - IMAP sync lanes cycle on a `UIDNOTSTICKY` folder
-
-**Reported by:** imap-account; reopened by the wave 1 review.
-
-Inventory and changes on a `UIDNOTSTICKY` folder mint cursors the next SELECT
-voids, so each poll publishes `Terminated(CursorInvalid)` and re-inventories.
-Worse than noise: the restart never retires the old generation's ids, and
-hydration and mutation of any id fail against their own fresh SELECT, so on a
-server that rotates UIDVALIDITY per selection the folder's mail is listed but
-unreadable. Refusing the folder is ruled out (removes a capability).
-Recognition, stickiness observation and a guard against redeeming an id on a
-reselection that reuses the UIDVALIDITY value and reports UIDNOTSTICKY are
-fixed. The rest is a chain
-in `notes/imap-uidnotsticky.md`: general engine generation retirement, then a
-retained-selection owner with client-minted generations, then routing every
-lane through it. The note records why recurring inventory alone, a
-generation roll in changes, a Message-ID identity bridge and session pinning
-were rejected.
-
 ## BUG-190 - A Graph subscription row this process does not know still 409s every subscribe for its resource
 
 **Reported by:** the Graph calendar and contact scope discovery work (spar

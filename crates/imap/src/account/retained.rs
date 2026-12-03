@@ -11,6 +11,19 @@
 //! thread handle (`imapthread3`) and cursor (`FolderCursor::Held`) it
 //! publishes, so a handle is redeemed only by the selection that minted it.
 //!
+//! Shapes rejected, so a later reader can disagree with a reason. Pinning every
+//! operation to one pooled session fails because RFC 4315 Section 3 and RFC
+//! 9051 Section 7.1 bind the UIDVALIDITY change to each selection, so a
+//! reselect on the pinned session still invalidates handles (UW IMAP's Tenex
+//! driver does exactly that). Bridging a stale id to a new one by Message-ID is
+//! unsound: if A (Message-ID M) vanishes and B carrying M arrives, the single
+//! match is B and a queued delete of A would delete B; Message-IDs can be
+//! missing or shared, SEARCH HEADER is substring matching, and an uncertain
+//! COPY cannot say whether replay is safe. Repeating a fresh authoritative
+//! inventory per poll, or rolling the generation inside changes, leaves the
+//! folder listed but unreadable and destroys the context a retained selection
+//! keeps.
+//!
 //! Ownership. A retained session is detached from the pool's parked list: no
 //! checkout can SELECT on it, and only this owner changes its selection, by
 //! UNSELECT at expiry. Lanes borrow it with a [`HeldLease`] (a read guard on

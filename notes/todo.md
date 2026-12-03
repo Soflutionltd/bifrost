@@ -516,8 +516,10 @@ Narrow edge cases, audits with no known defect, and design work.
   expired at `MAX_HOLD` mid-publication) passes every test. Holding a first
   walk short of its terminal send while advancing the clock would pin both.
   Also unpinned: a barrier's wait for an earlier uncounted teardown, waiter
-  expiry after `WAITER_TTL`, and requeue on a failed claim. Reported by the
-  cold review of slot rotation.
+  expiry after `WAITER_TTL`, and requeue on a failed claim (including that
+  the requeue and the end of the claim's reservation happen under one lock,
+  so no sweep grants the folder again while it still counts as establishing).
+  Reported by the cold review of slot rotation.
 - **Account instances sharing one session budget each reserve their own push
   and retention headroom.** `ImapAccountFactory` shares the physical session
   semaphore by account id (`crates/imap/src/account/factory.rs`), while each
