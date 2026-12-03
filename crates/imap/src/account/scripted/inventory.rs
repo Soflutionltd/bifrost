@@ -7,7 +7,7 @@ fn epoch_five() -> bifrost_types::IdentityGeneration {
     bifrost_types::IdentityGeneration(5u32.to_be_bytes().to_vec())
 }
 
-async fn bounded_inventory(uidnext: Option<u32>, fail_last: bool) {
+async fn bounded_inventory(uidnext: Option<u32>, fail_last: bool, split: bool) {
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
     let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
     let observed = account.clone();
@@ -46,10 +46,15 @@ async fn bounded_inventory(uidnext: Option<u32>, fail_last: bool) {
             if fail_last && uid == 1 {
                 respond(&mut server, &format!("{} NO refused\r\n", tag_of(&fetch))).await;
             } else {
+                let extra = if split && uid == 65537 {
+                    "* 2 FETCH (UID 1 FLAGS (\\Seen))\r\n* 1 FETCH (UID 65537 RFC822.SIZE 123)\r\n"
+                } else {
+                    ""
+                };
                 respond(
                     &mut server,
                     &format!(
-                        "* 1 FETCH (UID {uid} FLAGS (\\Seen))\r\n{} OK fetched\r\n",
+                        "* 1 FETCH (UID {uid} FLAGS (\\Seen))\r\n{extra}{} OK fetched\r\n",
                         tag_of(&fetch)
                     ),
                 )
@@ -76,7 +81,11 @@ async fn bounded_inventory(uidnext: Option<u32>, fail_last: bool) {
                         Some((crate::account::membership_scope(&folder), epoch_five()))
                     );
                 }
+                assert_eq!(page.items.len(), 1);
                 if pages == 1 {
+                    if split {
+                        assert_eq!(page.items[0].fingerprint.size, Some(123));
+                    }
                     assert_eq!(
                         page.items[0].id,
                         crate::account::encode_object_id(&folder, nz(5), nz(65537),)
@@ -116,17 +125,22 @@ async fn bounded_inventory(uidnext: Option<u32>, fail_last: bool) {
 
 #[tokio::test]
 async fn inventory_descending_bands_delay_cursor_until_complete() {
-    bounded_inventory(Some(65538), false).await;
+    bounded_inventory(Some(65538), false, false).await;
 }
 
 #[tokio::test]
 async fn inventory_descending_bands_search_for_missing_uidnext() {
-    bounded_inventory(None, false).await;
+    bounded_inventory(None, false, false).await;
 }
 
 #[tokio::test]
 async fn inventory_descending_bands_failure_never_commits_partial_cursor() {
-    bounded_inventory(Some(65538), true).await;
+    bounded_inventory(Some(65538), true, false).await;
+}
+
+#[tokio::test]
+async fn sticky_inventory_folds_split_rows_and_rejects_another_bands_uid() {
+    bounded_inventory(Some(65538), false, true).await;
 }
 
 async fn partition_inventory(epoch: u32, sticky: bool, uidnext: bool, fail: bool) {

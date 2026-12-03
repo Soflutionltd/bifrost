@@ -510,41 +510,28 @@ async fn run_inventory(
     // later-assigned mail promptly, without publishing a partial folder cursor.
     // Only a sticky selection reaches here: a not-sticky one walked above.
     let mut ceiling = if let Some(window) = window {
-        Some(u32::try_from(window.to() - 1).expect("UID window endpoint fits UID"))
+        u32::try_from(window.to() - 1).expect("UID window endpoint fits UID")
     } else {
-        Some(match selected.mailbox.uid_next {
+        match selected.mailbox.uid_next {
             Some(next) => next.get() - 1,
             None => search_inventory_uids(conn.connection(), account.command_timeout())
                 .await?
                 .into_iter()
                 .max()
                 .unwrap_or(0),
-        })
+        }
     };
     let mut batch_items = Vec::with_capacity(BATCH_ITEMS);
     let mut known = Vec::new();
     let floor = window.map_or(1, |window| {
         u32::try_from(window.from().max(1)).expect("nonempty UID window starts within UID space")
     });
-    loop {
-        let (uids, lower) = match ceiling {
-            Some(hi) if hi < floor => break,
-            Some(hi) => {
-                let lo = if window.is_some() {
-                    floor
-                } else {
-                    hi.saturating_sub(INVENTORY_UID_BAND - 1).max(floor)
-                };
-                (
-                    UidSetExpr::range(
-                        crate::types::Uid::new(lo).expect("band starts above zero"),
-                        crate::types::Uid::new(hi).expect("band ends above zero"),
-                    ),
-                    lo,
-                )
-            }
-            None => (UidSetExpr::all(), 1),
-        };
+    while ceiling >= floor {
+        let lower = ceiling.saturating_sub(INVENTORY_UID_BAND - 1).max(floor);
+        let uids = UidSetExpr::range(
+            crate::types::Uid::new(lower).expect("band starts above zero"),
+            crate::types::Uid::new(ceiling).expect("band ends above zero"),
+        );
         let (mut fetch_rx, fetch_fut) = conn.connection().uid_fetch_stream(
             uids.as_sequence_set(),
             &attrs,
@@ -552,91 +539,93 @@ async fn run_inventory(
         )?;
         tokio::pin!(fetch_fut);
         let mut fetch_result = None;
+        let mut positions = std::collections::HashMap::new();
+        let mut observations: Vec<FetchResponse> = Vec::new();
         loop {
             tokio::select! {
                 result = &mut fetch_fut, if fetch_result.is_none() => {
                     fetch_result = Some(result);
                 }
                 item = fetch_rx.recv() => {
-                    match item {
-                        Some(Ok(fetch)) => {
-                            // A response without a nonzero UID cannot be
-                            // attributed to any message and is ignored.
-                            if let Some(uid) = fetch.uid.filter(|uid| {
-                                *uid != 0 && window.is_none_or(|w| u64::from(*uid) >= w.from() && u64::from(*uid) < w.to())
-                            }) {
-                                if let Some(modseq) = fetch.mod_seq {
-                                    walk.record_modseq(uidvalidity, uid, modseq)?;
-                                }
-                                if window.is_none() {
-                                    known.push(uid);
-                                }
-                                // One response missing FLAGS fails only that
-                                // message: an enterprise user expects the rest
-                                // of the folder to sync, and that message's
-                                // cached read/flagged state to stay as it was
-                                // rather than be cleared. The obligation tells
-                                // the engine this walk did not represent it.
-                                match fetch_to_inventory(
-                                    &folder,
-                                    uidvalidity,
-                                    fetch,
-                                    shared_owner.as_ref(),
-                                ) {
-                                    Ok(entry) => batch_items.push(entry),
-                                    Err(error) => obligations.record(unrepresented_object(
-                                        &folder,
-                                        None,
-                                        uidvalidity,
-                                        uid,
-                                        error,
-                                    )),
-                                }
-                                if batch_items.len() >= BATCH_ITEMS {
-                                    let out = std::mem::take(&mut batch_items);
-                                    let bytes_in = super::measured_bytes_in(
-                                        conn.connection(),
-                                        &mut previous_bytes_in,
-                                    );
-                                    tx.send(batch(out, PageBoundary::Page, None, bytes_in))
-                                        .await
-                                        .map_err(|_| ChannelDropped)?;
-                                }
-                            }
+                    let Some(item) = item else {
+                        // The driver closes the stream before answering the command.
+                        // Only tagged success can certify this band's observations.
+                        match fetch_result.take() {
+                            Some(result) => result?,
+                            None => (&mut fetch_fut).await?,
                         }
-                        Some(Err(err)) => return Err(err.into()),
-                        None => {
-                            // The driver drops the item sender before it answers
-                            // the oneshot, so a failed FETCH closes `fetch_rx`
-                            // first and this arm can win the race against
-                            // `fetch_fut`. Awaiting the future here (rather than
-                            // reading whatever `select!` happened to store) is
-                            // what makes the failure unconditional: without it a
-                            // tagged NO, a read error, or a timeout would break on
-                            // the success path and checkpoint a truncated mailbox.
-                            match fetch_result.take() {
-                                Some(result) => result?,
-                                None => (&mut fetch_fut).await?,
-                            }
-                            break;
+                        break;
+                    };
+                    let fetch = item?;
+                    // A user expects one complete row per requested message.
+                    // Other bands' unsolicited updates cannot supply inventory rows.
+                    let Some(uid) = fetch.uid.filter(|uid| (lower..=ceiling).contains(uid)) else {
+                        continue;
+                    };
+                    if let Some(modseq) = fetch.mod_seq {
+                        walk.record_modseq(uidvalidity, uid, modseq)?;
+                    }
+                    // Keep only the metadata used by inventory while the
+                    // band is buffered. An unsolicited literal can otherwise
+                    // keep an entire response backing alive per UID.
+                    let fetch = FetchResponse {
+                        uid: Some(uid),
+                        flags: fetch.flags,
+                        envelope: fetch.envelope,
+                        rfc822_size: fetch.rfc822_size,
+                        mod_seq: fetch.mod_seq,
+                        thread_id: fetch.thread_id,
+                        gmail_thread_id: fetch.gmail_thread_id,
+                        ..FetchResponse::default()
+                    };
+                    match positions.entry(uid) {
+                        std::collections::hash_map::Entry::Occupied(position) => {
+                            super::get::merge_fetch_response(&mut observations[*position.get()], fetch);
+                        }
+                        std::collections::hash_map::Entry::Vacant(position) => {
+                            position.insert(observations.len());
+                            observations.push(fetch);
                         }
                     }
                 }
             }
         }
+        for fetch in observations {
+            let uid = fetch.uid.expect("observations have a requested UID");
+            if window.is_none() {
+                known.push(uid);
+            }
+            // An incomplete row owes a retry and leaves cached flags intact.
+            match fetch_to_inventory(&folder, uidvalidity, fetch, shared_owner.as_ref()) {
+                Ok(entry) => batch_items.push(entry),
+                Err(error) => {
+                    obligations.record(unrepresented_object(
+                        &folder,
+                        None,
+                        uidvalidity,
+                        uid,
+                        error,
+                    ));
+                }
+            }
+            if batch_items.len() >= BATCH_ITEMS {
+                let out = std::mem::take(&mut batch_items);
+                let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
+                tx.send(batch(out, PageBoundary::Page, None, bytes_in))
+                    .await
+                    .map_err(|_| ChannelDropped)?;
+            }
+        }
         // Flush even a sparse band before requesting older UIDs. These pages
         // cannot certify the baseline; only finish_inventory can do that.
-        if !batch_items.is_empty() && window.is_none() && ceiling.is_some() && lower > 1 {
+        if !batch_items.is_empty() && window.is_none() && lower > 1 {
             let out = std::mem::take(&mut batch_items);
             let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
             tx.send(batch(out, PageBoundary::Page, None, bytes_in))
                 .await
                 .map_err(|_| ChannelDropped)?;
         }
-        match ceiling {
-            Some(_) => ceiling = Some(lower - 1),
-            None => break,
-        }
+        ceiling = lower - 1;
     }
 
     if window.is_some() {

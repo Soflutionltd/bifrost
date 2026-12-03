@@ -321,7 +321,7 @@ async fn reserve_push_session(
     };
     Ok(account
         .pool
-        .reserve_fresh(vec![Box::new(slot)])
+        .reserve_push(slot)
         .await?
         .with_prior_wait(waited))
 }

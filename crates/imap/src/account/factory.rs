@@ -52,6 +52,17 @@ struct PoolIncarnations {
     admission: tokio::sync::Mutex<()>,
     pools: std::sync::Mutex<Vec<std::sync::Weak<Pool>>>,
     registered: tokio::sync::Notify,
+    long_lived: std::sync::OnceLock<super::pool::SessionHeadroom>,
+}
+
+impl PoolIncarnations {
+    fn long_lived_slots(&self, sessions: &tokio::sync::Semaphore) -> super::pool::SessionHeadroom {
+        // Initialize before any factory open acquires a physical permit. The
+        // semaphore has the first open's cap even if later configs differ.
+        self.long_lived
+            .get_or_init(|| super::pool::SessionHeadroom::new(sessions.available_permits()))
+            .clone()
+    }
 }
 
 /// Configuration used by `ImapAccountFactory`.
@@ -279,6 +290,7 @@ impl ImapAccountFactory {
                     mid_exchange: None,
                 })
             })?;
+            let long_lived = incarnation.long_lived_slots(&sessions);
             let admission_timeout = cfg_for_connect.imap.command_timeout;
             let admission_error = || {
                 discover_err(crate::Error::Transport {
@@ -428,7 +440,8 @@ impl ImapAccountFactory {
                 calendars.as_ref().map(|c| c.capabilities()),
                 submission.is_some(),
                 foreign_namespaces_advertised,
-                cfg.push_session_capacity(profile.supports_notify()),
+                cfg.push_session_capacity(profile.supports_notify())
+                    .min(long_lived.capacity),
             );
             caps.batching_policy.max_items = cfg.mutation_batch_size.max(1);
             // Built AFTER the registry so the index can be made disjoint from
@@ -452,6 +465,7 @@ impl ImapAccountFactory {
                 meter,
                 bandwidth_budget.clone(),
                 sessions,
+                long_lived,
             ));
             incarnation
                 .pools
@@ -1089,6 +1103,11 @@ mod tests {
         let id = AccountId("reopen".to_owned());
         let net = factory.resolve_net(|| unreachable!());
         let sessions = net.bandwidth_registry().session_budget(id.clone(), cap);
+        let incarnation = net
+            .bandwidth_registry()
+            .session_state::<PoolIncarnations>(id.clone(), &sessions)
+            .unwrap();
+        let long_lived = incarnation.long_lived_slots(&sessions);
         let leases = crate::connection::LeaseHandoff::new(vec![Box::new(
             Arc::clone(&sessions).try_acquire_owned().unwrap(),
         )]);
@@ -1104,14 +1123,65 @@ mod tests {
             None,
             net.bandwidth_registry().budget(id.clone()),
             Arc::clone(&sessions),
+            long_lived,
         ));
-        *net.bandwidth_registry()
-            .session_state::<PoolIncarnations>(id.clone(), &sessions)
-            .unwrap()
-            .pools
-            .lock()
-            .unwrap() = vec![Arc::downgrade(&pool)];
+        *incarnation.pools.lock().unwrap() = vec![Arc::downgrade(&pool)];
         (factory, id, pool, peer, dials)
+    }
+
+    #[tokio::test]
+    async fn shared_push_and_retention_reserve_one_ordinary_session_across_opens() {
+        use crate::connection::test_support::{driver_pair_leased, preauth_greeting};
+
+        let (factory, id, first, _first_peer, _dials) = reopen_fixture_with_cap(3).await;
+        let net = factory.resolve_net(|| unreachable!());
+        let sessions = net.bandwidth_registry().session_budget(id.clone(), 9);
+        let state = net
+            .bandwidth_registry()
+            .session_state::<PoolIncarnations>(id.clone(), &sessions)
+            .unwrap();
+        let leases = crate::connection::LeaseHandoff::new(vec![Box::new(
+            Arc::clone(&sessions).try_acquire_owned().unwrap(),
+        )]);
+        let greeting = preauth_greeting("IMAP4rev1");
+        let (conn, _second_peer) = driver_pair_leased(&greeting, &leases).await;
+        let (connector, _dials) = super::super::test_support::scripted_connector(vec![greeting]);
+        let second = Pool::new_shared(
+            Arc::clone(&factory.cfg),
+            conn,
+            connector,
+            None,
+            net.bandwidth_registry().budget(id),
+            Arc::clone(&sessions),
+            state.long_lived_slots(&sessions),
+        );
+        assert_eq!(
+            second.long_lived_capacity(),
+            2,
+            "a reopen uses the original cap"
+        );
+        let local = || {
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap()
+        };
+
+        let push = first.reserve_push(local()).await.unwrap();
+        let retained = Arc::clone(second.long_lived_slots())
+            .try_acquire_owned()
+            .unwrap();
+        assert!(
+            Arc::clone(first.long_lived_slots())
+                .try_acquire_owned()
+                .is_err()
+        );
+        let waiting_push = second.reserve_push(local());
+        tokio::pin!(waiting_push);
+        assert!(futures::poll!(&mut waiting_push).is_pending());
+        let ordinary = second.checkout_any().await.unwrap();
+        drop(push);
+        assert!(waiting_push.await.unwrap().waited());
+        drop((ordinary, retained));
     }
 
     async fn answer_reopen_logout(peer: &mut tokio::io::DuplexStream) {
@@ -1315,6 +1385,10 @@ mod tests {
             let (conn, _latest_peer) = driver_pair_leased(&greeting, &leases).await;
             let (connector, _latest_dials) =
                 super::super::test_support::scripted_connector(vec![greeting]);
+            let state = net
+                .bandwidth_registry()
+                .session_state::<PoolIncarnations>(id.clone(), &sessions)
+                .unwrap();
             let latest = Arc::new(Pool::new_shared(
                 Arc::clone(&factory.cfg),
                 conn,
@@ -1322,11 +1396,8 @@ mod tests {
                 None,
                 net.bandwidth_registry().budget(id.clone()),
                 Arc::clone(&sessions),
+                state.long_lived_slots(&sessions),
             ));
-            let state = net
-                .bandwidth_registry()
-                .session_state::<PoolIncarnations>(id.clone(), &sessions)
-                .unwrap();
             state.pools.lock().unwrap().push(Arc::downgrade(&latest));
             let held = if latest_busy {
                 Some(latest.checkout_any().await.unwrap())

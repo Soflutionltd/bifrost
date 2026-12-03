@@ -336,6 +336,15 @@ async fn create_rev2_with_failed_relist(named: bool) -> bifrost_types::Created<C
 
 #[tokio::test]
 async fn container_rename_refreshes_the_shared_subtree() {
+    rename_shared_subtree(false).await;
+}
+
+#[tokio::test]
+async fn shared_rename_descendant_probes_survive_failed_list() {
+    rename_shared_subtree(true).await;
+}
+
+async fn rename_shared_subtree(fail_first: bool) {
     use crate::account::folder_registry::{NamespaceKnowledge, SharedFolderEntry};
     use crate::types::response::NamespaceDescriptor;
     use crate::types::{MailboxInfo, MailboxName, NamespaceResponse};
@@ -373,13 +382,22 @@ async fn container_rename_refreshes_the_shared_subtree() {
     let account = scripted_sync_account(conn, 1, false, None, folders);
     let other = MailboxName::new("Shared/Other").unwrap();
     let retained = account.folders.get(&other).unwrap();
-    let script = async {
+    let script = tokio::spawn(async move {
         let rename = read_line(&mut server).await;
         assert!(
             rename.contains("RENAME \"Shared/Old\" \"Shared/New%\""),
             "{rename}"
         );
         respond(&mut server, &format!("{} OK renamed\r\n", tag_of(&rename))).await;
+        if fail_first {
+            let first = read_line(&mut server).await;
+            assert!(first.contains("LIST \"\" \"*\""), "{first}");
+            respond(
+                &mut server,
+                &format!("{} NO failed refresh\r\n", tag_of(&first)),
+            )
+            .await;
+        }
         let list = read_line(&mut server).await;
         assert!(list.contains("LIST \"\" \"*\""), "{list}");
         respond(&mut server, &format!("{} OK personal\r\n", tag_of(&list))).await;
@@ -421,14 +439,15 @@ async fn container_rename_refreshes_the_shared_subtree() {
             &format!("{} OK absent\r\n", tag_of(&old_children)),
         )
         .await;
-    };
-    let rename = account.container_rename(ContainerId("Shared/Old".into()), "New%".into(), None);
-    tokio::pin!(rename);
-    tokio::select! {
-        result = &mut rename => result,
-        () = script => rename.await,
+        server
+    });
+    account
+        .container_rename(ContainerId("Shared/Old".into()), "New%".into(), None)
+        .await
+        .unwrap();
+    if fail_first {
+        assert!(account.folders.personal_stale());
     }
-    .unwrap();
     let listed = account.containers_list().await.unwrap();
     let mut names: Vec<_> = listed
         .containers
@@ -448,6 +467,7 @@ async fn container_rename_refreshes_the_shared_subtree() {
             "Shared/Other"
         ]
     );
+    let _server = script.await.unwrap();
     assert!(Arc::ptr_eq(
         &retained,
         &account.folders.get(&other).unwrap()

@@ -28,6 +28,7 @@ struct Renumbering {
     sticky: Arc<std::sync::atomic::AtomicBool>,
     missing: Arc<std::sync::atomic::AtomicBool>,
     oversized_search: Arc<std::sync::atomic::AtomicBool>,
+    unselect_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Renumbering {
@@ -42,6 +43,7 @@ impl Renumbering {
             sticky: Arc::default(),
             missing: Arc::default(),
             oversized_search: Arc::default(),
+            unselect_gate: None,
         }
     }
 
@@ -133,6 +135,11 @@ impl Renumbering {
                     format!("{out}{tag} OK fetched\r\n")
                 } else if line.contains(" AUTHENTICATE ") {
                     format!("{tag} OK [CAPABILITY {CAPS}] done\r\n")
+                } else if line.contains(" UNSELECT") {
+                    if let Some(gate) = &this.unselect_gate {
+                        gate.notified().await;
+                    }
+                    format!("{tag} OK unselected\r\n")
                 } else if line.contains(" LOGOUT") {
                     respond(&mut server, &format!("* BYE bye\r\n{tag} OK out\r\n")).await;
                     return;
@@ -645,22 +652,16 @@ async fn a_read_only_folder_is_retained_on_its_examine() {
     account.close().await.unwrap();
 }
 
-/// Retention never takes the last session that could serve ordinary work,
-/// whatever the slot count says: the session budget may be shared with
-/// other instances of the account, each counting its own slots. With every
-/// other session in use the walk runs on its ordinary selection instead.
+/// A checked-out ordinary session still leaves its share of the budget
+/// ordinary. The other session can retain the folder and mint readable ids.
 #[tokio::test]
-async fn retention_never_takes_the_last_ordinary_session() {
+async fn retention_claims_while_the_other_session_is_busy() {
     let server = Renumbering::new();
     let account = account(2, &["INBOX"], &server).await;
     let busy = account.pool.checkout_any().await.unwrap();
-    let _ = inventory(&account, "INBOX").await;
-    assert!(
-        account
-            .retained
-            .current(&inbox(), account.folders.get(&inbox()).as_ref())
-            .is_none()
-    );
+    let (ids, _) = inventory(&account, "INBOX").await;
+    assert!(!ids.is_empty());
+    assert!(retained(&account, "INBOX"));
     drop(busy);
     account.close().await.unwrap();
 }
@@ -864,6 +865,30 @@ async fn a_hierarchy_barrier_does_not_wait_for_a_busy_lease() {
     account.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn hierarchy_barrier_waits_for_an_earlier_unselect() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let server = Renumbering {
+        unselect_gate: Some(Arc::clone(&gate)),
+        ..Renumbering::new()
+    };
+    let account = account(2, &["INBOX"], &server).await;
+    let _ = inventory(&account, "INBOX").await;
+    account.retained.expire_folder(&inbox());
+    while !server.saw(" UNSELECT") {
+        tokio::task::yield_now().await;
+    }
+
+    let folder = inbox();
+    let barrier = account.retained.barrier(&folder, Some('/'));
+    tokio::pin!(barrier);
+    assert!(futures::poll!(&mut barrier).is_pending());
+    gate.notify_one();
+    drop(barrier.await);
+    assert_eq!(account.retained.releasing(), 0);
+    account.close().await.unwrap();
+}
+
 fn name(folder: &str) -> crate::types::MailboxName {
     crate::types::MailboxName::new(folder).unwrap()
 }
@@ -932,6 +957,109 @@ async fn a_waiting_folder_gets_the_slot_once_the_holder_has_had_its_turn() {
     assert!(
         retained(&account, "Archive") && !retained(&account, "INBOX"),
         "the new holder keeps its turn"
+    );
+    account.close().await.unwrap();
+}
+
+async fn initial_rotation_claim(account: &ImapAccount) -> crate::account::retained::HeldLease {
+    use crate::account::retained::Established;
+    let walk = crate::account::FolderWalk::begin(&account.folders, &inbox());
+    let Established::Held(lease) = account.retained.establish(account, &walk).await.unwrap() else {
+        panic!("the first walk must establish a lease");
+    };
+    let _ = inventory(account, "Archive").await;
+    lease
+}
+
+#[tokio::test]
+async fn rotation_counts_the_establishing_lease_as_minting() {
+    use crate::account::retained::MAX_HOLD;
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "INBOX"], &server).await;
+    let lease = initial_rotation_claim(&account).await;
+    account.retained.advance(MAX_HOLD + Duration::from_secs(1));
+    assert!(
+        retained(&account, "INBOX"),
+        "the establishing lease pins minting"
+    );
+    drop(lease);
+    assert!(
+        !retained(&account, "INBOX"),
+        "an abandoned walk has used its turn"
+    );
+    settle(&account).await;
+    account.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rotation_starts_residency_at_walk_completion() {
+    use crate::account::retained::MIN_RESIDENCY;
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "INBOX"], &server).await;
+    let lease = initial_rotation_claim(&account).await;
+    let wait = MIN_RESIDENCY + Duration::from_secs(1);
+    account.retained.advance(wait);
+    let _ = inventory(&account, "INBOX").await;
+    drop(lease);
+    assert!(
+        retained(&account, "INBOX"),
+        "residency starts at completion"
+    );
+    account.retained.advance(wait);
+    assert!(!retained(&account, "INBOX"));
+    settle(&account).await;
+    account.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rotation_skips_a_waiter_that_has_timed_out() {
+    use crate::account::retained::{MIN_RESIDENCY, WAITER_TTL};
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "INBOX", "Sent"], &server).await;
+    let _ = inventory(&account, "INBOX").await;
+    let _ = inventory(&account, "Archive").await;
+    // Renew Sent shortly before Archive expires. Archive can have a grant
+    // by then, so the expiry must also take away reserved queue capacity.
+    account.retained.advance(WAITER_TTL - MIN_RESIDENCY);
+    let _ = inventory(&account, "Sent").await;
+    settle(&account).await;
+    account
+        .retained
+        .advance(MIN_RESIDENCY + Duration::from_secs(1));
+    let _ = inventory(&account, "Sent").await;
+    assert!(retained(&account, "Sent"));
+    assert!(!retained(&account, "Archive"));
+    account.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rotation_sends_a_failed_claim_to_the_back() {
+    use crate::account::retained::{Established, MIN_RESIDENCY};
+    use std::sync::atomic::Ordering;
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "INBOX", "Sent"], &server).await;
+    let _ = inventory(&account, "INBOX").await;
+    let _ = inventory(&account, "Archive").await;
+    let _ = inventory(&account, "Sent").await;
+    account.retained.advance(MIN_RESIDENCY * 2);
+    assert!(!retained(&account, "INBOX"));
+    settle(&account).await;
+
+    server.missing.store(true, Ordering::SeqCst);
+    let archive = crate::account::FolderWalk::begin(&account.folders, &name("Archive"));
+    assert!(matches!(
+        account
+            .retained
+            .establish(&account, &archive)
+            .await
+            .unwrap(),
+        Established::Unavailable
+    ));
+    server.missing.store(false, Ordering::SeqCst);
+    let _ = inventory(&account, "Sent").await;
+    assert!(
+        retained(&account, "Sent"),
+        "a failed Archive claim gives Sent its turn"
     );
     account.close().await.unwrap();
 }
@@ -1170,7 +1298,7 @@ async fn a_granted_waiter_wakes_once_its_slot_can_be_claimed() {
 }
 
 #[tokio::test]
-async fn live_drive_deferral_rechecks_draining_and_busy_sessions() {
+async fn live_drive_deferral_waits_for_teardown_and_claims_with_busy_session() {
     use crate::account::retained::MIN_RESIDENCY;
     use futures::FutureExt;
 
@@ -1212,20 +1340,13 @@ async fn live_drive_deferral_rechecks_draining_and_busy_sessions() {
     assert!(account.defer_changes(&inbox_cursor));
     settle(&account).await;
     assert!(!retained(&account, "Archive"));
-    assert!(
-        account.defer_changes(&inbox_cursor),
-        "the grant lacks a spare session"
+    assert_eq!(
+        wakes.next().now_or_never(),
+        Some(Some(crate::account::folder_scope(&inbox())))
     );
-    assert!(wakes.next().now_or_never().is_none());
-    drop(busy);
-    assert!(
-        wakes.next().now_or_never().is_none(),
-        "ordinary return sends no hint"
-    );
-
     assert!(
         !account.defer_changes(&inbox_cursor),
-        "the next poll sees capacity"
+        "a busy ordinary session still leaves the grant claimable"
     );
     let events = changes(&account, inbox_cursor.clone()).await;
     assert!(matches!(events.as_slice(), [SyncEvent::Terminated(error)]
@@ -1238,6 +1359,7 @@ async fn live_drive_deferral_rechecks_draining_and_busy_sessions() {
         account.cursor_identity(&replacement),
         account.cursor_identity(&inbox_cursor)
     );
+    drop(busy);
     account.close().await.unwrap();
     assert!(!account.defer_changes(&replacement));
 }

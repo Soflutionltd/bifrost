@@ -242,6 +242,9 @@ pub(crate) struct Held {
     /// permanent flags, MODSEQ support).
     mailbox: SelectedMailbox,
     conn: Arc<ImapConnection>,
+    // The driver owns this permit through teardown. Successful UNSELECT
+    // releases it explicitly when the session becomes ordinary again.
+    capacity: std::sync::Weak<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
     /// `true` while the selection is live. Leases hold a read guard; expiry
     /// takes the write guard and clears it.
     gate: Arc<tokio::sync::RwLock<bool>>,
@@ -663,6 +666,12 @@ impl RetainedSelections {
     /// granted again with its grant uncounted).
     fn requeue(&self, mut reservation: Reservation) {
         let mut state = self.lock();
+        Self::requeue_locked(&mut state, &mut reservation);
+        drop(state);
+        reservation.signal.notify_waiters();
+    }
+
+    fn requeue_locked(state: &mut State, reservation: &mut Reservation) {
         let folder = &reservation.key;
         if let Some(at) = state.waiters.iter().position(|w| &w.folder == folder) {
             let mut waiter = state.waiters.remove(at);
@@ -672,9 +681,7 @@ impl RetainedSelections {
             waiter.bypassed = false;
             state.waiters.push(waiter);
         }
-        reservation.end(&mut state);
-        drop(state);
-        reservation.signal.notify_waiters();
+        reservation.end(state);
     }
 
     /// Whether `folder` may take a slot now: its grant is backed by a free
@@ -754,11 +761,11 @@ impl RetainedSelections {
         }
         self.want(&mut state, folder, registry);
         self.sweep_idle(&mut state);
-        if self.admits(&state, folder) && self.pool.has_available_sessions(2) {
+        if self.admits(&state, folder) && self.pool.long_lived_slots().available_permits() != 0 {
             return false;
         }
-        // A physical miss keeps the grant. Ordinary checkouts can return
-        // without a scope hint, so the next scheduled poll checks again.
+        // Shared capacity may be released by a different account instance;
+        // the next scheduled poll also checks it.
         Self::await_wake(&mut state, folder, registry);
         true
     }
@@ -932,6 +939,10 @@ impl RetainedSelections {
             signal,
             armed: true,
         };
+        let Ok(capacity) = Arc::clone(self.pool.long_lived_slots()).try_acquire_owned() else {
+            // The grant remains claimable when the shared reservation returns.
+            return Ok(Established::Unavailable);
+        };
         let mut conn = account.checkout_for_folder(&walk.name).await?;
         let selected = match account
             .select_walk(&mut conn, walk, super::SelectPurpose::Mutate)
@@ -970,15 +981,9 @@ impl RetainedSelections {
             // Sticky again: it no longer wants a slot.
             Self::unwant(&mut self.lock(), &key);
         }
-        // With no spare session the folder keeps its place and its grant:
-        // the miss is the pool's, not the folder's.
-        // A folder now sticky needs no retention; and a selection is retained
-        // only while another session still serves ordinary work (the budget
-        // may be shared with other instances of this account, each with its
-        // own slots). Either way the caller runs on this ordinary selection,
-        // unless a hierarchy barrier began meanwhile: then the session, which
-        // may be selected on a folder being renamed or deleted, closes.
-        if !selected.mailbox.uid_not_sticky || !self.pool.has_spare_session() {
+        // A sticky folder can use this ordinary selection. A hierarchy
+        // barrier that began meanwhile must take it off the edited folder.
+        if !selected.mailbox.uid_not_sticky {
             if self.lock().barrier_epoch != epoch {
                 // Closed before the reservation ends, so the barrier waiting
                 // on it never resumes while this session is still ours.
@@ -1008,13 +1013,18 @@ impl RetainedSelections {
             drop(reservation);
             return Ok(Established::Unavailable);
         }
+        let conn = conn.detach();
+        let capacity = Arc::new(Mutex::new(Some(capacity)));
+        let capacity_ref = Arc::downgrade(&capacity);
+        conn.driver_task().retain_until_exit(Box::new(capacity));
         let held = Arc::new(Held {
             folder: walk.name.clone(),
             registry: walk.entry.clone(),
             generation: HeldGeneration::random(),
             uidvalidity,
             mailbox: selected.mailbox,
-            conn: conn.detach(),
+            conn,
+            capacity: capacity_ref,
             gate: Arc::new(tokio::sync::RwLock::new(true)),
             pins: Mutex::new(Pins {
                 count: 0,
@@ -1286,7 +1296,7 @@ impl RetainedSelections {
             return;
         };
         let available = self.slots.saturating_sub(self.occupied(state));
-        if available == 0 || !self.pool.has_available_sessions(2) {
+        if available == 0 || self.pool.long_lived_slots().available_permits() == 0 {
             return;
         }
         for waiter in state
@@ -1450,6 +1460,12 @@ impl RetainedSelections {
                 crate::connection::SessionState::Selected
             );
         if reusable && conn.unselect(self.timeout).await.is_ok() {
+            if let Some(capacity) = held.capacity.upgrade() {
+                capacity
+                    .lock()
+                    .expect("retained capacity lock poisoned")
+                    .take();
+            }
             self.pool.adopt(conn);
         } else {
             self.pool.retire_detached(conn).await;
@@ -1542,5 +1558,39 @@ impl Drop for Reservation {
             drop(state);
             self.signal.notify_waiters();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::test_support::scripted_account_parts;
+    use crate::connection::test_support::{driver_pair, preauth_greeting};
+
+    #[tokio::test]
+    async fn failed_claim_requeues_and_ends_reservation_before_unlock() {
+        let (conn, _peer) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+        let account = super::super::ImapAccount::new(scripted_account_parts(conn, 2));
+        let owner = &account.retained;
+        let folder = MailboxName::new("Failed").unwrap();
+        let next = MailboxName::new("Next").unwrap();
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let mut reservation = Reservation {
+            owner: Arc::clone(owner),
+            key: folder.clone(),
+            signal: Arc::clone(&signal),
+            armed: true,
+        };
+        let mut state = owner.lock();
+        owner.want(&mut state, &folder, None);
+        owner.want(&mut state, &next, None);
+        RetainedSelections::grant(&mut state, 0);
+        state.establishing.insert(folder.clone(), (0, signal));
+
+        RetainedSelections::requeue_locked(&mut state, &mut reservation);
+        assert!(!state.establishing.contains_key(&folder));
+        assert_eq!(state.waiters[0].folder, next);
+        assert_eq!(state.waiters[1].folder, folder);
+        assert!(!state.waiters[1].granted);
     }
 }

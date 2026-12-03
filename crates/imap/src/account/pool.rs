@@ -137,6 +137,22 @@ impl FreshReservation {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct SessionHeadroom {
+    pub(super) capacity: usize,
+    slots: Arc<Semaphore>,
+}
+
+impl SessionHeadroom {
+    pub(super) fn new(session_cap: usize) -> Self {
+        let capacity = session_cap.saturating_sub(1);
+        Self {
+            capacity,
+            slots: Arc::new(Semaphore::new(capacity)),
+        }
+    }
+}
+
 pub(crate) struct Pool {
     inner: Arc<PoolInner>,
 }
@@ -150,6 +166,9 @@ struct PoolInner {
     /// cap is enforced by this semaphore alone; parked adoption only avoids
     /// dials.
     sessions: Arc<Semaphore>,
+    /// Shared by push and retained selections, including overlapping opens.
+    /// One physical session's worth of capacity remains for ordinary work.
+    long_lived: SessionHeadroom,
     connector: Connector,
     idle: Mutex<IdleState>,
     config: Arc<ImapAccountConfig>,
@@ -198,16 +217,26 @@ impl Pool {
             .try_acquire_owned()
             .expect("fresh session budget");
         primed.driver_task().retain_until_exit(Box::new(permit));
-        Self::new_shared(config, primed, connector, meter, bandwidth_budget, sessions)
+        let long_lived = SessionHeadroom::new(config.session_cap());
+        Self::new_shared(
+            config,
+            primed,
+            connector,
+            meter,
+            bandwidth_budget,
+            sessions,
+            long_lived,
+        )
     }
 
-    pub(crate) fn new_shared(
+    pub(super) fn new_shared(
         config: Arc<ImapAccountConfig>,
         primed: ImapConnection,
         connector: Connector,
         meter: Option<bifrost_net::MeterSinkHandle>,
         bandwidth_budget: bifrost_net::BandwidthBudget,
         sessions: Arc<Semaphore>,
+        long_lived: SessionHeadroom,
     ) -> Self {
         let primed = Arc::new(primed);
         let primed_weak = Arc::downgrade(&primed);
@@ -215,6 +244,7 @@ impl Pool {
         Self {
             inner: Arc::new(PoolInner {
                 sessions,
+                long_lived,
                 idle: Mutex::new(IdleState {
                     parked: vec![PoolMember {
                         conn: primed,
@@ -316,28 +346,30 @@ impl Pool {
         })
     }
 
-    /// Whether a session outside the caller's would still serve ordinary
-    /// work: a free permit on the (possibly shared) session budget, or a
-    /// live parked member. A retained selection is published only while this
-    /// holds, so retention never takes the last session, also across account
-    /// instances that share one budget.
-    pub(crate) fn has_spare_session(&self) -> bool {
-        self.has_available_sessions(1)
+    pub(super) fn long_lived_slots(&self) -> &Arc<Semaphore> {
+        &self.inner.long_lived.slots
     }
 
-    /// A readiness snapshot before checkout. Retention needs one session
-    /// for its own selection and one more for ordinary work.
-    pub(super) fn has_available_sessions(&self, needed: usize) -> bool {
-        let idle = self.inner.idle.lock().expect("pool lock poisoned");
-        let needed = needed.saturating_sub(self.inner.sessions.available_permits());
-        needed == 0
-            || idle
-                .parked
-                .iter()
-                .filter(|member| member.conn.is_alive())
-                .take(needed)
-                .count()
-                == needed
+    pub(super) fn long_lived_capacity(&self) -> usize {
+        self.inner.long_lived.capacity
+    }
+
+    pub(super) async fn reserve_push(
+        &self,
+        local_slot: OwnedSemaphorePermit,
+    ) -> Result<FreshReservation, Error> {
+        let shared = self.long_lived_slots();
+        let slot = Arc::clone(shared).acquire_owned();
+        tokio::pin!(slot);
+        let (slot, waited) = match futures::poll!(&mut slot) {
+            std::task::Poll::Ready(slot) => (slot, false),
+            std::task::Poll::Pending => (slot.await, true),
+        };
+        let slot = slot.map_err(|_| Error::closed())?;
+        Ok(self
+            .reserve_fresh(vec![Box::new(local_slot), Box::new(slot)])
+            .await?
+            .with_prior_wait(waited))
     }
 
     /// End a detachment (`PooledConn::detach`) by handing the session back:

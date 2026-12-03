@@ -474,10 +474,14 @@ impl ImapAccount {
     pub(crate) fn new(parts: ImapAccountParts) -> Self {
         // Capability admission is fixed from the open-time IDLE profile.
         // Direct callers must get the same availability as the sync engine.
+        let shared_headroom = parts.pool.long_lived_capacity();
         let push_capacity = if parts.capabilities.push == bifrost_types::PushCapability::None {
             0
         } else {
-            parts.config.push_session_capacity(parts.supports_notify)
+            parts
+                .config
+                .push_session_capacity(parts.supports_notify)
+                .min(shared_headroom)
         };
         let push = push::PushState::new(parts.supports_notify, push_capacity);
         // Retained selections never take the last data session.
@@ -485,8 +489,9 @@ impl ImapAccount {
             parts
                 .config
                 .session_cap()
-                .saturating_sub(push_capacity)
-                .saturating_sub(1),
+                .saturating_sub(1)
+                .min(shared_headroom)
+                .saturating_sub(push_capacity),
             Arc::clone(&parts.pool),
             Arc::clone(&parts.folders),
             parts.config.imap.command_timeout,

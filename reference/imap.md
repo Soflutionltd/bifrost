@@ -1124,11 +1124,14 @@ session of its own and serves every lane of that folder from it.
   folder is one session fewer for ordinary work: at the smallest cap that
   retains anything, a consumer that awaits a hydration before draining a walk
   of another folder waits on the walk's own session, as it does at
-  `pool_cap = 1` without retention. A selection is
-  also published only while another session (a free permit or a parked
-  member) would still serve ordinary work, since instances of one account can
-  share a session budget while each counts its own slots; otherwise the lane
-  runs on its ordinary selection. An entry stays counted against the slots
+  `pool_cap = 1` without retention. Push and retained selections also
+  reserve against a shared ceiling of one less than the physical session
+  cap, across overlapping account instances. A busy ordinary session still
+  serves ordinary work. When a retention claim has capacity under both
+  ceilings, it waits at the ordinary checkout for a session to use.
+  A user expects queued folders to become readable even during other mail
+  activity, with room for ordinary work while folders and push stay open.
+  An entry stays counted against its local slots
   until its session is back, so a release still waiting on a lease never lets
   a new establishment take the session ordinary work needs; a removed entry
   stays findable by name until then, and a hierarchy barrier covering it
@@ -1167,16 +1170,14 @@ session of its own and serves every lane of that folder from it.
   waiter that has not asked for 60 minutes, whose registry incarnation was
   replaced, or that a barrier covers leaves the queue; one whose claim's
   SELECT fails goes to the back without its grant; one found sticky leaves
-  it; one whose claim met no spare session keeps its place and grant. The
-  guarantee is conditional: a holder's minting lanes must end (the consumer
-  drains them), the pool must admit a retained session, and a residency
-  counts from the walk's terminal send, so a consumer lagging behind it
-  spends part of the turn. IMAP publishes a best-effort `Account::scope_wakes`
-  hint for a waiting folder when its grant can be claimed. A claim needs
-  both a logical slot free of teardown and two available pool sessions
-  counting parked members and unused permits, since one must remain for
-  ordinary work. The sync engine uses the hint to bring forward the
-  waiting folder's ordinary poll.
+  it. A claim that cannot reserve shared headroom keeps its place and
+  grant. The guarantee is conditional: a holder's minting lanes must end
+  (the consumer drains them), and residency counts from the walk's
+  terminal send, so a consumer lagging behind it spends part of the turn.
+  IMAP publishes a best-effort `Account::scope_wakes` hint when the local
+  slot is free of teardown and shared headroom is available. The sync engine
+  uses the hint to bring forward the waiting folder's ordinary poll. The
+  next scheduled poll also rechecks headroom released by another instance.
 - Viewed folders. Consumers using the sync engine call
   `SyncEngine::set_viewed_scopes` to record the view and bring forward an
   ordinary poll for a newly viewed folder with a live poll task. Assert
@@ -1286,7 +1287,10 @@ polls retry membership in successively smaller, finite UID bands. Oversized
 folders remain walkable without accepting a partial response as a complete
 baseline. UIDNEXT 1 sends no FETCH. Non-final bands flush checkpoint-free pages even
 when sparse: an enterprise user expects later-assigned mail promptly. Response
-order inside each band is server-defined, not date order. The known-UID baseline
+order inside each band follows the first observation for each requested UID.
+The walk folds split FETCH rows before publishing a band and ignores UIDs
+outside it so a user sees one complete record per message. Partition walks
+use the same bounded band sizes and still offer no change checkpoint. The known-UID baseline
 and object obligations remain complete across the walk; only terminal completion
 publishes and commits the folder cursor. A failed band cannot commit a partial
 baseline. A windowless UIDNOTSTICKY inventory walks the way a retained
@@ -1333,8 +1337,8 @@ from the stored baseline to remain eligible for backfill, rather than disappear
 behind an underestimated ceiling.
 
 `inventory_partition_stream` in `account/inventory.rs` redeems a half-open
-`InventoryPartition::Uid` window by selecting once, then issuing exactly
-`UID FETCH from:to-1` (a zero lower endpoint becomes UID 1). Empty windows
+`InventoryPartition::Uid` window by selecting once, then issuing descending
+`UID FETCH` bands within `from:to-1` (a zero lower endpoint becomes UID 1). Empty windows
 validate the epoch and complete without FETCH; the exclusive endpoint
 `u32::MAX + 1` is supported without wildcard operands. A selected epoch mismatch
 or UIDNOTSTICKY terminates with scoped `CursorInvalid` / `RestartScope` before
