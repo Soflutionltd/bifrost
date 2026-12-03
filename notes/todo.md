@@ -37,6 +37,15 @@ not verified against the code. Verification happens when an item is worked.
 Items that leak something or report success for something that did not
 happen, plus one surface gap that matters if the consumer relies on it.
 
+- **Automatic account replacement has no general consumer notification.**
+  `crates/sync/src/engine/reattach/transaction.rs` advances the account
+  generation watch for internal workers on every committed replacement.
+  `AccountControl::CapabilitiesChanged` only fires when capabilities differ.
+  A consumer that keeps a folder open through automatic recovery therefore
+  has no general cutover signal on which to reconsider its view against the
+  replacement topology. The next explicit view update still takes effect.
+  Decide separately whether to expose replacement to consumers and what
+  topology information should accompany it.
 - **An aborted ack writer's store work can outlive its future.**
   `crates/sync/src/engine/teardown.rs`, `crates/sync/src/cursor/store.rs`.
   Detach and failed attach now join an aborted writer before releasing the id,

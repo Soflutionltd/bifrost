@@ -102,10 +102,10 @@ impl ScopeToken {
 
 /// A hint is only valid for the account and scope that received it.
 #[derive(Clone, Copy, Debug)]
-struct ScopeWake {
+pub(crate) struct ScopeWake {
     account: crate::types::AccountGeneration,
     drive: crate::cursor::DriveGeneration,
-    epoch: crate::cursor::LifecycleEpoch,
+    pub(crate) epoch: crate::cursor::LifecycleEpoch,
 }
 
 impl ScopeWake {
@@ -119,26 +119,28 @@ impl ScopeWake {
             && self.drive == cursors.drive_generation(scope)
             && self.epoch == cursors.lifecycle_epoch(scope)
     }
-}
 
-fn wake_scope(
-    tokens: &ScopeTokens,
-    cursors: &CursorRegistry,
-    scope: &CursorScope,
-    account: crate::types::AccountGeneration,
-) {
-    let wake = ScopeWake {
-        account,
-        drive: cursors.drive_generation(scope),
-        epoch: cursors.lifecycle_epoch(scope),
-    };
-    let entries = tokens.lock().expect("poisoned");
-    if let Some(entry) = entries.get(scope)
-        && entry.drive_generation == Some(wake.drive)
-        && !entry.is_cancelled()
-    {
-        // A full mailbox already owes this poll an early turn.
-        let _ = entry.wake.try_send(wake);
+    pub(crate) fn capture(
+        cursors: &CursorRegistry,
+        scope: &CursorScope,
+        account: crate::types::AccountGeneration,
+    ) -> Self {
+        Self {
+            account,
+            drive: cursors.drive_generation(scope),
+            epoch: cursors.lifecycle_epoch(scope),
+        }
+    }
+
+    pub(crate) fn enqueue(self, tokens: &ScopeTokens, scope: &CursorScope) {
+        let entries = tokens.lock().expect("poisoned");
+        if let Some(entry) = entries.get(scope)
+            && entry.drive_generation == Some(self.drive)
+            && !entry.is_cancelled()
+        {
+            // A full mailbox already owes this poll an early turn.
+            let _ = entry.wake.try_send(self);
+        }
     }
 }
 
@@ -307,7 +309,8 @@ impl Multiplexer {
                 } => {
                     match hint {
                         Some(scope) if account.load().generation() == wake_generation => {
-                            wake_scope(&scope_tokens, &cursors, &scope, wake_generation);
+                            ScopeWake::capture(&cursors, &scope, wake_generation)
+                                .enqueue(&scope_tokens, &scope);
                         }
                         Some(_) => {}
                         None => wakes = None,

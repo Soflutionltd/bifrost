@@ -6,8 +6,8 @@ durable scope lineage ("Durable lineage ruling"); a not-sticky folder is
 served from a retained selection whose generation is stable across polls
 ("Link 2b/2c ruling"), and slots rotate fairly when such folders outnumber
 them ("Link 3 ruling"). Both halves of link 3b and links 3c-i, 3c-ii, and 3c-iii-a
-through 3c-iii-c are built. Link 3d is ruled; 3d-i is built and 3d-ii (the
-engine door) remains. Smaller gaps are listed under "Not built".
+through 3c-iii-c are built. Both halves of link 3d are built. Smaller gaps
+are listed under "Not built".
 Owner of the item: BUG-048 in
 `notes/bugs.md`.
 
@@ -293,20 +293,28 @@ collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
          (grant committed when no slot was free),
          `a_viewed_folder_claims_the_first_slot_that_comes_back` (grantee
          not moved). Not pinned by a test: the atomic requeue.
-       - **3d-ii, engine door. Not built.** A `SyncEngine` setter the
-         consumer calls (no engine-only consumer can express a view until
-         then). Constraints from the ruling: (1) do not replay a view across
-         account replacement unless folder continuity is established;
-         IMAP scope ids are mailbox names, so a folder deleted and recreated
-         while disconnected would be promoted on the old view's strength;
-         otherwise require a fresh assertion against the new topology.
-         (2) Order view updates against cutover so a clear during reattach
-         is not overwritten by an older snapshot. (3) Reattach can stage
-         establishments on the replacement before publishing it; if the
-         view is to count there, apply it after discovery and before staged
-         establishment. (4) Bring forward an ordinary, coalesced drive for a
-         newly viewed scope (subject to admission and deferral), so the
-         folder asks, and is queued, before the next vacancy is decided.
+       - **3d-ii, engine door. Built.** `SyncEngine::set_viewed_scopes`
+         synchronously replaces the installed account's view set. An empty
+         slice clears it. A short slot lock orders updates with each other
+         and with the account and topology swap. Updates during staging go
+         only to the installed provider. Cutover forgets the previous set,
+         and the consumer asserts the view again against the replacement
+         topology. Mailbox names alone cannot prove folder continuity, so
+         staged establishments run without replaying views. Newly viewed
+         scopes use the existing coalesced poll wake with account, drive
+         and lifecycle stamps. This lets an open folder check capacity
+         before its next scheduled poll through ordinary admission and
+         deferral. Cursorless scopes keep their existing inventory or
+         recovery obligation. The engine uses the lifecycle epoch to
+         recognize a fresh assertion for a recreated scope.
+         `viewed_scopes_wake_only_newly_viewed_live_polls` failed without
+         enqueueing the wake. `viewed_scopes_stay_on_the_installed_account_during_reattach`
+         failed without forgetting the old set at cutover, because the
+         replacement saw no early poll on the first fresh assertion.
+         Both changes were restored. No further implementation link is
+         needed for the view signal. The lack of a general consumer
+         notification for automatic replacement is filed separately in
+         `notes/todo.md`.
 
 ## Link 3 ruling (2026-12-03)
 
@@ -729,13 +737,10 @@ retained while a slot is free).
   3a, with engine wake consumption in 3b and live drive deferral in 3c-i
   and 3c-ii. Cursorless scoped recovery is in 3c-iii-a and deferred attach
   and post-clear waits are in 3c-iii-b. Reattach is in 3c-iii-c.
-  Foreground priority is 3d: the provider policy is built (3d-i), the
-  engine door remains (3d-ii).
+  Foreground priority is in 3d-i and 3d-ii.
 - Part handles carry no generation; when a per-part reader is wired, minting
   them on a not-sticky folder needs a held spelling (comment at `parts.rs`).
 - UID-watermark polling (`observe`, `list_uids`) of a retained selection.
-- A per-folder foreground signal reachable through the sync engine (3d-ii);
-  the account hook exists.
 
 ## Link 1 implementation decisions
 

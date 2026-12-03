@@ -592,6 +592,7 @@ impl SyncEngine {
         // The slot-wide handle bundle every spawned worker below shares.
         // Cheap to clone; see `SlotContext`.
         let ctx = Arc::new(AccountSlot {
+            viewed_scopes: Default::default(),
             bandwidth_budget: bandwidth_budget.clone(),
             factory: Arc::clone(&factory),
             current: Arc::clone(&current),

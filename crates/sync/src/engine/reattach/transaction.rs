@@ -547,16 +547,26 @@ pub(in crate::engine) async fn reattach_account_paced(
         // cursor minted by the retired connection into this new topology.
         // The replacement is installed together with its generation, so a
         // worker that loads it can never pair it with the retiring one.
-        let installed_generation = ctx.current.load().generation().successor();
-        let previous = ctx.current.swap(Arc::new(crate::types::Incarnation::new(
-            Arc::clone(&next),
-            installed_generation,
-        )));
-        // No await between the swap and this: from here a drop must close the
-        // OLD account (the replacement is live) and promote the provisional
-        // rows instead of rolling them back.
-        guard.swapped(Arc::clone(previous.account()));
-        ctx.cursors.replace_topology_preserving_cursors(&staged);
+        let (installed_generation, previous) = {
+            let mut viewed = ctx
+                .viewed_scopes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let installed_generation = ctx.current.load().generation().successor();
+            let previous = ctx.current.swap(Arc::new(crate::types::Incarnation::new(
+                Arc::clone(&next),
+                installed_generation,
+            )));
+            // No await between the swap and this: from here a drop must close the
+            // OLD account (the replacement is live) and promote the provisional
+            // rows instead of rolling them back.
+            guard.swapped(Arc::clone(previous.account()));
+            ctx.cursors.replace_topology_preserving_cursors(&staged);
+            // A reopened mailbox name can name a different folder. Let the
+            // consumer assert interest after seeing the replacement topology.
+            viewed.clear();
+            (installed_generation, previous)
+        };
         {
             let mut capabilities = match ctx.capabilities.write() {
                 Ok(guard) => guard,

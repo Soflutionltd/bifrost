@@ -122,6 +122,7 @@ impl Harness {
             }
         });
         let ctx = Arc::new(crate::engine::context::AccountSlot {
+            viewed_scopes: Default::default(),
             deferred_schema_reset: Arc::new(crate::engine::DeferredSchemaReset::default()),
             bandwidth_budget: None,
             factory,

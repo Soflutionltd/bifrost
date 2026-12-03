@@ -325,6 +325,7 @@ pub struct ChangesLane {
 pub struct LifecycleLane {
     pub scope_lifecycle_stream: Option<ScopeLifecycleStreamHook>,
     pub scope_wakes: Option<tokio::sync::broadcast::Sender<CursorScope>>,
+    pub viewed_scopes: Mutex<Vec<Vec<CursorScope>>>,
     pub close: Option<CloseHook>,
 }
 
@@ -1036,6 +1037,15 @@ impl Account for StubAccount {
             }
             None => Box::pin(stream::empty()),
         }
+    }
+
+    fn set_viewed_scopes(&self, scopes: &[CursorScope]) {
+        self.lanes
+            .lifecycle
+            .viewed_scopes
+            .lock()
+            .expect("viewed scopes")
+            .push(scopes.to_vec());
     }
 
     fn defer_establishment(&self, scope: &CursorScope) -> bool {

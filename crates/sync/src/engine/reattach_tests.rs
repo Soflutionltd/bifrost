@@ -2347,3 +2347,154 @@ async fn aborted_reattach_capacity_wait_leaves_no_retry_on_the_live_account() {
     assert!(fixture.slot.cursors.snapshot(&waiting).is_none());
     fixture.engine.detach(&fixture.id).await.expect("detach");
 }
+
+#[tokio::test(start_paused = true)]
+async fn viewed_scopes_wake_only_newly_viewed_live_polls() {
+    let folder = |name: &str| CursorScope::Folder(bifrost_types::FolderId(name.into()));
+    let scope = folder("viewed");
+    let sibling = folder("sibling");
+    let checks = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut account = common::StubAccount::new(vec![scope.clone(), sibling.clone()]);
+    account.defer_changes_hook = Some({
+        let checks = Arc::clone(&checks);
+        Arc::new(move |cursor| {
+            checks.lock().expect("checks").push(cursor.scope.clone());
+            true
+        })
+    });
+    account.changes_hook = Some(Arc::new(|_| panic!("deferred changes opened")));
+    let account = Arc::new(account);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::clone(
+        &account,
+    )])))
+    .await;
+    step(1).await;
+    assert_eq!(checks.lock().expect("checks").len(), 2);
+    checks.lock().expect("checks").clear();
+
+    let set_view = |scopes: &[CursorScope]| {
+        fixture
+            .engine
+            .set_viewed_scopes(&fixture.id, scopes)
+            .expect("set view");
+    };
+    set_view(&[scope.clone(), scope.clone()]);
+    step(1).await;
+    assert_eq!(
+        checks.lock().expect("checks").as_slice(),
+        std::slice::from_ref(&scope),
+    );
+
+    set_view(std::slice::from_ref(&scope));
+    step(1).await;
+    assert_eq!(
+        checks.lock().expect("checks").as_slice(),
+        std::slice::from_ref(&scope),
+    );
+
+    set_view(&[]);
+    set_view(&[scope.clone(), sibling.clone()]);
+    step(1).await;
+    let checks = checks.lock().expect("checks").clone();
+    assert_eq!(checks.len(), 3);
+    assert_eq!(
+        checks.iter().filter(|checked| *checked == &scope).count(),
+        2
+    );
+    assert_eq!(
+        checks.iter().filter(|checked| *checked == &sibling).count(),
+        1
+    );
+    assert_eq!(
+        *account.lanes.lifecycle.viewed_scopes.lock().expect("views"),
+        [
+            vec![scope.clone(), scope.clone()],
+            vec![scope.clone()],
+            vec![],
+            vec![scope, sibling],
+        ],
+    );
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
+#[tokio::test(start_paused = true)]
+async fn viewed_scopes_stay_on_the_installed_account_during_reattach() {
+    let scope = CursorScope::Folder(bifrost_types::FolderId("same-name".into()));
+    let staging = CursorScope::Folder(bifrost_types::FolderId("staging".into()));
+    let initial = Arc::new(common::StubAccount::new(vec![scope.clone()]));
+    let mut next = common::StubAccount::new(vec![scope.clone(), staging.clone()]);
+    let staging_started = Arc::new(Notify::new());
+    next.defer_establishment_hook = Some({
+        let staging_started = Arc::clone(&staging_started);
+        Arc::new(move |_| {
+            staging_started.notify_one();
+            true
+        })
+    });
+    let next_checks = Arc::new(AtomicUsize::new(0));
+    next.defer_changes_hook = Some({
+        let next_checks = Arc::clone(&next_checks);
+        Arc::new(move |_| {
+            next_checks.fetch_add(1, Ordering::SeqCst);
+            true
+        })
+    });
+    let next = Arc::new(next);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::clone(&initial),
+        Arc::clone(&next),
+    ])))
+    .await;
+    let set_view = |scopes: &[CursorScope]| {
+        fixture
+            .engine
+            .set_viewed_scopes(&fixture.id, scopes)
+            .expect("set view");
+    };
+    set_view(std::slice::from_ref(&scope));
+
+    let owner = fixture.slot.coverage.establishment_owner(&staging);
+    let held = owner.acquire_preempting().await;
+    let reattach = fixture.engine.reattach(&fixture.id);
+    tokio::pin!(reattach);
+    tokio::select! {
+        () = staging_started.notified() => {}
+        result = &mut reattach => panic!("reattach finished while staging was blocked: {result:?}"),
+    }
+    set_view(&[]);
+    set_view(std::slice::from_ref(&scope));
+    assert_eq!(
+        *initial.lanes.lifecycle.viewed_scopes.lock().expect("views"),
+        [vec![scope.clone()], vec![], vec![scope.clone()]],
+    );
+    assert!(
+        next.lanes
+            .lifecycle
+            .viewed_scopes
+            .lock()
+            .expect("views")
+            .is_empty()
+    );
+
+    drop(held);
+    reattach.await.expect("cutover");
+    step(1).await;
+    assert!(
+        next.lanes
+            .lifecycle
+            .viewed_scopes
+            .lock()
+            .expect("views")
+            .is_empty()
+    );
+    assert_eq!(next_checks.load(Ordering::SeqCst), 1);
+
+    set_view(std::slice::from_ref(&scope));
+    step(1).await;
+    assert_eq!(next_checks.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *next.lanes.lifecycle.viewed_scopes.lock().expect("views"),
+        [vec![scope]],
+    );
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}

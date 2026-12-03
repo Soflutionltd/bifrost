@@ -38,6 +38,9 @@ pub(crate) struct AccountSlot {
     pub scheduler: Scheduler,
     pub factory: Arc<dyn AccountFactory>,
     pub current: Arc<ArcSwap<crate::types::Incarnation>>,
+    /// Orders view updates with each other and with the synchronous cutover.
+    /// Epochs let a fresh assertion of a recreated scope wake its new poll.
+    pub viewed_scopes: std::sync::Mutex<HashMap<CursorScope, crate::cursor::LifecycleEpoch>>,
     /// Monotonic signal bumped after a successful handle swap, carrying the
     /// generation of the incarnation just installed. Long-lived push and
     /// lifecycle streams select on it so they drop the old stream even when

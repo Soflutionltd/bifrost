@@ -1499,6 +1499,17 @@ and the accompanying warning is what tells the consumer to reconcile.
   stream ends. The early turn observes the same admission, pause, throttle
   and recovery rules as a scheduled poll. Only the result of that turn can
   trigger recovery.
+- **Viewed scopes.** `SyncEngine::set_viewed_scopes` synchronously replaces
+  the installed provider's view set. Pass an empty slice to clear it, or
+  several scopes for simultaneous views. Providers can use the set to
+  prioritize local resources. Each newly viewed scope with a live poll
+  task gets the same coalesced, admitted early turn as a provider wake.
+  A user opening a folder should get a capacity check promptly even if
+  its poll has backed off. A scope without a live poll keeps its existing
+  inventory or recovery path. The setter is ordered with cutover. Updates
+  during replacement staging go to the installed provider. After cutover
+  the consumer asserts the view again against the replacement topology,
+  since a reused scope id alone cannot prove folder continuity.
 - **Local capacity deferral** from `Account::defer_changes` ends an admitted
   poll or push drive before it opens the changes stream. The drive releases
   its activity, scheduler admission and cursor lease. The installed cursor

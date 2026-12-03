@@ -1170,7 +1170,11 @@ session of its own and serves every lane of that folder from it.
   counting parked members and unused permits, since one must remain for
   ordinary work. The sync engine uses the hint to bring forward the
   waiting folder's ordinary poll.
-- Viewed folders. `Account::set_viewed_scopes` replaces the set of folders
+- Viewed folders. Consumers using the sync engine call
+  `SyncEngine::set_viewed_scopes` to record the view and bring forward an
+  ordinary poll for a newly viewed folder with a live poll task. Assert
+  the view again after account replacement against the new topology.
+  `Account::set_viewed_scopes` replaces the set of folders
   the user is viewing; each is bound to the registry incarnation current at
   the call, so a folder deleted and recreated under the same name is not
   promoted, and a folder the registry does not know is ignored. The next

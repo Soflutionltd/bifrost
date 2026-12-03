@@ -1068,6 +1068,44 @@ impl SyncEngine {
             .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))
     }
 
+    /// Replace the scopes the user is viewing on the installed account.
+    /// Pass an empty slice to clear the view. Newly viewed scopes with live
+    /// poll tasks are offered an early turn under their usual admission and
+    /// capacity checks. The call records interest synchronously and needs no
+    /// Tokio runtime.
+    ///
+    /// After account replacement, assert the view again against its topology.
+    /// A folder name alone cannot establish continuity across replacement.
+    pub fn set_viewed_scopes(
+        &self,
+        account_id: &AccountId,
+        scopes: &[CursorScope],
+    ) -> Result<(), Error> {
+        let slot = self.slot(account_id)?;
+        let mut viewed = slot
+            .viewed_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = slot.current.load_full();
+        let mut next = HashMap::with_capacity(scopes.len());
+        let mut wakes = Vec::new();
+        for scope in scopes {
+            let wake =
+                crate::multiplexer::ScopeWake::capture(&slot.cursors, scope, current.generation());
+            if next.insert(scope.clone(), wake.epoch).is_none()
+                && viewed.get(scope) != Some(&wake.epoch)
+            {
+                wakes.push((scope, wake));
+            }
+        }
+        current.as_ref().as_ref().set_viewed_scopes(scopes);
+        *viewed = next;
+        for (scope, wake) in wakes {
+            wake.enqueue(&slot.scope_tokens, scope);
+        }
+        Ok(())
+    }
+
     /// Acknowledge a publication after committing its items to the consumer store.
     /// Persist the token with that transaction using `encode_ack_token` when
     /// acknowledgement may need to replay after a writer restart.
