@@ -302,6 +302,61 @@ generation). Needs a multi-observation entry (each observation's domain and
 target, a repair binding to one, discharge only when all are accounted for),
 which touches the ledger codec.
 
+## BUG-504 - A page proof claims the whole domain for the part of it a walk has covered
+
+**Reported by:** the walk-generation ordering ruling (traced from source in
+codex spar 01a23e28, not reproduced).
+
+`DebtLedger::record_proof` (`crates/sync/src/cursor/ledger.rs`) discharges any
+open entry whose domain a `Complete` report's domain covers, at an equal or
+newer generation. That is only sound if the domain is covered by what the
+acknowledged enumeration actually walked. Two producers report more:
+
+- IMAP inventory (`crates/imap/src/account/inventory.rs`, the stream adapter)
+  stamps each page with only the obligations drained since the previous page,
+  over the whole folder or UID-window domain. Page 2 `Degraded(k)` then page 3
+  `Complete(folder)` at the same generation durably discharges `k`; so does a
+  LATER walk's clean early page before it reaches `k`. The fixed backfill plan
+  rewalks the partition after an interruption, so the repair obligation is
+  erased rather than the object made unreachable, but nothing re-raises it
+  until a walk reaches `k` again and the repair planner stops selecting it.
+- Graph REST inventory (`crates/graph/src/account/inventory.rs` `coverage_of`,
+  `delta.rs`) resumes a delta walk from an acknowledged next link at a fresh
+  generation and still reports `Full`. A waived barrier crossed before the
+  resume becomes a waived, unresolved entry behind the resume point, and the
+  resumed walk's first clean page marks it discharged: a coverage record
+  claiming proof for accepted loss. No unwaived object debt was found on that
+  path (Graph REST raises only an id-less barrier).
+- Gmail and Graph report every page over `CoverageDomain::full(scope)`, so a
+  clean first page records `Full` at the walk's generation for a prefix. If
+  another open target keeps that proof retained, debt the same walk raises on
+  a later page is discharged by it at the next proof sweep in the scope (the
+  earlier-proof order of the same over-claim). Not traced to a sweep trigger
+  in a bundled flow.
+
+Strict generation ordering was weighed and refused: it closes neither case
+(the next walk's prefix over-claims at a newer generation). The fix is on the
+producer side, a `Complete` domain that describes what this walk covered
+(cumulative obligations at least, and a domain bounded by the resume point
+and the acknowledged boundary), or an engine rule that a page report proves
+only the prefix it rides.
+
+## BUG-505 - A region recovery whose entries never reached a consumer still discharges the region
+
+**Reported by:** the split-residue fix (latent: no bundled provider emits
+`RegionRecovered`; traced from source in codex spar 01a23e28).
+
+`crates/sync/src/repair.rs` turns `InventoryRepairOutcome::RegionRecovered {
+entries, proof }` into the same `RepairResolution::Replaced` a proof-only
+`Replaced` outcome produces, and queues the entries' ids for publication. When
+no numbered receiver takes them, the writer applies the resolutions with
+`published_and_acknowledged = false`
+(`crates/sync/src/engine/writer/repair.rs`), and only `Recovered` checks that
+flag: the `ExactReplay`, `CoveredBy` or `Partitioned` proof discharges the
+region although the recovered objects were never delivered. The resolution
+needs to say whether its proof depends on delivering recovered ids, and such a
+proof must wait for the acknowledgement as `Recovered` does.
+
 ## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 
 **Reported by:** the Graph thread-search fix (latent; traced from source, not
@@ -337,43 +392,44 @@ parse: comments (`application/pdf (invoice)`), a bare HTAB after a
 semicolon, an empty quoted string (`example=""`), and a quoted-pair in a raw
 multipart Content-Type (refused deliberately, because the parser ends a
 quoted string at an escaped quote and can expose a hidden `boundary`). A
-fold inside a quoted parameter value turns its HTAB into SP. Separately, the
-structured `MultiPart` path (`validate_multipart_headers` in
-`crates/smtp/src/message/mimebody.rs`) re-sets `boundary` but keeps an RFC
-2231 `boundary*`, which a reader prefers, so the emitted delimiter and the
-advertised one can differ. The fix is an owned Content-Type grammar (or the
-`bifrost-mime` parameter parser) with a canonical writer, used by every
-door.
+fold inside a quoted parameter value turns its HTAB into SP. The structured
+`MultiPart` path now strips `boundary*` with `boundary` and refuses a
+quoted-pair, but its boundary edit is still a string splice reparsed by the
+`mime` crate. The fix is an owned outbound Content-Type grammar with a
+canonical writer, used by every door (smtp `ContentType`, both multipart
+paths, and the renderer's attachment classification in
+`crates/mime/src/render.rs`, which accepts only a bare `token/token` essence
+until then). The tolerant inbound `bifrost-mime` parser cannot serve: it
+falls back on malformed input and resolves RFC 2231 parameters.
 
-## BUG-490 - The shared renderer base64-encodes message/rfc822 attachments
-
-**Reported by:** SMTP digest, raw-edit and CTE-case fix (cold review, lateral).
-
-The attachment path in `crates/mime/src/render.rs` keeps the attachment's
-media type and always base64-encodes its bytes. For a forwarded `.eml`
-(`message/rfc822`) that is illegal (RFC 2046 section 5.2.1 allows only 7bit,
-8bit or binary), and both IMAP submission
-(`crates/imap/src/account/compose/`) and Gmail draft rendering
-(`crates/google/src/account/pim/compose.rs`) send what it renders. The
-SMTP builders enforce the same media-type policy (`LiteralFallback` in
-`crates/smtp/src/message/body.rs`); the renderer should choose 7bit or 8bit
-for identity-only types, or refuse.
-
-## BUG-491 - Nested 8bit or binary content is not checked against its enclosing transfer domain
+## BUG-491 - A message declaring binary is sent over DATA by the typed send path
 
 **Reported by:** SMTP digest, raw-edit and CTE-case fix (cold review, lateral).
 
-In `crates/smtp/src/message/`, a child part's transfer encoding is checked
-only against its own media type. An 8bit child with non-ASCII bytes (or a
-binary one with NUL) inside a multipart that declares no
-Content-Transfer-Encoding, which means 7bit, serializes an entity whose
-declared domain its own bytes violate (RFC 2045 section 6.4), at any depth;
-the multipart/digest gate inherits this for an untyped 8bit child. Related
-transport gap: an ASCII body declared `binary` does not trip the transport's
-`!email.is_ascii()` heuristic, so BDAT with BINARYMIME is not selected for
-it (`crates/smtp/src/transport/`). Also open: a 7bit raw body with a
-non-multipart Content-Type other than plain text (`text/html`,
-`message/rfc822`) builds without MIME-Version and may lose it on edit,
-which `reference/smtp.md` documents as the 7bit path preserving its
-absence; whether any explicit Content-Type should force MIME-Version 1.0
-needs a ruling.
+`Transport::send` and `AsyncTransport::send` (`crates/smtp/src/transport/mod.rs`)
+format the `Message` and hand the bytes to `send_raw`, which uses DATA. A
+message whose root (or, now that the message gate settles nested transfer
+domains, any part) declares `binary` therefore never gets BDAT with
+`BODY=BINARYMIME`: a binary body holding a NUL is ASCII, so the envelope's
+`!email.is_ascii()` heuristic adds nothing, and one holding a high octet gets
+`BODY=8BITMIME`, which is still wrong for binary. Proposed fix: carry the
+settled root transfer domain on `Message` and have the typed DATA path
+refuse a binary message before submission (or dispatch it to BDAT when the
+server advertises CHUNKING and BINARYMIME), for both traits; the explicit
+`send_raw_bdat` path stays the remedy.
+
+## BUG-495 - An 8bit message/rfc822 part with UTF-8 headers is submitted without SMTPUTF8
+
+**Reported by:** the attachment-encoding and transfer-domain fix (codex spar
+01a23e27, lateral; traced from source, not reproduced).
+
+The SMTP body builders choose 8bit for a `message/rfc822` body or part that
+holds non-ASCII (`crates/smtp/src/message/body.rs`, identity-only automatic
+selection). If those octets are raw UTF-8 in the encapsulated message's
+header fields, that is internationalized header content (RFC 6532 section
+3.7), which needs SMTPUTF8 even with an ASCII envelope. The envelope logic
+(`crates/smtp/src/transport/smtp/client/envelope.rs`, `mail_options`) asks
+for SMTPUTF8 only for a non-ASCII envelope and adds just `BODY=8BITMIME`
+for a non-ASCII message. Candidate fixes: refuse or retype such a part, label
+it `message/global` (which permits base64), or have the typed send path
+request SMTPUTF8 when the message declares internationalized content.

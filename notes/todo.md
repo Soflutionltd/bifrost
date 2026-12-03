@@ -271,50 +271,82 @@ face.
   admission trigger (a fresh definitive refusal as an eligibility rule, and a
   route back into admission when access returns), distinct from the deferral
   evidence of a reader, purge or capacity wait.
-- **Graph promotes an all-refused push ask to `Err` for transport faults
-  too.** `crates/graph/src/account/push/dispatch.rs` turns an ask whose every
-  scope failed into `Err`, and `push/common.rs` does the same for EWS
-  translation and protocol failures, so the engine cannot tell a standing
-  per-scope refusal (which should be a handle-less `Ok`) from an operational
-  fault. Sync's reopen now absorbs an `Err` from its best-effort ask for
-  never-covered scopes, but its RECREATE ask still aborts on it, and a public
-  `subscribe_push` that Graph refuses entirely records no intent.
-- **An orphan push handle retried against a later instance can delete that
-  instance's live subscription.** IMAP mints `imap-idle-{n}` from a counter
-  that starts at 1 on every account instance
-  (`crates/imap/src/account/push.rs`), and the reattach teardown and the
-  orphan timer (`crates/sync/src/engine/orphan_teardown.rs`) send a carried
-  orphan's handle to whatever instance is current. The replacement may have
-  minted the same string, so the "retry is a no-op on a newer connection"
-  premise in the reattach teardown comment is false for IMAP: the delete
-  removes the replacement's watch while its registry row still claims it.
-  Cleanup needs the issuing instance, or handles unique across instances.
-- **`push_subscribe`'s doc calls the engine registry teardown bookkeeping
-  recording only succeeded scopes.** `crates/types/src/account.rs` still says
-  so; the registry also holds every requested scope as push intent, which
-  reattach reads. The polling-safety claim beside it still holds.
-- **A queued `DisableScope` can quarantine a cursor restored since.**
-  `crates/sync/src/push/supervisor.rs` queues a push `UnitFailed`'s directive
-  as `ReopenRequest::Recovery` stamped only with the incarnation; a poll
-  source does the same. If an establish-if-absent re-establishes the scope
-  first, the queued directive passes the incarnation check and deletes the
-  fresh cursor (and now withdraws push again). IMAP drops a refusal whose own
-  attempt spans a withdraw or restore, but cannot see the queue. A lifecycle
-  epoch in the directive is not enough: a quarantine now moves the epoch, so
-  it closes disable, restore, old disable, but a cursorless scope restored at
-  the same epoch, or any delete and reinsert that keeps it, still passes. The
-  key is the registry's `ScopeIncarnation` (minted on every reinsertion,
-  stable across cursor advancement) plus the account generation, taken from
-  the failed operation itself, with absence representable for a producer
-  that fails while the scope is cursorless; sampling at send, receipt or
-  dispatch can attach the replacement's identity. The poll producer
-  (`crates/sync/src/multiplexer/mod.rs`) has drive attribution in hand before
-  it builds the request; push needs it from the unit attempt. The deferred
-  attach producer now carries its scope and epoch (`RecoveryContext::attributed`),
-  which closes the quarantine case for it but not the same-epoch case (its
-  walk fails and releases the owner, a repair installs the scope, the old
-  failure then dispatches). Neighbour of the section 5 entry on
-  consumer-injected terminations lacking incarnation attribution.
+- **Gmail answers an all-refused push ask with `Err`.**
+  `crates/google/src/account/push.rs` (`push_subscribe`) refuses a nonempty
+  list holding only non-`Account` scopes with the first scope's error, though
+  the same scopes go on the failed lane beside `CursorScope::Account`. The
+  `push_subscribe` contract in `crates/types/src/account.rs` now makes a
+  request whose every scope is refused for its own reason a handle-less `Ok`
+  (Graph, IMAP and JMAP answer so), so Gmail loses the other verdicts and
+  `Engine::subscribe_push` records no intent for it. Found by the cold review
+  of the Graph all-refused change; the crate was owned by another agent then.
+- **Sync comments still describe the old push-handle premises.**
+  `crates/sync/src/engine/reattach/transaction.rs` (the RETRY ask) says Graph
+  answers an all-refused ask with `Err`, which is now true only for an
+  operational fault; `crates/sync/src/engine/reattach/guard.rs` says Graph,
+  IMAP and JMAP keep handle state in the instance so a retry on a newer one is
+  a no-op, which was never true for Graph (handles carry subscription ids)
+  and is true for IMAP and JMAP only now that their handles are random; and
+  `reference/sync.md` (orphan retry, "accepted limit") says IMAP and JMAP
+  answer an unknown handle without touching the wire, which JMAP now does but
+  did not. Reword to the per-provider facts in `reference/graph.md`,
+  `reference/imap.md` and `reference/jmap.md`.
+- **A partly translated EWS subscribe hides an outage or lost authorization
+  from the reopen.** `crates/graph/src/account/push/ews.rs` registers the
+  translated scopes and returns `Ok` with the failed chunks' transport,
+  throttle or `AuthLost` errors on the failed lane. Reopen's RECREATE ask
+  (`crates/sync/src/engine/reattach/transaction.rs`) reads only the handle,
+  so it commits degraded push with no reauthorization prompt and no pacing,
+  and the failed scopes wait for the next reopen. Predates the all-refused
+  change (which only fixed the zero-success case). Either the provider fails
+  the request when an operational fault touched coverage the caller held, or
+  the engine reads failed-lane recovery on RECREATE.
+- **Two throttled EWS chunks promote the lower position's hold, not the
+  longer one.** `promotion_rank` in `crates/graph/src/account/push/common.rs`
+  prefers a throttled failure but breaks ties by submission position, and the
+  engine paces only from the promoted error's own hold, so a longer
+  `Retry-After` on the other chunk is lost. Narrow; merge holds or rank by
+  hint if it is ever seen.
+- **IMAP `push_subscribe` answers an empty scope list `Ok` and commits before
+  validating its ledger.** `crates/imap/src/account/push.rs` returns a
+  handle-less `Ok` for `[]`, where the trait reserves `Err` for an empty list
+  (Graph and JMAP refuse it), and inserts the subscription and wakes workers
+  before `finalize` and `PushSubscription::new`, so their (currently
+  unreachable) failure would return `Err` over a live watch. Reported by the
+  spar on the push-handle change.
+- **A queued push or deferred-walk `DisableScope` can still quarantine a
+  cursor restored since.** Poll and push-reconciler drives now stamp
+  `Stamp::Scope` (scope incarnation and epoch, `reference/sync.md`), so their
+  directives are fenced; three producers are not. (1) The push lane
+  (`crates/sync/src/push/supervisor.rs`) has no unit-attempt identity, and
+  sampling at receipt is too late: IMAP's NOTIFY path validates a batch of
+  refusals and yields them one at a time, so a restore between two yields
+  would hand the second refusal the replacement's identity. Declining a stale
+  push refusal is also not enough by itself: the provider-side exclusion
+  stays (IMAP `push_restore_scope` clears only a withdrawn folder), so the
+  cursor survives with the folder silently out of push. A fix needs the
+  provider to attribute the unit outcome to the subscription attempt, plus a
+  rule for that exclusion's lifetime. (2) The deferred inventory worker
+  carries scope and epoch only (`RecoveryContext::attributed`); a cursorless
+  attribution cannot be validated under the reopen lock because a walk
+  installs under the establishment owner, and "cursorless at epoch E" has an
+  ABA (install, then a restart that deletes and parks) that only the delete
+  generation could fence. (3) Campaign, read-back and direct-call directives
+  carry the account generation only, and a producer whose directive targets a
+  scope other than the one it drove falls back to that too. Neighbour of the
+  section 5 entry on consumer-injected terminations lacking incarnation
+  attribution.
+- **The strategy-downgrade tail can restart a scope replaced within the same
+  account generation.** `crates/sync/src/engine/recovery/dispatch.rs` now
+  fences a later account replacement (`restart_account` returns the
+  generation it installed), but between the cutover and the tail retaking the
+  reopen lock another directive can restart the scope without moving the
+  account generation, and the tail then resets that fresh cursor. A fix would
+  give the tail the cutover's disposition of the scope (carried, freshly
+  established, cursorless), or move the scope obligation into the cutover.
+  Separately, the strategy warning is broadcast before `restart_account` can
+  decline the request as stale or exhaust its budget, so a declined downgrade
+  is still announced. Reported by the spar on the dispatch attribution change.
 - **Worker producers still wait on a parked, saturated reopen channel.** The
   campaign hand-off no longer does (`DirectiveForwarder`,
   `crates/sync/src/engine/bulk.rs`). The deferred-attach worker's two
@@ -412,7 +444,7 @@ face.
   `establish_if_absent`'s first check, `condemn_absent` and the capacity
   branch of `defer_scope_establishment`
   (`crates/sync/src/engine/recovery/scoped.rs`), and the `RestartScope` arm
-  (`restart_or_park`) in `crates/sync/src/engine/recovery/dispatch.rs`. The
+  (`repair_or_park`) in `crates/sync/src/engine/recovery/dispatch.rs`. The
   installed cursor may descend from the very row the directive rejected, and
   nothing proves a later poll reproduces the failure. (Restarts declined
   after the decision are fenced: their record is written under the owner.)
@@ -429,25 +461,11 @@ face.
   a later repair that superseded it, and (2) reattach recognising a carried
   cursor with an outstanding condemnation and keeping that obligation
   actionable after the swap. Also: `restart_scope_admitted`
-  (`crates/sync/src/engine/recovery/scoped.rs`) reads a fresh epoch before
-  awaiting the establishment owner and deletes the registry entry after it,
-  so a provider retirement landing in between is restarted over; it should
-  carry the obligation's epoch into the delete.
-- **The strategy-downgrade tail has no replacement identity for an
-  unstamped request.** Its post-restart generation check
-  (`crates/sync/src/engine/recovery/dispatch.rs`) only fences a stamped
-  request; `restart_account` returns a `bool`, not the generation it
-  installed. The consumer push sink forwards any accepted directive as
-  `Stamp::Unattributed`, including a cursor-scoped `DowngradeStrategy`, and a
-  deferred walk's inline `ctx.recover` can restart the account independently,
-  so the tail can restart a healthy cursor on an incarnation a later restart
-  installed. Reported by the spar on the tail's decline fix.
-- **A declined `DowngradeCapabilityForScope` of a cursorless scope parks
-  nothing.** Its arm in `crates/sync/src/engine/recovery/dispatch.rs` returns
-  `RecoveryFollowUp::None` when `begin_scope_repair` declines under a pause,
-  relying on the poll to re-raise the directive; a cursorless scope has no
-  poll. Parking a `Restart` would repair it but skip the downgrade warning,
-  which is announced only when the repair starts.
+  (`crates/sync/src/engine/recovery/scoped.rs`) now acts at the attributed
+  epoch and rechecks it under the establishment owner, but only for an
+  attributed request (a scope-stamped drive, a deferred walk); an
+  account-stamped one still reads a fresh epoch before awaiting the owner, so
+  a provider retirement landing in between is restarted over.
 
 Narrow edge cases, audits with no known defect, and design work.
 
@@ -493,15 +511,6 @@ Narrow edge cases, audits with no known defect, and design work.
   terminal cursor can land after the newer one's. Predates scope lineages;
   reported by a cold review of the lineage change. Either take the owner
   inside the public entry points or narrow them.
-- **A control's durable-checkpoint snapshot can name rows a lineage begin
-  deleted.** `crates/sync/src/control.rs` (the acknowledged-checkpoint set
-  `pause` and `checkpoint_now` report) and `crates/sync/src/engine/writer/lineage.rs`
-  (`begin_lineage` purges the scope's cursor and backfill rows). After G
-  checkpoints are acknowledged and a begin moves the scope to H, a pause before
-  the first H acknowledgement reports the deleted G change cursor and backfill
-  partitions as durable, and partitions absent from H can linger in the
-  snapshot after H acknowledges. Reported by a cold review of the lineage
-  change; drop the scope's entries when a begin commits.
 
 - **`HydratedObjectKind::FlagsOnly` has no carrier for a server version.**
   A flags-only hydration (`crates/jmap/src/sync/hydrate.rs`) cannot return the
@@ -519,32 +528,14 @@ Narrow edge cases, audits with no known defect, and design work.
   the retention sweep's `PageRange` / `ProviderRegion` arms scan their scope's
   targets. Fine while one scope holds few same-kind proofs; revisit if a
   provider makes one bucket large.
-- **Restart can reissue a generation an outstanding receipt already carries**
-  (medium, latent). `PendingCoverage::from_durable_ledger` seeds the next
-  generation from `DebtLedger::latest_generation`, the max over durable rows.
-  `record_proof` drops a proof with no open target, which can be the only
-  holder of the highest generation, and generations minted but never
-  acknowledged are in no row at all. After restart a fresh walk can be issued a
-  generation at or below one a saved acknowledgement token carries; replaying
-  that token (a replayable change receipt carrying a covering proof) uses its
-  original generation, so its proof can outrank, and discharge, debt raised by
-  the newer walk. Persisting a maximum only when the
-  ledger is written does not close it: every generation a receipt carries must
-  be covered by a durable high-water mark before the receipt can escape, or
-  generations must be ordered by a durable attachment epoch. Found while ruling
-  that repair mutators do not prune proofs (which would widen this).
-- **A residual child can be discharged by a retained union containing the
-  split's own proofs** (medium, latent; no bundled provider emits
-  `Partitioned`). `replace_obligation` records the split's `proved` domains,
-  then inserts children with the PARENT's domain and the split's generation.
-  If another open target in the scope keeps those proofs (plus an earlier
-  proof that fills the split's gap) alive, the next unrelated `record_proof`
-  discharges the child by that union, though the split reported it owed.
-  Neither `classify_progress` nor the swap relates proved domains to residual
-  children spatially. Reproduction: parent `[0,10)` and another target
-  `[0,20)` open; accept `[0,5)` at a generation at least the split's captured
-  one; split the parent proving `[5,10)` with an object child observed in
-  `[0,5)`; record an unrelated proof.
+- **A standalone writer's generation allocator is not seeded from its
+  ledger.** `WriterHandle::spawn` (`crates/sync/src/engine/writer/handle.rs`)
+  takes the allocator `SyncControl::new` starts at zero, and the writer's lazy
+  ledger load (`crates/sync/src/engine/writer/mod.rs`) never raises it, while
+  engine-managed attach seeds it through `restore_proof_order`. Split residue
+  now raises the floor itself before minting, so the repair path is safe; any
+  other generation issued on that path sits below restored debt and cannot
+  discharge it. Found by the split-residue review; seed at the lazy load.
 
 - **Graph `close` cannot certify late EWS releases.** A `PushTasks::join`
   covers the tasks tracked when it starts and gives up waiting after five
@@ -646,15 +637,6 @@ Narrow edge cases, audits with no known defect, and design work.
   with its own `CheckpointStore` method), which only helps a backend whose
   failure modes are independent of the ledger's. A restart's change-lane mark
   has the same residue.
-- **A proof and a rediscovery at the same generation are not ordered.**
-  `record_proof` and `retain_contributing_proofs`
-  (`crates/sync/src/cursor/ledger.rs`) let a proof discharge an entry at an
-  equal generation. If a walk's `Complete` page can reach the ledger after a
-  LATER page of the same walk re-raised a key in that domain (through a
-  different stream, a carry, or a folded admission that accrued the debt
-  first), the earlier proof closes the later observation. Either a producer
-  invariant rules the sequence out, or the proof test needs an in-walk order.
-  Raised in the per-report stamp spar; not traced to a reachable sequence.
 - **A ceilinged ack-path discard can delete rows a newer attempt already
   read.** `discard_backfill` in `crates/sync/src/engine/writer/reset.rs` asks
   `backfill_minted_after` whether a newer attempt exists, which only sees
@@ -663,8 +645,23 @@ Narrow edge cases, audits with no known defect, and design work.
   read the resume row and be inside its first provider call when the old
   walk's `WalkNotWhole` marker acknowledgement deletes every row. The newer
   walk resumes past the hole it never replays, and an `OpenPages` plan can then
-  land a completion marker over it. The attempt needs an identity at resume
-  read, not at first mint.
+  land a completion marker over it. Refused in December 2026: a resume-read
+  ordering stamp (the writer samples `backfill_floor` in `get_backfill`, a
+  ceilinged discard spares rows read after its marker was minted) orders events
+  but carries no ownership or validity, and it makes the opposite case worse: a
+  newer walk that read the OLD walk's row past a known hole would be protected
+  and continue past the hole, and leaving the request outstanding does not make
+  it replay. The converse race stands too: a delete that proceeds fences only
+  `ceiling + 1`, so a walk that read its prefix earlier stays current, and
+  `backfill_minted_after` is sampled before the store awaits. The real residue
+  is resume validity, two cases: a loss known when a walk acquires its resume
+  position must stop it adopting the suspect prefix, and a loss found after
+  adoption must revoke that dependency and force replay before the dependent
+  walk commits progress or completion, while replacement progress earned
+  independently stays protected from the old discard. Touches
+  `crates/sync/src/engine/backfill.rs` (resume adoption),
+  `crates/sync/src/cursor/coverage.rs` (an attempt identity the ack-side
+  discard can compare) and `crates/sync/src/engine/writer/acknowledge.rs`.
 - **No operator action releases a barrier block without waiving the loss.**
   `OperatorDecision` has `Block` and `Waive` only. A block on a region that
   has since vanished (deleted mail, or an account schema reset that re-minted
