@@ -21,7 +21,7 @@ use crate::{AckOutcome, AckRejection, CompletionRefusal};
 
 pub use handle::WriterHandle;
 use ledger_ops::persist_ledger_only;
-pub(crate) use protocol::{AckRequest, BeginFailure, OperatorDecision, WriterRequest};
+pub(crate) use protocol::{AckRequest, BeginFailure, OperatorDecision, ScopeReset, WriterRequest};
 use provisional::{ProvisionalMap, ProvisionalRows};
 use repair::RepairPairing;
 use reset::discard_backfill;
@@ -232,7 +232,7 @@ impl Writer {
             // deletion is known.
             if let WriterRequest::ResetScope {
                 scope,
-                delete_backfill: true,
+                kind: ScopeReset::Deletion,
                 ..
             } = &request
             {
@@ -240,6 +240,20 @@ impl Writer {
                 for lane in PurgeLane::ALL {
                     self.latched_purges.insert((scope.clone(), lane));
                 }
+            }
+            // A restart refused here condemned its change row all the same.
+            // Latched so the first load carries the mark: otherwise a later
+            // ledger write of this attachment would land without it, and a
+            // detach before the restart's retry would hand the next attachment
+            // the row to resume.
+            if let WriterRequest::ResetScope {
+                scope,
+                kind: ScopeReset::Restart,
+                ..
+            } = &request
+            {
+                self.latched_purges
+                    .insert((scope.clone(), PurgeLane::Change));
             }
             match self.store.get_ledger(&self.account_id).await {
                 Ok(mut ledger) => {
@@ -268,7 +282,7 @@ impl Writer {
                     // latch; the rest is owed at the first load.
                     if let WriterRequest::ResetScope {
                         scope,
-                        delete_backfill: true,
+                        kind: ScopeReset::Deletion,
                         ..
                     } = &request
                     {
@@ -418,11 +432,9 @@ impl Writer {
             WriterRequest::ResetAccountForSchemaRecovery { done } => {
                 self.reset_account_for_schema_recovery(done).await;
             }
-            WriterRequest::ResetScope {
-                scope,
-                delete_backfill,
-                done,
-            } => self.reset_scope(scope, delete_backfill, done).await,
+            WriterRequest::ResetScope { scope, kind, done } => {
+                self.reset_scope(scope, kind, done).await;
+            }
         }
     }
 }

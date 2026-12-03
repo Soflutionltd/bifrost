@@ -29,6 +29,23 @@ pub(crate) struct AckRequest {
     pub complete: Option<oneshot::Sender<Result<crate::AckOutcome, Error>>>,
 }
 
+/// Why a scope's durable rows are being reset, which decides what the reset
+/// deletes and what it owes if a delete is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScopeReset {
+    /// The change cursor is condemned: owed a change-lane purge mark before
+    /// the delete, so a refused delete never leaves it resumable, in this
+    /// attachment or the next. Backfill is preserved.
+    Restart,
+    /// The scope leaves service (quarantine, or a scope that vanished from a
+    /// reattach's discovery). Same delete as a restart, but no mark: a
+    /// surviving row of a vanished scope is valid to resume if the scope is
+    /// rediscovered, and a refused delete is a benign leak.
+    Disable,
+    /// A provider deletion: both lanes, each owed a purge mark.
+    Deletion,
+}
+
 impl std::fmt::Debug for AckRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AckRequest")
@@ -209,7 +226,7 @@ pub(crate) enum WriterRequest {
     /// rows are deleted, so a late acknowledgement cannot revive them.
     ResetScope {
         scope: CursorScope,
-        delete_backfill: bool,
+        kind: ScopeReset,
         done: oneshot::Sender<Result<(), Error>>,
     },
     /// Record a walk that stopped at a region the cursor may not cross.
@@ -389,14 +406,10 @@ impl std::fmt::Debug for WriterRequest {
             Self::ResetAccountForSchemaRecovery { .. } => {
                 f.write_str("ResetAccountForSchemaRecovery")
             }
-            Self::ResetScope {
-                scope,
-                delete_backfill,
-                ..
-            } => f
+            Self::ResetScope { scope, kind, .. } => f
                 .debug_struct("ResetScope")
                 .field("scope", scope)
-                .field("delete_backfill", delete_backfill)
+                .field("kind", kind)
                 .finish(),
             Self::ApplyRepair { resolutions, .. } => f
                 .debug_struct("ApplyRepair")

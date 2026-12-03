@@ -379,31 +379,28 @@ face.
 
 ## 5. Low priority
 
-- **An owed scope purge is forgotten at detach.** The slot's purge record
-  (`DeferredScopeRepairs::owe_purge`, `crates/sync/src/engine/recovery/parked.rs`)
-  keeps a restart whose durable reset failed from reading its condemned row
-  for the rest of the attachment, but it lives in memory. A detach (or process
-  exit) before a purge commits hands the next attachment the row with no
-  record, and attach resumes it. Closing it needs the condemnation recorded
-  durably outside the failing delete (a ledger mark the writer settles before
-  any read, like the deletion-purge table), which is writer and store work.
-- **A reattach resumes a row an old incarnation's unrun restart condemned.**
-  A `Restart` parked under a pause or capacity decline before any reset ran
-  (`crates/sync/src/engine/recovery/parked.rs`, generation-stamped) is
-  declined after a reattach, and the replacement's discovery walk in
-  `crates/sync/src/engine/reattach/transaction.rs` resumes the stored row.
-  Failed purges are honoured across the cutover (the slot record), but a
-  condemnation whose reset never started is not recorded anywhere a
-  replacement reads. Decide whether a condemnation is a fact about the row
-  (record it at decline time) or about the connection that observed it.
-- **A deferred attach `EstablishIfAbsent` from an item never parked on
-  capacity carries no incarnation.** `crates/sync/src/engine/attach.rs` sends
-  `generation: parked_generation`, which is `None` until the item has been
-  requeued for capacity, and `establish_obligation`
-  (`crates/sync/src/engine/supervisor.rs`) checks the incarnation only when it
-  is `Some`. Such a request can reach the replacement after a reattach; the
-  epoch and absence checks still apply. Stamping the generation the item was
-  last walked or recorded under would close it.
+- **A restart condemnation that never reached a durable ledger is forgotten
+  at detach.** A failed restart reset now owes a change-lane purge mark in
+  the writer's ledger (`reset_scope` in
+  `crates/sync/src/engine/writer/reset.rs`), so a refused delete survives a
+  detach. Two cases still live only in the slot's memory
+  (`DeferredScopeRepairs` in `crates/sync/src/engine/recovery/parked.rs`):
+  a restart whose ledger writes were all refused before the detach, and a
+  `Restart` parked under a pause or capacity decline that never ran before
+  the detach. Either hands the next attachment the condemned row to resume.
+  The first needs a record outside the ledger write path (the deletion
+  tombstone question below). The second needs the park to send the writer
+  a mark, which moves the delete from the restart to the next read.
+- **A parked restart can lose to a deferred walk already past its record
+  check.** A deferred-attach walk in `crates/sync/src/engine/attach.rs` that
+  passed its `owes_purge` check holds the scope preemptibly and is not
+  preempted when recovery parks a `Restart` for the same scope on a pause or
+  capacity decline (`defer_scope_establishment`,
+  `crates/sync/src/engine/recovery/scoped.rs`). The walk can install its
+  cursor, possibly derived from the condemned row. The parked wake then finds
+  the scope registered and exits. Parking a restart takes no establishment
+  owner and raises no fence. Closing it needs the condemnation accepted
+  under the scope's owner, so that it fences the in-flight installer.
 
 Narrow edge cases, audits with no known defect, and design work.
 
@@ -583,7 +580,8 @@ Narrow edge cases, audits with no known defect, and design work.
   next scope recovery or reattach. Relatedly, a change-lane delete the store
   keeps refusing still fails the attach preflight read
   (`crates/sync/src/engine/attach.rs`), which aborts attach for the whole
-  account; surviving that needs a typed purge failure handled at the scope
+  account. That now applies to a restart's durable change-lane mark too, not
+  only to a deletion's. Surviving it needs a typed purge failure handled at the scope
   boundary, since answering absent would only move the failure to
   `PersistEstablished`. A retry owner must not re-run the original
   unconditional deletion after a newer establishment, or it deletes the
@@ -598,7 +596,13 @@ Narrow edge cases, audits with no known defect, and design work.
   is the plausible shape. Closing it needs a durable record outside the ledger
   write path that the next attachment honours before any read (a tombstone
   with its own `CheckpointStore` method), which only helps a backend whose
-  failure modes are independent of the ledger's.
+  failure modes are independent of the ledger's. A restart's change-lane mark
+  has the same residue.
+- **The purge-table docs still name only provider deletion.** A restart now
+  owes a change-lane mark in the same table, but the docs on
+  `DebtLedger::purges_owed` and its fields in `crates/sync/src/cursor/ledger.rs`
+  still describe it as deletion-owed. The writer-side docs (`settle_purge`,
+  `ScopeReset`) were updated.
 - **A ceilinged ack-path discard can delete rows a newer attempt already
   read.** `discard_backfill` in `crates/sync/src/engine/writer/reset.rs` asks
   `backfill_minted_after` whether a newer attempt exists, which only sees

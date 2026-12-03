@@ -296,6 +296,65 @@ async fn a_schema_clear_absorbs_a_parked_restart() {
     harness.engine.detach(&harness.id).await.expect("detach");
 }
 
+/// A `Restart` parked before any reset ran condemns the row as surely as one
+/// whose reset failed. Its wake is stamped with the incarnation a reattach
+/// retires, so it is declined after the cutover; the replacement must still
+/// not resume the stored row, and restarts the scope instead.
+#[tokio::test(start_paused = true)]
+async fn a_reattach_honours_a_restart_parked_before_any_reset_ran() {
+    let inner = Arc::new(InMemoryCheckpointStore::new());
+    let store: Arc<DynCheckpointStore> = Arc::new(RefusingPurgeStore {
+        inner: Arc::clone(&inner),
+        fail: Arc::new(AtomicBool::new(false)),
+    });
+    let scope = folder("condemned");
+    let id = AccountId("obligations".into());
+    inner
+        .put_change_cursor(&id, common::cursor_for(&scope, b"condemned"))
+        .await
+        .expect("seed row");
+    let next = Arc::new(inventory_account(vec![scope.clone()]));
+    let harness = Harness::new(
+        Some(store),
+        vec![Arc::new(inventory_account(vec![])), Arc::clone(&next)],
+    )
+    .await;
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    let epoch = harness.slot.cursors.lifecycle_epoch(&scope);
+    let generation = harness.slot.current.load().generation();
+    harness.slot.deferred_repairs.park_capacity(
+        scope.clone(),
+        epoch,
+        generation,
+        ScopeRepair::Restart,
+        &harness.slot,
+    );
+    harness
+        .engine
+        .reattach(&harness.id)
+        .await
+        .expect("reattach");
+    for _ in 0..4 {
+        step(30).await;
+    }
+    assert_eq!(
+        next.inventory_resume_calls.load(Ordering::SeqCst),
+        0,
+        "the condemned row was never resumed"
+    );
+    let installed = harness
+        .slot
+        .cursors
+        .snapshot(&scope)
+        .expect("the restart established the scope");
+    assert_ne!(installed.server_state.bytes, b"condemned".to_vec());
+    assert!(!harness.slot.deferred_repairs.owes_purge(&scope, epoch));
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
 /// A replacement whose walk of a discovered scope reaches no reader commits
 /// instead of failing the reattach (and spending the account restart budget);
 /// the scope fills in once a reader subscribes.

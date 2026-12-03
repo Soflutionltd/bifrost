@@ -282,14 +282,22 @@ impl WriterHandle {
     /// recovery cost a full historical inventory pass for no schema reason.
     /// The naming exists so that choice is stated at the call site instead of
     /// riding on a bare boolean.
+    ///
+    /// The change row is condemned, durably: the reset owes it a change-lane
+    /// purge mark before deleting, so a refused delete leaves a row every later
+    /// read of this attachment or the next purges first instead of resuming.
+    /// `Ok` means the row is gone AND the mark is released; a refused release
+    /// write answers `Err`, so the caller keeps retrying the restart rather than
+    /// establishing into a lane whose first read would fail on the same write.
     pub(crate) async fn reset_scope_for_restart(&self, scope: CursorScope) -> Result<(), Error> {
-        self.reset_scope(scope, false).await
+        self.reset_scope(scope, ScopeReset::Restart).await
     }
 
-    /// A scope being taken out of service. Same durable footprint as a restart;
-    /// nothing re-establishes afterwards.
+    /// A scope being taken out of service. Same delete as a restart, but no
+    /// purge mark and nothing re-establishes afterwards; see
+    /// [`ScopeReset::Disable`].
     pub(crate) async fn reset_scope_for_disable(&self, scope: CursorScope) -> Result<(), Error> {
-        self.reset_scope(scope, false).await
+        self.reset_scope(scope, ScopeReset::Disable).await
     }
 
     /// A provider-deleted scope (folder gone): drop the backfill rows too,
@@ -299,7 +307,7 @@ impl WriterHandle {
     /// consumer plausibly purged its data on `Deleted`, so that is data
     /// invisibility, not a mere leak.
     pub(crate) async fn reset_scope_for_deletion(&self, scope: CursorScope) -> Result<(), Error> {
-        self.reset_scope(scope, true).await
+        self.reset_scope(scope, ScopeReset::Deletion).await
     }
 
     /// Schema recovery: drop every change cursor and backfill row of the
@@ -320,14 +328,10 @@ impl WriterHandle {
         recv.await.map_err(|_| Error::ShuttingDown)?
     }
 
-    async fn reset_scope(&self, scope: CursorScope, delete_backfill: bool) -> Result<(), Error> {
+    async fn reset_scope(&self, scope: CursorScope, kind: ScopeReset) -> Result<(), Error> {
         let (done, recv) = oneshot::channel();
         self.tx
-            .send(WriterRequest::ResetScope {
-                scope,
-                delete_backfill,
-                done,
-            })
+            .send(WriterRequest::ResetScope { scope, kind, done })
             .await
             .map_err(|_| Error::ShuttingDown)?;
         recv.await.map_err(|_| Error::ShuttingDown)?

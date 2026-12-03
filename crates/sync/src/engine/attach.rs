@@ -660,11 +660,19 @@ impl SyncEngine {
         // batches do not vanish during attach.
         if !deferred_inventory_scopes.is_empty() {
             let inventory_ctx = Arc::clone(&ctx);
+            // Sampled here, not on the worker's first poll: a reattach can
+            // commit before that poll, and the items are this attach's
+            // observation, not the replacement's.
+            let recorded = ctx.current.load().generation();
             spawn(
                 crate::engine::context::WorkerRole::DeferredInventory,
                 tokio::spawn(async move {
-                    run_deferred_inventory_establishment(inventory_ctx, deferred_inventory_scopes)
-                        .await;
+                    run_deferred_inventory_establishment(
+                        inventory_ctx,
+                        deferred_inventory_scopes,
+                        recorded,
+                    )
+                    .await;
                 }),
             );
         }
@@ -825,6 +833,7 @@ pub(super) async fn discover_scopes_from(account: &dyn Account) -> Result<Vec<Cu
 pub(super) async fn run_deferred_inventory_establishment(
     ctx: SlotContext,
     scopes: Vec<DeferredInventory>,
+    recorded: crate::types::AccountGeneration,
 ) {
     // Owned handles for the walk itself; `ctx` stays intact so a
     // terminated fusion can be dispatched through `ctx.recovery`.
@@ -840,16 +849,26 @@ pub(super) async fn run_deferred_inventory_establishment(
     // A delayed item keeps its position and fences, but owns no resources.
     // Take the first runnable item so a capacity or throttle wait cannot
     // delay an unrelated folder's initial listing.
+    //
+    // Each item carries two generations. The third element is set only by a
+    // capacity park and binds the item itself: a replacement's discovery owns
+    // a capacity-parked scope, so the worker drops it after a reattach. The
+    // fourth is the item's provenance, the incarnation whose observation its
+    // fence and resume cursor are: the attach's, until the item actually
+    // walks, then the walked one. The worker still walks an unparked item
+    // under a replacement, but an `EstablishIfAbsent` it raises is stamped
+    // with the provenance, so an old observation cannot order a reset of a
+    // scope a replacement has staged its own obligation for.
     let mut queue: std::collections::VecDeque<_> = scopes
         .into_iter()
-        .map(|inventory| (inventory, tokio::time::Instant::now(), None))
+        .map(|inventory| (inventory, tokio::time::Instant::now(), None, recorded))
         .collect();
     'queue: while !queue.is_empty() {
         let now = tokio::time::Instant::now();
-        let Some(index) = queue.iter().position(|(_, until, _)| *until <= now) else {
+        let Some(index) = queue.iter().position(|(_, until, _, _)| *until <= now) else {
             let until = queue
                 .iter()
-                .map(|(_, until, _)| *until)
+                .map(|(_, until, _, _)| *until)
                 .min()
                 .expect("nonempty queue");
             tokio::select! {
@@ -858,7 +877,8 @@ pub(super) async fn run_deferred_inventory_establishment(
             }
             continue;
         };
-        let (mut inventory, _, parked_generation) = queue.remove(index).expect("ready item");
+        let (mut inventory, _, parked_generation, mut provenance) =
+            queue.remove(index).expect("ready item");
         // Subscription is not permanent: the last reader may leave during a
         // walk or between scopes. Keep undelivered work here until a reader
         // joins, without spending recovery retries or polling the provider.
@@ -894,7 +914,7 @@ pub(super) async fn run_deferred_inventory_establishment(
             let request = SupervisorRequest::EstablishIfAbsent {
                 scope,
                 epoch: inventory.epoch,
-                generation: parked_generation,
+                generation: Some(provenance),
                 repair: super::recovery::ScopeRepair::Restart,
             };
             tokio::select! {
@@ -953,7 +973,12 @@ pub(super) async fn run_deferred_inventory_establishment(
             };
             let Some(admission) = admission else {
                 drop(owner_guard);
-                queue.push_back((inventory, tokio::time::Instant::now(), parked_generation));
+                queue.push_back((
+                    inventory,
+                    tokio::time::Instant::now(),
+                    parked_generation,
+                    provenance,
+                ));
                 continue 'queue;
             };
             let admitted = match admission {
@@ -963,7 +988,7 @@ pub(super) async fn run_deferred_inventory_establishment(
                 Err(super::drive_start::StartRefused::Held { until, .. }) => {
                     // Never sleep out a hold while owning the scope.
                     drop(owner_guard);
-                    queue.push_back((inventory, until, parked_generation));
+                    queue.push_back((inventory, until, parked_generation, provenance));
                     continue 'queue;
                 }
             };
@@ -971,7 +996,12 @@ pub(super) async fn run_deferred_inventory_establishment(
             // recovery path and come back to it.
             if walk.is_cancelled() && !shutdown.is_cancelled() {
                 drop(admitted);
-                queue.push_back((inventory, tokio::time::Instant::now(), parked_generation));
+                queue.push_back((
+                    inventory,
+                    tokio::time::Instant::now(),
+                    parked_generation,
+                    provenance,
+                ));
                 continue 'queue;
             }
             let acc_arc = &admitted.incarnation;
@@ -1010,6 +1040,7 @@ pub(super) async fn run_deferred_inventory_establishment(
                     inventory,
                     tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK,
                     Some(walked_generation),
+                    provenance,
                 ));
                 continue 'queue;
             }
@@ -1032,6 +1063,9 @@ pub(super) async fn run_deferred_inventory_establishment(
                     fusion.run_resume_with_broadcast(acc, cursor.clone()).await
                 }
             };
+            // The item has walked: what it holds now is this incarnation's
+            // observation.
+            provenance = walked_generation;
             // A lineage begin by this walk moved the fence itself; the queued
             // retry continues under it rather than reading it as a reset.
             if let Some(adopted) = fusion.adopted_fence() {
@@ -1048,7 +1082,12 @@ pub(super) async fn run_deferred_inventory_establishment(
                 // Preempted mid-walk by a recovery path. It owns the scope
                 // now; this item comes back round and finds it established,
                 // or walks it again.
-                queue.push_back((inventory, tokio::time::Instant::now(), parked_generation));
+                queue.push_back((
+                    inventory,
+                    tokio::time::Instant::now(),
+                    parked_generation,
+                    provenance,
+                ));
                 continue 'queue;
             }
             break result;
@@ -1058,7 +1097,12 @@ pub(super) async fn run_deferred_inventory_establishment(
                 // Preserve Start versus Resume and the fence. If a reset or
                 // deletion superseded this walk, the next queue turn hands it
                 // to the listener instead of resurrecting an obsolete cursor.
-                queue.push_back((inventory, tokio::time::Instant::now(), parked_generation));
+                queue.push_back((
+                    inventory,
+                    tokio::time::Instant::now(),
+                    parked_generation,
+                    provenance,
+                ));
             }
             // A reset or deletion superseded the walk. Hand it to the listener
             // with no admission or activity held; it establishes only if the
@@ -1067,7 +1111,7 @@ pub(super) async fn run_deferred_inventory_establishment(
                 let request = SupervisorRequest::EstablishIfAbsent {
                     scope,
                     epoch: inventory.epoch,
-                    generation: parked_generation,
+                    generation: Some(provenance),
                     repair: super::recovery::ScopeRepair::Restart,
                 };
                 tokio::select! {

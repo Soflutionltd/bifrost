@@ -13,6 +13,8 @@ struct FlakyLedgerStore {
     fail_cursor_deletes: std::sync::atomic::AtomicBool,
     fail_lineage_reads: std::sync::atomic::AtomicBool,
     ledger_incompatible: std::sync::atomic::AtomicBool,
+    /// A cursor delete that lands turns on `fail_writes`.
+    refuse_writes_after_cursor_delete: std::sync::atomic::AtomicBool,
 }
 
 impl CheckpointStore for FlakyLedgerStore {
@@ -145,6 +147,13 @@ impl CheckpointStore for FlakyLedgerStore {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Box::pin(async { Err(Error::CheckpointStore("cursor delete failed".into())) });
+        }
+        if self
+            .refuse_writes_after_cursor_delete
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.fail_writes
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.inner.delete_change_cursor(account, scope)
     }
@@ -314,6 +323,7 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
         fail_cursor_deletes: std::sync::atomic::AtomicBool::new(false),
         fail_lineage_reads: std::sync::atomic::AtomicBool::new(false),
         ledger_incompatible: std::sync::atomic::AtomicBool::new(false),
+        refuse_writes_after_cursor_delete: std::sync::atomic::AtomicBool::new(false),
     });
     let report = bifrost_types::InventoryCoverageReport::degraded(
         bifrost_types::CoverageDomain::full(email_scope()),
@@ -1598,6 +1608,161 @@ async fn a_refused_cursor_delete_keeps_the_deleted_folders_cursor_unreadable_unt
         .expect("read")
         .expect("the recreated folder's cursor");
     assert_eq!(stored.server_state.bytes, b"recreated".to_vec());
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+/// A restart condemns its change row durably. Its refused delete leaves a
+/// change-lane purge mark in the stored ledger, so the next attachment's first
+/// read purges the row instead of resuming the position the restart existed to
+/// discard - the slot's in-memory record of the failure died with the detach.
+/// A disable of the same row owes nothing: a vanished scope's surviving row is
+/// valid to resume.
+#[tokio::test]
+async fn a_refused_restart_delete_keeps_the_condemned_cursor_unresumable_across_a_detach() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    writer
+        .persist_established(change_cursor(b"condemned"))
+        .await
+        .expect("seed the scope's change cursor");
+
+    store.fail_cursor_deletes.store(true, Ordering::SeqCst);
+    assert!(writer.reset_scope_for_disable(scope.clone()).await.is_err());
+    assert!(
+        !store
+            .inner
+            .get_ledger(&account)
+            .await
+            .expect("ledger")
+            .purge_owed(&scope, crate::cursor::PurgeLane::Change),
+        "a disable condemns nothing"
+    );
+    assert!(writer.reset_scope_for_restart(scope.clone()).await.is_err());
+    assert!(
+        store
+            .inner
+            .get_ledger(&account)
+            .await
+            .expect("ledger")
+            .purge_owed(&scope, crate::cursor::PurgeLane::Change),
+        "the restart's condemnation is durable"
+    );
+    drop(writer);
+    task.await.expect("writer drained");
+
+    store.fail_cursor_deletes.store(false, Ordering::SeqCst);
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    assert!(
+        writer
+            .get_change_cursor(scope.clone(), None)
+            .await
+            .expect("the purge lands")
+            .is_none(),
+        "the next attachment never resumes the condemned position"
+    );
+    assert!(
+        !store
+            .inner
+            .get_ledger(&account)
+            .await
+            .expect("ledger")
+            .purge_owed(&scope, crate::cursor::PurgeLane::Change)
+    );
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+/// A restart refused because the ledger cannot be loaded still condemns its
+/// row: the latch carries the change-lane mark into the first loaded ledger,
+/// so the next read purges the row rather than resuming it.
+#[tokio::test]
+async fn a_restart_refused_by_an_unloaded_ledger_latches_its_condemnation() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    store
+        .inner
+        .put_change_cursor(&account, change_cursor(b"condemned"))
+        .await
+        .expect("seed row");
+    store.fail_reads.store(true, Ordering::SeqCst);
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    assert!(writer.reset_scope_for_restart(scope.clone()).await.is_err());
+    store.fail_reads.store(false, Ordering::SeqCst);
+    assert!(
+        writer
+            .get_change_cursor(scope.clone(), None)
+            .await
+            .expect("the latched purge lands")
+            .is_none(),
+        "the condemned row is purged, not resumed"
+    );
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+/// A restart whose delete lands but whose release write is refused answers
+/// `Err`: the row is gone, but the lane is not usable until the mark is
+/// released, and the restart's retry owner must stay armed until it is.
+#[tokio::test]
+async fn a_restart_whose_mark_release_is_refused_reports_failure() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    writer
+        .persist_established(change_cursor(b"condemned"))
+        .await
+        .expect("seed the scope's change cursor");
+
+    // The mark's ledger write lands, the delete lands, the release is refused.
+    store
+        .refuse_writes_after_cursor_delete
+        .store(true, Ordering::SeqCst);
+    assert!(writer.reset_scope_for_restart(scope.clone()).await.is_err());
+    store
+        .refuse_writes_after_cursor_delete
+        .store(false, Ordering::SeqCst);
+    assert!(
+        store
+            .inner
+            .get_change_cursor(&account, &scope)
+            .await
+            .expect("read")
+            .is_none(),
+        "the row itself is gone"
+    );
+    assert!(
+        store
+            .inner
+            .get_ledger(&account)
+            .await
+            .expect("ledger")
+            .purge_owed(&scope, crate::cursor::PurgeLane::Change),
+        "the unreleased mark is still owed"
+    );
+    store.fail_writes.store(false, Ordering::SeqCst);
+    assert!(
+        writer
+            .get_change_cursor(scope.clone(), None)
+            .await
+            .expect("the lingering mark settles as a no-op")
+            .is_none()
+    );
+    assert!(
+        writer.reset_scope_for_restart(scope.clone()).await.is_ok(),
+        "with the store healthy the retried restart completes"
+    );
     drop(writer);
     task.await.expect("writer drained");
 }

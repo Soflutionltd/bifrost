@@ -1047,10 +1047,51 @@ attach hands the scope to recovery. The record is discharged only by a
 committed restart reset of the scope (which also retires its retry wake) or a
 committed account clear; deletion or quarantine makes it inert. The restart
 paths hold the scope's establishment owner from the absence check through the
-reset, so a deferred walk cannot install the row in between. The record is
-not durable: a detach before the purge commits forgets it. Pinned by
-`a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed` and
-`a_purge_record_is_owed_only_at_its_epoch_and_until_discharged`.
+reset, so a deferred walk cannot install the row in between.
+
+Every parked `Restart` records the same condemnation, not only a failed reset:
+a restart declined by a pause or a capacity miss before any reset ran has
+condemned the row just the same. Without the record a replacement's discovery
+would resume the row, and the wake would then be declined (when it carries the
+retired incarnation) or find the scope registered. With it, reattach stages
+the restart for after its cutover. A `Restart` raised on weaker
+evidence (a deferred item whose fence moved, which cannot tell a committed
+clear from a condemnation) costs one spare reset and re-walk, never a resume.
+A parked record can outlive its row: a deferred walk already past its record
+check can install the scope while the restart is parked. Such a record is inert
+while the scope is registered and is discharged by its next committed restart.
+
+The slot record is memory, so across a detach the condemnation rides the
+writer's ledger instead. `reset_scope_for_restart` owes the scope a
+change-lane purge mark (the table a provider deletion uses, below) before its
+first ledger write, deletes the change cursor, and releases the mark with a
+second ledger write. The restart answers `Ok` only when the delete and the
+release both landed. A refused release answers `Err` even though the row is
+gone, so the slot record and its retry wake stay armed until the lane is usable.
+A refused delete leaves the mark durable: the next attachment's first read of
+the lane (attach's preflight, a reattach resume read) purges the row before
+reading. A refused first ledger write fails the restart before the delete; the
+mark then stays in the writer's ledger, so every change read of the attachment
+settles it first and any later ledger write makes it durable. A restart
+dequeued while the ledger cannot be loaded is refused but latches the mark,
+which the first successful load adopts. A store that
+keeps refusing that delete fails attach's preflight read, as a refused
+deletion purge does, rather than letting the account resume the condemned
+position. What stays open:
+a restart whose ledger never became durable before a detach, and a parked
+`Restart` that never ran before a detach, are forgotten, and the next
+attachment resumes the row. The mark's settle deletes without classifying the
+envelope. That is the same unprobed delete a successful restart performs, so a
+deferred delete across an envelope-moving upgrade destroys no evidence a timely
+one would have kept. `reset_scope_for_disable` owes no mark: it is also the
+cleanup of scopes that vanished from a reattach's discovery, and a surviving
+row of such a scope is valid to resume. Pinned by
+`a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed`,
+`a_purge_record_is_owed_only_at_its_epoch_and_until_discharged`,
+`a_reattach_honours_a_restart_parked_before_any_reset_ran`,
+`a_refused_restart_delete_keeps_the_condemned_cursor_unresumable_across_a_detach`,
+`a_restart_refused_by_an_unloaded_ledger_latches_its_condemnation` and
+`a_restart_whose_mark_release_is_refused_reports_failure`.
 
 `reset_scope_for_restart` and `reset_scope_for_disable` preserve backfill;
 `reset_scope_for_deletion` deletes it. `reset_account_for_schema_recovery`
@@ -1087,6 +1128,19 @@ keeps a queued stale resume cursor, whose first provider call is the likeliest
 thing to fail with the same schema error, from triggering another account
 clear. The worker's own `ctx.recover` runs inline, so a reset one item
 triggers has committed before the next item is popped.
+
+Each `EstablishIfAbsent` the worker sends is stamped with the item's
+provenance: the incarnation whose observation the item's fence and resume
+cursor are. That is the attach's incarnation until the item actually walks,
+then the walked one. Admission alone does not refresh it. A replacement
+declines the stamp, since its own discovery has staged the scope, so an old
+observation cannot order a reset of a scope whose staged walk may already
+have been acknowledged. The worker still walks an unparked item under a
+replacement; only a capacity park binds the item itself. A stamped obligation
+declined by a pause parks until the account runs, bound to its incarnation,
+with no capacity recheck of its own (`park_until_run`). It does not replace a
+capacity-parked `Restart` of the same scope, epoch and incarnation already
+pending, whose recheck then still applies.
 
 `CheckpointStore` remains a published consumer-implemented trait; ownership is
 enforced by which internal engine type can reach its `Arc`, not by hiding the

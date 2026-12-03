@@ -171,7 +171,7 @@ async fn a_scope_reset_frees_the_backfill_bound_through_the_writer() {
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::ResetScope {
         scope: reset_scope.clone(),
-        delete_backfill: false,
+        kind: super::writer::ScopeReset::Restart,
         done,
     })
     .await
@@ -3590,7 +3590,15 @@ async fn failed_scope_reset_ownership_case(fail_ledger: bool, transfer: bool) {
     store
         .fail_delete
         .store(!fail_ledger, std::sync::atomic::Ordering::SeqCst);
-    assert!(handle.reset_scope_for_restart(email_scope()).await.is_err());
+    // A resuming claim needs a row that is valid to resume: a failed disable
+    // leaves one, a failed restart condemns its row (the claiming read would
+    // purge it first), so the transfer case resets by disable.
+    let reset = if transfer {
+        handle.reset_scope_for_disable(email_scope()).await
+    } else {
+        handle.reset_scope_for_restart(email_scope()).await
+    };
+    assert!(reset.is_err());
     assert!(
         inner
             .get_change_cursor(&account, &email_scope())

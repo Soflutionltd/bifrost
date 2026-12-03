@@ -302,10 +302,13 @@ async fn establish_obligation(
         _ => super::recovery::establish_without_reset(&recovery, scope, epoch, repair).await,
     };
     match followup {
+        // `ParkScope` is a pause or shutdown decline (capacity misses park
+        // themselves), so the retry waits for the account to run, bound to the
+        // incarnation the obligation was recorded under.
         RecoveryFollowUp::ParkScope { scope, epoch } if let Some(generation) = generation => {
             reopen_ctx
                 .deferred_repairs
-                .park_capacity(scope, epoch, generation, repair, reopen_ctx);
+                .park_until_run(scope, epoch, generation, repair, reopen_ctx);
         }
         other => reopen_ctx.park_followup(other),
     }

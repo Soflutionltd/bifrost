@@ -98,16 +98,29 @@ impl DeferredScopeRepairs {
         state.parked.remove(scope).map(|parked| parked.stamp)
     }
 
-    /// Park until the account runs. A generation stamp also delays the
-    /// retry for a capacity recheck and binds it to that incarnation.
+    /// Park a `Restart` until the account runs, bound to no incarnation.
     pub(crate) fn park(
         &self,
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
-        generation: Option<crate::types::AccountGeneration>,
         slot: &AccountSlot,
     ) {
-        self.park_inner(scope, epoch, generation, ScopeRepair::Restart, slot);
+        self.park_inner(scope, epoch, None, ScopeRepair::Restart, Wait::Run, slot);
+    }
+
+    /// Park an obligation declined by a pause until the account runs, bound
+    /// to the incarnation that recorded it (a replacement's own discovery owns
+    /// the scope after a reattach). No capacity recheck: a pause decline says
+    /// nothing about provider capacity.
+    pub(in crate::engine) fn park_until_run(
+        &self,
+        scope: CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+        generation: crate::types::AccountGeneration,
+        repair: ScopeRepair,
+        slot: &AccountSlot,
+    ) {
+        self.park_inner(scope, epoch, Some(generation), repair, Wait::Run, slot);
     }
 
     /// Park a cursorless scope whose establishment walked inventory to no
@@ -154,6 +167,9 @@ impl DeferredScopeRepairs {
             }
             _ => repair,
         };
+        if repair == ScopeRepair::Restart {
+            Self::condemn(&mut state, &scope, epoch);
+        }
         let stamp = RepairStamp {
             epoch,
             generation: Some(generation),
@@ -188,7 +204,7 @@ impl DeferredScopeRepairs {
         repair: ScopeRepair,
         slot: &AccountSlot,
     ) {
-        self.park_inner(scope, epoch, Some(generation), repair, slot);
+        self.park_inner(scope, epoch, Some(generation), repair, Wait::Capacity, slot);
     }
 
     fn park_inner(
@@ -197,20 +213,20 @@ impl DeferredScopeRepairs {
         epoch: crate::cursor::LifecycleEpoch,
         generation: Option<crate::types::AccountGeneration>,
         repair: ScopeRepair,
+        wait: Wait,
         slot: &AccountSlot,
     ) {
         let stamp = RepairStamp {
             epoch,
             generation,
             repair,
-            wait: if generation.is_some() {
-                Wait::Capacity
-            } else {
-                Wait::Run
-            },
+            wait,
             era: slot.deferred_schema_reset.completed(),
         };
         let mut state = self.guard();
+        if repair == ScopeRepair::Restart {
+            Self::condemn(&mut state, &scope, epoch);
+        }
         // A pending reader wait outranks nothing newer at its epoch: it is
         // stuck until a reader subscribes, and a newer pause or capacity
         // obligation must be able to run without one (a walk that again
@@ -221,7 +237,7 @@ impl DeferredScopeRepairs {
                 || pending.epoch > epoch
                 || (pending.wait != Wait::Reader
                     && pending.epoch == epoch
-                    && (generation.is_none() || repair != ScopeRepair::Restart)
+                    && (wait == Wait::Run || repair != ScopeRepair::Restart)
                     && pending.repair == ScopeRepair::Restart
                     && pending.generation == Some(slot.current.load().generation()))
         }) {
@@ -312,19 +328,20 @@ impl DeferredScopeRepairs {
     /// account clear; a provider deletion or quarantine moves the epoch and
     /// makes it inert. It lives on the slot, not in any one wake, so a wake
     /// claimed by a path that then fails, a reattach that aborts, or a schema
-    /// clear that exhausts does not lose it. It is not durable: a detach
-    /// before the purge commits forgets it.
+    /// clear that exhausts does not lose it.
+    ///
+    /// Across a detach, the writer's change-lane purge mark carries it (see
+    /// `WriterHandle::reset_scope_for_restart`): it is owed in the writer's
+    /// ledger by the failed reset and made durable by that reset's ledger
+    /// write, or by any later ledger write of the attachment, and the next
+    /// attachment's first read of the lane purges the row. Only a restart
+    /// whose ledger never became durable before the detach is forgotten.
     pub(in crate::engine) fn owe_purge(
         &self,
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
         slot: &AccountSlot,
     ) {
-        {
-            let mut state = self.guard();
-            let entry = state.purges.entry(scope.clone()).or_insert(epoch);
-            *entry = (*entry).max(epoch);
-        }
         self.park_capacity(
             scope,
             epoch,
@@ -342,8 +359,29 @@ impl DeferredScopeRepairs {
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
     ) {
-        let mut state = self.guard();
-        let entry = state.purges.entry(scope).or_insert(epoch);
+        Self::condemn(&mut self.guard(), &scope, epoch);
+    }
+
+    /// Record `scope`'s row as condemned at `epoch`, keeping the newer epoch.
+    ///
+    /// Every parked `Restart` records one, not only a failed purge: a restart
+    /// declined by a pause or a capacity miss before any reset ran has
+    /// condemned the row just the same. Without the record a replacement's
+    /// discovery would resume the row the restart existed to discard, and the
+    /// wake would then be declined (when stamped with the old incarnation) or
+    /// find the scope registered. The record survives the
+    /// cutover on the slot; reattach stages the restart for it. A `Restart`
+    /// raised on weaker evidence (a deferred item's moved fence, which cannot
+    /// tell a committed clear from a condemnation) costs one spare reset and
+    /// re-walk, never a resume. A record that outlives its row (a walk that
+    /// installs the scope while the restart is parked) is inert while the
+    /// scope is registered and is discharged by its next committed restart.
+    fn condemn(
+        state: &mut ParkedRepairs,
+        scope: &CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+    ) {
+        let entry = state.purges.entry(scope.clone()).or_insert(epoch);
         *entry = (*entry).max(epoch);
     }
 

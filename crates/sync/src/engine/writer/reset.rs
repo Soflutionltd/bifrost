@@ -283,9 +283,10 @@ impl Writer {
     pub(super) async fn reset_scope(
         &mut self,
         scope: CursorScope,
-        delete_backfill: bool,
+        kind: ScopeReset,
         done: oneshot::Sender<Result<(), Error>>,
     ) {
+        let delete_backfill = kind == ScopeReset::Deletion;
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let coverage = Arc::clone(&self.coverage);
@@ -304,6 +305,17 @@ impl Writer {
         if delete_backfill {
             self.backfill_permits.revoke_scope(&scope);
             ledger.owe_deletion_purge(&scope);
+        }
+        // A restart condemns the change row. The mark is owed before the first
+        // await too, and it stays in this writer's ledger whatever the store
+        // answers: a refused first write leaves it for the next ledger write of
+        // this attachment to make durable, and every change read meanwhile
+        // settles it first. Once durable, a refused delete no longer depends
+        // on the slot's in-memory record: the next attachment's first read of
+        // the lane purges the row instead of resuming it. A disable owes
+        // nothing (see `ScopeReset::Disable`).
+        if kind == ScopeReset::Restart {
+            ledger.owe_purge(&scope, PurgeLane::Change);
         }
         let mut cursor_gone = false;
 
@@ -333,12 +345,27 @@ impl Writer {
         }
         let result = async {
             if !delete_backfill {
-                // A restart: the retired debt is durable before the delete,
-                // and a refused ledger write leaves the row for the retry.
+                // A restart or disable: the retired debt (and a restart's
+                // mark) is durable before the delete, and a refused ledger
+                // write leaves the row for the retry.
                 persist_ledger_only(&account_id, &store, ledger).await?;
                 let deleted = store.delete_change_cursor(&account_id, &scope).await;
                 cursor_gone = deleted.is_ok();
-                return deleted;
+                if kind != ScopeReset::Restart || deleted.is_err() {
+                    return deleted;
+                }
+                // The row is gone; release the mark durably. A refused
+                // release answers `Err` even though the row is gone: the lane
+                // is not usable until the mark is released (its next read
+                // would fail on the same write), and the restart's retry owner
+                // must stay armed until it is.
+                let mut settled = ledger.stage();
+                settled.settle_purge(&scope, PurgeLane::Change);
+                let released = persist_ledger_only(&account_id, &store, &settled).await;
+                if released.is_ok() {
+                    settled.commit(ledger);
+                }
+                return released;
             }
             // A deletion. The marks (and the retired debt) are written before
             // any delete, but a refused write does not stop the deletes: the
@@ -387,7 +414,8 @@ impl Writer {
         // still-provisional row is answered absent to that live read, so
         // it is overwritten rather than resumed, and the persist then
         // releases the mark. A committed row that survived a failed
-        // reset is resumed.
+        // restart is never resumed: its purge mark makes that read
+        // delete it first.
         if cursor_gone {
             provisional.remove(&scope);
         }
@@ -422,8 +450,9 @@ impl Writer {
     }
 }
 
-/// Complete a provider deletion's purge of one lane of `scope` if it is still
-/// owed; a no-op otherwise.
+/// Complete an owed purge of one lane of `scope` - a provider deletion's
+/// (either lane) or a restart's (the change lane) - if it is still owed; a
+/// no-op otherwise.
 ///
 /// Every writer path that reads or writes a lane's rows calls this for that
 /// lane first. The backfill lane: the backfill read and permit issue, consumer

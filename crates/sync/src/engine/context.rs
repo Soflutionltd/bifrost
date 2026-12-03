@@ -185,7 +185,7 @@ impl AccountSlot {
         match followup {
             RecoveryFollowUp::None => {}
             RecoveryFollowUp::ParkScope { scope, epoch } => {
-                self.deferred_repairs.park(scope, epoch, None, self);
+                self.deferred_repairs.park(scope, epoch, self);
             }
             RecoveryFollowUp::ParkScopes(scopes) => {
                 let generation = self.current.load().generation();

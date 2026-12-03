@@ -23,11 +23,14 @@ pub(crate) async fn establish_if_absent(
     scope: CursorScope,
     epoch: crate::cursor::LifecycleEpoch,
 ) -> RecoveryFollowUp {
-    // A registered cursor with a purge still owed is not reachable: a purge is
-    // recorded only for a cursorless scope whose failed reset already raised
-    // its fence (refusing every walk begun before it), and every installer
-    // since (deferred attach, reattach, no-reset establishment) consults the
-    // record under the scope's owner before it reads the row.
+    // A registered scope is left alone even with a purge record. A failed
+    // reset's record is owed only on a cursorless scope whose fence that
+    // reset raised, and every installer since consults the record under the
+    // scope's owner before reading the row. A parked `Restart`'s record can
+    // outlive its row: a deferred walk already past its record check can
+    // install the scope while the restart is parked. That record is inert
+    // while the scope is registered, and its next committed restart
+    // discharges it.
     if ctx.cursors.lifecycle_epoch(&scope) != epoch || ctx.cursors.snapshot(&scope).is_some() {
         return RecoveryFollowUp::None;
     }
