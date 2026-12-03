@@ -50,7 +50,8 @@ impl Writer {
     /// Before the first await, in one coverage critical section: refuse a
     /// stale owner (fence moved), mark the lineage unknown, retire the scope's
     /// publications and raise its fence. Every backfill permit of the scope is
-    /// revoked, since the begin deletes the rows they read. The debt the
+    /// revoked, since the begin deletes the rows they read, and the control's
+    /// durable snapshot forgets the lanes the begin deletes. The debt the
     /// retired publications carried rides the begin's own atomic store write.
     ///
     /// A failed store write leaves the mirror unknown and forgets the writer's
@@ -74,6 +75,9 @@ impl Writer {
         };
         self.lineages.remove(&scope);
         self.backfill_permits.revoke_scope(&scope);
+        // Before the store await: see `SyncControl::forget_scope_durable`.
+        self.control
+            .forget_scope_durable(&scope, delete_change_cursor);
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");

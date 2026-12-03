@@ -450,3 +450,6 @@ mod tests;
 
 #[cfg(test)]
 mod repair_publication_tests;
+
+#[cfg(test)]
+mod lineage_snapshot_tests;

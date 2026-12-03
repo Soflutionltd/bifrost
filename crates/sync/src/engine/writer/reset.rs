@@ -538,6 +538,13 @@ pub(super) async fn discard_backfill(
     // acknowledgeable, the request stays outstanding (a ceilinged discard never
     // takes it), and the newer attempt's own repair - the rescan's reopen and its
     // unbounded pre-retry discard - is what removes rows if they need removing.
+    // A newer walk that has READ the rows but not yet minted is invisible to
+    // this check. Sparing rows read after the ceiling's mint (a floor stamped
+    // at `get_backfill`) was considered and refused: a read carries no
+    // ownership, and a walk that read this old walk's row past the hole would
+    // be protected and continue past it. The open question is resume validity
+    // (a walk must not adopt, or must replay, a prefix with a known loss), not
+    // a wider ceiling here.
     let rows_belong_to_a_newer_attempt =
         through.is_some_and(|ceiling| coverage.backfill_minted_after(scope, ceiling));
     // `through` is proven minted by `coverage` (an `OwnPublication`), so the

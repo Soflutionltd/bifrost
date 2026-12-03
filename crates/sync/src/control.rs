@@ -386,6 +386,39 @@ impl SyncControl {
             .send_modify(|snapshot| snapshot.checkpoints = checkpoints);
     }
 
+    /// Drop `scope`'s backfill lanes, and its change lane when `change_lane`,
+    /// from the durable snapshot: a lineage begin is about to delete those
+    /// rows.
+    ///
+    /// Called before the begin's store write, not after it. A pause can find
+    /// the account quiescent while the write is in flight (the begin retired
+    /// the scope's publications, and its requester may have gone), and
+    /// reporting a row the transaction deletes is the wrong direction. A begin
+    /// whose write then fails leaves a surviving row omitted until its lane's
+    /// next committed acknowledgement: an under-report makes a consumer
+    /// resynchronise more, never trust progress that is gone.
+    pub(crate) fn forget_scope_durable(&self, scope: &CursorScope, change_lane: bool) {
+        let mut durable = self
+            .inner
+            .durable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = durable.len();
+        durable.retain(|stream, _| match stream {
+            DurableStream::Change(lane) => !(change_lane && lane == scope),
+            DurableStream::Backfill(lane, _) => lane != scope,
+            DurableStream::Unkeyed => true,
+        });
+        if durable.len() == before {
+            return;
+        }
+        let checkpoints = DurableCheckpointSet::new(durable.values().cloned().collect());
+        // Under the map lock, as in `announce_durable`.
+        self.inner
+            .checkpoint_tx
+            .send_modify(|snapshot| snapshot.checkpoints = checkpoints);
+    }
+
     /// Register a protocol operation that may broadcast work. The
     /// increment-then-boundary-check closes the pause race: either the
     /// pause observes this activity, or this method observes the
