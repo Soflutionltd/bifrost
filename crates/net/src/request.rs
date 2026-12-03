@@ -1512,7 +1512,7 @@ pub(crate) async fn send_streaming_inner(
             // origin answer. The body is not read, so a stalled proxy body
             // cannot turn the refusal into a timeout. Recorded above as the
             // response it is; it does not latch (see `proxy::Routing`).
-            if status ==StatusCode::PROXY_AUTHENTICATION_REQUIRED
+            if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
                 && route.as_ref().is_some_and(|route| route.forward)
             {
                 pending_response = None;

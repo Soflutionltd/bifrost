@@ -104,9 +104,9 @@ impl Net {
     /// latches again.
     ///
     /// Clearing the latch resumes nothing by itself. Work that parked on the
-    /// refusal resumes through the engine (reattach the account), and an
-    /// `OAuthRefresher` reused across the retry may answer from its own
-    /// proxy-refusal backoff until that interval ends.
+    /// refusal resumes through the engine (reattach the account). When
+    /// reusing an OAuth refresher, also call
+    /// [`crate::OAuthRefresher::clear_proxy_rejection`] before reattaching.
     pub fn clear_proxy_rejections(&self) {
         self.inner.proxy.clear_rejections();
     }

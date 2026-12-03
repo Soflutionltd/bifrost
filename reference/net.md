@@ -1865,12 +1865,16 @@ Limits, by design:
 - It protects only callers that reuse the Net. A token source that builds a
   fresh Net per issuer call, or a reopen that builds a new Net, gets no
   protection from it.
-- Clearing it resumes nothing: parked work resumes through the engine
-  (reattach), and a reused `OAuthRefresher` may answer from its own
-  proxy-refusal backoff until that interval ends.
+- Parked work resumes through the engine on reattach. On the same user retry,
+  clear the issuer transport's latch, then await
+  `OAuthRefresher::clear_proxy_rejection` on any reused issuer refresher before
+  reattaching. Enterprise users expect that retry to reach the issuer as soon
+  as the proxy problem is resolved.
 
-The OAuth refresher additionally paces a proxy-refused refresh at the terminal
-interval for both its fallback deferral and its backoff.
+The OAuth refresher paces a proxy-refused refresh at the terminal interval for
+both its fallback deferral and its backoff. Its reset clears either cached
+proxy refusal while preserving a usable fallback token, unrelated issuer
+failures, and in-flight single-flight coordination.
 
 Connection setup uses Net's connect timeout; JMAP also bounds the complete
 upgrade with its own timeout.

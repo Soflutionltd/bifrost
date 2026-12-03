@@ -9,7 +9,7 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(test)]
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
@@ -366,6 +366,9 @@ pub struct OAuthRefresher {
     /// to zero by any successful refresh so a recovered issuer is back
     /// to the one-second floor immediately.
     consecutive_failures: Arc<AtomicU32>,
+    // Records the cause of Fresh's deferral without changing the public
+    // RefreshState shape. Read and written only with the state lock held.
+    proxy_deferred: Arc<AtomicBool>,
 }
 
 impl OAuthRefresher {
@@ -385,6 +388,7 @@ impl OAuthRefresher {
             state: Arc::new(Mutex::new(RefreshState::Empty)),
             max_age: DEFAULT_TOKEN_MAX_AGE,
             consecutive_failures: Arc::new(AtomicU32::new(0)),
+            proxy_deferred: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -562,6 +566,7 @@ impl OAuthRefresher {
         // We were the driver. Whatever state we left behind in
         // `Refreshing` must be replaced; pull the waiters out before
         // installing the new `Fresh` or rolling back to `Empty`.
+        self.proxy_deferred.store(false, Ordering::Relaxed);
         let (waiters, fallback) = match std::mem::replace(&mut *state, RefreshState::Empty) {
             RefreshState::Refreshing { waiters, fallback } => (waiters, fallback),
             // The only way this can happen is if a second driver
@@ -599,6 +604,7 @@ impl OAuthRefresher {
                         .and_then(|(token, _)| token_expiry(token))
                         .is_some_and(|expires_at| tokio::time::Instant::now() < expires_at);
                 if can_fallback {
+                    self.proxy_deferred.store(proxy_rejected, Ordering::Relaxed);
                     let (token, refreshed_at) = fallback.expect("fallback was checked as present");
                     *state = RefreshState::Fresh {
                         token: token.clone(),
@@ -660,16 +666,32 @@ impl OAuthRefresher {
             state: Arc::clone(&self.state),
             max_age: self.max_age,
             consecutive_failures: Arc::clone(&self.consecutive_failures),
+            proxy_deferred: Arc::clone(&self.proxy_deferred),
         }
     }
 
-    /// Internal state handle. Crate-public so `Net` and `RequestBuilder`
-    /// can drive the state machine when Phase 2 wires the refresh
-    /// path. Not yet wired - `token()` / `force_refresh()` are the
-    /// only paths that read the state.
-    #[allow(dead_code)]
-    pub(crate) fn state(&self) -> &Mutex<RefreshState> {
-        &self.state
+    /// Clear a cached proxy authentication refusal on the user's retry.
+    ///
+    /// Call after clearing the issuer transport's proxy latch with
+    /// [`crate::Net::clear_proxy_rejections`] and before reattaching with this
+    /// refresher so the user can retry immediately after fixing the proxy.
+    /// The next lookup applies the normal token freshness policy.
+    /// A usable fallback token and other issuer failures retain their policy.
+    /// A refresh already in flight continues under single-flight coordination.
+    pub async fn clear_proxy_rejection(&self) {
+        let mut state = self.state.lock().await;
+        match &mut *state {
+            RefreshState::Backoff { error, .. } if error.is_proxy_authentication_refusal() => {
+                *state = RefreshState::Empty;
+                self.consecutive_failures.store(0, Ordering::Relaxed);
+            }
+            RefreshState::Fresh {
+                refresh_not_before, ..
+            } if self.proxy_deferred.swap(false, Ordering::Relaxed) => {
+                *refresh_not_before = None;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -715,22 +737,12 @@ impl TokenSource for OAuthRefresher {
         // Clone the source-bearing fields so the returned future is
         // `'static`. The trait return is `Pin<Box<...>>` for dyn
         // safety; we don't capture `&self`.
-        let me = OAuthRefresher {
-            source: Arc::clone(&self.source),
-            state: Arc::clone(&self.state),
-            max_age: self.max_age,
-            consecutive_failures: Arc::clone(&self.consecutive_failures),
-        };
+        let me = self.clone_handle();
         Box::pin(async move { me.token_inner(false, None).await })
     }
 
     fn refresh(&self) -> AccountFuture<Result<AccessToken, Error>> {
-        let me = OAuthRefresher {
-            source: Arc::clone(&self.source),
-            state: Arc::clone(&self.state),
-            max_age: self.max_age,
-            consecutive_failures: Arc::clone(&self.consecutive_failures),
-        };
+        let me = self.clone_handle();
         Box::pin(async move { me.force_refresh().await })
     }
 
@@ -1385,6 +1397,42 @@ mod tests {
         );
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(refresher.token().await.is_err());
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn user_retry_clears_proxy_refresh_backoff() {
+        assert_proxy_refresh_retried(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn user_retry_clears_proxy_refresh_deferral() {
+        assert_proxy_refresh_retried(true).await;
+    }
+
+    async fn assert_proxy_refresh_retried(with_fallback: bool) {
+        let source = Arc::new(ProxyRefusedRefreshSource {
+            calls: AtomicUsize::new(0),
+        });
+        let refresher = OAuthRefresher::new(Arc::clone(&source) as Arc<dyn TokenSource>);
+        if with_fallback {
+            *refresher.state.lock().await = RefreshState::Fresh {
+                token: AccessToken::new("cached", Some(Instant::now() + Duration::from_secs(30))),
+                refreshed_at: tokio::time::Instant::now(),
+                refresh_not_before: None,
+            };
+        }
+
+        assert!(refresher.force_refresh().await.is_err());
+        assert_eq!(refresher.token().await.is_ok(), with_fallback);
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+
+        refresher.clear_proxy_rejection().await;
+        assert!(matches!(
+            refresher.snapshot(),
+            Ok(TokenSnapshot::RefreshRequired)
+        ));
+        assert_eq!(refresher.token().await.is_ok(), with_fallback);
         assert_eq!(source.calls.load(Ordering::SeqCst), 2);
     }
 
