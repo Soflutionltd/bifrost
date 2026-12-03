@@ -231,79 +231,50 @@ committed insert and removal to control, or only surviving ack-earned rows,
 which would mean non-ack overwrites and removals invalidate the snapshot
 entries they replace.
 
-## BUG-349 - Page and backfill publishers can count receivers on a gate bound to another ledger
+## BUG-358 - A page registration on ledger A can supersede an outstanding entry before the gate is refused
 
-**Reported by:** a cold review of the repair ledger-binding fix (lateral; traced
-from source, not reproduced).
+**Reported by:** the spar of the page and backfill ledger-binding fix (lateral;
+traced from source, not reproduced).
 
-The repair send now refuses a gate bound to a ledger other than the minting
-one (`ChangeDelivery::publish_acknowledgeable_on` in
-`crates/sync/src/delivery/mod.rs`), but the other producer doors do not.
-`PagePublisher::publish_page_claimed` registers on the publisher's own ledger
-and sends through `ChangeDelivery::publish_inventory_if_fence`, which counts the
-gate's numbered receivers whatever ledger the gate is bound to; the public
-`ChangeDelivery::publish_backfill` likewise takes a gate and a ledger
-independently and stamps the supplied ledger with the gate's receiver numbers.
-Sequence: bind the gate to ledger B, build a publisher on control A, publish a
-checkpoint-bearing page. The send reports delivered, so A keeps the checkpoint
-pending; drop every receiver, and departure sweeps B, leaving A's entry with
-nobody who can acknowledge it. `checkpoint_now` on A then waits forever. The
-engine's own wiring pairs one gate with one ledger, so only a standalone
-producer reaches this. Fix: the same identity check under the delivery lock in
-`publish_inventory_if_fence` and `publish_backfill`, refusing before the send.
-The low-level-doors todo entry covers `drive_changes_stream` with
-`control: None`; this is the `control: Some(A)` over a B-bound gate case.
+The page, marker and live doors now check that the delivery gate is unbound or
+bound to the publisher's own ledger before they register, and the guarded send
+rechecks under the delivery lock. A gate that is still UNBOUND at the check
+passes it, so a publisher on ledger A paired with a second gate G can still
+register a page on A. Registration can supersede an entry A already has
+outstanding for the same stream through its real gate H, folding that entry's
+claim and reader bookkeeping into the new one. The new token is then retired
+(G has no numbered receiver, or G was bound to another ledger by a first
+subscriber in between), and retirement carries the debt forward but does not
+restore the superseded entry. Only a standalone producer that feeds one ledger
+through two gates reaches this. A fix would make an unbound gate mint nothing
+acknowledgeable (observer-only delivery without registration), or make
+validation and registration atomic under the delivery lock; the latter alone
+closes only the foreign-bind interleaving.
 
-## BUG-350 - The orphan retrier's topology bump re-wakes a terminally parked push lane
+## BUG-361 - JMAP search thread projection does not correlate its Email rows
 
-**Reported by:** the spar and cold review of the Registration-lane park change
+**Reported by:** the spar and cold review of the JMAP row-correlation fix
 (lateral; traced from source, not reproduced).
 
-`PushSupervisor::park` (`crates/sync/src/push/supervisor.rs`) wakes a lane
-parked on a terminal session failure (every kind but
-`ProxyCredentialsRejected`) on any engine topology bump.
-`run_orphan_teardown_retrier` (`crates/sync/src/engine/orphan_teardown.rs`)
-bumps topology around each delete attempt, including one that fails and leaves
-the orphan registered. So with an orphan outstanding, a lane parked on, say, a
-revoked permission reopens its session on the orphan timer, re-sends the
-refused request and broadcasts `PushDegraded` again, with nothing about its
-credentials or subscriptions changed. True for Connection lanes since the park
-existed, and now for Registration lanes too (which before re-ran on every
-backoff, so this is fewer retries than they made). Fix direction: wake only on a
-topology change that could repair the failure - a successful subscribe or
-unsubscribe - not on a failed orphan delete.
+`reconcile_search_threads` (`crates/jmap/src/sync/pim/search.rs`) projects the
+`Email/get` rows of a collapsed search into thread ids without the per-id
+answer algebra the other readers now share. Two rows for one requested Email
+that disagree on `threadId` emit two thread hits; a row for an Email that was
+never requested emits a hit; an Email in both `list` and `notFound` emits a
+hit and a failure. Each can put an unrelated conversation in the results. Fix
+direction: drive the projection from the requested ids through `read_answers`,
+so a duplicated or contradicted id rides `Page::failed_ids`.
 
-## BUG-352 - JMAP thread-target mutations expand an uncorrelated Thread row
+## BUG-362 - JMAP response extraction takes the first method response for a call id
 
-The `MutationTarget::Thread` arm in `crates/jmap/src/sync/pim/mail_mutation.rs`
-requests one Thread id and takes the last returned row with
-`GetResponse::pop`, without checking the row's id or the `notFound` lane. A
-reply carrying an unrelated Thread hands its `emailIds` to the mutation, so a
-move, flag or destroy can land on a different conversation; a silent or
-contradictory answer is not distinguished from a miss. The same uncorrelated
-`pop` reads the single Thread and Email in `crates/jmap/src/sync/pim/message.rs`
-(read paths, so a wrong row is shown rather than written). Correlate through
-`GetResponse::answer` the way `reschedule_send` now does, and test an
-unrelated-only answer.
+**Reported by:** the spar of the JMAP reschedule race fix (lateral; traced
+from source, not reproduced).
 
-## BUG-353 - JMAP reschedule races a concurrent reschedule into two live replacements
-
-`reschedule_send` in `crates/jmap/src/sync/pim/submission.rs` reads the
-submission without requiring `undoStatus: pending` and cancels it without
-`ifInState`. Two callers rescheduling the same handle can both read the
-pending row; a server that acknowledges the second `canceled` patch as an
-already-satisfied update lets both create a replacement, so the message is
-sent twice. Require `pending` on the read and guard the cancel with the read's
-state, retrying on `stateMismatch` only after a fresh read.
-
-## BUG-354 - GetResponse::answer picks the first of duplicate matching rows
-
-`GetResponse::answer` in `crates/jmap/src/core/get.rs` uses `find`, so a reply
-listing the same id twice with different contents silently resolves to the
-first row. Every correlated reader, including the reschedule preflight whose
-row decides which Email is rescheduled, inherits list order as its answer.
-Treat more than one matching row as a contradicted answer. Related, in the
-same function's caller: `reschedule_not_found` in
-`crates/jmap/src/sync/error.rs` reports both a missing submission and a
-missing linked Email as `NotFound(Message)` with no scope, so a caller cannot
-tell which one vanished.
+`Response::get_expected` (`crates/jmap/src/core/response.rs`) returns the
+first method response carrying a call id. A broken server that answers one
+call twice (say a `stateMismatch` error and a success for a guarded write)
+has the contradiction hidden: whichever comes first is believed. For a write
+that means a landed write can read as provably refused, or the reverse. Every
+call shares the path. Fix direction: a call id answered more than once is an
+uncertain answer for writes and a retryable one for reads, the same
+treatment the per-id algebra gives a contradicted id.
