@@ -666,6 +666,8 @@ CardDAV maps ADR postal addresses through the shared `ContactAddress`
 model and inline PHOTO data through shared `ContactPhoto`, accepting both
 the vCard 3.0 `PHOTO;ENCODING=b` form and the vCard 4.0 `PHOTO:data:` URI
 form on read and emitting the form matching the card's version on write.
+When several inline PHOTO values appear, the last decodable one wins.
+Malformed values are ignored so a contact keeps its usable picture.
 A patch to `photo` replaces or clears the inline representation, while a
 patch to `photo_url` replaces or clears the URI representation. Untouched
 PHOTO lines retain their original parameters and folding, so editing one

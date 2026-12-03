@@ -793,8 +793,9 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
             "PHOTO" => {
                 if let Some(url) = photo_url(raw_value, &content.params) {
                     parsed.photo_url = Some(url);
-                } else {
-                    parsed.photo = inline_photo(raw_value, &content.params);
+                } else if let Some(photo) = inline_photo(raw_value, &content.params) {
+                    // Users expect a usable picture to survive a malformed duplicate.
+                    parsed.photo = Some(photo);
                 }
             }
             _ => {}
@@ -1337,6 +1338,29 @@ mod tests {
         assert_eq!(photo.data, vec![1, 2, 3, 4]);
         assert_eq!(photo.media_type.as_deref(), Some("image/png"));
         assert!(contact.photo_url.is_none());
+    }
+
+    #[test]
+    fn malformed_inline_photo_preserves_last_decoded_photo() {
+        for (version, photos, media_type) in [
+            (
+                "3.0",
+                "PHOTO;ENCODING=b;TYPE=JPEG:AQ==\r\nPHOTO;ENCODING=b;TYPE=PNG:Ag==\r\nPHOTO;ENCODING=b:!\r\n",
+                "PNG",
+            ),
+            (
+                "4.0",
+                "PHOTO:data:image/jpeg;base64,AQ==\r\nPHOTO:data:image/png;base64,Ag==\r\nPHOTO:data:image/png;base64,!\r\n",
+                "image/png",
+            ),
+        ] {
+            let source =
+                format!("BEGIN:VCARD\r\nVERSION:{version}\r\nFN:Ada\r\n{photos}END:VCARD\r\n");
+            let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+            let photo = contact.photo.expect("last decodable inline photo");
+            assert_eq!(photo.data, vec![2]);
+            assert_eq!(photo.media_type.as_deref(), Some(media_type));
+        }
     }
 
     #[test]
