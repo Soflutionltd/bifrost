@@ -1130,8 +1130,8 @@ session of its own and serves every lane of that folder from it.
   every 5 minutes: an entry with no lease for 60 minutes (twice the engine's
   default longest poll interval), an unusable one, and one whose folder
   incarnation the registry no longer lists are released. A not-sticky folder
-  that finds no slot it may take is served as before retention: a fresh
-  selection per operation and a re-walk with a new lineage each poll. Its
+  that finds no slot it may take uses a fresh selection when it has to walk.
+  Each fallback walk establishes a new lineage. Its
   minting lanes (inventory, search, thread expansion) mint under a one-shot
   generation (`Opened::minting_generation`) that no selection ever owns, so
   their ids and cursors are refused everywhere as stale: wire ids would be
@@ -1146,8 +1146,8 @@ session of its own and serves every lane of that folder from it.
   establishment, or a minting lane discovering UIDNOTSTICKY) and cannot take
   one joins a waiter queue in first-asked order. Every vacancy is granted to
   the oldest waiter without a grant, and no other folder may take a granted
-  slot: the waiter claims it at its next establishment, normally its next
-  poll (a one-shot cursor restarts at every poll), so the opportunity is never
+  slot: the waiter claims it at its next establishment, normally through
+  recovery from its next eligible poll, so the opportunity is never
   lost to whichever folder happens to ask first. While a waiter has no grant
   and the slots are full, the owner expires the least recently used entry
   whose turn is served: 10 minutes after the first inventory walk on its
@@ -1155,8 +1155,8 @@ session of its own and serves every lane of that folder from it.
   completed (a search-established or cancelled entry). An entry with a
   minting lane on it is never chosen, so a walk is never cut off while it
   publishes ids. The residency floor is what keeps two folders from
-  invalidating each other's handles on every poll. The rotated-out folder's
-  next poll gets the stale-generation error, restarts, and queues in turn. A
+  invalidating each other's handles on every poll. A rotated-out folder
+  queues for another turn. A
   waiter that has not asked for 60 minutes, whose registry incarnation was
   replaced, or that a barrier covers leaves the queue; one whose claim's
   SELECT fails goes to the back without its grant; one found sticky leaves
@@ -1165,13 +1165,24 @@ session of its own and serves every lane of that folder from it.
   drains them), the pool must admit a retained session, and a residency
   counts from the walk's terminal send, so a consumer lagging behind it
   spends part of the turn. IMAP publishes a best-effort `Account::scope_wakes`
-  hint for a waiting folder when its grant can be claimed. The hint waits
-  for the old session to return when rotation reserved a grant during
-  teardown, so a client can advance the folder's next sync attempt without
-  spending that attempt on a slot that is still draining. The sync engine
-  uses the hint to bring forward the waiting folder's ordinary poll. Its
-  one-shot cursor then requests re-establishment through normal recovery.
-  A missed hint leaves the next scheduled poll to claim the grant.
+  hint for a waiting folder when its grant can be claimed. A claim needs
+  both a logical slot free of teardown and two available pool sessions
+  counting parked members and unused permits, since one must remain for
+  ordinary work. The sync engine uses the hint to bring forward the
+  waiting folder's ordinary poll.
+- Live drive deferral. Once a folder incarnation completes an inventory
+  walk on a retained selection, an installed cursor waits on a capacity
+  miss through `Account::defer_changes`. This preserves its last committed
+  rows. An Outlook user waiting for another readable turn should keep
+  seeing the folder's last listing. The check renews the folder's place
+  and releases admission between attempts. A live selection can still
+  drive changes, and a claimable waiter lets its expired cursor request
+  normal re-establishment and lineage replacement. Readiness is advisory,
+  so establishment still checks capacity at checkout and publication.
+  The next scheduled poll rechecks capacity if an ordinary checkout
+  returns without a hint. First visibility and zero-slot accounts keep
+  the fallback. Establishment paths without an installed cursor still
+  use their ordinary capacity handling.
 - Caches. A retained selection never reads or writes the MODSEQ cache
   (`FolderWalk::without_modseq_cache`): it is keyed by wire UIDVALIDITY, which
   such a folder can repeat over renumbered mail. Push keeps its own session

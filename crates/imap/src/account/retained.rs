@@ -686,6 +686,40 @@ impl RetainedSelections {
         }
     }
 
+    /// Keep the last listing visible while a folder that has already had a
+    /// readable turn waits. First visits still owe a listing, and a live
+    /// selection can drive changes or establish its current generation.
+    pub(super) fn defer_changes(self: &Arc<Self>, entry: &Arc<FolderEntry>) -> bool {
+        let folder = &entry.name;
+        let registry = Some(entry);
+        let mut state = self.lock();
+        if state.closed || self.slots == 0 {
+            return false;
+        }
+        self.sweep_idle(&mut state);
+        if !same_incarnation(self.folders.get(folder).as_ref(), registry)
+            || !entry.selectable()
+            || entry.uid_stickiness() != super::folder_registry::UidStickiness::NotSticky
+            || state.entries.contains_key(folder)
+            || state.establishing.contains_key(folder)
+            || state
+                .barriers
+                .iter()
+                .any(|(_, root, delimiter)| covers(root, *delimiter, folder))
+        {
+            return false;
+        }
+        self.want(&mut state, folder, registry);
+        self.sweep_idle(&mut state);
+        if self.admits(&state, folder) && self.pool.has_available_sessions(2) {
+            return false;
+        }
+        // A physical miss keeps the grant. Ordinary checkouts can return
+        // without a scope hint, so the next scheduled poll checks again.
+        Self::await_wake(&mut state, folder, registry);
+        true
+    }
+
     /// The live generation retained for this folder incarnation, if any.
     pub(crate) fn current(
         self: &Arc<Self>,
@@ -1207,6 +1241,9 @@ impl RetainedSelections {
             return;
         };
         let available = self.slots.saturating_sub(self.occupied(state));
+        if available == 0 || !self.pool.has_available_sessions(2) {
+            return;
+        }
         for waiter in state
             .waiters
             .iter_mut()

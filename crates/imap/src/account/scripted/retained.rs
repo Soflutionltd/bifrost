@@ -140,17 +140,15 @@ async fn line_or_eof(server: &mut tokio::io::DuplexStream) -> Option<String> {
     }
 }
 
-fn registry(names: &[&str]) -> FolderRegistry {
-    FolderRegistry::from_list(
-        names
-            .iter()
-            .map(|name| crate::types::MailboxInfo {
-                name: crate::types::MailboxName::new(*name).unwrap(),
-                delimiter: Some('/'),
-                ..Default::default()
-            })
-            .collect(),
-    )
+fn mailboxes(names: &[&str]) -> Vec<crate::types::MailboxInfo> {
+    names
+        .iter()
+        .map(|folder| crate::types::MailboxInfo {
+            name: name(folder),
+            delimiter: Some('/'),
+            ..Default::default()
+        })
+        .collect()
 }
 
 /// An account with `pool_cap` sessions (no push), so `pool_cap - 1` retained
@@ -171,7 +169,7 @@ async fn account(pool_cap: usize, folders: &[&str], server: &Renumbering) -> Ima
         crate::account::test_support::scripted_account_config(pool_cap),
         connector,
     );
-    parts.folders = Arc::new(registry(folders));
+    parts.folders = Arc::new(FolderRegistry::from_list(mailboxes(folders)));
     ImapAccount::new(parts)
 }
 
@@ -845,4 +843,97 @@ async fn a_granted_waiter_wakes_once_its_slot_can_be_claimed() {
     );
     account.close().await.unwrap();
     assert_eq!(wakes.next().await, None);
+}
+
+#[tokio::test]
+async fn live_drive_deferral_rechecks_draining_and_busy_sessions() {
+    use crate::account::retained::MIN_RESIDENCY;
+    use futures::FutureExt;
+
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "INBOX"], &server).await;
+    let (_, inbox_cursor) = inventory(&account, "INBOX").await;
+    let (archive_ids, first_archive_cursor) = inventory(&account, "Archive").await;
+    assert!(
+        !archive_ids.is_empty(),
+        "first visibility uses the fallback"
+    );
+    assert!(!account.defer_changes(&first_archive_cursor));
+    assert!(
+        !account.defer_changes(&inbox_cursor),
+        "a live cursor drives"
+    );
+
+    let entry = account.folders.get(&inbox());
+    let generation = account.retained.current(&inbox(), entry.as_ref()).unwrap();
+    let lease = account
+        .retained
+        .lease(&inbox(), entry.as_ref(), Some(generation))
+        .await
+        .expect("a read lease can outlast rotation");
+    account.retained.advance(MIN_RESIDENCY * 2);
+    assert!(account.defer_changes(&inbox_cursor), "the old lease drains");
+    drop(lease);
+    settle(&account).await;
+
+    let _ = inventory(&account, "Archive").await;
+    assert!(retained(&account, "Archive"), "the first waiter claims");
+    assert!(
+        account.defer_changes(&inbox_cursor),
+        "INBOX keeps its place"
+    );
+    let busy = account.pool.checkout_any().await.unwrap();
+    let mut wakes = account.scope_wakes().unwrap();
+    account.retained.advance(MIN_RESIDENCY * 2);
+    assert!(account.defer_changes(&inbox_cursor));
+    settle(&account).await;
+    assert!(!retained(&account, "Archive"));
+    assert!(
+        account.defer_changes(&inbox_cursor),
+        "the grant lacks a spare session"
+    );
+    assert!(wakes.next().now_or_never().is_none());
+    drop(busy);
+    assert!(
+        wakes.next().now_or_never().is_none(),
+        "ordinary return sends no hint"
+    );
+
+    assert!(
+        !account.defer_changes(&inbox_cursor),
+        "the next poll sees capacity"
+    );
+    let events = changes(&account, inbox_cursor.clone()).await;
+    assert!(matches!(events.as_slice(), [SyncEvent::Terminated(error)]
+    if *error.recovery() == bifrost_types::RecoveryClass::Engine(
+            bifrost_types::EngineDirective::RestartScope(crate::account::folder_scope(&inbox()))
+        )));
+    let (_, replacement) = inventory(&account, "INBOX").await;
+    assert!(retained(&account, "INBOX"));
+    assert_ne!(
+        account.cursor_identity(&replacement),
+        account.cursor_identity(&inbox_cursor)
+    );
+    account.close().await.unwrap();
+    assert!(!account.defer_changes(&replacement));
+}
+
+#[tokio::test]
+async fn live_drive_deferral_does_not_inherit_a_replaced_folders_turn() {
+    let server = Renumbering::new();
+    let account = account(2, &["Archive", "INBOX"], &server).await;
+    let _ = inventory(&account, "INBOX").await;
+    account
+        .folders
+        .replace_all(mailboxes(&["Archive", "INBOX"]));
+    assert!(!retained(&account, "INBOX"));
+    settle(&account).await;
+    let _ = inventory(&account, "Archive").await;
+    let (ids, cursor) = inventory(&account, "INBOX").await;
+    assert!(!ids.is_empty());
+    assert!(
+        !account.defer_changes(&cursor),
+        "the new incarnation is on its first visit"
+    );
+    account.close().await.unwrap();
 }

@@ -322,16 +322,22 @@ impl Pool {
     /// holds, so retention never takes the last session, also across account
     /// instances that share one budget.
     pub(crate) fn has_spare_session(&self) -> bool {
-        if self.inner.sessions.available_permits() > 0 {
-            return true;
-        }
-        self.inner
-            .idle
-            .lock()
-            .expect("pool lock poisoned")
-            .parked
-            .iter()
-            .any(|member| member.conn.is_alive())
+        self.has_available_sessions(1)
+    }
+
+    /// A readiness snapshot before checkout. Retention needs one session
+    /// for its own selection and one more for ordinary work.
+    pub(super) fn has_available_sessions(&self, needed: usize) -> bool {
+        let idle = self.inner.idle.lock().expect("pool lock poisoned");
+        let needed = needed.saturating_sub(self.inner.sessions.available_permits());
+        needed == 0
+            || idle
+                .parked
+                .iter()
+                .filter(|member| member.conn.is_alive())
+                .take(needed)
+                .count()
+                == needed
     }
 
     /// End a detachment (`PooledConn::detach`) by handing the session back:

@@ -1044,6 +1044,10 @@ impl Account for ImapAccount {
         inventory::imap_flag_target(observed, op)
     }
 
+    fn defer_changes(&self, cursor: &ChangeCursor) -> bool {
+        changes::defer_changes(self, cursor)
+    }
+
     // Account: advances opaque cursors; direct users call sync_fetch() or UID commands.
     fn changes_stream(&self, cursor: ChangeCursor) -> AccountStream<SyncEvent<Change>> {
         changes::changes_stream(self.clone(), cursor)

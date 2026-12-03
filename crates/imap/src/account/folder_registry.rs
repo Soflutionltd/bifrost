@@ -1,6 +1,7 @@
 use bifrost_types::container::FolderRole;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -39,6 +40,7 @@ pub(crate) struct FolderEntry {
     pub(crate) rights: Option<crate::types::MailboxRights>,
     cursor: RwLock<Option<FolderCursor>>,
     selection: RwLock<SelectionObservation>,
+    completed_retained_walk: AtomicBool,
     modseq_by_uid: RwLock<ModSeqCache>,
     last_seen: Mutex<Option<Instant>>,
 }
@@ -150,8 +152,17 @@ impl FolderEntry {
                 inventory_hint: None,
             }),
             modseq_by_uid: RwLock::new(ModSeqCache::default()),
+            completed_retained_walk: AtomicBool::new(false),
             last_seen: Mutex::new(None),
         }
+    }
+
+    pub(super) fn record_retained_walk(&self) {
+        self.completed_retained_walk.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn completed_retained_walk(&self) -> bool {
+        self.completed_retained_walk.load(Ordering::Relaxed)
     }
 
     /// One coherent copy of the LIST projection. A decision that reads more

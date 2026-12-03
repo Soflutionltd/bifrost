@@ -6,8 +6,9 @@ durable scope lineage ("Durable lineage ruling"); a not-sticky folder is
 served from a retained selection whose generation is stable across polls
 ("Link 2b/2c ruling"), and slots rotate fairly when such folders outnumber
 them ("Link 3 ruling"). Both halves of link 3b and the engine portion of
-3c are built. The IMAP and establishment portions of 3c and link 3d
-remain, with the smaller gaps listed under "Not built".
+3c are built, along with IMAP live-drive deferral. The cursorless
+establishment portion of 3c and link 3d remain, with the smaller gaps
+listed under "Not built".
 Owner of the item: BUG-048 in
 `notes/bugs.md`.
 
@@ -207,15 +208,24 @@ collision can yield a bogus delta) and search resume (`search.rs`, UID floor).
          hint before the next poll. Bypassing the deferral for a waiting
          provider opened its changes stream and failed the test; restoring
          it passed.
-       - **3c-ii, IMAP waiter policy on live drives.** Use the owner to
-         identify a current folder incarnation with a completed retained
-         turn and a positive-capacity miss, enqueue or renew its place, and
-         defer the drive. Keep a live retained cursor driving and let a
-         claimable waiter use normal establishment and lineage. Preserve
-         first visibility and zero-slot fallback. Include draining sessions
-         and logical grants blocked by physical pool pressure, and show that
-         the bounded recheck succeeds without a hint. No provider uses the
-         deferral check until this link.
+       - **3c-ii, IMAP waiter policy on live drives. Built.** A completed
+         retained inventory records eligibility on the registry entry after
+         its terminal send, so a one-shot walk or a replaced incarnation
+         cannot inherit it. The owner queues or renews a waiting folder
+         and defers its installed cursor only while capacity is missing.
+         A live selection drives normally and readiness lets an expired
+         cursor take the ordinary restart and lineage path. Readiness
+         requires a claimable logical grant and two available data sessions
+         before checkout, matching establishment's requirement for a spare
+         after checkout. The snapshot reserves nothing. The same physical
+         check gates grant hints, and a scheduled recheck sees an ordinary
+         session return without a hint. First visibility and zero slots keep
+         the fallback. The scripted tests cover first listing, a live
+         cursor, draining and busy sessions, later establishment, and
+         replacement of a folder incarnation. Removing the pool readiness
+         check failed the busy-session assertion. Bypassing the completed
+         walk requirement failed the replacement test's first-visit
+         assertion. Both changes were restored.
        - **3c-iii, establishment without a live cursor.** Handle capacity
          misses during recovery, deferred attach and reattach, including
          direct reads that request recovery while a scope waits. Park outside
@@ -565,9 +575,9 @@ retained while a slot is free).
 
 **Not built (later links or filed).**
 - Fair rotation across more not-sticky folders than slots: built as link
-  3a, with engine wake consumption in 3b and live drive deferral in 3c-i.
-  IMAP parking and cursorless obligations remain in 3c-ii and 3c-iii,
-  and foreground priority in 3d.
+  3a, with engine wake consumption in 3b and live drive deferral in 3c-i
+  and 3c-ii. Cursorless obligations remain in 3c-iii and foreground priority
+  in 3d.
 - Part handles carry no generation; when a per-part reader is wired, minting
   them on a not-sticky folder needs a held spelling (comment at `parts.rs`).
 - UID-watermark polling (`observe`, `list_uids`) of a retained selection.

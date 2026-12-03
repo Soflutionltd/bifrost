@@ -457,6 +457,9 @@ async fn run_inventory(
         // The folder's readable turn starts once its baseline is out; slot
         // rotation counts its residency from here.
         if let Some(generation) = retained {
+            if let Some(entry) = &walk.entry {
+                entry.record_retained_walk();
+            }
             account.retained.walk_completed(&walk.name, generation);
         }
         return Ok(());
