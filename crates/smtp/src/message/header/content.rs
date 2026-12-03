@@ -10,7 +10,7 @@ use crate::BoxError;
 ///
 /// The `Message` builder takes care of choosing the most
 /// efficient encoding based on the chosen body, so in most
-/// use-caches this header shouldn't be set manually.
+/// use cases this header shouldn't be set manually.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Default)]
@@ -56,15 +56,22 @@ impl Display for ContentTransferEncoding {
 
 impl FromStr for ContentTransferEncoding {
     type Err = String;
+    /// RFC 2045 section 6.1: the mechanism is a case-insensitive token, so
+    /// `BASE64` is a request for base64, not an unreadable value a builder
+    /// would treat as absent and overwrite. Folding whitespace and comments
+    /// around it are accepted; extension tokens (`x-uuencode`) are not.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "7bit" => Ok(Self::SevenBit),
-            "quoted-printable" => Ok(Self::QuotedPrintable),
-            "base64" => Ok(Self::Base64),
-            "8bit" => Ok(Self::EightBit),
-            "binary" => Ok(Self::Binary),
-            _ => Err(s.into()),
-        }
+        let token = super::unfold_token(s, true).ok_or_else(|| s.to_owned())?;
+        [
+            Self::SevenBit,
+            Self::QuotedPrintable,
+            Self::Base64,
+            Self::EightBit,
+            Self::Binary,
+        ]
+        .into_iter()
+        .find(|encoding| encoding.to_string().eq_ignore_ascii_case(&token))
+        .ok_or_else(|| s.to_owned())
     }
 }
 
@@ -110,5 +117,36 @@ mod test {
             headers.get::<ContentTransferEncoding>(),
             Some(ContentTransferEncoding::Base64)
         );
+    }
+
+    #[test]
+    fn transfer_encoding_tokens_are_case_insensitive_and_unfold() {
+        for (input, expected) in [
+            ("BASE64", ContentTransferEncoding::Base64),
+            ("Quoted-Printable", ContentTransferEncoding::QuotedPrintable),
+            ("7BIT", ContentTransferEncoding::SevenBit),
+            (" 8Bit\t", ContentTransferEncoding::EightBit),
+            ("\r\n BINARY", ContentTransferEncoding::Binary),
+            (
+                "(a (nested\\) note)) BASE64",
+                ContentTransferEncoding::Base64,
+            ),
+            ("7bit(trailing)", ContentTransferEncoding::SevenBit),
+        ] {
+            assert_eq!(input.parse::<ContentTransferEncoding>(), Ok(expected));
+        }
+        for bad in [
+            "BASE64\r\n",
+            "BASE64\n ",
+            "base 64",
+            "x-uuencode",
+            "",
+            "(open base64",
+            "base64)",
+            "(only a comment)",
+            "BA(note)SE64",
+        ] {
+            assert!(bad.parse::<ContentTransferEncoding>().is_err(), "{bad:?}");
+        }
     }
 }

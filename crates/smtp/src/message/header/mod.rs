@@ -44,6 +44,72 @@ pub trait Header: Clone {
     fn display(&self) -> HeaderValue;
 }
 
+/// RFC 5322 section 2.2.3 unfolding: every CRLF followed by SP or HTAB is
+/// removed. The white-space run after it is kept octet for octet, so a fold
+/// inside a quoted boundary keeps its length, but each HTAB in it is written
+/// as SP (the delegated media-type parser refuses an HTAB where it accepts a
+/// space, and no boundary may contain one). Any other
+/// CR or LF is left in place for the caller's parser to refuse.
+pub(super) fn unfold(s: &str) -> String {
+    let mut unfolded = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find("\r\n") {
+        unfolded.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let tail = after.trim_start_matches([' ', '\t']);
+        if tail.len() < after.len() {
+            unfolded.extend(std::iter::repeat_n(' ', after.len() - tail.len()));
+            rest = tail;
+            continue;
+        }
+        unfolded.push_str("\r\n");
+        rest = after;
+    }
+    unfolded.push_str(rest);
+    unfolded
+}
+
+/// A single-token structured value (RFC 2045 `Content-Transfer-Encoding`,
+/// `MIME-Version`): unfolded, its RFC 5322 comments (nested, with quoted
+/// pairs) removed as RFC 2045 sections 4 and 6.1 require, the surrounding
+/// SP and HTAB dropped, and the token itself holding no whitespace. `None`
+/// for anything else, including a CR or LF that is not a fold and an
+/// unbalanced comment.
+///
+/// `comment_separates` decides whether a comment splits atoms: it does for
+/// a single token (`BA(note)SE64` is two atoms, not a base64 request), and
+/// does not for MIME-Version, where RFC 2045 section 4 reads
+/// `1.(generated)0` as `1.0`.
+pub(super) fn unfold_token(s: &str, comment_separates: bool) -> Option<String> {
+    let unfolded = unfold(s);
+    let mut stripped = String::with_capacity(unfolded.len());
+    let mut depth = 0usize;
+    let mut chars = unfolded.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' | '\n' => return None,
+            '(' => depth += 1,
+            ')' if depth == 0 => return None,
+            ')' => {
+                depth -= 1;
+                if depth == 0 && comment_separates {
+                    stripped.push(' ');
+                }
+            }
+            '\\' if depth > 0 => {
+                chars.next()?;
+            }
+            _ if depth > 0 => {}
+            c => stripped.push(c),
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let token = stripped.trim_matches([' ', '\t']);
+    (!token.is_empty() && !token.contains([' ', '\t'])).then(|| token.to_owned())
+}
+
 /// One stored field: its description and the validated bytes it encodes to.
 #[derive(Debug, Clone)]
 struct Entry {
@@ -89,6 +155,22 @@ impl Headers {
     pub fn get<H: Header>(&self) -> Option<H> {
         self.get_raw(&H::name())
             .and_then(|raw_value| H::parse(raw_value).ok())
+    }
+
+    /// The typed value of a header the builders gate on, telling an absent
+    /// field apart from one that is present but does not parse. [`get`]
+    /// folds both into `None`, which is how an unreadable request used to be
+    /// treated as no request and silently overwritten.
+    ///
+    /// [`get`]: Headers::get
+    pub(crate) fn get_present<H: Header>(&self) -> Result<Option<H>, crate::error::Error> {
+        let name = H::name();
+        match self.get_raw(&name) {
+            None => Ok(None),
+            Some(raw) => H::parse(raw).map(Some).map_err(|err| {
+                crate::error::Error::InvalidInput(format!("{name} {raw:?} does not parse: {err}"))
+            }),
+        }
     }
 
     /// Sets `Header` into `Headers`, overriding `Header` if it

@@ -461,9 +461,27 @@ impl MessageBuilder {
             return Err(EmailError::InvalidInput(invalid));
         }
         check_root_entity_owner(&self.headers, &body)?;
-        if let MessageBody::Mime(part) = &mut body {
-            self.headers.take_root_addresses(part.root_headers_mut())?;
-            mimebody::validate_for_message(part)?;
+        match &mut body {
+            MessageBody::Mime(part) => {
+                // The root part's fields share the message header block, so
+                // a MIME-Version there would be a second declaration; the
+                // message owns it.
+                if part
+                    .root_headers_mut()
+                    .get_raw(&header::MimeVersion::name())
+                    .is_some()
+                {
+                    return Err(EmailError::InvalidInput(
+                        "MIME-Version belongs to the message, not its root MIME part".into(),
+                    ));
+                }
+                self.headers.take_root_addresses(part.root_headers_mut())?;
+                mimebody::validate_for_message(part)?;
+                check_mime_version(&mut self.headers, true, true)?;
+            }
+            MessageBody::Raw { encoding, .. } => {
+                check_raw_metadata(None, &mut self.headers, *encoding, true)?;
+            }
         }
         // Check for missing required headers
         // https://tools.ietf.org/html/rfc5322#section-3.6
@@ -552,38 +570,33 @@ impl MessageBuilder {
     ///
     /// Chooses an encoding allowed by the Content-Type when none is requested.
     /// A literal request that cannot carry the body is re-encoded where the
-    /// media type permits it. A published encoding other than `7bit` adds
-    /// `MIME-Version: 1.0`.
+    /// media type permits it. A published encoding other than `7bit`, or a
+    /// `multipart/*` Content-Type, adds `MIME-Version: 1.0`.
     ///
     /// # Errors
     ///
     /// `InvalidInput` when the Content-Type disallows the encoding or the
-    /// body cannot fit a permitted encoding.
+    /// body cannot fit a permitted encoding, when a Content-Type or
+    /// Content-Transfer-Encoding is present but does not parse, when a
+    /// `multipart/*` Content-Type lacks exactly one valid boundary, or when
+    /// an explicit MIME-Version other than 1.0 is set.
     pub fn body<T: IntoBody>(mut self, body: T) -> Result<Message, EmailError> {
         let body = body::build_body(&mut self.headers, body)?;
-        if body.encoding() != ContentTransferEncoding::SevenBit {
-            self = self.mime_1_0();
-        }
-        self.build(MessageBody::Raw(body.into_vec()))
+        let encoding = body.encoding();
+        self.build(MessageBody::Raw {
+            bytes: body.into_vec(),
+            encoding,
+        })
     }
 
     /// Create message using mime body ([`MultiPart`])
     pub fn multipart(self, part: MultiPart) -> Result<Message, EmailError> {
-        self.mime_1_0().build(MessageBody::Mime(Part::Multi(part)))
+        self.build(MessageBody::Mime(Part::Multi(part)))
     }
 
     /// Create message using mime body ([`SinglePart`])
     pub fn singlepart(self, part: SinglePart) -> Result<Message, EmailError> {
-        self.mime_1_0().build(MessageBody::Mime(Part::Single(part)))
-    }
-
-    /// Set `MIME-Version` header to 1.0
-    ///
-    /// Shortcut for `self.header(header::MIME_VERSION_1_0)`.
-    ///
-    /// Not exposed as it is set by body methods
-    fn mime_1_0(self) -> Self {
-        self.header(header::MIME_VERSION_1_0)
+        self.build(MessageBody::Mime(Part::Single(part)))
     }
 }
 
@@ -604,7 +617,13 @@ pub struct Message {
 #[derive(Clone, Debug)]
 enum MessageBody {
     Mime(Part),
-    Raw(Vec<u8>),
+    /// Opaque bytes and the transfer encoding they were published under.
+    /// The encoding is recorded because the bytes cannot be re-read: a
+    /// header edit is checked against it, not against the headers it edits.
+    Raw {
+        bytes: Vec<u8>,
+        encoding: ContentTransferEncoding,
+    },
 }
 
 impl Message {
@@ -640,6 +659,11 @@ impl Message {
     /// are allowed, subject to the builder's Bcc policy. Adding a Bcc
     /// field requires opting in with [`MessageBuilder::keep_bcc`].
     ///
+    /// The MIME metadata must keep describing the body: for a raw body the
+    /// Content-Transfer-Encoding keeps meaning the encoding the bytes were
+    /// published under, the Content-Type is frozen (respelling aside), and
+    /// `MIME-Version: 1.0` stays wherever the message relies on MIME.
+    ///
     /// # Errors
     ///
     /// The error `edit` returned, or `InvalidInput` for a refused edit; the
@@ -651,6 +675,12 @@ impl Message {
         let mut candidate = self.headers.clone();
         edit(&mut candidate)?;
         check_root_entity_owner(&candidate, &self.body)?;
+        match &self.body {
+            MessageBody::Mime(_) => check_mime_version(&mut candidate, true, false)?,
+            MessageBody::Raw { encoding, .. } => {
+                check_raw_metadata(Some(&self.headers), &mut candidate, *encoding, false)?;
+            }
+        }
         validate_originators(&candidate)?;
         // A sender expects blind recipients to stay private when editing
         // headers, including when routing was supplied separately.
@@ -770,7 +800,7 @@ impl EmailFormat for Message {
 
         match &self.body {
             MessageBody::Mime(p) => p.format(out),
-            MessageBody::Raw(r) => {
+            MessageBody::Raw { bytes: r, .. } => {
                 out.extend_from_slice(b"\r\n");
                 out.extend_from_slice(r);
             }
@@ -802,6 +832,159 @@ fn check_root_entity_owner(headers: &Headers, body: &MessageBody) -> Result<(), 
         ));
     }
     Ok(())
+}
+
+/// The MIME-Version rule, shared by the build step and
+/// `Message::edit_headers`. A message that relies on MIME (a MIME body, a
+/// non-7bit transfer encoding, a multipart Content-Type) carries
+/// `MIME-Version: 1.0`: `add_missing` supplies it at build, while an edit
+/// that removes it is refused. An explicit version other than 1.0 is refused
+/// rather than overwritten, and a present one is re-set from its parsed
+/// value so the wire carries what was checked.
+fn check_mime_version(
+    headers: &mut Headers,
+    required: bool,
+    add_missing: bool,
+) -> Result<(), EmailError> {
+    match headers.get_present::<header::MimeVersion>()? {
+        Some(version) if version != header::MIME_VERSION_1_0 => {
+            Err(EmailError::InvalidInput(format!(
+                "MIME-Version {}.{} is not 1.0, the only version a recipient can read",
+                version.major(),
+                version.minor()
+            )))
+        }
+        None if required && !add_missing => Err(EmailError::InvalidInput(
+            "this message relies on MIME, so MIME-Version: 1.0 cannot be removed".into(),
+        )),
+        None if !required => Ok(()),
+        _ => {
+            headers.set_known(header::MIME_VERSION_1_0);
+            Ok(())
+        }
+    }
+}
+
+/// The MIME metadata rule for a raw body, shared by the build step and
+/// `Message::edit_headers`. The bytes are opaque and already encoded under
+/// `encoding`, so the headers must keep describing them: the
+/// Content-Transfer-Encoding must still mean `encoding` (absence means 7bit),
+/// the Content-Type must parse and permit it, and a multipart Content-Type
+/// needs exactly one valid boundary. On an edit (`previous` set), the
+/// Content-Type is frozen whole: media type and every parameter (see
+/// `parameters`), respelling aside. Every part of it says how the bytes are
+/// read (framing, charset, flowed text, markup versus literal text, an
+/// implicit US-ASCII charset for `text/*`), the edit cannot see the bytes,
+/// and freezing parts one at a time kept leaving the next one open. A
+/// sender who wants the body read differently rebuilds the message; the
+/// recipient never gets bytes labeled as something they are not. Each checked field is re-set from its parsed value.
+fn check_raw_metadata(
+    previous: Option<&Headers>,
+    headers: &mut Headers,
+    encoding: ContentTransferEncoding,
+    add_missing_version: bool,
+) -> Result<(), EmailError> {
+    let declared = headers.get_present::<ContentTransferEncoding>()?;
+    if declared.unwrap_or(ContentTransferEncoding::SevenBit) != encoding {
+        return Err(EmailError::InvalidInput(format!(
+            "the body is encoded as {encoding}, so its Content-Transfer-Encoding cannot change; rebuild the message to re-encode it"
+        )));
+    }
+    if declared.is_some() {
+        headers.set_known(encoding);
+    }
+
+    let content_type = headers.get_present::<header::ContentType>()?;
+    if let Some(content_type) = &content_type {
+        headers.set(content_type.clone())?;
+    }
+    let type_name = content_type
+        .as_ref()
+        .map_or("the default media type", |ct| ct.as_ref().as_ref());
+    if !body::LiteralFallback::for_content_type(content_type.as_ref()).allows(encoding) {
+        return Err(EmailError::InvalidInput(format!(
+            "Content-Transfer-Encoding {encoding} is invalid for {type_name}"
+        )));
+    }
+    let multipart = content_type
+        .as_ref()
+        .is_some_and(|ct| ct.as_ref().type_() == mime::MULTIPART);
+    if multipart {
+        single_boundary(content_type.as_ref())?;
+    }
+    if let Some(previous) = previous {
+        let before = previous.get::<header::ContentType>();
+        let essence = |ct: Option<&header::ContentType>| {
+            ct.map(|ct| ct.as_ref().essence_str().to_ascii_lowercase())
+        };
+        if essence(before.as_ref()) != essence(content_type.as_ref())
+            || parameters(before.as_ref()) != parameters(content_type.as_ref())
+        {
+            return Err(EmailError::InvalidInput(
+                "the Content-Type of a raw body describes its bytes and cannot change after build; rebuild the message".into(),
+            ));
+        }
+    }
+
+    check_mime_version(
+        headers,
+        encoding != ContentTransferEncoding::SevenBit || multipart,
+        add_missing_version,
+    )
+}
+
+/// Every parameter of a raw body's Content-Type, in order: names
+/// lowercased, values as written except `charset`, whose values are
+/// case-insensitive. Order counts because a duplicate parameter or an
+/// RFC 2231 continuation index is resolved by position, so reordering can
+/// change what a reader decodes; a pure reorder of distinct parameters is
+/// refused too, which costs a rebuild and nothing else. Parameters are what tell a reader how the opaque
+/// bytes become content (`boundary`, `charset`, `format`/`delsp`,
+/// `protocol`, and their RFC 2231 `name*` forms that override the plain
+/// ones), and no single list of them is complete, so all are frozen
+/// rather than chased one at a time.
+fn parameters(content_type: Option<&header::ContentType>) -> Vec<(String, String)> {
+    content_type
+        .into_iter()
+        .flat_map(|ct| ct.as_ref().params())
+        .map(|(name, value)| {
+            let name = name.as_str().to_ascii_lowercase();
+            let value = if name == "charset" {
+                value.as_str().to_ascii_lowercase()
+            } else {
+                value.as_str().to_owned()
+            };
+            (name, value)
+        })
+        .collect()
+}
+
+/// A raw multipart body's Content-Type must name exactly one boundary, legal
+/// by RFC 2046, and no RFC 2231 `boundary*` form a reader would prefer; two
+/// would give recipients conflicting delimiters, none leaves the bytes
+/// unframed.
+fn single_boundary(content_type: Option<&header::ContentType>) -> Result<(), EmailError> {
+    // The delegated parser ends a quoted string at an escaped quote, so
+    // `x="a\"; boundary=old` would expose a boundary a quote-aware reader
+    // sees inside the string. A quoted-pair is refused rather than trusted.
+    if content_type.is_some_and(|ct| AsRef::<str>::as_ref(ct.as_ref()).contains('\\')) {
+        return Err(EmailError::InvalidInput(
+            "a raw multipart Content-Type may not contain quoted-pairs".into(),
+        ));
+    }
+    let params = || content_type.into_iter().flat_map(|ct| ct.as_ref().params());
+    let extended =
+        params().any(|(name, _)| name.as_str().to_ascii_lowercase().starts_with("boundary*"));
+    let mut boundaries = params().filter(|(name, _)| *name == mime::BOUNDARY);
+    match (boundaries.next(), boundaries.next()) {
+        _ if extended => Err(EmailError::InvalidInput(
+            "a raw multipart Content-Type may not use an RFC 2231 boundary* parameter".into(),
+        )),
+        (Some((_, boundary)), None) if mimebody::is_mime_boundary(boundary.as_str()) => Ok(()),
+        _ => Err(EmailError::InvalidInput(
+            "a multipart Content-Type needs exactly one valid RFC 2046 boundary".into(),
+        )),
+    }
 }
 
 /// The RFC 5322 originator rule, shared by the build step and
@@ -862,8 +1045,8 @@ mod test {
     use std::time::{Duration, SystemTime};
 
     use super::{
-        EmailError, Message, MultiPart, SinglePart, header,
-        header::Headers,
+        EmailError, Message, MessageBuilder, MultiPart, SinglePart, header,
+        header::{ContentTransferEncoding, Header, HeaderValue, Headers},
         mailbox::{Mailbox, Mailboxes},
         make_message_id,
         mimebody::{BodyOk, ChainOk},
@@ -1575,6 +1758,309 @@ mod test {
             Some(SevenBit)
         );
         assert_eq!(leaf.raw_body(), bytes);
+    }
+
+    fn cte_raw(value: &str) -> HeaderValue {
+        HeaderValue::new(header::ContentTransferEncoding::name(), value.to_owned())
+    }
+
+    fn addressed() -> MessageBuilder {
+        Message::builder()
+            .from("sender@example.com".parse().unwrap())
+            .to("recipient@example.com".parse().unwrap())
+    }
+
+    /// RFC 2045 transfer-encoding tokens are case-insensitive: a raw
+    /// `BASE64` request is honoured in both builders, never overwritten as
+    /// if absent, and a token that does not parse is refused.
+    #[test]
+    fn differently_cased_transfer_encoding_requests_are_honoured() {
+        use header::ContentTransferEncoding::Base64;
+
+        let msg = addressed()
+            .raw_header(cte_raw("BASE64"))
+            .body(String::from("hi"))
+            .unwrap();
+        assert_eq!(msg.headers().get::<ContentTransferEncoding>(), Some(Base64));
+        assert!(msg.formatted().ends_with(b"\r\n\r\naGk="));
+
+        assert!(matches!(
+            addressed()
+                .raw_header(cte_raw("x-uuencode"))
+                .body(String::from("hi")),
+            Err(crate::error::Error::InvalidInput(_))
+        ));
+
+        let mut multi = MultiPart::mixed().build();
+        multi
+            .edit_headers(|h| h.insert_raw(cte_raw("7BIT")))
+            .unwrap();
+        assert_eq!(
+            multi.headers().get_raw("Content-Transfer-Encoding"),
+            Some("7bit")
+        );
+    }
+
+    /// An untyped child of a multipart/digest is message/rfc822, so the
+    /// base64 its non-ASCII bytes chose before it had a parent is refused at
+    /// the delivery gate. The same child elsewhere, or typed, is fine.
+    #[test]
+    fn untyped_digest_child_is_held_to_message_rfc822() {
+        let untyped = || SinglePart::builder().body(vec![b'a', 0xff]).unwrap();
+        let digest = || {
+            MultiPart::builder()
+                .header(header::ContentType::parse("multipart/digest").unwrap())
+                .unwrap()
+        };
+
+        let err = addressed()
+            .multipart(digest().singlepart(untyped()))
+            .unwrap_err();
+        assert!(matches!(err, crate::error::Error::InvalidInput(ref m) if m.contains("part 0")));
+        // The digest subtype set after attaching is still caught.
+        let mut late = MultiPart::mixed().singlepart(untyped());
+        late.edit_headers(|h| h.set(header::ContentType::parse("multipart/digest").unwrap()))
+            .unwrap();
+        assert!(addressed().multipart(late).is_err());
+        // Nested inside another multipart too.
+        assert!(
+            addressed()
+                .multipart(MultiPart::mixed().multipart(digest().singlepart(untyped())))
+                .is_err()
+        );
+
+        addressed()
+            .multipart(MultiPart::mixed().singlepart(untyped()))
+            .unwrap();
+        let typed = SinglePart::builder()
+            .header(header::ContentType::parse("application/octet-stream").unwrap())
+            .unwrap()
+            .body(vec![b'a', 0xff])
+            .unwrap();
+        addressed().multipart(digest().singlepart(typed)).unwrap();
+        // A suffixed subtype is not multipart/digest and keeps no default.
+        addressed()
+            .multipart(
+                MultiPart::builder()
+                    .header(header::ContentType::parse("multipart/digest+example").unwrap())
+                    .unwrap()
+                    .singlepart(untyped()),
+            )
+            .unwrap();
+        let seven_bit = SinglePart::builder()
+            .body(b"From: a@b\r\n\r\nhi".to_vec())
+            .unwrap();
+        addressed()
+            .multipart(digest().singlepart(seven_bit))
+            .unwrap();
+    }
+
+    /// A raw body's bytes are already encoded, so a header edit may not make
+    /// the MIME metadata describe something else; harmless relabels stay
+    /// allowed.
+    #[test]
+    fn raw_body_header_edits_keep_mime_metadata_true() {
+        use header::{ContentTransferEncoding::*, ContentType, MimeVersion};
+
+        let octets = || {
+            addressed()
+                .header(ContentType::parse("application/octet-stream").unwrap())
+                .body(vec![b'a', 0xff])
+                .unwrap()
+        };
+        let refused = |msg: &mut Message, edit: &dyn Fn(&mut Headers) -> Result<(), EmailError>| {
+            let before = msg.formatted();
+            assert!(matches!(
+                msg.edit_headers(edit),
+                Err(EmailError::InvalidInput(_))
+            ));
+            assert_eq!(msg.formatted(), before);
+        };
+
+        let mut msg = octets();
+        refused(&mut msg, &|h| h.set(SevenBit));
+        refused(&mut msg, &|h| {
+            h.remove::<ContentTransferEncoding>();
+            Ok(())
+        });
+        refused(&mut msg, &|h| {
+            h.set(ContentType::parse("message/rfc822").unwrap())
+        });
+        refused(&mut msg, &|h| {
+            h.remove::<MimeVersion>();
+            Ok(())
+        });
+        refused(&mut msg, &|h| h.set(MimeVersion::new(2, 0)));
+        // Respelling and relabeling keep the bytes readable.
+        msg.edit_headers(|h| h.insert_raw(cte_raw("BASE64")))
+            .unwrap();
+        assert_eq!(
+            msg.headers().get_raw("Content-Transfer-Encoding"),
+            Some("base64")
+        );
+        // The Content-Type is frozen whole; only its spelling may change.
+        refused(&mut msg, &|h| {
+            h.set(ContentType::parse("application/pdf").unwrap())
+        });
+        msg.edit_headers(|h| h.set(ContentType::parse("Application/Octet-Stream").unwrap()))
+            .unwrap();
+
+        // A 7bit text body cannot become an encapsulated message, nor a
+        // preassembled multipart lose or move its boundary.
+        let mut text = addressed().body(String::from("hello")).unwrap();
+        refused(&mut text, &|h| {
+            h.set(ContentType::parse("message/rfc822").unwrap())
+        });
+        refused(&mut text, &|h| {
+            h.set(ContentType::parse("text/html; charset=utf-8").unwrap())
+        });
+        // Its charset describes the bytes.
+        let mut cafe = addressed().body(String::from("caf\u{e9}")).unwrap();
+        refused(&mut cafe, &|h| {
+            h.set(ContentType::parse("text/plain; charset=us-ascii").unwrap())
+        });
+        refused(&mut cafe, &|h| {
+            h.set(ContentType::parse("text/plain").unwrap())
+        });
+        // Every parameter is frozen, in order, including RFC 2231 forms
+        // that override the plain one and duplicates a reader resolves by
+        // position.
+        let mut flowed = addressed()
+            .header(
+                ContentType::parse("text/plain; charset=utf-8; format=flowed; delsp=no").unwrap(),
+            )
+            .body(String::from("hello \r\nworld"))
+            .unwrap();
+        for changed in [
+            "text/plain; charset=utf-8; format=flowed; delsp=yes",
+            "text/plain; charset=utf-8; charset*=utf-8''iso-8859-1; format=flowed; delsp=no",
+            "text/plain; delsp=no; format=flowed; charset=utf-8",
+        ] {
+            refused(&mut flowed, &|h| {
+                h.set(ContentType::parse(changed).unwrap())
+            });
+        }
+        flowed
+            .edit_headers(|h| {
+                h.set(
+                    ContentType::parse("text/plain; charset=UTF-8; format=flowed; delsp=no")
+                        .unwrap(),
+                )
+            })
+            .unwrap();
+        // Bytes cannot be relabeled into text, gaining an implicit charset.
+        refused(&mut msg, &|h| {
+            h.set(ContentType::parse("text/plain").unwrap())
+        });
+        // An untyped 7bit byte body permits message/rfc822 by transfer
+        // encoding and has no parameters; only the media-type freeze holds,
+        // and an absent Content-Type cannot be added.
+        let mut untyped = addressed().body(b"hello\r\n".to_vec()).unwrap();
+        refused(&mut untyped, &|h| {
+            h.set(ContentType::parse("message/rfc822").unwrap())
+        });
+        let mut framed = addressed()
+            .header(ContentType::parse("multipart/mixed; boundary=old").unwrap())
+            .body(String::from("--old\r\n\r\nhi\r\n--old--\r\n"))
+            .unwrap();
+        assert_eq!(
+            framed.headers().get::<MimeVersion>(),
+            Some(header::MIME_VERSION_1_0)
+        );
+        refused(&mut framed, &|h| {
+            h.set(ContentType::parse("multipart/mixed; boundary=new").unwrap())
+        });
+        refused(&mut framed, &|h| {
+            h.remove::<MimeVersion>();
+            Ok(())
+        });
+        refused(&mut framed, &|h| {
+            h.insert_raw(HeaderValue::new(
+                ContentType::name(),
+                "multipart/mixed; boundary=old; boundary*=utf-8''new".into(),
+            ))
+        });
+        let mut signed = addressed()
+            .header(
+                ContentType::parse(
+                    "multipart/signed; boundary=s; protocol=\"application/pgp-signature\"",
+                )
+                .unwrap(),
+            )
+            .body(String::from("--s\r\n\r\nhi\r\n--s--\r\n"))
+            .unwrap();
+        refused(&mut signed, &|h| {
+            h.set(ContentType::parse("multipart/signed; boundary=s").unwrap())
+        });
+        // At build, without the edit freeze: an extended boundary and a
+        // quoted-pair that hides one are refused.
+        for value in [
+            "multipart/mixed; boundary=old; boundary*=utf-8''new",
+            "multipart/mixed; x=\"a\\\"; boundary=old",
+        ] {
+            assert!(
+                addressed()
+                    .raw_header(HeaderValue::new(ContentType::name(), value.into()))
+                    .body(String::from("--old\r\n\r\nhi\r\n--old--\r\n"))
+                    .is_err(),
+                "{value}"
+            );
+        }
+        // A legal fold and a commented version are read, not refused.
+        let folded = addressed()
+            .raw_header(HeaderValue::new(
+                ContentType::name(),
+                "text/html;\r\n\tcharset=utf-8".into(),
+            ))
+            .raw_header(HeaderValue::new(
+                MimeVersion::name(),
+                "1.0 (generated)".into(),
+            ))
+            .body(String::from("<p>hi</p>"))
+            .unwrap();
+        assert_eq!(
+            folded.headers().get_raw("Content-Type"),
+            Some("text/html; charset=utf-8")
+        );
+        assert!(
+            addressed()
+                .header(ContentType::parse("multipart/mixed").unwrap())
+                .body(String::from("hi"))
+                .is_err()
+        );
+    }
+
+    /// A MIME body keeps MIME-Version 1.0: an explicit other version is
+    /// refused at build rather than overwritten, a second one on the root
+    /// part is refused, and an edit cannot remove it.
+    #[test]
+    fn mime_version_is_owned_by_the_message() {
+        use header::MimeVersion;
+
+        assert!(
+            addressed()
+                .header(MimeVersion::new(2, 0))
+                .singlepart(SinglePart::plain(String::from("hi")))
+                .is_err()
+        );
+        let root = SinglePart::builder()
+            .header(MimeVersion::new(1, 0))
+            .unwrap()
+            .body(String::from("hi"))
+            .unwrap();
+        assert!(addressed().singlepart(root).is_err());
+
+        let mut msg = addressed()
+            .singlepart(SinglePart::plain(String::from("hi")))
+            .unwrap();
+        assert!(
+            msg.edit_headers(|h| {
+                h.remove::<MimeVersion>();
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(msg.edit_headers(|h| h.set(MimeVersion::new(1, 1))).is_err());
     }
 
     /// A caller's `7bit` request on a body with a line past 998 octets is

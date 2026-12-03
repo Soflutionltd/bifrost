@@ -320,37 +320,60 @@ the hit as a lone message. Neither provider has been observed sending such a
 hit.
 
 
-## BUG-480 - multipart/digest can give an untyped child an illegal transfer encoding
+## BUG-489 - SMTP ContentType accepts malformed media types and odd but legal spellings badly
 
-**Reported by:** SMTP builder CTE fix (lateral).
+**Reported by:** SMTP digest, raw-edit and CTE-case fix (cold review, lateral).
 
-RFC 2046 sections 5.1 and 5.1.5 default an untyped multipart/digest child to
-message/rfc822. In `crates/smtp/src/message/body.rs`, an untyped byte body
-containing 0xff chooses base64 before it has a parent and retains no
-Content-Type. The multipart assembly and `validate_for_message` in
-`crates/smtp/src/message/mimebody.rs` preserve that child as-is, so the
-recipient sees base64 on the implicit message/rfc822. Decide how to enforce
-the inherited default when the child is attached to a digest.
+`ContentType::parse` in `crates/smtp/src/message/header/content_type.rs`
+delegates to the `mime` crate, which is lenient and strict in the wrong
+places, and `ContentType::display` re-emits the parsed source verbatim, so
+"re-set from the parsed value" is not canonical. Accepted though malformed:
+an empty subtype (`application/`), a trailing `;`. A child of
+multipart/digest typed `application/` with base64 bytes passes the digest
+gate (it has a Content-Type), and a raw-body edit to
+`multipart/mixed; boundary=old;` passes the freeze. Refused though legal,
+now that the body builders refuse a present Content-Type that does not
+parse: comments (`application/pdf (invoice)`), a bare HTAB after a
+semicolon, an empty quoted string (`example=""`), and a quoted-pair in a raw
+multipart Content-Type (refused deliberately, because the parser ends a
+quoted string at an escaped quote and can expose a hidden `boundary`). A
+fold inside a quoted parameter value turns its HTAB into SP. Separately, the
+structured `MultiPart` path (`validate_multipart_headers` in
+`crates/smtp/src/message/mimebody.rs`) re-sets `boundary` but keeps an RFC
+2231 `boundary*`, which a reader prefers, so the emitted delimiter and the
+advertised one can differ. The fix is an owned Content-Type grammar (or the
+`bifrost-mime` parameter parser) with a canonical writer, used by every
+door.
 
-## BUG-481 - Raw message header edits can invalidate the stored body's MIME metadata
+## BUG-490 - The shared renderer base64-encodes message/rfc822 attachments
 
-**Reported by:** SMTP builder CTE fix (lateral).
+**Reported by:** SMTP digest, raw-edit and CTE-case fix (cold review, lateral).
 
-In `crates/smtp/src/message/mod.rs`, `Message::edit_headers` checks root
-ownership, but `check_root_entity_owner` leaves Content-Type and
-Content-Transfer-Encoding editable for a raw body. A message built from
-a non-ASCII byte therefore keeps its base64 payload when an edit declares
-it 7bit, changes its type to message/rfc822, or removes MIME-Version.
-The transaction can succeed and publish headers inconsistent with the
-stored bytes.
+The attachment path in `crates/mime/src/render.rs` keeps the attachment's
+media type and always base64-encodes its bytes. For a forwarded `.eml`
+(`message/rfc822`) that is illegal (RFC 2046 section 5.2.1 allows only 7bit,
+8bit or binary), and both IMAP submission
+(`crates/imap/src/account/compose/`) and Gmail draft rendering
+(`crates/google/src/account/pim/compose.rs`) send what it renders. The
+SMTP builders enforce the same media-type policy (`LiteralFallback` in
+`crates/smtp/src/message/body.rs`); the renderer should choose 7bit or 8bit
+for identity-only types, or refuse.
 
-## BUG-482 - A differently cased CTE header is silently ignored
+## BUG-491 - Nested 8bit or binary content is not checked against its enclosing transfer domain
 
-**Reported by:** SMTP builder CTE fix (lateral).
+**Reported by:** SMTP digest, raw-edit and CTE-case fix (cold review, lateral).
 
-RFC 2045 section 6.1 makes Content-Transfer-Encoding values
-case-insensitive. `ContentTransferEncoding::from_str` in
-`crates/smtp/src/message/header/content.rs` matches lowercase only.
-`build_body` then treats a raw header such as `BASE64` like an absent
-request and overwrites it, so a short ASCII payload requested as base64
-goes out as 7bit.
+In `crates/smtp/src/message/`, a child part's transfer encoding is checked
+only against its own media type. An 8bit child with non-ASCII bytes (or a
+binary one with NUL) inside a multipart that declares no
+Content-Transfer-Encoding, which means 7bit, serializes an entity whose
+declared domain its own bytes violate (RFC 2045 section 6.4), at any depth;
+the multipart/digest gate inherits this for an untyped 8bit child. Related
+transport gap: an ASCII body declared `binary` does not trip the transport's
+`!email.is_ascii()` heuristic, so BDAT with BINARYMIME is not selected for
+it (`crates/smtp/src/transport/`). Also open: a 7bit raw body with a
+non-multipart Content-Type other than plain text (`text/html`,
+`message/rfc822`) builds without MIME-Version and may lose it on edit,
+which `reference/smtp.md` documents as the 7bit path preserving its
+absence; whether any explicit Content-Type should force MIME-Version 1.0
+needs a ruling.

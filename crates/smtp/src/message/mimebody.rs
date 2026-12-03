@@ -364,7 +364,7 @@ fn is_mime_token(value: &str) -> bool {
             .all(|byte| byte > b' ' && byte < 0x7f && !TSPECIALS.contains(&byte))
 }
 
-fn is_mime_boundary(value: &str) -> bool {
+pub(super) fn is_mime_boundary(value: &str) -> bool {
     const BCHARS_NO_SPACE: &[u8] =
         b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'()+_,-./:=?";
 
@@ -469,11 +469,45 @@ fn children_contain_boundary(children: &[Part], boundary: &str) -> bool {
 /// parts are assembly objects whose chained API passes through incomplete
 /// states, so this is not checked while building or formatting them. A
 /// `SinglePart` body is opaque caller-encoded bytes and is not inspected.
+///
+/// A `multipart/digest` child without a Content-Type is `message/rfc822`
+/// by RFC 2046 sections 5.1 and 5.1.5, and that type allows only 7bit, 8bit
+/// or binary. A child body is encoded before it has a parent, so a byte body
+/// holding non-ASCII chooses base64 for the untyped default; only here is the
+/// final tree known (the digest subtype can be set after the child is
+/// attached). Sending it would hand the recipient an encapsulated message it
+/// cannot decode, so the send is refused with the remedy instead.
 pub(super) fn validate_for_message(part: &Part) -> Result<(), crate::error::Error> {
     let Part::Multi(multi) = part else {
         return Ok(());
     };
-    if let Some(content_type) = multi.headers.get::<ContentType>()
+    let content_type = multi.headers.get::<ContentType>();
+    // The full essence: `subtype()` drops a `+suffix`, and only
+    // multipart/digest itself changes the child default.
+    if content_type.as_ref().is_some_and(|ct| {
+        ct.as_ref()
+            .essence_str()
+            .eq_ignore_ascii_case("multipart/digest")
+    }) {
+        for (index, child) in multi.parts.iter().enumerate() {
+            let Part::Single(single) = child else {
+                continue;
+            };
+            if single.headers.get_raw(&ContentType::name()).is_some() {
+                continue;
+            }
+            let encoding = single
+                .headers
+                .get_present::<ContentTransferEncoding>()?
+                .unwrap_or(ContentTransferEncoding::SevenBit);
+            if !LiteralFallback::Refuse.allows(encoding) {
+                return Err(crate::error::Error::InvalidInput(format!(
+                    "multipart/digest part {index} has no Content-Type, so it is message/rfc822, which cannot use Content-Transfer-Encoding {encoding}; give the part its actual Content-Type"
+                )));
+            }
+        }
+    }
+    if let Some(content_type) = content_type
         && content_type.as_ref().subtype() == "report"
     {
         if !(2..=3).contains(&multi.parts.len()) {
@@ -910,6 +944,25 @@ impl EmailFormat for MultiPart {
 mod test {
 
     use super::*;
+
+    /// The single-part builder reads a differently cased raw request too.
+    #[test]
+    fn single_part_honours_a_differently_cased_transfer_encoding() {
+        let mut headers = Headers::new();
+        headers.set_known(header::ContentType::TEXT_PLAIN);
+        headers.insert_known(header::HeaderValue::new(
+            ContentTransferEncoding::name(),
+            "BASE64".into(),
+        ));
+        let part = SinglePartBuilder { headers }
+            .body(String::from("hi"))
+            .unwrap();
+        assert_eq!(part.raw_body(), b"aGk=");
+        assert_eq!(
+            part.headers().get_raw("Content-Transfer-Encoding"),
+            Some("base64")
+        );
+    }
 
     #[test]
     fn single_part_binary() {

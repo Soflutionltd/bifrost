@@ -240,7 +240,7 @@ pub enum LiteralFallback {
 }
 
 impl LiteralFallback {
-    fn for_content_type(content_type: Option<&ContentType>) -> Self {
+    pub(super) fn for_content_type(content_type: Option<&ContentType>) -> Self {
         let Some(content_type) = content_type else {
             return Self::Reencode;
         };
@@ -301,9 +301,18 @@ impl LiteralFallback {
 /// send queue must report a media-type mismatch before submitting MIME a
 /// recipient cannot decode. For an already encoded body, the check compares
 /// metadata only, so it cannot change caller-supplied bytes.
+///
+/// A Content-Type or Content-Transfer-Encoding that is present but does not
+/// parse is refused: treating it as absent would check the body against a
+/// default the recipient never sees, or overwrite the caller's request. A
+/// present Content-Type is re-set from its parsed value, so the field the
+/// recipient reads is the one the policy was checked against.
 pub(super) fn build_body(headers: &mut Headers, body: impl IntoBody) -> Result<Body, Error> {
-    let content_type = headers.get::<ContentType>();
-    let requested = headers.get::<ContentTransferEncoding>();
+    let content_type = headers.get_present::<ContentType>()?;
+    let requested = headers.get_present::<ContentTransferEncoding>()?;
+    if let Some(content_type) = &content_type {
+        headers.set(content_type.clone())?;
+    }
     let policy = LiteralFallback::for_content_type(content_type.as_ref());
     let type_name = content_type
         .as_ref()

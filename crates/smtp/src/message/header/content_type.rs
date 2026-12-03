@@ -64,8 +64,19 @@ impl Header for ContentType {
         HeaderName::new_from_ascii_str("Content-Type")
     }
 
+    /// A folded raw value (`text/html;\r\n charset=utf-8`) is unfolded
+    /// first (RFC 5322 section 2.2.3) and surrounding white space dropped,
+    /// since the builders refuse a present Content-Type that does not parse
+    /// and legal white space must not trip that.
     fn parse(s: &str) -> Result<Self, BoxError> {
-        Ok(Self(s.parse()?))
+        let unfolded;
+        let value = if s.contains("\r\n") {
+            unfolded = super::unfold(s);
+            unfolded.as_str()
+        } else {
+            s
+        };
+        Ok(Self(value.trim_matches([' ', '\t']).parse()?))
     }
 
     fn display(&self) -> HeaderValue {

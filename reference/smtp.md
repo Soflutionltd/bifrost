@@ -1042,7 +1042,16 @@ subtype and parameters.
 `Message` is the delivery gate for structure the chained part API passes
 through incomplete: `MessageBuilder::multipart` / `singlepart` refuse, at any
 nesting depth, a `multipart/report` (recognized by subtype) without two or
-three children or without a token `report-type`. Standalone
+three children or without a token `report-type`. They also refuse a
+`multipart/digest` child that has no Content-Type and a transfer encoding
+other than 7bit, 8bit or binary: RFC 2046 sections 5.1 and 5.1.5 make that
+child `message/rfc822`, but a child body is encoded before it has a parent,
+so a byte body with non-ASCII chose base64 for the untyped default, and only
+the gate sees the final tree (the subtype can be set after the child is
+attached). The error names the child and the remedy (its real Content-Type).
+Whether an accepted 8bit or binary child fits the transfer encoding its
+enclosing multiparts declare is not checked here, for a digest or any
+other multipart. Standalone
 `MultiPart::formatted()` emits whatever was assembled and never panics. A
 `SinglePart` body is opaque caller-encoded bytes and is not inspected, which
 keeps pre-assembled S/MIME or report blobs sendable. For a MIME body the part
@@ -1084,8 +1093,33 @@ readdressing means rebuilding. With an explicit envelope the caller already
 separated routing from headers, so address edits are allowed subject to
 the builder's Bcc policy. Without `keep_bcc()`, an edit that adds a Bcc
 field fails and leaves the headers unchanged. A sender expects blind
-recipients to stay private even when routing is supplied separately. A
-display-name edit after signing still invalidates a DKIM signature, as any
+recipients to stay private even when routing is supplied separately.
+
+`Message::edit_headers` keeps the MIME metadata true to the body as well,
+through the same check the build step runs. A raw `body` records the
+encoding its bytes were published under, since the bytes are opaque and
+cannot be re-read. An edit must leave a Content-Transfer-Encoding that means
+that encoding (respelling is fine; absence counts as 7bit), a Content-Type
+that parses and permits it, exactly one valid boundary on a `multipart/*`
+type, and `MIME-Version: 1.0` where the message relies on MIME (a non-7bit
+encoding, a multipart type, or a MIME body). The Content-Type of a raw body
+is frozen whole after build: media type and every parameter, compared in
+order (type, names and `charset` values case-insensitively; a duplicate or
+an RFC 2231 continuation is resolved by position, so a reorder is refused
+too), and an absent one cannot be added. Every part of it says how the
+bytes are read (framing, `boundary` and its `boundary*` override, `charset`,
+`format`/`delsp`, markup versus literal text, the implicit US-ASCII charset
+of `text/*`); successive reviews found a new one each time only a subset
+was frozen, so none is editable. A raw multipart may not use `boundary*` or
+a quoted-pair at all (the delegated parser misreads an escaped quote). The
+bytes themselves stay opaque: a
+pre-assembled multipart body, raw or in a `SinglePart`, is not walked, so
+the digest default and other part-level rules are the caller's for such
+bytes. The user expectation that settled it: a recipient
+must never be told to decode bytes as something they are not, and a sender
+who wants the body read differently rebuilds. Each checked field is re-set from
+its parsed value, so the wire carries what was checked. A display-name edit
+after signing still invalidates a DKIM signature, as any
 header edit does.
 
 Parts serialize through the shared `bifrost_mime::entity` walk (see
@@ -1147,10 +1181,21 @@ MIME a recipient cannot decode.
 
 `MessageBuilder::body` writes `MIME-Version: 1.0` when the published CTE
 is non-7bit, including after a literal fallback or when supplied as an
-already encoded body. This lets recipients recognize the declared transfer
-encoding (RFC 2045 section 4). The 7bit body path preserves the caller's
+already encoded body, and when the Content-Type is `multipart/*`. This lets
+recipients recognize the declared transfer encoding and framing (RFC 2045
+section 4). Otherwise the 7bit body path preserves the caller's
 MIME-Version header or its absence. `singlepart` and `multipart` always
-declare MIME-Version 1.0.
+declare MIME-Version 1.0, which the message owns: one on the root part is
+refused, as is an explicit version other than 1.0 on any message (it is
+never silently overwritten). `MimeVersion` parses exactly
+`DIGITS "." DIGITS`.
+
+Content-Transfer-Encoding tokens parse case-insensitively (RFC 2045 section
+6.1) with folding whitespace around them, so `BASE64` is a base64 request.
+Both body builders refuse a Content-Type or Content-Transfer-Encoding that is
+present but does not parse (an extension token such as `x-uuencode`
+included), instead of treating it as absent and overwriting the request, and
+re-set a present Content-Type from its parsed value.
 
 `Headers` cannot represent REPEATED header fields. `insert_raw` overwrites by
 name, so a second `Received`, `Comments` or other repeated trace header

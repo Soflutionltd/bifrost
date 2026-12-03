@@ -39,18 +39,21 @@ impl Header for MimeVersion {
         HeaderName::new_from_ascii_str("MIME-Version")
     }
 
+    /// Exactly `DIGITS "." DIGITS` around optional folding whitespace and
+    /// comments.
+    /// Anything trailing (`1.0.garbage`) is refused rather than read as
+    /// `1.0`, because the message builders gate on this value.
     fn parse(s: &str) -> Result<Self, BoxError> {
-        let mut s = s.split('.');
-
-        let major = s
-            .next()
-            .expect("The first call to next for a Split<char> always succeeds");
-        let minor = s
-            .next()
+        let token = super::unfold_token(s, false)
+            .ok_or_else(|| String::from("MIME-Version header is not a single token"))?;
+        let (major, minor) = token
+            .split_once('.')
             .ok_or_else(|| String::from("MIME-Version header doesn't contain '.'"))?;
-        let major = major.parse()?;
-        let minor = minor.parse()?;
-        Ok(MimeVersion::new(major, minor))
+        let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        if !digits(major) || !digits(minor) {
+            return Err(format!("MIME-Version header {token:?} is not DIGITS.DIGITS").into());
+        }
+        Ok(MimeVersion::new(major.parse()?, minor.parse()?))
     }
 
     fn display(&self) -> HeaderValue {
@@ -100,5 +103,22 @@ mod test {
         ));
 
         assert_eq!(headers.get::<MimeVersion>(), Some(MimeVersion::new(0, 1)));
+    }
+
+    #[test]
+    fn mime_version_refuses_trailing_garbage() {
+        use crate::message::header::Header;
+        assert_eq!(MimeVersion::parse(" 1.0\r\n ").unwrap(), MIME_VERSION_1_0);
+        assert_eq!(
+            MimeVersion::parse("1.0 (generated)").unwrap(),
+            MIME_VERSION_1_0
+        );
+        assert_eq!(
+            MimeVersion::parse("1.(generated)0").unwrap(),
+            MIME_VERSION_1_0
+        );
+        for bad in ["1.0.garbage", "1.0 x", "1.", ".0", "1.0\r\n", "+1.0"] {
+            assert!(MimeVersion::parse(bad).is_err(), "{bad:?}");
+        }
     }
 }
