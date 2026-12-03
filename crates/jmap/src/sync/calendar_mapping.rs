@@ -1406,17 +1406,17 @@ pub(super) fn event_duration(
 }
 
 pub(super) fn shared_time_from_jmap(value: &str, is_all_day: bool) -> String {
-    let time = EventTime::from_observed(value, None);
     if is_all_day {
-        return time.converted(true).value().to_owned();
+        return EventTime::from_observed(value, None)
+            .converted(true)
+            .value()
+            .to_owned();
     }
-    // Preserve the existing projection's UTC anchoring for wire-local values.
-    // EventTime itself does not implicitly anchor floating caller input.
-    if let EventTimeKind::Floating(local) = time.kind()
-        && let Ok(at) = Offset::UTC.to_timestamp(local)
-    {
-        return shared_rfc3339(at);
-    }
+    // A JSCalendar LocalDateTime is a wall clock, never an instant: the
+    // caller pairs it with the event `timeZone`, so it projects `Zoned`
+    // with a zone and `Floating` without one. Anchoring it to UTC here
+    // would move a zoned event by its whole offset and make a floating
+    // 09:00 show at the UTC hour; an Outlook user expects 09:00.
     value.to_string()
 }
 

@@ -411,7 +411,13 @@ its scope and action.
   one response per call so an update that went on to PUT would starve the
   script. A TZID-bearing local time
   projects as a bare wall-clock value
-  (no false `Z`) with the zone in `timezone`; Microsoft/Windows zone names
+  (no false `Z`) with the zone in `timezone`, and a floating local time (no
+  TZID, no offset) projects bare with no zone, as `EventTimeKind::Floating`:
+  a floating 09:00 shows at 09:00 wherever the user is, as Outlook shows it,
+  so it is never anchored to UTC. A bare absolute `TRIGGER` is the exception
+  and reads as UTC, since RFC 5545 defines absolute triggers in UTC. A
+  floating event has no instant, so the range guard retains it on the
+  list-and-filter fallback, leaving the selection to the provider; Microsoft/Windows zone names
   (e.g. `W. Europe Standard Time`) are mapped to IANA via caldata's
   proprietary-TZID table. A non-ASCII DATE or DATE-TIME grammar value is
   preserved verbatim rather than sliced at fixed byte offsets. `DTSTART`

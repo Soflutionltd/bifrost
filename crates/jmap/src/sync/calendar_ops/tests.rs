@@ -826,7 +826,7 @@ fn create_and_patch_refuse_unparseable_times() {
 #[test]
 fn week_durations_preserve_timed_and_all_day_event_ends() {
     for (start, all_day, expected) in [
-        ("2026-06-02T12:00:00", false, "2026-06-09T12:00:00+00:00"),
+        ("2026-06-02T12:00:00", false, "2026-06-09T12:00:00"),
         ("2026-06-02T00:00:00", true, "2026-06-09"),
     ] {
         let event = JmapCalendarEvent {
@@ -874,12 +874,40 @@ fn end_from_duration_rejects_invalid_start_but_preserves_absence() {
 }
 
 #[test]
-fn jmap_local_datetime_reads_as_shared_rfc3339() {
+fn jmap_local_datetime_reads_as_a_wall_clock_never_anchored_to_utc() {
     assert_eq!(
         shared_time_from_jmap("2026-06-02T12:00:00", false),
-        "2026-06-02T12:00:00+00:00"
+        "2026-06-02T12:00:00"
     );
     assert_eq!(shared_time_from_jmap("2026-06-02", true), "2026-06-02");
+    for (zone, kind_is_zoned) in [(None, false), (Some("Europe/Oslo"), true)] {
+        let mut properties =
+            json!({ "id": "e", "start": "2026-06-02T09:00:00", "duration": "PT1H" });
+        if let Some(zone) = zone {
+            properties["timeZone"] = json!(zone);
+        }
+        let event = JmapCalendarEvent {
+            properties: serde_json::from_value(properties).expect("event properties"),
+        };
+        let projected = event_from_jmap(event, AccountOperation::EventGet).expect("event");
+        assert_eq!(projected.start.value(), "2026-06-02T09:00:00");
+        assert_eq!(projected.start.instant(), None, "{zone:?}");
+        assert_eq!(
+            matches!(
+                projected.start.kind(),
+                bifrost_types::EventTimeKind::Zoned(..)
+            ),
+            kind_is_zoned
+        );
+        assert_eq!(
+            matches!(
+                projected.start.kind(),
+                bifrost_types::EventTimeKind::Floating(_)
+            ),
+            !kind_is_zoned
+        );
+        assert_eq!(projected.end.expect("end").value(), "2026-06-02T10:00:00");
+    }
 }
 
 #[test]
@@ -1732,7 +1760,7 @@ fn recurrence_rule_normalizes_until_to_event_local_datetime() {
     .expect("UTC until");
     assert_eq!(utc["until"].as_str(), Some("2026-06-01T09:00:00"));
 
-    let floating_start = EventTime::from_observed("2025-01-01T09:00:00+00:00".to_string(), None);
+    let floating_start = EventTime::from_observed("2025-01-01T09:00:00".to_string(), None);
     let floating = jmap_recurrence_rule_from_rrule(
         "FREQ=DAILY;UNTIL=20260101T000000",
         Some(&floating_start),

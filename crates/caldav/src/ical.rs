@@ -913,9 +913,14 @@ fn trigger_from_property(prop: &Prop) -> Option<ReminderTrigger> {
         };
         Some(ReminderTrigger::relative(value, relative_to))
     } else {
-        Some(ReminderTrigger::absolute(&format_ical_time(
-            value, false, false,
-        )))
+        // RFC 5545 section 3.8.6.3: an absolute trigger is a UTC DATE-TIME.
+        // A conforming value already carries `Z`; a bare one is read as UTC
+        // rather than floating, since a trigger has no floating sense.
+        let mut at = format_ical_time(value, false);
+        if at.len() == 19 {
+            at.push('Z');
+        }
+        Some(ReminderTrigger::absolute(&at))
     }
 }
 
@@ -995,7 +1000,7 @@ impl Prop {
 fn event_time_from_property(prop: &Prop) -> EventTime {
     let tzid = prop.text_param("TZID");
     EventTime::from_observed(
-        format_ical_time(&prop.value, prop.value_type_date(), tzid.is_some()),
+        format_ical_time(&prop.value, prop.value_type_date()),
         tzid.as_deref().map(canonical_tzid),
     )
 }
@@ -1008,7 +1013,7 @@ fn canonical_tzid(tzid: &str) -> String {
         .unwrap_or_else(|| tzid.to_string())
 }
 
-fn format_ical_time(value: &str, is_date: bool, has_tzid: bool) -> String {
+fn format_ical_time(value: &str, is_date: bool) -> String {
     if !value.is_ascii() {
         return value.to_string();
     }
@@ -1022,7 +1027,7 @@ fn format_ical_time(value: &str, is_date: bool, has_tzid: bool) -> String {
     }
     if value.len() >= 15 {
         let suffix = ical_offset_suffix(value);
-        let mut formatted = format!(
+        let formatted = format!(
             "{}-{}-{}T{}:{}:{}{}",
             &value[0..4],
             &value[4..6],
@@ -1032,21 +1037,11 @@ fn format_ical_time(value: &str, is_date: bool, has_tzid: bool) -> String {
             &value[13..15],
             suffix
         );
-        if value.ends_with('Z') {
-            return formatted;
-        }
-        if !suffix.is_empty() {
-            // Offset-bearing and already in canonical second-precision RFC
-            // 3339 form; parsing only confirms the reassembled value is well
-            // formed, so it is emitted verbatim.
-            return formatted;
-        }
-        // A TZID-bearing local time is a wall-clock value, not UTC: leave it
-        // bare so the `timezone` field is the sole source of the zone. Only a
-        // truly floating time (no TZID, no offset) is normalized to UTC `Z`.
-        if !has_tzid {
-            formatted.push('Z');
-        }
+        // A `Z` or offset value is an instant and keeps its suffix. A local
+        // time stays bare: with a TZID the `timezone` field is the sole
+        // source of the zone, and without one it is floating. A floating
+        // 09:00 must show at 09:00 wherever the user is, as Outlook shows
+        // it, so it is never anchored to UTC (or any zone) here.
         return formatted;
     }
     value.to_string()
@@ -1817,6 +1812,28 @@ mod tests {
         let end = event.end.expect("end");
         assert_eq!(end.value(), "2026-06-02T13:00:00");
         assert_eq!(end.timezone(), Some("Europe/Oslo"));
+    }
+
+    #[test]
+    fn floating_datetime_stays_floating_and_absolute_trigger_stays_utc() {
+        let event = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260602T090000\r\nDTEND:20260602T100000\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;VALUE=DATE-TIME:20260602T080000\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+
+        assert_eq!(event.start.value(), "2026-06-02T09:00:00");
+        assert!(matches!(
+            event.start.kind(),
+            bifrost_types::EventTimeKind::Floating(_)
+        ));
+        assert_eq!(event.start.timezone(), None);
+        assert_eq!(event.end.expect("end").value(), "2026-06-02T10:00:00");
+        assert_eq!(
+            event.reminders[0].trigger,
+            ReminderTrigger::absolute("2026-06-02T08:00:00Z")
+        );
     }
 
     #[test]
