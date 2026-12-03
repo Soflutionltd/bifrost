@@ -94,8 +94,7 @@ struct SyncControlInner {
     /// Watch channel carrying the latest persisted checkpoint and the
     /// generation in which quiescence was observed.
     checkpoint_tx: watch::Sender<CheckpointSnapshot>,
-    durable:
-        std::sync::Mutex<HashMap<DurableStream, (Option<crate::cursor::AckToken>, Checkpoint)>>,
+    durable: std::sync::Mutex<HashMap<DurableStream, Checkpoint>>,
     /// Monotonic generation counter; bumped by `pause` /
     /// `checkpoint_now` BEFORE flipping the boundary so the waiter
     /// reads the new generation before parking.
@@ -321,73 +320,69 @@ impl SyncControl {
     /// not dead code; it is published and so not removable. Same standing as
     /// [`crate::cursor::PendingCoverage::claim`].
     pub async fn record_checkpoint(&self, checkpoint: Checkpoint) {
-        self.inner.publications.acknowledge_checkpoint(&checkpoint);
-        self.announce_durable(None, checkpoint);
+        let released = checkpoint.clone();
+        self.announce_durable(checkpoint);
+        self.inner.publications.acknowledge_checkpoint(&released);
+        self.publish_boundary_progress();
     }
 
-    /// Engine-side hook called after the checkpoint store accepts a
-    /// consumer ack, identifying the broadcast by PUBLICATION.
+    /// Engine-side hook called after the checkpoint store COMMITTED a
+    /// consumer ack's write, identifying the broadcast by PUBLICATION.
     ///
     /// Release is by publication identity, never by supersession key:
     /// acking an older checkpoint says nothing about a newer
     /// outstanding one on the same scope, and claiming otherwise would
     /// report a safe boundary the consumer has not actually reached.
     /// Supersession in `register` is what keeps the set bounded.
+    ///
+    /// The snapshot moves BEFORE the release, so a waiter that observes the
+    /// quiescence this release makes possible already reads the write.
     pub(crate) async fn record_publication(
         &self,
-        publication: Option<crate::cursor::AckToken>,
+        publication: crate::cursor::AckToken,
         checkpoint: Checkpoint,
     ) {
-        match publication.clone() {
-            Some(id) => self.inner.publications.acknowledge_publication(id),
-            None => self.inner.publications.acknowledge_checkpoint(&checkpoint),
-        }
-        self.announce_durable(publication, checkpoint);
+        self.announce_durable(checkpoint);
+        self.release_replayed(publication);
     }
 
-    fn announce_durable(
-        &self,
-        publication: Option<crate::cursor::AckToken>,
-        checkpoint: Checkpoint,
-    ) {
-        let checkpoints = {
-            let mut durable = self
-                .inner
-                .durable
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let stream = DurableStream::of(&checkpoint);
-            let replace =
-                durable
-                    .get(&stream)
-                    .is_none_or(|(current, _)| match (&publication, current) {
-                        (Some(next), Some(previous)) => next >= previous,
-                        // A publication-less announcement replaces
-                        // unconditionally - including a stream snapshot recorded
-                        // under a newer AckToken. No engine path reaches
-                        // that today (only the published `record_checkpoint`
-                        // foot-gun announces without a publication), but a new
-                        // publication-less caller would silently regress the
-                        // stream; guard by ordering if one ever appears.
-                        _ => true,
-                    });
-            if replace {
-                durable.insert(stream, (publication, checkpoint));
-            }
-            DurableCheckpointSet::new(
-                durable
-                    .values()
-                    .map(|(_, checkpoint)| checkpoint.clone())
-                    .collect(),
-            )
-        };
-        let generation = CheckpointGeneration(self.inner.generation.load(Ordering::SeqCst));
-        let snapshot = CheckpointSnapshot {
-            generation,
-            checkpoints,
-            quiescent: self.is_quiescent(),
-        };
-        self.inner.checkpoint_tx.send_replace(snapshot);
+    /// Release a broadcast whose acknowledgement wrote nothing because an
+    /// earlier acknowledgement of the same publication already did
+    /// (`AlreadyPersisted`). The durable snapshot is NOT touched: the lane
+    /// may have committed a later write since, and replaying this one into
+    /// the snapshot would report a row the store no longer holds.
+    pub(crate) fn release_replayed(&self, publication: crate::cursor::AckToken) {
+        self.inner.publications.acknowledge_publication(publication);
+        self.publish_boundary_progress();
+    }
+
+    /// Record a committed write as its lane's durable snapshot.
+    ///
+    /// The lane snapshot is the latest COMMITTED acknowledgement write in
+    /// writer order, with no comparison of publication tokens. The writer is
+    /// serial and the store overwrites a lane's row on every committed write,
+    /// so an older acknowledgement that really wrote (a superseded
+    /// publication's folded boundary, or a prior attachment's receipt) is what
+    /// the store now holds; keeping a "newer" token's checkpoint instead
+    /// reported a row the store no longer had. Token order could not have
+    /// decided it anyway: a receipt from another issuer has no order against
+    /// this ledger's ids.
+    ///
+    /// Only the checkpoints field is written, so this never races a
+    /// quiescence publication into an older generation or flag.
+    fn announce_durable(&self, checkpoint: Checkpoint) {
+        let mut durable = self
+            .inner
+            .durable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        durable.insert(DurableStream::of(&checkpoint), checkpoint);
+        let checkpoints = DurableCheckpointSet::new(durable.values().cloned().collect());
+        // Sent under the map lock, so two announcers cannot publish their
+        // views out of order.
+        self.inner
+            .checkpoint_tx
+            .send_modify(|snapshot| snapshot.checkpoints = checkpoints);
     }
 
     /// Register a protocol operation that may broadcast work. The
@@ -679,11 +674,15 @@ impl SyncControl {
         if !self.is_quiescent() {
             return;
         }
-        let checkpoints = self.inner.checkpoint_tx.borrow().checkpoints.clone();
-        self.inner.checkpoint_tx.send_replace(CheckpointSnapshot {
-            generation,
-            checkpoints,
-            quiescent: true,
+        // Field-wise, never a copy of the whole snapshot: a copy taken before a
+        // concurrent `announce_durable` and sent after it resurrected the older
+        // checkpoints. A publisher that stalled past a newer generation's
+        // quiescence must not move the generation back either.
+        self.inner.checkpoint_tx.send_modify(|snapshot| {
+            if generation >= snapshot.generation {
+                snapshot.generation = generation;
+                snapshot.quiescent = true;
+            }
         });
     }
 
@@ -1218,10 +1217,10 @@ mod tests {
         let type_publication = control.expect_checkpoint(type_checkpoint.clone());
 
         control
-            .record_publication(Some(account_publication), account_checkpoint.clone())
+            .record_publication(account_publication, account_checkpoint.clone())
             .await;
         control
-            .record_publication(Some(type_publication), type_checkpoint.clone())
+            .record_publication(type_publication, type_checkpoint.clone())
             .await;
 
         let boundary = control.pause().await.expect("pause");
@@ -1230,22 +1229,45 @@ mod tests {
         assert!(boundary.checkpoints().contains(&type_checkpoint));
     }
 
+    /// A lane's snapshot is its latest COMMITTED write in writer order. An
+    /// older publication whose acknowledgement really wrote is what the store
+    /// now holds for the lane, so it replaces a newer token's snapshot rather
+    /// than being ranked under it - token order says nothing about the store,
+    /// and across issuers it says nothing at all.
     #[tokio::test]
-    async fn an_older_ack_cannot_move_one_lane_backwards() {
+    async fn a_lane_snapshot_is_its_latest_committed_write() {
         let control = control();
         let older = checkpoint(b"older");
         let newer = checkpoint(b"newer");
         let older_publication = control.expect_checkpoint(older.clone());
         let newer_publication = control.expect_checkpoint(newer.clone());
 
+        control.record_publication(newer_publication, newer).await;
         control
-            .record_publication(Some(newer_publication), newer.clone())
-            .await;
-        control
-            .record_publication(Some(older_publication), older)
+            .record_publication(older_publication, older.clone())
             .await;
 
-        assert_eq!(control.pause().await.expect("pause"), durable(newer));
+        assert_eq!(control.pause().await.expect("pause"), durable(older));
+    }
+
+    /// A replayed acknowledgement that wrote nothing (`AlreadyPersisted`)
+    /// releases its broadcast but leaves the lane's snapshot on the write the
+    /// lane last committed.
+    #[tokio::test]
+    async fn a_replayed_acknowledgement_does_not_replace_the_snapshot() {
+        let control = control();
+        let replayed = checkpoint(b"replayed");
+        let committed = checkpoint(b"committed");
+        let replayed_publication = control.expect_checkpoint(replayed);
+        let committed_publication = control.expect_checkpoint(committed.clone());
+
+        control
+            .record_publication(committed_publication, committed.clone())
+            .await;
+        control.release_replayed(replayed_publication);
+
+        assert_eq!(pending_len(&control), 0);
+        assert_eq!(control.pause().await.expect("pause"), durable(committed));
     }
 
     /// A checkpoint-store write failure leaves nothing durable, but the

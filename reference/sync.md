@@ -2456,7 +2456,13 @@ this instance's ids and both compare by raw id, so a foreign id from an earlier
 instance sits under them and a replay was reported `AlreadyPersisted` the moment
 this attachment had persisted anything on that lane - a durable boundary
 announced for a write nobody made. A foreign id goes to the receipt fallback,
-which is what the replay is for.
+which is what the replay is for. The test bounds what WRITES the watermarks
+too: settling a foreign receipt's write leaves `persisted` alone, since a later
+ledger's id outranks every local one by number and would answer a local retry
+whose write failed `AlreadyPersisted`. Number comparisons elsewhere follow the
+same rule. A raised backfill fence refuses every foreign receipt, as the scope
+and account fences do, and a bounded backfill discard takes its ceiling as an
+`OwnPublication`, constructible only from an id this ledger minted.
 
 **A walk that lost pages forfeits its resume position, durably.** Withholding
 the marker is not enough for `BackfillPlan::OpenPages`, whose resume starts
@@ -3614,8 +3620,19 @@ counter, pause/resume token, and the boundary channel.
 `pause().await` and `checkpoint_now().await` return
 `Result<DurableCheckpointSet, AccountError>`. The set contains one latest
 durable checkpoint per change scope and per backfill partition, and is empty
-when an idle account has never produced one. Older acknowledgements cannot
-replace a newer snapshot in the same lane. `DurableCheckpointSet::new`
+when an idle account has never produced one. A lane's snapshot is its latest
+COMMITTED acknowledgement write in writer order, with no comparison of
+publication tokens: the writer is serial and the store overwrites a lane's row
+on every committed write, so an older publication whose acknowledgement really
+wrote (a superseded publication's folded boundary, a prior attachment's
+receipt) is what the store holds, and token order across issuers means nothing.
+An acknowledgement answered `AlreadyPersisted` wrote nothing and releases its
+broadcast without touching the snapshot. The snapshot moves before the
+broadcast is released, and quiescence publication writes only the generation
+and flag (never moving the generation back), so a waiter never reads an older
+copy of the checkpoints. The snapshot tracks acknowledgement writes only; rows
+removed or written by other paths (compaction, discards, resets, establishment)
+are not reflected. `DurableCheckpointSet::new`
 normalizes to one entry per lane, keeping the last, so a repeated lane is not
 representable; equality is order-insensitive and symmetric, which a one-way
 containment check over a duplicate-bearing vector is not. `SyncControl` tracks active stream
@@ -4889,7 +4906,11 @@ durable or completion was withheld before promising durability.
 Prior-attachment backfill rows are `Unvouchable`. A checkpoint-free repair ack
 is `RepairAccepted`: it acknowledges repair delivery without promising a
 checkpoint write. Repair resolution and acknowledgement can arrive in either
-order; the writer combines them before discharging debt. Withholding preserves the existing
+order; the writer combines them before discharging debt. Resolutions parked
+under the exact token are applied on acknowledgement even when the shared
+repair watermark already covers it (another pass settled in between), and a
+failed ledger write parks them again, so a retried acknowledgement re-applies
+rather than answering `Ok` with the discharge left to a later pass. Withholding preserves the existing
 retirement and ledger rules; it does not announce a durable checkpoint.
 `Error::AckRejected(AckRejection)` identifies unknown publications, routing
 mismatches, invalid envelopes and publications of a retired scope lineage
@@ -5824,6 +5845,10 @@ they did not bump the ledger envelope version. Backfill completion progress writ
 `items_done = observed` and `items_estimated = observed`; completion is selected
 by its typed key rather than an inflated count.
 Publication segments and counters retain their existing packed representation.
+A mint whose per-segment counter is exhausted takes a fresh segment from the
+same process allocator new ledgers use, instead of carrying into the segment
+bits a later ledger mints in; the allocator refuses rather than wraps and
+reserves the final segment, so no id is `u64::MAX`.
 Before exposing registrations or starting producers, attach loads the durable
 ledger and seeds the coverage counter strictly above every retained entry,
 barrier, proof and compacted discharge audit generation. A failed load refuses

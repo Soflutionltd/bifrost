@@ -140,8 +140,8 @@ impl ScopeFence {
         self.0 > publication.0.0
     }
 
-    fn after(publication: &AckToken) -> Self {
-        Self(publication.0.0.saturating_add(1))
+    fn after_number(publication: PublicationNumber) -> Self {
+        Self(publication.0.saturating_add(1))
     }
 
     fn is_raised(self) -> bool {
@@ -197,9 +197,11 @@ impl std::fmt::Display for PublicationNumber {
 /// what lets an acknowledgement replay after the issuing writer restarts, and
 /// a bare `u64` cannot. Accepted residual, not a regression to undo.
 ///
-/// The id's high 32 bits are a per-`PendingCoverage`-instance segment, so
-/// within one process a stale pre-reattach id can never outrank a current one
-/// in the durable-stream ordering. Segments restart at zero with the process,
+/// The id's high 32 bits are a segment drawn from a process-wide allocator
+/// (a fresh one each time a ledger's counter runs out), so the numbers one
+/// ledger mints are strictly increasing. Numbers are ordered only against ids
+/// of the same ledger: a fence or watermark treats an id another ledger minted
+/// as having no position in its order. Segments restart at zero with the process,
 /// so identity across restarts comes from the receipt's random issuer instead:
 /// equality, hashing and [`PendingCoverage::minted_here`] all include it, which
 /// is what tells a replay from a prior attachment or a prior process apart
@@ -867,19 +869,37 @@ impl Ledger {
 
 /// Publication identities and reset fences consume the same sequence, always
 /// under the primary ledger guard. Proof generations have a separate lifetime.
+///
+/// A number packs a segment in its high bits over a per-segment counter in its
+/// low bits. When the counter is exhausted the mint does not carry into the
+/// segment bits - that is where the NEXT ledger of the process mints, so the
+/// spill would break the in-process order of fences and snapshots - but takes a
+/// fresh segment from the process allocator. Allocation is monotonic, so the
+/// fresh segment sits above this ledger's own and every earlier ledger's, and
+/// the numbers this ledger mints stay strictly increasing. The old segment's
+/// last id plus one remains a valid exclusive fence: it may sit below the
+/// first id of the fresh segment, and that gap holds nothing.
 #[derive(Debug)]
 struct PublicationMint {
     next: u64,
 }
 
 impl PublicationMint {
+    const COUNTER_MASK: u64 = (1 << PendingCoverage::SEGMENT_SHIFT) - 1;
+
     fn issue(&mut self) -> PublicationNumber {
         let number = PublicationNumber(self.next);
-        self.next = self.next.wrapping_add(1);
+        self.next = if self.next & Self::COUNTER_MASK == Self::COUNTER_MASK {
+            PendingCoverage::allocate_segment() << PendingCoverage::SEGMENT_SHIFT
+        } else {
+            self.next + 1
+        };
         number
     }
 
     fn burn_fence(&mut self) -> ScopeFence {
+        // Cannot overflow: `allocate_segment` reserves the final segment, so no
+        // issued id is `u64::MAX`.
         ScopeFence(self.issue().0 + 1)
     }
 }
@@ -900,8 +920,10 @@ pub struct PendingCoverage {
     pub(crate) account: Option<bifrost_types::AccountId>,
     ledger: Mutex<Ledger>,
     delivery_owner: Mutex<Option<std::sync::Weak<crate::delivery::ChangeDelivery>>>,
-    /// This instance's id segment: the high bits every id it mints carries.
-    /// Lets a publication minted by a PRIOR attachment be recognised as such.
+    /// This instance's in-process identity, stamped into backfill discard
+    /// requests. It is the segment its first ids carry; a mint that exhausts
+    /// its counter moves on to a fresh segment, so ids are not compared
+    /// against it. Prior attachments are recognised by `issuer`.
     segment: u64,
     /// This instance's random identity, stamped into every receipt it mints.
     /// Unlike `segment` it does not restart with the process. See
@@ -918,6 +940,15 @@ pub struct PendingCoverage {
     /// publishes through this ledger (the live one and a reattach's staged
     /// one). See [`PendingCoverage::establishment_owner`].
     owners: Mutex<HashMap<CursorScope, std::sync::Arc<crate::cursor::lineage::EstablishmentOwner>>>,
+}
+
+/// A publication proven minted by one specific ledger
+/// ([`PendingCoverage::own_publication`]): the only thing a bounded backfill
+/// discard accepts as its ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnPublication {
+    number: PublicationNumber,
+    issuer: u128,
 }
 
 /// Attachment and reset ownership captured when a loss requests deletion.
@@ -1012,11 +1043,24 @@ impl PendingCoverage {
     /// The low bits are the per-instance counter; the high bits identify the
     /// `PendingCoverage` that minted it.
     const SEGMENT_SHIFT: u32 = 32;
+
+    /// The one allocator of segments, for a new ledger and for a mint whose
+    /// counter ran out alike. Refuses rather than wraps, and reserves the final
+    /// segment so no publication id can be `u64::MAX`, which no exclusive fence
+    /// could exclude.
+    fn allocate_segment() -> u64 {
+        let segment = NEXT_LEDGER_ID.fetch_add(1, Ordering::Relaxed);
+        assert!(
+            segment < u64::from(u32::MAX),
+            "publication segments exhausted"
+        );
+        segment
+    }
 }
 
 impl Default for PendingCoverage {
     fn default() -> Self {
-        let segment = NEXT_LEDGER_ID.fetch_add(1, Ordering::Relaxed);
+        let segment = Self::allocate_segment();
         Self {
             account: None,
             ledger: Mutex::new(Ledger::new(segment)),
@@ -1666,6 +1710,31 @@ impl PendingCoverage {
     #[must_use]
     pub(crate) fn minted_here(&self, id: &AckToken) -> bool {
         id.1.account == self.account && id.1.issuer == Some(self.issuer)
+    }
+
+    /// Prove `id` was minted by this ledger, for use as a discard ceiling.
+    ///
+    /// A ceiling is compared by publication NUMBER, and a foreign id's number
+    /// has no order against this ledger's ids, so only an id that passes
+    /// [`Self::minted_here`] may bound a discard. `None` here is a refusal, not
+    /// the unbounded discard a `None` ceiling means downstream.
+    #[must_use]
+    pub(crate) fn own_publication(&self, id: &AckToken) -> Option<OwnPublication> {
+        self.minted_here(id).then_some(OwnPublication {
+            number: id.0,
+            issuer: self.issuer,
+        })
+    }
+
+    /// The number of a ceiling proven against THIS ledger. A ceiling proven
+    /// against another ledger is a caller bug, refused loudly rather than
+    /// compared by a number that means nothing here.
+    fn own_number(&self, ceiling: OwnPublication) -> PublicationNumber {
+        assert_eq!(
+            ceiling.issuer, self.issuer,
+            "a discard ceiling was proven against another coverage ledger"
+        );
+        ceiling.number
     }
 
     /// Record that a publication's batch has actually been BROADCAST, and how
@@ -2454,8 +2523,9 @@ impl PendingCoverage {
     pub(crate) fn invalidate_scope_backfill(
         &self,
         scope: &CursorScope,
-        through: Option<&AckToken>,
+        through: Option<OwnPublication>,
     ) -> CoverageClaim {
+        let through = through.map(|ceiling| self.own_number(ceiling));
         self.invalidate_in(scope, Some(PublicationStreamKind::Backfill), through, false)
     }
 
@@ -2470,11 +2540,16 @@ impl PendingCoverage {
     /// from `last_backfill_mint` rather than from the live entries, because the
     /// later attempt's own publications are gone the moment they are
     /// acknowledged, which is exactly the case that has rows worth protecting.
-    pub(crate) fn backfill_minted_after(&self, scope: &CursorScope, ceiling: &AckToken) -> bool {
+    pub(crate) fn backfill_minted_after(
+        &self,
+        scope: &CursorScope,
+        ceiling: OwnPublication,
+    ) -> bool {
+        let ceiling = self.own_number(ceiling);
         self.guard()
             .last_backfill_mint
             .get(scope)
-            .is_some_and(|mint| *mint > ceiling.0)
+            .is_some_and(|mint| *mint > ceiling)
     }
 
     /// Retire the final discard window and settle its request under the same
@@ -2483,9 +2558,10 @@ impl PendingCoverage {
     pub(crate) fn finish_backfill_discard(
         &self,
         scope: &CursorScope,
-        through: Option<&AckToken>,
+        through: Option<OwnPublication>,
         succeeded: bool,
     ) -> CoverageClaim {
+        let through = through.map(|ceiling| self.own_number(ceiling));
         self.invalidate_in(
             scope,
             Some(PublicationStreamKind::Backfill),
@@ -2498,7 +2574,7 @@ impl PendingCoverage {
         &self,
         scope: &CursorScope,
         stream_kind: Option<PublicationStreamKind>,
-        through: Option<&AckToken>,
+        through: Option<PublicationNumber>,
         settle_discard: bool,
     ) -> CoverageClaim {
         let mut ledger = self.guard();
@@ -2516,7 +2592,7 @@ impl PendingCoverage {
         ledger: &mut Ledger,
         scope: &CursorScope,
         stream_kind: Option<PublicationStreamKind>,
-        through: Option<&AckToken>,
+        through: Option<PublicationNumber>,
         settle_discard: bool,
     ) -> CoverageClaim {
         let mut ids: Vec<AckToken> = Vec::new();
@@ -2542,7 +2618,9 @@ impl PendingCoverage {
                 // and splitting that entry to retire half of it would be a second
                 // rule with no second benefit - the retry re-publishes those
                 // windows anyway.
-                && through.is_none_or(|ceiling| entry.id <= *ceiling)
+                // Every ring entry was minted here, and so was the ceiling
+                // (`OwnPublication`), so the numbers share one order.
+                && through.is_none_or(|ceiling| entry.id.0 <= ceiling)
             {
                 ids.push(entry.id.clone());
                 ids.extend(entry.subsumed.iter().map(|page| page.id.clone()));
@@ -2591,7 +2669,7 @@ impl PendingCoverage {
         // The fence is an EXCLUSIVE bound, so a bounded invalidation fences one
         // past the ceiling: everything the old attempt minted, and nothing the
         // retry will.
-        let watermark = through.map_or_else(|| self.burn_fence(ledger), ScopeFence::after);
+        let watermark = through.map_or_else(|| self.burn_fence(ledger), ScopeFence::after_number);
         match stream_kind {
             // No narrowing: the whole scope is invalidated, every stream with it.
             None | Some(PublicationStreamKind::Other) => {
@@ -2727,7 +2805,9 @@ impl PendingCoverage {
                     .fences
                     .fenced_backfill
                     .get(scope)
-                    .is_some_and(|watermark| watermark.excludes(&id));
+                    .is_some_and(|watermark| {
+                        watermark.excludes(&id) || (watermark.is_raised() && !self.minted_here(&id))
+                    });
             let account_wide = ledger.fences.fenced_account.excludes(&id)
                 || (ledger.fences.fenced_account.is_raised() && !self.minted_here(&id));
             account_wide || scope_wide || stream_wide
@@ -2823,7 +2903,13 @@ impl PendingCoverage {
     }
 
     fn settle_in(&self, id: AckToken, stream: PublicationStream) {
-        if id.1.account != self.account {
+        // The watermark orders ids THIS ledger minted. A foreign receipt (an
+        // earlier attachment or process) has no place in that order - its
+        // segment can sit below, at or above this ledger's - so letting it
+        // raise the mark would answer a later local retry `AlreadyPersisted`
+        // for a write that never landed. `claim_in` reads the mark only for
+        // ids minted here; this keeps foreign ids from writing it either.
+        if id.1.account != self.account || !self.minted_here(&id) {
             return;
         }
         let mut ledger = self.guard();
@@ -2946,7 +3032,7 @@ mod tests {
             .guard()
             .fences
             .fenced_backfill
-            .insert(scope.clone(), super::ScopeFence::after(&id));
+            .insert(scope.clone(), super::ScopeFence::after_number(id.0));
         assert_eq!(pending.scope_fence(&scope), fence);
         assert_eq!(pending.pending_checkpoints(), 1);
         let sent = std::cell::Cell::new(false);
@@ -3800,6 +3886,98 @@ mod tests {
             1,
             "and it carries the receipt's own evidence"
         );
+    }
+
+    /// A foreign receipt that persisted here must not raise this ledger's
+    /// watermark: a later ledger's id outranks every local one by number, and a
+    /// local acknowledgement whose write failed would then be answered
+    /// `AlreadyPersisted` on retry for a write that never landed.
+    #[test]
+    fn a_foreign_receipt_cannot_raise_this_ledgers_watermark() {
+        let cp = checkpoint(b"stream");
+        let current = PendingCoverage::new();
+        let local = current.register(
+            cp.clone(),
+            CoverageClaim::new(
+                degraded("local"),
+                crate::cursor::WalkGeneration::for_test(1),
+            ),
+        );
+        // Claimed, then its write failed: no settle.
+        let _ = current.claim_checkpoint(local.clone(), &cp);
+
+        // A ledger created later mints above every local number.
+        let later = PendingCoverage::new();
+        let foreign = later.register(
+            cp.clone(),
+            CoverageClaim::new(
+                degraded("foreign"),
+                crate::cursor::WalkGeneration::for_test(1),
+            ),
+        );
+        assert!(foreign.0 > local.0);
+        let _ = current.claim_checkpoint(foreign.clone(), &cp);
+        current.settle_checkpoint(foreign, &cp);
+
+        assert!(
+            matches!(current.claim_checkpoint(local, &cp), ClaimLookup::Apply(_)),
+            "the local retry must be written, not answered from a foreign watermark"
+        );
+    }
+
+    /// A raised backfill fence refuses every foreign backfill receipt, as the
+    /// scope and account fences do: a foreign number has no order against the
+    /// fence, and a later ledger's number sails over it.
+    #[test]
+    fn a_backfill_fence_refuses_a_foreign_receipt_numbered_above_it() {
+        let cp = backfill_checkpoint(b"page");
+        let scope = scope();
+        let current = PendingCoverage::new();
+        let _ = current.invalidate_scope_backfill(&scope, None);
+
+        let later = PendingCoverage::new();
+        let foreign = later.register(
+            cp.clone(),
+            CoverageClaim::new(
+                degraded("foreign"),
+                crate::cursor::WalkGeneration::for_test(1),
+            ),
+        );
+        assert!(
+            super::ScopeFence::after_number(foreign.0)
+                > current.guard().fences.fenced_backfill[&scope],
+            "the foreign number sits above the fence"
+        );
+        assert!(matches!(
+            current.claim_checkpoint(foreign, &cp),
+            ClaimLookup::Unknown
+        ));
+    }
+
+    /// An exhausted per-segment counter takes a FRESH segment rather than
+    /// carrying into the segment bits, where a ledger allocated in the meantime
+    /// already mints.
+    #[test]
+    fn an_exhausted_mint_counter_takes_a_fresh_segment() {
+        let cp = checkpoint(b"rollover");
+        let pending = PendingCoverage::new();
+        pending.guard().mint.next = (pending.segment << PendingCoverage::SEGMENT_SHIFT)
+            | super::PublicationMint::COUNTER_MASK;
+        let claim =
+            || CoverageClaim::new(degraded("x"), crate::cursor::WalkGeneration::for_test(1));
+        // Allocated after `pending`, so it holds a segment above it - the one a
+        // carry would land in when nothing else allocates in between.
+        let newer = PendingCoverage::new();
+        let last = pending.register(cp.clone(), claim());
+        let first_of_fresh = pending.register(cp, claim());
+
+        assert_eq!(last.0.0 >> PendingCoverage::SEGMENT_SHIFT, pending.segment);
+        assert!(first_of_fresh.0 > last.0, "numbers stay increasing");
+        assert!(
+            first_of_fresh.0.0 >> PendingCoverage::SEGMENT_SHIFT > newer.segment,
+            "the fresh segment is allocated, not the neighbour's"
+        );
+        assert_eq!(first_of_fresh.0.0 & super::PublicationMint::COUNTER_MASK, 0);
     }
 
     /// Equal checkpoint VALUES are not one publication. A backfill page that

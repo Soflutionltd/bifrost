@@ -998,7 +998,8 @@ fn registered_pages_and_markers_are_not_sent_after_invalidation() {
             };
             // Stage the exact gap between registration and the guarded send.
             if discard {
-                h.coverage.invalidate_scope_backfill(&scope, Some(&id));
+                let ceiling = h.coverage.own_publication(&id).expect("minted here");
+                h.coverage.invalidate_scope_backfill(&scope, Some(ceiling));
                 assert_eq!(h.coverage.scope_fence(&scope), fence);
             } else {
                 h.coverage.invalidate_scope(&scope);

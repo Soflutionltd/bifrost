@@ -61,25 +61,58 @@ impl Writer {
         // consumer cannot discharge a checkpoint through this path and
         // leave the later `ack` short-circuiting as already
         // persisted over a store write that never happened.
-        let result = match coverage.claim_repair(publication.clone()) {
-            ClaimLookup::Apply(_) | ClaimLookup::Replay(_) => {
-                if let Some(resolutions) = pending_repairs.remove(&publication) {
-                    let outcome =
-                        apply_repair_resolutions(&account_id, &store, ledger, resolutions, true)
-                            .await;
-                    if outcome.is_ok() {
-                        coverage.settle_repair(publication.clone());
+        let lookup = coverage.claim_repair(publication.clone());
+        // Resolutions parked under this EXACT token are applied whatever the
+        // lookup says short of `Unknown`. A store failure puts them back, so a
+        // retry of the same acknowledgement re-applies them; before that, the
+        // retry found nothing parked, took the ack-first branch and answered
+        // `Ok` while the discharge the consumer had just been told failed was
+        // left to a later repair pass. And the retry can meet
+        // `AlreadyPersisted`: the repair watermark is shared by every repair
+        // publication, so another pass settling in between raises it over
+        // this token, which says nothing about this pass.
+        let parked = match lookup {
+            ClaimLookup::Unknown => None,
+            _ => pending_repairs.remove(&publication),
+        };
+        let result = match (parked, lookup) {
+            (Some(resolutions), _) => {
+                let outcome = apply_repair_resolutions(
+                    &account_id,
+                    &store,
+                    ledger,
+                    resolutions.clone(),
+                    true,
+                )
+                .await;
+                match outcome {
+                    Ok(()) => {
+                        coverage.settle_repair(publication);
+                        Ok(())
                     }
-                    outcome.map_err(|error| Error::AckStore(Box::new(error)))
-                } else {
-                    acknowledged_publications.insert(publication.clone());
-                    coverage.settle_repair(publication);
-                    Ok(())
+                    Err(error) => {
+                        // The staged ledger was dropped, so nothing of the pass
+                        // landed; the pair is exactly as it was before.
+                        pending_repairs.insert(publication, resolutions);
+                        Err(Error::AckStore(Box::new(error)))
+                    }
                 }
             }
+            // Nothing parked: the acknowledgement arrived first, or the pass
+            // was evicted at the parking cap. Either way the obligations stay
+            // owed in the ledger, which is the conservative direction; the
+            // `Ok` is `RepairAccepted`, an acknowledgement of delivery that
+            // promises no write.
+            (None, ClaimLookup::Apply(_) | ClaimLookup::Replay(_)) => {
+                acknowledged_publications.insert(publication.clone());
+                coverage.settle_repair(publication);
+                Ok(())
+            }
             // Idempotent: this publication was already applied.
-            ClaimLookup::AlreadyPersisted => Ok(()),
-            ClaimLookup::Unknown => Err(Error::AckRejected(AckRejection::UnknownPublication)),
+            (None, ClaimLookup::AlreadyPersisted) => Ok(()),
+            (None, ClaimLookup::Unknown) => {
+                Err(Error::AckRejected(AckRejection::UnknownPublication))
+            }
         };
         let _ = done.send(result);
     }

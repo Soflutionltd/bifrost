@@ -108,7 +108,7 @@ impl Writer {
                     let _ = done.send(Ok(AckOutcome::Withheld(reason)));
                 }
             }
-            Ok(AckPersistOutcome::Durable) => {
+            Ok(outcome @ (AckPersistOutcome::Committed | AckPersistOutcome::AlreadyPersisted)) => {
                 if let Checkpoint::Backfill(checkpoint) = &req.checkpoint
                     && proves_backfill_completion(checkpoint)
                 {
@@ -126,10 +126,18 @@ impl Writer {
                 // watermark moves here for the same reason: a retried
                 // acknowledgement may only report "already persisted"
                 // for a write that actually landed.
-                coverage.settle_checkpoint(req.publication.clone(), &req.checkpoint);
-                control
-                    .record_publication(Some(req.publication), req.checkpoint)
-                    .await;
+                // Only a committed write replaces the lane's durable snapshot;
+                // a replay of an already-persisted publication releases its
+                // broadcast and leaves the snapshot to whatever the lane last
+                // committed.
+                if outcome == AckPersistOutcome::Committed {
+                    coverage.settle_checkpoint(req.publication.clone(), &req.checkpoint);
+                    control
+                        .record_publication(req.publication, req.checkpoint)
+                        .await;
+                } else {
+                    control.release_replayed(req.publication);
+                }
                 if let Some(done) = req.complete {
                     let _ = done.send(Ok(AckOutcome::Durable));
                 }
@@ -207,7 +215,12 @@ pub(super) fn validate_ack_request(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AckPersistOutcome {
-    Durable,
+    /// This acknowledgement's write committed: the store now holds its row.
+    Committed,
+    /// An earlier acknowledgement of this exact publication already wrote it.
+    /// Still durable to the consumer, but nothing was written now, so the lane's
+    /// durable snapshot - which may hold a later write - is not replaced.
+    AlreadyPersisted,
     Withheld(CompletionRefusal),
 }
 
@@ -408,10 +421,11 @@ pub(super) async fn persist_ack_request(
         }
         // Already persisted by an earlier acknowledgement of this exact
         // publication. Re-applying would double-ingest; reporting failure would
-        // make a successful ack non-idempotent. This is still Durable: the
-        // caller must promote a provisional change row on this path too, so a
-        // delayed reattach abort cannot delete an acknowledged cursor.
-        ClaimLookup::AlreadyPersisted => return Ok(AckPersistOutcome::Durable),
+        // make a successful ack non-idempotent. Answered durable to the
+        // consumer, and the caller must promote a provisional change row on
+        // this path too, so a delayed reattach abort cannot delete an
+        // acknowledged cursor; but nothing was written NOW.
+        ClaimLookup::AlreadyPersisted => return Ok(AckPersistOutcome::AlreadyPersisted),
         ClaimLookup::Unknown => {
             // Emphatically NOT treated as complete coverage. An unknown
             // publication is a stale or buggy caller, and inventing a
@@ -487,13 +501,21 @@ pub(super) async fn persist_ack_request(
             // thing its walk published, so everything of that attempt sits at or
             // below it - and a retry that has already started publishing sits
             // above it and is left alone.
+            //
+            // The ceiling must be this ledger's own: a foreign number has no
+            // order against its ids. The foreign-backfill withhold above
+            // already returned for any other receipt, so a refusal here is the
+            // same `Unvouchable` answer, never an unbounded discard.
+            let Some(ceiling) = coverage.own_publication(&req.publication) else {
+                return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
+            };
             discard_backfill(
                 account_id,
                 store,
                 coverage,
                 ledger,
                 &b.scope,
-                Some(&req.publication),
+                Some(ceiling),
                 completed_backfills,
                 permits,
             )
@@ -519,5 +541,5 @@ pub(super) async fn persist_ack_request(
         .await
         .map_err(AckFailure::Store)?;
     candidate.commit(ledger);
-    Ok(AckPersistOutcome::Durable)
+    Ok(AckPersistOutcome::Committed)
 }

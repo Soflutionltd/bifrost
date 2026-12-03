@@ -904,6 +904,76 @@ async fn failed_repair_resolutions_do_not_leak_into_later_writes() {
     task.await.expect("writer exits");
 }
 
+/// A repair acknowledgement whose ledger write fails keeps its parked
+/// resolutions, so retrying the same acknowledgement applies them - even after
+/// another repair pass has settled and raised the shared repair watermark over
+/// this token.
+#[tokio::test]
+async fn a_failed_repair_acknowledgement_reapplies_on_retry() {
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let key = bifrost_types::ObligationKey(b"owed".to_vec());
+    let coverage = Arc::new(PendingCoverage::new());
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
+    let acknowledge = |publication: crate::cursor::AckToken| {
+        let tx = tx.clone();
+        async move {
+            let (done, wait) = oneshot::channel();
+            tx.send(WriterRequest::AcknowledgePublication { publication, done })
+                .await
+                .expect("writer alive");
+            wait.await.expect("acknowledgement answered")
+        }
+    };
+
+    let first = coverage.publish_without_report(crate::cursor::WalkGeneration::for_test(0));
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::ApplyRepair {
+        resolutions: vec![crate::repair::RepairResolution::Irrelevant {
+            key: key.clone(),
+            detail: "the object is no longer owed".into(),
+            generation: crate::cursor::WalkGeneration::for_test(1),
+        }],
+        publication: Some(first.clone()),
+        done,
+    })
+    .await
+    .expect("writer alive");
+    wait.await.expect("repair answered").expect("parked");
+
+    store
+        .fail_writes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        acknowledge(first.clone()).await,
+        Err(Error::AckStore(_))
+    ));
+    store
+        .fail_writes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // A later pass, acknowledged first, settles and raises the repair
+    // watermark over `first`.
+    let later = coverage.publish_without_report(crate::cursor::WalkGeneration::for_test(0));
+    acknowledge(later).await.expect("later pass acknowledged");
+
+    acknowledge(first).await.expect("retry applied");
+    assert!(
+        !store
+            .inner
+            .get_ledger(&account)
+            .await
+            .expect("read ledger")
+            .entry(&key)
+            .expect("resolved debt retained for audit")
+            .is_open(),
+        "the retried acknowledgement must apply the parked resolutions"
+    );
+
+    drop(tx);
+    task.await.expect("writer exits");
+}
+
 #[test]
 fn resume_selection_must_not_hide_a_known_completion() {
     let scope = email_scope();

@@ -490,7 +490,7 @@ pub(super) async fn discard_backfill(
     coverage: &PendingCoverage,
     ledger: &mut crate::cursor::DebtLedger,
     scope: &CursorScope,
-    through: Option<&crate::cursor::AckToken>,
+    through: Option<crate::cursor::coverage::OwnPublication>,
     completed_backfills: &mut HashSet<CursorScope>,
     permits: &mut super::BackfillPermits,
 ) -> Result<(), Error> {
@@ -511,6 +511,8 @@ pub(super) async fn discard_backfill(
     // unbounded pre-retry discard - is what removes rows if they need removing.
     let rows_belong_to_a_newer_attempt =
         through.is_some_and(|ceiling| coverage.backfill_minted_after(scope, ceiling));
+    // `through` is proven minted by `coverage` (an `OwnPublication`), so the
+    // number comparisons below stay inside one ledger's order.
     // Decided before the first await, so a consumer attempt that read the rows
     // this discard deletes is revoked even if the delete then fails. The branch
     // that protects a newer attempt deletes nothing and revokes nothing.

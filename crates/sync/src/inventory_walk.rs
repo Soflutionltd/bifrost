@@ -822,7 +822,8 @@ mod tests {
         };
         // A ceilinged discard bounded by a marker minted before this walk
         // began leaves the walk current.
-        let _ = coverage.invalidate_scope_backfill(&scope, Some(&old_marker));
+        let ceiling = coverage.own_publication(&old_marker).expect("minted here");
+        let _ = coverage.invalidate_scope_backfill(&scope, Some(ceiling));
         assert!(coverage.walk_is_current(&walk(floor)));
 
         let retry_floor = writer

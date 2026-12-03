@@ -392,6 +392,16 @@ face.
 
 Narrow edge cases, audits with no known defect, and design work.
 
+- **The repair writer's early-acknowledgement set has no bound.**
+  `RepairPairing::acknowledged` in `crates/sync/src/engine/writer/repair.rs`
+  is a `HashSet` with no cap, while `pending` is capped at `PARKED_REPAIR_CAP`.
+  An acknowledgement whose `ApplyRepair` never arrives, or arrives after its
+  pass was evicted, stays in the set for the life of the attachment. The
+  eviction in `park_pending_repair` also picks the "oldest" pass with
+  `AckToken::cmp`, which orders by number before issuer. In practice every
+  parked token comes from this ledger, so the order holds. The source of this
+  entry is a scout reading, not a reproduction.
+
 - **A fusion page checkpoint naming another scope is published before any
   scope check.** `crates/sync/src/multiplexer/fusion.rs` (the page arm checks
   only the envelope; `finalize` checks the terminal cursor's scope after its
