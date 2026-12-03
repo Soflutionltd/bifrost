@@ -41,7 +41,10 @@ pub enum Error {
     #[error("cursor establishment terminated")]
     EstablishCursorTerminated(#[source] AccountError),
     /// Cursor-establishing inventory reached no numbered receiver. The walk
-    /// remains unfinished and can be replayed under the owner's retry budget.
+    /// remains unfinished and is replayed once a reader exists: the deferred
+    /// attach worker and supervisor recovery both wait for a numbered
+    /// subscriber rather than spending retries on it. Reattach still counts it
+    /// as a failed attempt.
     #[error("inventory publication reached no numbered receiver")]
     InventoryUndelivered,
     /// A publication was refused because the delivery gate counts its

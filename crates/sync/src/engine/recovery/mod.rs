@@ -22,6 +22,8 @@ pub(crate) use parked::{DeferredSchemaReset, DeferredScopeRepairs};
 pub(crate) use schema::run_parked_schema_reset;
 pub(crate) use scoped::establish_if_absent;
 pub(super) use scoped::establish_without_reset;
+#[cfg(test)]
+pub(super) use scoped::{Continuation, Origin};
 
 /// One recovery dispatch borrows the account slot and its writer endpoint.
 /// Only the request's incarnation stamp varies between dispatches.

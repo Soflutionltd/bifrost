@@ -2999,8 +2999,12 @@ directive from. The dispatch returns it as a follow-up, and the reopen
 listener (directly, or through `AccountSlot::recover`, which the
 deferred-inventory worker also dispatches through) parks it in the slot's `DeferredScopeRepairs` with
 the scope's lifecycle epoch. Each parked scope is a small task that waits for
-the boundary to read `Run`, claims only the map entry matching its captured
-epoch, and sends `EstablishIfAbsent` back through the slot's reopen channel. It
+the boundary to read `Run` and sends a `ParkedRepair` wake naming its entry's
+revision back through the slot's reopen channel. The listener claims that
+revision under the reopen lock and only then acts on the entry, so an `unpark`
+(deletion or quarantine) or a newer obligation for the scope revokes a wake
+already sitting in the queue, and a stale wake never claims a later entry with
+matching fields. Replacing or removing an entry also cancels its task. It
 is a task, not a wait in the listener, because the listener serializes real
 directives and an unbounded pause would hold `RestartAccount` behind it. Under
 the reopen lock the request skips a registered scope (restarting a live cursor
@@ -3011,13 +3015,36 @@ can owe deletion of the durable cursor. Requests owed by a completed schema
 clear go directly to establishment. Both paths can defer again under a pause
 or a capacity miss. FIFO plus
 deletion's `unpark` protect deletions preceding the park; the epoch
-additionally protects a deletion after the task has claimed and queued its
-request. Tasks leave through the shutdown token, so detach never waits on one.
+additionally protects a deletion the provider retired before its
+`ScopeDeleted` was dispatched. Tasks leave through the shutdown token, so
+detach never waits on one.
 Pinned by `a_created_scope_declined_under_a_pause_is_established_after_resume`,
 `a_scope_created_request_leaves_a_registered_cursor_alone`,
 `a_parked_scope_is_dropped_by_detach`,
-`establish_if_absent_skips_a_registered_or_deleted_scope` and
-`a_park_claim_under_a_stale_epoch_takes_nothing`.
+`establish_if_absent_skips_a_registered_or_deleted_scope`,
+`a_park_claim_under_a_replaced_revision_takes_nothing` and
+`a_quarantine_revokes_a_reader_wait_and_its_queued_wake`.
+
+**Undelivered establishment waits for a reader.** A supervisor establishment
+(scope creation, a scoped restart or repair, a parked capacity retry, or the
+re-establishment a schema clear owes) whose inventory walk reaches no numbered
+receiver gets `Error::InventoryUndelivered`. It spends no retry and broadcasts
+no `Terminated`: the scope is parked in `DeferredScopeRepairs` behind the same
+numbered-subscriber gate deferred attach uses, and re-offered once a reader
+subscribes and the account runs. An enterprise user who opens the client after
+a folder appeared expects the folder to fill in, not a terminated scope that
+nothing retries. The park is made only while the scope is still cursorless, at
+the lifecycle epoch read before the repair's reset, and behind the fence the
+walk last held; a provider deletion moves one of them and is settled by its own
+`ScopeDeleted`. The re-offered repair resumes the durable row rather than
+resetting it again, so pages a consumer acknowledged before the gate closed
+are kept; a restart whose own reset failed, or a resume that finds an unserved
+`Restart` pending from this incarnation and schema-clear era, still owes the
+reset, and one owed by a schema clear stays establishment-only. The reader
+park replaces whatever older obligation is pending for the scope. Pinned by
+`an_undelivered_establishment_waits_for_a_reader_without_spending_retries`.
+Reattach does not yet use this: a replacement's staged establishment that goes
+undelivered still fails the whole reattach attempt.
 
 Two entry points sit one layer apart and their names read as near
 anagrams of each other, so it is worth naming the difference:
@@ -6214,10 +6241,12 @@ itself is unbounded there: its task is the owner. The push retirement wait is
 bounded separately.
 
 Unfinished inventory establishment that reaches no numbered receiver returns
-`Error::InventoryUndelivered`, rather than a string-valued `Other`. The existing
-bounded retry paths still handle it as an engine failure, without inventing an
-account recovery classification or treating the walk as complete. Other error
-variants retain their existing shapes.
+`Error::InventoryUndelivered`, rather than a string-valued `Other`. It is not an
+account recovery classification and the walk is not complete. The supervisor's
+scoped establishment parks the scope for a reader instead of retrying (see
+"Undelivered establishment waits for a reader"); reattach's staged
+establishment still treats it as a failed attempt. Other error variants retain
+their existing shapes.
 
 Push lane failures return `LaneDisposition`, pairing a named delay with an
 exclusive retry, terminal or restart action. Reconciler account holds use

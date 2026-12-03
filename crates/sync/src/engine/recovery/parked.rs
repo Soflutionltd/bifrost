@@ -2,20 +2,40 @@
 
 use crate::engine::*;
 
-/// Cursorless scope repairs waiting for the account to run or for capacity.
+/// Cursorless scope repairs waiting for the account to run, for capacity, or
+/// for a reader.
 ///
 /// The multiplexer only polls registered scopes. Each parked scope therefore
-/// has a task that re-offers it as [`SupervisorRequest::EstablishIfAbsent`].
-/// A capacity wait sleeps before re-offering and carries the incarnation
-/// that reported the miss. The listener rechecks absence, lifecycle and
-/// incarnation under the reopen lock. The task holds no repair resources
-/// during the wait and leaves on shutdown.
+/// has a task that waits for its condition and then wakes the listener with a
+/// [`SupervisorRequest::ParkedRepair`] naming the obligation's revision. A
+/// capacity or reader wait carries the incarnation that parked it. The
+/// listener claims the revision under the reopen lock, then rechecks absence,
+/// lifecycle and incarnation. The task holds no repair resources during the
+/// wait and leaves on shutdown or when its obligation is replaced or removed.
 ///
-/// Only the task whose stamp still matches can claim the obligation. Deletion
-/// removes the entry and another incarnation or epoch can replace it.
+/// The obligation stays in the map until that claim at dispatch, not until the
+/// wake is sent: a quarantine, a deletion or a newer obligation that lands while
+/// the wake sits in the supervisor queue must still be able to revoke it, and an
+/// entry the task removed before sending was invisible to all three. Revisions
+/// are unique, so a stale wake cannot claim a later obligation whose fields
+/// happen to match its own.
 #[derive(Clone)]
 pub(crate) struct DeferredScopeRepairs {
-    parked: Arc<std::sync::Mutex<HashMap<CursorScope, RepairStamp>>>,
+    state: Arc<std::sync::Mutex<ParkedRepairs>>,
+}
+
+#[derive(Default)]
+struct ParkedRepairs {
+    next_revision: u64,
+    parked: HashMap<CursorScope, Parked>,
+}
+
+struct Parked {
+    stamp: RepairStamp,
+    revision: u64,
+    /// Ends the waiting task when the obligation is replaced or removed, so a
+    /// reader wait on an account nobody subscribes to does not outlive it.
+    cancel: CancellationToken,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,11 +45,27 @@ pub(crate) enum ScopeRepair {
     Resume,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct RepairStamp {
-    epoch: crate::cursor::LifecycleEpoch,
-    generation: Option<crate::types::AccountGeneration>,
-    repair: ScopeRepair,
+/// What a parked task waits for before it wakes the listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// The account runs again after a pause.
+    Run,
+    /// [`CAPACITY_RECHECK`] elapses, then the account runs.
+    Capacity,
+    /// A numbered change subscriber exists, then the account runs.
+    Reader,
+}
+
+/// The obligation a claimed revision hands the listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RepairStamp {
+    pub(crate) epoch: crate::cursor::LifecycleEpoch,
+    pub(crate) generation: Option<crate::types::AccountGeneration>,
+    pub(crate) repair: ScopeRepair,
+    wait: Wait,
+    /// Completed schema clears when parked: a clear since serves any reset the
+    /// obligation owed, so a later reader park does not inherit it.
+    era: ResetCount,
 }
 
 // Ordinary session returns need not produce a provider wake.
@@ -38,24 +74,24 @@ pub(in crate::engine) const CAPACITY_RECHECK: Duration = Duration::from_secs(30)
 impl DeferredScopeRepairs {
     pub(crate) fn new() -> Self {
         Self {
-            parked: Arc::default(),
+            state: Arc::default(),
         }
     }
 
-    fn guard(&self) -> std::sync::MutexGuard<'_, HashMap<CursorScope, RepairStamp>> {
-        self.parked
+    fn guard(&self) -> std::sync::MutexGuard<'_, ParkedRepairs> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Consume the obligation only while this task's stamp still owns it.
-    fn claim(&self, scope: &CursorScope, stamp: RepairStamp) -> bool {
-        let mut parked = self.guard();
-        if parked.get(scope) != Some(&stamp) {
-            return false;
+    /// Take the obligation a wake names, only while that revision still owns
+    /// it. Called by the listener under the reopen lock.
+    pub(crate) fn claim(&self, scope: &CursorScope, revision: u64) -> Option<RepairStamp> {
+        let mut state = self.guard();
+        if state.parked.get(scope).map(|parked| parked.revision) != Some(revision) {
+            return None;
         }
-        parked.remove(scope);
-        true
+        state.parked.remove(scope).map(|parked| parked.stamp)
     }
 
     /// Park until the account runs. A generation stamp also delays the
@@ -68,6 +104,60 @@ impl DeferredScopeRepairs {
         slot: &AccountSlot,
     ) {
         self.park_inner(scope, epoch, generation, ScopeRepair::Restart, slot);
+    }
+
+    /// Park a cursorless scope whose establishment walked inventory to no
+    /// numbered receiver, until a reader subscribes.
+    ///
+    /// The bounded establishment retries used to spend themselves on this and
+    /// then broadcast `Terminated` for a folder whose only fault was that no
+    /// consumer had subscribed yet; with no cursor, nothing retried it after.
+    /// An enterprise user opening the client after a folder appeared expects
+    /// the folder to fill in, not to be lost. The wait spends no attempts and
+    /// holds no reopen lock or admission, like deferred attach's subscriber
+    /// gate.
+    ///
+    /// It replaces whatever is pending for the scope at this epoch or older:
+    /// the walk that went undelivered is the newest word on the scope, and an
+    /// older wake replaying its reset would discard what that walk got
+    /// acknowledged. The one thing it keeps is an unserved condemnation: a
+    /// walk that reset nothing (`inherit`, a plain resume) and finds a
+    /// `Restart` pending from this incarnation (or from none) and this clear
+    /// era carries the `Restart` forward. A restart whose own reset committed
+    /// served it and does not inherit.
+    pub(in crate::engine) fn park_reader(
+        &self,
+        scope: CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+        repair: ScopeRepair,
+        inherit: bool,
+        slot: &AccountSlot,
+    ) {
+        let generation = slot.current.load().generation();
+        let era = slot.deferred_schema_reset.completed();
+        let mut state = self.guard();
+        let repair = match state.parked.get(&scope) {
+            Some(pending) if pending.stamp.epoch > epoch => return,
+            Some(pending)
+                if inherit
+                    && repair == ScopeRepair::Resume
+                    && pending.stamp.epoch == epoch
+                    && pending.stamp.repair == ScopeRepair::Restart
+                    && pending.stamp.era == era
+                    && pending.stamp.generation.is_none_or(|g| g == generation) =>
+            {
+                ScopeRepair::Restart
+            }
+            _ => repair,
+        };
+        let stamp = RepairStamp {
+            epoch,
+            generation: Some(generation),
+            repair,
+            wait: Wait::Reader,
+            era,
+        };
+        self.install(&mut state, scope, stamp, slot);
     }
 
     pub(in crate::engine) fn park_after_schema_reset(
@@ -109,48 +199,97 @@ impl DeferredScopeRepairs {
             epoch,
             generation,
             repair,
+            wait: if generation.is_some() {
+                Wait::Capacity
+            } else {
+                Wait::Run
+            },
+            era: slot.deferred_schema_reset.completed(),
         };
-        {
-            let mut parked = self.guard();
-            if parked.get(&scope).is_some_and(|pending| {
-                *pending == stamp
-                    || pending.epoch > epoch
-                    || (pending.epoch == epoch
-                        && (generation.is_none() || repair != ScopeRepair::Restart)
-                        && pending.repair == ScopeRepair::Restart
-                        && pending.generation == Some(slot.current.load().generation()))
-            }) {
-                return;
-            }
-            parked.insert(scope.clone(), stamp);
+        let mut state = self.guard();
+        // A pending reader wait outranks nothing newer at its epoch: it is
+        // stuck until a reader subscribes, and a newer pause or capacity
+        // obligation must be able to run without one (a walk that again
+        // reaches nobody parks for a reader afresh).
+        if state.parked.get(&scope).is_some_and(|pending| {
+            let pending = pending.stamp;
+            pending == stamp
+                || pending.epoch > epoch
+                || (pending.wait != Wait::Reader
+                    && pending.epoch == epoch
+                    && (generation.is_none() || repair != ScopeRepair::Restart)
+                    && pending.repair == ScopeRepair::Restart
+                    && pending.generation == Some(slot.current.load().generation()))
+        }) {
+            return;
         }
-        let parked = self.clone();
+        self.install(&mut state, scope, stamp, slot);
+    }
+
+    /// Record `stamp` as the scope's obligation under a fresh revision, end the
+    /// task of whatever it replaces, and spawn its own.
+    fn install(
+        &self,
+        state: &mut ParkedRepairs,
+        scope: CursorScope,
+        stamp: RepairStamp,
+        slot: &AccountSlot,
+    ) {
+        state.next_revision += 1;
+        let revision = state.next_revision;
+        let cancel = slot.shutdown.child_token();
+        if let Some(replaced) = state.parked.insert(
+            scope.clone(),
+            Parked {
+                stamp,
+                revision,
+                cancel: cancel.clone(),
+            },
+        ) {
+            replaced.cancel.cancel();
+        }
         let control = slot.control.clone();
-        let shutdown = slot.shutdown.clone();
         let reopen_tx = slot.reopen_tx.clone();
+        let delivery = Arc::clone(&slot.delivery);
+        let subscriber_notify = Arc::clone(&slot.subscriber_notify);
         tokio::spawn(async move {
-            if generation.is_some() {
-                tokio::select! {
-                    () = shutdown.cancelled() => return,
-                    () = tokio::time::sleep(CAPACITY_RECHECK) => {}
+            match stamp.wait {
+                Wait::Run => {}
+                Wait::Capacity => {
+                    tokio::select! {
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(CAPACITY_RECHECK) => {}
+                    }
+                }
+                Wait::Reader => {
+                    if !crate::engine::attach::wait_for_real_subscriber(
+                        &delivery,
+                        &subscriber_notify,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        return;
+                    }
                 }
             }
-            // Claimed BEFORE the send, so a repair the listener declines again
-            // (a second pause) can park the scope afresh.
-            if !control.wait_until_running(&shutdown).await || !parked.claim(&scope, stamp) {
+            if !control.wait_until_running(&cancel).await {
                 return;
             }
             tokio::select! {
-                () = shutdown.cancelled() => {},
-                _ = reopen_tx.send(SupervisorRequest::EstablishIfAbsent { scope, epoch, generation, repair }) => {},
+                () = cancel.cancelled() => {},
+                _ = reopen_tx.send(SupervisorRequest::ParkedRepair { scope, revision }) => {},
             }
         });
     }
 
-    /// Forget a parked scope whose folder was deleted, so its task re-raises
-    /// nothing when the account runs again. A no-op if it is not parked.
+    /// Forget a parked scope whose folder was deleted or quarantined, so
+    /// neither its task nor a wake already queued re-raises it. A no-op if it
+    /// is not parked.
     pub(crate) fn unpark(&self, scope: &CursorScope) {
-        self.guard().remove(scope);
+        if let Some(parked) = self.guard().parked.remove(scope) {
+            parked.cancel.cancel();
+        }
     }
 }
 
@@ -294,22 +433,26 @@ mod tests {
     const SCOPE: CursorScope = CursorScope::Type(ObjectType::Email);
 
     #[test]
-    fn a_park_claim_under_a_stale_epoch_takes_nothing() {
+    fn a_park_claim_under_a_replaced_revision_takes_nothing() {
         let repairs = DeferredScopeRepairs::new();
         let stamp = RepairStamp {
             epoch: crate::cursor::LifecycleEpoch::for_test(3),
             generation: None,
             repair: ScopeRepair::Restart,
+            wait: Wait::Run,
+            era: ResetCount(0),
         };
-        repairs.guard().insert(SCOPE, stamp);
-        assert!(!repairs.claim(
-            &SCOPE,
-            RepairStamp {
-                epoch: crate::cursor::LifecycleEpoch::for_test(2),
-                ..stamp
-            }
-        ));
-        assert!(repairs.claim(&SCOPE, stamp));
+        repairs.guard().parked.insert(
+            SCOPE,
+            Parked {
+                stamp,
+                revision: 2,
+                cancel: CancellationToken::new(),
+            },
+        );
+        assert_eq!(repairs.claim(&SCOPE, 1), None);
+        assert_eq!(repairs.claim(&SCOPE, 2), Some(stamp));
+        assert_eq!(repairs.claim(&SCOPE, 2), None);
     }
 
     #[test]

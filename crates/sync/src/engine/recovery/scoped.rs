@@ -85,7 +85,8 @@ pub(crate) async fn establish_if_absent(
         ))
         .await;
     }
-    if let Err(err) = ctx.writer.reset_scope_for_restart(scope.clone()).await {
+    let reset = ctx.writer.reset_scope_for_restart(scope.clone()).await;
+    if let Err(err) = &reset {
         tracing::warn!(
             target: "bifrost.sync.changes",
             account = ?&ctx.account_id,
@@ -99,7 +100,14 @@ pub(crate) async fn establish_if_absent(
         return RecoveryFollowUp::None;
     }
     let admitted = ctx.control.admitted_by(&activity);
-    re_establish_scope_with_backoff(ctx, scope, &admitted, walk_fence).await;
+    re_establish_scope_with_backoff(
+        ctx,
+        scope,
+        &admitted,
+        walk_fence,
+        Continuation::restart(epoch, reset.is_ok()),
+    )
+    .await;
     RecoveryFollowUp::None
 }
 
@@ -122,15 +130,71 @@ pub(in crate::engine) async fn establish_without_reset(
         return RecoveryFollowUp::ParkScope { scope, epoch };
     };
     let admitted = ctx.control.admitted_by(&activity);
+    let origin = match repair {
+        ScopeRepair::AfterSchemaReset => Origin::AfterSchemaReset,
+        // A `Restart` is dispatched to `establish_if_absent`, never here; were
+        // one to arrive, it did not reset anything, so it is still owed.
+        ScopeRepair::Restart => Origin::Restart { reset: false },
+        ScopeRepair::Resume => Origin::Resume,
+    };
     re_establish_scope_inner(
         ctx,
         scope,
         &admitted,
         walk_fence,
-        repair == ScopeRepair::Resume,
+        Continuation { epoch, origin },
     )
     .await;
     RecoveryFollowUp::None
+}
+
+/// Where a scope establishment came from, which decides what a walk that
+/// reached no reader still owes when it parks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) enum Origin {
+    /// A restart; `reset` is whether its durable reset committed. A failed
+    /// reset leaves the condemned row, and the restart is still owed.
+    Restart { reset: bool },
+    /// Continue from whatever stored position exists.
+    Resume,
+    /// Establishment owed by a committed schema clear: may not clear again.
+    AfterSchemaReset,
+}
+
+/// The lifecycle epoch an establishment was entered under, read BEFORE any
+/// awaited reset so a deletion landing during the reset is not mistaken for
+/// the lifecycle the repair belongs to, plus its [`Origin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) struct Continuation {
+    pub(in crate::engine) epoch: crate::cursor::LifecycleEpoch,
+    pub(in crate::engine) origin: Origin,
+}
+
+impl Continuation {
+    pub(in crate::engine) fn restart(epoch: crate::cursor::LifecycleEpoch, reset: bool) -> Self {
+        Self {
+            epoch,
+            origin: Origin::Restart { reset },
+        }
+    }
+
+    /// The repair a reader-gated park re-offers. After a committed reset the
+    /// row is the walk's own and is resumed, keeping any page a consumer
+    /// acknowledged; resetting again would discard it.
+    ///
+    /// Only the repair's own reset counts as evidence. A later attempt may
+    /// reset the row inside `run_establish` too, but neither that nor a moved
+    /// scope fence proves a purge committed (the fence is adopted even when
+    /// the store write failed). Without evidence the restart stays owed: a
+    /// spare reset re-walks inventory, while resuming a condemned row would
+    /// serve the user state the restart exists to discard.
+    fn reader_repair(self) -> ScopeRepair {
+        match self.origin {
+            Origin::Restart { reset: false } => ScopeRepair::Restart,
+            Origin::Restart { reset: true } | Origin::Resume => ScopeRepair::Resume,
+            Origin::AfterSchemaReset => ScopeRepair::AfterSchemaReset,
+        }
+    }
 }
 
 /// A cursorless scope has no poll task to retry a capacity miss. Record
@@ -220,8 +284,10 @@ pub(in crate::engine) async fn restart_scope_admitted(
     scope: CursorScope,
     activity: &SyncActivityGuard,
 ) {
+    let epoch = ctx.cursors.lifecycle_epoch(&scope);
     ctx.cursors.delete(&scope);
-    if let Err(err) = ctx.writer.reset_scope_for_restart(scope.clone()).await {
+    let reset = ctx.writer.reset_scope_for_restart(scope.clone()).await;
+    if let Err(err) = &reset {
         tracing::warn!(
             target: "bifrost.sync.changes",
             account = ?&ctx.account_id,
@@ -232,7 +298,14 @@ pub(in crate::engine) async fn restart_scope_admitted(
     }
     let walk_fence = ctx.coverage.scope_fence(&scope);
     let admitted = ctx.control.admitted_by(activity);
-    re_establish_scope_with_backoff(ctx, scope, &admitted, walk_fence).await;
+    re_establish_scope_with_backoff(
+        ctx,
+        scope,
+        &admitted,
+        walk_fence,
+        Continuation::restart(epoch, reset.is_ok()),
+    )
+    .await;
 }
 
 /// Quarantine a single scope: delete its in-memory and durable cursor and
@@ -251,6 +324,10 @@ pub(in crate::engine) async fn disable_scope(
     error: AccountError,
 ) {
     ctx.cursors.delete(&scope);
+    // Nothing parked may establish it again either: a quarantine moves no
+    // lifecycle epoch, so an obligation recorded earlier would still pass
+    // every check at dispatch.
+    ctx.deferred_repairs.unpark(&scope);
     // The quarantined scope leaves live push coverage too: an enterprise user
     // whose access to a shared folder was revoked expects the client to stop
     // watching it, and expects push to resume when access returns. The
@@ -296,8 +373,9 @@ pub(in crate::engine) async fn re_establish_scope_with_backoff(
     scope: CursorScope,
     control: &SyncControl,
     walk_fence: crate::cursor::ScopeFence,
+    continuation: Continuation,
 ) {
-    re_establish_scope_inner(ctx, scope, control, walk_fence, true).await;
+    re_establish_scope_inner(ctx, scope, control, walk_fence, continuation).await;
 }
 
 pub(super) async fn re_establish_scope_after_schema_reset(
@@ -305,8 +383,50 @@ pub(super) async fn re_establish_scope_after_schema_reset(
     scope: CursorScope,
     control: &SyncControl,
     walk_fence: crate::cursor::ScopeFence,
+    epoch: crate::cursor::LifecycleEpoch,
 ) {
-    re_establish_scope_inner(ctx, scope, control, walk_fence, false).await;
+    let continuation = Continuation {
+        epoch,
+        origin: Origin::AfterSchemaReset,
+    };
+    re_establish_scope_inner(ctx, scope, control, walk_fence, continuation).await;
+}
+
+/// Hand a cursorless scope whose walk reached no numbered receiver to a
+/// reader-gated park (see [`DeferredScopeRepairs::park_reader`]) instead of
+/// spending the retry budget on it.
+///
+/// Only while the scope is still the one this repair was entered for: still
+/// cursorless (an attach walk or another repair may have installed one), at
+/// the entry epoch, and behind the fence the walk last held. A provider
+/// deletion bumps the epoch and raises the fence without the reopen lock, so
+/// either moving means the folder is going away, and the queued `ScopeDeleted`
+/// settles it; parking would revive it.
+fn park_for_reader(
+    ctx: &RecoveryContext<'_>,
+    scope: CursorScope,
+    walk_fence: &crate::cursor::ScopeFence,
+    continuation: Continuation,
+) {
+    if ctx.cursors.snapshot(&scope).is_some()
+        || ctx.cursors.lifecycle_epoch(&scope) != continuation.epoch
+        || ctx.coverage.scope_fence(&scope) != *walk_fence
+    {
+        return;
+    }
+    tracing::debug!(
+        target: "bifrost.sync.changes",
+        account = ?&ctx.account_id,
+        scope = ?scope,
+        "scope establishment reached no reader; parked until one subscribes"
+    );
+    ctx.deferred_repairs.park_reader(
+        scope,
+        continuation.epoch,
+        continuation.reader_repair(),
+        continuation.origin == Origin::Resume,
+        ctx.slot,
+    );
 }
 
 async fn re_establish_scope_inner(
@@ -314,9 +434,9 @@ async fn re_establish_scope_inner(
     scope: CursorScope,
     control: &SyncControl,
     walk_fence: crate::cursor::ScopeFence,
-    allow_schema_reset: bool,
+    continuation: Continuation,
 ) {
-    // Carried across attempts: an attempt whose walk began a scope lineage
+    let allow_schema_reset = continuation.origin != Origin::AfterSchemaReset; // Carried across attempts: an attempt whose walk began a scope lineage
     // moved the fence itself, and the retry continues under the moved one.
     let mut walk_fence = walk_fence;
     let mut backoff = crate::backoff::ReconnectBackoff::new(REOPEN_BACKOFF);
@@ -424,6 +544,10 @@ async fn re_establish_scope_inner(
                         last_account_error = Some(err);
                     }
                 }
+            }
+            Err(Error::InventoryUndelivered) => {
+                park_for_reader(ctx, scope, &walk_fence, continuation);
+                return;
             }
             Err(Error::WaitBudgetExhausted) => {
                 warn_wait_budget(ctx, scope);

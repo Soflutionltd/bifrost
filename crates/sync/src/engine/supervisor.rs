@@ -114,6 +114,15 @@ pub(crate) enum SupervisorRequest {
         generation: Option<crate::types::AccountGeneration>,
         repair: super::recovery::ScopeRepair,
     },
+    /// Wake for a parked scope repair: claim `revision` from
+    /// [`super::DeferredScopeRepairs`] and, if it still owns the scope, act on
+    /// its obligation as [`Self::EstablishIfAbsent`] would. Claimed here, under
+    /// the reopen lock, so a quarantine, deletion or newer obligation that
+    /// lands while the wake is queued revokes it.
+    ParkedRepair {
+        scope: CursorScope,
+        revision: u64,
+    },
     /// Re-run an account-wide schema reset that was declined under a pause
     /// or exhausted its retry budget, owing re-establishment to
     /// `reestablish` (scope -> lifecycle epoch). `parked_at` is the count of
@@ -271,6 +280,37 @@ async fn recover(
     ctx.park_followup(followup);
 }
 
+/// Act on a recorded establishment obligation; the caller holds the reopen
+/// lock. A stamped incarnation that has been replaced declines it, since the
+/// replacement's own discovery owns the scope now.
+async fn establish_obligation(
+    reopen_ctx: &SlotContext,
+    scope: CursorScope,
+    epoch: crate::cursor::LifecycleEpoch,
+    generation: Option<crate::types::AccountGeneration>,
+    repair: super::recovery::ScopeRepair,
+) {
+    if generation.is_some_and(|generation| generation != reopen_ctx.current.load().generation()) {
+        return;
+    }
+    let writer = reopen_ctx.writer();
+    let recovery = reopen_ctx.recovery(&writer);
+    let followup = match repair {
+        super::recovery::ScopeRepair::Restart => {
+            super::recovery::establish_if_absent(&recovery, scope, epoch).await
+        }
+        _ => super::recovery::establish_without_reset(&recovery, scope, epoch, repair).await,
+    };
+    match followup {
+        RecoveryFollowUp::ParkScope { scope, epoch } if let Some(generation) = generation => {
+            reopen_ctx
+                .deferred_repairs
+                .park_capacity(scope, epoch, generation, repair, reopen_ctx);
+        }
+        other => reopen_ctx.park_followup(other),
+    }
+}
+
 pub(super) async fn dispatch(
     reopen_ctx: &SlotContext,
     req: SupervisorRequest,
@@ -299,32 +339,22 @@ pub(super) async fn dispatch(
             generation,
             repair,
         } => {
-            let writer = reopen_ctx.writer();
-            let recovery = reopen_ctx.recovery(&writer);
             let _guard = reopen_ctx.reopen_lock.lock().await;
-            if generation
-                .is_some_and(|generation| generation != reopen_ctx.current.load().generation())
-            {
+            establish_obligation(reopen_ctx, scope, epoch, generation, repair).await;
+        }
+        SupervisorRequest::ParkedRepair { scope, revision } => {
+            let _guard = reopen_ctx.reopen_lock.lock().await;
+            let Some(stamp) = reopen_ctx.deferred_repairs.claim(&scope, revision) else {
                 return;
-            }
-            let followup = match repair {
-                super::recovery::ScopeRepair::Restart => {
-                    super::recovery::establish_if_absent(&recovery, scope, epoch).await
-                }
-                _ => {
-                    super::recovery::establish_without_reset(&recovery, scope, epoch, repair).await
-                }
             };
-            match followup {
-                RecoveryFollowUp::ParkScope { scope, epoch }
-                    if let Some(generation) = generation =>
-                {
-                    reopen_ctx
-                        .deferred_repairs
-                        .park_capacity(scope, epoch, generation, repair, reopen_ctx);
-                }
-                other => reopen_ctx.park_followup(other),
-            }
+            establish_obligation(
+                reopen_ctx,
+                scope,
+                stamp.epoch,
+                stamp.generation,
+                stamp.repair,
+            )
+            .await;
         }
         // The epoch is read here, under the lock, not by
         // the multiplexer: a deletion queued ahead of

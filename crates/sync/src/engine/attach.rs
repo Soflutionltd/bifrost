@@ -1143,7 +1143,7 @@ pub(super) async fn run_deferred_inventory_establishment(
 /// issued after it was created, even if it has not been polled yet, which
 /// closes the window. Structural rather than tested: the interleaving sits
 /// between two statements of one poll, and no test can preempt a poll there.
-pub(super) async fn wait_for_real_subscriber(
+pub(in crate::engine) async fn wait_for_real_subscriber(
     delivery: &crate::delivery::ChangeDelivery,
     subscriber_notify: &Notify,
     shutdown: &CancellationToken,

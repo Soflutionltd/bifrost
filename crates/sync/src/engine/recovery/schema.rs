@@ -115,8 +115,10 @@ pub(in crate::engine) async fn handle_schema_incompatible(
                     }
                     if !defer_scope_establishment(ctx, &scope, epoch, ScopeRepair::AfterSchemaReset)
                     {
-                        re_establish_scope_after_schema_reset(ctx, scope, &admitted, walk_fence)
-                            .await;
+                        re_establish_scope_after_schema_reset(
+                            ctx, scope, &admitted, walk_fence, epoch,
+                        )
+                        .await;
                     }
                 }
                 return RecoveryFollowUp::None;

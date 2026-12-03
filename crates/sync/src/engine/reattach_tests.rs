@@ -17,6 +17,13 @@ use bifrost_types::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SCOPE: CursorScope = CursorScope::Type(ObjectType::Email);
+/// A plain resumed establishment of [`SCOPE`] at its current epoch.
+fn resume(ctx: &RecoveryContext<'_>) -> super::recovery::Continuation {
+    super::recovery::Continuation {
+        epoch: ctx.cursors.lifecycle_epoch(&SCOPE),
+        origin: super::recovery::Origin::Resume,
+    }
+}
 fn key() -> ThrottleKey {
     ThrottleKey::Budget(ThrottleBudget::new("repair-test"))
 }
@@ -172,6 +179,7 @@ async fn a_disabled_scope_is_withdrawn_from_push_and_restored_by_re_establishmen
         SCOPE,
         &ctx.control,
         fixture.slot.coverage.scope_fence(&SCOPE),
+        resume(&ctx),
     )
     .await;
     assert!(fixture.slot.cursors.snapshot(&SCOPE).is_some());
@@ -198,6 +206,7 @@ async fn repair_declared_hold_blocks_first_attempt_and_clears() {
         SCOPE,
         &ctx.control,
         crate::cursor::ScopeFence::for_test(0),
+        resume(&ctx),
     );
     tokio::pin!(repair);
     tokio::select! { biased; () = &mut repair => panic!("repair ignored hold"), () = turns() => {} }
@@ -240,6 +249,7 @@ async fn repair_429_is_recorded_for_another_lane() {
         SCOPE,
         &ctx.control,
         crate::cursor::ScopeFence::for_test(0),
+        resume(&ctx),
     );
     tokio::pin!(repair);
     tokio::select! { biased; () = &mut repair => panic!("repair finished"), () = turns() => {} }
@@ -266,6 +276,7 @@ async fn repair_throttle_wait_replaces_jitter_without_spending_attempts() {
         SCOPE,
         &ctx.control,
         crate::cursor::ScopeFence::for_test(0),
+        resume(&ctx),
     );
     tokio::pin!(repair);
     for expected in 1..=2 {
@@ -299,6 +310,7 @@ async fn repair_wait_allowance_expires_without_provider_call() {
         SCOPE,
         &ctx.control,
         crate::cursor::ScopeFence::for_test(0),
+        resume(&ctx),
     );
     tokio::pin!(repair);
     tokio::select! { biased; () = &mut repair => panic!("ignored hold"), () = turns() => {} }
@@ -466,6 +478,7 @@ async fn repair_first_attempt_honours_hold_recorded_by_another_lane() {
         SCOPE,
         &ctx.control,
         crate::cursor::ScopeFence::for_test(0),
+        resume(&ctx),
     );
     tokio::pin!(repair);
     tokio::select! { biased; () = &mut repair => panic!("first attempt ignored existing hold"), () = turns() => {} }
@@ -492,6 +505,7 @@ async fn repair_wait_allowance_is_cumulative_across_hold_extensions() {
         SCOPE,
         &ctx.control,
         crate::cursor::ScopeFence::for_test(0),
+        resume(&ctx),
     );
     tokio::pin!(repair);
     tokio::select! { biased; () = &mut repair => panic!("ignored hold"), () = turns() => {} }
@@ -1079,6 +1093,7 @@ async fn round2_scope_membership_refresh_records_hold_and_remains_best_effort() 
         SCOPE,
         &ctx.control,
         crate::cursor::ScopeFence::for_test(0),
+        resume(&ctx),
     )
     .await;
     assert_eq!(
@@ -1823,7 +1838,7 @@ async fn a_scoped_establishment_escalates_schema_failure_without_scope_retries()
     let ctx = fixture.ctx(&writer);
     let lock = ctx.reopen_lock.lock().await;
     let fence = ctx.coverage.scope_fence(&SCOPE);
-    re_establish_scope_with_backoff(&ctx, SCOPE, &ctx.control, fence).await;
+    re_establish_scope_with_backoff(&ctx, SCOPE, &ctx.control, fence, resume(&ctx)).await;
     assert_eq!(
         ctx.deferred_schema_reset.completed(),
         ResetCount::for_test(1)
@@ -2132,6 +2147,116 @@ async fn cursorless_capacity_waits_retry_without_repair_and_respect_scope_and_ac
         "the retired account's retry was discarded"
     );
     assert!(fixture.slot.cursors.snapshot(&replaced).is_none());
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
+fn inventory_account() -> Arc<common::StubAccount> {
+    let mut account = common::StubAccount::new(vec![]);
+    account.establishment = |_| CursorEstablishment::EstablishViaInventory;
+    account.inventory_hook = Some(common::establishing_inventory());
+    account.resume_inventory = true;
+    Arc::new(account)
+}
+
+/// A created folder whose inventory walk reaches no numbered receiver waits
+/// for a reader instead of spending its establishment retries and being
+/// terminated: no consumer had subscribed yet, which is not the folder's fault.
+#[tokio::test(start_paused = true)]
+async fn an_undelivered_establishment_waits_for_a_reader_without_spending_retries() {
+    let account = inventory_account();
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::clone(
+        &account,
+    )])))
+    .await;
+    let created = CursorScope::Folder(bifrost_types::FolderId("created".into()));
+    let mut events = fixture.slot.delivery.observe();
+    super::supervisor::dispatch(
+        &fixture.slot,
+        ReopenRequest::ScopeCreated {
+            scope: created.clone(),
+        }
+        .into(),
+        fixture.slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    for _ in 0..10 {
+        step(60).await;
+    }
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 1);
+    assert!(fixture.slot.cursors.snapshot(&created).is_none());
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(
+                event.event.as_ref(),
+                SyncEvent::Terminated(_) | SyncEvent::Warning(_)
+            ),
+            "a walk nobody could read is neither terminated nor warned about: {event:?}"
+        );
+    }
+
+    let _consumer = fixture
+        .engine
+        .account_changes_stream(&fixture.id)
+        .expect("subscribe");
+    turns().await;
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 2);
+    assert!(fixture.slot.cursors.snapshot(&created).is_some());
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
+/// A quarantine moves no lifecycle epoch, so the reader-gated obligation it
+/// supersedes must be revoked explicitly, including a wake already queued.
+#[tokio::test(start_paused = true)]
+async fn a_quarantine_revokes_a_reader_wait_and_its_queued_wake() {
+    let account = inventory_account();
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::clone(
+        &account,
+    )])))
+    .await;
+    let folder = |name: &str| CursorScope::Folder(bifrost_types::FolderId(name.into()));
+    let (waiting, queued) = (folder("waiting"), folder("queued"));
+    for scope in [&waiting, &queued] {
+        super::supervisor::dispatch(
+            &fixture.slot,
+            ReopenRequest::ScopeCreated {
+                scope: scope.clone(),
+            }
+            .into(),
+            fixture.slot.deferred_schema_reset.completed(),
+        )
+        .await;
+    }
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 2);
+    let writer = fixture.writer();
+    let quarantine = |scope: &CursorScope| {
+        bifrost_types::AccountErrorBuilder::new(PrimaryCause::State(
+            bifrost_types::StateCause::CursorInvalid {
+                scope: scope.clone(),
+            },
+        ))
+        .operation(bifrost_types::AccountOperation::SyncChanges)
+        .scope(bifrost_types::ErrorScope::Cursor(scope.clone()))
+        .try_build()
+        .expect("error")
+    };
+    super::recovery::disable_scope(&fixture.ctx(&writer), waiting.clone(), quarantine(&waiting))
+        .await;
+    // Hold the reopen lock so the reader's wake for `queued` is sent but not
+    // dispatched, then quarantine it while it sits in the queue.
+    let lock = fixture.slot.reopen_lock.lock().await;
+    let _consumer = fixture
+        .engine
+        .account_changes_stream(&fixture.id)
+        .expect("subscribe");
+    turns().await;
+    super::recovery::disable_scope(&fixture.ctx(&writer), queued.clone(), quarantine(&queued))
+        .await;
+    drop(lock);
+    turns().await;
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 2);
+    assert!(fixture.slot.cursors.snapshot(&waiting).is_none());
+    assert!(fixture.slot.cursors.snapshot(&queued).is_none());
+    drop(writer);
     fixture.engine.detach(&fixture.id).await.expect("detach");
 }
 
