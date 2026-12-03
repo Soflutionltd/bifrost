@@ -125,13 +125,32 @@ async fn hydrate_decoded(
                 Ok::<(), crate::Error>(())
             })
             .map_err(err)?;
+            // An unanswered UID beside a UID-less row is settled by a
+            // membership probe before anything reads it as gone. A live
+            // message whose answer could not be attributed fails the whole
+            // call: neither a single-message read nor a thread's member list
+            // has a lane for one unhydratable member, and omitting it would
+            // report a live message as expunged.
+            let misses = merged.ambiguous_misses(operand.uids());
+            if !misses.is_empty() {
+                let present = super::get::still_present(
+                    conn.connection(),
+                    &misses,
+                    account.command_timeout(),
+                )
+                .await
+                .map_err(err)?;
+                if let Some(uid) = misses.iter().find(|uid| present.contains(uid)) {
+                    return Err(err(super::get::unattributed_answer(*uid)));
+                }
+            }
             let shared_owner = account
                 .folders
                 .get(&folder)
                 .and_then(|entry| entry.shared_owner.clone());
             // Opening shared mail must preserve the mailbox view inventory
             // assigned it, including its discovered owner annotation.
-            messages.extend(merged.into_values().filter_map(|fetch| {
+            messages.extend(merged.rows.into_values().filter_map(|fetch| {
                 let mut message =
                     fetch_to_message_in(&folder, held, uidvalidity, fetch, projection)?;
                 if let Some(owner) = &shared_owner {

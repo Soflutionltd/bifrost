@@ -270,8 +270,10 @@ fn search_consumer_keeps_the_solicited_reply_when_uid_expansion_is_incomplete() 
 }
 
 /// The same partitioning on the success path: the chosen ESEARCH is consumed,
-/// and a second one is surplus and DROPPED, as on the failure path. An ESEARCH
-/// is never an asynchronous notification, so it must not become an event.
+/// and an identical second one is surplus and DROPPED, as on the failure
+/// path. An ESEARCH is never an asynchronous notification, so it must not
+/// become an event. (A DIFFERENT second answer is a contradiction the
+/// consumer refuses; see the dispatch search tests.)
 #[test]
 fn search_consumer_drops_the_surplus_esearch_on_success() {
     let mut consumer = crate::connection::test_support::record_consumer(SearchConsumer::<
@@ -285,7 +287,7 @@ fn search_consumer_drops_the_surplus_esearch_on_success() {
         &ctx,
     );
     consumer.on_response(
-        esearch_all(Some("A001"), vec![UidRange::single(9)]),
+        esearch_all(Some("A001"), vec![UidRange::single(4)]),
         NotifyFlags::default(),
         &ctx,
     );

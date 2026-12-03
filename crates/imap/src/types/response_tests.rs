@@ -1005,6 +1005,7 @@ fn esearch_response_clone_eq() {
         ),
         count: Some(50),
         mod_seq: None,
+        skipped_options: false,
     };
     let cloned = esearch.clone();
     assert_eq!(esearch, cloned);

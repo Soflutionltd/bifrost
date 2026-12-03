@@ -712,7 +712,8 @@ async fn walk_held(
             .await?;
         let mut rows =
             super::get::merge_requested_fetches(fetches, group, |_, _| Ok::<(), crate::Error>(()))
-                .map_err(InventoryError::Imap)?;
+                .map_err(InventoryError::Imap)?
+                .rows;
         let mut items = Vec::with_capacity(group.len());
         for uid in *group {
             walked.known.push(*uid);

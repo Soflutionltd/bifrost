@@ -497,6 +497,10 @@ pub struct EsearchResponse {
     pub count: Option<u32>,
     /// MODSEQ  -  highest mod-sequence of matching messages (RFC 7162 Section 3.1.10).
     pub mod_seq: Option<crate::types::ModSeq>,
+    /// The decoder skipped a result option it does not model (`PARTIAL`,
+    /// `RELEVANCY`, ...). Such an option may carry the matches themselves,
+    /// so an answer without ALL cannot be read as an empty set.
+    pub(crate) skipped_options: bool,
 }
 
 /// ESEARCH numbers carry the addressing the server actually reported.

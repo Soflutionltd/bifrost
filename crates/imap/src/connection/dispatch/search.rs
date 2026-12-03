@@ -53,7 +53,107 @@ impl<I: crate::types::search::SearchAddress> SearchConsumer<I> {
                 "ESEARCH addressing disagrees with the SEARCH command".into(),
             )));
         }
-        expand_uid_ranges(response.all()).map(|ids| SearchResult::new(ids, response.mod_seq))
+        // An ESEARCH without ALL is an empty result only when nothing else in
+        // it says there was a match: RFC 4731 Section 3.1 omits ALL, MIN and
+        // MAX for no matches, and COUNT 0 says the same. A reply that reports
+        // matches but lists none is not membership, and reading it as an
+        // empty set would tell a caller that existing messages are gone.
+        let (min, max) = match &response.numbers {
+            crate::types::response::EsearchNumbers::Uids(data) => (
+                data.min.map(crate::types::Uid::get),
+                data.max.map(crate::types::Uid::get),
+            ),
+            crate::types::response::EsearchNumbers::Seqs(data) => (
+                data.min.map(crate::types::Seq::get),
+                data.max.map(crate::types::Seq::get),
+            ),
+        };
+        if response.all().is_empty()
+            && (min.is_some() || max.is_some() || response.count.is_some_and(|n| n > 0))
+        {
+            return Err(Error::Provider(crate::error::ProviderFailure::Missing(
+                "ESEARCH reported matches without an ALL set (RFC 4731 Section 3.1)".into(),
+            )));
+        }
+        let ids = expand_uid_ranges(response.all())?;
+        // Every other result option describes the same match set as ALL; one
+        // that disagrees makes the reply contradictory, not a membership.
+        let disagrees = response
+            .count
+            .is_some_and(|count| usize::try_from(count).ok() != Some(ids.len()))
+            || min.is_some_and(|min| ids.first() != Some(&min))
+            || max.is_some_and(|max| ids.last() != Some(&max));
+        if disagrees {
+            return Err(Error::Provider(crate::error::ProviderFailure::Protocol(
+                "ESEARCH result options disagree with its ALL set (RFC 4731 Section 3.1)".into(),
+            )));
+        }
+        Ok(SearchResult::new(ids, response.mod_seq))
+    }
+
+    /// Whether the solicited answers disagree about the matching set. Each
+    /// is reduced to its addressing and its normalized (sorted, merged)
+    /// range set WITHOUT expansion, so agreeing answers cost no expansion
+    /// and an oversized one keeps the winner's own `SearchTruncated` answer
+    /// rather than becoming a conflict. A `*` bound is kept as a marker, so
+    /// two answers agree only if both carry one. A lone answer never
+    /// conflicts: its own validity is `expand`'s to judge.
+    fn answers_conflict(&self) -> bool {
+        type Key = (bool, bool, crate::types::set::UidSet);
+        if self.tag_correlated.len() + self.tagless_esearch.len() + self.search_responses.len() < 2
+        {
+            return false;
+        }
+        // An answer whose own result options contradict its ranges cannot be
+        // compared as a set: `COUNT 0` and `MIN 3` both carry no ALL, so
+        // their keys would agree while the second names a match.
+        let esearch = |response: &EsearchResponse| -> Option<Key> {
+            let star = response.all().iter().any(|range| !range.is_numeric());
+            let set = crate::types::set::UidSet::from_ranges(response.all().to_vec());
+            if !star {
+                let ranges = set.ranges();
+                let (min, max) = match &response.numbers {
+                    crate::types::response::EsearchNumbers::Uids(data) => (
+                        data.min.map(crate::types::Uid::get),
+                        data.max.map(crate::types::Uid::get),
+                    ),
+                    crate::types::response::EsearchNumbers::Seqs(data) => (
+                        data.min.map(crate::types::Seq::get),
+                        data.max.map(crate::types::Seq::get),
+                    ),
+                };
+                let lowest = ranges.first().map(UidRange::start);
+                let highest = ranges
+                    .last()
+                    .map(|range| range.end().unwrap_or(range.start()));
+                let count_agrees = response
+                    .count
+                    .is_none_or(|count| usize::try_from(count).ok() == Some(set.uid_count()));
+                if !count_agrees
+                    || min.is_some_and(|min| Some(min) != lowest)
+                    || max.is_some_and(|max| Some(max) != highest)
+                {
+                    return None;
+                }
+            }
+            Some((response.is_uid(), star, set))
+        };
+        let mut keys = self
+            .tag_correlated
+            .iter()
+            .chain(&self.tagless_esearch)
+            .map(esearch)
+            .chain(self.search_responses.iter().map(|(ids, _)| {
+                Some((
+                    I::UID,
+                    false,
+                    crate::types::set::UidSet::from_numbers(ids.iter().copied()),
+                ))
+            }));
+        let Some(Some(first)) = keys.next() else {
+            return true;
+        };
+        keys.any(|key| key.as_ref() != Some(&first))
     }
 }
 
@@ -99,12 +199,38 @@ impl<I: crate::types::search::SearchAddress> Consumer for SearchConsumer<I> {
         // Priority: tag-correlated ESEARCH > tagless ESEARCH > legacy
         // SEARCH (RFC 4731 Section3.1, same as the old three-pass ordering).
 
+        // Every solicited answer must name the same set as the one priority
+        // picks. Keeping the winner and dropping a different surplus answer
+        // would let a contradictory reply pass as membership, and a SEARCH
+        // result is how callers learn which messages exist: an omitted live
+        // message would read as gone. Sets are compared normalized, so
+        // `3:4` and `3,4` agree; identical repeats are harmless surplus.
+        if self.answers_conflict() {
+            return Finalized::failure(
+                Error::Provider(crate::error::ProviderFailure::Protocol(
+                    "SEARCH returned conflicting results for one command".into(),
+                )),
+                Vec::new(),
+            );
+        }
+        let unmodelled = self
+            .tag_correlated
+            .iter()
+            .chain(&self.tagless_esearch)
+            .any(|response| response.skipped_options);
+        let mark = |output: Result<SearchResult<I>, Error>| {
+            output.map(|mut result| {
+                result.unmodelled_options = unmodelled;
+                result
+            })
+        };
+
         // Pass 1: tag-correlated ESEARCH.
         if let Some(esearch) = self.tag_correlated.first() {
             // The expansion may fail, but the response is consumed either
             // way: it is this tag's answer, so it must not be republished as
             // an asynchronous event.
-            let output = self.expand(esearch);
+            let output = mark(self.expand(esearch));
             return Finalized {
                 output,
                 reclassified_as_events: Vec::new(),
@@ -113,7 +239,7 @@ impl<I: crate::types::search::SearchAddress> Consumer for SearchConsumer<I> {
 
         // Pass 2: tagless ESEARCH.
         if let Some(esearch) = self.tagless_esearch.first() {
-            let output = self.expand(esearch);
+            let output = mark(self.expand(esearch));
             return Finalized {
                 output,
                 reclassified_as_events: Vec::new(),
@@ -782,10 +908,10 @@ mod tests {
         check::<crate::types::Seq>();
     }
 
-    /// Surplus solicited SEARCH/ESEARCH is dropped on success: a second
-    /// correlated ESEARCH, a tagless ESEARCH beside a correlated winner, and
-    /// legacy SEARCH beside an ESEARCH winner. Only the `Either` responses
-    /// survive, in wire order.
+    /// Agreeing surplus solicited SEARCH/ESEARCH is dropped on success: a
+    /// second correlated ESEARCH, a tagless ESEARCH beside a correlated
+    /// winner, and legacy SEARCH beside an ESEARCH winner. Only the `Either`
+    /// responses survive, in wire order.
     #[test]
     fn search_success_drops_surplus_search_and_esearch() {
         let mut consumer = crate::connection::test_support::record_consumer(SearchConsumer::<
@@ -793,12 +919,12 @@ mod tests {
         >::new());
         feed(&mut consumer, UntaggedResponse::Exists(1));
         feed(&mut consumer, esearch(Some("A001"), 4));
-        feed(&mut consumer, esearch(Some("A001"), 9));
-        feed(&mut consumer, esearch(None, 11));
+        feed(&mut consumer, esearch(Some("A001"), 4));
+        feed(&mut consumer, esearch(None, 4));
         feed(
             &mut consumer,
             UntaggedResponse::Search {
-                numbers: vec![5],
+                numbers: vec![4],
                 mod_seq: None,
             },
         );
@@ -813,18 +939,19 @@ mod tests {
         assert!(result.reclassified_as_events.is_empty());
     }
 
-    /// Tagless winner: surplus tagless ESEARCH and legacy SEARCH are dropped.
+    /// Tagless winner: agreeing surplus tagless ESEARCH and legacy SEARCH
+    /// are dropped.
     #[test]
     fn search_success_drops_surplus_when_tagless_esearch_wins() {
         let mut consumer = crate::connection::test_support::record_consumer(SearchConsumer::<
             crate::types::Uid,
         >::new());
         feed(&mut consumer, esearch(None, 4));
-        feed(&mut consumer, esearch(None, 9));
+        feed(&mut consumer, esearch(None, 4));
         feed(
             &mut consumer,
             UntaggedResponse::Search {
-                numbers: vec![5],
+                numbers: vec![4],
                 mod_seq: None,
             },
         );
@@ -834,30 +961,110 @@ mod tests {
         assert!(result.reclassified_as_events.is_empty());
     }
 
-    /// Legacy SEARCH winner: the second SEARCH is dropped.
+    /// Legacy SEARCH winner: an identical second SEARCH is dropped.
     #[test]
     fn search_success_drops_surplus_legacy_search() {
         let mut consumer = crate::connection::test_support::record_consumer(SearchConsumer::<
             crate::types::Uid,
         >::new());
-        feed(
-            &mut consumer,
-            UntaggedResponse::Search {
-                numbers: vec![3],
-                mod_seq: None,
-            },
-        );
-        feed(
-            &mut consumer,
-            UntaggedResponse::Search {
-                numbers: vec![8],
-                mod_seq: None,
-            },
-        );
+        for _ in 0..2 {
+            feed(
+                &mut consumer,
+                UntaggedResponse::Search {
+                    numbers: vec![3],
+                    mod_seq: None,
+                },
+            );
+        }
 
         let result = Box::new(consumer).finalize(tagged(StatusKind::Ok, None), &ctx());
         assert_eq!(result.output.unwrap().ids, vec![3]);
         assert!(result.reclassified_as_events.is_empty());
+    }
+
+    /// Two different solicited answers are a contradiction, not a priority
+    /// choice, whichever formats they arrive in: a caller reading membership
+    /// would otherwise treat a listed message as gone. The same set spelled
+    /// differently agrees.
+    #[test]
+    fn search_refuses_conflicting_answers() {
+        let legacy = |numbers: Vec<u32>| UntaggedResponse::Search {
+            numbers,
+            mod_seq: None,
+        };
+        let ranges = |tag: Option<&str>, all: Vec<UidRange>| {
+            UntaggedResponse::Esearch(EsearchResponse {
+                tag: tag.map(ToOwned::to_owned),
+                numbers: crate::types::response::EsearchNumbers::from_wire(true, None, None, all),
+                ..EsearchResponse::default()
+            })
+        };
+        let finalize = |answers: Vec<UntaggedResponse>| {
+            let mut consumer = crate::connection::test_support::record_consumer(SearchConsumer::<
+                crate::types::Uid,
+            >::new(
+            ));
+            for answer in answers {
+                feed(&mut consumer, answer);
+            }
+            Box::new(consumer)
+                .finalize(tagged(StatusKind::Ok, None), &ctx())
+                .output
+        };
+        let agreeing = finalize(vec![
+            ranges(Some("A001"), vec![UidRange::range(3, 4)]),
+            ranges(Some("A001"), vec![UidRange::single(3), UidRange::single(4)]),
+            legacy(vec![4, 3]),
+        ]);
+        assert_eq!(agreeing.unwrap().ids, vec![3, 4]);
+        for answers in [
+            vec![legacy(vec![4]), legacy(vec![3])],
+            vec![esearch(Some("A001"), 4), esearch(Some("A001"), 3)],
+            vec![esearch(None, 4), esearch(None, 3)],
+            vec![esearch(Some("A001"), 4), legacy(vec![3, 4])],
+            vec![esearch(Some("A001"), 4), esearch(None, 3)],
+            // Neither carries ALL, but the second names a match.
+            vec![
+                UntaggedResponse::Esearch(EsearchResponse {
+                    tag: Some("A001".into()),
+                    numbers: crate::types::response::EsearchNumbers::from_wire(
+                        true,
+                        None,
+                        None,
+                        Vec::new(),
+                    ),
+                    count: Some(0),
+                    ..EsearchResponse::default()
+                }),
+                UntaggedResponse::Esearch(EsearchResponse {
+                    tag: None,
+                    numbers: crate::types::response::EsearchNumbers::from_wire(
+                        true,
+                        Some(3),
+                        None,
+                        Vec::new(),
+                    ),
+                    ..EsearchResponse::default()
+                }),
+            ],
+        ] {
+            let mut consumer = crate::connection::test_support::record_consumer(SearchConsumer::<
+                crate::types::Uid,
+            >::new(
+            ));
+            for answer in answers {
+                feed(&mut consumer, answer);
+            }
+            let result = Box::new(consumer).finalize(tagged(StatusKind::Ok, None), &ctx());
+            assert!(
+                matches!(
+                    result.output,
+                    Err(Error::Provider(crate::error::ProviderFailure::Protocol(_)))
+                ),
+                "{:?}",
+                result.output
+            );
+        }
     }
 
     /// A tagged OK without the SEARCH/ESEARCH it owes is an omission by the
@@ -879,6 +1086,72 @@ mod tests {
             result.output,
             Err(Error::Provider(crate::error::ProviderFailure::Missing(_)))
         ));
+    }
+
+    /// An ESEARCH is membership only when its result options agree: one that
+    /// reports matches with no ALL set, or whose COUNT, MIN or MAX contradicts
+    /// ALL, is refused rather than read as a set that omits live messages.
+    /// No ALL and nothing reporting a match is the empty result.
+    #[test]
+    fn esearch_membership_requires_agreeing_result_options() {
+        fn finalize(
+            min: Option<u32>,
+            max: Option<u32>,
+            all: Vec<UidRange>,
+            count: Option<u32>,
+        ) -> Result<SearchResult, Error> {
+            let mut consumer = crate::connection::test_support::record_consumer(SearchConsumer::<
+                crate::types::Uid,
+            >::new(
+            ));
+            feed(
+                &mut consumer,
+                UntaggedResponse::Esearch(EsearchResponse {
+                    tag: Some("A001".into()),
+                    numbers: crate::types::response::EsearchNumbers::from_wire(true, min, max, all),
+                    count,
+                    ..Default::default()
+                }),
+            );
+            Box::new(consumer)
+                .finalize(tagged(StatusKind::Ok, None), &ctx())
+                .output
+        }
+        let all = || vec![UidRange::single(4)];
+        for (label, outcome) in [
+            (
+                "COUNT without ALL",
+                finalize(None, None, Vec::new(), Some(1)),
+            ),
+            ("MIN without ALL", finalize(Some(3), None, Vec::new(), None)),
+            ("COUNT against ALL", finalize(None, None, all(), Some(2))),
+            (
+                "MIN against ALL",
+                finalize(Some(3), Some(4), all(), Some(1)),
+            ),
+            (
+                "MAX against ALL",
+                finalize(Some(4), Some(5), all(), Some(1)),
+            ),
+        ] {
+            assert!(outcome.is_err(), "{label}: {outcome:?}");
+        }
+        assert_eq!(
+            finalize(Some(4), Some(4), all(), Some(1)).unwrap().ids,
+            vec![4]
+        );
+        assert!(
+            finalize(None, None, Vec::new(), Some(0))
+                .unwrap()
+                .ids
+                .is_empty()
+        );
+        assert!(
+            finalize(None, None, Vec::new(), None)
+                .unwrap()
+                .ids
+                .is_empty()
+        );
     }
 
     /// An untagged COPYUID OK that supplies the result is consumed, and the

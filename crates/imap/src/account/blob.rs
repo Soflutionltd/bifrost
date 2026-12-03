@@ -312,6 +312,8 @@ async fn run_fetch_walk(
         timeout: account.command_timeout(),
         previous_bytes_in: &mut previous_bytes_in,
         tx,
+        walk,
+        op,
     };
     match mode {
         RawReadMode::Whole => read.whole().await,
@@ -352,6 +354,8 @@ struct CommandRead<'a> {
     timeout: std::time::Duration,
     previous_bytes_in: &'a mut u64,
     tx: &'a tokio::sync::mpsc::Sender<SyncEvent<Bytes>>,
+    walk: &'a super::FolderWalk,
+    op: AccountOperation,
 }
 
 /// What one FETCH command said about the requested UID's `BODY[]` section.
@@ -363,9 +367,41 @@ struct CommandBody {
     /// Body octets the command delivered in total, repeats and other UIDs
     /// included: what it spent of the read's wire allowance.
     spent: usize,
+    /// A response carried no UID, so it could have been this UID's answer
+    /// with the mandatory UID left out.
+    unattributed: bool,
 }
 
 impl CommandRead<'_> {
+    /// The outcome of a command no response matched. Absent only when every
+    /// response was attributable; beside a UID-less row a membership probe
+    /// decides, and a live message there is a missing field, not gone.
+    async fn unmatched(&self, observed: &CommandBody) -> Result<RawFetchOutcome, BlobError> {
+        if !observed.unattributed {
+            return Ok(RawFetchOutcome::Absent);
+        }
+        // A failed probe is classified against the folder, not the message:
+        // under message scope a refusal such as `NO [NONEXISTENT]` would
+        // read as the message gone, which the probe never established. The
+        // walk's mapping keeps a shared folder's denial a revoked scope.
+        let present = super::get::still_present(self.connection, &[self.uid], self.timeout)
+            .await
+            .map_err(|err| {
+                BlobError::Account(
+                    self.walk.error(
+                        err,
+                        super::error::ImapErrorContext::operation(self.op)
+                            .with_folder_scope(&self.walk.name),
+                    ),
+                )
+            })?;
+        if present.contains(&self.uid) {
+            Err(BlobError::Imap(super::get::unattributed_answer(self.uid)))
+        } else {
+            Ok(RawFetchOutcome::Absent)
+        }
+    }
+
     fn protocol(message: String) -> BlobError {
         BlobError::Imap(crate::Error::Provider(
             crate::error::ProviderFailure::Protocol(message),
@@ -426,12 +462,12 @@ impl CommandRead<'_> {
                 Ok(())
             })
             .await?;
-        self.settle_whole(observed)
+        self.settle_whole(observed).await
     }
 
-    fn settle_whole(&self, observed: CommandBody) -> Result<RawFetchOutcome, BlobError> {
+    async fn settle_whole(&self, observed: CommandBody) -> Result<RawFetchOutcome, BlobError> {
         match observed {
-            CommandBody { matched: false, .. } => Ok(RawFetchOutcome::Absent),
+            CommandBody { matched: false, .. } => self.unmatched(&observed).await,
             CommandBody { body: Some(_), .. } => Ok(RawFetchOutcome::Delivered),
             CommandBody { body: None, .. } => Err(BlobError::Imap(missing_body(self.uid))),
         }
@@ -536,7 +572,7 @@ impl CommandRead<'_> {
                 .await?;
             wire_left = wire_left.saturating_sub(observed.spent);
             let (origin, data) = match observed {
-                CommandBody { matched: false, .. } => return Ok(RawFetchOutcome::Absent),
+                CommandBody { matched: false, .. } => return self.unmatched(&observed).await,
                 CommandBody { body: None, .. } => {
                     return Err(BlobError::Imap(missing_body(self.uid)));
                 }
@@ -600,6 +636,7 @@ impl CommandRead<'_> {
                 matched: false,
                 body: None,
                 spent: 0,
+                unattributed: false,
             };
             let mut outcome: Result<(), BlobError> = Ok(());
             'responses: while let Some(item) = rx.recv().await {
@@ -616,6 +653,7 @@ impl CommandRead<'_> {
                     .filter_map(|section| section.data.as_ref().map(Bytes::len))
                     .fold(observed.spent, usize::saturating_add);
                 if fetch.uid != Some(requested_uid) {
+                    observed.unattributed |= fetch.uid.is_none();
                     continue;
                 }
                 observed.matched = true;

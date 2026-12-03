@@ -301,6 +301,49 @@ fn is_protocol(
     )
 }
 
+/// A FETCH that leaves the UID unanswered beside a row without a UID does
+/// not prove the message gone: a membership probe decides. Listed, the read
+/// fails as a missing field; omitted, it is absent; a failed probe answers
+/// nothing.
+#[tokio::test]
+async fn a_raw_read_beside_a_uid_less_row_probes_before_reporting_absence() {
+    const UID_LESS: &str = "* 1 FETCH (BODY[]<0> {3}\r\nabc)\r\n{tag} OK done\r\n";
+
+    let (outcome, items, seen) =
+        ranged_read(1024, 16, vec![UID_LESS, "* SEARCH 7\r\n{tag} OK done\r\n"]).await;
+    assert!(items.is_empty(), "nothing attributable was published");
+    assert!(seen[1].contains("UID SEARCH UID 7"), "{seen:?}");
+    assert!(
+        matches!(
+            outcome,
+            Err(crate::account::blob::BlobError::Imap(
+                crate::Error::Provider(crate::error::ProviderFailure::Missing(_))
+            ))
+        ),
+        "a live message must not read as gone"
+    );
+
+    let (outcome, _, _) =
+        ranged_read(1024, 16, vec![UID_LESS, "* SEARCH\r\n{tag} OK done\r\n"]).await;
+    assert!(
+        matches!(outcome, Ok(crate::account::blob::RawFetchOutcome::Absent)),
+        "the probe found no message"
+    );
+
+    // Even a refusal whose code reads as absence is classified against the
+    // folder: the probe established nothing about the message.
+    let (outcome, items, _) =
+        ranged_read(1024, 16, vec![UID_LESS, "{tag} NO [NONEXISTENT] gone\r\n"]).await;
+    assert!(items.is_empty());
+    let Err(crate::account::blob::BlobError::Account(error)) = outcome else {
+        panic!("a failed probe is the probe's error, never an outcome");
+    };
+    assert!(
+        !error.permits_absence_inference(ResourceKind::Message),
+        "{error:?}"
+    );
+}
+
 /// A message longer than one range is read range by range, each published as
 /// its own batch, and a short range ends it.
 #[tokio::test]

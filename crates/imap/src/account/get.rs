@@ -369,7 +369,26 @@ async fn run_folder_get(
         Ok::<(), crate::Error>(())
     })
     .map_err(|err| GetError::Imap(err, page_bytes_in))?;
+    // A requested UID with no row reads as gone only when every row in the
+    // reply was attributable. Otherwise a membership probe settles each
+    // unanswered UID; its failure leaves only those targets uncertain, so
+    // the rows the FETCH did answer keep their verdicts.
+    let misses = fetched_by_uid.ambiguous_misses(&requested_uids);
+    let probe: Option<Result<HashSet<u32>, AccountError>> = if misses.is_empty() {
+        None
+    } else {
+        let probed = still_present(conn.connection(), &misses, account.command_timeout()).await;
+        page_bytes_in += super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
+        Some(probed.map_err(|err| {
+            walk.error(
+                err,
+                super::error::ImapErrorContext::operation(AccountOperation::Hydrate)
+                    .with_folder_scope(folder),
+            )
+        }))
+    };
     let hydrated_by_uid: HashMap<u32, Result<HydratedObject, AccountError>> = fetched_by_uid
+        .rows
         .into_iter()
         .map(|(uid, fetch)| {
             let object = hydrate_planned(
@@ -398,7 +417,19 @@ async fn run_folder_get(
         let verdict = match hydrated_by_uid.get(&target.uid()).cloned() {
             Some(Ok(object)) => Verdict::Succeeded(answer_as(object, &target.id().id)),
             Some(Err(error)) => Verdict::Failed(error),
-            None => Verdict::Failed(message_not_found_error(target.id())),
+            None => match &probe {
+                Some(Ok(present)) if present.contains(&target.uid()) => {
+                    Verdict::Failed(super::account_error_with(
+                        unattributed_answer(target.uid()),
+                        super::error::ImapErrorContext::operation(AccountOperation::Hydrate)
+                            .with_folder_scope(folder),
+                    ))
+                }
+                // Every unanswered UID was probed, so a failed probe owns
+                // every remaining miss.
+                Some(Err(error)) => Verdict::Uncertain(error.clone()),
+                _ => Verdict::Failed(message_not_found_error(target.id())),
+            },
         };
         out.push(target.seal(verdict).into_outcome());
         if out.len() >= BATCH_ITEMS {
@@ -601,17 +632,23 @@ fn fetch_to_hydrated(
 /// UID - the server may split data items across responses, or append a
 /// FLAGS-only update - which would otherwise hydrate as a duplicate, possibly
 /// bodiless, copy. Responses without a UID cannot be attributed and are
-/// dropped. The fold is `get`'s `merge_fetch_response`: later data fills gaps
-/// and never blanks what an earlier response carried.
+/// dropped, but their presence is reported in
+/// [`RequestedRows::unattributed`]: a UID-less row may be another message's
+/// unsolicited flag update or a requested message's answer with its
+/// mandatory UID left out (RFC 9051 Section 6.4.9), and nothing on the wire
+/// tells the two apart. The fold is `get`'s `merge_fetch_response`: later
+/// data fills gaps and never blanks what an earlier response carried.
 pub(super) fn merge_requested_fetches<E>(
     fetches: Vec<crate::types::FetchResponse>,
     requested: &[u32],
     mut observe: impl FnMut(u32, &FetchResponse) -> Result<(), E>,
-) -> Result<HashMap<u32, FetchResponse>, E> {
+) -> Result<RequestedRows, E> {
     let requested: HashSet<u32> = requested.iter().copied().collect();
     let mut by_uid: HashMap<u32, crate::types::FetchResponse> = HashMap::new();
+    let mut unattributed = false;
     for fetch in fetches {
         let Some(uid) = fetch.uid else {
+            unattributed = true;
             continue;
         };
         if !requested.contains(&uid) {
@@ -627,7 +664,88 @@ pub(super) fn merge_requested_fetches<E>(
             }
         }
     }
-    Ok(by_uid)
+    Ok(RequestedRows {
+        rows: by_uid,
+        unattributed,
+    })
+}
+
+/// A UID FETCH's replies folded per requested UID.
+pub(super) struct RequestedRows {
+    /// One merged response per requested UID that was answered.
+    pub(super) rows: HashMap<u32, FetchResponse>,
+    /// The reply carried at least one FETCH row without a UID. A requested
+    /// UID left unanswered is then not evidence of absence on its own: the
+    /// UID-less row may have been its answer.
+    pub(super) unattributed: bool,
+}
+
+impl RequestedRows {
+    /// The requested UIDs whose absence from the reply cannot be read as
+    /// absence from the mailbox: empty unless a UID-less row was seen.
+    pub(super) fn ambiguous_misses(&self, requested: &[u32]) -> Vec<u32> {
+        if !self.unattributed {
+            return Vec::new();
+        }
+        let mut misses: Vec<u32> = requested
+            .iter()
+            .copied()
+            .filter(|uid| !self.rows.contains_key(uid))
+            .collect();
+        misses.sort_unstable();
+        misses.dedup();
+        misses
+    }
+}
+
+/// Which of `uids` still exist in the selected mailbox, by one
+/// `UID SEARCH UID <set>` on the same selection the FETCH ran on.
+///
+/// Called only for UIDs a FETCH left unanswered while it also returned a
+/// UID-less row. A complete SEARCH answer is membership at SEARCH time: a
+/// UID it omits is gone (an enterprise user expects a vanished message to
+/// show as gone), and a UID it lists exists and was answered only by a row
+/// that could not be attributed. Any failure, including a reply naming a UID
+/// outside the probe, is returned as an error and supplies no absence
+/// evidence.
+pub(super) async fn still_present(
+    conn: &crate::ImapConnection,
+    uids: &[u32],
+    timeout: std::time::Duration,
+) -> Result<HashSet<u32>, crate::Error> {
+    let Some(operand) = crate::types::UidSetExpr::from_uids(
+        uids.iter().filter_map(|uid| crate::types::Uid::new(*uid)),
+    ) else {
+        return Ok(HashSet::new());
+    };
+    let result = conn.uid_search(format!("UID {operand}"), timeout).await?;
+    if result.unmodelled_options {
+        // The probe asked for no result options; one it cannot read may
+        // name the very matches whose omission would read as absence.
+        return Err(crate::Error::Provider(
+            crate::error::ProviderFailure::Protocol(
+                "UID SEARCH answered with a result option the client does not model".into(),
+            ),
+        ));
+    }
+    let probed: HashSet<u32> = uids.iter().copied().collect();
+    if result.ids.iter().any(|uid| !probed.contains(uid)) {
+        return Err(crate::Error::Provider(
+            crate::error::ProviderFailure::Protocol(
+                "UID SEARCH returned a UID outside the probed set".into(),
+            ),
+        ));
+    }
+    Ok(result.ids.into_iter().collect())
+}
+
+/// The error for a requested UID that exists but whose FETCH answer could
+/// not be attributed: the server completed the command without the UID the
+/// protocol makes mandatory on it.
+pub(super) fn unattributed_answer(uid: u32) -> crate::Error {
+    crate::Error::Provider(crate::error::ProviderFailure::Missing(format!(
+        "FETCH returned no attributable row for UID {uid}"
+    )))
 }
 
 /// Fold the protocol observations collected by account hydration.
@@ -787,11 +905,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(observed, vec![(3, Some(7)), (3, Some(0))]);
-        assert_eq!(merged.len(), 1);
+        assert!(merged.unattributed, "the UID-less row must be reported");
+        assert_eq!(merged.rows.len(), 1);
         assert_eq!(
-            merged[&3].mod_seq.map(crate::types::ModSeqValzer::get),
+            merged.rows[&3].mod_seq.map(crate::types::ModSeqValzer::get),
             Some(0)
         );
+        // Answered: nothing ambiguous. Unanswered beside a UID-less row:
+        // ambiguous. Without any UID-less row a miss stays plain absence.
+        assert!(merged.ambiguous_misses(&[3]).is_empty());
+        assert_eq!(merged.ambiguous_misses(&[3, 5, 4, 5]), vec![4, 5]);
+        let clean = merge_requested_fetches(vec![response(Some(3), None)], &[3, 4], |_, _| {
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert!(clean.ambiguous_misses(&[3, 4]).is_empty());
     }
 
     #[test]

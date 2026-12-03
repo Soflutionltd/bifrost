@@ -51,38 +51,44 @@ fn parse_number_list_with_modseq<'a>(
     // `nz-number`, but we use `number` per Postel's law: some
     // non-conformant servers include 0 in SEARCH/SORT results, and using
     // `nz_number` with `many0` silently drops 0 and all subsequent results.
-    let (input, nums) = many0(preceded(sp, number)).parse(input)?;
+    // Separators are runs of spaces (Postel's law): a single-space `sp`
+    // stopped the list at a double space and the tail was lost.
+    let (input, nums) = many0(preceded(spaces, number)).parse(input)?;
     // Discard 0 values because they are not valid UIDs or sequence numbers.
     let nums: Vec<u32> = nums.into_iter().filter(|&n| n != 0).collect();
     let (input, mod_seq) = parse_optional_modseq_and_crlf(input)?;
     Ok((input, (nums, mod_seq)))
 }
 
-/// Parse optional `search-sort-mod-seq` suffix and consume trailing content
-/// through CRLF (RFC 7162 Section 3.1.6).
+/// One or more spaces.
+fn spaces(input: &[u8]) -> IResult<&[u8], &[u8]> {
+    take_while1(|b: u8| b == b' ').parse(input)
+}
+
+/// Parse optional `search-sort-mod-seq` suffix, then trailing spaces through
+/// CRLF (RFC 7162 Section 3.1.6).
+///
+/// The suffix's SHAPE is parsed separately from its value: a zero or
+/// overflowing MODSEQ is discarded so the result numbers survive. Anything
+/// else after the numbers fails the parse. Skipping it used to turn
+/// `* SEARCH junk 3` into an empty result, and an empty SEARCH is how a
+/// caller learns a message is gone.
 fn parse_optional_modseq_and_crlf(input: &[u8]) -> IResult<&[u8], Option<crate::types::ModSeq>> {
-    // A malformed or overflowing MODSEQ is discarded rather than committed:
-    // `number64` reports overflow as a Failure, which `opt` would propagate
-    // and so lose the already-parsed result numbers. Demote it to a plain
-    // error here so the suffix is skipped and the numbers survive.
-    fn soft_nz_number64(i: &[u8]) -> IResult<&[u8], u64> {
-        nz_number64(i).map_err(|e| match e {
-            nom::Err::Failure(inner) => nom::Err::Error(inner),
-            other => other,
-        })
-    }
-    let (input, mod_seq) = opt(preceded(
-        sp,
+    let (input, digits) = opt(preceded(
+        spaces,
         delimited(
-            (char('('), tag_no_case(&b"MODSEQ"[..]), sp),
-            soft_nz_number64,
+            (char('('), tag_no_case(&b"MODSEQ"[..]), spaces),
+            take_while1(|b: u8| b.is_ascii_digit()),
             char(')'),
         ),
     ))
     .parse(input)?;
-    let (input, _) = take_while(|b: u8| b != b'\r' && b != b'\n').parse(input)?;
+    let mod_seq = digits
+        .and_then(|digits| std::str::from_utf8(digits).ok()?.parse::<u64>().ok())
+        .and_then(crate::types::ModSeq::new);
+    let (input, _) = take_while(|b: u8| b == b' ').parse(input)?;
     let (input, _) = crlf(input)?;
-    Ok((input, mod_seq.and_then(crate::types::ModSeq::new)))
+    Ok((input, mod_seq))
 }
 
 /// Parse `* ESEARCH (TAG "tag") [UID] result-data` (RFC 4731 Section 3.1).
@@ -130,6 +136,7 @@ pub(super) fn parse_untagged_esearch(input: &[u8]) -> IResult<&[u8], UntaggedRes
     let mut min = None;
     let mut max = None;
     let mut all = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     // Result data: space-separated key-value pairs until CRLF.
     let mut input = input;
 
@@ -141,6 +148,18 @@ pub(super) fn parse_untagged_esearch(input: &[u8]) -> IResult<&[u8], UntaggedRes
 
         let (rest, key) = atom(rest)?;
         let key_upper = String::from_utf8_lossy(key).to_ascii_uppercase();
+        // RFC 4731 returns each result option at most once. A repeated one
+        // would overwrite the first, so a reply contradicting itself could
+        // pass every later consistency check; refuse it here.
+        if matches!(key_upper.as_str(), "ALL" | "MIN" | "MAX" | "COUNT") {
+            if seen.contains(&key_upper) {
+                return Err(nom::Err::Error(nom::error::Error::new(
+                    input,
+                    nom::error::ErrorKind::Verify,
+                )));
+            }
+            seen.push(key_upper.clone());
+        }
 
         match key_upper.as_str() {
             "ALL" => {
@@ -188,7 +207,9 @@ pub(super) fn parse_untagged_esearch(input: &[u8]) -> IResult<&[u8], UntaggedRes
             }
             _ => {
                 // Unknown keys may or may not have a value. Skip the value
-                // if present, preserving known result data already parsed.
+                // if present, preserving known result data already parsed,
+                // and record the skip: the option may have been the matches.
+                esearch.skipped_options = true;
                 let Ok((rest2, _)) = sp(rest) else {
                     input = rest;
                     continue;

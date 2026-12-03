@@ -773,6 +773,11 @@ pub(crate) struct SearchResult<I = super::Uid> {
     /// Highest mod-sequence of matching messages, if MODSEQ was used
     /// in the search criteria (RFC 7162 Section 3.1.5).
     pub(crate) mod_seq: Option<crate::types::ModSeq>,
+    /// A solicited ESEARCH answer carried a result option the decoder does
+    /// not model (`PARTIAL`, ...), which may name matches `ids` lacks.
+    /// Ordinary searches may ignore it; a caller reading `ids` as complete
+    /// membership, where an omission means a message is gone, must not.
+    pub(crate) unmodelled_options: bool,
 }
 
 impl<I> SearchResult<I> {
@@ -780,6 +785,7 @@ impl<I> SearchResult<I> {
         Self {
             ids,
             mod_seq,
+            unmodelled_options: false,
             addressing: std::marker::PhantomData,
         }
     }

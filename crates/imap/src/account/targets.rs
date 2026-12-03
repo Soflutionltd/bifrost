@@ -213,6 +213,9 @@ pub(crate) enum Verdict<T> {
     Succeeded(T),
     Failed(AccountError),
     SubmissionError(AccountError),
+    /// The target's outcome is unknown: a read whose answer could not be
+    /// established, such as a failed membership probe.
+    Uncertain(AccountError),
 }
 
 /// The permit to answer for exactly one id.
@@ -247,6 +250,9 @@ impl Target {
             }
             Verdict::Failed(error) => ItemOutcome::Failed(BatchFailure::new(self.item, error)),
             Verdict::SubmissionError(error) => ItemOutcome::from_submission_error(self.item, error),
+            Verdict::Uncertain(error) => {
+                ItemOutcome::Uncertain(bifrost_types::BatchUncertain::new(self.item, error))
+            }
         })
     }
 }

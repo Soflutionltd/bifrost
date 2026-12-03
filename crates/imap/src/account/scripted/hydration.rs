@@ -213,6 +213,233 @@ async fn message_hydrate_of_an_expunged_uid_is_not_found() {
     assert_eq!(message.id, wanted);
 }
 
+/// Serve one EXAMINE of INBOX (UIDVALIDITY 5), then the UID FETCH answered
+/// with `fetch_data`, then, when `search_reply` is set, the membership probe
+/// answered with it (untagged lines; the tagged status is appended, `NO` when
+/// the reply is `"NO"`). Returns the probe's command line.
+async fn serve_hydration(
+    mut server: tokio::io::DuplexStream,
+    fetch_data: &'static str,
+    search_reply: Option<&'static str>,
+) -> Option<String> {
+    let select = read_line(&mut server).await;
+    assert!(select.contains("EXAMINE \"INBOX\""), "got {select}");
+    respond(
+        &mut server,
+        &format!(
+            "* FLAGS (\\Seen)\r\n* 9 EXISTS\r\n* 0 RECENT\r\n\
+             * OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 10] ok\r\n\
+             {} OK [READ-ONLY] done\r\n",
+            tag_of(&select)
+        ),
+    )
+    .await;
+    let fetch = read_line(&mut server).await;
+    assert!(fetch.contains("UID FETCH"), "got {fetch}");
+    respond(
+        &mut server,
+        &format!("{fetch_data}{} OK done\r\n", tag_of(&fetch)),
+    )
+    .await;
+    let reply = search_reply?;
+    let search = read_line(&mut server).await;
+    assert!(search.contains("UID SEARCH UID "), "got {search}");
+    let tail = if reply == "NO" {
+        format!("{} NO [UNAVAILABLE] busy\r\n", tag_of(&search))
+    } else {
+        format!("{reply}{} OK done\r\n", tag_of(&search))
+    };
+    respond(&mut server, &tail).await;
+    Some(search)
+}
+
+fn inbox_id(uid: u32) -> bifrost_types::ObjectId {
+    crate::account::encode_object_id(
+        &crate::types::MailboxName::new("INBOX").unwrap(),
+        crate::types::UidValidity::new(5).expect("nonzero epoch"),
+        crate::types::Uid::new(uid).expect("valid protocol test value"),
+    )
+}
+
+async fn message_hydrate_uid_3(
+    fetch_data: &'static str,
+    search_reply: Option<&'static str>,
+) -> (
+    Result<bifrost_types::hydration::Message, bifrost_types::AccountError>,
+    Option<String>,
+) {
+    let (conn, server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let mut caps = crate::account::test_support::stub_capabilities();
+    caps.pim_methods.message_hydrate = true;
+    let account = ImapAccount::new(ImapAccountParts {
+        capabilities: caps,
+        ..scripted_account_parts(conn, 1)
+    });
+    let script = tokio::spawn(serve_hydration(server, fetch_data, search_reply));
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::account::message::message_hydrate(
+            account,
+            inbox_id(3),
+            bifrost_types::hydration::HydrationProjection::Headers,
+        ),
+    )
+    .await
+    .expect("message_hydrate must not hang");
+    (result, script.await.unwrap())
+}
+
+/// A FETCH that leaves the requested UID unanswered while carrying a row
+/// without a UID does not prove the message gone: the UID-less row may have
+/// been its answer with the mandatory UID left out. A membership probe
+/// decides. Listed by the probe, the message is live and the read fails as
+/// a missing field, never as absence; omitted by the probe, it is gone.
+#[tokio::test]
+async fn message_hydrate_beside_a_uid_less_row_probes_before_reporting_absence() {
+    use bifrost_types::{AccountErrorKind, ProtocolErrorKind, ResourceKind};
+
+    let uid_less = "* 3 FETCH (FLAGS (\\Seen))\r\n";
+
+    let (live, probe) = message_hydrate_uid_3(uid_less, Some("* SEARCH 3\r\n")).await;
+    assert!(probe.expect("probe sent").contains("UID SEARCH UID 3"));
+    let live = live.expect_err("an unattributable answer is no message");
+    assert_eq!(
+        live.kind(),
+        &AccountErrorKind::Protocol(ProtocolErrorKind::MissingField),
+        "a live message must not read as gone: {live:?}"
+    );
+    assert!(!live.permits_absence_inference(ResourceKind::Message));
+
+    let (gone, _) = message_hydrate_uid_3(uid_less, Some("* SEARCH\r\n")).await;
+    assert_eq!(
+        gone.expect_err("the probe found no message").kind(),
+        &AccountErrorKind::NotFound(ResourceKind::Message)
+    );
+
+    let (failed, _) = message_hydrate_uid_3(uid_less, Some("NO")).await;
+    let failed = failed.expect_err("a failed probe answers nothing");
+    assert!(
+        !failed.permits_absence_inference(ResourceKind::Message),
+        "a failed probe supplies no absence evidence: {failed:?}"
+    );
+
+    // An ESEARCH that reports a match but lists none is not membership,
+    // whether the match shows as a COUNT or only as a MIN.
+    for reply in [
+        "* ESEARCH UID COUNT 1\r\n",
+        "* ESEARCH UID MIN 3\r\n",
+        "* ESEARCH UID PARTIAL (1:1 3)\r\n",
+    ] {
+        let (incomplete, _) = message_hydrate_uid_3(uid_less, Some(reply)).await;
+        let incomplete = incomplete.expect_err("an incomplete probe answers nothing");
+        assert!(
+            !incomplete.permits_absence_inference(ResourceKind::Message),
+            "{reply}: {incomplete:?}"
+        );
+    }
+
+    // No UID-less row: a miss is absence without a probe.
+    let (plain, probe) = message_hydrate_uid_3("", None).await;
+    assert!(probe.is_none());
+    assert_eq!(
+        plain.expect_err("expunged").kind(),
+        &AccountErrorKind::NotFound(ResourceKind::Message)
+    );
+}
+
+/// The batch lane settles each unanswered UID by the probe and keeps the
+/// verdicts of the rows the FETCH did answer, including when the probe
+/// itself fails.
+#[tokio::test]
+async fn folder_get_beside_a_uid_less_row_probes_only_the_unanswered_uids() {
+    use bifrost_types::{
+        AccountErrorKind, ItemOutcome, Projection, ProtocolErrorKind, ResourceKind,
+    };
+    use futures::StreamExt;
+
+    async fn run(
+        search_reply: &'static str,
+    ) -> (
+        std::collections::BTreeMap<String, ItemOutcome<bifrost_types::HydratedObject>>,
+        String,
+    ) {
+        let (conn, server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+        let account = scripted_account(conn, 1);
+        let script = tokio::spawn(serve_hydration(
+            server,
+            "* 1 FETCH (UID 3 FLAGS ())\r\n* 2 FETCH (FLAGS (\\Seen))\r\n",
+            Some(search_reply),
+        ));
+        let ids: bifrost_types::AccountStream<bifrost_types::ObjectId> =
+            Box::pin(futures::stream::iter(vec![
+                inbox_id(3),
+                inbox_id(4),
+                inbox_id(5),
+            ]));
+        let mut stream = crate::account::get::get_stream(account, ids, Projection::FlagsOnly);
+        let mut outcomes = std::collections::BTreeMap::new();
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("stream must make progress")
+        {
+            match event {
+                SyncEvent::Batch(batch) => {
+                    for outcome in batch.items {
+                        let key = match &outcome {
+                            ItemOutcome::Failed(item) => item.item.0.clone(),
+                            ItemOutcome::Uncertain(item) => item.item.0.clone(),
+                            ItemOutcome::Succeeded(item) => item.item.0.clone(),
+                        };
+                        outcomes.insert(key, outcome);
+                    }
+                }
+                SyncEvent::Done(_) => break,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        (outcomes, script.await.unwrap().expect("probe sent"))
+    }
+
+    let (outcomes, probe) = run("* SEARCH 4\r\n").await;
+    assert!(probe.contains("UID SEARCH UID 4:5"), "got {probe}");
+    assert!(matches!(
+        outcomes[&inbox_id(3).0],
+        ItemOutcome::Succeeded(_)
+    ));
+    match &outcomes[&inbox_id(4).0] {
+        ItemOutcome::Failed(item) => assert_eq!(
+            item.error.kind(),
+            &AccountErrorKind::Protocol(ProtocolErrorKind::MissingField),
+            "uid 4 exists, so its missing answer is not absence"
+        ),
+        other => panic!("uid 4: {other:?}"),
+    }
+    match &outcomes[&inbox_id(5).0] {
+        ItemOutcome::Failed(item) => assert_eq!(
+            item.error.kind(),
+            &AccountErrorKind::NotFound(ResourceKind::Message)
+        ),
+        other => panic!("uid 5: {other:?}"),
+    }
+
+    // An ALL that omits 5 beside an unmodelled option that might name it
+    // is no membership: 5 must not read as gone.
+    for reply in ["NO", "* ESEARCH UID ALL 4 COUNT 1 PARTIAL (1:1 5)\r\n"] {
+        let (outcomes, _) = run(reply).await;
+        assert!(matches!(
+            outcomes[&inbox_id(3).0],
+            ItemOutcome::Succeeded(_)
+        ));
+        for uid in [4, 5] {
+            assert!(
+                matches!(outcomes[&inbox_id(uid).0], ItemOutcome::Uncertain(_)),
+                "{reply}: uid {uid}: {:?}",
+                outcomes[&inbox_id(uid).0]
+            );
+        }
+    }
+}
+
 /// `thread_hydrate` answers exactly one message per REQUESTED uid. The UID
 /// FETCH here carries, besides the two members: a trailing FLAGS-only
 /// response for uid 3 after its body-bearing one, and an unsolicited FETCH

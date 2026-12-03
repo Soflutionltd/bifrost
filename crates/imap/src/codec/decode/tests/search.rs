@@ -19,6 +19,66 @@ fn untagged_search() {
     }
 }
 
+/// Content after the number list that is neither the MODSEQ suffix nor
+/// trailing spaces fails the parse. Skipping it truncated the list, so
+/// `* SEARCH junk 3` read as an empty result: every listed message gone.
+#[test]
+fn search_and_sort_refuse_trailing_content() {
+    for input in [
+        &b"* SEARCH junk 3\r\n"[..],
+        b"* SEARCH 3 junk\r\n",
+        b"* SEARCH 3 (MODSEQ 7) 4\r\n",
+        b"* SORT 1 x 2\r\n",
+    ] {
+        let parsed = parse_response(input);
+        assert!(
+            !matches!(
+                &parsed,
+                Ok((_, Response::Untagged(u)))
+                    if matches!(&**u, UntaggedResponse::Search { .. } | UntaggedResponse::Sort { .. })
+            ),
+            "{}: {parsed:?}",
+            String::from_utf8_lossy(input)
+        );
+    }
+}
+
+/// A run of spaces between numbers separates them; it once ended the list
+/// and the rest was skipped as trailing text.
+#[test]
+fn search_keeps_every_number_across_a_double_space() {
+    let (_, resp) = parse_response(b"* SEARCH 1  2   3 (MODSEQ  9)\r\n").unwrap();
+    let Response::Untagged(u) = resp else {
+        panic!("expected Untagged");
+    };
+    let UntaggedResponse::Search { numbers, mod_seq } = &*u else {
+        panic!("expected Search");
+    };
+    assert_eq!(numbers, &[1, 2, 3]);
+    assert_eq!(mod_seq.map(crate::types::ModSeq::get), Some(9));
+}
+
+/// A repeated ESEARCH result option fails the parse rather than letting the
+/// later value replace the earlier one.
+#[test]
+fn esearch_refuses_a_repeated_result_option() {
+    for input in [
+        &b"* ESEARCH UID ALL 3:4 ALL 4 COUNT 1\r\n"[..],
+        b"* ESEARCH UID COUNT 2 COUNT 1 ALL 4\r\n",
+        b"* ESEARCH UID MIN 3 MIN 4 ALL 4\r\n",
+    ] {
+        let parsed = parse_response(input);
+        assert!(
+            !matches!(
+                &parsed,
+                Ok((_, Response::Untagged(u))) if matches!(&**u, UntaggedResponse::Esearch(_))
+            ),
+            "{}: {parsed:?}",
+            String::from_utf8_lossy(input)
+        );
+    }
+}
+
 #[test]
 fn untagged_search_empty() {
     let (_, resp) = parse_response(b"* SEARCH\r\n").unwrap();
