@@ -294,6 +294,14 @@ impl Reconciler {
                             Ok(admitted) => admitted,
                             Err(refusal) => return Err(refusal),
                         };
+                        // Sampled BEFORE the fence check, as the poll drive
+                        // does: a delete and reinsertion since moves the
+                        // fence, so a stamp never names the replacement.
+                        let identity =
+                            crate::engine::supervisor::scope_identity(&cursors, &scope);
+                        let Some(identity) = identity else {
+                            return Err(crate::engine::drive_start::StartRefused::Paused);
+                        };
                         if cursors.drive_generation(&scope) != registry_generation {
                             return Err(crate::engine::drive_start::StartRefused::Paused);
                         }
@@ -317,11 +325,11 @@ impl Reconciler {
                         // throttled drive's hint is kept is a question about
                         // THIS account's declaration, not the one computed
                         // before admission.
-                        Ok((final_keys, (registry_generation, account_swap.generation(), outcome)))
+                        Ok((final_keys, (registry_generation, (account_swap.generation(), identity), outcome)))
                     }
                 }) => driven,
             };
-            let (keys, (drive_generation, incarnation, outcome)) = match driven {
+            let (keys, (drive_generation, (incarnation, identity), outcome)) = match driven {
                 None => continue,
                 Some(Ok(driven)) => driven,
                 Some(Err(crate::engine::drive_start::StartRefused::ShuttingDown)) => return Ok(()),
@@ -441,10 +449,16 @@ impl Reconciler {
                             // straggler until detach aborts it. A directive
                             // owed at shutdown is dropped; the reopen
                             // channel has no shutdown drain.
+                            let stamp = Stamp::for_drive(
+                                incarnation,
+                                &scope,
+                                identity,
+                                directive_scope.as_ref(),
+                            );
                             let request = ReopenRequest::Recovery {
                                 scope: directive_scope,
                                 error: original,
-                                stamp: Stamp::Incarnation(incarnation),
+                                stamp,
                             };
                             tokio::select! {
                                 biased;

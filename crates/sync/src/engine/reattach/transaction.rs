@@ -1006,11 +1006,17 @@ fn guard_replacement_handle(guard: &mut ReattachGuard, result: &bifrost_types::P
 /// other engine-action classifications become operator attention because no
 /// automatic action remains.
 ///
-/// Returns whether a replacement was actually swapped in. `false` covers the
-/// exhausted budget (the account is now paused), a detach, and shutdown; a
-/// caller must not run follow-up repairs against an account that did not
-/// restart.
-pub(in crate::engine) async fn restart_account(ctx: &RecoveryContext<'_>) -> bool {
+/// Returns the generation of the replacement it swapped in, read under the
+/// reopen guard its cutover ran under. `None` covers the exhausted budget (the
+/// account is now paused), a stale request, a detach, and shutdown; a caller
+/// must not run follow-up repairs against an account that did not restart.
+/// A caller that retakes the reopen lock later compares the current
+/// generation with this one: a later replacement (another directive's restart,
+/// a deferred walk's inline recovery) owns the account by then, whether or not
+/// the request was stamped.
+pub(in crate::engine) async fn restart_account(
+    ctx: &RecoveryContext<'_>,
+) -> Option<crate::types::AccountGeneration> {
     let mut backoff = crate::backoff::ReconnectBackoff::new(REOPEN_BACKOFF);
     let mut last_error: Option<AccountError> = None;
     let mut attempt = 0;
@@ -1020,12 +1026,12 @@ pub(in crate::engine) async fn restart_account(ctx: &RecoveryContext<'_>) -> boo
         // request queued until resume instead of opening a replacement while
         // the account has promised to be idle.
         if !ctx.control.wait_until_running(&ctx.shutdown).await {
-            return false;
+            return None;
         }
         if attempt > 0 && pacing.local_deadline.is_none() {
             let sleep_for = backoff.record_failure(crate::backoff::jitter_seed());
             if !sleep_unless_shutdown(sleep_for, &ctx.shutdown).await {
-                return false;
+                return None;
             }
         }
         if let Err(error) = pacing.wait(ctx, None, None).await {
@@ -1033,7 +1039,7 @@ pub(in crate::engine) async fn restart_account(ctx: &RecoveryContext<'_>) -> boo
                 warn_wait_budget(ctx, CursorScope::Account);
                 engine_pause(ctx, PauseReason::RetryBudgetExhausted);
             }
-            return false;
+            return None;
         }
         let Some(activity) = ctx.control.begin_activity() else {
             continue;
@@ -1044,7 +1050,7 @@ pub(in crate::engine) async fn restart_account(ctx: &RecoveryContext<'_>) -> boo
         }
         let reopen_guard = tokio::select! {
             biased;
-            () = ctx.shutdown.cancelled() => return false,
+            () = ctx.shutdown.cancelled() => return None,
             _ = boundary.changed() => continue 'restart,
             guard = Arc::clone(&ctx.reopen_lock).lock_owned() => guard,
         };
@@ -1054,7 +1060,7 @@ pub(in crate::engine) async fn restart_account(ctx: &RecoveryContext<'_>) -> boo
         if stale_generation(ctx)
             || stale_attribution(ctx, &bifrost_types::EngineDirective::RestartAccount)
         {
-            return false;
+            return None;
         }
         let gate = crate::engine::drive_start::DriveStart {
             current: &ctx.current,
@@ -1081,7 +1087,7 @@ pub(in crate::engine) async fn restart_account(ctx: &RecoveryContext<'_>) -> boo
             .await
         {
             Ok(admitted) => admitted,
-            Err(crate::engine::drive_start::StartRefused::ShuttingDown) => return false,
+            Err(crate::engine::drive_start::StartRefused::ShuttingDown) => return None,
             Err(_) => {
                 drop(reopen_guard);
                 drop(activity);
@@ -1103,10 +1109,12 @@ pub(in crate::engine) async fn restart_account(ctx: &RecoveryContext<'_>) -> boo
             Err(ReplacementOpen::Paused) => continue,
             // The slot is being torn down. Nothing to restart, and the
             // replacement (if one was opened at all) has already been closed.
-            Err(ReplacementOpen::Detached) => return false,
+            Err(ReplacementOpen::Detached) => return None,
             Ok((_reopen_guard, activity, next)) => {
                 match reattach_account_paced(ctx, activity, next, &mut pacing).await {
-                    Ok(()) => return true,
+                    // Read while the cutover's reopen guard is still held, so
+                    // no later replacement can have been installed yet.
+                    Ok(()) => return Some(ctx.current.load().generation()),
                     Err(Error::Account(error) | Error::EstablishCursorTerminated(error)) => {
                         tracing::warn!(
                             target: "bifrost.sync.changes",
@@ -1122,7 +1130,7 @@ pub(in crate::engine) async fn restart_account(ctx: &RecoveryContext<'_>) -> boo
                     Err(Error::WaitBudgetExhausted) => {
                         warn_wait_budget(ctx, CursorScope::Account);
                         engine_pause(ctx, PauseReason::RetryBudgetExhausted);
-                        return false;
+                        return None;
                     }
                     Err(error) => {
                         pacing.local_deadline = None;
@@ -1173,7 +1181,7 @@ pub(in crate::engine) async fn restart_account(ctx: &RecoveryContext<'_>) -> boo
         );
     }
     engine_pause(ctx, PauseReason::RetryBudgetExhausted);
-    false
+    None
 }
 
 /// The obligation a reattach stages for a cursorless scope, published after

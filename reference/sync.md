@@ -577,6 +577,30 @@ campaign's three directive lanes by
 `a_campaigns_read_back_directive_is_declined_after_its_account_restart`
 (read-back), alongside the poll-drive and reconciler tests.
 
+An account generation cannot tell a scope's cursor from its replacement: a
+`DisableScope` queued behind an establish-if-absent that restored the scope at
+the same lifecycle epoch would quarantine the fresh cursor. A poll or push
+reconciler drive whose scoped directive targets the scope it drove therefore
+stamps `Stamp::Scope { generation, incarnation, epoch }`: the account generation
+plus the scope's lifecycle epoch and registry `ScopeIncarnation`, sampled inside
+the drive in that order and before its post-admission fence check, so a sample
+that crossed a delete and reinsertion never drives. The listener puts the scope
+and epoch on `RecoveryContext::attributed` and the incarnation beside it;
+`stale_attribution` then declines a `RestartScope`, `DisableScope` or
+`DowngradeCapabilityForScope` for that scope, under the reopen lock and before
+any effect, unless the registry still holds that incarnation at that epoch. A
+restart acts at the attributed epoch rather than a fresh read and rechecks both
+under the scope's establishment owner before its delete, which a provider
+deletion racing the dispatch outside the reopen lock would otherwise slip past.
+The registry has no per-scope incarnation accessor, so the lookup scans
+`all_scope_incarnations` once per failed drive or stamped dispatch. Limit: a
+provider deletion whose epoch bump precedes the drive's sample, but whose
+registry delete has not landed when the directive dispatches, pairs the new
+epoch with the retiring cursor and passes. Push lanes, the deferred inventory
+worker, campaigns and direct-call advice still stamp the account generation
+only. Pinned by `a_queued_quarantine_spares_a_cursor_restored_since_its_drive`
+and `a_drive_stamps_scope_identity_only_for_the_scope_it_drove`.
+
 Cursor and membership topology live under one registry state lock, so
 reattach replaces both atomically. The same replacement increments a
 registry generation while holding that lock. Every live change drive
@@ -1897,7 +1921,7 @@ the matching poll task without disturbing siblings. Each entry is a
 registration by generation match (`retire_scope_token`), never by key.
 Removing by key lets a departing task evict a successor's entry: task A
 exits while its scope is momentarily absent from the registry
-(mid-`restart_scope`), the 1s scan spawns B under the same key, A's
+(mid-`restart_scope_admitted`), the 1s scan spawns B under the same key, A's
 cleanup deletes B's entry, and the next scan - seeing no token - spawns
 C. B and C then poll one scope forever, which is both doubled wire
 traffic and two concurrent producers on a lane+scope that the
@@ -3226,8 +3250,18 @@ Pinned by
 A `Created` lifecycle scope, a deferred inventory scope, or a scope a strategy
 downgrade's replacement left cursorless has no cursor, so a repair declined
 under a pause has nothing for the poll to re-raise the directive from. (The
-`DowngradeStrategy` tail runs the `RestartScope` repair exactly - capacity
-deferral, decline, park - and parks under the reopen lock it took itself.)
+`DowngradeStrategy` tail and `DowngradeCapabilityForScope` run the
+`RestartScope` repair exactly - capacity deferral, decline, park; the tail parks
+under the reopen lock it took itself. `restart_account` returns the generation
+it installed, and the tail declines unless that generation is still current
+when it retakes the lock, so a later replacement - another directive's
+restart, a deferred walk's inline recovery - is fenced for an unattributed
+request as for a stamped one. A capability downgrade is announced when its
+repair is admitted, or when a cursorless scope's obligation is parked, since
+the parked restart that runs after resume announces nothing; a registered
+scope declined or deferred is announced by the repair its poll's re-raise
+runs. Pinned by `an_unattributed_downgrade_tail_declines_after_a_later_replacement`
+and `a_declined_capability_downgrade_of_a_cursorless_scope_parks_and_announces`.)
 The dispatch returns it as a follow-up, and the reopen
 listener (directly, or through `AccountSlot::recover`, which the
 deferred-inventory worker also dispatches through) parks it in the slot's `DeferredScopeRepairs` with
@@ -3968,9 +4002,14 @@ An acknowledgement answered `AlreadyPersisted` wrote nothing and releases its
 broadcast without touching the snapshot. The snapshot moves before the
 broadcast is released, and quiescence publication writes only the generation
 and flag (never moving the generation back), so a waiter never reads an older
-copy of the checkpoints. The snapshot tracks acknowledgement writes only; rows
-removed or written by other paths (compaction, discards, resets, establishment)
-are not reflected. `DurableCheckpointSet::new`
+copy of the checkpoints. The snapshot tracks acknowledgement writes, plus one
+removal: a lineage begin drops the scope's backfill lanes, and its change lane
+when it deletes the change cursor (`SyncControl::forget_scope_durable`). It
+does so before its store write, since a pause can find the account quiescent
+while that write is in flight; a begin whose write fails leaves a surviving row
+omitted until the lane's next committed acknowledgement, the under-reporting
+direction. Rows removed or written by other paths (compaction, discards,
+resets, establishment) are not reflected. `DurableCheckpointSet::new`
 normalizes to one entry per lane, keeping the last, so a repeated lane is not
 representable; equality is order-insensitive and symmetric, which a one-way
 containment check over a duplicate-bearing vector is not. `SyncControl` tracks active stream
@@ -4590,7 +4629,8 @@ read through the handle.
 evidence write to a ledger entry (insert, rediscovery, a replayed or imported
 receipt, a split's children, a crossed barrier) stamps a fresh
 `EntryRevision`, and every `RepairResolution` carries the `RepairBinding`
-(revision plus the walk generation a split stamps its residue with) of the
+(revision plus the walk generation a split checks its parent against and
+stamps its proofs with) of the
 entry it was planned from. The writer applies a result - discharge, split or
 attempt charge - only while the entry is open and still holds that revision
 (`DebtLedger::binds`); anything else is refused and the next pass plans
@@ -4852,8 +4892,40 @@ until the next `record_proof` reconsiders it. Pruning in those mutators as
 well can remove the sole holder of the `latest_generation` maximum, which
 seeds restart ordering, and in `replace_obligation` a prune moved after the
 swap would count the residual children (which take the parent's domain) as
-targets and could keep the split's own proofs alive to discharge the residue
-it just reported. `record_proof`, called before the swap, is the prune point.
+targets and keep the split's own proofs alive for nothing. `record_proof`,
+called before the swap, is the prune point.
+
+A split's residual children are stamped with a generation the writer issues
+from the coverage allocator when it applies the result, strictly above the
+binding generation the split's proofs carry. A child is the repair's own
+observation, not the planning walk's: stamped at the binding generation it was
+dischargeable by the split's own proofs joined with any retained proof that
+filled the gap (another open target in the scope keeps both alive), or by a
+walk issued after the binding that proved the parent's extent before the
+repair saw the child. The fresh stamp admits only walks issued after the
+residue was recorded; a walk already in flight costs a redundant repair.
+Pinned by `a_split_residue_is_not_discharged_by_its_own_proofs` and
+`a_split_residue_outlives_a_walk_issued_before_it`.
+
+A proof discharges an entry at an EQUAL generation, by decision, in either
+order. A walk's reports are cumulative, so a later clean report of the same
+walk that omits a gap says the walk resolved it; and an earlier same-walk
+proof of a domain that meets debt the walk raised there afterwards (kept
+alive by another target, then swept on another proof) can only arise if the
+proof claimed ground the walk had not yet enumerated. Strict ordering was refused: it does not close
+the hazard the question points at, a `Complete` domain that claims more than
+the acknowledged enumeration walked (a prefix, or a resumed suffix, reported
+over the whole scope), which discharges debt it never reached at a newer
+generation as easily as at an equal one, and it would strand a barrier that a
+split proof at the binding generation clears. Soundness rests on the producer:
+a `Complete` domain must be covered by what the acknowledged walk covered.
+
+Restart seeds the allocator from durable rows only, so a receipt the previous
+attachment minted can carry a generation this attachment issues again. No
+durable high-water mark is needed while no such receipt's proof can persist:
+every pre-restart receipt fails `minted_here`, a foreign backfill receipt is
+withheld before lookup, and a foreign change receipt contributes debt only,
+its proof staged on the candidate the foreign withhold drops.
 
 The proof-retention sweep that ends every `record_proof` indexes the
 open targets by scope once per sweep rather than scanning every target per

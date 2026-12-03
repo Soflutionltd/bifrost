@@ -2,6 +2,8 @@
 
 use super::*;
 
+#[cfg(test)]
+mod attribution_tests;
 mod dispatch;
 pub(super) mod pacing;
 mod parked;
@@ -37,6 +39,13 @@ pub(crate) struct RecoveryContext<'a> {
     /// knows them (a deferred inventory walk): the dispatch declines it once
     /// that lifecycle has ended, and a scoped directive naming another scope.
     pub attributed: Option<(CursorScope, crate::cursor::LifecycleEpoch)>,
+    /// The registry incarnation of the `attributed` scope the failed operation
+    /// drove (a poll or push-reconcile drive stamped [`crate::Stamp::Scope`]). A
+    /// scoped directive about that scope is declined unless the registry still
+    /// holds exactly this incarnation, so a directive about a cursor that has
+    /// since been deleted and re-established, or restarted, cannot restart or
+    /// quarantine its replacement.
+    pub scope_incarnation: Option<crate::cursor::ScopeIncarnation>,
     /// Reset count active while this directive queued for recovery.
     pub observed_schema_reset: Option<ResetCount>,
 }

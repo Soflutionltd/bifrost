@@ -269,13 +269,27 @@ pub(super) async fn defer_scope_establishment(
     epoch: crate::cursor::LifecycleEpoch,
     repair: ScopeRepair,
 ) -> bool {
+    defer_or_park(ctx, scope, epoch, repair).await.is_some()
+}
+
+/// [`defer_scope_establishment`], also answering whether a deferral left the
+/// scope's obligation parked: `None` when there is capacity and the caller
+/// proceeds, `Some(false)` when it must stop with nothing parked (a
+/// registered scope the poll retries, a walk that installed first, a
+/// deletion since), `Some(true)` when the capacity park holds it.
+pub(super) async fn defer_or_park(
+    ctx: &RecoveryContext<'_>,
+    scope: &CursorScope,
+    epoch: crate::cursor::LifecycleEpoch,
+    repair: ScopeRepair,
+) -> Option<bool> {
     let current = ctx.current.load_full();
     if !current.defer_establishment(scope) {
-        return false;
+        return None;
     }
-    if ctx.cursors.snapshot(scope).is_none()
-        && (repair != ScopeRepair::Restart || condemn_absent(ctx, scope, epoch).await)
-    {
+    let parked = ctx.cursors.snapshot(scope).is_none()
+        && (repair != ScopeRepair::Restart || condemn_absent(ctx, scope, epoch).await);
+    if parked {
         ctx.deferred_repairs.park_capacity(
             scope.clone(),
             epoch,
@@ -284,7 +298,37 @@ pub(super) async fn defer_scope_establishment(
             ctx.slot,
         );
     }
-    true
+    Some(parked)
+}
+
+/// The epoch a repair of `scope` acts at: the attributed one when the request
+/// names this scope (validated under the reopen lock against the failure's
+/// own lifecycle), else the current one.
+pub(super) fn repair_epoch(
+    ctx: &RecoveryContext<'_>,
+    scope: &CursorScope,
+) -> crate::cursor::LifecycleEpoch {
+    match &ctx.attributed {
+        Some((attributed, epoch)) if attributed == scope => *epoch,
+        _ => ctx.cursors.lifecycle_epoch(scope),
+    }
+}
+
+/// Whether the request's attribution of `scope` no longer holds: its epoch
+/// moved, or a stamped drive's cursor incarnation is no longer the registered
+/// one. Rechecked where a repair is about to delete or condemn, since a
+/// provider deletion retires a scope outside the reopen lock the dispatch
+/// check ran under.
+pub(super) fn attribution_lost(ctx: &RecoveryContext<'_>, scope: &CursorScope) -> bool {
+    let Some((attributed, epoch)) = &ctx.attributed else {
+        return false;
+    };
+    attributed == scope
+        && (ctx.cursors.lifecycle_epoch(scope) != *epoch
+            || ctx.scope_incarnation.is_some_and(|incarnation| {
+                crate::engine::supervisor::current_scope_incarnation(&ctx.cursors, scope)
+                    != Some(incarnation)
+            }))
 }
 
 /// Record a declined restart's condemnation of `scope`'s row at `epoch`
@@ -350,27 +394,6 @@ pub(super) async fn park_declined_restart(
     }
 }
 
-/// Restart a single scope with exponential backoff and a retry budget.
-/// After three consecutive re-establishment failures the scope is
-/// abandoned, a `SyncEvent::Terminated(last_error)` is broadcast for
-/// that scope, and the operator is alerted via
-/// `EngineNotice::EstablishRetryBudgetExhausted`. The other scopes keep running.
-/// (sync-D6, sync-D7)
-///
-/// Returns whether the repair started. `false` means the account was paused or
-/// pausing, nothing was touched, and the scope's failing cursor is still in the
-/// registry for the poll to raise the directive against again after resume.
-pub(in crate::engine) async fn restart_scope(
-    ctx: &RecoveryContext<'_>,
-    scope: CursorScope,
-) -> bool {
-    let Some(activity) = begin_scope_repair(ctx, &scope) else {
-        return false;
-    };
-    restart_scope_admitted(ctx, scope, &activity).await;
-    true
-}
-
 /// Register the activity a scope repair runs under, or decline the repair.
 ///
 /// A repair deletes the scope's cursor and then re-establishes it, and the
@@ -407,12 +430,21 @@ pub(in crate::engine) fn begin_scope_repair(
     activity
 }
 
+/// Restart a single scope, under an activity [`begin_scope_repair`] admitted,
+/// with exponential backoff and a retry budget. After three consecutive
+/// re-establishment failures the scope is abandoned, a
+/// `SyncEvent::Terminated(last_error)` is broadcast for that scope, and the
+/// operator is alerted via `EngineNotice::EstablishRetryBudgetExhausted`. The
+/// other scopes keep running. (sync-D6, sync-D7)
 pub(in crate::engine) async fn restart_scope_admitted(
     ctx: &RecoveryContext<'_>,
     scope: CursorScope,
     activity: &SyncActivityGuard,
 ) {
-    let epoch = ctx.cursors.lifecycle_epoch(&scope);
+    // The attributed epoch, not a fresh read: a provider deletion that bumped
+    // the epoch after the dispatch check but before this read would otherwise
+    // be adopted, and the post-reset check below would pass against it.
+    let epoch = repair_epoch(ctx, &scope);
     // Held across the delete and the reset, as `establish_if_absent` holds it:
     // between the two the scope has no cursor and its fence has not moved
     // yet, so a deferred-attach walk could otherwise install the condemned
@@ -420,6 +452,12 @@ pub(in crate::engine) async fn restart_scope_admitted(
     let Some(owner) = scope_owner(ctx, &scope).await else {
         return;
     };
+    // The request's own authority is checked last here, under the owner and
+    // before the delete; the delete consumes it, and the continuation runs on
+    // the epoch and fence it established.
+    if attribution_lost(ctx, &scope) {
+        return;
+    }
     ctx.cursors.delete(&scope);
     let purged = purge_for_restart(ctx, &scope, epoch).await;
     drop(owner);
@@ -449,7 +487,7 @@ pub(in crate::engine) async fn restart_scope_admitted(
 /// then broadcast a scoped operator warning. The per-scope poll loop
 /// self-terminates on its next iteration when `cursors.snapshot(scope)`
 /// returns `None` (the self-drain check in the multiplexer). Unlike
-/// `restart_scope`, there is NO re-establishment, NO pause, and NO
+/// `restart_scope_admitted`, there is NO re-establishment, NO pause, and NO
 /// account-wide escalation. The scope stays disabled until discovery on a
 /// full account reopen or an establish-if-absent from a provider lifecycle
 /// event establishes it again. It is also withdrawn from push coverage until

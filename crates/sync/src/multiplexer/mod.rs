@@ -75,7 +75,7 @@ impl ScopeTokenGeneration {
 /// The generation is what makes cleanup safe. A task removing its
 /// entry by key alone can evict a SUCCESSOR's token: task A exits
 /// naturally while its scope is momentarily absent from the registry
-/// (mid-`restart_scope`), the 1s scan in `Multiplexer::run` sees a
+/// (mid-`restart_scope_admitted`), the 1s scan in `Multiplexer::run` sees a
 /// re-established cursor with no live token and spawns task B, and
 /// A's cleanup then deletes B's entry. The next scan sees no token and
 /// spawns C, leaving B and C polling the same scope forever - doubled
@@ -642,8 +642,16 @@ async fn spawn_scope_poll_inner(
                         Ok(admitted) => admitted,
                         Err(refusal) => return Err(refusal),
                     };
+                    // The scope identity a directive from this drive is
+                    // stamped with, read BEFORE the fence check below: a
+                    // delete and reinsertion since moves the fence, so a
+                    // sample that names the replacement never drives.
+                    let identity = crate::engine::supervisor::scope_identity(&drive_cursors, &scope);
                     // The registry checked its generation before invoking us.
                     // Admission can wait, so check it again before the wire.
+                    let Some(identity) = identity else {
+                        return Ok(None);
+                    };
                     if drive_cursors.drive_generation(&scope) != registry_generation
                         || requested.is_some_and(|wake| {
                             !wake.is_current(&admitted.incarnation, &drive_cursors, &scope)
@@ -673,7 +681,7 @@ async fn spawn_scope_poll_inner(
                     let advanced = advance_cursors
                         .snapshot(&advance_scope)
                         .is_some_and(|c| c.server_state.bytes != pre_advance_state);
-                    Ok(Some((advanced, outcome, acc_arc.generation(), registry_generation)))
+                    Ok(Some((advanced, outcome, (acc_arc.generation(), identity), registry_generation)))
                 }
             }) => driven,
         };
@@ -842,9 +850,17 @@ async fn handle_drive_outcome(
     // re-read here - the lease is already released by the time this runs, so
     // a concurrent push reconcile could be credited to this drive.
     advanced: bool,
-    // The generation of the incarnation the drive ran against, stamped on any
-    // engine directive so the listener declines it once that account is gone.
-    generation: crate::types::AccountGeneration,
+    // The generation of the incarnation the drive ran against, and the
+    // driven scope's lifecycle epoch and registry incarnation, stamped on any
+    // engine directive so the listener declines it once that account or that
+    // cursor is gone (`Stamp::for_drive`).
+    generation: (
+        crate::types::AccountGeneration,
+        (
+            crate::cursor::LifecycleEpoch,
+            crate::cursor::ScopeIncarnation,
+        ),
+    ),
     reopen_tx: &ReopenSender,
     account_id: &AccountId,
     throttles: &crate::throttle::ThrottleBucket,
@@ -939,10 +955,16 @@ async fn handle_drive_outcome(
                 RecoveryPlan::Engine(directive) => {
                     let directive_scope = directive.target_scope();
                     let account_wide = directive_scope.is_none();
+                    let stamp = Stamp::for_drive(
+                        generation.0,
+                        scope,
+                        generation.1,
+                        directive_scope.as_ref(),
+                    );
                     let request = ReopenRequest::Recovery {
                         scope: directive_scope,
                         error: original,
-                        stamp: Stamp::Incarnation(generation),
+                        stamp,
                     };
                     // Nothing is held here: admission, lease and activity
                     // ended inside the caller's lease-protected drive. Per-scope poll tasks are not detach workers -

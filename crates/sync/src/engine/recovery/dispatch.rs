@@ -177,29 +177,26 @@ async fn handle_engine_directive(
             // Pass the directive's own scope to broadcast_warning so
             // the multiplexer event's `scope` matches the affected
             // scope - not the worker-suggested fallback. (sync-N4)
-            deferred = restart_or_park(ctx, directive_scope).await;
+            deferred = repair_or_park(ctx, directive_scope, None).await;
         }
         EngineDirective::DowngradeCapabilityForScope(directive_scope) => {
-            // Registered before the warning, so a deferred repair does not
-            // announce a downgrade that will be announced again when the poll
-            // re-raises the directive after resume.
-            let Some(activity) = begin_scope_repair(ctx, &directive_scope) else {
-                return RecoveryFollowUp::None;
-            };
-            broadcast_warning(
-                &ctx.delivery,
-                Some(directive_scope.clone()),
-                bifrost_types::Warning::user_safe(
-                    bifrost_types::WarningKind::Engine(
-                        bifrost_types::EngineNotice::ScopeCapabilityDowngraded,
-                    ),
-                    format!("scope capability downgraded: {directive_scope:?}"),
-                )
-                .with_scope(ErrorScope::Cursor(directive_scope.clone()))
-                .with_error(error.clone())
-                .with_protocol_detail(DiagnosticText::support_only(format!("{directive_scope:?}"))),
-            );
-            restart_scope_admitted(ctx, directive_scope, &activity).await;
+            // The `RestartScope` repair, announced once the engine has taken
+            // the failure on: when the repair is admitted, or when a cursorless
+            // scope's obligation is parked (capacity or pause), since such a
+            // scope has no poll to raise the directive, and its warning, again.
+            // A registered scope declined or deferred is not announced: its
+            // poll re-raises the directive and the repair that runs then
+            // announces it, so one downgrade is not reported twice.
+            let warning = bifrost_types::Warning::user_safe(
+                bifrost_types::WarningKind::Engine(
+                    bifrost_types::EngineNotice::ScopeCapabilityDowngraded,
+                ),
+                format!("scope capability downgraded: {directive_scope:?}"),
+            )
+            .with_scope(ErrorScope::Cursor(directive_scope.clone()))
+            .with_error(error.clone())
+            .with_protocol_detail(DiagnosticText::support_only(format!("{directive_scope:?}")));
+            deferred = repair_or_park(ctx, directive_scope, Some(warning)).await;
         }
         EngineDirective::RestartAccount => {
             restart_account(ctx).await;
@@ -232,13 +229,13 @@ async fn handle_engine_directive(
             );
             drop(warning_guard);
             // Only an account that actually restarted gets the scope repair.
-            // `restart_scope` deletes the scope's cursor before it
+            // The scope restart deletes the scope's cursor before it
             // re-establishes; after an exhausted budget the account is
             // paused, the establishment is refused, and the deleted scope
             // would stay gone after resume.
-            if !restart_account(ctx).await {
+            let Some(installed) = restart_account(ctx).await else {
                 return RecoveryFollowUp::None;
-            }
+            };
             // If the originating error was scoped to a cursor, also
             // re-establish that scope so the downgrade takes effect
             // immediately rather than at the next poll.
@@ -255,11 +252,12 @@ async fn handle_engine_directive(
             // as every directive dispatched under the lock parks its own.
             if let Some(ErrorScope::Cursor(scoped)) = error.scope() {
                 let _reopen_guard = ctx.reopen_lock.lock().await;
-                // A stamped request's own restart bumped the generation once;
-                // anything else means a later replacement owns the account now.
-                if ctx
-                    .expected_generation
-                    .is_some_and(|g| ctx.current.load().generation() != g.successor())
+                // Anything but the replacement this request installed means a
+                // later restart owns the account now (another directive's, or
+                // a deferred walk's inline recovery). Compared with what the
+                // restart reported, not with a successor of the stamp, so an
+                // unattributed consumer injection is fenced the same way.
+                if ctx.current.load().generation() != installed
                     || stale_attribution(ctx, &EngineDirective::RestartScope(scoped.clone()))
                 {
                     tracing::debug!(
@@ -269,7 +267,7 @@ async fn handle_engine_directive(
                     );
                     return RecoveryFollowUp::None;
                 }
-                let followup = restart_or_park(ctx, scoped.clone()).await;
+                let followup = repair_or_park(ctx, scoped.clone(), None).await;
                 ctx.park_followup(followup);
             }
         }
@@ -320,27 +318,54 @@ async fn handle_engine_directive(
     deferred
 }
 
-/// The scope restart a `RestartScope` directive and the `DowngradeStrategy`
-/// tail both run, under the reopen lock: defer on a capacity miss, otherwise
-/// restart, and when a pause declines it, hand back a park for a scope with no
-/// registered cursor.
+/// The scope restart a `RestartScope` directive, a
+/// `DowngradeCapabilityForScope` directive and the `DowngradeStrategy` tail all
+/// run, under the reopen lock: defer on a capacity miss, otherwise restart, and
+/// when a pause declines it, hand back a park for a scope with no registered
+/// cursor.
 ///
 /// A declined repair of a scope with no registered cursor - a deferred
-/// inventory scope whose walk terminated before any cursor exists, or one a
-/// strategy downgrade's replacement left cursorless - has no failing cursor to
-/// re-raise it after resume, so it is handed back for the listener to re-offer.
-/// A scope WITH a cursor needs nothing: the poll raises it again.
-async fn restart_or_park(ctx: &RecoveryContext<'_>, scope: CursorScope) -> RecoveryFollowUp {
-    let epoch = ctx
-        .attributed
-        .as_ref()
-        .map_or_else(|| ctx.cursors.lifecycle_epoch(&scope), |(_, e)| *e);
-    if defer_scope_establishment(ctx, &scope, epoch, ScopeRepair::Restart).await {
+/// inventory scope whose walk terminated before any cursor exists, a lifecycle
+/// `Created` scope, or one a strategy downgrade's replacement left cursorless -
+/// has no failing cursor to re-raise it after resume, so it is handed back for
+/// the listener to re-offer. A scope WITH a cursor needs nothing: the poll
+/// raises it again.
+///
+/// `announce` is broadcast once the engine has taken the failure on: when the
+/// repair is admitted, or when the cursorless scope's obligation is parked.
+/// A capacity park is installed here; a returned `ParkScope` is installed by
+/// the listener or absorbed by a `Restart` already parked at the same epoch,
+/// which serves it either way (a pending obligation at a newer epoch cannot
+/// exist, since the decline was made at the current one).
+async fn repair_or_park(
+    ctx: &RecoveryContext<'_>,
+    scope: CursorScope,
+    announce: Option<bifrost_types::Warning>,
+) -> RecoveryFollowUp {
+    let emit = |scope: &CursorScope| {
+        if let Some(warning) = announce {
+            broadcast_warning(&ctx.delivery, Some(scope.clone()), warning);
+        }
+    };
+    let epoch = repair_epoch(ctx, &scope);
+    if let Some(parked) = defer_or_park(ctx, &scope, epoch, ScopeRepair::Restart).await {
+        if parked {
+            emit(&scope);
+        }
         return RecoveryFollowUp::None;
     }
-    if !restart_scope(ctx, scope.clone()).await && ctx.cursors.snapshot(&scope).is_none() {
-        return park_declined_restart(ctx, scope, epoch).await;
-    }
+    let Some(activity) = begin_scope_repair(ctx, &scope) else {
+        if ctx.cursors.snapshot(&scope).is_some() {
+            return RecoveryFollowUp::None;
+        }
+        let followup = park_declined_restart(ctx, scope.clone(), epoch).await;
+        if matches!(followup, RecoveryFollowUp::ParkScope { .. }) {
+            emit(&scope);
+        }
+        return followup;
+    };
+    emit(&scope);
+    restart_scope_admitted(ctx, scope, &activity).await;
     RecoveryFollowUp::None
 }
 
@@ -365,8 +390,9 @@ pub(in crate::engine) fn stale_generation(ctx: &RecoveryContext<'_>) -> bool {
 
 /// True when this request is attributed to a scope lifecycle (a deferred
 /// inventory walk's failure carries the scope it walked and the epoch it was
-/// recorded at) that has ended, or when its scoped directive targets another
-/// scope. Called under the reopen lock, before any effect. A walk that crossed
+/// recorded at; a stamped drive also the registry incarnation it drove) that
+/// has ended or whose cursor has been replaced, or when its scoped directive
+/// targets another scope. Called under the reopen lock, before any effect. A walk that crossed
 /// a provider deletion or a quarantine reports about the retired lifecycle: it
 /// must not restart, disable or schema-clear on its behalf, and in particular
 /// must not establish a quarantined scope again. The walk's epoch describes
@@ -385,7 +411,11 @@ pub(in crate::engine) fn stale_attribution(
         _ => None,
     };
     let stale = ctx.cursors.lifecycle_epoch(walked) != *epoch
-        || target.is_some_and(|target| target != walked);
+        || target.is_some_and(|target| target != walked)
+        || ctx.scope_incarnation.is_some_and(|incarnation| {
+            crate::engine::supervisor::current_scope_incarnation(&ctx.cursors, walked)
+                != Some(incarnation)
+        });
     if stale {
         tracing::debug!(
             target: "bifrost.sync.recovery",

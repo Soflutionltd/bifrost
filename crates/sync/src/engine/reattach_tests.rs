@@ -364,7 +364,7 @@ async fn repair_restart_waits_before_opening_next_replacement() {
     tokio::select! { biased; _ = &mut restart => panic!("restart ignored hold"), () = turns() => {} }
     assert_eq!(factory.opens.load(Ordering::SeqCst), 2);
     step(1).await;
-    assert!(restart.await);
+    assert!(restart.await.is_some());
     assert_eq!(factory.opens.load(Ordering::SeqCst), 3);
 }
 
@@ -406,7 +406,7 @@ async fn account_restart_exhaustion_reclassifies_retryable_last_error() {
     let ctx = fixture.ctx(&writer);
     let mut changes = ctx.delivery.observe();
 
-    assert!(!restart_account(&ctx).await);
+    assert!(restart_account(&ctx).await.is_none());
 
     assert_eq!(factory.opens.load(Ordering::SeqCst), 4);
     let event = changes.try_recv().expect("account exhaustion event");
@@ -446,7 +446,7 @@ async fn repair_replacement_uses_its_own_declared_keys() {
     tokio::select! { biased; _ = &mut restart => panic!("replacement ignored declaration"), () = turns() => {} }
     assert_eq!(calls(&replacement), 0);
     step(20).await;
-    assert!(restart.await);
+    assert!(restart.await.is_some());
     assert_eq!(calls(&replacement), 1);
 }
 
@@ -564,7 +564,7 @@ async fn repair_restart_carries_failed_scope_keys_across_replacement_close() {
     tokio::select! { biased; _ = &mut restart => panic!("lost failed replacement declaration"), () = turns() => {} }
     assert_eq!(factory.opens.load(Ordering::SeqCst), 2);
     step(20).await;
-    assert!(restart.await);
+    assert!(restart.await.is_some());
     assert_eq!(factory.opens.load(Ordering::SeqCst), 3);
 }
 
@@ -759,14 +759,14 @@ async fn lock_boundary_case(exhaust: bool) {
     ctx.control.resume();
     if exhaust {
         step(300).await;
-        assert!(!restart.await);
+        assert!(restart.await.is_none());
         assert_eq!(factory.opens.load(Ordering::SeqCst), 1);
     } else {
         step(19).await;
         tokio::select! { biased; _ = &mut restart => panic!("opened before hold expired"), () = turns() => {} }
         assert_eq!(factory.opens.load(Ordering::SeqCst), 1);
         step(1).await;
-        assert!(restart.await);
+        assert!(restart.await.is_some());
         assert_eq!(factory.opens.load(Ordering::SeqCst), 2);
     }
 }
@@ -2114,7 +2114,7 @@ async fn scope_wakes_resume_deferred_changes_and_follow_account_cutover() {
     .await;
 
     let writer = fixture.writer();
-    assert!(restart_account(&fixture.ctx(&writer)).await);
+    assert!(restart_account(&fixture.ctx(&writer)).await.is_some());
     within_poll_interval(|| replacement.checks.load(Ordering::SeqCst) == 1).await;
     let before = replacement.account.inventory_calls.load(Ordering::SeqCst);
     assert!(
@@ -2217,7 +2217,7 @@ async fn cursorless_capacity_waits_retry_without_repair_and_respect_scope_and_ac
     let followup = establish_if_absent(&fixture.ctx(&writer), replaced.clone(), epoch).await;
     fixture.slot.park_followup(followup);
     turns().await;
-    assert!(restart_account(&fixture.ctx(&writer)).await);
+    assert!(restart_account(&fixture.ctx(&writer)).await.is_some());
     step(30).await;
     assert_eq!(
         calls(&replacement),

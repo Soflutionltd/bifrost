@@ -250,6 +250,7 @@ impl AccountSlot {
             writer,
             expected_generation: None,
             attributed: None,
+            scope_incarnation: None,
         }
     }
 }

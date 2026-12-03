@@ -111,8 +111,8 @@ async fn a_repair_reaching_a_paused_account_leaves_the_scope_for_the_poll_to_re_
     a_declined_repair_leaves_the_scope("repair-pause-declined", cursor_invalid).await;
 }
 
-/// The same staging through `DowngradeCapabilityForScope`, whose arm registers
-/// its activity itself (ahead of its warning) instead of through `restart_scope`.
+/// The same staging through `DowngradeCapabilityForScope`, which runs the same
+/// repair and announces the downgrade only once that repair is admitted.
 #[tokio::test(start_paused = true)]
 async fn a_capability_downgrade_reaching_a_paused_account_leaves_the_scope_for_the_poll() {
     a_declined_repair_leaves_the_scope("downgrade-pause-declined", scope_capability_lost).await;

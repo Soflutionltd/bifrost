@@ -97,6 +97,17 @@ async fn fresh_bad_checkpoint_terminates_only_its_cursor_scope() {
     ));
 }
 
+/// The driven scope's identity a poll drive samples before its fence check.
+fn drive_identity() -> (
+    crate::cursor::LifecycleEpoch,
+    crate::cursor::ScopeIncarnation,
+) {
+    (
+        crate::cursor::LifecycleEpoch::for_test(2),
+        crate::cursor::ScopeIncarnation::for_test(5),
+    )
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_scope_does_not_wait_out_its_retry_hint() {
     let scope = CursorScope::Account;
@@ -119,7 +130,10 @@ async fn a_cancelled_scope_does_not_wait_out_its_retry_hint() {
         &scope,
         Ok(ChangesEvent::Terminated(error)),
         false,
-        crate::types::AccountGeneration::for_test(7),
+        (
+            crate::types::AccountGeneration::for_test(7),
+            drive_identity(),
+        ),
         &reopen_tx,
         &AccountId("cancelled".into()),
         &crate::throttle::ThrottleBucket::default(),
@@ -149,7 +163,10 @@ async fn account_error_from_driver_routes_through_recovery_plan() {
         &scope,
         Err(Error::Account(error.clone())),
         false,
-        crate::types::AccountGeneration::for_test(7),
+        (
+            crate::types::AccountGeneration::for_test(7),
+            drive_identity(),
+        ),
         &reopen_tx,
         &AccountId("routing".into()),
         &crate::throttle::ThrottleBucket::default(),
@@ -187,7 +204,10 @@ async fn shutdown_unparks_an_engine_directive_send_against_a_full_reopen_channel
                 &CursorScope::Account,
                 Err(Error::Account(error)),
                 false,
-                crate::types::AccountGeneration::for_test(7),
+                (
+                    crate::types::AccountGeneration::for_test(7),
+                    drive_identity(),
+                ),
                 &reopen_tx,
                 &AccountId("parked".into()),
                 &crate::throttle::ThrottleBucket::default(),
@@ -325,7 +345,7 @@ fn an_exiting_poll_task_does_not_retire_its_successors_token() {
 }
 
 /// A cancelled entry left behind by a `ScopeLifecycle::Deleted` or
-/// a `restart_scope` is still the successor's to own; the departing
+/// a `restart_scope_admitted` is still the successor's to own; the departing
 /// task must not remove it on the strength of the cancel flag
 /// alone.
 #[test]

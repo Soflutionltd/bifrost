@@ -1,0 +1,303 @@
+//! Which cursor, scope lifecycle and account replacement a queued recovery
+//! directive may act on, and how a declined capability downgrade of a
+//! cursorless scope is kept and announced.
+
+use super::*;
+use crate::engine::supervisor::{Stamp, scope_identity};
+use crate::test_common as common;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn folder(name: &str) -> CursorScope {
+    CursorScope::Folder(bifrost_types::FolderId(name.into()))
+}
+
+async fn turns() {
+    for _ in 0..30 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn scoped_error(cause: bifrost_types::StateCause, scope: &CursorScope) -> AccountError {
+    bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(cause))
+        .operation(bifrost_types::AccountOperation::SyncChanges)
+        .scope(ErrorScope::Cursor(scope.clone()))
+        .try_build()
+        .expect("valid scoped error")
+}
+
+fn revoked(scope: &CursorScope) -> AccountError {
+    scoped_error(
+        bifrost_types::StateCause::ScopeRevoked {
+            scope: scope.clone(),
+        },
+        scope,
+    )
+}
+
+fn capability_lost(scope: &CursorScope) -> AccountError {
+    scoped_error(
+        bifrost_types::StateCause::ScopeCapabilityLost {
+            scope: scope.clone(),
+        },
+        scope,
+    )
+}
+
+async fn attach(
+    label: &str,
+    factory: Arc<dyn bifrost_types::AccountFactory>,
+) -> (SyncEngine, Arc<AccountSlot>, AccountId) {
+    let engine = SyncEngine::builder().build().expect("engine");
+    let id = AccountId(label.into());
+    engine.attach(id.clone(), factory).await.expect("attach");
+    let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+    (engine, slot, id)
+}
+
+/// A quarantine raised by a drive of one cursor, queued while the scope was
+/// deleted and established again at the same lifecycle epoch (an
+/// establish-if-absent restoring it, say), must not quarantine the restored
+/// cursor: the epoch did not move and the account was not replaced, so only
+/// the cursor's registry incarnation tells the two apart. The same directive
+/// stamped with the cursor actually registered still quarantines it.
+///
+/// Ablation: dropping the incarnation comparison from `stale_attribution`
+/// quarantines the restored cursor.
+#[tokio::test(start_paused = true)]
+async fn a_queued_quarantine_spares_a_cursor_restored_since_its_drive() {
+    let scope = folder("restored");
+    let account = Arc::new(common::StubAccount::new(vec![scope.clone()]));
+    let (engine, slot, id) = attach(
+        "stale-quarantine",
+        Arc::new(common::StubFactory::queue(vec![account])),
+    )
+    .await;
+    let generation = slot.current.load().generation();
+    let drove = scope_identity(&slot.cursors, &scope).expect("registered at attach");
+    let request = |identity| ReopenRequest::Recovery {
+        scope: Some(scope.clone()),
+        error: revoked(&scope),
+        stamp: Stamp::for_drive(generation, &scope, identity, Some(&scope)),
+    };
+
+    let cursor = slot.cursors.snapshot(&scope).expect("cursor");
+    slot.cursors.delete(&scope);
+    slot.cursors.put(cursor);
+    let restored = scope_identity(&slot.cursors, &scope).expect("restored");
+    assert_eq!(restored.0, drove.0, "the restore kept the lifecycle epoch");
+    assert_ne!(restored.1, drove.1, "the restore minted a new incarnation");
+
+    crate::engine::supervisor::dispatch(
+        &slot,
+        request(drove).into(),
+        slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    assert!(
+        slot.cursors.snapshot(&scope).is_some(),
+        "a quarantine about the replaced cursor disabled the restored one"
+    );
+    assert_eq!(slot.cursors.lifecycle_epoch(&scope), drove.0);
+
+    crate::engine::supervisor::dispatch(
+        &slot,
+        request(restored).into(),
+        slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    assert!(slot.cursors.snapshot(&scope).is_none());
+    engine.detach(&id).await.expect("detach");
+}
+
+/// A drive's directive about another scope carries no identity for it.
+#[test]
+fn a_drive_stamps_scope_identity_only_for_the_scope_it_drove() {
+    let generation = crate::types::AccountGeneration::for_test(3);
+    let identity = (
+        crate::cursor::LifecycleEpoch::for_test(1),
+        crate::cursor::ScopeIncarnation::for_test(4),
+    );
+    let driven = folder("driven");
+    assert_eq!(
+        Stamp::for_drive(generation, &driven, identity, Some(&folder("other"))),
+        Stamp::Incarnation(generation)
+    );
+    assert_eq!(
+        Stamp::for_drive(generation, &driven, identity, None),
+        Stamp::Incarnation(generation)
+    );
+    assert_eq!(
+        Stamp::for_drive(generation, &driven, identity, Some(&driven)),
+        Stamp::Scope {
+            generation,
+            incarnation: identity.1,
+            epoch: identity.0,
+        }
+    );
+}
+
+/// Serves its accounts in order. While the second open (the strategy
+/// downgrade's own restart, holding the reopen lock) is in flight it queues a
+/// consumer reattach on that lock, which therefore runs between the restart's
+/// cutover and the tail's scope repair.
+struct ReattachDuringRestart {
+    accounts: std::sync::Mutex<std::collections::VecDeque<Arc<common::StubAccount>>>,
+    opened: AtomicUsize,
+    slot: Arc<std::sync::OnceLock<Arc<AccountSlot>>>,
+}
+
+impl bifrost_types::AccountFactory for ReattachDuringRestart {
+    fn open(
+        &self,
+        _account_id: AccountId,
+    ) -> bifrost_types::AccountFuture<Result<bifrost_types::OpenedAccount, AccountError>> {
+        let account = self
+            .accounts
+            .lock()
+            .expect("accounts")
+            .pop_front()
+            .expect("an account to open");
+        if self.opened.fetch_add(1, Ordering::SeqCst) == 1
+            && let Some(slot) = self.slot.get()
+        {
+            let slot = Arc::clone(slot);
+            tokio::spawn(async move {
+                let writer = slot.writer();
+                let ctx = slot.recovery(&writer);
+                if let Ok((guard, activity, next)) =
+                    crate::engine::reattach::open_replacement(&ctx).await
+                {
+                    let _ = crate::engine::reattach::reattach_account(&ctx, activity, next).await;
+                    drop(guard);
+                }
+            });
+        }
+        Box::pin(async move {
+            let account: Arc<dyn Account> = account;
+            Ok(bifrost_types::OpenedAccount::complete(account))
+        })
+    }
+}
+
+/// An unattributed strategy downgrade (a consumer injection) whose own restart
+/// is followed by another replacement before its trailing scope repair takes
+/// the reopen lock must not restart the scope on that later account. Only the
+/// generation the restart reported installing identifies it; the request has
+/// no stamp to take a successor of.
+///
+/// Ablation: restoring the stamp-successor check restarts the scope on the
+/// third account, replacing its cursor incarnation.
+#[tokio::test(start_paused = true)]
+async fn an_unattributed_downgrade_tail_declines_after_a_later_replacement() {
+    let scope = folder("downgraded");
+    let discovering = || Arc::new(common::StubAccount::new(vec![scope.clone()]));
+    let third = discovering();
+    let slot_cell = Arc::new(std::sync::OnceLock::new());
+    let (engine, slot, id) = attach(
+        "downgrade-tail-replaced",
+        Arc::new(ReattachDuringRestart {
+            accounts: std::sync::Mutex::new(
+                [discovering(), discovering(), Arc::clone(&third)].into(),
+            ),
+            opened: AtomicUsize::new(0),
+            slot: Arc::clone(&slot_cell),
+        }),
+    )
+    .await;
+    slot_cell.set(Arc::clone(&slot)).ok().expect("set once");
+    let _consumer = engine.account_changes_stream(&id).expect("subscribe");
+    let first = slot.current.load().generation();
+    let before = crate::engine::supervisor::current_scope_incarnation(&slot.cursors, &scope)
+        .expect("discovered at attach");
+    let error = scoped_error(
+        bifrost_types::StateCause::StrategyFailure {
+            downgrade: bifrost_types::StrategyDowngrade::CondstoreToBasic,
+        },
+        &scope,
+    );
+    {
+        let writer = slot.writer();
+        let ctx = slot.recovery(&writer);
+        assert!(ctx.expected_generation.is_none(), "unattributed");
+        let followup = handle_account_error(&ctx, None, error).await;
+        assert!(matches!(followup, RecoveryFollowUp::None));
+    }
+    turns().await;
+    assert_eq!(
+        slot.current.load().generation(),
+        first.successor().successor(),
+        "the queued reattach ran after the restart's cutover"
+    );
+    // A scope restart deletes and re-establishes the cursor, minting a new
+    // registry incarnation; both cutovers carried the original one.
+    assert_eq!(
+        crate::engine::supervisor::current_scope_incarnation(&slot.cursors, &scope),
+        Some(before),
+        "the tail restarted the scope on an account its restart did not install"
+    );
+    drop(third);
+    engine.detach(&id).await.expect("detach");
+}
+
+fn downgrade_warnings(rx: &mut crate::ChangesReceiver) -> usize {
+    let mut count = 0;
+    while let Ok(event) = rx.try_recv() {
+        if let SyncEvent::Warning(warning) = &*event.event
+            && matches!(
+                warning.kind,
+                bifrost_types::WarningKind::Engine(
+                    bifrost_types::EngineNotice::ScopeCapabilityDowngraded
+                )
+            )
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// A capability downgrade of a cursorless scope (no poll will raise it again)
+/// declined under a pause parks the scope's restart, as a declined
+/// `RestartScope` does, and announces the downgrade once at the decline,
+/// since the parked restart that runs after resume announces nothing. A
+/// registered scope declined the same way is neither parked nor announced:
+/// its poll re-raises the directive.
+///
+/// Ablation: returning nothing from the arm on a declined repair leaves no
+/// park and no warning.
+#[tokio::test(start_paused = true)]
+async fn a_declined_capability_downgrade_of_a_cursorless_scope_parks_and_announces() {
+    let cursorless = folder("cursorless");
+    let registered = folder("registered");
+    let account = Arc::new(common::StubAccount::new(vec![registered.clone()]));
+    let (engine, slot, id) = attach(
+        "downgrade-declined",
+        Arc::new(common::StubFactory::queue(vec![account])),
+    )
+    .await;
+    let mut rx = engine.account_changes_stream(&id).expect("subscribe");
+    slot.control
+        .engine_pause(PauseReason::OperatorOverrideRequired);
+    turns().await;
+    let writer = slot.writer();
+    let ctx = slot.recovery(&writer);
+
+    let followup =
+        handle_account_error(&ctx, Some(registered.clone()), capability_lost(&registered)).await;
+    assert!(matches!(followup, RecoveryFollowUp::None));
+    assert_eq!(ctx.deferred_repairs.parked_repair(&registered), None);
+    assert!(slot.cursors.snapshot(&registered).is_some());
+    assert_eq!(downgrade_warnings(&mut rx), 0);
+
+    let followup =
+        handle_account_error(&ctx, Some(cursorless.clone()), capability_lost(&cursorless)).await;
+    assert!(matches!(followup, RecoveryFollowUp::None));
+    assert_eq!(
+        ctx.deferred_repairs.parked_repair(&cursorless),
+        Some(ScopeRepair::Restart),
+        "the declined downgrade of a cursorless scope is parked"
+    );
+    assert_eq!(downgrade_warnings(&mut rx), 1);
+    drop(ctx);
+    engine.detach(&id).await.expect("detach");
+}

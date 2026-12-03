@@ -77,6 +77,29 @@ pub enum Stamp {
     /// it ran on, and a lagging stamp only gets the request declined and
     /// raised again by the restarted lanes.
     Incarnation(crate::types::AccountGeneration),
+    /// [`Self::Incarnation`], plus the request scope as the failed operation
+    /// found it: registered under `incarnation`, at lifecycle `epoch`. Raised
+    /// by a poll or push-reconcile drive whose scoped directive targets the
+    /// scope it drove, sampled inside the drive before its fence check
+    /// ([`Self::for_drive`]).
+    ///
+    /// A scoped directive (`RestartScope`, `DisableScope`,
+    /// `DowngradeCapabilityForScope`) for that scope is declined, under the
+    /// reopen lock and before any effect, unless the registry still holds
+    /// that incarnation at that epoch; a restart rechecks both under the
+    /// scope's establishment owner before it deletes anything, and its
+    /// continuation keeps the stamped epoch. The account generation alone
+    /// cannot tell a cursor from its replacement: a quarantine queued behind
+    /// an establish-if-absent that restored the scope would otherwise delete
+    /// the fresh cursor. Limit: a provider deletion whose epoch bump preceded
+    /// the drive's sample but whose registry delete had not landed when the
+    /// directive dispatched pairs the new epoch with the retiring cursor and
+    /// passes.
+    Scope {
+        generation: crate::types::AccountGeneration,
+        incarnation: crate::cursor::ScopeIncarnation,
+        epoch: crate::cursor::LifecycleEpoch,
+    },
     /// Names no incarnation; acts on whichever is current when the listener
     /// reaches it. The engine leaves only a consumer-injected
     /// `InvalidationSink::push` termination unattributed, since the
@@ -88,10 +111,62 @@ pub enum Stamp {
 impl Stamp {
     fn expected_generation(self) -> Option<crate::types::AccountGeneration> {
         match self {
-            Self::Incarnation(generation) => Some(generation),
+            Self::Incarnation(generation) | Self::Scope { generation, .. } => Some(generation),
             Self::Unattributed => None,
         }
     }
+
+    /// The stamp for a drive of `driven` on account `generation` whose
+    /// directive targets `target`: [`Self::Scope`] with `identity` (sampled by
+    /// [`scope_identity`]) when the directive is about the driven scope, else
+    /// [`Self::Incarnation`].
+    pub(crate) fn for_drive(
+        generation: crate::types::AccountGeneration,
+        driven: &CursorScope,
+        identity: (
+            crate::cursor::LifecycleEpoch,
+            crate::cursor::ScopeIncarnation,
+        ),
+        target: Option<&CursorScope>,
+    ) -> Self {
+        match target {
+            Some(target) if target == driven => Self::Scope {
+                generation,
+                incarnation: identity.1,
+                epoch: identity.0,
+            },
+            _ => Self::Incarnation(generation),
+        }
+    }
+}
+
+/// Sample `scope`'s lifecycle epoch, then its registry incarnation; `None`
+/// when it has no registered cursor. A drive reads this before its post-
+/// admission fence check: a deletion bumps the scope's delete generation, so a
+/// sample that crossed a delete and reinsertion fails that check and the drive
+/// is skipped, and the stamp never names the replacement.
+pub(crate) fn scope_identity(
+    cursors: &crate::cursor::CursorRegistry,
+    scope: &CursorScope,
+) -> Option<(
+    crate::cursor::LifecycleEpoch,
+    crate::cursor::ScopeIncarnation,
+)> {
+    let epoch = cursors.lifecycle_epoch(scope);
+    current_scope_incarnation(cursors, scope).map(|incarnation| (epoch, incarnation))
+}
+
+/// The registry incarnation `scope` holds now, `None` when it has no cursor.
+/// A linear scan of the published enumeration: it runs once per failed drive
+/// or stamped dispatch, never on a hot path.
+pub(crate) fn current_scope_incarnation(
+    cursors: &crate::cursor::CursorRegistry,
+    scope: &CursorScope,
+) -> Option<crate::cursor::ScopeIncarnation> {
+    cursors
+        .all_scope_incarnations()
+        .into_iter()
+        .find_map(|(registered, incarnation)| (&registered == scope).then_some(incarnation))
 }
 
 /// One item on the account's reopen queue: a public worker's request, or one
@@ -269,12 +344,25 @@ async fn recover(
     ctx: &AccountSlot,
     scope: Option<CursorScope>,
     error: AccountError,
-    generation: Option<crate::types::AccountGeneration>,
+    stamp: Stamp,
     observed: ResetCount,
 ) {
     let writer = ctx.writer();
     let mut recovery = ctx.recovery(&writer);
-    recovery.expected_generation = generation;
+    recovery.expected_generation = stamp.expected_generation();
+    // A scope stamp attributes the request's scope: the producer builds one
+    // only when that scope is the directive's target and the scope it drove.
+    // The dispatch then checks the typed target against it.
+    if let (
+        Stamp::Scope {
+            incarnation, epoch, ..
+        },
+        Some(scope),
+    ) = (stamp, scope.as_ref())
+    {
+        recovery.attributed = Some((scope.clone(), epoch));
+        recovery.scope_incarnation = Some(incarnation);
+    }
     recovery.observed_schema_reset = Some(observed);
     let followup = handle_account_error(&recovery, scope, error).await;
     ctx.park_followup(followup);
@@ -325,14 +413,7 @@ pub(super) async fn dispatch(
             error,
             stamp,
         }) => {
-            recover(
-                reopen_ctx,
-                scope,
-                error,
-                stamp.expected_generation(),
-                observed,
-            )
-            .await;
+            recover(reopen_ctx, scope, error, stamp, observed).await;
         }
         // The establishment and reset arms take the reopen lock here, like
         // every other scope repair; recovery takes it inside the handler.
