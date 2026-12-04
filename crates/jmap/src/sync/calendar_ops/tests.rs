@@ -920,17 +920,129 @@ fn jmap_local_datetime_reads_as_a_wall_clock_never_anchored_to_utc() {
 #[test]
 fn shared_rfc3339_writes_as_jmap_local_datetime() {
     assert_eq!(
-        jmap_time_from_shared(
-            &EventTime::from_observed(
-                "2026-06-02T12:00:00+02:00".to_string(),
-                Some("Europe/Oslo".to_string())
-            ),
-            false,
-            AccountOperation::EventCreate,
-        )
-        .expect("writable"),
-        "2026-06-02T12:00:00"
+        written_start("2026-06-02T12:00:00+02:00", Some("Europe/Oslo")).expect("writable"),
+        ("2026-06-02T12:00:00".into(), Some("Europe/Oslo".into()))
     );
+}
+
+fn written_start(
+    value: &str,
+    zone: Option<&str>,
+) -> Result<(String, Option<String>), AccountError> {
+    let time = EventTime::from_observed(value.to_string(), zone.map(str::to_string));
+    jmap_time_from_shared(&time, false, AccountOperation::EventCreate)
+        .map(|(start, zone)| (start.to_string(), zone))
+}
+
+/// An explicit instant is written as its wall clock in the zone sent beside
+/// it, so the server resolves the same instant whatever offset the value was
+/// spelled in; with no zone it goes out in `Etc/UTC`, not floating; an
+/// unknown zone keeps the value's own clock.
+#[test]
+fn an_offset_start_is_written_in_the_zone_sent_beside_it() {
+    let own = |value: &str, zone: Option<&str>| written_start(value, zone).expect("writable");
+    assert_eq!(
+        own("2026-06-02T12:00:00+00:00", Some("Europe/Oslo")),
+        ("2026-06-02T14:00:00".into(), Some("Europe/Oslo".into()))
+    );
+    assert_eq!(
+        own("2026-06-02T12:00:00Z", Some("America/New_York")),
+        (
+            "2026-06-02T08:00:00".into(),
+            Some("America/New_York".into())
+        )
+    );
+    assert_eq!(
+        own("2026-06-02T09:00:00+01:00", None),
+        ("2026-06-02T08:00:00".into(), Some("Etc/UTC".into()))
+    );
+    assert_eq!(
+        own("2026-06-02T09:00:00+01:00", Some("Not/AZone")),
+        ("2026-06-02T09:00:00".into(), Some("Not/AZone".into()))
+    );
+    // A wall clock is written untouched with its own annotation.
+    assert_eq!(
+        own("2026-06-02T09:00:00", None),
+        ("2026-06-02T09:00:00".into(), None)
+    );
+}
+
+/// The second 02:30 of Oslo's 2026 fall-back cannot be written in Oslo:
+/// JSCalendar resolves that wall clock to the first one, an hour earlier.
+#[test]
+fn an_offset_start_in_a_repeated_hour_is_refused() {
+    let error = written_start("2026-10-25T02:30:00+01:00", Some("Europe/Oslo"))
+        .expect_err("the second pass of the hour is unrepresentable");
+    assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
+    assert_eq!(
+        written_start("2026-10-25T02:30:00+02:00", Some("Europe/Oslo")).expect("first pass"),
+        ("2026-10-25T02:30:00".into(), Some("Europe/Oslo".into()))
+    );
+}
+
+/// A zoneless offset start is written in `Etc/UTC`, so its UTC `UNTIL` is
+/// converted in that clock and a floating `UNTIL` no longer matches it.
+#[test]
+fn a_zoneless_offset_start_takes_its_until_in_utc() {
+    let start = time("2026-06-02T09:00:00+01:00");
+    let rule =
+        jmap_recurrence_rule_from_rrule("FREQ=DAILY;UNTIL=20260610T080000Z", Some(&start), false)
+            .expect("utc until");
+    assert_eq!(rule["until"], "2026-06-10T08:00:00");
+    assert!(
+        jmap_recurrence_rule_from_rrule("FREQ=DAILY;UNTIL=20260610T080000", Some(&start), false)
+            .is_none()
+    );
+}
+
+/// Recurrence date keys are copied verbatim, so a start moved onto another
+/// wall clock with keys riding along is refused rather than reviving an
+/// excluded meeting; a start whose clock does not move passes.
+#[test]
+fn a_moved_start_clock_with_recurrence_keys_is_refused() {
+    let op = AccountOperation::EventCreate;
+    let keyed = EventRecurrence {
+        rrule: Some("FREQ=DAILY".into()),
+        exdate: vec!["2026-06-03T09:00:00".into()],
+        ..EventRecurrence::default()
+    };
+    let moved = time("2026-06-02T09:00:00+01:00");
+    let error = refuse_rekeyed_overrides(Some(&moved), Some(&keyed), None, op)
+        .expect_err("keys would be orphaned");
+    assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
+    refuse_rekeyed_overrides(Some(&moved), Some(&EventRecurrence::default()), None, op)
+        .expect("no keys");
+    let agreeing = EventTime::from_observed(
+        "2026-06-02T09:00:00+02:00".to_string(),
+        Some("Europe/Oslo".to_string()),
+    );
+    refuse_rekeyed_overrides(Some(&agreeing), Some(&keyed), None, op).expect("clock unchanged");
+    let stored: JmapCalendarEvent = serde_json::from_value(json!({
+        "id": "e1",
+        "recurrenceOverrides": { "2026-06-03T09:00:00": { "excluded": true } }
+    }))
+    .expect("stored event");
+    let error = refuse_rekeyed_overrides(Some(&moved), None, Some(&stored), op)
+        .expect_err("stored keys would be orphaned");
+    assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
+    let excluded: JmapCalendarEvent = serde_json::from_value(json!({
+        "id": "e1",
+        "start": "2026-06-02T09:00:00",
+        "excludedDates": { "2026-06-03T09:00:00": true }
+    }))
+    .expect("stored event");
+    let error = refuse_rekeyed_overrides(Some(&moved), None, Some(&excluded), op)
+        .expect_err("stored excluded dates would be orphaned");
+    assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
+    // Already stored on the clock the start is written on: the keys match.
+    let in_utc: JmapCalendarEvent = serde_json::from_value(json!({
+        "id": "e1",
+        "start": "2026-06-02T08:00:00",
+        "timeZone": "Etc/UTC",
+        "excludedDates": { "2026-06-03T08:00:00": true }
+    }))
+    .expect("stored event");
+    refuse_rekeyed_overrides(Some(&moved), None, Some(&in_utc), op).expect("same stored clock");
 }
 
 /// No unparsed text reaches the wire as a `start`: an empty or
@@ -1938,7 +2050,8 @@ fn an_all_day_start_is_written_as_a_jscalendar_local_datetime() {
     // shared a bare-DATE assumption, so a round trip proved nothing.
     assert_eq!(
         jmap_time_from_shared(&time("2026-06-02"), true, AccountOperation::EventCreate)
-            .expect("writable"),
+            .expect("writable")
+            .0,
         "2026-06-02T00:00:00"
     );
     // And a conformant server's midnight LocalDateTime reads back as the

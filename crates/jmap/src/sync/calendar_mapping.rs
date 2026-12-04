@@ -706,13 +706,15 @@ pub(super) fn jmap_patch_from_event_patch(
         (Some(start), Some(end)) => {
             let all_day = context.is_all_day;
             let value = event_duration(start, end, all_day, operation)?;
-            out.start(jmap_time_from_shared(start, all_day, operation)?);
-            out.time_zone(start.timezone().map(str::to_owned));
+            let (start, zone) = jmap_time_from_shared(start, all_day, operation)?;
+            out.start(start);
+            out.time_zone(zone);
             out.duration(value);
         }
         (Some(start), None) if end_is_blank => {
-            out.start(jmap_time_from_shared(start, context.is_all_day, operation)?);
-            out.time_zone(start.timezone().map(str::to_owned));
+            let (start, zone) = jmap_time_from_shared(start, context.is_all_day, operation)?;
+            out.start(start);
+            out.time_zone(zone);
         }
         (Some(_), None) | (None, Some(_)) => {
             return Err(unsupported(
@@ -970,12 +972,9 @@ pub(super) fn write_event_create(
             "JMAP cannot create an event with no end: JSCalendar derives the end from start + duration, so an empty end would be stored as a zero-length event; a create needs an explicit end",
         ));
     }
-    target.start(jmap_time_from_shared(
-        &event.start,
-        event.is_all_day(),
-        operation,
-    )?);
-    target.time_zone(event.start.timezone().map(str::to_owned));
+    let (start, zone) = jmap_time_from_shared(&event.start, event.is_all_day(), operation)?;
+    target.start(start);
+    target.time_zone(zone);
     target.duration(event_duration(
         &event.start,
         &event.end,
@@ -1268,11 +1267,11 @@ pub(super) fn jmap_until_from_ical(
             .ok()?;
             let datetime = date.to_datetime(time);
             if utc {
-                let timezone = TimeZone::get(start?.timezone()?).ok()?;
+                let timezone = TimeZone::get(wire_time_zone(start?)?).ok()?;
                 let instant = Offset::UTC.to_timestamp(datetime).ok()?;
                 Some(timezone.to_datetime(instant).to_string())
             } else {
-                start.filter(|start| start.timezone().is_none())?;
+                start.filter(|start| wire_time_zone(start).is_none())?;
                 Some(datetime.to_string())
             }
         }
@@ -1693,8 +1692,10 @@ pub(super) fn event_duration(
     is_all_day: bool,
     operation: AccountOperation,
 ) -> Result<CalendarDuration, AccountError> {
-    // The writer sends `start.timezone()` as the event `timeZone`, so the day
-    // anchors are taken in that zone; the end is resolved in its own zone
+    // A wall-clock start is written with `start.timezone()` as the event
+    // `timeZone`, so its day anchors are taken in that zone (an explicit
+    // instant pair is exact seconds, whatever the zones); the end is resolved
+    // in its own zone
     // when it names one, so a noon-Oslo to noon-New-York pair is six hours,
     // not zero.
     let zone = known_zone(start.timezone());
@@ -1851,7 +1852,7 @@ pub(super) fn jmap_time_from_shared(
     time: &EventTime,
     is_all_day: bool,
     operation: AccountOperation,
-) -> Result<LocalDateTime, AccountError> {
+) -> Result<(LocalDateTime, Option<String>), AccountError> {
     let wall = match parse_time(time, "start", is_all_day, operation)? {
         // JSCalendar has no DATE type: RFC 8984 `start` is always a
         // LocalDateTime, and an all-day event is midnight on its date with
@@ -1861,16 +1862,132 @@ pub(super) fn jmap_time_from_shared(
         // the same way.
         Moment::Date(date) => date.to_datetime(civil::Time::MIN),
         Moment::Local(datetime) => datetime,
-        // Rendered in the value's own offset, not normalized to UTC: the
-        // JSCalendar `timeZone` property carries the zone separately, so the
-        // wall clock is what belongs in the LocalDateTime.
-        // A numeric offset yields the wall clock directly. A `Z` suffix is
-        // rejected by the civil parser (Temporal reads it as an unknown
-        // offset), so route that through the instant and read it back at UTC.
-        Moment::Instant(_) => time.local_datetime().expect("parsed offset wall clock"),
+        Moment::Instant(instant) => instant_wall(time, instant, operation)?,
     };
-    LocalDateTime::from_civil(wall)
-        .map_err(|error| malformed_time(operation, "start", error.into()))
+    let start = LocalDateTime::from_civil(wall)
+        .map_err(|error| malformed_time(operation, "start", error.into()))?;
+    Ok((start, wire_time_zone(time).map(str::to_owned)))
+}
+
+/// The JSCalendar `timeZone` written beside `start`.
+///
+/// An explicit instant with no zone annotation is written in `Etc/UTC`: the
+/// wire `start` is a wall clock, and leaving `timeZone` null would make a
+/// `09:00+01:00` meeting floating, shown at 09:00 in every viewer's zone, when
+/// an Outlook user expects it at the instant they set. Every other start keeps
+/// its own annotation. The recurrence `UNTIL` conversion reads the zone
+/// through here too, so it is taken in the clock the series is written in.
+pub(super) fn wire_time_zone(start: &EventTime) -> Option<&str> {
+    match start.timezone() {
+        None if start.instant().is_some() => Some("Etc/UTC"),
+        zone => zone,
+    }
+}
+
+/// The wall clock an explicit-instant `start` is written as, in the zone
+/// `wire_time_zone` sends beside it, so the server resolves the same instant.
+///
+/// A known zone takes the instant's wall clock in that zone, whatever numeric
+/// offset the value was spelled in: writing the value's own clock under a zone
+/// whose offset differs at that instant would move the meeting. JSCalendar
+/// resolves a repeated wall clock to its earlier instant, so a start in the
+/// second pass of a fall-back hour cannot be written in its zone and is
+/// refused; rewriting it in UTC instead would silently drop the zone the
+/// series recurs in. An unknown zone name is kept with the value's own wall
+/// clock, the only clock the caller stated, matching the wall-clock arithmetic
+/// unknown zones get elsewhere. No zone means UTC.
+fn instant_wall(
+    time: &EventTime,
+    instant: Timestamp,
+    operation: AccountOperation,
+) -> Result<civil::DateTime, AccountError> {
+    match time.timezone() {
+        None => Ok(Offset::UTC.to_datetime(instant)),
+        Some(name) => {
+            let Some(zone) = known_zone(Some(name)) else {
+                return Ok(time.local_datetime().expect("parsed offset wall clock"));
+            };
+            let wall = zone.to_datetime(instant);
+            if resolve_wall(wall, Some(&zone)) != Some(instant) {
+                return Err(unsupported(
+                    operation,
+                    "JMAP calendar event `start` falls in the repeated hour of a daylight-saving change in its time zone; JSCalendar resolves that wall clock to the earlier hour",
+                ));
+            }
+            Ok(wall)
+        }
+    }
+}
+
+/// Whether writing `start` moves its wall clock off the one the caller
+/// spelled: an explicit instant written in a zone whose offset differs from
+/// the value's own.
+fn start_clock_moves(start: &EventTime) -> bool {
+    let Some(instant) = start.instant() else {
+        return false;
+    };
+    let written = match start.timezone() {
+        None => Some(Offset::UTC.to_datetime(instant)),
+        Some(name) => known_zone(Some(name)).map(|zone| zone.to_datetime(instant)),
+    };
+    written.is_some_and(|written| Some(written) != start.local_datetime())
+}
+
+/// Refuse a write whose `start` is moved onto another wall clock while
+/// RDATE or EXDATE keys ride with the series.
+///
+/// The keys are copied to `recurrenceOverrides` verbatim, and a JSCalendar
+/// override key is a LocalDateTime in the series' own clock. A caller that
+/// spelled the start as `09:00+01:00` with no zone and excluded the
+/// `09:00` occurrence has the series written at `08:00` in `Etc/UTC`; the
+/// copied exclusion then names no occurrence and the cancelled meeting
+/// comes back. Which clock a shared key is in is not defined, so no rekeying
+/// is attempted: the write is refused. `supplied` is the recurrence the write
+/// sends. With none, `stored` is the series it keeps, whose `recurrenceOverrides`
+/// and `excludedDates` keys are in the stored clock: those are only at risk when
+/// the written `start` and `timeZone` differ from the stored pair, so a write
+/// that lands on the stored clock passes however its start was spelled.
+pub(super) fn refuse_rekeyed_overrides(
+    start: Option<&EventTime>,
+    supplied: Option<&EventRecurrence>,
+    stored: Option<&JmapCalendarEvent>,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    let Some(start) = start.filter(|start| start_clock_moves(start)) else {
+        return Ok(());
+    };
+    let keyed = match supplied {
+        Some(recurrence) => !recurrence.rdate.is_empty() || !recurrence.exdate.is_empty(),
+        None => stored.is_some_and(|event| {
+            let has_keys = |name| {
+                event
+                    .property(name)
+                    .and_then(Value::as_object)
+                    .is_some_and(|keys| !keys.is_empty())
+            };
+            let Ok((wire_start, wire_zone)) = jmap_time_from_shared(start, false, operation) else {
+                // The writer refuses this start itself.
+                return false;
+            };
+            let stored_pair = (
+                event
+                    .property("start")
+                    .and_then(Value::as_str)
+                    .and_then(|value| value.parse::<LocalDateTime>().ok())
+                    .map(|value| value.civil()),
+                event.property("timeZone").and_then(Value::as_str),
+            );
+            let moved = stored_pair != (Some(wire_start.civil()), wire_zone.as_deref());
+            moved && (has_keys("recurrenceOverrides") || has_keys("excludedDates"))
+        }),
+    };
+    if keyed {
+        return Err(unsupported(
+            operation,
+            "JMAP calendar event `start` is written on a different wall clock than its offset spells, which would orphan the series' recurrence date keys; give the start in its time zone",
+        ));
+    }
+    Ok(())
 }
 
 // The JSCalendar event-query `after`/`before` filter conditions are

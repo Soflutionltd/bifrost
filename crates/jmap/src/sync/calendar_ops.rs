@@ -219,6 +219,12 @@ pub(crate) fn create(
             event.is_all_day(),
             AccountOperation::EventCreate,
         )?;
+        refuse_rekeyed_overrides(
+            Some(&event.start),
+            Some(&event.recurrence),
+            None,
+            AccountOperation::EventCreate,
+        )?;
         validate_shared_attendees(&event.attendees, AccountOperation::EventCreate)?;
         let mut set = CalendarEventSet::new();
         let create_id = set.create_item(jmap_create_from_event(
@@ -309,6 +315,12 @@ pub(crate) fn update(
                 AccountOperation::EventUpdate,
             )?;
         }
+        refuse_rekeyed_overrides(
+            patch.start.as_ref(),
+            patch.recurrence.as_ref(),
+            current.as_ref().map(|(raw, _)| raw),
+            operation,
+        )?;
         if let Some(attendees) = &patch.attendees {
             validate_shared_attendees(attendees, AccountOperation::EventUpdate)?;
         }
