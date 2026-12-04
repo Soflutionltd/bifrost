@@ -467,18 +467,29 @@ pub(crate) async fn update(
     // read supplies content only; it never replaces the caller's validator.
     let current =
         fetch_graph_event(&account, &event_calendar_id, &native_event_id, operation).await?;
+    let legacy_etag = current
+        .change_key
+        .as_deref()
+        .map(super::inventory::graph_change_key_etag);
+    // The fetched bounds judge a one-bound patch only when the write is
+    // guarded by this snapshot: with no caller version (the write then sends
+    // the fetched change key, or goes unconditional), or with a caller version
+    // naming this very snapshot. A caller version from an older read skips the
+    // check, so the stale edit is reported as the conflict it is by
+    // `If-Match`, not as a range error against bounds the caller never saw.
+    let snapshot_written = etag.is_none_or(|caller| legacy_etag.as_deref() == Some(caller));
     let series = CurrentSeries {
         recurrence: current.recurrence.as_ref(),
         time_zone: current.original_start_time_zone.as_deref(),
         start: current.start.as_ref(),
         is_all_day: current.is_all_day,
+        stored_bounds: snapshot_written.then_some(StoredBounds {
+            start: current.start.as_ref(),
+            end: current.end.as_ref(),
+        }),
     };
     let body = graph_event_from_patch(&patch, series)?;
     let path = event_url(&account, &event_calendar_id, &native_event_id);
-    let legacy_etag = current
-        .change_key
-        .as_deref()
-        .map(super::inventory::graph_change_key_etag);
     let etag = etag.or(legacy_etag.as_deref());
     let result = if let Some(etag) = etag {
         account
@@ -1046,6 +1057,63 @@ struct CurrentSeries<'a> {
     start: Option<&'a GraphDateTime>,
     /// The event's `isAllDay` as fetched.
     is_all_day: Option<bool>,
+    /// The fetched bounds a one-bound patch is ordered against, present only
+    /// when the write is guarded by the snapshot they were read from.
+    stored_bounds: Option<StoredBounds<'a>>,
+}
+
+/// The fetched event's bounds, as Graph projected them in UTC.
+#[derive(Debug, Clone, Copy)]
+struct StoredBounds<'a> {
+    start: Option<&'a GraphDateTime>,
+    end: Option<&'a GraphDateTime>,
+}
+
+/// The instant a serialized Graph time names, or `None` when this crate
+/// cannot establish the one Graph will read: a zone it cannot resolve
+/// (an unmapped Windows id, `tzone://Microsoft/Custom`), or a wall clock in a
+/// daylight-saving fold or gap, which Graph may resolve differently. A
+/// Windows id resolves through its canonical IANA row, the zone Graph reads.
+fn wire_instant(time: &GraphDateTime) -> Option<jiff::Timestamp> {
+    let value = EventTime::from_observed(time.date_time.clone()?, time.time_zone.clone());
+    match value.kind() {
+        bifrost_types::EventTimeKind::Offset(at) => Some(at),
+        bifrost_types::EventTimeKind::Zoned(local) => {
+            crate::calendar::time_zone::resolve_time_zone(value.timezone()?)?
+                .to_ambiguous_timestamp(local)
+                .unambiguous()
+                .ok()
+        }
+        _ => None,
+    }
+}
+
+/// A timed patch moving one bound, ordered against the other bound as
+/// stored. The sent value is judged as it goes on the wire (mode conversion
+/// and Windows zone mapping applied), and only an inversion both sides
+/// establish is refused, as `Request(Malformed)` like an inverted pair: an
+/// Outlook user cannot drag an end before its start, and Graph would refuse
+/// the write anyway. Anything this crate cannot resolve is left to Graph.
+fn reject_inverted_one_bound(
+    start: Option<&GraphDateTime>,
+    end: Option<&GraphDateTime>,
+    stored: StoredBounds<'_>,
+) -> Result<(), AccountError> {
+    let (start, end) = match (start, end) {
+        (Some(start), None) => (Some(start), stored.end),
+        (None, Some(end)) => (stored.start, Some(end)),
+        _ => return Ok(()),
+    };
+    if let (Some(start), Some(end)) = (start.and_then(wire_instant), end.and_then(wire_instant))
+        && end < start
+    {
+        return Err(graph_error::invalid_argument_account_error(
+            AccountOperation::EventUpdate,
+            "end",
+            "Graph event end must follow start in the same time domain",
+        ));
+    }
+    Ok(())
 }
 
 impl CurrentSeries<'_> {
@@ -1267,6 +1335,18 @@ fn graph_event_from_patch(
         ));
     }
     let effective_all_day = requested_all_day.unwrap_or(stored_all_day);
+    // One all-day bound in the stored all-day mode is refused for the same
+    // reason: Graph wants both at midnight in one zone, and neither the
+    // untouched bound's zone nor (from the UTC-projected read) its civil date
+    // is known here, so the sent date could name another zone or an empty
+    // range. The caller restates both bounds, as for a mode change.
+    if effective_all_day && (patch.start.is_some() != end.is_some()) {
+        return Err(unsupported_error(
+            AccountOperation::EventUpdate,
+            "Graph all-day event bounds must be changed together: send both start and end"
+                .to_string(),
+        ));
+    }
     // The recurrence is anchored on the start as it is sent, after the
     // all-day conversion: a date sent as a timed midnight, or a timed value
     // sent as a date, sits on the date it is emitted with.
@@ -1280,6 +1360,14 @@ fn graph_event_from_patch(
     // conversion made between the fetch and this write be undone by a flag
     // alone; a metadata-only patch never flips the mode as a side effect.
     let is_all_day_out = both_bounds.then_some(effective_all_day);
+    let start_out = patch
+        .start
+        .as_ref()
+        .map(|time| graph_time(time, effective_all_day));
+    let end_out = end.map(|time| graph_time(time, effective_all_day));
+    if let Some(stored) = series.stored_bounds {
+        reject_inverted_one_bound(start_out.as_ref(), end_out.as_ref(), stored)?;
+    }
     Ok(GraphEventPatch {
         subject: patch.title.clone().map(|value| match value {
             Some(value) => Value::String(value),
@@ -1301,11 +1389,8 @@ fn graph_event_from_patch(
             }),
             None => Value::Null,
         }),
-        start: patch
-            .start
-            .as_ref()
-            .map(|time| graph_time(time, effective_all_day)),
-        end: end.map(|time| graph_time(time, effective_all_day)),
+        start: start_out,
+        end: end_out,
         is_all_day: is_all_day_out,
         show_as: patch
             .availability
@@ -2301,32 +2386,108 @@ mod tests {
                 },
                 all_day,
             ),
+            // One all-day bound in the stored all-day mode: the untouched
+            // bound's zone and civil date are unknown, so it is refused too.
+            (
+                EventPatch {
+                    is_all_day: Some(true),
+                    end: Some(date("2026-06-04")),
+                    ..EventPatch::default()
+                },
+                all_day,
+            ),
+            (
+                EventPatch {
+                    start: Some(date("2026-06-02")),
+                    ..EventPatch::default()
+                },
+                all_day,
+            ),
         ];
         for (patch, series) in refusals {
-            let error = graph_event_from_patch(&patch, series).expect_err("partial conversion");
+            let error = graph_event_from_patch(&patch, series).expect_err("partial all-day patch");
             assert_eq!(
                 error.kind(),
                 &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
             );
         }
-        let restated = graph_event_from_patch(
-            &EventPatch {
-                is_all_day: Some(true),
-                end: Some(date("2026-06-04")),
+    }
+
+    #[test]
+    fn a_one_bound_timed_patch_is_ordered_against_the_stored_bound() {
+        let stored_start = graph_time("2026-07-01T14:00:00.0000000");
+        let stored_end = graph_time("2026-07-01T15:00:00.0000000");
+        let series = CurrentSeries {
+            is_all_day: Some(false),
+            stored_bounds: Some(StoredBounds {
+                start: Some(&stored_start),
+                end: Some(&stored_end),
+            }),
+            ..CurrentSeries::default()
+        };
+        let oslo =
+            |value: &str| EventTime::from_observed(value.to_string(), Some("Europe/Oslo".into()));
+        let malformed = |patch: EventPatch, series| {
+            let error = graph_event_from_patch(&patch, series).expect_err("inverted bound");
+            assert!(
+                matches!(error.kind(), bifrost_types::AccountErrorKind::Request(_)),
+                "{error:?}"
+            );
+        };
+        // 15:30 Oslo is 13:30 UTC, before the stored 14:00 UTC start.
+        malformed(
+            EventPatch {
+                end: Some(oslo("2026-07-01T15:30:00")),
                 ..EventPatch::default()
             },
-            all_day,
-        )
-        .expect("same-mode end edit");
-        let value = serde_json::to_value(&restated).expect("patch json");
-        assert_eq!(value.get("isAllDay"), None);
-        assert_eq!(
-            value
-                .get("end")
-                .and_then(|end| end.get("dateTime"))
-                .and_then(Value::as_str),
-            Some("2026-06-04T00:00:00.0000000")
+            series,
         );
+        // 17:30 Oslo is 15:30 UTC, past the stored 15:00 UTC end.
+        malformed(
+            EventPatch {
+                start: Some(oslo("2026-07-01T17:30:00")),
+                ..EventPatch::default()
+            },
+            series,
+        );
+        // Ordered by instant, not by wall clock: 16:30 Oslo is 14:30 UTC.
+        graph_event_from_patch(
+            &EventPatch {
+                end: Some(oslo("2026-07-01T16:30:00")),
+                ..EventPatch::default()
+            },
+            series,
+        )
+        .expect("end after the stored start");
+        // A write not guarded by the fetched snapshot is left to Graph.
+        graph_event_from_patch(
+            &EventPatch {
+                end: Some(oslo("2026-07-01T15:30:00")),
+                ..EventPatch::default()
+            },
+            CurrentSeries {
+                stored_bounds: None,
+                ..series
+            },
+        )
+        .expect("unchecked without a guarded snapshot");
+        // A wall clock in a fall-back fold may be read either way by Graph:
+        // 02:30 Oslo on 2026-10-25 is 00:30 or 01:30 UTC.
+        let folded_start = graph_time("2026-10-25T01:00:00.0000000");
+        graph_event_from_patch(
+            &EventPatch {
+                end: Some(oslo("2026-10-25T02:30:00")),
+                ..EventPatch::default()
+            },
+            CurrentSeries {
+                stored_bounds: Some(StoredBounds {
+                    start: Some(&folded_start),
+                    end: None,
+                }),
+                ..series
+            },
+        )
+        .expect("a folded wall clock is left to Graph");
     }
 
     #[test]
@@ -2700,6 +2861,7 @@ mod tests {
             time_zone: Some("UTC"),
             start: Some(&fetched),
             is_all_day: Some(false),
+            stored_bounds: None,
         };
 
         let anchored = graph_event_from_patch(&patch, series).expect("series start anchors");
@@ -2885,9 +3047,15 @@ mod tests {
             time_zone: Some("Pacific Standard Time"),
             ..CurrentSeries::default()
         };
-        // A start-only patch keeps the stored mode, so each case runs
-        // against a series already in the mode it emits.
-        let all_day = utc_start("2026-03-09");
+        // Each case runs against a series already in the mode it emits; an
+        // all-day move restates both bounds, which Graph needs together.
+        let all_day = EventPatch {
+            end: Some(EventTime::from_observed(
+                "2026-03-10".to_string(),
+                Some("UTC".to_string()),
+            )),
+            ..utc_start("2026-03-09")
+        };
         let stored_all_day = CurrentSeries {
             is_all_day: Some(true),
             ..series
@@ -2897,6 +3065,7 @@ mod tests {
 
         let timed = EventPatch {
             is_all_day: Some(false),
+            end: None,
             ..all_day
         };
         let patch = graph_event_from_patch(&timed, series).expect("patch payload");
@@ -3156,6 +3325,7 @@ mod tests {
             time_zone: None,
             start: Some(&stored_start),
             is_all_day: Some(false),
+            stored_bounds: None,
         };
         let end = |rrule: &str, series| {
             let patch = graph_event_from_patch(&restated(rrule), series).expect("patch payload");
@@ -3622,6 +3792,55 @@ mod tests {
                 .expect("patch body is json");
         assert_eq!(body["start"]["dateTime"], "2026-06-02T12:00:00");
         assert!(body.get("end").is_none());
+    }
+
+    /// An end-only patch is ordered against the fetched start only when the
+    /// write is guarded by that fetch: with no caller version it is refused
+    /// before the write, while a caller version from an older read is sent
+    /// so `If-Match` reports the conflict rather than a range error.
+    #[tokio::test]
+    async fn update_orders_one_bound_only_against_the_snapshot_it_writes_over() {
+        let fetched = json!({
+            "id": "e1",
+            "changeKey": "ck2",
+            "isAllDay": false,
+            "start": {"dateTime": "2026-07-01T14:00:00.0000000", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-07-01T15:00:00.0000000", "timeZone": "UTC"},
+        });
+        let inverted = |expected_version| EventPatch {
+            end: Some(timed("2026-07-01T13:30:00")),
+            expected_version,
+            ..EventPatch::default()
+        };
+
+        let (account, script) = scripted_search_account_pages(vec![fetched.clone(), json!({})]);
+        let error = update(account, EventId("calendar::e1".to_string()), inverted(None))
+            .await
+            .expect_err("an end before the stored start");
+        assert!(
+            matches!(error.kind(), bifrost_types::AccountErrorKind::Request(_)),
+            "{error:?}"
+        );
+        assert_eq!(script.requests().len(), 1);
+
+        let (mut account, script) = scripted_search_account_pages(vec![fetched, json!({})]);
+        account.capabilities.mutation.concurrency =
+            bifrost_types::MutationConcurrency::ExpectedVersion(
+                bifrost_types::VersionedDoors::EVENT_UPDATE,
+            );
+        let stale = bifrost_types::ServerVersion::etag(
+            bifrost_types::Protocol::Graph,
+            bifrost_types::ObjectType::CalendarEvent,
+            "W/\"ck1\"",
+        );
+        update(
+            account,
+            EventId("calendar::e1".to_string()),
+            inverted(Some(stale)),
+        )
+        .await
+        .expect("a stale caller version is left to If-Match");
+        assert_eq!(script.requests().len(), 2);
     }
 
     /// An empty end alone is not a time change: it must neither be sent nor

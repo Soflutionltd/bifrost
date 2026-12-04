@@ -665,7 +665,19 @@ date. An Outlook editor holds both bounds while "All day" is toggled and can
 restate them. A partial patch in the stored mode sends no `isAllDay`, so a
 conversion made between the fetch and the write is not undone by a flag
 alone; a startless recurrence replacement is therefore always in the stored
-mode, and its timed `UNTIL` is judged against the stored clock.
+mode, and its timed `UNTIL` is judged against the stored clock. A patch
+carrying exactly one all-day bound is `Unsupported` even in the stored mode,
+for the same reason: neither the untouched bound's zone nor its civil date is
+known, so the sent date could name another zone or an empty range. A timed
+patch carrying one bound is ordered against the other bound as fetched, by the
+instant the sent value names on the wire (after mode conversion and Windows
+zone mapping, a Windows id read through its canonical IANA row), and an
+inversion is `Request(Malformed)` like an inverted pair. The check runs only
+when the write is guarded by that fetch (no caller version, or a caller
+version equal to the fetched change key's etag), so a stale caller version
+reaches `If-Match` and is reported as a conflict; and only when both instants
+are established, so an unmapped zone or a wall clock in a daylight-saving
+fold or gap is left to Graph.
 Graph and public-folder EWS reads retain provider timezone names, while range
 and recurrence writers consume the shared parsed clock rather than re-parsing
 its spelling. An `EventId` without

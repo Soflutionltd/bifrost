@@ -468,20 +468,14 @@ face.
   whose `h=` covers a present Bcc field. The same holds on the raw lane. Needs
   a ruling: keep stripping (privacy wins, signature breaks), refuse such a
   message, or send it with the Bcc field intact.
-- **Two header splitters still run their own blank-line scan.**
-  `bifrost_mime::split_header_block` is now the submission split, but
-  `split_entity` (`crates/mime/src/wire.rs`) repeats the tolerant parser's
-  rule and `splice_headers` (`crates/jmap/src/sync/pim/draft_edit.rs`) walks
-  lines itself, as does Gmail's date restamper
-  (`crates/google/src/account/pim/compose.rs`), which refuses an unsigned
-  draft without a real LF or CRLF separator. Each has its own policy for a
-  missing separator; folding them onto the shared scan needs those policies
-  stated first.
-- **bifrost-smtp and bifrost-mime mint Message-IDs under different literal
-  policies.** The smtp builder fails `InvalidInput` for a domain-literal author
-  unless the caller supplies `message_id_domain`; `generate_message_id` falls
-  through to the account default, then `localhost`. Pick one rule for a
-  literal author, or state why the builder, with no account default, differs.
+- **An internationalized author domain mints differently in smtp and mime.**
+  bifrost-smtp's builder A-labels a U-label author or override domain
+  (`idna::domain_to_ascii`) before the shared `message_id_domain` test;
+  `generate_message_id` has no IDNA step, so a U-label author falls through to
+  the account default. UTS 46 processing also folds case and drops ignored
+  code points, so smtp can turn a domain that is not usable as written into
+  one that is. Needs a ruling: A-label in both (with a check that the A-label
+  round-trips to the input), or neither.
 
 - **Coalesced acks can make an incomplete baseline durable.** A consumer that
   acknowledges a later change page without committing a walk's earlier pages

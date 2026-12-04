@@ -498,16 +498,18 @@ message whose only Message-ID is a bare (non-angle) value is sent as given
 and correlates by an `imaplocal1:` token, though the bytes do carry an id
 other readers accept.
 
-## BUG-750 - The Message-ID generator mangles an address-literal domain
+## BUG-761 - A JMAP draft replacement mints under the last of several raw From fields
 
-**Reported by:** codex spar of T-receipt, lateral (source-traced).
+**Reported by:** codex spar of T-mime3, lateral (source-traced, not tested).
 
-`generate_message_id` (`crates/mime/src/render.rs`) filters the From domain
-down to `atext` and dots, so `user@[IPv6:2001:db8::1]` yields an id under
-`IPv62001db81`: syntactically valid, but a domain nobody owns. It is now also
-written into a `draft_send` draft that carried no Message-ID, besides
-composed messages. An address literal should map to a known-valid domain
-(the account default's, else `localhost`), not to its stripped characters.
+`mint_message_id` (`crates/jmap/src/sync/pim/draft_update.rs`) takes the
+author from `Email.from`, which RFC 8621 defines as the LAST From header
+field. A stored draft with two From fields (`a@one.test`, then `b@two.test`)
+reads as a single author, so the replacement's id is minted under
+`two.test`, while both writers carry every raw From field (the splice keeps
+them; `write_rebuilt` copies them through `carried_top_level_headers`). The
+single-author rule should judge the From fields the replacement will emit,
+e.g. through `header:From:all` or the blob the splice already downloads.
 
 ## BUG-641 - JMAP duration grammar refuses week combinations RFC 8984 may allow
 
@@ -604,19 +606,35 @@ Exchange start-month phase model does not. A live write of such a series, read
 back with its occurrences, decides which phase Graph counts from, and then
 whether a phase-aware walk can refuse these too.
 
-## BUG-751 - A Graph patch that flips isAllDay without a start sends the flag alone
+## BUG-763 - A Graph all-day write with both bounds is not checked for one zone
 
-**Reported by:** T-gmisc2 spar (codex), lateral. Read from source, not run.
+**Reported by:** T-gbound spar (codex), lateral. Read from source, not run.
 
-A patch setting `is_all_day` (or an end-only patch whose end infers a mode
-change) with no `start` and `end` sends `isAllDay` alone
-(`graph_event_from_patch`, `crates/graph/src/account/calendar.rs`). Graph
-requires an all-day event's start and end at midnight in one zone, and the
-reverse change leaves the timed start and duration unspecified, so the write is
-refused by Graph or coerced into times nobody chose. A startless recurrence
-replacement in the same patch also judges a timed `UNTIL` against a midnight
-clock the patch never sends. Likely answer: refuse a mode change without both
-endpoints as `Request(Malformed)`, unless a complete conversion is defined.
+Graph wants an all-day event's start and end at midnight in the same zone.
+`graph_time` (`crates/graph/src/account/calendar.rs`) writes each all-day
+bound in its own zone (an unzoned one as UTC), and neither create nor a
+two-bound patch compares the two emitted zones: `validate_end` on two dates
+checks only their order. A start in `Europe/Oslo` with an unzoned end goes out
+as two different zones. Whether Graph refuses it or shifts a bound is
+unverified; the client could refuse it before I/O, or write the date pair in
+one zone.
+
+## BUG-760 - The Graph REST read takes a stored all-day bound's date from its UTC projection
+
+**Reported by:** T-gallday spar (codex), lateral. Unverified against a live
+server: hermetic tests cannot settle it.
+
+`event_time` and `RecurrenceAnchor::of_stored_start`
+(`crates/graph/src/calendar/recurrence.rs`) read an all-day bound fetched under
+`Prefer: outlook.timezone="UTC"` by taking its date directly. If Graph projects
+a Tokyo all-day Monday as Sunday 15:00 UTC, the row and a startless
+replacement's anchor are a day early; the EWS reader already handles all-day
+reads differently (reference/graph.md). A live fetch of a non-UTC all-day
+event under that `Prefer` decides whether the REST read needs the same
+treatment. Until it is settled a patch carrying one all-day bound is refused
+`Unsupported` (`graph_event_from_patch`); with the stored civil date and zone
+established, such a patch could be written in the untouched bound's zone and
+ordered against it.
 
 ## BUG-666 - A loss drained at detach before a queued reset is refused stale after it
 
