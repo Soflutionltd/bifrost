@@ -150,6 +150,16 @@ pub async fn drive_changes_stream(
         });
     }
     let from_registry = cursors.snapshot(&scope).as_ref() == Some(&cursor);
+    // A deferred turn returns before the establishment-window check below, on
+    // purpose: a scope whose window was voided is restarted by its first
+    // undeferred turn, not by a deferred one. On IMAP, the only provider that
+    // defers, `defer_changes` implies `defer_establishment` for the same
+    // capacity state, so a restart raised here would be declined by recovery
+    // and re-raised by every poll, each time broadcasting `Terminated`,
+    // without running any sooner. A downstream provider that defers changes
+    // while establishment could proceed also waits for its next undeferred
+    // turn. That is the chosen engine policy: a voided window only delays
+    // liveness, because its acknowledgements write nothing.
     let request = boundary.peek();
     if matches!(request, BoundaryRequest::Pause | BoundaryRequest::Stop) {
         return Ok(refused_activity_outcome(request));

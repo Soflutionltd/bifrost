@@ -274,8 +274,19 @@ holds the lock from its open through the swap and the close of what it replaced,
 so detach takes it around its load and close: an in-flight reattach finishes
 first and detach then closes its replacement, and one that has not opened yet
 waits, sees the cancelled shutdown token, and opens nothing. On a lock-wait
-timeout the close proceeds without the lock, with a warning, so the race reopens
-only for a reattach that has overrun both the writer phase and the lock wait.
+timeout the close proceeds without the lock, with a warning. Which account it
+closes stays exact even then: detach sets the slot's cutover seal
+(`AccountSlot::cutover_sealed`) before it cancels the token, and a reattach
+swaps `current` only under that seal while it is unset, so an overrunning
+reattach either swapped first (detach loads and closes its replacement, and the
+reattach closes the old account) or finds the slot sealed and unwinds as an
+abort, closing its own replacement and returning an error. The membership read
+that most often overruns (it takes no cancellation arm) is followed by a
+shutdown check of its own, so such a reattach asks the replacement for no push
+and deletes none of the old subscriptions. What the lock still orders is push
+teardown, which a timed-out wait skips and reports unconfirmed; and an aborted
+reattach's provisional-row rollback is a writer request, so once detach has
+stopped the writer it is best-effort.
 
 The per-phase budget is not a nicety. A shared deadline silently zeroes whichever
 phase runs last, so a provider stream that neither yields nor ends - on any
@@ -786,11 +797,14 @@ discharges a scope's provisional state whichever attempt owns it only after a
 change-cursor acknowledgement is validated and durable. Rejected, withheld or
 failed acknowledgements preserve abort ownership. A durable backfill checkpoint
 does not promote the provisional change cursor for the same scope. An
-already-persisted change publication also counts as durable, but it wrote
-nothing now, so it promotes the row only when the row is byte-equal to its
-cursor: the writer keeps the cursor it wrote beside each provisional mark, and
-a reattach may have replaced the acknowledged row since. A replaced row stays
-abort-owned. Rollback removes ownership only after its cursor delete succeeds; a failed
+already-persisted change publication is answered durable, but it wrote
+nothing now and promotes nothing: its watermark says only that a write at or
+past it landed, which is no evidence about the row in place, and stripping
+ownership on it would keep a pending cutover verdict or an abort from deleting
+a row the cutover never installed. Nothing is lost: the write that moved the
+watermark already promoted the row, a later reattach insert keeps an unowned
+row, and every writer delete of an unowned row sits behind a fence raise that
+answers such a replay `Unknown`. Rollback removes ownership only after its cursor delete succeeds; a failed
 delete leaves the row owned for a later abort, claim, commit or acknowledgement.
 A scope reset likewise releases ownership only after its change-cursor delete
 succeeds. A failed debt-ledger write, backfill delete or change-cursor delete
@@ -972,8 +986,15 @@ fence), so neither walks under a deletion's fence. Pinned by
 retirement landing while the insert is queued or in the store write leaves a
 durable row until the retirement's queued purge removes it, so a process exit
 first keeps it. That is not the reattach's: a retirement is in memory until
-the writer records its purge mark, and a live `PersistEstablished` or an
-acknowledgement queued ahead of the same deletion leaves the same row.
+the writer records its purge mark, and a live `PersistEstablished` queued ahead
+of the same deletion leaves the same row. An acknowledgement whose claim lookup
+runs after the retirement does not: the lookup checks the scope fence the
+retirement raised; one whose lookup passed before it and whose write is in the
+store when it lands leaves the same row as any in-flight write. Neither
+`ReattachInsert` nor `PersistEstablished` checks the lifecycle it was produced
+under at dispatch, so the queued half of the window is open; a write already in
+the store when the retirement lands has no durable ordering point against it
+under the current retirement ordering.
 
 An aborted swap (store failure or old-handle teardown
 failure) compensates by deleting exactly those freshly created rows, so a
@@ -2653,6 +2674,13 @@ returns - records no loss and requests no discard; before the flag, the two
 halves of that window already had one outcome (a request the departed writer
 could not act on, or no sweep at all because the receiver's weak handle no
 longer upgrades), and the flag makes the whole window behave like its end.
+Only the sweep goes inert: the same departure still disturbs every open
+establishment window, because a replacement acknowledging past a fusion
+prefix only the departed receiver held must stay refused. What the departing
+consumer itself acknowledged before it dropped the receiver is not refused for
+that: the window is judged when an acknowledgement is submitted (see the
+establishment window rules), so the position lands if the writer still settles
+the request.
 The ORDERING that puts the flag there - `begin_teardown` above the boundary
 `Stop`, the shutdown cancel and the worker awaits, with no await between the
 slot removal and it - is pinned separately from the flag's effect, by
@@ -5171,7 +5199,28 @@ one-acknowledger contract. Then:
   claim, fence or watermark is consulted, in the same ledger transition as the
   claim lookup (`claim_checkpoint_unless_void`), so neither a later row's
   watermark nor a disturbance landing mid-lookup can answer it durable: no row,
-  no proof, the receipt's debt re-imported;
+  no proof, the receipt's debt re-imported. "Void" is judged when the consumer
+  SUBMITS the acknowledgement (`WriterHandle::ack`, under the coverage guard,
+  carried as `AckRequest::admitted_whole`), not when the writer reaches it: an
+  acknowledgement submitted before the disturbance is not refused for it, so a
+  sole consumer that acknowledges `Done` and then drops its receiver during a
+  detach keeps the position (once the writer settles the request) instead of
+  paying the next attachment a re-walk. Its retired claim is answered from the
+  receipt or the folded watermark. Under the one-acknowledger contract only an
+  acknowledgement submitted after the departure can be a successor's past a
+  prefix the departed receiver held; admission carries no receiver identity,
+  so a replacement that acknowledges while the previous acknowledger is still
+  live is outside that contract and is admitted. Each request is judged on its
+  own, so a retry submitted later is judged again. An admitted acknowledgement
+  answered `AlreadyPersisted` (a later row landed first, its own exact cursor
+  possibly never) is remembered as landed, so its retry gets the same answer;
+  a void publication can therefore now be written or answered durable when the
+  disturbance landed between submission and dispatch, not only during the
+  store write. A handle built without the coverage (test
+  doubles) leaves the judgment at dispatch. Pinned by
+  `an_acknowledgement_submitted_before_a_departure_commits`,
+  `an_acknowledgement_submitted_after_a_departure_is_still_void` and
+  `an_admitted_replay_answered_durable_stays_durable_on_retry`;
 - the window closes only when a change row numbered at or above the walk's
   terminal `Done` is durably written undisturbed. An intermediate page's row
   certifies only its own prefix. A void publication whose write landed anyway
@@ -5180,13 +5229,22 @@ one-acknowledger contract. Then:
   before;
 - a reset, lineage begin or account reset clears the scope's state.
 
-Residuals: the restart rides a live drive, so a scope with none running (its
-poll task terminally parked, or every turn deferred by `defer_changes`) keeps
-its voided in-memory cursor until one runs (nothing durable advances
-meanwhile); and a reattach's cutover admission does not consult the window, so
-a voided staged cursor is installed and only its first drive restarts it.
-Refusing it at admission instead would leave the scope cursorless with nothing
-owed to re-establish it. Pinned by
+The restart rides the scope's first admitted, undeferred drive, and that is a
+decision, not a gap. Its acknowledgements write nothing meanwhile, so waiting
+costs liveness only. A turn deferred by `defer_changes` returns before the
+check: on IMAP, the only provider that defers, a deferred changes turn means
+establishment is deferred too for the same capacity state, so asking there
+would broadcast `Terminated` and raise a declined recovery on every poll
+without restarting any sooner. A downstream provider that defers changes while
+establishment could proceed also waits for its next undeferred turn. A
+terminally parked poll task does not restart a voided scope: a receiver
+departure is no reason to retry a provider failure already classified
+terminal, and a reattach clears the park. A reattach's cutover admission does
+not consult the window either, so a voided staged cursor is installed and its
+first admitted drive restarts it before opening the provider stream. Refusing
+it at admission would leave the scope cursorless unless recovery then owned and
+re-offered the missing establishment. Keeping it keeps the existing retry path,
+and the void window still blocks its acknowledgements. Pinned by
 `a_quiet_drive_restarts_its_scope_when_the_window_is_voided`,
 `a_drive_starting_on_a_voided_window_restarts_without_polling`,
 `another_scopes_disturbance_leaves_the_drive_running`,
@@ -5870,7 +5928,12 @@ account-wide `RestartAccount` exhaustion tail applies the same rule to its last
 error: terminal and existing operator-attention errors stay intact, while retry,
 reconciliation, and other engine-action errors become account-scope operator
 attention because no automatic action remains. The tail then pauses with
-`PauseReason::RetryBudgetExhausted`. A push fault on the final attempt's
+`PauseReason::RetryBudgetExhausted`. Before it publishes anything it takes the
+reopen lock and rechecks the request (stamp, scope attribution, and for an
+unstamped request the generation installed when the restart began), as the
+wait-allowance give-up does: a request whose account another replacement took
+over meanwhile is satisfied, not failed, so it neither terminates nor pauses
+the replacement. A push fault on the final attempt's
 recreate ask does not reach this tail: that attempt commits with push polled
 (see the reopen asks under push subscriptions).
 Account exhaustion then publishes
