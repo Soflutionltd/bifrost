@@ -569,16 +569,18 @@ async fn a_reattach_dropped_after_creating_replacement_subscriptions_retires_the
     engine.detach(&id).await.expect("detach");
 }
 
-/// Same defect one await earlier: the future is dropped parked inside the
-/// SECOND `push_subscribe`, so the first replacement subscription exists and
-/// the guard must already own it. The parked call's own subscription is the
-/// account implementation's cancellation contract; the engine never received
-/// its handle and cannot delete it.
+/// Same defect one await earlier: the future is dropped while the SECOND
+/// `push_subscribe` is parked, so the first replacement subscription exists and
+/// the guard must already own it. The parked call is not cancelled by the drop:
+/// it runs on its own task, and the guard's retirement keeps the replacement
+/// open until it answers, deletes the subscription it made there, and only
+/// then closes the replacement.
 ///
-/// Reverting the `replacement_subscriptions.push(..)` into the guard makes the
-/// log lack the `replacement` delete.
+/// Reverting the guard's adoption of the first answer makes the log lack the
+/// `replacement` delete; closing the replacement without waiting for the
+/// parked ask closes it while the ask is still unanswered.
 #[tokio::test]
-async fn a_reattach_dropped_between_two_replacement_subscribes_retires_the_first() {
+async fn a_reattach_dropped_between_two_replacement_subscribes_retires_both() {
     let id = AccountId("reopen-dropped-in-subscribe".into());
     let log = Arc::new(PushLog::default());
     // The old account refuses `archive`, so the replacement makes two asks:
@@ -609,7 +611,9 @@ async fn a_reattach_dropped_between_two_replacement_subscribes_retires_the_first
         push_log: Arc::clone(&log),
         ..StubAccount::new(both.clone())
     });
-    *replacement.push_subscribe_park.lock().expect("park lock") = Some((1, parked_forever()));
+    let second_ask = parked_forever();
+    *replacement.push_subscribe_park.lock().expect("park lock") =
+        Some((1, Arc::clone(&second_ask)));
     let engine = SyncEngine::builder().build().expect("engine");
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![
         Arc::new(old),
@@ -622,16 +626,26 @@ async fn a_reattach_dropped_between_two_replacement_subscribes_retires_the_first
         .expect("partially accepted subscribe");
 
     drop_reattach_once(&engine, &id, || log.subscribed().len() == 2).await;
+    settle(|| log.unsubscribed() == vec![call("replacement", "replacement")]).await;
+    assert_eq!(
+        replacement.closed.load(Ordering::SeqCst),
+        0,
+        "the replacement stays open while the second ask is unanswered"
+    );
+    second_ask.notify_one();
     settle(|| replacement.closed.load(Ordering::SeqCst) == 1).await;
     assert_eq!(
         log.unsubscribed(),
-        vec![call("replacement", "replacement")],
-        "only the handle the engine actually received is retired"
+        vec![
+            call("replacement", "replacement"),
+            call("replacement", "replacement-2"),
+        ],
+        "the late answer is deleted on the replacement before it closes"
     );
 
     engine.unsubscribe_push(&id).await.expect("teardown");
     assert_eq!(
-        log.unsubscribed()[1..],
+        log.unsubscribed()[2..],
         [call("old", "old")],
         "the consumer's record was untouched by the dropped attempt"
     );

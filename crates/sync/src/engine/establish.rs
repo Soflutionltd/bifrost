@@ -373,7 +373,34 @@ pub(in crate::engine) async fn run_establish(
                         )));
                     }
                 }
+                // A reattach installs its claimed row exactly as read: the one
+                // path that makes a claimed provisional row pardonable by the
+                // commit. A resumed row (the fusion arm below) installs a
+                // different terminal cursor and stays unconfirmed, so a commit
+                // admitting the scope condemns the input row rather than
+                // pardoning a cursor the cutover never installed.
+                if let Some(claim) = reattach_attempt
+                    && origin == EstablishOrigin::ResumedStored
+                {
+                    writer
+                        .reattach_confirm(claim.attempt, scope.clone())
+                        .await?;
+                }
                 if persist_ready && origin == EstablishOrigin::CreatedFresh {
+                    // A retirement whose epoch bump preceded the `lifecycle`
+                    // sample above but whose fence raise has not landed yet
+                    // passes both stamp checks. The lifecycle reader marks a
+                    // deletion pending before it bumps, and only the listener
+                    // (under the reopen lock every caller of this function
+                    // holds) or a reader whose send failed after its
+                    // synchronous retirement releases the mark, so the mark
+                    // is visible here whenever such a bump is. A quarantine
+                    // retires under the reopen lock and cannot interleave. A
+                    // consumer-built `ReopenSender` takes no mark: that
+                    // window stays open for it.
+                    if ctx.pending_deletions.pending(&scope) {
+                        return Err(Error::Superseded);
+                    }
                     // Establishment proves no coverage; preserve the ledger.
                     // Stamped, so a provider deletion or quarantine queued
                     // ahead of it in the writer refuses the write instead of
@@ -509,6 +536,10 @@ impl PurgeEvidence {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "establish_tests.rs"]
+mod run_establish_tests;
 
 #[cfg(test)]
 mod ready_lineage_tests {

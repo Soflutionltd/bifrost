@@ -3051,6 +3051,20 @@ async fn a_resuming_attempt_claims_a_provisional_row_from_a_stale_abort() {
             .await,
         "the row resumes as stored"
     );
+    // Resumed as stored is the `Ready` path, whose establishment confirms the
+    // claimed row is the one its cutover installs; without that, the commit
+    // would condemn the row rather than pardon it.
+    let (done, wait) = oneshot::channel();
+    writer
+        .tx
+        .send(WriterRequest::ReattachConfirm {
+            attempt: crate::engine::ReattachAttempt::for_test(2),
+            scope: ProvisionalWriter::scope("s"),
+            done,
+        })
+        .await
+        .expect("writer alive");
+    wait.await.expect("confirm applied");
     writer
         .commit(crate::engine::ReattachAttempt::for_test(2))
         .await;
@@ -3891,6 +3905,9 @@ async fn the_detach_race_cleanup_bumps_the_push_topology_after_its_delete() {
         "{outcome:?}"
     );
     assert_eq!(log.unsubscribed().len(), 1);
+    // The cleanup runs on the ask's own task, which the caller does not wait
+    // for: it stopped waiting at its close budget, before detach completed.
+    settle(|| *topology.borrow() == before.plus_for_test(2)).await;
     assert_eq!(
         *topology.borrow(),
         before.plus_for_test(2),

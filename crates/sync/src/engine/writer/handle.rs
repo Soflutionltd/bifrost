@@ -726,6 +726,25 @@ impl WriterHandle {
             .await
             .map_err(|_| Error::ShuttingDown)
     }
+
+    /// See `WriterRequest::ReattachConfirm`. `Ok` only once the writer applied
+    /// it.
+    pub(crate) async fn reattach_confirm(
+        &self,
+        attempt: crate::engine::ReattachAttempt,
+        scope: CursorScope,
+    ) -> Result<(), Error> {
+        let (done, recv) = oneshot::channel();
+        self.tx
+            .send(WriterRequest::ReattachConfirm {
+                attempt,
+                scope,
+                done,
+            })
+            .await
+            .map_err(|_| Error::ShuttingDown)?;
+        recv.await.map_err(|_| Error::ShuttingDown)
+    }
 }
 
 /// The writer endpoint the published `BackfillCheckpointWriter` holds.

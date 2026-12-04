@@ -74,6 +74,16 @@ pub(crate) struct PushDebt {
     /// be retained because detach had already sealed the registry. Nothing
     /// will retry them.
     pub(crate) stranded: usize,
+    /// Push subscription asks the engine started and that have not answered
+    /// yet. Not handles: an ask may answer with none. Counted when the ask is
+    /// spawned, converted into one `pending` unit in the same update when it
+    /// answers with a handle, released when it answers without one.
+    pub(crate) asks: usize,
+    /// Asks whose outcome will never be known: the provider call panicked, or
+    /// its task was torn down after entering the provider. Each may have
+    /// created a subscription nobody can name. Never released; a departure
+    /// reports any as unconfirmed, without counting them as known handles.
+    pub(crate) lost: usize,
 }
 
 /// Subscription handles for one attachment, and the push coverage the consumer
@@ -104,6 +114,9 @@ pub struct SubscriptionRegistry {
     inner: Mutex<Inner>,
     shutdown: CancellationToken,
     debt: tokio::sync::watch::Sender<PushDebt>,
+    /// The one engine push ask this attachment may have unresolved; see
+    /// `crate::push::ask`.
+    ask_slot: std::sync::atomic::AtomicBool,
 }
 
 /// Rows and intent under one lock, so a take clears both in one critical
@@ -128,7 +141,48 @@ impl SubscriptionRegistry {
             inner: Mutex::new(Inner::default()),
             shutdown,
             debt: tokio::sync::watch::Sender::new(PushDebt::default()),
+            ask_slot: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Take the attachment's single ask slot. `false` when an earlier ask
+    /// still holds it.
+    pub(crate) fn try_reserve_ask(&self) -> bool {
+        !self
+            .ask_slot
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Give the ask slot back. Called exactly once per successful
+    /// [`try_reserve_ask`](Self::try_reserve_ask), by the ask's permit.
+    pub(crate) fn release_ask(&self) {
+        self.ask_slot
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Count one ask the engine is about to start.
+    pub(crate) fn owe_ask(&self) {
+        self.debt.send_modify(|debt| debt.asks += 1);
+    }
+
+    /// Settle one ask: it answered with `handle` (its unit becomes one
+    /// pending handle, in the same update) or without one, or it never
+    /// reached the provider.
+    pub(crate) fn settle_ask(&self, handle: bool) {
+        self.debt.send_modify(|debt| {
+            debt.asks = debt.asks.saturating_sub(1);
+            if handle {
+                debt.pending += 1;
+            }
+        });
+    }
+
+    /// One ask whose outcome will never be known.
+    pub(crate) fn lose_ask(&self) {
+        self.debt.send_modify(|debt| {
+            debt.asks = debt.asks.saturating_sub(1);
+            debt.lost += 1;
+        });
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -233,7 +287,10 @@ impl SubscriptionRegistry {
         true
     }
 
-    /// Count `count` replacement handles held outside the registry.
+    /// Count `count` replacement handles held outside the registry. In
+    /// production every such handle comes from an ask, whose own unit
+    /// converts instead (`settle_ask`); tests hand a guard handles directly.
+    #[cfg(test)]
     pub(crate) fn owe(&self, count: usize) {
         if count > 0 {
             self.debt.send_modify(|debt| debt.pending += count);
@@ -266,12 +323,17 @@ impl SubscriptionRegistry {
         *self.debt.borrow()
     }
 
-    /// Wait until no pending handle is left or `deadline` passes, then return
-    /// a fresh snapshot. Whatever is still pending at the deadline is the
-    /// caller's to count as unconfirmed.
+    /// Wait until no pending handle and no ask in flight is left, or
+    /// `deadline` passes, then return a fresh snapshot. Whatever is still
+    /// pending or asked at the deadline is the caller's to count as
+    /// unconfirmed.
     pub(crate) async fn debt_settled_by(&self, deadline: tokio::time::Instant) -> PushDebt {
         let mut debt = self.debt.subscribe();
-        let _ = tokio::time::timeout_at(deadline, debt.wait_for(|debt| debt.pending == 0)).await;
+        let _ = tokio::time::timeout_at(
+            deadline,
+            debt.wait_for(|debt| debt.pending == 0 && debt.asks == 0),
+        )
+        .await;
         self.debt()
     }
 
@@ -438,7 +500,7 @@ mod tests {
             registry.debt(),
             PushDebt {
                 pending: 1,
-                stranded: 0
+                ..PushDebt::default()
             }
         );
         shutdown.cancel();
@@ -446,8 +508,8 @@ mod tests {
         assert_eq!(
             registry.debt(),
             PushDebt {
-                pending: 0,
-                stranded: 1
+                stranded: 1,
+                ..PushDebt::default()
             }
         );
     }

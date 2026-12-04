@@ -36,8 +36,25 @@ pub(crate) fn establish_failure_error(
     scope: CursorScope,
     operation: AccountOperation,
 ) -> AccountError {
+    exhaustion_error(
+        scope,
+        operation,
+        bifrost_types::OperatorOverrideReason::EstablishRetryBudgetExhausted,
+    )
+}
+
+/// Scoped operator attention for an automatic budget spent on `operation`,
+/// naming why with `reason`. [`establish_failure_error`] is the establishment
+/// case; an account restart whose attempts kept failing on a push step names
+/// that step instead, so an operator is sent to the push service.
+#[must_use]
+pub(crate) fn exhaustion_error(
+    scope: CursorScope,
+    operation: AccountOperation,
+    reason: bifrost_types::OperatorOverrideReason,
+) -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::State(StateCause::OperatorOverrideNeeded {
-        reason: bifrost_types::OperatorOverrideReason::EstablishRetryBudgetExhausted,
+        reason,
     }))
     .scope(ErrorScope::Cursor(scope))
     .operation(operation)
@@ -111,11 +128,27 @@ pub(crate) fn recovery_exhaustion_error(
     scope: CursorScope,
     operation: AccountOperation,
 ) -> AccountError {
+    recovery_exhaustion_error_as(
+        last_error,
+        scope,
+        operation,
+        bifrost_types::OperatorOverrideReason::EstablishRetryBudgetExhausted,
+    )
+}
+
+/// [`recovery_exhaustion_error`], naming `reason` for the replacement.
+#[must_use]
+pub(crate) fn recovery_exhaustion_error_as(
+    last_error: AccountError,
+    scope: CursorScope,
+    operation: AccountOperation,
+    reason: bifrost_types::OperatorOverrideReason,
+) -> AccountError {
     match plan_recovery(last_error.clone()) {
         RecoveryPlan::Terminal(_) => last_error,
         RecoveryPlan::Engine(EngineDirective::OperatorOverrideRequired { .. }) => last_error,
         RecoveryPlan::Retry(_) | RecoveryPlan::Reconcile(_) | RecoveryPlan::Engine(_) => {
-            establish_failure_error(scope, operation)
+            exhaustion_error(scope, operation, reason)
         }
     }
 }

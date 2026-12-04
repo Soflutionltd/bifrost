@@ -516,6 +516,14 @@ impl Writer {
             WriterRequest::ReattachCommit { attempt, admitted } => {
                 self.reattach_commit(attempt, &admitted).await;
             }
+            WriterRequest::ReattachConfirm {
+                attempt,
+                scope,
+                done,
+            } => {
+                self.reattach_confirm(attempt, &scope);
+                let _ = done.send(());
+            }
             WriterRequest::GetLedger { done } => self.get_ledger(done).await,
             WriterRequest::GetBackfill { scope, done } => self.get_backfill(scope, done).await,
             WriterRequest::GetChangeCursor {

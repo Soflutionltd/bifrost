@@ -149,9 +149,15 @@ impl AccountFactory for SequenceFactory {
 /// Detach used to load `current` and close it without waiting, closing the
 /// OLD account while the reattach went on to swap the replacement in and close
 /// the old account a second time - leaving the replacement owned by nothing
-/// and never closed. Detach now waits for the reopen lock the reattach holds,
-/// and the reattach, finding the cutover sealed, closes its replacement
-/// instead of swapping it in: each account is closed exactly once.
+/// and never closed. Detach waits for the reopen lock the reattach holds (the
+/// parked open above pins that wait), and the membership read now ends on
+/// detach's cancellation, so the reattach aborts at once instead of holding
+/// detach for its whole lock budget: it releases the lock, closes its
+/// replacement, and each account is closed exactly once. A partial membership
+/// index is never installed.
+///
+/// Ablation: without the membership read's cancellation arm the reattach is
+/// still parked when the gate is due, and detach has spent its lock budget.
 #[tokio::test(start_paused = true)]
 async fn a_detach_landing_inside_a_reattach_swap_closes_each_account_once() {
     let scopes = vec![CursorScope::Folder(FolderId("inbox".into()))];
@@ -195,32 +201,17 @@ async fn a_detach_landing_inside_a_reattach_swap_closes_each_account_once() {
         let account_id = account_id.clone();
         tokio::spawn(async move { engine.detach(&account_id).await })
     };
-    // Long enough, in virtual time, for detach to be into its reopen-lock
-    // wait. The parked reattach holds a clone of the writer's sender, so the
-    // writer phase cannot drain and runs out its full `detach_timeout`; the
-    // lock wait then runs to at least two. A detach that did not wait would
-    // have closed the old account once the writer phase expired; one that
-    // waits has closed nothing and is still running. (Confirmed by ablation:
-    // with a zero lock wait this assertion fails.)
-    let detach_timeout = bifrost_sync::EngineConfig::default().detach_timeout;
-    tokio::time::sleep(detach_timeout + detach_timeout / 2).await;
-    assert_eq!(
-        first.closed.load(Ordering::SeqCst),
-        0,
-        "detach must wait for the in-flight swap instead of closing around it"
-    );
+    // The reattach ends on detach's cancellation, with the read still parked.
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), reopening)
+        .await
+        .expect("the membership read yields to detach")
+        .expect("reopen task");
     assert!(
-        !detaching.is_finished(),
-        "detach is waiting on the reopen lock"
+        matches!(outcome, Err(bifrost_sync::Error::ShuttingDown)),
+        "a reattach detach began under must not report a cutover: {outcome:?}"
     );
-    gate.notify_one();
-
-    let outcome = reopening.await.expect("reopen task");
     detaching.await.expect("detach task").expect("detach");
-    assert!(
-        outcome.is_err(),
-        "a reattach detach began under must not report a cutover"
-    );
+    gate.notify_one();
     assert_eq!(
         first.closed.load(Ordering::SeqCst),
         1,

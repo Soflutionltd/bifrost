@@ -77,6 +77,19 @@ pub(super) struct ProvisionalRow {
     /// read or write of the lane, in this attachment or a later one, settles
     /// the purge before anything else touches the row.
     pub(super) refused: bool,
+    /// The owning attempt's cutover would install this very row, so a commit
+    /// admitting the scope may pardon it. Set by `ReattachInsert` (the insert
+    /// writes the cursor the cutover stages) and by `ReattachConfirm`; every
+    /// claiming read clears it. A claimed row is only an INPUT to the
+    /// claimant's establishment: classified `Ready`, it is installed as read
+    /// and the establishment confirms it; resumed through an inventory
+    /// fusion, the fusion installs a different terminal cursor, and an
+    /// admission of the scope says nothing about the claimed row. Positive
+    /// confirmation rather than a veto from the resume branch, so a future
+    /// branch that substitutes the cursor earns no pardon by default. Not
+    /// `refused`: an unconfirmed row keeps its birth mark, stays claimable by
+    /// a retry, and a commit condemns it like a row the cutover refused.
+    pub(super) pardonable: bool,
 }
 
 impl Writer {
@@ -168,6 +181,7 @@ impl Writer {
                     attempt,
                     epoch,
                     refused: false,
+                    pardonable: true,
                 },
             );
         }
@@ -282,11 +296,11 @@ impl Writer {
             .rows
             .iter()
             .filter(|(_, row)| row.attempt == attempt && !row.refused)
-            .map(|(scope, row)| (scope.clone(), row.epoch))
+            .map(|(scope, row)| (scope.clone(), row.epoch, row.pardonable))
             .collect();
         let mut pardoned = Vec::new();
         let mut rejected = Vec::new();
-        for (scope, epoch) in owned {
+        for (scope, epoch, pardonable) in owned {
             // The cutover admitted the scope, but a provider deletion or
             // quarantine can retire it between that admission and this
             // dispatch (its purge reaches the writer behind this verdict).
@@ -294,7 +308,10 @@ impl Writer {
             // and a process exit before the purge would hand the next
             // attachment its cursor. Judged against the live epoch at
             // dispatch; such a row is condemned like one the cutover refused.
-            if admitted.contains(&scope) && epoch == self.lifecycle_epoch(&scope) {
+            // And only a row the cutover installed as written: a claimed row
+            // its establishment resumed through a fusion was never confirmed
+            // (`ProvisionalRow::pardonable`).
+            if pardonable && admitted.contains(&scope) && epoch == self.lifecycle_epoch(&scope) {
                 pardoned.push(scope);
             } else {
                 rejected.push(scope);
@@ -317,6 +334,23 @@ impl Writer {
             "failed to delete a reattach cursor its cutover did not install",
         )
         .await;
+    }
+
+    /// `attempt`'s establishment installs its claimed row of `scope` as read
+    /// (see `ProvisionalRow::pardonable`). Nothing to do for a row it no
+    /// longer owns (a write promoted it, a later attempt claimed it) or one a
+    /// verdict refused.
+    pub(super) fn reattach_confirm(
+        &mut self,
+        attempt: crate::engine::ReattachAttempt,
+        scope: &CursorScope,
+    ) {
+        if let Some(row) = self.provisional.rows.get_mut(scope)
+            && row.attempt == attempt
+            && !row.refused
+        {
+            row.pardonable = true;
+        }
     }
 
     /// Release the birth marks of rows a commit's cutover installed, in one
@@ -422,8 +456,12 @@ impl Writer {
                 // absent and left with its owner, whose settlement (or the
                 // retirement's purge, or this attempt's own insert) removes it.
                 Some(claim) if claim.epoch != row.epoch => result = Ok(None),
-                // The row is unchanged; only its owner moves.
-                Some(claim) => row.attempt = claim.attempt,
+                // The row is unchanged; only its owner moves, and the new
+                // owner has yet to show its cutover installs it as read.
+                Some(claim) => {
+                    row.attempt = claim.attempt;
+                    row.pardonable = false;
+                }
                 None => result = Ok(None),
             }
         }

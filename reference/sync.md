@@ -280,10 +280,15 @@ closes stays exact even then: detach sets the slot's cutover seal
 swaps `current` only under that seal while it is unset, so an overrunning
 reattach either swapped first (detach loads and closes its replacement, and the
 reattach closes the old account) or finds the slot sealed and unwinds as an
-abort, closing its own replacement and returning an error. The membership read
-that most often overruns (it takes no cancellation arm) is followed by a
-shutdown check of its own, so such a reattach asks the replacement for no push
-and deletes none of the old subscriptions. What the lock still orders is push
+abort, closing its own replacement and returning an error. The replacement's
+scope discovery and membership read, which most often overran, end on the
+slot's shutdown token (they only read the replacement, which the abort closes,
+and the membership read links only into the staged registry, so a partial
+index is never installed), and a shutdown check follows the read, so such a
+reattach asks the replacement for no push and deletes none of the old
+subscriptions. `factory.open` still takes no cancellation arm: abandoning it
+would let the open run outside the lock that orders it against
+`remove_account`'s `forget_account`. What the lock still orders is push
 teardown, which a timed-out wait skips and reports unconfirmed; and an aborted
 reattach's provisional-row rollback is a writer request, so once detach has
 stopped the writer it is lost. Losing it costs nothing durable: every
@@ -713,9 +718,10 @@ stall costs one aborted attempt too. Deferred rows are tried first on the
 retry, then `Live`, then rows whose delete already failed: a priority for
 the handle that never got an attempt on the account that minted it, not a
 guarantee, since the deletes ahead of it can spend the retry's budget as
-well and it then crosses the swap as an orphan. The RECREATE ask is not
-bounded: an ask in flight is never cancelled, because a dropped call may
-have created a subscription it never returned.
+well and it then crosses the swap as an orphan. The RECREATE ask is waited
+for only within the close budget, and never cancelled, because a dropped call
+may have created a subscription it never returned: see "Engine push asks"
+below.
 A handle whose teardown SUCCEEDED before the pass aborted is recorded at
 once as `torn_down` (a wanted record) or removed (a pure orphan). A
 `torn_down` record is still `desired`, so the retry recreates it, but it is
@@ -818,7 +824,8 @@ step's await has answered:
 
 Provisional state is attempt-scoped. Each guard mints a unique attempt id from a
 process-wide monotonic counter; every reattach writer request (`ReattachInsert`,
-`ReattachAbort`, `ReattachCommit`, and a claiming read's `ReattachClaim`)
+`ReattachAbort`, `ReattachCommit`, `ReattachConfirm`, and a claiming read's
+`ReattachClaim`)
 carries it, and the writer keeps a scope-to-attempt map. An abort deletes only
 rows the named attempt owns. A commit carries the scopes whose staged cursor
 its cutover installed (`admitted`): it promotes the attempt's rows among them
@@ -831,8 +838,17 @@ takes ownership.
 Every provisional row is born condemned. `ReattachInsert` writes the row and
 the scope's change-lane purge mark in one atomic transition, and only a commit
 releases the mark ("pardons" the row): one that admitted the scope, for an
-unrefused row of the committing attempt, while the scope's live lifecycle epoch
-(the writer holds the attachment's cursor registry) still equals the row's. An
+unrefused, pardonable row of the committing attempt, while the scope's live
+lifecycle epoch (the writer holds the attachment's cursor registry) still
+equals the row's. A row is pardonable when the attempt's cutover installs it
+as written: its own `ReattachInsert`, or a row its claiming read adopted that
+its establishment then confirmed (`ReattachConfirm`, sent only when the stored
+cursor is classified `Ready` and installed as read). Every claim clears it, so
+a claimed row resumed through an inventory fusion, which installs a different
+terminal cursor, is condemned by a commit admitting the scope rather than
+pardoned (pinned by
+`a_reattach_confirms_a_claimed_row_only_when_it_installs_it_as_read` and
+`a_commit_pardons_a_claimed_row_only_once_confirmed`). An
 admitted row whose scope a provider deletion or quarantine retired between the
 cutover and the commit's dispatch is condemned like a refused one. The pardons
 are one ledger write made before the rejected rows' deletes, so no retirement
@@ -963,8 +979,12 @@ the lock), and the debt is settled at each ownership transition: the registry
 accepting the commit, a confirmed delete, a retained orphan, or a refusal by
 the seal, which moves the unit to the stranded tally in the same update. A
 cleanup task dropped before it settles moves what it still owes to the
-stranded tally. Pending and stranded live in one watched value, so a reader
-never counts a handle twice or not at all.
+stranded tally. The same value counts the engine's push asks that have not
+answered (`asks`), whose unit converts into one pending handle in the same
+update when an ask answers with a handle, and asks whose outcome is lost
+(`lost`: the provider call panicked, or its task died inside it). Every count
+lives in one watched value, so a reader never counts a handle twice or not at
+all.
 The reattach guard captures its runtime when it is built. That runtime owns
 cleanup and any fallback writer send even when a plain thread drops the
 future. It must remain alive to run the cleanup.
@@ -992,8 +1012,11 @@ consumer is told the call failed and will never hold the handle, and
 `Error::PushTeardownUnconfirmed { known: 1 }` when it is not (refused, timed
 out after `detach_timeout`, or panicked): the subscription may still be
 delivering and the caller has no handle, which matters more than the provider's
-last error. It also checks the token after taking the reopen lock, so a detach
-that won the queue creates nothing. A refused reattach install leaves the
+last error. That is the path of an answer that arrived within the call's wait;
+one that arrives after it is deleted by the ask itself (see "Engine push
+asks"), and the call has already answered `Error::AccountNotAttached` when the
+account was detaching by then. It also checks the token after taking the
+reopen lock, so a detach that won the queue creates nothing. A refused reattach install leaves the
 replacement's `desired` handles in the `ReattachGuard`, which still owns them
 because the registry was only offered clones; they are deleted after every
 step that publishes the cutover, so a drop anywhere still deletes them. The carried orphans, which name the previous
@@ -1083,9 +1106,18 @@ retirement landing while a live write (a persist, an acknowledgement's, a
 commit's pardon) is in the store leaves a durable unmarked row until the
 retirement's queued purge removes it, so a process exit first keeps it; no
 durable ordering point exists against it under the current retirement
-ordering. Nor is a retirement whose epoch bump precedes `run_establish`'s
-sample but whose fence raise is delayed past the write: the stamp's epoch is
-`run_establish`'s own, not the walk's baseline its caller holds.
+ordering. A retirement whose epoch bump precedes `run_establish`'s sample but
+whose fence raise lags past the write passes both stamp checks; for a
+provider deletion the lifecycle reader marks the scope pending before that
+bump, and nothing but the listener (under the reopen lock every caller of
+`run_establish` holds) or a reader whose send failed after its retirement
+releases the mark, so a fresh live establishment declines `Superseded` while
+the mark is held, before it persists (pinned by
+`a_live_establishment_of_a_scope_whose_deletion_is_pending_writes_nothing`).
+A quarantine retires under the reopen lock and cannot interleave. Still open
+for a deletion that took no mark (a consumer-built `ReopenSender`): the
+stamp's epoch is `run_establish`'s own, not the walk's baseline its caller
+holds.
 
 An aborted swap (store failure or old-handle teardown
 failure) compensates by deleting exactly those freshly created rows, so a
@@ -3349,6 +3381,13 @@ caller dropping the future loses nothing and releases no lock early. One
 `detach_timeout` bounds the batch, which is what bounds how long a wedged
 provider delete holds off a reattach, a subscribe or a detach waiting on the
 lock. Pinned by `a_dropped_unsubscribe_still_deletes_every_taken_subscription`.
+It cannot certify a teardown while the registry's push debt holds anything
+beyond its own rows (an engine ask not yet answered, a late handle still being
+deleted, a lost ask, a stranded handle): it then answers
+`Error::PushTeardownUnconfirmed`, with no refusal of its own, even when it had
+no rows to delete. The debt is read once, under the lock with the take, and
+not waited for, since the cleanup that settles it may itself need the lock. A
+provider refusal still takes precedence.
 `SyncEngine::subscribe_push` is the engine-side entry that returns the
 per-scope result and records its handle only when at least one scope succeeded.
 Every scope an `Ok` request named joins the slot's push intent (ordered by
@@ -3396,10 +3435,62 @@ are asked again on the next reopen. Graph returns a handle-less `Ok` when
 standing per-scope refusals leave nothing subscribed. A whole-request fault
 can return `Err`. Scopes that previously had no push must not cost the
 account its reopen.
-That second ask is bounded by the close budget, so a provider that never
-answers it cannot hold the reopen lock; neither ask starts once detach has
-sealed the slot, and one in flight is left to answer so its handle can be
-deleted.
+Neither ask starts once detach has sealed the slot, and neither holds the
+reopen lock past the close budget; see "Engine push asks" below.
+
+Engine push asks. Every `push_subscribe` the engine makes (a reopen's
+RECREATE and RETRY asks, and `SyncEngine::subscribe_push`) runs on its own
+task (`engine/reattach/ask.rs`) and is never cancelled, because a dropped call
+may have created a subscription it never returned. The caller only WAITS for
+it, for at most the close budget (`detach_timeout`), because it holds the
+reopen lock that every reopen, unsubscribe and detach queues on. Ownership has
+one holder at every instant: the task until it sends its answer, the receiver
+until the caller takes it, the caller once taken (a reattach guard's `live`,
+or the registry through `record`). An answer that arrives after its caller
+stopped waiting (the bound, a detach, or the caller's future dropped) is
+deleted, never adopted: the caller was told the ask did not answer, and its
+scopes stay intent, asked again by the next reopen. A late refusal still
+records its throttle evidence. One ask per attachment may be unresolved at a
+time, from its spawn until its disposition settles (taken in time, answered
+without a handle, or its late handle deleted or retained as an orphan), so a
+provider that never answers costs one task, and for a reopen one retained
+replacement, per attachment rather than per retry; an ask that finds the slot
+held is not sent.
+
+What a stalled ask does to its caller:
+
+- A reopen's RECREATE ask aborts the attempt
+  (`Error::PushSubscribeStalled`), except on `restart_account`'s final
+  budgeted attempt, which degrades exactly as for a push fault (the
+  recreate scopes owed, `PushDegraded` with no provider error attached). An
+  enterprise user whose live updates are stuck still expects mail to keep
+  arriving. Pinned by
+  `an_unanswered_recreate_ask_bounds_the_reopen_and_is_settled_before_the_close`
+  and `a_stalled_recreate_ask_holds_the_slot_and_the_final_attempt_degrades`.
+- The RETRY ask is skipped and the reopen goes on, as for a fault.
+- `subscribe_push` answers `Error::PushSubscribeStalled` (`TimedOut`,
+  `Backpressure` when another ask holds the slot and nothing was sent, or
+  `Panicked`), or `Error::AccountNotAttached` when the account was detaching
+  by then; no intent is recorded either way. Pinned by
+  `an_unanswered_subscribe_is_bounded_never_recorded_and_deleted_late`.
+
+Where an abandoned ask's late handle is deleted depends on where its issuer
+went. Before a swap the replacement is the issuer and the account owed the
+close, so an abort hands the asks, the replacement's known handles and its
+close to ONE retirement task, at the unwind and before the abort's other
+awaits: it settles every ask, deletes each late handle on the still-open
+replacement, and only then calls the close; there is no second owner of that
+close to coordinate with. A known handle whose delete is refused meanwhile is
+not published as an orphan while the replacement stays open (the timer would
+retry it on the old account, whose permitted unknown-handle `Ok` would erase
+the only record): it is retried on the replacement for as long as the asks
+take, paced by the close budget, any hold a refusal recorded (the aborting
+one included) and the account-wide hold, and once more before the close,
+after every hold ran out. After a swap the replacement is the installed
+account, so its asks carry no close authority: their late handles are deleted
+on it and a refusal is retained as an orphan. An issuer a later reopen or a
+detach closed first refuses the delete, and the handle falls to the orphan
+retry contract above (or the stranded tally once sealed).
 Discovered scopes the reopen left cursorless are asked too: a quarantine is
 instance-local and discovery re-enables the scope. Intent follows the
 `CursorScope` value, so a reused folder name inherits it. Only accepted scopes
@@ -3666,9 +3757,14 @@ could not confirm its own delete counts that handle in the registry's stranded
 tally, and the teardown reports the tally rather than answering `Ok`. A
 dropped reattach's cleanup deletes outside the lock and may still be running,
 so after its own deletes the teardown waits, within the same budget, for the
-registry's pending push debt to settle, then reads pending and stranded as
-one snapshot and counts both: a cleanup delete still unanswered at the
-deadline is unconfirmed, and one that confirms in time costs nothing. If a
+registry's pending push debt and any engine push ask still in flight to
+settle, then reads the debt as one snapshot: pending and stranded handles are
+counted, a cleanup delete still unanswered at the deadline is unconfirmed, and
+one that confirms in time costs nothing. An ask still unanswered, or one whose
+outcome is lost, is not a handle and is not counted in `known`, but the
+teardown cannot be certified while either exists, so it is reported
+unconfirmed even with `known` at zero. Pinned by
+`a_departure_reports_an_unanswered_subscribe_as_unconfirmed`. If a
 reattach held the reopen lock past its budget, no delete is attempted, because
 the registry and `current` may straddle its swap and a handle paired with the
 wrong connection is a silent no-op on IMAP and JMAP; the caller is always told
@@ -6044,7 +6140,17 @@ an existing operator-attention error keeps its classification. The
 account-wide `RestartAccount` exhaustion tail applies the same rule to its last
 error: terminal and existing operator-attention errors stay intact, while retry,
 reconciliation, and other engine-action errors become account-scope operator
-attention because no automatic action remains. The tail then pauses with
+attention because no automatic action remains. That attention names the step
+that kept failing, so an operator is sent to the right place: the reattach
+returns its failed step with its error, and an attempt aborted by the old
+account's push teardown (a refused or unanswered delete of a live handle)
+exhausts as `PushUnsubscribe` with
+`OperatorOverrideReason::PushTeardownRetryBudgetExhausted`, one aborted by the
+RECREATE ask (a fault, no answer, or a held ask slot) as `PushSubscribe` with
+`PushRecreateRetryBudgetExhausted`, and every other failure as
+`EstablishCursor` with `EstablishRetryBudgetExhausted`. Pinned by
+`a_restart_exhausted_on_an_old_push_teardown_refusal_names_the_teardown`. The
+tail then pauses with
 `PauseReason::RetryBudgetExhausted`. Before it publishes anything it takes the
 reopen lock and rechecks the request (stamp, scope attribution, and for an
 unstamped request the generation installed when the restart began), as the

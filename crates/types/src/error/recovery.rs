@@ -575,9 +575,23 @@ pub enum StrategyDowngrade {
 #[non_exhaustive]
 pub enum OperatorOverrideReason {
     EstablishRetryBudgetExhausted,
+    /// An account restart spent its retry budget because the previous
+    /// account's push subscriptions could not be torn down (the provider
+    /// refused the delete, or did not answer it), which blocks the swap to a
+    /// replacement connection.
+    PushTeardownRetryBudgetExhausted,
+    /// An account restart spent its retry budget because the replacement
+    /// connection's request to restore the push coverage the user had failed:
+    /// the provider refused it, it did not answer in time, or it could not
+    /// start behind an earlier unanswered one.
+    PushRecreateRetryBudgetExhausted,
     UnsupportedRecoveryClassification,
-    OutlookConfiguration { detail: super::DiagnosticText },
-    Other { detail: super::DiagnosticText },
+    OutlookConfiguration {
+        detail: super::DiagnosticText,
+    },
+    Other {
+        detail: super::DiagnosticText,
+    },
 }
 
 impl OperatorOverrideReason {
@@ -586,6 +600,12 @@ impl OperatorOverrideReason {
         match self {
             Self::EstablishRetryBudgetExhausted => {
                 "automatic re-establishment retry budget exhausted"
+            }
+            Self::PushTeardownRetryBudgetExhausted => {
+                "automatic restart retry budget exhausted on push subscription teardown"
+            }
+            Self::PushRecreateRetryBudgetExhausted => {
+                "automatic restart retry budget exhausted restoring push subscriptions"
             }
             Self::UnsupportedRecoveryClassification => "unsupported recovery classification",
             Self::OutlookConfiguration { detail } | Self::Other { detail } => detail.as_str(),

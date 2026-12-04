@@ -60,24 +60,21 @@ fn unsubscribed_on(log: &PushLog, label: &str) -> usize {
         .count()
 }
 
-/// A `subscribe_push` whose provider call is in flight when detach runs.
+/// A `subscribe_push` whose provider call is still in flight when detach
+/// completes.
 ///
-/// The call registers its handle after detach's take, so the write must be
-/// refused. The subscription it made is live on the provider and unreachable
-/// (the consumer is told the call failed), so it must be deleted, and the error
-/// must say the account is gone.
+/// `subscribe_push` waits for its provider call only within the close budget,
+/// and never cancels it, so the call outlives both that wait and detach. The
+/// caller is told the account is gone; the subscription the call creates
+/// afterwards is live on the provider and reachable by nobody, so the engine
+/// must delete it on the account that made it, and must not hand it to a
+/// later incarnation.
 ///
-/// Ablation, registry: writing through an unchecked `entry().push` leaves the
-/// handle under the id, and the second incarnation's `unsubscribe_push` hands it
-/// to `later`. Ablation, teardown: dropping the refused handle without deleting
-/// it leaves `first` with no unsubscribe.
-///
-/// `subscribe_push` holds the reopen lock across its provider call, and detach
-/// now waits for that lock before its registry take, so the interleaving is
-/// reachable only through that wait's timeout. Paused time makes the timeout
-/// immediate; the seal this pins is what holds on that fallback path.
+/// Ablation, ownership: dropping a late answer without retiring it (or
+/// cancelling the call) leaves `first` with no unsubscribe. Ablation,
+/// registry: registering a late answer would hand the handle to `later`.
 #[tokio::test(start_paused = true)]
-async fn a_subscription_registered_after_detachs_take_is_torn_down_not_inherited() {
+async fn a_subscription_answered_after_detach_is_torn_down_not_inherited() {
     let id = AccountId("detach-record-race".into());
     let log = Arc::new(PushLog::default());
     let first = pushing("first", &log);
@@ -99,7 +96,6 @@ async fn a_subscription_registered_after_detachs_take_is_torn_down_not_inherited
 
     engine.detach(&id).await.expect("detach");
 
-    gate.notify_one();
     let outcome = subscribing.await.expect("subscribe task");
     assert!(
         matches!(outcome, Err(Error::AccountNotAttached(_))),
@@ -108,9 +104,12 @@ async fn a_subscription_registered_after_detachs_take_is_torn_down_not_inherited
     );
     assert_eq!(
         unsubscribed_on(&log, "first"),
-        1,
-        "the refused subscription is live on the provider and must be deleted"
+        0,
+        "the provider call is still unanswered: nothing to delete yet"
     );
+
+    gate.notify_one();
+    settle(|| unsubscribed_on(&log, "first") == 1).await;
 
     let second: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&later)]));
     engine.attach(id.clone(), second).await.expect("re-attach");
@@ -128,16 +127,15 @@ async fn a_subscription_registered_after_detachs_take_is_torn_down_not_inherited
     engine.detach(&id).await.expect("detach");
 }
 
-/// The same race, with the compensating delete refused by the provider.
+/// The same race against a teardown departure: the subscribe's provider call
+/// is still unanswered when `detach_with_teardown` reads the account's push
+/// debt, so whatever it creates cannot be certified torn down. The departure
+/// must say so, even though no handle is known yet, rather than answer `Ok`.
 ///
-/// The subscription is then live with no handle anywhere the consumer can
-/// reach, so the caller must be told the teardown is unconfirmed rather than
-/// only that the account is gone.
-///
-/// Ablation: discarding the cleanup's result (as before) answers
-/// `AccountNotAttached` here too.
+/// Ablation: leaving in-flight asks out of the departure's debt read (or its
+/// wait) answers `Ok`.
 #[tokio::test(start_paused = true)]
-async fn a_refused_compensating_delete_is_reported_as_unconfirmed() {
+async fn a_departure_reports_an_unanswered_subscribe_as_unconfirmed() {
     let id = AccountId("detach-record-race-refused".into());
     let log = Arc::new(PushLog::default());
     let mut caps = common::caps();
@@ -163,7 +161,69 @@ async fn a_refused_compensating_delete_is_reported_as_unconfirmed() {
         tokio::spawn(async move { engine.subscribe_push(&id, &inbox()).await })
     };
     settle(|| !log.subscribed().is_empty()).await;
-    engine.detach(&id).await.expect("detach");
+    let departed = engine.detach_with_teardown(&id).await;
+    assert!(
+        matches!(
+            departed,
+            Err(Error::PushTeardownUnconfirmed { known: 0, .. })
+        ),
+        "an unanswered subscribe is uncertain, not a known handle: {departed:?}"
+    );
+    let outcome = subscribing.await.expect("subscribe task");
+    assert!(
+        matches!(outcome, Err(Error::AccountNotAttached(_))),
+        "{outcome:?}"
+    );
+
+    // The late subscription is still deleted on the account that made it; the
+    // provider refuses here, and the sealed registry has nowhere to keep it.
+    gate.notify_one();
+    settle(|| unsubscribed_on(&log, "first") == 1).await;
+}
+
+/// A subscribe whose provider call answers within its wait but after detach
+/// sealed the registry: the handle cannot be registered, so it is deleted on
+/// the spot, and when the provider refuses that delete the subscription is
+/// live with no handle anywhere the consumer can reach. The caller must be
+/// told the teardown is unconfirmed rather than only that the account is gone.
+///
+/// Ablation: discarding the compensating delete's result answers
+/// `AccountNotAttached` here.
+#[tokio::test(start_paused = true)]
+async fn a_refused_compensating_delete_is_reported_as_unconfirmed() {
+    let id = AccountId("detach-record-race-refused-in-time".into());
+    let log = Arc::new(PushLog::default());
+    let mut caps = common::caps();
+    caps.push = PushCapability::Webhook;
+    let first = Arc::new(StubAccount {
+        caps,
+        push_lane_specs: StubAccount::registration_lanes(),
+        push_label: "first".to_owned(),
+        push_log: Arc::clone(&log),
+        push_unsubscribe_refused: vec!["first".to_owned()],
+        ..StubAccount::new(inbox())
+    });
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *first.push_subscribe_park.lock().expect("park lock") = Some((0, Arc::clone(&gate)));
+
+    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&first)]));
+    engine.attach(id.clone(), factory).await.expect("attach");
+
+    let subscribing = {
+        let engine = Arc::clone(&engine);
+        let id = id.clone();
+        tokio::spawn(async move { engine.subscribe_push(&id, &inbox()).await })
+    };
+    settle(|| !log.subscribed().is_empty()).await;
+    let detaching = {
+        let engine = Arc::clone(&engine);
+        let id = id.clone();
+        tokio::spawn(async move { engine.detach(&id).await })
+    };
+    // Detach seals the registry at once, then waits for the reopen lock the
+    // subscribe holds; the provider answers well inside the subscribe's wait.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     gate.notify_one();
 
     let outcome = subscribing.await.expect("subscribe task");
@@ -179,16 +239,17 @@ async fn a_refused_compensating_delete_is_reported_as_unconfirmed() {
         1,
         "the delete was attempted"
     );
+    detaching.await.expect("detach task").expect("detach");
 }
 
 /// A reattach parked before its cutover while detach runs to completion.
 ///
-/// The reattach is held inside the replacement's own `push_subscribe`, so
-/// detach (through its reopen-lock wait's timeout, immediate under paused time)
-/// takes the registry and closes the old account first. The reattach then
-/// finds detach begun and unwinds instead of swapping, so it reports failure;
-/// the replacement's handle is live on the provider and no registry entry may
-/// hold it, so it must be deleted, and a later attach must inherit nothing.
+/// The reattach's ask to the replacement is parked inside `push_subscribe`.
+/// The reattach stops waiting when detach begins, unwinds instead of swapping,
+/// and reports failure; the ask is not cancelled. Once it answers, the
+/// replacement's handle is live on the provider and no registry entry may hold
+/// it, so it must be deleted (on the replacement, which is closed only after
+/// that), and a later attach must inherit nothing.
 ///
 /// This used to commit the swap and reach the registry's sealed install, which
 /// refused it. A reattach now swaps only under the slot's cutover seal, which
@@ -233,17 +294,20 @@ async fn a_reattach_outlasted_by_detach_tears_down_what_it_could_not_register() 
 
     engine.detach(&id).await.expect("detach");
 
-    gate.notify_one();
     let outcome = reattach.await.expect("reattach task");
     assert!(
         matches!(outcome, Err(Error::ShuttingDown)),
         "detach began before the cutover, so nothing was swapped: {outcome:?}"
     );
     assert_eq!(
-        unsubscribed_on(&log, "replacement"),
-        1,
-        "the replacement's subscription is live on the provider and must be deleted"
+        replacement.closed.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the replacement stays open while its ask is unanswered, so the ask's \
+         handle can still be deleted where it was made"
     );
+    gate.notify_one();
+    settle(|| unsubscribed_on(&log, "replacement") == 1).await;
+    settle(|| replacement.closed.load(std::sync::atomic::Ordering::SeqCst) == 1).await;
 
     let second: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&later)]));
     engine.attach(id.clone(), second).await.expect("re-attach");

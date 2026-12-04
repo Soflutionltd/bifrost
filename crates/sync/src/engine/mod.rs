@@ -950,9 +950,13 @@ async fn teardown_push_subscriptions(
     // and the registry sealed no live reattach can add to it, so the set is
     // closed. One snapshot then counts both what the seal refused and what
     // is still unsettled at the deadline, which is unconfirmed by definition.
+    // An ask still in flight, and one whose outcome is lost, are not handles
+    // and are not counted in `known`, but the teardown cannot be certified
+    // while either exists.
     let debt = slot.subscriptions.debt_settled_by(deadline).await;
     unconfirmed += debt.stranded + debt.pending;
-    if unconfirmed > 0 {
+    let uncertain_asks = debt.asks + debt.lost > 0;
+    if unconfirmed > 0 || uncertain_asks {
         tracing::warn!(
             target: "bifrost.sync.push",
             account = ?account_id,
@@ -963,7 +967,7 @@ async fn teardown_push_subscriptions(
     }
     match first_refusal {
         Some(error) => Err(Error::Account(error)),
-        None if unconfirmed > 0 => Err(Error::PushTeardownUnconfirmed {
+        None if unconfirmed > 0 || uncertain_asks => Err(Error::PushTeardownUnconfirmed {
             account: account_id.clone(),
             known: unconfirmed,
         }),
@@ -1954,27 +1958,46 @@ impl SyncEngine {
         if slot.shutdown.is_cancelled() {
             return Err(Error::AccountNotAttached(account_id.clone()));
         }
+        // An earlier push ask the engine stopped waiting for, or the late
+        // handle it is still deleting, may yet leave a subscription this call
+        // cannot reach. Read in one snapshot under the lock, with the take:
+        // anything that settles later was either retained before the take
+        // (and taken) or is still counted here. Not waited for: the cleanup
+        // that settles it may itself need this lock.
+        // A lost ask (its provider call panicked, or its task died inside it)
+        // may have created a subscription nobody can name, and a stranded
+        // handle on a live attachment is one whose cleanup task was dropped:
+        // neither is ever released, so every later unsubscribe on this
+        // attachment says so.
+        let debt = slot.subscriptions.debt();
+        let outstanding = debt.asks + debt.pending + debt.lost + debt.stranded;
         let records = slot.subscriptions.take();
+        let unsettled = |known: usize| {
+            if known + outstanding > 0 {
+                Err(Error::PushTeardownUnconfirmed {
+                    account: account_id.clone(),
+                    known: known + debt.pending + debt.stranded,
+                })
+            } else {
+                Ok(())
+            }
+        };
         if records.is_empty() {
-            return Ok(());
+            return unsettled(0);
         }
         let deadline = tokio::time::Instant::now() + slot.close_wait;
         let account = slot.current.load_full();
         let settled = spawn_push_deletes(&slot, reopen_guard, account, records, deadline)
             .await
             .map_err(|join| Error::Other(format!("push unsubscribe task failed: {join}")))?;
+        // A provider refusal takes precedence over an unsettled earlier ask,
+        // as it does over an unanswered delete: it is the more specific news.
         match settled {
             PushDeletes {
                 first_refusal: Some(error),
                 ..
             } => Err(Error::Account(error)),
-            PushDeletes { unconfirmed, .. } if unconfirmed > 0 => {
-                Err(Error::PushTeardownUnconfirmed {
-                    account: account_id.clone(),
-                    known: unconfirmed,
-                })
-            }
-            PushDeletes { .. } => Ok(()),
+            PushDeletes { unconfirmed, .. } => unsettled(unconfirmed),
         }
     }
 
@@ -2016,11 +2039,72 @@ impl SyncEngine {
                 account.protocol(),
             )));
         }
-        let result = {
-            let _topology = TopologyBump(&slot.push_topology_tx);
-            account.push_subscribe(scopes).await?
+        // The provider call runs on its own task and is never cancelled: a
+        // dropped call may have created a subscription it never returned.
+        // This call only waits for it, within the close budget, because it
+        // holds the reopen lock that every reopen, unsubscribe and detach
+        // queues on. An ask that does not answer in time, or whose caller
+        // drops this future, deletes whatever it later creates on the account
+        // it asked; the caller is told push was not enabled and no intent is
+        // recorded. See `reattach::ask`.
+        let ask_ctx = reattach::ask::AskContext::of_slot(&slot);
+        let mut ask = match reattach::ask::PushAsk::spawn(
+            &ask_ctx,
+            Arc::clone(account.account()),
+            scopes.to_vec(),
+        ) {
+            Ok(ask) => ask,
+            Err(reattach::ask::Backpressure) => {
+                return Err(Error::PushSubscribeStalled {
+                    account: account_id.clone(),
+                    stall: crate::PushAskStall::Backpressure,
+                });
+            }
         };
+        // No detach arm: a detach queues on the reopen lock within its own
+        // budget, so an ask that answers in time still meets the registry's
+        // seal below and its handle is registered or torn down here, with the
+        // consumer told which.
+        let answer = match ask.wait(slot.close_wait, &CancellationToken::new()).await {
+            reattach::ask::Waited::Answered(answer) => answer,
+            // The account began detaching while the ask was unanswered: the
+            // answer the caller needs is that the account is gone. The late
+            // subscription is deleted all the same, and a teardown departure
+            // counts it while it is unsettled.
+            reattach::ask::Waited::Unanswered if slot.shutdown.is_cancelled() => {
+                return Err(Error::AccountNotAttached(account_id.clone()));
+            }
+            reattach::ask::Waited::Unanswered => {
+                return Err(Error::PushSubscribeStalled {
+                    account: account_id.clone(),
+                    stall: crate::PushAskStall::TimedOut,
+                });
+            }
+            reattach::ask::Waited::Lost => {
+                return Err(Error::PushSubscribeStalled {
+                    account: account_id.clone(),
+                    stall: crate::PushAskStall::Panicked,
+                });
+            }
+        };
+        // From here to the registry write there is no await: a handle in the
+        // result carries one pending debt unit, settled once it is recorded
+        // or handed to the compensating delete below.
+        let result = answer.take()?;
         let covered = accepted_push_scopes(&result);
+        // The whole request is recorded as intent, accepted or not, so a
+        // reopen asks again for what was refused or missing; only `Err` above
+        // (a whole-request fault the caller is told about) records nothing.
+        let recorded = slot
+            .subscriptions
+            .record(scopes, result.handle().cloned(), covered.clone());
+        if result.handle().is_some() {
+            // Registered, or about to be owned by the compensating delete's
+            // task, which settles its own record: either way the ask's unit
+            // is released here.
+            slot.subscriptions.settle(1);
+        }
+        // Logged only after the handle has an owner.
         for failure in result.outcomes().failed() {
             tracing::warn!(
                 target: "bifrost.sync.reconcile",
@@ -2028,12 +2112,6 @@ impl SyncEngine {
                 "push scope rejected; retaining polling coverage"
             );
         }
-        // The whole request is recorded as intent, accepted or not, so a
-        // reopen asks again for what was refused or missing; only `Err` above
-        // (a whole-request fault the caller is told about) records nothing.
-        let recorded = slot
-            .subscriptions
-            .record(scopes, result.handle().cloned(), covered.clone());
         if !recorded && result.handle().is_none() {
             // Detach sealed the slot meanwhile: there is no handle to clean
             // up, and no intent was kept.

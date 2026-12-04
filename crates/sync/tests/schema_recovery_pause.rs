@@ -102,6 +102,23 @@ fn engine_over(store: &Arc<InMemoryCheckpointStore>) -> Arc<SyncEngine> {
     )
 }
 
+/// An engine whose close budget outlasts the staging of the tests that hold
+/// the reopen lock with a parked `subscribe_push`: the call holds the lock
+/// only while it waits for its provider call, and that wait is bounded by
+/// `detach_timeout`.
+fn engine_holding_lock(store: &Arc<InMemoryCheckpointStore>) -> Arc<SyncEngine> {
+    Arc::new(
+        SyncEngine::builder()
+            .checkpoints(Arc::clone(store) as Arc<dyn CheckpointStore>)
+            .config(bifrost_sync::EngineConfig {
+                detach_timeout: Duration::from_secs(3600),
+                ..bifrost_sync::EngineConfig::default()
+            })
+            .build()
+            .expect("engine config is valid"),
+    )
+}
+
 /// Schema recovery reaches a paused account.
 ///
 /// Staged with the reopen lock, as in `scope_repair_pause`: a parked
@@ -135,7 +152,7 @@ async fn schema_recovery_reaching_a_paused_account_deletes_nothing_and_runs_afte
     let account = Arc::new(account);
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&account)]));
     let store = Arc::new(InMemoryCheckpointStore::default());
-    let engine = engine_over(&store);
+    let engine = engine_holding_lock(&store);
     let control = engine
         .attach(id.clone(), factory)
         .await
@@ -529,7 +546,7 @@ async fn a_folder_deleted_while_its_repair_is_queued_leaves_no_live_cursor() {
     let account = Arc::new(account);
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&account)]));
     let store = Arc::new(InMemoryCheckpointStore::default());
-    let engine = engine_over(&store);
+    let engine = engine_holding_lock(&store);
     engine
         .attach(id.clone(), factory)
         .await

@@ -98,9 +98,12 @@ impl ReattachClaim {
 /// exit in between would hand the next attachment a deleted folder's cursor.
 /// The writer refuses the write `Superseded` when either moved, checking
 /// before its purge settle and again at the store write, the epoch read after
-/// the fence. Not closed: a retirement landing while the write is in the store
-/// (no durable ordering point exists for it), and one whose epoch bump preceded
-/// this sample but whose fence raise is delayed past the write.
+/// the fence. A retirement whose epoch bump preceded this sample but whose
+/// fence raise lags past the write is caught by the producer instead: it
+/// declines while the scope's deletion is marked pending (`run_establish`).
+/// Not closed: a retirement landing while the write is in the store (no
+/// durable ordering point exists for it), and the lagging-fence case for a
+/// deletion that took no pending mark (a consumer-built `ReopenSender`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EstablishedStamp {
     pub(crate) fence: crate::cursor::ScopeFence,
@@ -229,6 +232,17 @@ pub(crate) enum WriterRequest {
     ReattachCommit {
         attempt: crate::engine::ReattachAttempt,
         admitted: HashSet<CursorScope>,
+    },
+    /// The named attempt's establishment of `scope` installs, unchanged, the
+    /// provisional row its claiming read adopted: a stored cursor classified
+    /// `Ready`. Makes that row pardonable again (a claim clears it, see
+    /// `ProvisionalRow::pardonable`). A row the attempt no longer owns, or
+    /// one a verdict refused, is left alone. Answered once applied; a writer
+    /// that cannot apply it drops `done`, which fails the establishment.
+    ReattachConfirm {
+        attempt: crate::engine::ReattachAttempt,
+        scope: CursorScope,
+        done: oneshot::Sender<()>,
     },
     /// Read one cursor through the same account-owned boundary used for writes.
     ///
@@ -482,6 +496,11 @@ impl std::fmt::Debug for WriterRequest {
                 .field("attempt", attempt)
                 .field("admitted", admitted)
                 .finish(),
+            Self::ReattachConfirm { attempt, scope, .. } => f
+                .debug_struct("ReattachConfirm")
+                .field("attempt", attempt)
+                .field("scope", scope)
+                .finish(),
             Self::GetLedger { .. } => f.debug_struct("GetLedger").finish(),
             Self::GetBackfill { scope, .. } => {
                 f.debug_struct("GetBackfill").field("scope", scope).finish()
@@ -656,6 +675,9 @@ impl WriterRequest {
                 let _ = done.send(());
             }
             WriterRequest::ReattachCommit { .. } => {}
+            // Dropped unanswered: an unapplied confirmation must fail the
+            // establishment, never let it report a pardonable row.
+            WriterRequest::ReattachConfirm { .. } => {}
         }
     }
 }

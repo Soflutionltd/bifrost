@@ -3145,3 +3145,79 @@ async fn a_persist_queued_behind_a_retirement_is_refused() {
         );
     }
 }
+
+/// A claimed row is only its claimant's INPUT: a commit admitting the scope
+/// pardons it only when the claimant's establishment confirmed it installs
+/// the row as read (a `Ready` resume). A row resumed through a fusion, which
+/// installs a different terminal cursor, is condemned by that commit instead
+/// of becoming a resumable row no verdict stood behind.
+#[tokio::test]
+async fn a_commit_pardons_a_claimed_row_only_once_confirmed() {
+    for confirmed in [false, true] {
+        let store = seeded_store().await;
+        let (tx, task) = start_flaky_writer(Arc::clone(&store));
+        insert_reattach_row(&tx, 91).await;
+        let writer = WriterHandle::new(tx.clone());
+        let claimed = writer
+            .get_change_cursor(email_scope(), Some(super::ReattachClaim::for_test(92)))
+            .await
+            .expect("read");
+        assert!(claimed.is_some(), "the claim adopts the row");
+        if confirmed {
+            writer
+                .reattach_confirm(crate::engine::ReattachAttempt::for_test(92), email_scope())
+                .await
+                .expect("applied");
+        }
+        commit_reattach(&tx, 92, true).await;
+        drop(writer);
+        drop(tx);
+        task.await.expect("writer drained");
+        let row = store
+            .inner
+            .get_change_cursor(&AccountId("acct".into()), &email_scope())
+            .await
+            .expect("read");
+        assert!(
+            !change_mark_durable(&store).await,
+            "(confirmed: {confirmed})"
+        );
+        assert_eq!(
+            row.is_some(),
+            confirmed,
+            "pardoned only when confirmed, else deleted (confirmed: {confirmed})"
+        );
+    }
+}
+
+/// A confirmation names its attempt: one sent by the earlier owner after a
+/// later attempt claimed the row makes nothing pardonable.
+#[tokio::test]
+async fn a_stale_owners_confirmation_does_not_arm_a_claimed_row() {
+    let store = seeded_store().await;
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    insert_reattach_row(&tx, 91).await;
+    let writer = WriterHandle::new(tx.clone());
+    writer
+        .get_change_cursor(email_scope(), Some(super::ReattachClaim::for_test(92)))
+        .await
+        .expect("read")
+        .expect("claimed");
+    writer
+        .reattach_confirm(crate::engine::ReattachAttempt::for_test(91), email_scope())
+        .await
+        .expect("applied");
+    commit_reattach(&tx, 92, true).await;
+    drop(writer);
+    drop(tx);
+    task.await.expect("writer drained");
+    assert!(
+        store
+            .inner
+            .get_change_cursor(&AccountId("acct".into()), &email_scope())
+            .await
+            .expect("read")
+            .is_none(),
+        "the unconfirmed claimed row is condemned"
+    );
+}

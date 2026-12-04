@@ -42,6 +42,20 @@ pub(super) async fn unwind_replacement_subscriptions(
     replacements: &mut ReattachGuard,
     pacing: &mut RepairPacing,
 ) {
+    // An ask this attempt stopped waiting for is still running on the
+    // replacement. Its retirement owns the replacement's close and deletes
+    // every handle here too, while the issuer is still open; publishing a
+    // refusal as an orphan now would let the timer retry it on another
+    // instance, whose permitted unknown-handle `Ok` would erase the only
+    // record while the issuer still serves it. Handed over HERE, before the
+    // abort's other awaits (the writer rollback), so a stalled writer cannot
+    // also hold up the deletes. See `ReattachGuard::close_owed`.
+    if !replacements.asks.is_empty() {
+        // The hold a refusal of this attempt recorded (the old handle's that
+        // aborted it, say) paces the retirement's retries too.
+        replacements.retire_detached(pacing.local_deadline);
+        return;
+    }
     let teardown = ctx.subscriptions.teardown(&ctx.account_id, &ctx.throttles);
     let deadline = tokio::time::Instant::now() + ctx.close_wait;
     while let Some(front) = replacements.live.first() {
@@ -132,9 +146,16 @@ pub(super) async fn unwind_replacement_subscriptions(
 /// server rows through their subscription ids and factory-shared leases.
 /// Unknown EWS handles are a no-op. See `reference/sync.md`.
 ///
-/// Known residue: a drop parked INSIDE `push_subscribe` may have created a
-/// subscription whose handle never reached this guard. That is the account
-/// implementation's cancellation contract, not something the engine can see.
+/// A fifth debt, `asks`: the replacement's push asks this attempt stopped
+/// waiting for (`super::ask`). The provider call runs on its own task, so a
+/// drop never cancels it. Before the swap, an abort or a drop hands the asks,
+/// the live handles and the replacement's close to ONE retirement
+/// (`retire_stranded`), which settles every ask and deletes what it created
+/// on the still-open replacement before it closes it: there is no second
+/// owner of that close to coordinate with. After the swap the replacement is
+/// the installed account, so its asks carry no close authority; they are
+/// settled and deleted on it while the previous account's close proceeds on
+/// its own.
 pub(in crate::engine) struct ReattachGuard {
     /// The replacement connection. Deletes of `live` run against it.
     pub(super) account: Arc<dyn Account>,
@@ -164,6 +185,9 @@ pub(in crate::engine) struct ReattachGuard {
     /// Bound on each subscription delete a dropped reattach's cleanup runs,
     /// so a wedged delete cannot keep the owed close from ever starting.
     delete_wait: Duration,
+    /// Push asks on the replacement this attempt stopped waiting for.
+    pub(super) asks: Vec<super::ask::PushAsk>,
+    pub(super) ask_ctx: super::ask::AskContext,
 }
 
 /// Provisional row owner, minted by replacement-account attempts only.
@@ -202,17 +226,49 @@ impl ReattachGuard {
             commit_owed: false,
             admitted: HashSet::new(),
             delete_wait: ctx.close_wait,
+            asks: Vec::new(),
+            ask_ctx: super::ask::AskContext::of(ctx),
         }
     }
 
-    /// Take ownership of a replacement handle, and count it in the registry's
-    /// pending push debt in the same step. This runs inside a live reattach,
-    /// which holds the reopen lock, so a teardown departure that takes the
-    /// lock afterwards already sees every handle a guard holds outside the
-    /// registry, whatever order a dropped reattach's frames unwind in.
-    pub(super) fn push(&mut self, record: RegisteredSubscription) {
+    /// Take ownership of a replacement handle an ask answered with. Its
+    /// pending debt unit was counted when the ask answered (the ask's own
+    /// unit, converted), so this owes nothing new: the guard now holds that
+    /// unit, and `disarm` or the unwind settles it.
+    pub(super) fn adopt(&mut self, record: RegisteredSubscription) {
         self.live.push(record);
+    }
+
+    /// Hand the guard a handle that did not come from an ask, counting its
+    /// pending debt unit here.
+    #[cfg(test)]
+    pub(super) fn push(&mut self, record: RegisteredSubscription) {
         self.subscriptions.owe(1);
+        self.live.push(record);
+    }
+
+    /// Hand the asks this attempt abandoned to their own settlement once the
+    /// cutover installed the replacement: each late handle is deleted on the
+    /// replacement (the installed account, so open) and a refusal retained as
+    /// an orphan. Nothing here closes anything.
+    pub(super) fn release_installed_asks(&mut self) {
+        let asks = std::mem::take(&mut self.asks);
+        if asks.is_empty() {
+            return;
+        }
+        let issuer = Arc::clone(&self.account);
+        let ctx = self.ask_ctx.clone();
+        let mut debt = super::ask::DebtUnits::new(Arc::clone(&self.subscriptions), 0);
+        self.runtime.spawn(async move {
+            // The installed account is current: a refusal is retained as an
+            // orphan, whose timer retries it there and honours any hold.
+            let abandoned =
+                super::ask::settle_abandoned(asks, issuer.as_ref(), &ctx, &mut debt).await;
+            if !abandoned.refused.is_empty() {
+                super::ask::retain_ordered(&ctx, abandoned.refused, &mut debt).await;
+            }
+            drop(abandoned.permits);
+        });
     }
 
     /// The commit exit, called only AFTER the registry has accepted clones of
@@ -252,6 +308,16 @@ impl ReattachGuard {
         wait: Duration,
         failure: &'static str,
     ) -> Option<tokio::time::Instant> {
+        if !self.commit_owed && !self.asks.is_empty() {
+            // Before the swap the account owed the close is the replacement,
+            // which an abandoned ask is still using. One retirement owns the
+            // asks, the live handles and the close together, and closes only
+            // after the asks settled and their handles were deleted on it.
+            // Nothing to wait for here: the abort is not held by a provider
+            // that never answers.
+            self.retire_detached(None);
+            return None;
+        }
         let account = self.close_owed.take()?;
         let close = spawn_owed_close(
             account,
@@ -286,14 +352,32 @@ impl ReattachGuard {
 /// Run one owed `close()` as its own task, which owns the obligation from the
 /// moment it is spawned. A close failure is recorded as throttle evidence and
 /// logged here, exactly once, whoever is (or is no longer) waiting.
+///
+/// `close()` is CALLED here, synchronously, and only its future runs on the
+/// task: the closed-account gate shuts admission at the call, so a caller that
+/// publishes orphans right after this returns publishes them for an account
+/// that already refuses new work, never for one still open.
 fn spawn_owed_close(
     account: Arc<dyn Account>,
     throttles: Arc<crate::throttle::ThrottleBucket>,
     account_id: AccountId,
     failure: &'static str,
 ) -> tokio::task::JoinHandle<Option<tokio::time::Instant>> {
+    // A provider whose `close()` panics while building its future must not
+    // unwind into the caller, which may still hold records it has yet to
+    // retain; it is contained and logged like a panic inside the future.
+    let closing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| account.close()));
     tokio::spawn(async move {
-        let error = account.close().await.err()?;
+        let _account = account;
+        let Ok(closing) = closing else {
+            tracing::error!(
+                target: "bifrost.sync.reopen",
+                account = ?account_id,
+                "account close panicked; {failure}"
+            );
+            return None;
+        };
+        let error = closing.await.err()?;
         let deadline = crate::throttle::record_repair_throttle(&throttles, &account_id, &error);
         tracing::warn!(
             target: "bifrost.sync.reopen",
@@ -318,56 +402,42 @@ impl Drop for ReattachGuard {
                 &self.runtime,
             );
         }
+        self.retire_detached(None);
+    }
+}
+
+impl ReattachGuard {
+    /// Move every subscription debt and the owed close into one detached
+    /// retirement task (`retire_stranded`), in one synchronous step. Used by
+    /// the guard's `Drop`, and by the unwind and `close_owed` when an
+    /// abandoned ask is still running on the replacement. `hold` is a provider
+    /// hold this attempt already recorded, which paces the retirement's
+    /// deletes on the replacement.
+    pub(super) fn retire_detached(&mut self, hold: Option<tokio::time::Instant>) {
         let live = std::mem::take(&mut self.live);
+        let asks = std::mem::take(&mut self.asks);
         let close = self.close_owed.take();
-        if live.is_empty() && close.is_none() {
+        if live.is_empty() && asks.is_empty() && close.is_none() {
             return;
         }
-        let account = Arc::clone(&self.account);
-        let subscriptions = Arc::clone(&self.subscriptions);
-        let account_id = self.account_id.clone();
-        let throttles = Arc::clone(&self.throttles);
-        let reopen_lock = Arc::clone(&self.reopen_lock);
-        let debt = PendingDebt {
-            subscriptions: Arc::clone(&subscriptions),
-            owed: live.len(),
-        };
+        let debt = super::ask::DebtUnits::new(Arc::clone(&self.subscriptions), live.len());
         self.runtime.spawn(retire_stranded(Stranded {
-            account,
-            subscriptions,
-            account_id,
-            throttles,
-            reopen_lock,
+            account: Arc::clone(&self.account),
+            subscriptions: Arc::clone(&self.subscriptions),
+            account_id: self.account_id.clone(),
+            throttles: Arc::clone(&self.throttles),
+            reopen_lock: Arc::clone(&self.reopen_lock),
             live,
             debt,
             close,
             delete_wait: self.delete_wait,
+            asks,
+            // Past the swap the account owed the close is the previous one,
+            // which the replacement's asks have nothing to do with.
+            close_after_asks: !self.commit_owed,
+            ask_ctx: self.ask_ctx.clone(),
+            hold,
         }));
-    }
-}
-
-/// The pending push debt a dropped reattach's cleanup still owes. Units are
-/// released as the cleanup settles each handle; whatever is left when this is
-/// dropped (the task cancelled, or panicking past its containment) moves to
-/// the registry's stranded tally, so a teardown departure waiting on the debt
-/// reports the handles as unconfirmed rather than seeing them vanish.
-struct PendingDebt {
-    subscriptions: Arc<SubscriptionRegistry>,
-    owed: usize,
-}
-
-impl PendingDebt {
-    /// Hand `count` units to a step that settles them itself.
-    fn hand_over(&mut self, count: usize) -> usize {
-        let count = count.min(self.owed);
-        self.owed -= count;
-        count
-    }
-}
-
-impl Drop for PendingDebt {
-    fn drop(&mut self) {
-        self.subscriptions.strand(self.owed);
     }
 }
 
@@ -381,15 +451,24 @@ struct Stranded {
     reopen_lock: Arc<AsyncMutex<()>>,
     pub(super) live: Vec<RegisteredSubscription>,
     /// The pending push debt `live` carries, one unit per handle.
-    debt: PendingDebt,
+    debt: super::ask::DebtUnits,
     /// The account still owed a `close()`: the replacement before the swap, the
     /// previous account after it.
     close: Option<Arc<dyn Account>>,
     delete_wait: Duration,
+    /// Push asks on the replacement the reattach stopped waiting for.
+    asks: Vec<super::ask::PushAsk>,
+    /// `close` is the replacement the asks run on (the reattach had not
+    /// swapped), so it waits for them.
+    close_after_asks: bool,
+    ask_ctx: super::ask::AskContext,
+    /// A provider hold the reattach recorded before handing over.
+    hold: Option<tokio::time::Instant>,
 }
 
-/// Cleanup for a reattach future that was dropped while owing something.
-/// Runs detached from the dropped future.
+/// Cleanup for a reattach future that was dropped while owing something, or
+/// for an aborted reattach whose replacement still runs an abandoned ask.
+/// Runs detached from the reattach.
 ///
 /// The deletes and the close run WITHOUT the slot's reopen lock, so a concurrent
 /// reattach never waits on this task's network calls. Only the registry write
@@ -425,6 +504,16 @@ struct Stranded {
 /// before the reopen lock is awaited, so neither a wedged delete nor another
 /// reattach holding the lock in a provider call can keep it from starting.
 /// The close itself stays unbounded: its task is the obligation's owner.
+///
+/// Abandoned asks change only the order. Before the swap the close is owed
+/// for the replacement the asks run on, so the task waits for every ask to
+/// settle (unbounded: it is the asks' owner and answers to nobody), deletes
+/// each late handle on the still-open replacement, retries once every known
+/// handle whose first delete failed while the replacement was kept open for
+/// the asks, and only then calls the close. After the swap the close is the
+/// previous account's, unrelated to the asks, so it is started first and the
+/// asks settle against the installed replacement afterwards. Either way the
+/// refusals are published only after the close was called.
 async fn retire_stranded(stranded: Stranded) {
     let Stranded {
         account,
@@ -436,35 +525,120 @@ async fn retire_stranded(stranded: Stranded) {
         mut debt,
         close,
         delete_wait,
+        asks,
+        close_after_asks,
+        ask_ctx,
+        hold: handed_hold,
     } = stranded;
     let teardown = subscriptions.teardown(&account_id, &throttles);
-    let mut refused = Vec::new();
-    for record in live {
-        // Panic-contained like every engine-owned provider teardown: a delete
-        // that panics is retained as an orphan like a refused one, rather
-        // than ending this task and losing the tail, the refusals already
-        // collected and the owed close.
-        let deleted = crate::engine::within_caught(delete_wait, || {
-            teardown.delete(account.as_ref(), &record.handle)
-        })
-        .await;
-        if matches!(deleted, crate::engine::Caught::Answered(Ok(()))) {
-            // Settled at once, so a departure waiting on the debt is not
-            // held, nor told "unconfirmed", by a delete that already landed.
-            subscriptions.settle(debt.hand_over(1));
-        } else {
-            refused.push(record);
+    // Settled at once, so a departure waiting on the debt is not held, nor
+    // told "unconfirmed", by a delete that already landed. Every handle gets
+    // this first attempt, as the unwind under the lock gave it.
+    let (mut refused, mut hold) = retry_on_issuer(
+        live,
+        &teardown,
+        account.as_ref(),
+        delete_wait,
+        &mut debt,
+        false,
+    )
+    .await;
+    hold = hold.max(handed_hold);
+    let mut last_try = tokio::time::Instant::now();
+    let start_close = |close: Option<Arc<dyn Account>>| {
+        if let Some(owed) = close {
+            drop(spawn_owed_close(
+                owed,
+                Arc::clone(&throttles),
+                account_id.clone(),
+                "account close failed after a dropped reattach",
+            ));
         }
+    };
+    let mut close = close;
+    if !close_after_asks || asks.is_empty() {
+        start_close(close.take());
     }
-    if let Some(owed) = close {
-        drop(spawn_owed_close(
-            owed,
-            Arc::clone(&throttles),
-            account_id.clone(),
-            "account close failed after a dropped reattach",
-        ));
+    let mut permits = Vec::new();
+    if !asks.is_empty() {
+        // A known handle whose delete failed is not published while the
+        // replacement is kept open for the asks (the orphan timer would retry
+        // it on the old account, whose permitted unknown-handle `Ok` would
+        // erase the only record). So it is retried here instead, on the
+        // issuer, for as long as the asks take: an ask that never answers
+        // must not also leave a known subscription undeleted on a transient
+        // refusal. Paced by the close budget, the provider's hold on a
+        // refusal, and the account-wide hold (the old handle's refusal that
+        // aborted the attempt may have recorded one), and retried once more
+        // after the asks settled, once any hold has run out: the close waits
+        // for that, since after it the issuer can no longer be asked.
+        let mut late_debt = super::ask::DebtUnits::new(Arc::clone(&subscriptions), 0);
+        let held_until = |hold: Option<tokio::time::Instant>| {
+            let now = tokio::time::Instant::now();
+            let account_hold = crate::throttle::account_throttle_wait(&throttles, &account_id)
+                .map(|wait| now + wait);
+            hold.max(account_hold).filter(|until| *until > now)
+        };
+        let abandoned = {
+            let settling =
+                super::ask::settle_abandoned(asks, account.as_ref(), &ask_ctx, &mut late_debt);
+            tokio::pin!(settling);
+            loop {
+                let retrying = close.is_some() && !refused.is_empty();
+                let paced = last_try + delete_wait;
+                let next = held_until(hold).map_or(paced, |until| until.max(paced));
+                tokio::select! {
+                    biased;
+                    settled = &mut settling => break settled,
+                    () = tokio::time::sleep_until(next), if retrying => {
+                        // A hold recorded while this slept defers the retry.
+                        if held_until(hold).is_some() {
+                            continue;
+                        }
+                        let fresh;
+                        (refused, fresh) = retry_on_issuer(
+                            std::mem::take(&mut refused),
+                            &teardown,
+                            account.as_ref(),
+                            delete_wait,
+                            &mut debt,
+                            true,
+                        )
+                        .await;
+                        hold = hold.max(fresh);
+                        last_try = tokio::time::Instant::now();
+                    }
+                }
+            }
+        };
+        // Each late handle's pending unit moves to this task's own tally.
+        debt.add(late_debt.hand_over(abandoned.refused.len()));
+        refused.extend(abandoned.refused);
+        permits = abandoned.permits;
+        hold = hold.max(abandoned.hold);
+        if close.is_some() && !refused.is_empty() {
+            // The last chance on the issuer: spaced from the previous attempt
+            // and past every hold, then one delete per handle, stopping at a
+            // refusal that records a new hold.
+            tokio::time::sleep_until(last_try + delete_wait).await;
+            while let Some(until) = held_until(hold) {
+                tokio::time::sleep_until(until).await;
+            }
+            (refused, _) = retry_on_issuer(
+                refused,
+                &teardown,
+                account.as_ref(),
+                delete_wait,
+                &mut debt,
+                true,
+            )
+            .await;
+        }
+        start_close(close.take());
     }
     if !refused.is_empty() {
+        // The units are handed over only inside the arm that transfers the
+        // records, so a drop while waiting for the lock strands them.
         tokio::select! {
             biased;
             () = subscriptions.sealed() => {
@@ -477,6 +651,56 @@ async fn retire_stranded(stranded: Stranded) {
                 drop(reopen_guard);
             }
         }
+    }
+    // The ask slot is held until every late handle is settled or retained.
+    drop(permits);
+}
+
+/// Delete each handle once on its issuer, settling a confirmed delete's unit
+/// from `debt`. Returns the ones still unconfirmed, and the latest hold a
+/// refusal recorded, if any. With `stop_on_hold`, a refusal that records a
+/// hold leaves the remaining handles untried rather than deleting into it.
+async fn retry_on_issuer(
+    refused: Vec<RegisteredSubscription>,
+    teardown: &crate::push::teardown::SubscriptionTeardown<'_>,
+    issuer: &dyn Account,
+    wait: Duration,
+    debt: &mut super::ask::DebtUnits,
+    stop_on_hold: bool,
+) -> (Vec<RegisteredSubscription>, Option<tokio::time::Instant>) {
+    let mut still = Vec::new();
+    let mut hold = None;
+    for record in refused {
+        if stop_on_hold && hold.is_some() {
+            still.push(record);
+            continue;
+        }
+        match delete_within(teardown, issuer, &record, wait).await {
+            Ok(()) => teardown.settle_units(debt.hand_over(1)),
+            Err(recorded) => {
+                hold = hold.max(recorded);
+                still.push(record);
+            }
+        }
+    }
+    (still, hold)
+}
+
+/// One bounded delete of `record` on `account`: `Ok` when confirmed, else the
+/// hold a provider refusal recorded, if it recorded one. Panic-contained like
+/// every engine-owned provider teardown: a delete that panics is retained as
+/// an orphan like a refused one, rather than ending its task and losing the
+/// tail, the refusals already collected and the owed close.
+async fn delete_within(
+    teardown: &crate::push::teardown::SubscriptionTeardown<'_>,
+    account: &dyn Account,
+    record: &RegisteredSubscription,
+    wait: Duration,
+) -> Result<(), Option<tokio::time::Instant>> {
+    match crate::engine::within_caught(wait, || teardown.delete(account, &record.handle)).await {
+        crate::engine::Caught::Answered(Ok(())) => Ok(()),
+        crate::engine::Caught::Answered(Err(refusal)) => Err(refusal.local_deadline),
+        crate::engine::Caught::TimedOut | crate::engine::Caught::Panicked => Err(None),
     }
 }
 
@@ -623,6 +847,52 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(slot.subscriptions.orphans().len(), 1);
+        engine.detach(&id).await.expect("detach");
+    }
+
+    /// A provider whose `close()` panics while building its future does not
+    /// take the retirement down with it: the refused handle the retirement
+    /// still holds is retained as an orphan after the close was called.
+    ///
+    /// Ablation: calling `close()` outside the panic containment ends the
+    /// retirement task before the restore, and no orphan is retained.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_that_panics_synchronously_still_retains_refused_handles() {
+        let engine = SyncEngine::builder().build().expect("engine");
+        let id = AccountId("close-panics".into());
+        engine
+            .attach(
+                id.clone(),
+                Arc::new(StubFactory::queue(vec![Arc::new(StubAccount::new(vec![]))])),
+            )
+            .await
+            .expect("attach");
+        let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+        let mut replacement = StubAccount::new(vec![]);
+        replacement.unsubscribe_error_hook = Some(Arc::new(|_| {
+            Some(crate::test_common::push_teardown_refused())
+        }));
+        replacement.lanes.lifecycle.close = Some(Arc::new(|| panic!("close panicked")));
+        let replacement = Arc::new(replacement);
+        let writer = slot.writer();
+        let mut guard = ReattachGuard::new(
+            &slot.recovery(&writer),
+            Arc::<StubAccount>::clone(&replacement),
+        );
+        guard.push(RegisteredSubscription {
+            handle: bifrost_types::SubscriptionHandle("replacement".into()),
+            scopes: vec![],
+            state: crate::push::subscription::SubscriptionState::Live,
+        });
+        drop(guard);
+        for _ in 0..1000 {
+            if !slot.subscriptions.orphans().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(slot.subscriptions.orphans().len(), 1);
+        drop(writer);
         engine.detach(&id).await.expect("detach");
     }
 

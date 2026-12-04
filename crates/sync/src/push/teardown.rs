@@ -101,6 +101,11 @@ impl SubscriptionTeardown<'_> {
         }
     }
 
+    /// Release `count` pending debt units whose handles' deletes confirmed.
+    pub(crate) fn settle_units(&self, count: usize) {
+        self.registry.settle(count);
+    }
+
     /// Callers restoring after a snapshot/replace acquire the reopen lock first.
     /// The registry's own shutdown check orders this transfer against detach.
     /// `owed` is how many of `records` are counted as pending debt; see

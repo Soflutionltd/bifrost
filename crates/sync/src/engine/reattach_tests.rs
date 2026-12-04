@@ -3516,3 +3516,772 @@ async fn the_cutover_reports_only_a_cursor_it_established_or_carried() {
     }
     fixture.engine.detach(&fixture.id).await.expect("detach");
 }
+
+/// A push-capable account labelled `label` that discovers [`SCOPE`] and uses
+/// the stub's own `push_subscribe`, so a test can park it.
+fn push_capable(label: &str) -> common::StubAccount {
+    let mut account = account();
+    account.scopes = vec![SCOPE];
+    account.caps.push = bifrost_types::PushCapability::InProcess;
+    account.push_lane_specs = common::StubAccount::registration_lanes();
+    account.push_label = label.into();
+    account
+}
+
+/// Yield until `done` holds, bounded by iterations so a state that never
+/// arrives fails the test instead of hanging it.
+async fn settle(mut done: impl FnMut() -> bool) {
+    for _ in 0..10_000 {
+        if done() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("condition never held");
+}
+
+fn unsubscribed(account: &common::StubAccount) -> Vec<String> {
+    account
+        .push_log
+        .unsubscribed()
+        .into_iter()
+        .map(|(_, handle)| handle.0)
+        .collect()
+}
+
+/// The RECREATE ask is bounded for the reopen and never cancelled. A
+/// replacement whose ask does not answer aborts the attempt after one close
+/// budget, with the old account and its subscription untouched, and the
+/// reopen lock free. The ask keeps running, counted in the push debt; the
+/// replacement is kept open until it answers, its subscription is deleted
+/// there, and only then is the replacement closed.
+///
+/// Ablation: awaiting the ask inline never returns; dropping it on the bound
+/// leaves the late subscription undeleted; closing the replacement at the
+/// abort closes it while the ask is unanswered.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_recreate_ask_bounds_the_reopen_and_is_settled_before_the_close() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let replacement = Arc::new(push_capable("replacement"));
+    *replacement.push_subscribe_park.lock().expect("park lock") = Some((0, Arc::clone(&gate)));
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(push_capable("old")),
+        Arc::<common::StubAccount>::clone(&replacement),
+    ])))
+    .await;
+    assert!(fixture.slot.subscriptions.record(
+        &[SCOPE],
+        Some(bifrost_types::SubscriptionHandle("old".into())),
+        vec![SCOPE]
+    ));
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+
+    let (lock, activity, next) = open_replacement(&ctx)
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    let started = tokio::time::Instant::now();
+    let mut pacing = RepairPacing::default();
+    let result =
+        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
+    drop(lock);
+    assert!(
+        matches!(
+            result,
+            Err(Error::PushSubscribeStalled {
+                stall: crate::PushAskStall::TimedOut,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        started.elapsed(),
+        ctx.close_wait,
+        "bounded by the close budget"
+    );
+    assert!(
+        ctx.reopen_lock.try_lock().is_ok(),
+        "the reopen lock is free"
+    );
+    let rows = ctx.subscriptions.snapshot();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].state,
+        crate::push::subscription::SubscriptionState::Live,
+        "the old account's subscription was never touched"
+    );
+    assert_eq!(ctx.subscriptions.debt().asks, 1, "the ask is still counted");
+    turns().await;
+    assert_eq!(
+        replacement.closed.load(Ordering::SeqCst),
+        0,
+        "the replacement stays open while its ask is unanswered"
+    );
+
+    gate.notify_one();
+    settle(|| replacement.closed.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(unsubscribed(&replacement), ["replacement"]);
+    assert_eq!(
+        ctx.subscriptions.debt(),
+        crate::push::subscription::PushDebt::default()
+    );
+    assert!(ctx.subscriptions.try_reserve_ask(), "the ask slot is free");
+    ctx.subscriptions.release_ask();
+}
+
+/// One unresolved ask per account. A restart whose first replacement's
+/// RECREATE ask never answers does not start another on the next attempts: the
+/// second aborts on the held slot without calling the provider, and the final
+/// one degrades instead, committing with push polled, owed to the next reopen,
+/// and a `PushDegraded` warning that carries no provider error. The first
+/// replacement is closed only once its ask has answered and been deleted.
+///
+/// Ablation: without the slot every attempt asks (and abandons) its own
+/// replacement; without the degraded arm for a stalled ask the account pauses.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_recreate_ask_holds_the_slot_and_the_final_attempt_degrades() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let first = Arc::new(push_capable("first"));
+    *first.push_subscribe_park.lock().expect("park lock") = Some((0, Arc::clone(&gate)));
+    let second = Arc::new(push_capable("second"));
+    let last = Arc::new(push_capable("last"));
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(push_capable("old")),
+        Arc::<common::StubAccount>::clone(&first),
+        Arc::<common::StubAccount>::clone(&second),
+        Arc::<common::StubAccount>::clone(&last),
+    ])))
+    .await;
+    assert!(fixture.slot.subscriptions.record(
+        &[SCOPE],
+        Some(bifrost_types::SubscriptionHandle("old".into())),
+        vec![SCOPE]
+    ));
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    let mut changes = ctx.delivery.observe();
+
+    assert!(
+        restart_account(&ctx).await.is_some(),
+        "the final attempt commits instead of pausing the account"
+    );
+    assert_eq!(first.push_log.subscribed().len(), 1);
+    assert!(second.push_log.subscribed().is_empty(), "never sent");
+    assert!(last.push_log.subscribed().is_empty(), "never sent");
+    assert_eq!(fixture.slot.subscriptions.owed(), vec![SCOPE]);
+    let mut degraded = 0;
+    while let Ok(event) = changes.try_recv() {
+        match event.event.as_ref() {
+            SyncEvent::Terminated(error) => panic!("no termination expected: {error}"),
+            SyncEvent::Warning(warning)
+                if warning.kind
+                    == bifrost_types::WarningKind::Engine(
+                        bifrost_types::EngineNotice::PushDegraded { lane: None },
+                    ) =>
+            {
+                assert!(warning.error.is_none(), "no provider error to carry");
+                degraded += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(degraded, 1);
+    assert_eq!(first.closed.load(Ordering::SeqCst), 0);
+
+    gate.notify_one();
+    settle(|| first.closed.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(unsubscribed(&first), ["first"]);
+    assert_eq!(
+        fixture.slot.subscriptions.debt(),
+        crate::push::subscription::PushDebt::default()
+    );
+}
+
+/// Serves `initial`, then fails `failures` opens with a retryable error, then
+/// serves `replacement`.
+struct FailingOpens {
+    initial: Arc<common::StubAccount>,
+    replacement: Arc<common::StubAccount>,
+    failures: usize,
+    opens: AtomicUsize,
+}
+impl AccountFactory for FailingOpens {
+    fn open(
+        &self,
+        _: AccountId,
+    ) -> AccountFuture<Result<bifrost_types::OpenedAccount, AccountError>> {
+        let count = self.opens.fetch_add(1, Ordering::SeqCst);
+        let account = if count == 0 {
+            Ok(&self.initial)
+        } else if count <= self.failures {
+            Err(throttle(0))
+        } else {
+            Ok(&self.replacement)
+        };
+        let result = account.map(|account| bifrost_types::OpenedAccount {
+            account: Arc::<common::StubAccount>::clone(account),
+            skipped_scopes: vec![],
+        });
+        Box::pin(async move { result })
+    }
+}
+
+/// A restart whose last attempt is aborted by the old account's push teardown
+/// exhausts naming that teardown, not an establishment: operation
+/// `PushUnsubscribe` and `PushTeardownRetryBudgetExhausted`, for a provider
+/// refusal that is itself retryable.
+///
+/// Ablation: dropping the phase from the refusal abort reports
+/// `EstablishCursor` with `EstablishRetryBudgetExhausted`.
+#[tokio::test(start_paused = true)]
+async fn a_restart_exhausted_on_an_old_push_teardown_refusal_names_the_teardown() {
+    let mut initial = push_capable("old");
+    initial.unsubscribe_error_hook = Some(Arc::new(|_| Some(common::push_teardown_refused())));
+    let factory = Arc::new(FailingOpens {
+        initial: Arc::new(initial),
+        replacement: Arc::new(push_capable("replacement")),
+        failures: REOPEN_RETRY_BUDGET_FOR_TEST - 1,
+        opens: AtomicUsize::new(0),
+    });
+    let fixture =
+        Fixture::new(Arc::<FailingOpens>::clone(&factory) as Arc<dyn AccountFactory>).await;
+    assert!(fixture.slot.subscriptions.record(
+        &[SCOPE],
+        Some(bifrost_types::SubscriptionHandle("old".into())),
+        vec![SCOPE]
+    ));
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    let mut changes = ctx.delivery.observe();
+
+    assert!(restart_account(&ctx).await.is_none());
+    let mut terminated = None;
+    while let Ok(event) = changes.try_recv() {
+        if let SyncEvent::Terminated(error) = event.event.as_ref() {
+            terminated = Some(error.clone());
+        }
+    }
+    let error = terminated.expect("exhaustion publishes a termination");
+    assert_eq!(
+        error.operation(),
+        Some(bifrost_types::AccountOperation::PushUnsubscribe)
+    );
+    assert!(
+        format!("{:?}", error.recovery()).contains("PushTeardownRetryBudgetExhausted"),
+        "{:?}",
+        error.recovery()
+    );
+}
+
+/// `subscribe_push` waits for its provider call only within the close budget
+/// and never cancels it. The caller is told push was not enabled, nothing is
+/// recorded as intent, and the reopen lock is free; a second request is not
+/// sent while the first is unresolved, and an unsubscribe cannot certify a
+/// teardown while it is. Once the provider answers, the late subscription is
+/// deleted, and everything settles.
+///
+/// Ablation: without the bound the first call never returns; without the slot
+/// the second call reaches the provider; without the debt read the unsubscribe
+/// answers `Ok`.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_subscribe_is_bounded_never_recorded_and_deleted_late() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let initial = Arc::new(push_capable("old"));
+    *initial.push_subscribe_park.lock().expect("park lock") = Some((0, Arc::clone(&gate)));
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::<
+        common::StubAccount,
+    >::clone(
+        &initial
+    )])))
+    .await;
+
+    let started = tokio::time::Instant::now();
+    let first = fixture.engine.subscribe_push(&fixture.id, &[SCOPE]).await;
+    assert!(
+        matches!(
+            first,
+            Err(Error::PushSubscribeStalled {
+                stall: crate::PushAskStall::TimedOut,
+                ..
+            })
+        ),
+        "{first:?}"
+    );
+    assert_eq!(started.elapsed(), fixture.slot.close_wait);
+    assert!(fixture.slot.reopen_lock.try_lock().is_ok());
+    assert!(fixture.slot.subscriptions.intent().is_empty());
+
+    let second = fixture.engine.subscribe_push(&fixture.id, &[SCOPE]).await;
+    assert!(
+        matches!(
+            second,
+            Err(Error::PushSubscribeStalled {
+                stall: crate::PushAskStall::Backpressure,
+                ..
+            })
+        ),
+        "{second:?}"
+    );
+    assert_eq!(initial.push_log.subscribed().len(), 1, "never sent");
+    let unsubscribe = fixture.engine.unsubscribe_push(&fixture.id).await;
+    assert!(
+        matches!(
+            unsubscribe,
+            Err(Error::PushTeardownUnconfirmed { known: 0, .. })
+        ),
+        "{unsubscribe:?}"
+    );
+
+    gate.notify_one();
+    settle(|| unsubscribed(&initial) == ["old"]).await;
+    settle(|| fixture.slot.subscriptions.debt() == crate::push::subscription::PushDebt::default())
+        .await;
+    assert!(
+        fixture.slot.subscriptions.is_empty(),
+        "a late answer is never registered"
+    );
+    fixture
+        .engine
+        .unsubscribe_push(&fixture.id)
+        .await
+        .expect("nothing left to account for");
+}
+
+/// A provider subscribe that panics may have created a subscription nobody
+/// can name. The caller is told so, the ask slot is free again, and from then
+/// on neither an unsubscribe nor a teardown departure certifies the account's
+/// push as torn down.
+///
+/// Ablation: leaving `lost` out of the unsubscribe's debt read answers `Ok`.
+#[tokio::test(start_paused = true)]
+async fn a_panicked_subscribe_leaves_every_later_teardown_unconfirmed() {
+    let mut initial = push_capable("old");
+    initial.lanes.push.push_subscribe = Some(Arc::new(|_| -> AccountFuture<_> {
+        Box::pin(async { panic!("provider subscribe panicked") })
+    }));
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::new(
+        initial,
+    )])))
+    .await;
+
+    let first = fixture.engine.subscribe_push(&fixture.id, &[SCOPE]).await;
+    assert!(
+        matches!(
+            first,
+            Err(Error::PushSubscribeStalled {
+                stall: crate::PushAskStall::Panicked,
+                ..
+            })
+        ),
+        "{first:?}"
+    );
+    assert_eq!(fixture.slot.subscriptions.debt().lost, 1);
+    assert!(
+        fixture.slot.subscriptions.try_reserve_ask(),
+        "slot released"
+    );
+    fixture.slot.subscriptions.release_ask();
+    let unsubscribe = fixture.engine.unsubscribe_push(&fixture.id).await;
+    assert!(
+        matches!(
+            unsubscribe,
+            Err(Error::PushTeardownUnconfirmed { known: 0, .. })
+        ),
+        "{unsubscribe:?}"
+    );
+    let departed = fixture.engine.detach_with_teardown(&fixture.id).await;
+    assert!(
+        matches!(
+            departed,
+            Err(Error::PushTeardownUnconfirmed { known: 0, .. })
+        ),
+        "{departed:?}"
+    );
+}
+
+/// An aborted replacement kept open for an unanswered ask does not leave a
+/// known subscription undeleted on a transient refusal: its RECREATE handle,
+/// refused once, is retried on the replacement while the RETRY ask is still
+/// unanswered, not only once that ask settles.
+///
+/// Ablation: retrying only after the asks settled leaves the handle pending
+/// until the RETRY ask is released.
+#[tokio::test(start_paused = true)]
+async fn a_refused_known_handle_is_retried_while_an_abandoned_ask_is_unanswered() {
+    let retry_ask = Arc::new(tokio::sync::Notify::new());
+    let mut old = push_capable("old");
+    old.scopes = vec![SCOPE, NEVER_COVERED];
+    old.unsubscribe_error_hook = Some(Arc::new(|_| Some(common::push_teardown_refused())));
+    let mut replacement = push_capable("replacement");
+    replacement.scopes = vec![SCOPE, NEVER_COVERED];
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::clone(&refusals);
+    replacement.unsubscribe_error_hook = Some(Arc::new(move |_| {
+        (refused.fetch_add(1, Ordering::SeqCst) == 0).then(common::push_teardown_refused)
+    }));
+    *replacement.push_subscribe_park.lock().expect("park lock") = Some((1, Arc::clone(&retry_ask)));
+    let replacement = Arc::new(replacement);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(old),
+        Arc::<common::StubAccount>::clone(&replacement),
+    ])))
+    .await;
+    // `SCOPE` held push (the RECREATE ask), `NEVER_COVERED` never did (RETRY).
+    assert!(fixture.slot.subscriptions.record(
+        &[SCOPE, NEVER_COVERED],
+        Some(bifrost_types::SubscriptionHandle("old".into())),
+        vec![SCOPE]
+    ));
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+
+    let (lock, activity, next) = open_replacement(&ctx)
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    let mut pacing = RepairPacing::default();
+    let result =
+        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
+    drop(lock);
+    assert!(
+        matches!(result, Err(Error::Account(_))),
+        "the old handle's refusal aborts: {result:?}"
+    );
+    // The retry waits a close budget of virtual time, which only passes while
+    // this task sleeps.
+    for _ in 0..100 {
+        if refusals.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(unsubscribed(&replacement), ["replacement", "replacement"]);
+    assert_eq!(
+        ctx.subscriptions.debt().pending,
+        0,
+        "the known handle settled"
+    );
+    assert_eq!(
+        replacement.closed.load(Ordering::SeqCst),
+        0,
+        "RETRY still unanswered"
+    );
+
+    retry_ask.notify_one();
+    settle(|| replacement.closed.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(
+        unsubscribed(&replacement),
+        ["replacement", "replacement", "replacement-2"]
+    );
+}
+
+/// A subscribe refusal that arrives after the caller stopped waiting still
+/// records the provider's hold, so the next ask is paced by it.
+///
+/// Ablation: dropping the ask task's own `observe` leaves no hold.
+#[tokio::test(start_paused = true)]
+async fn a_late_subscribe_refusal_still_records_its_hold() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let released = Arc::clone(&gate);
+    let mut initial = push_capable("old");
+    initial.lanes.push.push_subscribe = Some(Arc::new(move |_| -> AccountFuture<_> {
+        let released = Arc::clone(&released);
+        Box::pin(async move {
+            released.notified().await;
+            Err(throttle(60))
+        })
+    }));
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::new(
+        initial,
+    )])))
+    .await;
+
+    let first = fixture.engine.subscribe_push(&fixture.id, &[SCOPE]).await;
+    assert!(
+        matches!(first, Err(Error::PushSubscribeStalled { .. })),
+        "{first:?}"
+    );
+    let held = || {
+        fixture
+            .slot
+            .throttles
+            .wait_for(&key(), tokio::time::Instant::now())
+            .is_some()
+    };
+    assert!(!held());
+    gate.notify_one();
+    settle(held).await;
+}
+
+/// The retry honours the account-wide hold too: the old handle's refusal that
+/// aborted the attempt asked the account to wait a minute, and the
+/// replacement's hint-less refusal does not license a retry before then.
+///
+/// Ablation: pacing by the issuer's own refusals alone retries within the
+/// first half minute.
+#[tokio::test(start_paused = true)]
+async fn the_issuer_retry_waits_out_the_accounts_hold() {
+    let account_hold =
+        bifrost_types::AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::RateLimited {
+            throttle: Default::default(),
+            retry_hint: Some(bifrost_types::RetryHint::After(Duration::from_secs(60))),
+        }))
+        .with_throttle(|throttle| throttle.scope = Some(ThrottleScope::Account))
+        .try_build()
+        .expect("throttle");
+    let retry_ask = Arc::new(tokio::sync::Notify::new());
+    let mut old = push_capable("old");
+    old.scopes = vec![SCOPE, NEVER_COVERED];
+    old.unsubscribe_error_hook = Some(Arc::new(move |_| Some(account_hold.clone())));
+    let mut replacement = push_capable("replacement");
+    replacement.scopes = vec![SCOPE, NEVER_COVERED];
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::clone(&refusals);
+    replacement.unsubscribe_error_hook = Some(Arc::new(move |_| {
+        (refused.fetch_add(1, Ordering::SeqCst) == 0).then(common::push_teardown_refused)
+    }));
+    *replacement.push_subscribe_park.lock().expect("park lock") = Some((1, Arc::clone(&retry_ask)));
+    let replacement = Arc::new(replacement);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(old),
+        Arc::<common::StubAccount>::clone(&replacement),
+    ])))
+    .await;
+    assert!(fixture.slot.subscriptions.record(
+        &[SCOPE, NEVER_COVERED],
+        Some(bifrost_types::SubscriptionHandle("old".into())),
+        vec![SCOPE]
+    ));
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+
+    let (lock, activity, next) = open_replacement(&ctx)
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    let mut pacing = RepairPacing::default();
+    let result =
+        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
+    drop(lock);
+    assert!(matches!(result, Err(Error::Account(_))), "{result:?}");
+    assert!(crate::throttle::account_throttle_wait(&ctx.throttles, &ctx.account_id).is_some());
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        refusals.load(Ordering::SeqCst),
+        1,
+        "held off by the account's hold"
+    );
+    for _ in 0..100 {
+        if refusals.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        refusals.load(Ordering::SeqCst),
+        2,
+        "retried once the hold ran out"
+    );
+
+    retry_ask.notify_one();
+    settle(|| replacement.closed.load(Ordering::SeqCst) == 1).await;
+}
+
+/// A hold the aborting refusal recorded only under a shared budget key (no
+/// account-wide hold to look up) is handed to the retirement with the
+/// replacement, and paces its retry there.
+///
+/// Ablation: handing over no hold retries after one close budget.
+#[tokio::test(start_paused = true)]
+async fn the_issuer_retry_waits_out_the_aborting_refusals_budget_hold() {
+    let retry_ask = Arc::new(tokio::sync::Notify::new());
+    let mut old = push_capable("old");
+    old.scopes = vec![SCOPE, NEVER_COVERED];
+    old.unsubscribe_error_hook = Some(Arc::new(|_| Some(throttle(60))));
+    let mut replacement = push_capable("replacement");
+    replacement.scopes = vec![SCOPE, NEVER_COVERED];
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::clone(&refusals);
+    replacement.unsubscribe_error_hook = Some(Arc::new(move |_| {
+        (refused.fetch_add(1, Ordering::SeqCst) == 0).then(common::push_teardown_refused)
+    }));
+    *replacement.push_subscribe_park.lock().expect("park lock") = Some((1, Arc::clone(&retry_ask)));
+    let replacement = Arc::new(replacement);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(old),
+        Arc::<common::StubAccount>::clone(&replacement),
+    ])))
+    .await;
+    assert!(fixture.slot.subscriptions.record(
+        &[SCOPE, NEVER_COVERED],
+        Some(bifrost_types::SubscriptionHandle("old".into())),
+        vec![SCOPE]
+    ));
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+
+    let (lock, activity, next) = open_replacement(&ctx)
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    let mut pacing = RepairPacing::default();
+    let result =
+        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
+    drop(lock);
+    assert!(matches!(result, Err(Error::Account(_))), "{result:?}");
+    assert!(crate::throttle::account_throttle_wait(&ctx.throttles, &ctx.account_id).is_none());
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        refusals.load(Ordering::SeqCst),
+        1,
+        "held off by the handed hold"
+    );
+    for _ in 0..100 {
+        if refusals.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        refusals.load(Ordering::SeqCst),
+        2,
+        "retried once the hold ran out"
+    );
+
+    retry_ask.notify_one();
+    settle(|| replacement.closed.load(Ordering::SeqCst) == 1).await;
+}
+
+/// The same retry honours a provider's hold: a refusal that asks for a minute
+/// is not retried every close budget.
+///
+/// Ablation: pacing the retry by the close budget alone retries within the
+/// first half minute.
+#[tokio::test(start_paused = true)]
+async fn the_issuer_retry_waits_out_a_refusals_hold() {
+    let retry_ask = Arc::new(tokio::sync::Notify::new());
+    let mut old = push_capable("old");
+    old.scopes = vec![SCOPE, NEVER_COVERED];
+    old.unsubscribe_error_hook = Some(Arc::new(|_| Some(common::push_teardown_refused())));
+    let mut replacement = push_capable("replacement");
+    replacement.scopes = vec![SCOPE, NEVER_COVERED];
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::clone(&refusals);
+    replacement.unsubscribe_error_hook = Some(Arc::new(move |_| {
+        (refused.fetch_add(1, Ordering::SeqCst) == 0).then(|| throttle(60))
+    }));
+    *replacement.push_subscribe_park.lock().expect("park lock") = Some((1, Arc::clone(&retry_ask)));
+    let replacement = Arc::new(replacement);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(old),
+        Arc::<common::StubAccount>::clone(&replacement),
+    ])))
+    .await;
+    assert!(fixture.slot.subscriptions.record(
+        &[SCOPE, NEVER_COVERED],
+        Some(bifrost_types::SubscriptionHandle("old".into())),
+        vec![SCOPE]
+    ));
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+
+    let (lock, activity, next) = open_replacement(&ctx)
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    let mut pacing = RepairPacing::default();
+    let result =
+        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
+    drop(lock);
+    assert!(matches!(result, Err(Error::Account(_))), "{result:?}");
+    let refused_at = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        refusals.load(Ordering::SeqCst),
+        1,
+        "held off by the refusal"
+    );
+    for _ in 0..100 {
+        if refusals.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        refusals.load(Ordering::SeqCst),
+        2,
+        "retried once the hold ran out"
+    );
+    assert!(refused_at.elapsed() >= Duration::from_secs(50));
+
+    retry_ask.notify_one();
+    settle(|| replacement.closed.load(Ordering::SeqCst) == 1).await;
+}
+
+/// When the abandoned ask answers while a refusal's hold is still running,
+/// the replacement is not closed until the hold ran out and the refused
+/// handle got its retry there: closing first would leave the handle to an
+/// account that cannot name it.
+///
+/// Ablation: skipping the final retry under a hold closes the replacement with
+/// one refusal.
+#[tokio::test(start_paused = true)]
+async fn the_close_waits_for_the_held_retry_when_the_ask_answers_first() {
+    let retry_ask = Arc::new(tokio::sync::Notify::new());
+    let mut old = push_capable("old");
+    old.scopes = vec![SCOPE, NEVER_COVERED];
+    old.unsubscribe_error_hook = Some(Arc::new(|_| Some(common::push_teardown_refused())));
+    let mut replacement = push_capable("replacement");
+    replacement.scopes = vec![SCOPE, NEVER_COVERED];
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::clone(&refusals);
+    replacement.unsubscribe_error_hook = Some(Arc::new(move |handle| {
+        (handle.0 == "replacement" && refused.fetch_add(1, Ordering::SeqCst) == 0)
+            .then(|| throttle(60))
+    }));
+    *replacement.push_subscribe_park.lock().expect("park lock") = Some((1, Arc::clone(&retry_ask)));
+    let replacement = Arc::new(replacement);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(old),
+        Arc::<common::StubAccount>::clone(&replacement),
+    ])))
+    .await;
+    assert!(fixture.slot.subscriptions.record(
+        &[SCOPE, NEVER_COVERED],
+        Some(bifrost_types::SubscriptionHandle("old".into())),
+        vec![SCOPE]
+    ));
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+
+    let (lock, activity, next) = open_replacement(&ctx)
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    let mut pacing = RepairPacing::default();
+    let result =
+        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
+    drop(lock);
+    assert!(matches!(result, Err(Error::Account(_))), "{result:?}");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    retry_ask.notify_one();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(refusals.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        replacement.closed.load(Ordering::SeqCst),
+        0,
+        "the close waits for the held retry"
+    );
+    for _ in 0..100 {
+        if replacement.closed.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(replacement.closed.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        refusals.load(Ordering::SeqCst),
+        2,
+        "retried before the close"
+    );
+    assert!(
+        ctx.subscriptions.orphans().is_empty(),
+        "nothing left to retry elsewhere"
+    );
+}

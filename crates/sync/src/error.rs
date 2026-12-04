@@ -124,7 +124,11 @@ pub enum Error {
     ///   not reached within the call's budget, with no provider refusal. The
     ///   handles are retained for retry, unless a detach sealed the registry
     ///   meanwhile, in which case a `detach_with_teardown` or
-    ///   `remove_account` counts them.
+    ///   `remove_account` counts them. Also returned, with no refusal, when an
+    ///   earlier push request the engine stopped waiting for (see
+    ///   [`Error::PushSubscribeStalled`]) has not answered or its late
+    ///   subscription's delete has not settled yet: a subscription it creates
+    ///   is deleted by the engine, but the caller cannot be told it is gone.
     /// - `SyncEngine::subscribe_push`: the account detached while the
     ///   subscription was being created, so it could not be registered, and
     ///   the engine's compensating delete did not confirm (whether refused,
@@ -144,6 +148,24 @@ pub enum Error {
     /// be zero.
     #[error("push subscription teardown for account {account:?} unconfirmed ({known} known)")]
     PushTeardownUnconfirmed { account: AccountId, known: usize },
+    /// A push subscription request produced no answer the engine could use;
+    /// `stall` says why. Push was not enabled by this request, no push intent
+    /// was recorded, and polling continues. A request that was sent keeps
+    /// running: it is never cancelled, because a dropped call may have
+    /// created a subscription it never returned. Whatever subscription it
+    /// creates is deleted by the engine as soon as it answers, and the
+    /// provider may deliver to it until that delete lands (or, if the delete
+    /// is refused, until a retry or the provider's own expiry removes it).
+    ///
+    /// Returned by `SyncEngine::subscribe_push`, and by
+    /// `SyncEngine::reattach` when the replacement's request to restore the
+    /// push the user had stalled, in which case nothing was swapped and the
+    /// old account stays installed.
+    #[error("push subscription request for account {account:?} stalled: {stall}")]
+    PushSubscribeStalled {
+        account: AccountId,
+        stall: PushAskStall,
+    },
     /// The owned teardown task of a detach panicked. The engine salvaged
     /// what it could reach and the account is detached. The id is released
     /// before this is returned, except for a `remove_account` whose forget is
@@ -157,6 +179,29 @@ pub enum Error {
     /// counterpart (config validation, malformed checkpoint type, etc.).
     #[error("{0}")]
     Other(String),
+}
+
+/// Why a push subscription request produced no usable answer. See
+/// [`Error::PushSubscribeStalled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PushAskStall {
+    /// The request was sent and did not answer within the engine's wait
+    /// (the account's detach timeout), or the account began detaching
+    /// meanwhile. It keeps running.
+    #[error("no answer in time")]
+    TimedOut,
+    /// The request was NOT sent: an earlier request on the same account was
+    /// still unanswered or still being cleaned up, and the engine runs one at
+    /// a time so that a provider that never answers costs one pending request
+    /// per account rather than one per retry.
+    #[error("an earlier request is still unanswered")]
+    Backpressure,
+    /// The provider call panicked. Whether it created a subscription is
+    /// unknown; a teardown departure reports the account's push teardown as
+    /// unconfirmed.
+    #[error("the provider call panicked")]
+    Panicked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
