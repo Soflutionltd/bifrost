@@ -170,6 +170,97 @@ async fn deleted_lifecycle_purges_cursor_and_requests_durable_deletion() {
     ));
 }
 
+/// A deletion naming several scopes retires every one of them locally before
+/// its first `ScopeDeleted` send can wait on a full reopen channel (a paused
+/// listener with its staging full). Retiring one scope per send left the
+/// later ones with a live cursor and an unmoved fence for as long as the
+/// first send waited, drivable by a poll after resume.
+///
+/// Both index paths are covered: `first` is linked to the membership, and
+/// `second`, registered and polled but missing from the membership index (a
+/// membership refresh after its establishment failed), is reached through
+/// the remembered shapes and is sent after it.
+///
+/// Ablation: retiring each scope just before its own send leaves `second`
+/// registered while the first send waits; dropping its token cancellation
+/// leaves its poll token.
+#[tokio::test]
+async fn a_deletion_retires_every_scope_before_a_send_can_wait() {
+    let cursors = CursorRegistry::new();
+    let folder = bifrost_types::FolderId("Shared".into());
+    let membership = bifrost_types::MembershipScope::Folder(folder.clone());
+    let first = CursorScope::Folder(bifrost_types::FolderId("Shared-alias".into()));
+    let second = CursorScope::Folder(folder);
+    put_folder_cursor(&cursors, &first);
+    cursors.link_membership(membership.clone(), first.clone());
+    put_folder_cursor(&cursors, &second);
+    let tokens = scope_tokens();
+    track(&tokens, &first);
+    track(&tokens, &second);
+    let epochs = [&first, &second].map(|scope| cursors.lifecycle_epoch(scope));
+    let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+    let control = lag_test_control_over(Arc::clone(&coverage));
+    let fences = [&first, &second].map(|scope| coverage.scope_fence(scope));
+    let (reopen_tx, mut reopen_rx) = reopen_channel(1);
+    let unrelated = CursorScope::Folder(bifrost_types::FolderId("Queued".into()));
+    reopen_tx
+        .try_send(ReopenRequest::ScopeCreated {
+            scope: unrelated.clone(),
+        })
+        .expect("room for the filler");
+    let cursors = Arc::new(cursors);
+    let applying = tokio::spawn({
+        let cursors = Arc::clone(&cursors);
+        let tokens = Arc::clone(&tokens);
+        let reopen_tx = reopen_tx.clone();
+        async move {
+            apply_lifecycle_transition(
+                &cursors,
+                &control,
+                &tokens,
+                &reopen_tx,
+                ScopeLifecycle::Deleted(membership),
+            )
+            .await;
+        }
+    });
+    for _ in 0..30 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !applying.is_finished(),
+        "the first send waits on the full channel"
+    );
+    for ((scope, epoch), fence) in [&first, &second].into_iter().zip(epochs).zip(fences) {
+        assert!(
+            cursors.snapshot(scope).is_none(),
+            "{scope:?} stayed drivable while an earlier send waited"
+        );
+        assert!(
+            cursors.lifecycle_epoch(scope) > epoch,
+            "{scope:?} epoch unmoved"
+        );
+        assert!(
+            coverage.scope_fence(scope) > fence,
+            "{scope:?} fence unmoved"
+        );
+        assert!(
+            !tokens.lock().expect("poisoned").contains_key(scope),
+            "{scope:?} kept its poll token"
+        );
+    }
+    let mut deleted = Vec::new();
+    while deleted.len() < 2 {
+        match reopen_rx.recv().await.expect("open channel") {
+            ReopenRequest::ScopeDeleted { scope } => deleted.push(scope),
+            ReopenRequest::ScopeCreated { scope } => assert_eq!(scope, unrelated),
+            _ => panic!("unexpected request"),
+        }
+    }
+    assert_eq!(deleted, vec![first, second], "sent in the order retired");
+    applying.await.expect("transition completes once drained");
+}
+
 /// A lifecycle `Created` asks for the folder to be established if it is
 /// still absent. It used to synthesize a `RestartScope`, which, queued
 /// behind a reattach whose discovery had already established the folder on

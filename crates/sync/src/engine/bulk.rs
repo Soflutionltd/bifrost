@@ -362,6 +362,15 @@ impl SyncEngine {
             // Every directive this action raises is stamped with the incarnation
             // it ran against, so one queued past a reattach is declined rather
             // than restarting, resetting or disabling the replacement.
+            //
+            // The account generation only, never a scope identity: an action
+            // runs on object ids, and the scope a directive names comes from
+            // classifying the outcome afterwards, so the campaign never drove
+            // that scope's cursor. A registry snapshot taken at admission
+            // would manufacture the link: a quarantine restored after
+            // admission but before the provider reached the folder would be
+            // stamped with the old cursor, and a revocation the provider
+            // observed against the restored one would be declined.
             let incarnation = Stamp::Incarnation(account.generation());
             if !campaign.declaration_matches(
                 index,

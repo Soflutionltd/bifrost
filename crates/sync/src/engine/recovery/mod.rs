@@ -5,6 +5,8 @@ use super::*;
 #[cfg(test)]
 mod attribution_tests;
 mod dispatch;
+#[cfg(test)]
+mod downgrade_tail_tests;
 pub(super) mod pacing;
 mod parked;
 mod schema;
@@ -39,15 +41,41 @@ pub(crate) struct RecoveryContext<'a> {
     /// knows them (a deferred inventory walk): the dispatch declines it once
     /// that lifecycle has ended, and a scoped directive naming another scope.
     pub attributed: Option<(CursorScope, crate::cursor::LifecycleEpoch)>,
-    /// The registry incarnation of the `attributed` scope the failed operation
-    /// drove (a poll or push-reconcile drive stamped [`crate::Stamp::Scope`]). A
-    /// scoped directive about that scope is declined unless the registry still
-    /// holds exactly this incarnation, so a directive about a cursor that has
-    /// since been deleted and re-established, or restarted, cannot restart or
-    /// quarantine its replacement.
-    pub scope_incarnation: Option<crate::cursor::ScopeIncarnation>,
+    /// What the registry must hold for the `attributed` scope for this request
+    /// to act on it; see [`ScopePresence`]. `None` checks the epoch alone.
+    pub scope_presence: Option<ScopePresence>,
     /// Reset count active while this directive queued for recovery.
     pub observed_schema_reset: Option<ResetCount>,
+}
+
+/// The registry state of an attributed scope a recovery request was raised
+/// against, checked under the reopen lock at dispatch and again under the
+/// scope's establishment owner before a repair deletes or condemns anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScopePresence {
+    /// The cursor incarnation the failed operation drove (a poll or
+    /// push-reconcile drive stamped [`crate::Stamp::Scope`]). The request is
+    /// declined unless the registry still holds exactly this incarnation, so a
+    /// directive about a cursor since deleted and re-established, or
+    /// restarted, cannot restart or quarantine its replacement.
+    Registered(crate::cursor::ScopeIncarnation),
+    /// No cursor. Only the strategy-downgrade tail builds this, for a scope it
+    /// found cursorless when it retook the lock: a cursor installed after
+    /// that (a deferred walk holding the scope's owner, say) is someone
+    /// else's fresh work, which the tail must neither reset nor condemn.
+    /// Engine-internal: no producer stamps a cursorless identity.
+    Absent,
+}
+
+impl ScopePresence {
+    /// Whether the registry no longer holds what this expects for `scope`.
+    pub(super) fn lost(self, cursors: &crate::cursor::CursorRegistry, scope: &CursorScope) -> bool {
+        let current = crate::engine::supervisor::current_scope_incarnation(cursors, scope);
+        match self {
+            Self::Registered(incarnation) => current != Some(incarnation),
+            Self::Absent => current.is_some(),
+        }
+    }
 }
 
 impl std::ops::Deref for RecoveryContext<'_> {

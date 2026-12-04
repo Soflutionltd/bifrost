@@ -454,7 +454,15 @@ tasks are not detach workers and nothing holds their handles, so a parked send
 would otherwise outlive detach. It does not select the per-scope token, because
 the directive may be account-wide. The lifecycle reader's reopen sends select
 nothing; an abort-on-drop guard in the multiplexer aborts the reader whenever
-the multiplexer task ends, by its shutdown tail or by detach aborting it.
+the multiplexer task ends, by its shutdown tail or by detach aborting it. A
+deletion retires every scope it names locally (cursor, fence, epoch, poll
+token) before its first `ScopeDeleted` send, so a send waiting on a saturated
+channel does not leave a later scope of the same deletion with its original
+cursor (pinned by `a_deletion_retires_every_scope_before_a_send_can_wait`).
+Work already queued ahead of the deletion is not stopped by this: a queued
+`ScopeCreated` reads the epoch when the listener handles it, after the bump,
+and can establish the scope again until its own `ScopeDeleted` is handled and
+retires it.
 
 In every case cancellation stops the loop at a poll boundary. It never
 interrupts the processing or publication of an event the stream has already
@@ -3316,12 +3324,44 @@ under the reopen lock it took itself. `restart_account` returns the generation
 it installed, and the tail declines unless that generation is still current
 when it retakes the lock, so a later replacement - another directive's
 restart, a deferred walk's inline recovery - is fenced for an unattributed
-request as for a stamped one. A capability downgrade is announced when its
+request as for a stamped one. Changes to the scope alone within the installed
+generation are fenced too. The dispatch samples the scope's lifecycle epoch,
+and its incarnation when registered, under the reopen lock before the restart,
+and the tail repairs
+attributed to that epoch (a request's own attribution, when it carries one, is
+kept instead), so a deletion or quarantine since declines it rather than having
+the repair adopt the new epoch and establish a disabled scope. A cutover keeps a
+retained scope's incarnation, so a scope registered at the sample and
+registered under another incarnation when the tail retakes the lock was
+restarted or restored by someone else, and keeps its fresh cursor (a request
+stamped with a drive's incarnation keeps that expectation instead, so the tail
+declines for any scope no longer holding it, cursorless included). Otherwise a
+scope cursorless when the tail retakes the lock is repaired only while it stays
+cursorless: a deferred walk that installs a cursor before the repair takes the
+scope's establishment owner wins, and the repair neither resets it nor records
+a purge against it. A scope cursorless at the sample and registered at the tail
+cannot be told apart (the cutover's own establishment or a later one), and the
+tail restarts it. The sample cannot see a provider deletion that bumped the
+epoch before it was taken (local retirement runs outside the reopen lock,
+ahead of its `ScopeDeleted`), so it is taken at the new epoch, the limit drive
+stamps have; the tail can then re-establish the deleted scope until the
+deletion's queued `ScopeDeleted` retires it again. The strategy downgrade
+is announced once the restart has installed the replacement, before the tail,
+and never for a request the restart declined as stale or abandoned after its
+budget. A request already stale is declined under the reopen lock before the
+restart, which pays pacing holds before its own check; a stale request waiting
+out a hold there could exhaust the allowance and pause the account that
+replaced the one it was raised against. A capability downgrade is announced when its
 repair is admitted, or when a cursorless scope's obligation is parked, since
 the parked restart that runs after resume announces nothing; a registered
 scope declined or deferred is announced by the repair its poll's re-raise
-runs. Pinned by `an_unattributed_downgrade_tail_declines_after_a_later_replacement`
-and `a_declined_capability_downgrade_of_a_cursorless_scope_parks_and_announces`.)
+runs. Pinned by `an_unattributed_downgrade_tail_declines_after_a_later_replacement`,
+`a_downgrade_tail_spares_a_scope_replaced_within_its_generation`,
+`a_downgrade_tail_does_not_establish_a_scope_quarantined_since`,
+`an_absent_tail_repair_leaves_a_cursor_installed_since_alone`,
+`an_exhausted_downgrade_is_not_announced`,
+`a_stale_downgrade_pays_no_hold_and_pauses_nothing` and
+`a_declined_capability_downgrade_of_a_cursorless_scope_parks_and_announces`.)
 The dispatch returns it as a follow-up, and the reopen
 listener (directly, or through `AccountSlot::recover`, which the
 deferred-inventory worker also dispatches through) parks it in the slot's `DeferredScopeRepairs` with
@@ -3718,13 +3758,16 @@ the shared throttle bucket. Read-back engine failures block reassertion.
 Every campaign directive, read-back, per-item and stream-termination alike,
 is classified the moment it is observed (`BlockedByEngine` accounting is
 immediate) but delivered on the reopen channel only once its action has
-dropped the provider stream, the activity guard and the admission permit,
-with each send selected against shutdown (a shutdown there records
-`ShuttingDown`). The channel is bounded and the listener serial; a listener
-parked in `wait_until_running` under a pause or `checkpoint_now` stops
-draining, and a send awaited under activity would keep that pause from ever
-completing. An item directive therefore reaches the listener when its action
-ends, not mid-stream. Sends are still awaited before the campaign returns.
+dropped the provider stream, the activity guard and the admission permit
+(a shutdown or closed channel the campaign itself observes during the
+hand-off records `ShuttingDown`; a spilled directive still pending in the
+forwarder at shutdown is dropped without touching the report, whether the
+campaign is still running or has returned). The channel is
+bounded and the listener serial; a listener parked in `wait_until_running`
+under a pause or `checkpoint_now` stops draining, and a send awaited under
+activity would keep that pause from ever completing. An item directive
+therefore reaches the listener when its action ends, not mid-stream. How the
+hand-off avoids waiting on a full channel is below (`DirectiveForwarder`).
 
 Reassertion is desired-state enforcement: it may overwrite a concurrent
 writer's later change and supplies no lost-update guarantee. Destroy
@@ -3816,8 +3859,17 @@ campaign computed, gives up at shutdown, and does not hold the directives'
 order against other producers, which a blocked send did not hold either.
 Pinned by `a_paused_saturated_listener_does_not_hold_a_campaign_hand_off`.
 Other producers (the deferred-attach worker's `EstablishIfAbsent`, the
-lifecycle reader) are worker tasks with no caller waiting on them, and still
-wait on the channel as before.
+lifecycle reader) are worker tasks with no caller waiting on them, and wait on
+the channel: that bounded wait is the chosen behaviour, not a gap. The channel
+is the one ordered ingress; a dropped `ScopeDeleted` or `EstablishIfAbsent`
+would lose an obligation, and an unbounded buffer would be a second queue
+ordered against nothing. Neither producer holds admission, activity or a lease
+across the send, so the wait cannot keep a pause from completing; the deferred
+worker selects shutdown, and the lifecycle reader is aborted with the
+multiplexer. What the wait costs is delay: the deferred walk's remaining
+inventory, a durable purge, and lifecycle observation (the reader cannot see a
+replacement or reconnect while a send waits, and its bounded reopen wait starts
+only after the request is enqueued).
 Detach cancellation interrupts admission, readiness waits, mutation
 streams, and read-back and records `Error::ShuttingDown` in
 `MutationReport::error` unless an earlier error is already being preserved.

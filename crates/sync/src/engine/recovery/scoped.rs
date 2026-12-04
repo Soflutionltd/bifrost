@@ -331,10 +331,9 @@ pub(super) fn attribution_lost(ctx: &RecoveryContext<'_>, scope: &CursorScope) -
     };
     attributed == scope
         && (ctx.cursors.lifecycle_epoch(scope) != *epoch
-            || ctx.scope_incarnation.is_some_and(|incarnation| {
-                crate::engine::supervisor::current_scope_incarnation(&ctx.cursors, scope)
-                    != Some(incarnation)
-            }))
+            || ctx
+                .scope_presence
+                .is_some_and(|presence| presence.lost(&ctx.cursors, scope)))
 }
 
 /// Record a declined restart's condemnation of `scope`'s row at `epoch`
@@ -374,8 +373,10 @@ async fn condemn_absent(
         return false;
     };
     // A deletion or quarantine since owns the scope; its epoch makes any
-    // record inert, so none is written.
-    if ctx.cursors.lifecycle_epoch(scope) != epoch {
+    // record inert, so none is written. Nor is one written once the request's
+    // own attribution is lost (the incarnation it was about was replaced while
+    // this waited for the owner): whoever replaced it owns the scope now.
+    if ctx.cursors.lifecycle_epoch(scope) != epoch || attribution_lost(ctx, scope) {
         return false;
     }
     ctx.deferred_repairs.record_purge(scope.clone(), epoch);

@@ -281,8 +281,8 @@ face.
   is reached. Whether a push-only hold should count against the account
   repair allowance at all is a pacing ruling. Reported by the spar on the
   degraded-restart change.
-- **A queued push or deferred-walk `DisableScope` can still quarantine a
-  cursor restored since.** Poll and push-reconciler drives now stamp
+- **A queued push, deferred-walk or campaign `DisableScope` can still
+  quarantine a cursor restored since.** Poll and push-reconciler drives now stamp
   `Stamp::Scope` (scope incarnation and epoch, `reference/sync.md`), so their
   directives are fenced; three producers are not. (1) The push lane
   (`crates/sync/src/push/supervisor.rs`) has no unit-attempt identity, and
@@ -298,33 +298,56 @@ face.
   attribution cannot be validated under the reopen lock because a walk
   installs under the establishment owner, and "cursorless at epoch E" has an
   ABA (install, then a restart that deletes and parks) that only the delete
-  generation could fence. (3) Campaign, read-back and direct-call directives
-  carry the account generation only, and a producer whose directive targets a
-  scope other than the one it drove falls back to that too. Neighbour of the
-  section 5 entry on consumer-injected terminations lacking incarnation
+  generation could fence. (3) Campaign and read-back directives stay
+  account-stamped: a campaign acts on object ids and learns the scope only by
+  classifying the outcome, so it never drove the named cursor, and a registry
+  snapshot at admission would decline a revocation observed against a cursor
+  restored after admission (the reason is at the stamp in
+  `crates/sync/src/engine/bulk.rs`). A queued campaign `ScopeRevoked`
+  (`DisableScope`) can therefore still quarantine a cursor restored since
+  within one generation; a fix needs the provider to attribute the outcome to
+  the folder state it acted on. Direct-call advice raises only `RestartScope`,
+  so it cannot quarantine, but a stale one can still reset a cursor restarted
+  since within one generation. Neighbour of
+  the section 5 entry on consumer-injected terminations lacking incarnation
   attribution.
-- **The strategy-downgrade tail can restart a scope replaced within the same
-  account generation.** `crates/sync/src/engine/recovery/dispatch.rs` now
-  fences a later account replacement (`restart_account` returns the
-  generation it installed), but between the cutover and the tail retaking the
-  reopen lock another directive can restart the scope without moving the
-  account generation, and the tail then resets that fresh cursor. A fix would
-  give the tail the cutover's disposition of the scope (carried, freshly
-  established, cursorless), or move the scope obligation into the cutover.
-  Separately, the strategy warning is broadcast before `restart_account` can
-  decline the request as stale or exhaust its budget, so a declined downgrade
-  is still announced. Reported by the spar on the dispatch attribution change.
-- **Worker producers still wait on a parked, saturated reopen channel.** The
-  campaign hand-off no longer does (`DirectiveForwarder`,
-  `crates/sync/src/engine/bulk.rs`). The deferred-attach worker's two
-  `EstablishIfAbsent` sends (`crates/sync/src/engine/attach.rs`) and the
-  lifecycle reader's `ScopeCreated` / `ScopeDeleted` sends
-  (`crates/sync/src/multiplexer/lifecycle.rs`) still wait for a resume or
-  shutdown once a listener parked in `wait_until_running` under a pause and its
-  staging queue fill. No caller waits on them, so no known user-visible stall;
-  a producer-wide fix would define acceptance, ordering and saturation at the
-  shared ingress, and no slot-wide bound, immediate acceptance and lossless
-  delivery through an indefinite pause can all hold at once.
+- **The strategy-downgrade tail cannot tell the cutover's establishment of a
+  scope from a later one.** `crates/sync/src/engine/recovery/dispatch.rs`
+  (`tail_context`) fences a scope registered at dispatch by its sampled
+  incarnation, a cursorless one by its epoch and continued absence, but a
+  scope cursorless at dispatch and registered when the tail retakes the lock
+  is restarted whether the cutover established it (bring forward, correct)
+  or another directive did after (a needless reset of a fresh cursor). Needs
+  the cutover's disposition of the scope out of `restart_account`
+  (`crates/sync/src/engine/reattach/transaction.rs`), or the scope
+  obligation moved into the cutover.
+- **An account restart that turns stale before it gives up can still pause
+  the replacement.** `restart_account`
+  (`crates/sync/src/engine/reattach/transaction.rs`) has two exhaustion
+  paths that pause the account with `RetryBudgetExhausted` without
+  rechecking the request's generation and attribution under the reopen lock:
+  the wait-budget exhaustion while it pays pacing holds (before its own stale
+  check), and the retry-budget exhaustion after the last failed open, which
+  has released the lock. A request current when its dispatch checked it (a
+  `RestartAccount`, or a `DowngradeStrategy`, whose dispatch now declines an
+  already-stale request before the restart) that an explicit reattach or
+  another directive's restart replaces in either window therefore pauses
+  the account that replaced it. Both paths need the same stale check, under
+  the lock, before warning and pausing. Reported by the cold review of the
+  producer change.
+- **A queued `ScopeCreated` can reinstall a deleted scope until its
+  `ScopeDeleted` is handled.** The lifecycle reader retires a deletion's
+  scopes locally before sending (`crates/sync/src/multiplexer/lifecycle.rs`),
+  but a `ScopeCreated` already queued ahead on the reopen channel reads the
+  current lifecycle epoch when the listener handles it
+  (`crates/sync/src/engine/supervisor.rs`), so it establishes the scope under
+  the epoch the deletion bumped, and a poll or push drive can publish for it
+  until the listener reaches the `ScopeDeleted` and retires it again; a
+  multi-scope deletion's earlier purges widen that window. The create
+  deliberately carries no epoch (a folder deleted and created again must not
+  be revoked by a read that predates the listener's bump), so a fix needs
+  another witness, such as the reader recording pending deletions the
+  listener consults. Reported by the cold review of the producer change.
 
 ### New capability
 

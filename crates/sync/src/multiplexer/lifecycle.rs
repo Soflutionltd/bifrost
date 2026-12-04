@@ -370,7 +370,18 @@ pub(super) async fn apply_lifecycle_transition(
             .into_iter()
             .filter(|scope| !indexed.contains(scope))
             .collect();
-        for scope in indexed {
+        // Every scope of the deletion is retired locally before the first
+        // send. A send waits for room on the bounded reopen channel (under a
+        // pause with the listener's staging full, until resume, and then
+        // behind the listener's active dispatch), and while it waited, a
+        // scope still to be retired kept a live cursor and no raised fence,
+        // so a poll could enter a drive on a folder this reader had already
+        // seen deleted. The waits themselves are the chosen behaviour: the
+        // channel is the one ordered ingress, a dropped `ScopeDeleted` would
+        // leave durable rows behind, and an unbounded buffer would be a
+        // second queue. They delay the durable purge and the reader's next
+        // pull, never the local retirement.
+        for scope in &indexed {
             // Registry first. `delete` cancels the scope's liveness token as
             // it drops the cursor, under one write lock, so there is no
             // instant where the scope looks drivable to a producer that has
@@ -378,12 +389,21 @@ pub(super) async fn apply_lifecycle_transition(
             // window: the poll token was gone while the cursor was still
             // live, and a reconciler entering it started a drive on a scope
             // about to be deleted.
-            retire_deleted_scope(cursors, control, &scope);
-            cancel_scope_token(tokens, &scope);
-            let _ = reopen_tx.send(ReopenRequest::ScopeDeleted { scope }).await;
+            retire_deleted_scope(cursors, control, scope);
+            cancel_scope_token(tokens, scope);
         }
-        for scope in unindexed {
-            retire_deleted_scope(cursors, control, &scope);
+        for scope in &unindexed {
+            // "Unindexed" only describes the membership lookup; such a scope
+            // can still have a cursor and a poll task, and the listener
+            // cancels a poll token only when it still finds a registered
+            // cursor, which this retirement has already removed.
+            retire_deleted_scope(cursors, control, scope);
+            cancel_scope_token(tokens, scope);
+        }
+        // The listener's `ScopeDeleted` arm retires each scope again, which
+        // revokes a cursor that work queued ahead of this request
+        // established after the retirement above.
+        for scope in indexed.into_iter().chain(unindexed) {
             let _ = reopen_tx.send(ReopenRequest::ScopeDeleted { scope }).await;
         }
     }

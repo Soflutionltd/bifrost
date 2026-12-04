@@ -361,7 +361,9 @@ async fn recover(
     ) = (stamp, scope.as_ref())
     {
         recovery.attributed = Some((scope.clone(), epoch));
-        recovery.scope_incarnation = Some(incarnation);
+        recovery.scope_presence = Some(crate::engine::recovery::ScopePresence::Registered(
+            incarnation,
+        ));
     }
     recovery.observed_schema_reset = Some(observed);
     let followup = handle_account_error(&recovery, scope, error).await;

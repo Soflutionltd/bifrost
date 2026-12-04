@@ -202,16 +202,57 @@ async fn handle_engine_directive(
             restart_account(ctx).await;
         }
         EngineDirective::DowngradeStrategy(downgrade) => {
-            // Fence even the warning before releasing the lock for restart's
-            // independently admitted loop.
-            let warning_guard = ctx.reopen_lock.lock().await;
-            if stale_generation(ctx) || stale_attribution(ctx, &EngineDirective::RestartAccount) {
+            // A request already stale is declined before `restart_account`,
+            // which pays pacing holds before its own check: a stale request
+            // there could exhaust the wait budget and pause the account that
+            // replaced the one it was raised against, and holds up the serial
+            // listener meanwhile. The lock is released again for the
+            // restart's independently admitted loop.
+            //
+            // The lifecycle of the scope the downgrade is about is sampled
+            // under the same guard (epoch first, as a drive samples it): its
+            // epoch, and its incarnation when registered. A quarantine or
+            // restart dispatched under the lock lands either before the
+            // sample, which then names what it left, or after it, which the
+            // tail's checks see. See `tail_context`.
+            let sampled = {
+                let _reopen_guard = ctx.reopen_lock.lock().await;
+                if stale_generation(ctx) || stale_attribution(ctx, &EngineDirective::RestartAccount)
+                {
+                    return RecoveryFollowUp::None;
+                }
+                match error.scope() {
+                    Some(ErrorScope::Cursor(scoped)) => {
+                        let epoch = ctx.cursors.lifecycle_epoch(scoped);
+                        Some((
+                            epoch,
+                            crate::engine::supervisor::current_scope_incarnation(
+                                &ctx.cursors,
+                                scoped,
+                            ),
+                        ))
+                    }
+                    _ => None,
+                }
+            };
+            // Only an account that actually restarted gets the warning and the
+            // scope repair. `restart_account` declines a stale request (by
+            // generation and attribution, under its own lock) and gives up
+            // after an exhausted budget, pausing the account; the user is told
+            // about a downgrade only when the engine took it on, so neither
+            // outcome announces one. The scope restart deletes the scope's
+            // cursor before it re-establishes; after an exhausted budget the
+            // account is paused, the establishment is refused, and the deleted
+            // scope would stay gone after resume.
+            let Some(installed) = restart_account(ctx).await else {
                 return RecoveryFollowUp::None;
-            }
+            };
             // Route the warning to the scope the downgrade is actually
             // about: the originating error's cursor scope when it names
             // one (the same signal the immediate re-establish below
-            // keys on), else the worker's suggestion, else account.
+            // keys on), else the worker's suggestion, else account. Sent
+            // before the tail can decline: the account change it reports
+            // has happened either way.
             let warning_scope = match error.scope() {
                 Some(ErrorScope::Cursor(scoped)) => Some(scoped.clone()),
                 _ => fallback_scope.clone(),
@@ -227,15 +268,6 @@ async fn handle_engine_directive(
                 .with_error(error.clone())
                 .with_protocol_detail(DiagnosticText::support_only(format!("{downgrade:?}"))),
             );
-            drop(warning_guard);
-            // Only an account that actually restarted gets the scope repair.
-            // The scope restart deletes the scope's cursor before it
-            // re-establishes; after an exhausted budget the account is
-            // paused, the establishment is refused, and the deleted scope
-            // would stay gone after resume.
-            let Some(installed) = restart_account(ctx).await else {
-                return RecoveryFollowUp::None;
-            };
             // If the originating error was scoped to a cursor, also
             // re-establish that scope so the downgrade takes effect
             // immediately rather than at the next poll.
@@ -252,13 +284,14 @@ async fn handle_engine_directive(
             // as every directive dispatched under the lock parks its own.
             if let Some(ErrorScope::Cursor(scoped)) = error.scope() {
                 let _reopen_guard = ctx.reopen_lock.lock().await;
+                let tail = tail_context(ctx, scoped, sampled);
                 // Anything but the replacement this request installed means a
                 // later restart owns the account now (another directive's, or
                 // a deferred walk's inline recovery). Compared with what the
                 // restart reported, not with a successor of the stamp, so an
                 // unattributed consumer injection is fenced the same way.
                 if ctx.current.load().generation() != installed
-                    || stale_attribution(ctx, &EngineDirective::RestartScope(scoped.clone()))
+                    || stale_attribution(&tail, &EngineDirective::RestartScope(scoped.clone()))
                 {
                     tracing::debug!(
                         target: "bifrost.sync.recovery",
@@ -267,7 +300,7 @@ async fn handle_engine_directive(
                     );
                     return RecoveryFollowUp::None;
                 }
-                let followup = repair_or_park(ctx, scoped.clone(), None).await;
+                let followup = repair_or_park(&tail, scoped.clone(), None).await;
                 ctx.park_followup(followup);
             }
         }
@@ -316,6 +349,79 @@ async fn handle_engine_directive(
         }
     }
     deferred
+}
+
+/// The context the strategy-downgrade tail repairs `scope` under, built under
+/// the reopen lock the tail retook: the request's own, plus the lifecycle
+/// `sampled` from the scope before the account restart (its epoch, and its
+/// incarnation when it was registered).
+///
+/// The sample is an extra guard, never a replacement for the producer's
+/// attribution: an attribution or presence the request already carries is
+/// kept verbatim. Otherwise the tail is attributed to `scope` at the sampled
+/// epoch, so a deletion or quarantine since (which moves the epoch) declines
+/// it rather than having the repair adopt the new epoch and re-establish a
+/// disabled scope. A presence expectation is added only when the request
+/// carries none and names no scope or this one at the sampled epoch (a
+/// deferred walk attributed to another scope is declined by
+/// `stale_attribution`'s target check anyway):
+///
+/// - The scope is registered now and was at the sample: a cutover keeps a
+///   retained scope's incarnation, so anything but the sampled one is a
+///   replacement within the installed generation (another directive's
+///   restart, a restored quarantine), whose fresh cursor the tail must not
+///   reset; its own poll under the downgraded account serves it.
+/// - The scope is cursorless now: the tail repairs it, as the obligation a
+///   replacement that left it cursorless is owed, but only while it stays
+///   cursorless. A deferred walk holding the scope's owner can install a cursor
+///   after this check; the owner-side recheck then declines rather than reset
+///   or condemn it.
+///
+/// Limits. A scope cursorless at the sample and registered now cannot be told
+/// apart: the cutover's own establishment, which the tail should bring
+/// forward, and a later one, which it should leave alone, look the same. That
+/// needs the cutover's disposition of the scope, which only the restart
+/// transaction knows; the tail restarts it as before. And the sample cannot
+/// see a provider deletion that bumped the epoch before it was taken: local
+/// retirement runs outside the reopen lock, before its `ScopeDeleted` reaches
+/// the listener. Sampled mid-retirement (new epoch, retiring cursor) or after
+/// it (new epoch, no cursor), the tail can find the scope cursorless at the
+/// sampled epoch and repair it, re-establishing a deleted scope; the
+/// deletion's `ScopeDeleted`, queued behind on the reopen channel, retires it
+/// again and purges what it wrote.
+pub(super) fn tail_context<'a>(
+    ctx: &RecoveryContext<'a>,
+    scope: &CursorScope,
+    sampled: Option<(
+        crate::cursor::LifecycleEpoch,
+        Option<crate::cursor::ScopeIncarnation>,
+    )>,
+) -> RecoveryContext<'a> {
+    let mut attributed = ctx.attributed.clone();
+    let mut scope_presence = ctx.scope_presence;
+    if let Some((epoch, incarnation)) = sampled {
+        let compatible = match &ctx.attributed {
+            None => true,
+            Some((walked, walked_epoch)) => walked == scope && *walked_epoch == epoch,
+        };
+        if compatible && scope_presence.is_none() {
+            attributed = Some((scope.clone(), epoch));
+            let now = crate::engine::supervisor::current_scope_incarnation(&ctx.cursors, scope);
+            scope_presence = match (incarnation, now) {
+                (_, None) => Some(super::ScopePresence::Absent),
+                (Some(sampled), Some(_)) => Some(super::ScopePresence::Registered(sampled)),
+                (None, Some(_)) => None,
+            };
+        }
+    }
+    RecoveryContext {
+        slot: ctx.slot,
+        writer: ctx.writer,
+        expected_generation: ctx.expected_generation,
+        attributed,
+        scope_presence,
+        observed_schema_reset: ctx.observed_schema_reset,
+    }
 }
 
 /// The scope restart a `RestartScope` directive, a
@@ -412,10 +518,9 @@ pub(in crate::engine) fn stale_attribution(
     };
     let stale = ctx.cursors.lifecycle_epoch(walked) != *epoch
         || target.is_some_and(|target| target != walked)
-        || ctx.scope_incarnation.is_some_and(|incarnation| {
-            crate::engine::supervisor::current_scope_incarnation(&ctx.cursors, walked)
-                != Some(incarnation)
-        });
+        || ctx
+            .scope_presence
+            .is_some_and(|presence| presence.lost(&ctx.cursors, walked));
     if stale {
         tracing::debug!(
             target: "bifrost.sync.recovery",
