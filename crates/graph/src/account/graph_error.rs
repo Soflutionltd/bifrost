@@ -984,7 +984,6 @@ fn body_diagnostic(body: &bytes::Bytes) -> Option<DiagnosticText> {
     (!body.is_empty()).then(|| bifrost_net::account_error::body_size_text(body.len()))
 }
 
-/// Preserve absolute HTTP-dates, including elapsed deadlines, for recovery.
 /// Whether any `WWW-Authenticate` field carries a Bearer challenge whose
 /// `error` parameter is `insufficient_claims` (RFC 6750, Microsoft Conditional
 /// Access and Continuous Access Evaluation).

@@ -166,10 +166,24 @@ struct SubscribeRequest {
 ///   did not read, so there is nothing to DELETE by; it lives until Graph's
 ///   own expiry, set by the provider after the basic-notification request, and
 ///   posts to the receiver meanwhile, and a later create for that resource
-///   answers 409. Recovering it would mean listing `/subscriptions` and
-///   deleting by resource and notification URL, which could also delete
-///   another process's identical subscription; that is a product decision,
-///   not something to do silently here.
+///   answers 409, as does a row left by a crashed previous process.
+///   Decided: under the one-factory-per-account contract (a single active
+///   writer), an Outlook user expects push restored after a crash, with delta
+///   catching up, so a VERIFIED orphan is deleted and the create retried once.
+///   Overlapping live deployments are outside that contract and are not
+///   defended. Not built, because selecting the row needs Graph evidence not
+///   yet observed: Graph's duplicate key is resource plus changeType (not the
+///   notification URL), its 409 message is documented to name the existing
+///   subscription but in no structured field, and how `resource` reads back
+///   on `GET /subscriptions` (`/me` against `/users/{id}`, case-sensitive
+///   encoded folder ids) is unprobed. Guessing deletes the wrong row or never
+///   matches. When built it must: fail closed on unrecognized evidence; cover
+///   all three create paths (`lease_row`'s fresh create, its terminated-row
+///   recreate, and the renewal worker's recreate) with their own settlement
+///   rules; refuse to delete an id the store holds; hold the exchange through
+///   lookup, delete, retry and settlement; treat a failed lookup or orphan
+///   DELETE as a prerequisite failure, never a permission lane; retry once,
+///   so an unresolved duplicate still fails the whole request.
 /// - A process exit or runtime shutdown kills this task like any other, with
 ///   the same result for whatever it had created.
 async fn run_subscribe(

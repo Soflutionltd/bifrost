@@ -32,9 +32,12 @@
 //!   naming `(resource, generation)` can never match a later incarnation.
 //!
 //! Not covered: two independently built factories for the same credentials
-//! do not share a store, and a row left by a previous process (it lives up to
-//! the expiry we request) is unknown to this one. A create that meets either
-//! still answers 409 and fails as before.
+//! do not share a store, and a row left by a previous process, or by a create
+//! in this one whose response was lost (it lives up to the expiry we request),
+//! is unknown to the store. A create that meets any of them still answers 409
+//! and fails the whole request. The recovery `run_subscribe` documents in
+//! `webhook.rs` (delete the verified orphan, create once more) is decided but
+//! not built.
 use bifrost_types::{AccountError, CursorScope, SubscriptionHandle};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
