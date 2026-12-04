@@ -77,7 +77,12 @@ impl Submission {
         raw: &[u8],
         hold: Option<std::time::SystemTime>,
     ) -> Result<SubmissionReceipt, AccountError> {
-        let from = SmtpAddress::try_from(&envelope.from)
+        // `None` is the null reverse path (`MAIL FROM:<>`), sent as is.
+        let from = envelope
+            .from
+            .as_ref()
+            .map(SmtpAddress::try_from)
+            .transpose()
             .map_err(|_| submission_invalid("invalid SMTP reverse-path address"))?;
         let options = build_send_options(hold)?;
         let mut locally_failed = Vec::new();
@@ -111,7 +116,7 @@ impl Submission {
 
         let outcome = self
             .transport
-            .send_raw_batch_with_payload(Some(from), recipients, raw, &options)
+            .send_raw_batch_with_payload(from, recipients, raw, &options)
             .await?;
 
         // One shared DATA, three-lane per-recipient outcome. An `Err` from

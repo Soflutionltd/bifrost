@@ -394,12 +394,14 @@ pub(super) enum SentPeer {
 pub(super) enum SendCall {
     /// `send_message` through the render seam, wrapping the real renderer.
     Message(Box<bifrost_types::SendRequest>),
-    /// `send_raw_message` with these bytes, the wire body SMTP must see, and
-    /// the per-call `save_to_sent`.
+    /// `send_raw_message` with these bytes, the wire body SMTP must see, the
+    /// per-call `save_to_sent`, and the reverse path MAIL FROM must carry
+    /// (empty for the null path).
     Raw {
         raw: &'static str,
         wire: &'static str,
         save_to_sent: Option<bool>,
+        mail_from: &'static str,
     },
 }
 
@@ -430,9 +432,11 @@ pub(super) async fn send_through_peers(
     use bifrost_smtp::transport::smtp::{PoolConfig, ScriptedConnector, Transcript};
 
     let rendered: Arc<std::sync::Mutex<Option<bifrost_mime::RenderedMessage>>> = Arc::default();
-    let raw_wire = match &call {
-        SendCall::Message(_) => None,
-        SendCall::Raw { wire, .. } => Some(*wire),
+    let (raw_wire, mail_from) = match &call {
+        SendCall::Message(_) => (None, "user@example.com"),
+        SendCall::Raw {
+            wire, mail_from, ..
+        } => (Some(*wire), *mail_from),
     };
     let transcripts: Arc<std::sync::Mutex<Vec<Transcript>>> = Arc::default();
     let dialed = Arc::clone(&transcripts);
@@ -443,7 +447,7 @@ pub(super) async fn send_through_peers(
             .expect(&hello, "250-peer\r\n250 AUTH PLAIN\r\n")
             .expect("AUTH PLAIN AHVzZXIAcGFzcw==\r\n", "235 authenticated\r\n")
             .expect(&hello, "250 peer\r\n")
-            .expect("MAIL FROM:<user@example.com>\r\n", "250 sender\r\n");
+            .expect(format!("MAIL FROM:<{mail_from}>\r\n"), "250 sender\r\n");
         for (address, reply) in rcpts {
             transcript = transcript.expect(format!("RCPT TO:<{address}>\r\n"), *reply);
         }

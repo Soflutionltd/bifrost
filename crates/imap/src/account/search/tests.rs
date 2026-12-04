@@ -667,6 +667,59 @@ fn an_empty_attachment_name_is_malformed() {
     }
 }
 
+/// A blank typed operand would compile to a substring search matching every
+/// message (`SUBJECT ""`); it is refused wherever it sits in the tree as
+/// written, including beside a sibling the compiler would refuse first.
+#[test]
+fn blank_operands_are_malformed_wherever_they_sit() {
+    let scopes = super::super::DavScopeIndex::default();
+    let op = AccountOperation::SearchMessages;
+    let plan = |filter: SearchFilter| search_plan(&scopes, &SearchRequest::filter(filter), op);
+    let malformed = |filter: SearchFilter| {
+        let err = plan(filter.clone()).expect_err("blank operand");
+        assert!(
+            matches!(
+                err.kind(),
+                AccountErrorKind::Request(RequestErrorKind::Malformed)
+            ),
+            "{filter:?}"
+        );
+        err
+    };
+    for value in ["", " \t"] {
+        let leaves = [
+            SearchFilter::From(value.into()),
+            SearchFilter::To(value.into()),
+            SearchFilter::Subject(value.into()),
+            SearchFilter::Body(value.into()),
+            SearchFilter::Labeled(LabelId(value.into())),
+        ];
+        for leaf in leaves {
+            malformed(leaf.clone());
+            malformed(SearchFilter::Not(Box::new(leaf.clone())));
+            malformed(SearchFilter::Or(vec![
+                SearchFilter::And(Vec::new()),
+                leaf.clone(),
+            ]));
+            // The provider query sibling is refused for its own reason
+            // if compiled first; the blank leaf is what the walk reports.
+            let err = malformed(SearchFilter::And(vec![
+                SearchFilter::ProviderQuery("FROM (a".into()),
+                leaf,
+            ]));
+            assert!(format!("{err:?}").contains("needs a value"), "{err:?}");
+        }
+    }
+
+    // `In` is judged on emptiness: the empty literal id and the escaped
+    // spelling of the empty name are refused, a whitespace-only id is a
+    // legal IMAP folder name this account lists verbatim.
+    malformed(SearchFilter::In(ContainerId(String::new())));
+    malformed(SearchFilter::In(ContainerId("~imap-wire:AA".into())));
+    let spaced = plan(SearchFilter::In(ContainerId(" ".into()))).expect("folder named space");
+    assert_eq!(spaced.folder.as_ref().map(MailboxName::as_str), Some(" "));
+}
+
 #[test]
 fn a_provider_query_leaf_is_one_grouped_operand() {
     let scopes = super::super::DavScopeIndex::default();

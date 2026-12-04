@@ -1,6 +1,78 @@
 use super::*;
 use bifrost_types::{AccountErrorKind, Address, RequestErrorKind};
 
+fn reverse_path(parsed: &ParsedDraft) -> &Address {
+    parsed
+        .envelope
+        .from
+        .as_ref()
+        .expect("an ordinary message has a reverse path")
+}
+
+/// A read receipt, raw or saved as a draft, goes out with the null reverse
+/// path whatever its From says, to its own To/Cc/Bcc deduplicated by mailbox
+/// (first spelling kept), with Bcc still stripped from the payload.
+#[test]
+fn a_read_receipt_is_submitted_with_the_null_reverse_path() {
+    let default_from = Address::bare("fallback@sender.test");
+    for report_type in [
+        "disposition-notification",
+        "\"Disposition-Notification\"",
+        "global-disposition-notification",
+    ] {
+        let raw = format!(
+            "From: Me <me@sender.test>\r\nTo: Ann <ann@to.test>\r\nCc: ann@TO.test\r\nBcc: blind@bcc.test\r\nMessage-ID: <mdn@sender.test>\r\nContent-Type: multipart/report; report-type={report_type}; boundary=b\r\n\r\n--b--\r\n"
+        );
+        for op in [AccountOperation::Send, AccountOperation::DraftSend] {
+            let parsed =
+                parse_draft_for_submission(raw.as_bytes(), &default_from, op).expect("receipt");
+            assert!(parsed.envelope.from.is_none(), "{report_type}");
+            let recipients: Vec<_> = parsed
+                .envelope
+                .recipients
+                .iter()
+                .map(|a| (a.name.as_deref(), a.address.as_str()))
+                .collect();
+            assert_eq!(
+                recipients,
+                [(Some("Ann"), "ann@to.test"), (None, "blind@bcc.test")]
+            );
+            assert!(!String::from_utf8_lossy(&parsed.body).contains("Bcc:"));
+        }
+    }
+
+    // Any other report, or no report, keeps the author's reverse path.
+    let raw = b"From: me@sender.test\r\nTo: ann@to.test\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=b\r\n\r\n--b--\r\n";
+    let parsed =
+        parse_draft_for_submission(raw, &default_from, AccountOperation::Send).expect("report");
+    assert_eq!(reverse_path(&parsed).address, "me@sender.test");
+}
+
+#[test]
+fn an_ambiguous_read_receipt_is_refused() {
+    let default_from = Address::bare("fallback@sender.test");
+    for raw in [
+        // Two report types: parameter order would decide the path.
+        "To: a@b.test\r\nContent-Type: multipart/report; report-type=delivery-status; report-type=disposition-notification\r\n\r\nx",
+        // An encoded word, which only a tolerant reader decodes.
+        "To: a@b.test\r\nContent-Type: multipart/report; report-type=\"=?UTF-8?Q?disposition-notification?=\"\r\n\r\nx",
+        // A second Content-Type field.
+        "To: a@b.test\r\nContent-Type: multipart/report; report-type=disposition-notification\r\nContent-Type: text/plain\r\n\r\nx",
+        // Nobody to send it to.
+        "From: me@sender.test\r\nContent-Type: multipart/report; report-type=disposition-notification\r\n\r\nx",
+        // A recipient that does not parse.
+        "To: a@b.test, broken\r\nContent-Type: multipart/report; report-type=disposition-notification\r\n\r\nx",
+    ] {
+        let err = parse_draft_for_submission(raw.as_bytes(), &default_from, AccountOperation::Send)
+            .expect_err(raw);
+        assert_eq!(
+            *err.kind(),
+            AccountErrorKind::Request(RequestErrorKind::Malformed),
+            "{raw}"
+        );
+    }
+}
+
 #[test]
 fn draft_send_round_trips_escaped_and_encoded_display_names() {
     for name in ["a\", b", "a\\, b", "Janne \u{e4}"] {
@@ -15,8 +87,8 @@ fn draft_send_round_trips_escaped_and_encoded_display_names() {
             AccountOperation::DraftSend,
         )
         .expect("rendered addresses parse");
-        assert_eq!(parsed.envelope.from.name.as_deref(), Some(name));
-        assert_eq!(parsed.envelope.from.address, "x@y");
+        assert_eq!(reverse_path(&parsed).name.as_deref(), Some(name));
+        assert_eq!(reverse_path(&parsed).address, "x@y");
         assert_eq!(parsed.envelope.recipients.len(), 2);
         for recipient in &parsed.envelope.recipients {
             assert_eq!(recipient.address, "x@y");
@@ -85,7 +157,7 @@ body text\r\n";
             "blind2@bcc.test"
         ]
     );
-    assert_eq!(parsed.envelope.from.address, "me@sender.test");
+    assert_eq!(reverse_path(&parsed).address, "me@sender.test");
     assert_eq!(parsed.message_id, "draft-123@sender.test");
 
     // Bcc header is stripped from the transmitted body; To/Cc remain.
@@ -118,7 +190,7 @@ fn raw_submissions_without_message_id_get_distinct_correlation_ids() {
         .expect("first submission");
     let second = parse_draft_for_submission(raw, &default_from, AccountOperation::Send)
         .expect("second submission");
-    assert_eq!(first.envelope.from.address, "shared@example.test");
+    assert_eq!(reverse_path(&first).address, "shared@example.test");
     assert_ne!(first.message_id, second.message_id);
     assert!(first.message_id.ends_with("@example.test"));
 }
@@ -131,7 +203,7 @@ fn draft_send_falls_back_to_default_from_and_requires_recipient() {
     let raw = b"To: ann@to.test\r\n\r\nhi\r\n";
     let parsed = parse_draft_for_submission(raw, &default_from, AccountOperation::DraftSend)
         .expect("parses");
-    assert_eq!(parsed.envelope.from.address, "fallback@sender.test");
+    assert_eq!(reverse_path(&parsed).address, "fallback@sender.test");
 
     // No recipients at all: malformed.
     let raw = b"From: me@sender.test\r\n\r\nhi\r\n";

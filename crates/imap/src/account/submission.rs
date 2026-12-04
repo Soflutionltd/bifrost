@@ -282,7 +282,7 @@ mod tests {
             .unwrap(),
         );
         let envelope = SubmissionEnvelope {
-            from: bifrost_types::Address::bare("user@example.com"),
+            from: Some(bifrost_types::Address::bare("user@example.com")),
             recipients: vec![bifrost_types::Address::bare("to@example.com")],
         };
         let raw = b"Subject: test\r\n\r\nbody\r\n";
@@ -498,7 +498,7 @@ mod tests {
         account.set_bandwidth_cap(bifrost_types::BandwidthCap::new(8));
         budget.admit(direction, 8).await.finish(8);
         let envelope = SubmissionEnvelope {
-            from: bifrost_types::Address::bare("user@example.com"),
+            from: Some(bifrost_types::Address::bare("user@example.com")),
             recipients: vec![bifrost_types::Address::bare("to@example.com")],
         };
         let start = Instant::now();
@@ -566,7 +566,7 @@ mod tests {
         )
         .unwrap();
         let envelope = SubmissionEnvelope {
-            from: bifrost_types::Address::bare("user@example.com"),
+            from: Some(bifrost_types::Address::bare("user@example.com")),
             recipients: vec![
                 bifrost_types::Address::bare("a@example.com"),
                 bifrost_types::Address::bare("b@example.com"),
@@ -772,11 +772,11 @@ mod tests {
         let invalid = bifrost_types::Address::bare("a@b.example> NOTIFY=SUCCESS");
         for envelope in [
             SubmissionEnvelope {
-                from: invalid.clone(),
+                from: Some(invalid.clone()),
                 recipients: vec![bifrost_types::Address::bare("to@example.com")],
             },
             SubmissionEnvelope {
-                from: cfg.default_from.clone(),
+                from: Some(cfg.default_from.clone()),
                 recipients: vec![invalid],
             },
         ] {
@@ -808,7 +808,7 @@ mod tests {
         )
         .unwrap();
         let envelope = SubmissionEnvelope {
-            from: cfg.default_from.clone(),
+            from: Some(cfg.default_from.clone()),
             recipients: vec![bifrost_types::Address::bare("to@example.com")],
         };
         let at = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000_000);

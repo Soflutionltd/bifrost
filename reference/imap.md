@@ -183,7 +183,14 @@ is conjoined with the structured filter using IMAP implicit AND. Blank queries
 are ignored. A `SearchFilter::ProviderQuery` leaf takes the same raw criteria
 under the same validation, trimmed and wrapped in one explicit group so a
 multi-key operand stays a single operand of the surrounding `OR` / `NOT`; a
-blank leaf is `Request(Malformed)` rather than ignored. This escape accepts IMAP SEARCH syntax, not Sieve syntax, and keeps arbitrary extension grammar. It does NOT accept caller-written literal syntax: the account's structural check (`validate_provider_query` in `account/search.rs`) refuses an unquoted `{n}` / `{n+}` marker (and so `~{n}`) as `Request(Malformed)`, because a literal is the one place the encoder lets a CRLF through inside criteria, and refusing it keeps every account caller's CRLF off the wire. A `{4}` inside a quoted string is data. This refusal is about raw text only: typed operands the account compiles from `SearchFilter` still reach the wire as literals when `CommandWriter::string` chooses one, so an enterprise user searching message text gets the same bytes searched regardless of connection encoding. The connection-level surface is different: raw `SearchCriteria` built through its public `From<String>` / `From<&str>` conversions keeps caller-written literals, as the next paragraph describes.
+blank leaf is `Request(Malformed)` rather than ignored. Every other blank
+typed operand is refused the same way, on the tree as written before any of
+it compiles (`refuse_blank_operands`): a blank `From`, `To`, `Subject`,
+`Body`, `Labeled` or attachment name, because `SUBJECT ""` is a substring
+search matching every message and could widen a stored rule that moves or
+deletes mail. `In` is refused only when empty, literally or after decoding
+an escaped id: a whitespace-only folder name is legal IMAP and the account
+lists it under that id verbatim, so it is searched as that folder. This escape accepts IMAP SEARCH syntax, not Sieve syntax, and keeps arbitrary extension grammar. It does NOT accept caller-written literal syntax: the account's structural check (`validate_provider_query` in `account/search.rs`) refuses an unquoted `{n}` / `{n+}` marker (and so `~{n}`) as `Request(Malformed)`, because a literal is the one place the encoder lets a CRLF through inside criteria, and refusing it keeps every account caller's CRLF off the wire. A `{4}` inside a quoted string is data. This refusal is about raw text only: typed operands the account compiles from `SearchFilter` still reach the wire as literals when `CommandWriter::string` chooses one, so an enterprise user searching message text gets the same bytes searched regardless of connection encoding. The connection-level surface is different: raw `SearchCriteria` built through its public `From<String>` / `From<&str>` conversions keeps caller-written literals, as the next paragraph describes.
 
 Caller-written literals in raw SEARCH-family criteria are the one place literal syntax enters from outside the encoder. `validate_search_criteria_crlf` judges the caller's ORIGINAL markers first (a `{n+}` the connection cannot take is `MissingCapability`, never silently rewritten); the walk (`write_criteria`) then copies every non-marker byte and every payload verbatim, skipping each payload by its declared length, and re-emits only the marker through the writer - a `~{n}` as literal8, so the literal8 rule applies. Two spellings can therefore differ from the caller's: a count with leading zeros is written canonically, and a `~{n+}` the connection may not send non-synchronizing loses its `+` and becomes a real segment boundary.
 
@@ -1695,6 +1702,19 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   wins, then the configured default. Multiple authors require a single Sender
   and use it as the reverse path. Header decoding does not rewrite the transmitted draft bytes; only
   the Bcc header is stripped from the SMTP copy.
+- A read receipt, raw or saved as a draft, is recognised before that
+  resolution by `HeaderMap::read_receipt_recipients`: a top-level
+  `multipart/report` whose `report-type` is `disposition-notification` or
+  `global-disposition-notification`. It is submitted with the null reverse
+  path (`MAIL FROM:<>`, RFC 8098 section 3), so a receipt never bounces to
+  someone who did not ask for mail, and RCPT TO from its own To/Cc/Bcc, one
+  per mailbox, first spelling kept; From and Sender are not consulted. More
+  than one `report-type`, a `report-type` in encoded-word form, a second
+  Content-Type field, a malformed header
+  line, or recipients that do not parse or name nobody are
+  `Request(Malformed)` before SMTP. A relay refusing the null path fails the
+  send like any MAIL FROM refusal and is never retried with the account's
+  address.
 - Receipt id rule: the `SendReceipt::id` of `send_message`, `send_raw_message`
   and `draft_send` is `SubmissionRef::Message` of the APPENDUID-derived id from
   the Sent APPEND when UIDPLUS yields one, else `SubmissionRef::Correlation` of

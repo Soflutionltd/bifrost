@@ -365,7 +365,10 @@ fn search_plan(
     op: AccountOperation,
 ) -> Result<SearchPlan, AccountError> {
     let plan = match &request.filter {
-        Some(filter) => criteria_from_filter(scopes, filter, op)?,
+        Some(filter) => {
+            refuse_blank_operands(filter, op)?;
+            criteria_from_filter(scopes, filter, op)?
+        }
         None => CriteriaPart {
             node: FilterNode::all(),
             folder: None,
@@ -491,6 +494,52 @@ impl CriteriaPart {
     }
 }
 
+/// Every blank operand in the filter tree as written, refused before any of
+/// it is translated. A typed leaf with a blank value would compile to
+/// `SUBJECT ""`, a substring search matching every message, which could
+/// widen a stored rule that moves or deletes mail; an enterprise user with an
+/// empty search box sends no leaf, not a blank one. Walking the whole tree
+/// before compiling keeps the rule independent of the compiler's order and
+/// of any constant folding it does or later learns to do: no sibling can
+/// fold a blank leaf away or refuse the tree for another reason first.
+///
+/// `In` is the one operand judged on emptiness alone: IMAP folder names may
+/// legally be whitespace, and `MailboxName::account_id` emits such a name
+/// verbatim, so a whitespace-only id is a folder this account listed and is
+/// resolved like any other folder id. The empty name is the server-level
+/// METADATA name and never a listed folder, refused whether spelled
+/// literally or as an escaped id that decodes to it.
+fn refuse_blank_operands(filter: &SearchFilter, op: AccountOperation) -> Result<(), AccountError> {
+    let blank = |value: &str, what: &str| {
+        if value.trim().is_empty() {
+            Err(pim_malformed(op, format!("{what} search needs a value")))
+        } else {
+            Ok(())
+        }
+    };
+    match filter {
+        SearchFilter::From(value) => blank(value, "sender"),
+        SearchFilter::To(value) => blank(value, "recipient"),
+        SearchFilter::Subject(value) => blank(value, "subject"),
+        SearchFilter::Body(value) => blank(value, "body"),
+        SearchFilter::Labeled(LabelId(label)) => blank(label, "label"),
+        SearchFilter::Attachment(AttachmentFilter::Name(name)) => blank(name, "attachment name"),
+        SearchFilter::ProviderQuery(raw) => blank(raw, "provider query leaf"),
+        SearchFilter::In(container)
+            if container.0.is_empty()
+                || MailboxName::from_account_id(&container.0)
+                    .is_ok_and(|name| name.as_str().is_empty()) =>
+        {
+            Err(pim_malformed(op, "folder search needs a folder"))
+        }
+        SearchFilter::And(filters) | SearchFilter::Or(filters) => filters
+            .iter()
+            .try_for_each(|filter| refuse_blank_operands(filter, op)),
+        SearchFilter::Not(filter) => refuse_blank_operands(filter, op),
+        _ => Ok(()),
+    }
+}
+
 fn criteria_from_filter(
     scopes: &super::DavScopeIndex,
 
@@ -509,9 +558,6 @@ fn criteria_from_filter(
         // algebra over UIDs.
         SearchFilter::Attachment(attachment) => {
             match attachment {
-                AttachmentFilter::Name(name) if name.trim().is_empty() => {
-                    return Err(pim_malformed(op, "attachment name search needs a name"));
-                }
                 AttachmentFilter::Any
                 | AttachmentFilter::Name(_)
                 | AttachmentFilter::MediaType(_) => {}
@@ -526,9 +572,6 @@ fn criteria_from_filter(
         // validation, grouped so a multi-key operand stays one operand of
         // the surrounding OR / NOT.
         SearchFilter::ProviderQuery(raw) => {
-            if raw.trim().is_empty() {
-                return Err(pim_malformed(op, "provider query leaf is empty"));
-            }
             validate_provider_query(raw, op)?;
             Ok(CriteriaPart {
                 node: FilterNode::Server(

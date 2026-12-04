@@ -49,12 +49,13 @@ use bifrost_types::error::{
 ///
 /// Distinct from any protocol `Envelope`: the consuming crate converts
 /// the bare addr-specs here into its transport's envelope at the send
-/// boundary. The `from` reverse path is the resolved sender; the
+/// boundary. The `from` reverse path is the resolved sender, or `None` for
+/// the null reverse path (`MAIL FROM:<>`) a read receipt is sent with; the
 /// `recipients` set is `to` union `cc` union `bcc`.
 #[derive(Debug, Clone)]
 pub struct SubmissionEnvelope {
-    /// MAIL FROM reverse path.
-    pub from: Address,
+    /// MAIL FROM reverse path; `None` is the null reverse path.
+    pub from: Option<Address>,
     /// RCPT TO recipient set (`to` + `cc` + `bcc`, in that order).
     pub recipients: Vec<Address>,
 }
@@ -164,7 +165,10 @@ pub fn send_request_to_rfc5322(
     recipients.extend(request.bcc.iter().cloned());
 
     Ok(RenderedMessage {
-        envelope: SubmissionEnvelope { from, recipients },
+        envelope: SubmissionEnvelope {
+            from: Some(from),
+            recipients,
+        },
         raw,
         sent_copy,
         message_id,
@@ -729,7 +733,14 @@ mod tests {
             recipients,
             ["a@example.com", "b@example.com", "c@example.com"]
         );
-        assert_eq!(rendered.envelope.from.address, "me@sender.test");
+        assert_eq!(
+            rendered
+                .envelope
+                .from
+                .as_ref()
+                .map(|from| from.address.as_str()),
+            Some("me@sender.test")
+        );
 
         // The transmitted body strips Bcc; the sender's Sent copy retains
         // it as their record of who was blind copied.

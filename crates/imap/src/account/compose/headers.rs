@@ -27,16 +27,34 @@ pub(super) fn parse_draft_for_submission(
 
     let headers = bifrost_mime::HeaderMap::parse(header_block);
 
-    let (from, recipients) = headers
-        .submission_envelope()
-        .map_err(|detail| pim_malformed(op, detail))?;
-    let from = from.unwrap_or_else(|| default_from.clone());
+    // A read receipt goes out with the null reverse path RFC 8098 asks for,
+    // so it never bounces to someone who did not ask for mail, and RCPT TO
+    // from its own recipient fields. This holds for a receipt saved as a
+    // draft as much as for raw bytes. A relay that refuses `MAIL FROM:<>`
+    // fails the send; it is never retried with the account's address.
+    let (from, recipients) = match headers
+        .read_receipt_recipients()
+        .map_err(|detail| pim_malformed(op, detail))?
+    {
+        Some(recipients) => (None, recipients),
+        None => {
+            let (from, recipients) = headers
+                .submission_envelope()
+                .map_err(|detail| pim_malformed(op, detail))?;
+            (
+                Some(from.unwrap_or_else(|| default_from.clone())),
+                recipients,
+            )
+        }
+    };
 
     let message_id = headers
         .submission_message_id()
         .map_err(|detail| pim_malformed(op, detail))?
         .map(str::to_owned)
-        .unwrap_or_else(|| bifrost_mime::generate_message_id(&from));
+        .unwrap_or_else(|| {
+            bifrost_mime::generate_message_id(from.as_ref().unwrap_or(default_from))
+        });
 
     let body = strip_bcc_header(header_block, &raw[body_start..]);
 

@@ -144,6 +144,84 @@ impl HeaderMap {
         Ok((reverse_path, to.into_iter().chain(cc).chain(bcc).collect()))
     }
 
+    /// The recipients of a read receipt, or `None` when the message is not
+    /// one. A receipt is declared by a top-level `multipart/report` whose
+    /// `report-type` is `disposition-notification` (RFC 8098) or
+    /// `global-disposition-notification` (RFC 6533); it is submitted with
+    /// the null reverse path RFC 8098 section 3 asks for, so a receipt never
+    /// bounces to someone who did not ask for mail, and RCPT TO from its own
+    /// To/Cc/Bcc. Recipients are deduplicated by mailbox, keeping the first
+    /// address as written.
+    ///
+    /// # Errors
+    ///
+    /// A `multipart/report` giving more than one `report-type` (parameter
+    /// order would decide whether the path is null), a receipt beside a
+    /// second Content-Type field (which field a reader takes would decide
+    /// it), a receipt holding a malformed header line (a recipient field it
+    /// carried was dropped), and a receipt whose To/Cc/Bcc does not parse
+    /// completely, holds a non-mailbox address, or names nobody.
+    pub fn read_receipt_recipients(&self) -> Result<Option<Vec<Address>>, &'static str> {
+        let receipt = |kind: &str| {
+            kind.eq_ignore_ascii_case("disposition-notification")
+                || kind.eq_ignore_ascii_case("global-disposition-notification")
+        };
+        // The report type is the tolerant reader's, which resolves RFC 2231
+        // continuations and quoted-pairs the way a recipient's MIME reader
+        // will, and keeps one value of a repeated parameter: hence the
+        // repetition refusal.
+        let mut declarations = 0usize;
+        let mut declares_receipt = false;
+        for value in self.get_all("content-type") {
+            declarations += 1;
+            let content_type = super::params::parse_content_type(value);
+            if content_type.essence() != "multipart/report" {
+                continue;
+            }
+            if super::params::parameter_is_repeated(value, "report-type") {
+                return Err("a multipart/report gives more than one report-type");
+            }
+            // The tolerant reader decodes RFC 2047 words in a parameter, which
+            // RFC 2047 section 5 forbids there, so a conforming reader sees a
+            // different report type in the bytes sent. That disagreement
+            // must not decide whether the reverse path is null.
+            if report_type_has_encoded_word(value) {
+                return Err("a multipart/report report-type is in encoded-word form");
+            }
+            declares_receipt |= content_type.param("report-type").is_some_and(receipt);
+        }
+        if !declares_receipt {
+            return Ok(None);
+        }
+        if declarations > 1 {
+            return Err("a read receipt carries more than one Content-Type field");
+        }
+        if self.malformed_lines {
+            return Err("a read receipt has a malformed header line");
+        }
+        // A mailbox is its local part as written and its domain without case,
+        // the identity `AddrSpec::same_mailbox` compares.
+        let mut seen = std::collections::HashSet::new();
+        let mut recipients: Vec<Address> = Vec::new();
+        for field in ["to", "cc", "bcc"] {
+            let addresses = self
+                .addresses_checked(field)
+                .map_err(|_| "a read receipt recipient does not parse")?;
+            for address in addresses {
+                let spec = super::address::parse_addr_spec(&address.address)
+                    .ok_or("a read receipt recipient is not a mailbox address")?;
+                let mailbox = (spec.local.into_owned(), spec.domain.to_ascii_lowercase());
+                if seen.insert(mailbox) {
+                    recipients.push(address);
+                }
+            }
+        }
+        if recipients.is_empty() {
+            return Err("a read receipt names no recipient");
+        }
+        Ok(Some(recipients))
+    }
+
     pub fn date(&self, name: &str) -> Option<SystemTime> {
         self.get(name).and_then(parse_date)
     }
@@ -312,6 +390,21 @@ pub(super) fn split_headers(
         defects.push(Defect::MalformedHeaderLine);
     }
     (headers, body)
+}
+
+/// Whether any `report-type` parameter (plain or an RFC 2231 section) of a
+/// Content-Type value carries RFC 2047 encoded-word syntax. Parameters are
+/// split on `;` without honouring quotes; a quoted `;` can only make the
+/// check see more of a value, which errs towards refusing.
+fn report_type_has_encoded_word(value: &str) -> bool {
+    value.split(';').any(|param| {
+        let Some((name, text)) = param.split_once('=') else {
+            return false;
+        };
+        let name = name.trim();
+        let base = name.split('*').next().unwrap_or(name);
+        base.eq_ignore_ascii_case("report-type") && text.contains("=?")
+    })
 }
 
 fn find_separator(raw: &[u8]) -> Option<(usize, usize)> {

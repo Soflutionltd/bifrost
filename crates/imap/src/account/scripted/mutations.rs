@@ -862,6 +862,45 @@ async fn a_destroy_expunge_naming_another_message_wakes_the_folder() {
     assert!(!destroy_wakes("* VANISHED (EARLIER) 9\r\n").await);
 }
 
+/// Without UIDPLUS the destroy falls back to a plain `EXPUNGE` once `UID
+/// SEARCH DELETED` shows no foreign UID marked. Its frames are judged
+/// against the set the batch marked, not the SEARCH answer: one frame for
+/// one marked UID wakes nothing even when the SEARCH came back empty (the
+/// UID was expunged elsewhere between the two commands), and a frame beyond
+/// the marked set is mail this command removed, which wakes the folder.
+/// The allowance is the marked set's size, not a fixed one frame.
+#[tokio::test]
+async fn a_plain_expunge_fallback_wakes_on_frames_beyond_the_marked_set() {
+    let one = &[3];
+    let two = &[3, 4];
+    assert!(!destroy_wakes_on(one, Some("* SEARCH\r\n"), "* 3 EXPUNGE\r\n").await);
+    assert!(!destroy_wakes_on(one, Some("* SEARCH 3\r\n"), "* 3 EXPUNGE\r\n").await);
+    assert!(
+        destroy_wakes_on(
+            one,
+            Some("* SEARCH 3\r\n"),
+            "* 3 EXPUNGE\r\n* 5 EXPUNGE\r\n"
+        )
+        .await
+    );
+    assert!(
+        !destroy_wakes_on(
+            two,
+            Some("* SEARCH 3 4\r\n"),
+            "* 3 EXPUNGE\r\n* 3 EXPUNGE\r\n"
+        )
+        .await
+    );
+    assert!(
+        destroy_wakes_on(
+            two,
+            Some("* SEARCH 3 4\r\n"),
+            "* 3 EXPUNGE\r\n* 3 EXPUNGE\r\n* 5 EXPUNGE\r\n"
+        )
+        .await
+    );
+}
+
 /// The no-MOVE fallback's intermediate STORE rows reach the account: a row
 /// naming a message outside the move wakes the source folder, and the moved
 /// message's own echo does not.
@@ -958,10 +997,28 @@ async fn move_fallback_wakes(untagged: &'static str) -> bool {
 /// is answered with `untagged` before its tagged OK; reports whether INBOX
 /// was woken.
 async fn destroy_wakes(untagged: &'static str) -> bool {
-    use bifrost_types::{Account, SyncEvent};
+    destroy_wakes_on(&[3], None, untagged).await
+}
+
+/// Runs one destroy of INBOX `uids`. With `deleted` unset the server offers
+/// UIDPLUS and `UID EXPUNGE` is answered with `untagged`; with it set the
+/// server lacks UIDPLUS, the fallback's `UID SEARCH DELETED` is answered
+/// with `deleted` and its plain `EXPUNGE` with `untagged`. Asserts every UID
+/// was destroyed and reports whether INBOX was woken.
+async fn destroy_wakes_on(
+    uids: &'static [u32],
+    deleted: Option<&'static str>,
+    untagged: &'static str,
+) -> bool {
+    use bifrost_types::{Account, ItemOutcome, SyncEvent};
     use futures::{FutureExt, StreamExt};
 
-    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 UIDPLUS")).await;
+    let caps = if deleted.is_some() {
+        "IMAP4rev1"
+    } else {
+        "IMAP4rev1 UIDPLUS"
+    };
+    let (conn, mut server) = driver_pair(&preauth_greeting(caps)).await;
     let account = scripted_account(conn, 1);
     let mut wakes = account
         .scope_wakes()
@@ -973,16 +1030,29 @@ async fn destroy_wakes(untagged: &'static str) -> bool {
             tag_of(&select),
         )).await;
         let store = read_line(&mut server).await;
-        assert!(
-            store.contains("UID STORE 3 "),
-            "expected STORE, got {store}"
-        );
+        assert!(store.contains(" UID STORE "), "expected STORE, got {store}");
         respond(&mut server, &format!("{} OK done\r\n", tag_of(&store))).await;
+        if let Some(deleted) = deleted {
+            let search = read_line(&mut server).await;
+            assert!(
+                search.ends_with(" UID SEARCH DELETED\r\n"),
+                "expected UID SEARCH DELETED, got {search}"
+            );
+            respond(
+                &mut server,
+                &format!("{deleted}{} OK done\r\n", tag_of(&search)),
+            )
+            .await;
+        }
         let expunge = read_line(&mut server).await;
-        assert!(
-            expunge.contains("UID EXPUNGE 3"),
-            "expected UID EXPUNGE, got {expunge}"
-        );
+        if deleted.is_some() {
+            assert_eq!(expunge, format!("{} EXPUNGE\r\n", tag_of(&expunge)));
+        } else {
+            assert!(
+                expunge.contains(" UID EXPUNGE "),
+                "expected UID EXPUNGE, got {expunge}"
+            );
+        }
         respond(
             &mut server,
             &format!("{untagged}{} OK done\r\n", tag_of(&expunge)),
@@ -992,23 +1062,38 @@ async fn destroy_wakes(untagged: &'static str) -> bool {
     });
     let mut output = crate::account::mutate::mutation_stream(
         account.clone(),
-        Box::pin(futures::stream::iter(vec![
-            crate::account::encode_object_id(
-                &crate::types::MailboxName::new("INBOX").unwrap(),
-                crate::types::UidValidity::new(5).expect("nonzero epoch"),
-                crate::types::Uid::new(3).unwrap(),
-            ),
-        ])),
+        Box::pin(futures::stream::iter(
+            uids.iter()
+                .map(|uid| {
+                    crate::account::encode_object_id(
+                        &crate::types::MailboxName::new("INBOX").unwrap(),
+                        crate::types::UidValidity::new(5).expect("nonzero epoch"),
+                        crate::types::Uid::new(*uid).unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )),
         crate::account::mutate::MutationKind::Destroy,
     );
+    let mut succeeded = 0usize;
     while let Some(event) = tokio::time::timeout(Duration::from_secs(5), output.next())
         .await
         .expect("stream must make progress")
     {
+        if let SyncEvent::Batch(batch) = &event {
+            for item in &batch.items {
+                assert!(
+                    matches!(item, ItemOutcome::Succeeded(_)),
+                    "the destroy must succeed: {batch:?}"
+                );
+                succeeded += 1;
+            }
+        }
         if matches!(event, SyncEvent::Done(_)) {
             break;
         }
     }
+    assert_eq!(succeeded, uids.len(), "one success per destroyed UID");
     let _server = script.await.unwrap();
     match wakes.next().now_or_never() {
         None => false,

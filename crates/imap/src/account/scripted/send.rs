@@ -381,6 +381,7 @@ async fn send_raw_message_transmits_as_given_and_files_the_verbatim_original() {
         SendCall::Raw {
             raw: RAW_WITH_BCC,
             wire: RAW_ON_THE_WIRE,
+            mail_from: "user@example.com",
             save_to_sent: Some(true),
         },
         &[
@@ -401,6 +402,44 @@ async fn send_raw_message_transmits_as_given_and_files_the_verbatim_original() {
     ));
 }
 
+/// A raw read receipt goes out with `MAIL FROM:<>` although it names its
+/// author, to its own recipients including the Bcc stripped from the
+/// payload, and is filed to Sent as given.
+#[tokio::test]
+async fn send_raw_message_sends_a_read_receipt_with_the_null_reverse_path() {
+    const RECEIPT: &str = "From: user@example.com\r\n\
+        To: a@example.com\r\n\
+        Bcc: b@example.com\r\n\
+        Message-ID: <mdn1@example.com>\r\n\
+        Content-Type: multipart/report; report-type=disposition-notification; boundary=x\r\n\
+        \r\n\
+        --x--\r\n";
+    const RECEIPT_ON_THE_WIRE: &str = "From: user@example.com\r\n\
+        To: a@example.com\r\n\
+        Message-ID: <mdn1@example.com>\r\n\
+        Content-Type: multipart/report; report-type=disposition-notification; boundary=x\r\n\
+        \r\n\
+        --x--\r\n";
+    let sent = send_through_peers(
+        SendCall::Raw {
+            raw: RECEIPT,
+            wire: RECEIPT_ON_THE_WIRE,
+            mail_from: "",
+            save_to_sent: Some(true),
+        },
+        &[
+            ("a@example.com", "250 recipient\r\n"),
+            ("b@example.com", "250 recipient\r\n"),
+        ],
+        false,
+        SentPeer::Reply("OK filed"),
+    )
+    .await;
+    let receipt = sent.outcome.expect("the receipt was sent");
+    assert_eq!(sent.appended.unwrap(), RECEIPT.as_bytes());
+    assert_eq!(receipt.id, correlation("imapmsgid1:mdn1@example.com"));
+}
+
 /// A declined Sent copy writes nothing to IMAP, whether the call declines
 /// over a requesting default or leaves it to a declining one.
 #[tokio::test]
@@ -410,6 +449,7 @@ async fn send_raw_message_declined_copy_writes_nothing() {
             SendCall::Raw {
                 raw: RAW_WITH_BCC,
                 wire: RAW_ON_THE_WIRE,
+                mail_from: "user@example.com",
                 save_to_sent,
             },
             &[
@@ -463,6 +503,7 @@ async fn send_raw_message_cut_off_sent_append_is_uncertain() {
         SendCall::Raw {
             raw: RAW_WITH_BCC,
             wire: RAW_ON_THE_WIRE,
+            mail_from: "user@example.com",
             save_to_sent: None,
         },
         &[
@@ -489,6 +530,7 @@ async fn send_raw_message_with_every_recipient_refused_files_nothing() {
         SendCall::Raw {
             raw: RAW_WITH_BCC,
             wire: RAW_ON_THE_WIRE,
+            mail_from: "user@example.com",
             save_to_sent: Some(true),
         },
         &[

@@ -1766,7 +1766,8 @@ Unsupported addresses fail conversion rather than silently losing recipients.
 
 With `tokio` and `account-error`, `submission::Submission` owns checked shared
 `SubmissionEnvelope` address conversion, absolute HOLDUNTIL formatting, and
-three-lane recipient projection. `SubmissionConfig::new(host, SubmissionTls)`
+three-lane recipient projection. An envelope whose `from` is `None` goes out
+as `MAIL FROM:<>`, the null reverse path a read receipt is sent with. `SubmissionConfig::new(host, SubmissionTls)`
 selects submission ports and TLS; its public `transport` builder retains every
 SMTP option, including credentials, pool, timeout, meter, shared bandwidth budget
 and scripted connector. `SubmissionCredentials` preserves rotating token sources.

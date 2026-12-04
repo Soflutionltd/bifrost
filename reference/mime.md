@@ -123,14 +123,35 @@ submission receipts.
 address and returns an optional reverse path plus ordered recipients. For one
 author, From wins over Sender: an enterprise user sending on behalf of a
 shared mailbox expects bounces at that mailbox rather than the delegate.
-Without From, Sender wins; without either the caller chooses its default or
-SMTP's null reverse path. Multiple authors require one Sender and use it as
+Without From, Sender wins; without either the caller chooses its default
+(IMAP's configured address) or SMTP's null reverse path (header-derived SMTP
+`Envelope`). Multiple authors require one Sender and use it as
 the only unambiguous reverse path. Multiple Senders are refused. Unsupported
 addresses and missing recipients are refused without dropping any address.
 A malformed physical header line also fails submission. An enterprise user
 expects the send queue to surface ambiguous routing before delivery.
 SMTP header conversion and IMAP raw/draft submission share this owner. The
 recipient rule itself is `bifrost_types::compose::validate_send_recipients`.
+`SubmissionEnvelope::from` is `Option<Address>`, and `None` there means
+exactly the null reverse path (`MAIL FROM:<>`). The renderer always fills
+it; IMAP leaves it empty only for a read receipt. SMTP's `Submission` sends
+whatever it is given and does not inspect the payload.
+
+`HeaderMap::read_receipt_recipients` is the read-receipt rule: a top-level
+`multipart/report` whose `report-type` is `disposition-notification` (RFC
+8098) or `global-disposition-notification` (RFC 6533) is a receipt, sent with
+the null reverse path RFC 8098 section 3 asks for so it never bounces to
+someone who did not ask for mail, to its own To/Cc/Bcc deduplicated by
+mailbox with the first address kept. The type is the tolerant
+`parse_content_type` reading, so RFC 2231 continuations and quoting count.
+More than one `report-type`, a `report-type` in RFC 2047 encoded-word form
+(which that reader decodes and a conforming one does not), a receipt beside
+a second Content-Type field,
+a malformed header line, and recipients that do not parse, are not mailboxes
+or name nobody are errors, since each would let a reader's choice decide
+whether the path is null or who receives it. IMAP's raw and draft
+submission use it ahead of `submission_envelope`.
+
 `generate_message_id` owns fresh sender-domain correlation ids for both
 composed messages and raw IMAP submissions missing a structural Message-ID.
 
