@@ -276,6 +276,7 @@ pub(crate) fn update(
                 .as_ref()
                 .is_some_and(|patch| patch.recurrence.is_some()),
             mode: partial_mode,
+            patch: google_patch.as_ref(),
         };
         let needs_snapshot = checks.recurrence || checks.mode.is_some();
         let mut if_match = expected.clone();
@@ -381,12 +382,14 @@ pub(crate) fn update(
 
 /// What an update checks against the stored event before it writes.
 #[derive(Clone, Copy)]
-struct SnapshotChecks {
+struct SnapshotChecks<'a> {
     /// The patch replaces the whole `recurrence[]` array.
     recurrence: bool,
     /// The all-day mode a patch with fewer than both bounds asks for: see
     /// `partial_mode_request`.
     mode: Option<bool>,
+    /// The encoded bounds, including any offset attached by the writer.
+    patch: Option<&'a GoogleEventPatch>,
 }
 
 /// The all-day mode a patch asks for while carrying fewer than both bounds,
@@ -450,9 +453,8 @@ fn stored_all_day(current: &GoogleEvent) -> Option<bool> {
 /// `Request(Malformed)`: the patch is valid shared input other providers apply
 /// (CalDAV re-emits the stored DTSTART/DTEND under the new value type, JMAP
 /// sets `showWithoutTime`). A snapshot whose mode cannot be read refuses the
-/// same way rather than guess. One bound in the stored mode is written as it
-/// stands, all-day included: Google returns an all-day `date` verbatim, so
-/// unlike Graph's UTC-projected read nothing here misstates the stored date.
+/// same way rather than guess. One bound in the stored mode is ordered against
+/// its counterpart when both values can be established.
 ///
 /// The PATCH then carries the exact etag of the snapshot that passed, so a
 /// change landing between this read and the write is a conflict, not a silent
@@ -461,7 +463,7 @@ fn stored_all_day(current: &GoogleEvent) -> Option<bool> {
 fn write_snapshot(
     current: &GoogleEvent,
     caller: Option<&str>,
-    checks: SnapshotChecks,
+    checks: SnapshotChecks<'_>,
 ) -> Result<String, AccountError> {
     let operation = AccountOperation::EventUpdate;
     if let Some(caller) = caller
@@ -495,10 +497,70 @@ fn write_snapshot(
             "Google event recurrence holds lines the shared model cannot carry; replacing it would delete them",
         ));
     }
-    current
+    let etag = current
         .etag
         .clone()
-        .ok_or_else(|| unsupported("Google event carries no etag to condition the update on"))
+        .ok_or_else(|| unsupported("Google event carries no etag to condition the update on"))?;
+    if let Some(patch) = checks.patch {
+        reject_inverted_one_bound(patch, current)?;
+    }
+    Ok(etag)
+}
+
+/// Use only instants established by the wire value. A bare zoned clock
+/// in a daylight-saving fold or gap is left to Google.
+fn wire_instant(time: &GoogleEventTime) -> Option<jiff::Timestamp> {
+    let value = EventTime::from_observed(time.date_time.clone()?, time.time_zone.clone());
+    match value.kind() {
+        EventTimeKind::Offset(at) => Some(at),
+        EventTimeKind::Zoned(local) => jiff::tz::TimeZone::get(value.timezone()?)
+            .ok()?
+            .to_ambiguous_timestamp(local)
+            .unambiguous()
+            .ok(),
+        _ => None,
+    }
+}
+
+fn wire_date(time: &GoogleEventTime) -> Option<jiff::civil::Date> {
+    let date = time.date.as_deref()?;
+    if time.date_time.is_some() || date.len() != 10 {
+        return None;
+    }
+    date.parse().ok()
+}
+
+fn reject_inverted_one_bound(
+    patch: &GoogleEventPatch,
+    current: &GoogleEvent,
+) -> Result<(), AccountError> {
+    let (start, end) = match (&patch.start, &patch.end) {
+        (Some(start), None) if current.end_time_unspecified != Some(true) => {
+            (Some(start), current.end.as_ref())
+        }
+        (None, Some(end)) => (current.start.as_ref(), Some(end)),
+        _ => return Ok(()),
+    };
+    let (Some(start), Some(end)) = (start, end) else {
+        return Ok(());
+    };
+    // An Outlook calendar editor expects an inverted edit to fail before
+    // moving the event. Timed events can have zero duration; an all-day end
+    // is exclusive, so the dates must span at least one day.
+    let inverted = if let (Some(start), Some(end)) = (wire_date(start), wire_date(end)) {
+        end <= start
+    } else if let (Some(start), Some(end)) = (wire_instant(start), wire_instant(end)) {
+        end < start
+    } else {
+        false
+    };
+    if inverted {
+        return Err(caller_input_error(
+            AccountOperation::EventUpdate,
+            "Google Calendar end must follow start in the same time domain".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// The conflict a caller version the server has already moved past reports,
@@ -3607,6 +3669,104 @@ mod tests {
         assert_eq!(requests[1].headers.get("If-Match").unwrap(), "\"v1\"");
         let body: Value = serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
         assert_eq!(body, json!({"end": {"date": "2026-06-05"}}));
+    }
+
+    #[tokio::test]
+    async fn one_bound_ordering_uses_certain_wire_instants() {
+        let oslo = |value: &str| {
+            EventTime::from_observed(value.to_string(), Some("Europe/Oslo".to_string()))
+        };
+        let stored = |start: &str, end: &str, unspecified: bool| {
+            json!({
+                "etag": "\"v1\"",
+                "start": {"dateTime": start},
+                "end": {"dateTime": end},
+                "endTimeUnspecified": unspecified,
+            })
+        };
+        let july =
+            |unspecified| stored("2026-07-01T14:00:00Z", "2026-07-01T15:00:00Z", unspecified);
+        let fold = stored("2026-10-25T01:00:00Z", "2026-10-25T02:00:00Z", false);
+        let cases = [
+            (july(false), None, Some(oslo("2026-07-01T15:30:00")), false),
+            (july(false), Some(oslo("2026-07-01T17:30:00")), None, false),
+            (july(false), None, Some(oslo("2026-07-01T16:00:00")), true),
+            (july(true), Some(oslo("2026-07-01T17:30:00")), None, true),
+            (fold.clone(), None, Some(oslo("2026-10-25T02:30:00")), true),
+            (
+                fold,
+                None,
+                Some(EventTime::zoned_at(
+                    "2026-10-25T02:30:00".parse().unwrap(),
+                    "Europe/Oslo",
+                    "2026-10-25T00:30:00Z".parse().unwrap(),
+                )),
+                false,
+            ),
+        ];
+        for (snapshot, start, end, accepted) in cases {
+            let (client, script) = scripted_client(vec![
+                canned_json(StatusCode::OK, snapshot),
+                canned_json(StatusCode::OK, json!({})),
+            ]);
+            let result = update(
+                client,
+                EventId(join_event_id("primary", "e1")),
+                EventPatch {
+                    start,
+                    end,
+                    ..EventPatch::default()
+                },
+            )
+            .await;
+            let requests = script.requests();
+            assert_eq!(requests[0].method, reqwest::Method::GET);
+            if accepted {
+                result.expect("ordered or indeterminate bounds are writable");
+                assert_eq!(requests.len(), 2);
+                assert_eq!(requests[1].method, reqwest::Method::PATCH);
+                assert_eq!(requests[1].headers.get("If-Match").unwrap(), "\"v1\"");
+            } else {
+                let error = result.expect_err("an inverted bound must be refused");
+                assert_eq!(
+                    error.kind(),
+                    &AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+                );
+                assert_eq!(requests.len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_bound_ordering_refuses_an_empty_all_day_range_before_move() {
+        let snapshot = json!({
+            "etag": "\"v1\"",
+            "start": {"date": "2026-06-02"},
+            "end": {"date": "2026-06-03"},
+        });
+        let (client, script) = scripted_client(vec![
+            canned_json(StatusCode::OK, snapshot.clone()),
+            canned_json(StatusCode::OK, snapshot),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        let error = update(
+            client,
+            EventId(join_event_id("primary", "e1")),
+            EventPatch {
+                calendar_id: Some(CalendarId("destination".to_string())),
+                end: Some(write_time("2026-06-02")),
+                ..EventPatch::default()
+            },
+        )
+        .await
+        .expect_err("an exclusive end cannot equal the start");
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+        );
+        let requests = script.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, reqwest::Method::GET);
     }
 
     #[tokio::test]

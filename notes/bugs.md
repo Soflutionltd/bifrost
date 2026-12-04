@@ -636,21 +636,6 @@ treatment. Until it is settled a patch carrying one all-day bound is refused
 established, such a patch could be written in the untouched bound's zone and
 ordered against it.
 
-## BUG-767 - A Google one-bound patch is never ordered against the stored other bound
-
-**Reported by:** spar on T-gmode (codex), lateral. Read from source, not run.
-
-`update` (`crates/google/src/account/calendar.rs`) now reads the event for a
-one-bound patch to check its mode (`write_snapshot`), but never orders the
-supplied bound against the stored other one, which Graph does since 8a155ad5
-(`reject_inverted_one_bound`). A new `end` at or before the stored `start` (an
-all-day `end` equal to the stored `start.date`, the date being exclusive) goes
-out and is refused by Google, or coerced, unverified. Combined with a calendar
-move it fails only at the destination PATCH, after the move committed, so the
-user sees a partial commit for a patch that could have been refused before any
-write. The read already holds the stored bounds; an `endTimeUnspecified`
-placeholder end must not be used for the ordering.
-
 ## BUG-666 - A loss drained at detach before a queued reset is refused stale after it
 
 **Reported by:** spar on T-discard (codex), lateral; narrowed by T-sync666,

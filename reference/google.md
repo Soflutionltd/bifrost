@@ -973,11 +973,18 @@ move the same check runs on the move response. Changing mode needs both
 bounds. `Unsupported`, not `Request(Malformed)`: the patch is valid shared
 input that other providers apply as it stands (CalDAV re-emits the stored
 DTSTART/DTEND under the new value type, JMAP sets `showWithoutTime`), so a
-`ClientBug` classification would be false. One all-day bound in the stored
-all-day mode is written as it stands: unlike Graph, Google returns the stored
-`date` verbatim. A patch left with nothing to write (an `is_all_day` equal to
-the stored mode) sends no PATCH. A one-bound patch is not yet ordered against
-the stored other bound.
+`ClientBug` classification would be false. A patch carrying exactly one bound
+is ordered against the other bound in the snapshot before any move and again
+against the move response. Timed bounds
+are compared by the instants their wire values name, including offsets
+attached during encoding. Unresolved zones and bare wall clocks in a
+daylight-saving fold or gap are left to Google. Timed bounds may be equal.
+Google returns all-day dates verbatim, so an all-day end must be strictly
+later than its start. An `endTimeUnspecified` placeholder is ignored when
+checking a new start. A proven inversion is `Request(Malformed)`, so a
+calendar editor can refuse a bad range before relocating the event. A patch
+left with nothing to write, such as an `is_all_day` equal to the stored mode,
+sends no PATCH.
 Create and update attendee payloads accept only Google's `accepted`,
 `declined`, `tentative`, and `needsAction` response statuses. Shared
 `Delegated`, `Unknown`, and future statuses are refused as
