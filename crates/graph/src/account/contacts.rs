@@ -3,7 +3,8 @@ mod public;
 use bifrost_types::{
     AccountError, AccountOperation, AddressBook, AddressBookId, ContactAddress, ContactCard,
     ContactCorpus, ContactCreate, ContactEmail, ContactId, ContactOrganization, ContactPatch,
-    ContactPhone, ContactProvenance, ContactSearchRequest, DirectoryCard, Page, ProtocolKind,
+    ContactPhone, ContactPhoto, ContactProvenance, ContactSearchRequest, DirectoryCard, Page,
+    ProtocolKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -157,16 +158,115 @@ pub(crate) async fn get(
         })?;
         return public::get(&account, folder, item).await;
     }
+    let mut card = read_card(&account, &contact, AccountOperation::ContactGet).await?;
+    card.photo = read_photo(&account, &contact).await?;
+    Ok(card)
+}
+
+/// The error context of a read that names one contact, so a 404 classifies
+/// as that contact missing and a refusal carries the contact it hit.
+fn contact_context(operation: AccountOperation, contact: &ContactId) -> GraphErrorContext {
+    GraphErrorContext::graph(operation).with_scope(bifrost_types::ErrorScope::Contact {
+        id: contact.clone(),
+    })
+}
+
+/// The card without its photo: the etag reads ahead of an update or a delete
+/// need only the version, so they never pay for the photo GET, and a failure
+/// there is attributed to the operation that asked.
+async fn read_card(
+    account: &GraphAccount,
+    contact: &ContactId,
+    operation: AccountOperation,
+) -> Result<ContactCard, AccountError> {
     let prefix = account.mailboxes.primary().api_path_prefix();
     let encoded = bifrost_net::url::encode_path_component(&contact.0);
     let path = format!("{prefix}/contacts/{encoded}?$select={CONTACT_READ_SELECT}");
-    let contact = account
+    let card = account
         .mailboxes
         .primary()
         .get_json::<GraphContact>(Resource::Outlook, &path)
         .await
-        .map_err(|error| into_error(error, AccountOperation::ContactGet))?;
-    Ok(contact_from_graph(contact))
+        .map_err(|error| {
+            graph_error::into_account_error(error, contact_context(operation, contact))
+        })?;
+    Ok(contact_from_graph(card))
+}
+
+/// The photo an opened card shows: `GET .../contacts/{id}/photo/$value`.
+/// Only the single-card read fetches it; list, search and public-folder
+/// cards stay photo-less, so a consumer merging those into a
+/// cache must treat their `photo: None` as unpopulated, not as removed.
+///
+/// A 404 means the photo endpoint returned no image, which Graph documents
+/// for a contact without a photo, so it projects `None`. Any other failure,
+/// after the transport's retries, fails the whole read rather than
+/// projecting `None`: `None` would tell a consumer verifying an uncertain
+/// upload that the photo is absent when it is unknown, and the card read has
+/// no slot to say the photo alone could not be read. A success that is not a
+/// whole image (a status other than 200, an empty body, or a declared
+/// non-image media type) fails the read the same way, since projecting it
+/// would report a photo that is not one. The two GETs are not one snapshot:
+/// a contact deleted between them reads as having no photo.
+async fn read_photo(
+    account: &GraphAccount,
+    contact: &ContactId,
+) -> Result<Option<ContactPhoto>, AccountError> {
+    let prefix = account.mailboxes.primary().api_path_prefix();
+    let encoded = bifrost_net::url::encode_path_component(&contact.0);
+    let path = format!("{prefix}/contacts/{encoded}/photo/$value");
+    let (status, data, media_type) = match account
+        .mailboxes
+        .primary()
+        .get_binary(Resource::Outlook, &path)
+        .await
+    {
+        Ok(answer) => answer,
+        Err(error) if error.response_status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(graph_error::into_account_error(
+                error,
+                contact_context(AccountOperation::ContactGet, contact),
+            ));
+        }
+    };
+    let unreadable = |detail: String| {
+        graph_error::protocol_violation(
+            bifrost_types::ProtocolErrorKind::ParseFailed,
+            AccountOperation::ContactGet,
+            Some(bifrost_types::ErrorScope::Contact {
+                id: contact.clone(),
+            }),
+            bifrost_types::AttemptCause::unreadable_success(),
+            detail,
+        )
+    };
+    if status != reqwest::StatusCode::OK {
+        return Err(unreadable(format!(
+            "Graph contact photo answered {status} to a whole-image read"
+        )));
+    }
+    if data.is_empty() {
+        return Err(unreadable(
+            "Graph contact photo answered with an empty body".to_owned(),
+        ));
+    }
+    if let Some(media_type) = media_type.as_deref()
+        && !media_type
+            .trim_start()
+            .get(..6)
+            .is_some_and(|head| head.eq_ignore_ascii_case("image/"))
+    {
+        return Err(unreadable(format!(
+            "Graph contact photo answered a non-image body ({media_type})"
+        )));
+    }
+    Ok(Some(ContactPhoto {
+        data: data.to_vec(),
+        media_type,
+    }))
 }
 
 pub(crate) async fn create(
@@ -261,7 +361,7 @@ pub(crate) async fn update(
     }
     let etag = match caller_etag {
         Some(etag) => Some(etag),
-        None => read_etag(get(account.clone(), contact.clone()).await?),
+        None => read_etag(read_card(&account, &contact, AccountOperation::ContactUpdate).await?),
     };
     patch_fields(&account, &contact, &body, etag.as_deref()).await?;
     upload_photo_after(
@@ -885,7 +985,7 @@ pub(crate) async fn delete_if_version(
                 .to_string(),
         )
     } else {
-        get(account.clone(), contact.clone())
+        read_card(&account, &contact, AccountOperation::ContactDelete)
             .await?
             .version
             .and_then(|version| version.entity_tag().map(|tag| tag.as_str().to_owned()))
@@ -2894,6 +2994,130 @@ mod tests {
         let requests = client.take_rest_requests();
         assert_eq!(requests.len(), 1);
         put_is_photo_upload(&requests[0], "contact-1");
+    }
+
+    fn contact_answer() -> crate::client::ScriptedRestResponse {
+        crate::client::ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            serde_json::json!({"id": "contact-1", "@odata.etag": "W/\"v\""}),
+        )
+    }
+
+    /// An opened card carries the photo Graph stores, with its media type,
+    /// read from the photo `$value` after the card.
+    #[tokio::test]
+    async fn contact_get_projects_the_stored_photo() {
+        let (client, account) = test_account();
+        client.script_rest([
+            contact_answer(),
+            crate::client::ScriptedRestResponse::bytes(reqwest::StatusCode::OK, JPEG)
+                .with_header("content-type", "image/jpeg"),
+        ]);
+
+        let card = get(account, ContactId("contact-1".into()))
+            .await
+            .expect("card read");
+
+        assert_eq!(
+            card.photo,
+            Some(bifrost_types::ContactPhoto {
+                data: JPEG.to_vec(),
+                media_type: Some("image/jpeg".into()),
+            })
+        );
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, "GET");
+        assert!(
+            requests[1]
+                .url
+                .ends_with("/contacts/contact-1/photo/$value"),
+            "{}",
+            requests[1].url
+        );
+    }
+
+    /// A photo 404 is a contact without a photo, not a missing contact.
+    #[tokio::test]
+    async fn contact_get_without_a_photo_projects_none() {
+        let (client, account) = test_account();
+        client.script_rest([
+            contact_answer(),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::NOT_FOUND,
+                serde_json::json!({"error": {"code": "ErrorItemNotFound"}}),
+            ),
+        ]);
+
+        let card = get(account, ContactId("contact-1".into()))
+            .await
+            .expect("card read");
+
+        assert_eq!(card.id, ContactId("contact-1".into()));
+        assert_eq!(card.photo, None);
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 2, "the photo was asked for");
+        assert!(
+            requests[1]
+                .url
+                .ends_with("/contacts/contact-1/photo/$value")
+        );
+    }
+
+    async fn photo_read_error(photo: crate::client::ScriptedRestResponse) -> AccountError {
+        let (client, account) = test_account();
+        client.script_rest([contact_answer(), photo]);
+        let error = get(account, ContactId("contact-1".into()))
+            .await
+            .expect_err("photo unknown");
+        assert_eq!(error.operation(), Some(AccountOperation::ContactGet));
+        assert_eq!(
+            error.scope(),
+            Some(&bifrost_types::ErrorScope::Contact {
+                id: ContactId("contact-1".into()),
+            })
+        );
+        error
+    }
+
+    /// A photo read that fails for any reason other than 404 fails the read,
+    /// scoped to the contact, rather than reporting an unknown photo as
+    /// absent; the refusal keeps its own classification.
+    #[tokio::test]
+    async fn contact_get_fails_when_the_photo_is_refused() {
+        let error = photo_read_error(crate::client::ScriptedRestResponse::json(
+            reqwest::StatusCode::FORBIDDEN,
+            serde_json::json!({"error": {"code": "Forbidden"}}),
+        ))
+        .await;
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::Authorization(
+                bifrost_types::AccessErrorKind::PermissionDenied
+            )
+        );
+    }
+
+    /// A success that is not a whole image is not projected as a photo.
+    #[tokio::test]
+    async fn contact_get_fails_when_the_photo_answer_is_not_an_image() {
+        for photo in [
+            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::OK),
+            crate::client::ScriptedRestResponse::bytes(reqwest::StatusCode::PARTIAL_CONTENT, JPEG),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                serde_json::json!({"not": "a photo"}),
+            )
+            .with_header("content-type", "application/json"),
+        ] {
+            let error = photo_read_error(photo).await;
+            assert_eq!(
+                *error.kind(),
+                bifrost_types::AccountErrorKind::Protocol(
+                    bifrost_types::ProtocolErrorKind::ParseFailed
+                )
+            );
+        }
     }
 
     /// Photo actions Graph cannot perform are refused before any I/O and

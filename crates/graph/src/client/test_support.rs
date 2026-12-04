@@ -58,6 +58,15 @@ impl ScriptedRestResponse {
         }
     }
 
+    /// A binary body (a photo `$value` read).
+    pub(crate) fn bytes(status: reqwest::StatusCode, body: &[u8]) -> Self {
+        Self {
+            status,
+            headers: reqwest::header::HeaderMap::new(),
+            body: Bytes::copy_from_slice(body),
+        }
+    }
+
     pub(crate) fn empty(status: reqwest::StatusCode) -> Self {
         Self {
             status,

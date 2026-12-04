@@ -178,6 +178,17 @@ pub struct ContactCard {
 /// `ContactPatch::photo` where the provider accepts one - and owns the
 /// partial-failure handling.
 ///
+/// When a photo upload was planned and the create is acknowledged without an
+/// id (a [`crate::Created`] with none), the contact is saved and the photo is
+/// pending: the second
+/// step has nothing to address, and the create is never replayed to get an
+/// id, since `ContactCreate` carries no idempotency key and a replay can
+/// duplicate the card. The consumer uploads only once the card's
+/// identity is established independently or the user picks the intended
+/// card; a card that merely looks alike when sync next surfaces it may be a
+/// concurrent duplicate. Until then it reports the contact saved and the
+/// photo not set, as an Outlook user whose save worked expects.
+///
 /// A provider that cannot store part of the payload (a second value for a
 /// single-valued slot, a label or a primary flag it has no carrier for)
 /// refuses the whole create before any I/O with `Unsupported`, and

@@ -933,6 +933,43 @@ impl GraphClient {
         check_response_status(response)
     }
 
+    /// GET a binary body (a profile-photo `$value` read) with its success
+    /// status and `Content-Type`; the caller decides which success statuses
+    /// it accepts. A non-success status the transport passes through is the
+    /// same structured `GraphResponseError` the JSON readers raise.
+    pub(crate) async fn get_binary(
+        &self,
+        resource: Resource,
+        path: &str,
+    ) -> Result<(reqwest::StatusCode, Bytes, Option<String>), GraphError> {
+        let url = self.api_url(path)?;
+        let response = self
+            .execute_wire(
+                resource,
+                &url,
+                reqwest::Method::GET,
+                None,
+                RequestOptions::default(),
+                None,
+                bifrost_net::ReplayPolicy::Idempotent,
+            )
+            .await?;
+        if !response.status.is_success() {
+            return Err(GraphError::Response(GraphResponseError::from_response(
+                response.status,
+                response.headers,
+                response.body,
+                response.retry_after,
+            )));
+        }
+        let content_type = response
+            .headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        Ok((response.status, response.body, content_type))
+    }
+
     pub(crate) async fn patch<B: Serialize>(
         &self,
         resource: Resource,

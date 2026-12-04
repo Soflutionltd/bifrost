@@ -524,8 +524,8 @@ rewritten rather than refused: `DAILY` with `BYDAY` at interval 1, and every
 such weekday of each month or year, become weekly patterns; a lone ordinal
 weekday (`2MO`, `-1FR`) becomes a relative pattern's index; values RFC 5545
 takes from `DTSTART` (the weekday, the day of month, the month) come from the
-event start; a UTC `UNTIL` becomes the local end date in the event's zone
-(kept on its UTC date when the zone cannot be resolved); and `WKST` is carried
+event start; a timed `UNTIL` becomes the inclusive local end date in the
+event's zone (see the cutoff rule below); and `WKST` is carried
 as `firstDayOfWeek` on weekly patterns. The range `startDate` is the series'
 local start date. A recurrence patch with no `start` anchors on the series' own
 range start, read from the event fetched for the update; on an event that does
@@ -560,14 +560,37 @@ zone, so Graph takes the event's.
 A range is never written ending before it starts, and is never repaired by
 moving a bound, since either repair writes a series nobody asked for and an
 Outlook user moving a series past its "end by" date is asked to change the
-end. A create or restated rule whose `UNTIL`, projected as above, falls before
-the range start is `Request(Malformed)` naming `recurrence.rrule`, or
-`Unsupported` when that `UNTIL` was only read on its UTC date for want of a
-resolvable zone. A start-only move past an `endDate` range's stored end date
+end. Graph's `endDate` admits its whole day, so a timed `UNTIL` (UTC, or
+floating and read as a wall clock in the series zone) ends the range on its
+date in the series zone when the occurrence on that date starts at or before
+the cutoff, and on the day before when it starts after: a daily 10:00 meeting
+cut at 09:00 does not gain its last day. The series' time of day is the
+start's clock in the series zone (midnight for an all-day series); a rule
+restated without a `start` reads it from the fetched event's start. A UTC
+cutoff is compared as an instant against every DST reading of that
+occurrence. Where the answer is not determinable the write is `Unsupported`,
+not guessed: a start clock that cannot be read, a DST fold putting the
+occurrence on both sides of the cutoff, a DST gap skipping its clock on that
+date, a UTC cutoff in a series zone that cannot be resolved, and a UTC cutoff
+a DST rollback across midnight leaves inside a repeated day. A cutoff date the
+pattern cannot select needs no clock and stands. A DATE `UNTIL` admits its
+whole day. A create or restated rule whose end, projected this way, falls
+before the range start is `Request(Malformed)` naming `recurrence.rrule`,
+which includes a cutoff before the first occurrence's time of day on the start
+date. An ordered range in which no date can carry an occurrence of the
+pattern (a Monday-only series from a Tuesday to the Wednesday after) is
+refused too, since Outlook refuses a recurrence with no occurrence in its
+range: a new rule is `Unsupported` (RFC 5545 counts its start as an instance,
+which Graph cannot hold), and a start-only move that empties a stored
+`endDate` range is `Request(Malformed)` naming `start`. Emptiness is judged
+with the interval and `firstDayOfWeek` ignored, which only add candidate
+dates, so a range empty only because the interval skips its one candidate
+(whose phase Graph's documentation leaves open for an off-pattern start) is
+written. A start-only move past an `endDate` range's stored end date
 is `Request(Malformed)` naming `start`; the caller restates the recurrence
-with a later end. An end on the start date is valid, and a stored end this
-crate cannot read is sent back unchecked. Only the date order is checked: the
-time of day of an `UNTIL` is not carried into Graph's date-only `endDate`.
+with a later end. An end on the start date is valid when that date can carry
+an occurrence, and a stored end or pattern this crate cannot read is sent back
+unchecked.
 A patch recurrence carrying no rule and no dates clears the series
 (`"recurrence": null`). An empty attendee list in a patch is sent as `[]` and
 clears the attendees, where omitting it had left them in place. Outbound times map a conservative IANA
@@ -630,7 +653,15 @@ with an empty name. Writing it back leaves the company unset and preserves
 the title. Outlook users expect an unrelated card edit to preserve their
 job title.
 
-Contact reads never project a photo (`photo_url` is always `None`).
+Contact reads never project a `photo_url`. The REST `contact_get` alone
+projects the photo: after the card it reads `GET .../contacts/{id}/photo/$value`.
+A 404 there (the endpoint returned no image, Graph's answer for a contact
+without a photo, or a contact deleted between the two GETs) projects
+`photo: None`. Any other failure, or a success that is not a whole image (not
+200, empty, or a declared non-image type), fails the read scoped to the
+contact rather than reporting an unknown photo as absent. List, search and
+public-folder cards stay photo-less, so their `photo: None` means unpopulated;
+the etag reads ahead of an update or a delete skip the photo GET.
 `photo_url` has no Graph carrier, so a create or update carrying it, set or
 clear, is refused with a `PhotoUrl` / `Unwritable` violation. A raw
 `ContactPatch::photo` upload is a `PUT .../contacts/{id}/photo/$value` of the
