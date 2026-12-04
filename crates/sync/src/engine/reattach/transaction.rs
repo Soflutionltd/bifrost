@@ -798,16 +798,12 @@ pub(in crate::engine) async fn reattach_phased(
             // its live drive announces a generation the gate no longer admits,
             // publishes nothing, and asks for the restart that walks it afresh.
             for (cursor, lineage, epoch) in &newly_established {
-                // A scope retired since its establishment is refused at the
-                // cutover; do not make its cursor durable first. A retirement
-                // landing after this check is the cutover's to refuse, and its
-                // row is deleted by the commit (or purged by the retirement).
-                // A process exit before either keeps the row. That window is
-                // not this insert's to close: a retirement is in memory until
-                // the writer records its purge mark, and a live
-                // `PersistEstablished` or an acknowledgement queued ahead of
-                // the same deletion leaves the same durable row. Closing it
-                // needs the retirement made durable ahead of every queued write.
+                // Skip scopes retired since establishment. If retirement
+                // lands after this check, cutover checks the epoch again and
+                // the writer checks it before pardoning the row. The insert
+                // writes the provisional row and its change-lane purge mark
+                // atomically. If the process exits with the mark still owed,
+                // the next attachment's read purges the row before resuming.
                 if ctx.cursors.lifecycle_epoch(&cursor.scope) != *epoch {
                     continue;
                 }
