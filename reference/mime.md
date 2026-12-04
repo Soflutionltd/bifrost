@@ -60,6 +60,18 @@ Three policies apply to that one parse:
   Phrases may hold UTF-8, obsolete dotted words (`K.`) and encoded words; an
   empty value is an empty list.
 
+Comparing two mailboxes goes through `parse_addr_spec`, which takes a value
+that must be exactly one bare addr-spec (checked grammar, no display name,
+no list) and returns an `AddrSpec`: the local part with a whole quoted-string
+unquoted and its quoted-pairs resolved, the domain as written, and whether
+the local part was quoted. `AddrSpec::same_mailbox` compares the local part
+exactly (RFC 5321 section 2.4 leaves its case to the receiving host) and the
+domain ASCII case-insensitively, so `"alias"@x` and `alias@x` are one mailbox
+(RFC 5322 section 3.4.1). The parsed list keeps the spelling as written; the
+key exists only for comparison. JMAP identity matching and read-receipt
+recipient deduplication compare through it; JMAP own-address discovery uses
+it only to keep values that are one addr-spec.
+
 Both phrase writers (`format_address` here and smtp's `Mailbox` `Display`)
 quote a literal name containing `=?`, so it reads back as written rather
 than decoded.

@@ -130,12 +130,61 @@ pub(super) fn qualify(owner: Option<&str>, native: String) -> String {
     }
 }
 
+/// Refuse a blank operand anywhere in the filter as written, before routing
+/// or projection can act on a sibling first. A blank `From`, `To`,
+/// `Subject`, `Body`, attachment name, raw leaf, `In` (its native mailbox
+/// part included) or `Labeled` is `Request(Malformed)`, as on Gmail and
+/// Graph: JMAP would send an empty condition whose meaning each server
+/// defines (an empty `subject` substring can match every message), and a
+/// blank folder would be routed or sent as a mailbox id.
+pub(super) fn validate_search_filter(
+    filter: Option<&SearchFilter>,
+    op: AccountOperation,
+) -> Result<(), AccountError> {
+    fn blank(value: &str, detail: &'static str, op: AccountOperation) -> Result<(), AccountError> {
+        if value.trim().is_empty() {
+            Err(crate::sync::error::request_malformed(op, detail))
+        } else {
+            Ok(())
+        }
+    }
+    fn walk(filter: &SearchFilter, op: AccountOperation) -> Result<(), AccountError> {
+        match filter {
+            SearchFilter::From(value) => blank(value, "sender search needs a value", op),
+            SearchFilter::To(value) => blank(value, "recipient search needs a value", op),
+            SearchFilter::Subject(value) => blank(value, "subject search needs a value", op),
+            SearchFilter::Body(value) => blank(value, "body search needs a value", op),
+            SearchFilter::Attachment(AttachmentFilter::Name(name)) => {
+                blank(name, "attachment name search needs a name", op)
+            }
+            SearchFilter::ProviderQuery(raw) => blank(raw, "provider query leaf is empty", op),
+            SearchFilter::In(container) => {
+                const FOLDER: &str = "folder search needs a folder";
+                blank(&container.0, FOLDER, op)?;
+                blank(
+                    crate::sync::foreign::native_object(&container.0),
+                    FOLDER,
+                    op,
+                )
+            }
+            SearchFilter::Labeled(LabelId(label)) => blank(label, "label search needs a label", op),
+            SearchFilter::And(filters) | SearchFilter::Or(filters) => {
+                filters.iter().try_for_each(|filter| walk(filter, op))
+            }
+            SearchFilter::Not(filter) => walk(filter, op),
+            _ => Ok(()),
+        }
+    }
+    filter.map_or(Ok(()), |filter| walk(filter, op))
+}
+
 pub(crate) fn search(
     foreign_mail: Arc<crate::sync::registry::Registry>,
     request: SearchRequest,
 ) -> AccountFuture<Result<Page<ThreadId>, AccountError>> {
     Box::pin(async move {
         let op = AccountOperation::Search;
+        validate_search_filter(request.filter.as_ref(), op)?;
         let (routed, owner) = route_search(&foreign_mail, request.filter.as_ref(), op)?;
         let owner = owner.as_deref();
         let page = search_email_ids(routed, request, true, owner, op).await?;
@@ -254,6 +303,7 @@ pub(crate) fn search_messages(
 ) -> AccountFuture<Result<Page<ObjectId>, AccountError>> {
     Box::pin(async move {
         let op = AccountOperation::SearchMessages;
+        validate_search_filter(request.filter.as_ref(), op)?;
         let (routed, owner) = route_search(&foreign_mail, request.filter.as_ref(), op)?;
         let owner = owner.as_deref();
         let page = search_email_ids(routed, request, false, owner, op).await?;
@@ -535,8 +585,10 @@ fn build_search_filter(
     if let Some(filter) = filter {
         filters.push(search_filter_to_jmap(filter, dialect, op)?);
     }
+    // A blank request-level query is no query, as on Graph; a nonblank one
+    // goes verbatim, untrimmed, as text data.
     if let Some(provider_query) = provider_query
-        && !provider_query.is_empty()
+        && !provider_query.trim().is_empty()
     {
         filters.push(crate::email::query::Filter::text(provider_query).into());
     }

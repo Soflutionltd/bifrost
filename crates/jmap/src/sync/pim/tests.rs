@@ -1258,6 +1258,110 @@ async fn an_unregistered_foreign_container_search_is_refused() {
     );
 }
 
+/// A blank operand is refused on the tree as written, wherever it sits and
+/// before routing can report a sibling first: an `Or` beside a valid leaf,
+/// or a qualified folder whose mailbox part is blank under an owner this
+/// session cannot reach.
+#[tokio::test]
+async fn a_blank_search_operand_is_refused_before_routing() {
+    let blank_native = ContainerId(super::super::foreign::encode_foreign("ghost", "").0);
+    let cases = [
+        (
+            SearchFilter::Or(vec![
+                SearchFilter::From("ann@example.test".into()),
+                SearchFilter::Subject(" ".into()),
+            ]),
+            "subject search needs a value",
+        ),
+        (
+            SearchFilter::And(vec![
+                SearchFilter::In(ContainerId(
+                    super::super::foreign::encode_foreign("ghost", "mbx-1").0,
+                )),
+                SearchFilter::Not(Box::new(SearchFilter::To(String::new()))),
+            ]),
+            "recipient search needs a value",
+        ),
+        (
+            SearchFilter::In(blank_native),
+            "folder search needs a folder",
+        ),
+        (
+            SearchFilter::In(ContainerId(" ".into())),
+            "folder search needs a folder",
+        ),
+        (
+            SearchFilter::Labeled(bifrost_types::LabelId("\t".into())),
+            "label search needs a label",
+        ),
+        (
+            SearchFilter::Body(String::new()),
+            "body search needs a value",
+        ),
+        (
+            SearchFilter::ProviderQuery(" ".into()),
+            "provider query leaf is empty",
+        ),
+    ];
+    for (filter, detail) in cases {
+        for messages in [true, false] {
+            let (primary, foreign, transport) = search_handles();
+            let registry =
+                std::sync::Arc::new(crate::sync::registry::Registry::from_test(primary, foreign));
+            let request = SearchRequest::filter(filter.clone());
+            let error = if messages {
+                search_messages(registry, request).await.map(drop)
+            } else {
+                search(registry, request).await.map(drop)
+            }
+            .expect_err("a blank operand is malformed");
+            assert!(
+                matches!(
+                    error.kind(),
+                    bifrost_types::AccountErrorKind::Request(
+                        bifrost_types::RequestErrorKind::Malformed
+                    )
+                ),
+                "{error:?}"
+            );
+            assert!(format!("{error:?}").contains(detail), "{detail}: {error:?}");
+            assert!(transport.calls("Email/query").is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_blank_request_level_query_is_no_query() {
+    let mut request = SearchRequest::default();
+    request.provider_query = Some("  ".into());
+    let query = build_search_query(
+        request,
+        false,
+        0,
+        10,
+        SearchDialect::default(),
+        AccountOperation::SearchMessages,
+    )
+    .expect("blank request-level query");
+    assert!(serde_json::to_value(query).unwrap().get("filter").is_none());
+    // A nonblank one goes verbatim, untrimmed.
+    let mut request = SearchRequest::default();
+    request.provider_query = Some(" q3 ".into());
+    let query = build_search_query(
+        request,
+        false,
+        0,
+        10,
+        SearchDialect::default(),
+        AccountOperation::SearchMessages,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(query).unwrap()["filter"]["text"],
+        " q3 "
+    );
+}
+
 /// One `Email/query` carries one `accountId`. Two `In` filters naming
 /// different owners is an error, not an implicit union and not a
 /// silent pick of one of them.
@@ -2461,18 +2565,22 @@ fn importance_high_sets_keyword_others_clear() {
     assert!(!importance_sets_important_keyword(Importance::Low));
 }
 
-fn sending_rows(rows: &[(&str, &str)]) -> Vec<SendingIdentity> {
-    rows.iter()
-        .map(|(id, email)| SendingIdentity {
-            id: (*id).to_string(),
-            name: Some(format!("name-{id}")),
-            email: (*email).to_string(),
-        })
-        .collect()
+fn sending_rows(rows: &[(&str, &str)]) -> IdentityListing {
+    IdentityListing {
+        rows: rows
+            .iter()
+            .map(|(id, email)| SendingIdentity {
+                id: (*id).to_string(),
+                name: Some(format!("name-{id}")),
+                email: (*email).to_string(),
+            })
+            .collect(),
+        unreadable: false,
+    }
 }
 
 fn compose(
-    rows: &[SendingIdentity],
+    rows: &IdentityListing,
     selected: Option<&str>,
     from: Option<&str>,
     rule: AuthorRule,
@@ -2492,19 +2600,56 @@ fn compose(
 fn covering_identity_covers_the_whole_author_list_before_ranking() {
     // The exact row for alice does not cover bob; the wildcard covers both.
     let rows = sending_rows(&[("a", "alice@example.test"), ("w", "*@example.test")]);
-    let picked = covering_identity(&rows, &["alice@example.test", "bob@example.test"]);
+    let picked = covering_identity(&rows.rows, &["alice@example.test", "bob@example.test"]);
     assert_eq!(picked.map(|row| row.id.as_str()), Some("w"));
-    // A literal `*` mailbox is covered by the identical identity address.
+    // A bare `*` identity is a wildcard even for a literal-star author; a
+    // quoted `"*"` identity is that literal mailbox and ranks exact.
     let rows = sending_rows(&[("w", "*@example.test")]);
-    let picked = covering_identity(&rows, &["*@example.test"]);
+    assert_eq!(
+        identity_covers("*@example.test", "*@example.test"),
+        Some(true)
+    );
+    let picked = covering_identity(&rows.rows, &["*@example.test"]);
     assert_eq!(picked.map(|row| row.id.as_str()), Some("w"));
+    let rows = sending_rows(&[("a", "*@example.test"), ("z", "\"*\"@example.test")]);
+    let picked = covering_identity(&rows.rows, &["*@example.test"]);
+    assert_eq!(picked.map(|row| row.id.as_str()), Some("z"));
     // A single author prefers exact over wildcard, whatever the row order
     // and even when the wildcard has the lower id.
     let rows = sending_rows(&[("a", "*@EXAMPLE.test"), ("z", "alice@example.test")]);
-    let picked = covering_identity(&rows, &["alice@example.test"]);
+    let picked = covering_identity(&rows.rows, &["alice@example.test"]);
     assert_eq!(picked.map(|row| row.id.as_str()), Some("z"));
-    assert!(covering_identity(&rows, &[]).is_none());
-    assert!(covering_identity(&rows, &["alice@other.test"]).is_none());
+    assert!(covering_identity(&rows.rows, &[]).is_none());
+    assert!(covering_identity(&rows.rows, &["alice@other.test"]).is_none());
+}
+
+#[test]
+fn a_quoted_local_part_is_the_same_mailbox_as_its_bare_spelling() {
+    // RFC 5322 section 3.4.1: `"alias"@x` and `alias@x` are one local part.
+    // bifrost-mime keeps the raw From as written, quotes included.
+    assert_eq!(
+        identity_covers("alias@example.test", "\"alias\"@example.test"),
+        Some(false)
+    );
+    assert_eq!(
+        identity_covers("\"alias\"@example.test", "alias@example.test"),
+        Some(false)
+    );
+    // Case is still the receiving host's to judge, and a local part that is
+    // not a whole quoted-string is no match for the unquoted one.
+    assert_eq!(
+        identity_covers("alias@example.test", "\"Alias\"@example.test"),
+        None
+    );
+    assert_eq!(identity_covers("alias@example.test", "garbled"), None);
+    let rows = sending_rows(&[("m", "me@example.test"), ("a", "alias@example.test")]);
+    let authors = raw_authors(b"From: Alias <\"alias\"@example.test>\r\n\r\n").expect("from");
+    assert_eq!(authors, vec!["\"alias\"@example.test".to_string()]);
+    assert_eq!(
+        resolve_fixed_author_identity(&rows, Some(&authors), None, &["me@example.test"])
+            .map(crate::core::id::Id::into_string),
+        Ok("a".to_string())
+    );
 }
 
 #[test]
@@ -2514,14 +2659,42 @@ fn default_identity_never_guesses_by_order() {
         ("m", "me@example.test"),
         ("w", "*@example.test"),
     ]);
-    // Discovery lowercases the addresses it finds, so the hint folds case.
+    // A login address typed in another case still names its identity.
     assert_eq!(
         default_identity(&rows, &["ME@example.test"]).unwrap().id,
         "m"
     );
-    // Two identities differing only in case are not told apart by a hint.
+    // Two identities differing only in case: a hint spelled exactly as one
+    // names it, a hint in a third spelling tells them apart no more.
     let cased = sending_rows(&[("u", "Sales@example.test"), ("l", "sales@example.test")]);
-    assert!(default_identity(&cased, &["sales@example.test"]).is_err());
+    assert_eq!(
+        default_identity(&cased, &["sales@example.test"])
+            .unwrap()
+            .id,
+        "l"
+    );
+    assert!(default_identity(&cased, &["SALES@example.test"]).is_err());
+    // An exact mailbox match is not lost to a quoted spelling that only
+    // folds to the same case.
+    let quoted = sending_rows(&[
+        ("u", "Sales@example.test"),
+        ("q", "\"sales\"@example.test"),
+        ("b", "billing@example.test"),
+    ]);
+    assert_eq!(
+        default_identity(&quoted, &["Sales@example.test", "billing@example.test"])
+            .unwrap()
+            .id,
+        "u"
+    );
+    // A later hint's exact mailbox beats an earlier hint's folded match.
+    let folded = sending_rows(&[("q", "\"sales\"@example.test"), ("m", "me@example.test")]);
+    assert_eq!(
+        default_identity(&folded, &["Sales@example.test", "me@example.test"])
+            .unwrap()
+            .id,
+        "m"
+    );
     assert!(default_identity(&rows, &[]).is_err());
     assert!(default_identity(&rows, &["nobody@example.test"]).is_err());
     // A login address with no identity yields to the next discovered
@@ -2542,18 +2715,79 @@ fn default_identity_never_guesses_by_order() {
     let rows = sending_rows(&[("o", "ops*alerts@example.test")]);
     assert_eq!(default_identity(&rows, &[]).unwrap().id, "o");
     // An unreadable row might be the user's own identity, so the remaining
-    // alias is not provably the only one.
+    // alias is not provably the only one, and a hint naming the alias
+    // proves nothing either: the unreadable row could carry the same address.
     let mut rows = sending_rows(&[("a", "alias@example.test")]);
-    rows.push(SendingIdentity {
-        id: String::new(),
-        name: None,
-        email: String::new(),
-    });
+    rows.unreadable = true;
     assert!(default_identity(&rows, &[]).is_err());
+    assert!(default_identity(&rows, &["alias@example.test"]).is_err());
+    // A hint that is not an address names nothing; the next one is tried.
+    let rows = sending_rows(&[("b", "billing@example.test"), ("m", "me@example.test")]);
     assert_eq!(
-        default_identity(&rows, &["alias@example.test"]).unwrap().id,
-        "a"
+        default_identity(&rows, &["opaque-login", "me@example.test"])
+            .unwrap()
+            .id,
+        "m"
     );
+}
+
+#[test]
+fn an_identity_row_without_one_addr_spec_is_unreadable() {
+    let rows = identity_rows(serde_json::json!([
+        {"id": "i0", "name": "Shared", "email": "shared@example.test"},
+        {"id": "i1", "email": "garbled"},
+        {"id": "i2", "email": "user@"},
+        {"id": "i3", "email": "a..b@example.test"},
+        {"id": "i4"},
+        {"id": "", "email": "blank-id@example.test"},
+        {"id": "i5", "email": "*@example.test"},
+        {"id": "i6", "email": "\"quoted\"@example.test"},
+    ]));
+    let read = rows
+        .iter()
+        .map(|row| SendingIdentity::from_row(row).map(|row| row.id))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        read,
+        vec![
+            Some("i0".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("i5".to_string()),
+            Some("i6".to_string()),
+        ]
+    );
+    // An unaddressable email is never a wildcard: the old check read any
+    // `@`-less email as one.
+    let garbled = SendingIdentity {
+        id: "g".into(),
+        name: None,
+        email: "garbled".into(),
+    };
+    assert_eq!(identity_covers(&garbled.email, "me@example.test"), None);
+}
+
+#[test]
+fn sole_concrete_mailbox_names_one_mailbox_or_none() {
+    let rows = sending_rows(&[("a", "Me@example.test"), ("b", "Me@EXAMPLE.test")]);
+    assert_eq!(
+        sole_concrete_mailbox(&rows).map(|address| address.address),
+        Some("Me@example.test".to_string())
+    );
+    let rows = sending_rows(&[("a", "me@example.test"), ("w", "*@example.test")]);
+    assert_eq!(
+        sole_concrete_mailbox(&rows).map(|address| address.address),
+        Some("me@example.test".to_string())
+    );
+    let rows = sending_rows(&[("a", "me@example.test"), ("b", "other@example.test")]);
+    assert!(sole_concrete_mailbox(&rows).is_none());
+    let mut rows = sending_rows(&[("a", "me@example.test")]);
+    rows.unreadable = true;
+    assert!(sole_concrete_mailbox(&rows).is_none());
+    assert!(sole_concrete_mailbox(&sending_rows(&[("w", "*@example.test")])).is_none());
 }
 
 #[test]
@@ -2585,7 +2819,19 @@ fn personal_send_keeps_its_author_and_associates_the_covering_identity() {
         compose(&rows, Some("a"), None, keep, hint),
         Ok(("a".into(), "alias@example.test".into()))
     );
-    assert!(compose(&rows, Some("gone"), None, keep, hint).is_err());
+    assert_eq!(
+        compose(&rows, Some("gone"), None, keep, hint),
+        Err("the selected sending identity is not on this account")
+    );
+    // A selected identity that exists but whose row is unreadable says so.
+    let unreadable = IdentityListing {
+        rows: Vec::new(),
+        unreadable: true,
+    };
+    assert_eq!(
+        compose(&unreadable, Some("gone"), None, keep, hint),
+        Err("the selected sending identity has no usable email address")
+    );
     // A wildcard identity cannot invent an author.
     let rows = sending_rows(&[("w", "*@example.test")]);
     assert!(compose(&rows, Some("w"), None, keep, hint).is_err());
@@ -2652,6 +2898,17 @@ fn send_as_forces_the_mailbox_author_over_an_uncovered_from() {
         compose(&rows, None, Some("me@example.test"), force, None),
         Ok(("s".into(), "support@example.test".into()))
     );
+    // A bare `*` identity is a wildcard even for a literal-star From, so a
+    // wildcard with a lower id never hides the concrete `"*"` mailbox.
+    let rows = sending_rows(&[
+        ("a", "*@example.test"),
+        ("z", "\"*\"@example.test"),
+        ("y", "other@example.test"),
+    ]);
+    assert_eq!(
+        compose(&rows, None, Some("*@example.test"), force, None),
+        Ok(("z".into(), "\"*\"@example.test".into()))
+    );
 }
 
 #[test]
@@ -2682,54 +2939,6 @@ fn fixed_author_identity_follows_a_completely_parsed_from() {
 
 fn identity_rows(json: serde_json::Value) -> Vec<crate::identity::Identity> {
     serde_json::from_value(json).expect("identity rows deserialize")
-}
-
-#[test]
-fn select_concrete_identity_takes_first_concrete_email() {
-    let rows = identity_rows(serde_json::json!([
-        {"id": "i0", "name": "Shared", "email": "shared@example.test"},
-        {"id": "i1", "email": "other@example.test"},
-    ]));
-    let picked = select_concrete_identity(rows, "no foreign sending identity")
-        .expect("first concrete identity");
-    assert_eq!(picked.id, "i0");
-    assert_eq!(picked.email, "shared@example.test");
-    assert_eq!(picked.name.as_deref(), Some("Shared"));
-}
-
-#[test]
-fn select_concrete_identity_skips_wildcard_email() {
-    let rows = identity_rows(serde_json::json!([
-        {"id": "i0", "email": "*"},
-        {"id": "i1", "email": "*@example.test"},
-        {"id": "i2", "email": "concrete@example.test"},
-    ]));
-    let picked = select_concrete_identity(rows, "no foreign sending identity")
-        .expect("concrete over wildcard");
-    assert_eq!(picked.id, "i2");
-}
-
-#[test]
-fn select_concrete_identity_empty_list_rejects_unsupported() {
-    let err = select_concrete_identity(Vec::new(), "no foreign sending identity")
-        .expect_err("no identity to send as");
-    assert!(matches!(
-        err.kind(),
-        bifrost_types::AccountErrorKind::Unsupported(AccountOperation::Send)
-    ));
-}
-
-#[test]
-fn select_concrete_identity_requested_absent_rejects() {
-    // A by-id get that returns nothing usable is a distinct rejection
-    // detail from the empty-account case, but still `Unsupported(Send)`.
-    let rows = identity_rows(serde_json::json!([{"id": "i0", "email": "*"}]));
-    let err = select_concrete_identity(rows, "requested identity has no concrete email")
-        .expect_err("requested identity has no concrete email");
-    assert!(matches!(
-        err.kind(),
-        bifrost_types::AccountErrorKind::Unsupported(AccountOperation::Send)
-    ));
 }
 
 /// The authenticated user's address in the send tests: it matches the
@@ -2835,6 +3044,10 @@ struct SendTransport {
     /// A concurrent writer that moves the submission state just before
     /// this client's first guarded cancel lands.
     race: Option<Arc<std::sync::Mutex<SubmissionRace>>>,
+    /// Every uploaded body, byte for byte.
+    uploads: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    /// Replace the `Identity/get` rows (every account, every read).
+    identity_rows: Option<serde_json::Value>,
 }
 
 /// The server-side submission the race double serves: its `undoStatus`
@@ -2871,7 +3084,13 @@ impl SendTransport {
             create_http_status: None,
             submission_get: None,
             race: None,
+            uploads: Arc::new(std::sync::Mutex::new(Vec::new())),
+            identity_rows: None,
         }
+    }
+
+    fn uploads(&self) -> Vec<Vec<u8>> {
+        self.uploads.lock().expect("recorded uploads").clone()
     }
 
     fn calls(&self, method: &str) -> Vec<serde_json::Value> {
@@ -3150,13 +3369,24 @@ impl crate::test_wire::ServerDouble for SendTransport {
                         ("identity-selected", "selected@example.test"),
                     ];
                     let wanted = args["ids"][0].as_str();
-                    let list = rows
-                        .iter()
-                        .filter(|(id, _)| wanted.is_none_or(|wanted| wanted == *id))
-                        .map(|(id, email)| {
-                            serde_json::json!({"id": id, "name": "Sender", "email": email})
-                        })
-                        .collect::<Vec<_>>();
+                    let list = match &self.identity_rows {
+                        Some(rows) => rows
+                            .as_array()
+                            .expect("identity rows")
+                            .iter()
+                            .filter(|row| {
+                                wanted.is_none_or(|wanted| row["id"].as_str() == Some(wanted))
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        None => rows
+                            .iter()
+                            .filter(|(id, _)| wanted.is_none_or(|wanted| wanted == *id))
+                            .map(|(id, email)| {
+                                serde_json::json!({"id": id, "name": "Sender", "email": email})
+                            })
+                            .collect::<Vec<_>>(),
+                    };
                     serde_json::json!({
                         "accountId": account_id,
                         "state": "identity-state",
@@ -3360,12 +3590,14 @@ impl crate::test_wire::ServerDouble for SendTransport {
         body: Vec<u8>,
         _content_type: Option<&str>,
     ) -> Result<bytes::Bytes, crate::test_wire::Refused> {
+        let size = body.len();
+        self.uploads.lock().expect("recorded uploads").push(body);
         Ok(bytes::Bytes::from(
             serde_json::json!({
                 "accountId": url.trim_end_matches('/').rsplit('/').next(),
                 "blobId": "blob-1",
                 "type": "message/rfc822",
-                "size": body.len()
+                "size": size
             })
             .to_string(),
         ))
@@ -3627,6 +3859,170 @@ async fn raw_send_submits_the_identity_covering_the_message_from() {
     assert_eq!(submit["identityId"], "identity-selected");
     // The bytes are the caller's: no envelope is invented for them.
     assert!(submit.get("envelope").is_none());
+}
+
+fn raw_send_slot(transport: &SendTransport) -> SubmissionAccount {
+    crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map())
+        .view::<crate::core::capability::Submission>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn raw_send_uploads_the_callers_octets_verbatim() {
+    // A folded, quoted From the identity parser reads, mixed line endings,
+    // trailing whitespace and non-UTF-8 body octets: any rewrite after the
+    // header parse would change at least one of them.
+    let raw: &[u8] = b"From: Alias\r\n <\"selected\"@example.test>\r\nTo: to@example.test\n\
+Subject: trailing  \r\n\r\nbody \xff\xfe line  \n\r\nend";
+    let transport = SendTransport::new(false, false, false, false);
+    send_raw_message(raw_send_slot(&transport), Bytes::from(raw.to_vec()), None)
+        .await
+        .expect("submission succeeds");
+    assert_eq!(transport.uploads(), vec![raw.to_vec()]);
+    let submit = &transport.calls("EmailSubmission/set")[0]["create"]["submit0"];
+    // The quoted local part is the selected identity's own mailbox.
+    assert_eq!(submit["identityId"], "identity-selected");
+    assert!(submit.get("envelope").is_none());
+}
+
+#[tokio::test]
+async fn raw_read_receipt_submits_a_null_reverse_path() {
+    let raw: &[u8] = b"From: identity@example.test\r\nTo: Asker <asker@example.test>\r\n\
+Cc: asker@EXAMPLE.test, \"other\"@example.test, other@example.test, Asker@example.test\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: Multipart/Report;\r\n report-type=\"Disposition-Notification\"; boundary=b\r\n\
+\r\n--b\r\nContent-Type: message/disposition-notification\r\n\r\n\
+Disposition: manual-action/MDN-sent-manually; displayed\r\n--b--\r\n";
+    let transport = SendTransport::new(false, false, false, false);
+    send_raw_message(raw_send_slot(&transport), Bytes::from(raw.to_vec()), None)
+        .await
+        .expect("submission succeeds");
+    assert_eq!(transport.uploads(), vec![raw.to_vec()]);
+    let submit = &transport.calls("EmailSubmission/set")[0]["create"]["submit0"];
+    assert_eq!(submit["identityId"], "identity-primary");
+    // RFC 8098 section 3: a receipt's reverse path is null, and RCPT TO
+    // names each recipient mailbox once, first spelling kept.
+    assert_eq!(submit["envelope"]["mailFrom"]["email"], "");
+    let rcpt_to = submit["envelope"]["rcptTo"]
+        .as_array()
+        .expect("rcptTo")
+        .iter()
+        .map(|address| address["email"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    // `"other"` and `other` are one mailbox; `Asker` is not `asker`, since
+    // local-part case is the receiving host's to judge.
+    assert_eq!(
+        rcpt_to,
+        [
+            "asker@example.test",
+            "\"other\"@example.test",
+            "Asker@example.test"
+        ]
+    );
+}
+
+#[test]
+fn a_read_receipt_is_recognised_however_its_report_type_is_spelled() {
+    // RFC 2231 continuations resolve to the type a recipient's reader sees.
+    let headers = raw_header_block(
+        b"To: asker@example.test\r\nContent-Type: multipart/report;\r\n\
+\treport-type*0=disposition-; report-type*1=notification; boundary=b\r\n\r\nx",
+    );
+    assert_eq!(
+        raw_receipt_recipients(&headers),
+        Ok(Some(vec!["asker@example.test".to_string()]))
+    );
+    // A delivery report is not a receipt and keeps the derived envelope,
+    // even with a stray `;` the strict grammar refuses.
+    for content_type in [
+        "multipart/report; report-type=delivery-status; boundary=b",
+        "multipart/report; report-type=delivery-status; boundary=b;",
+        "multipart/report; report-type=delivery-status; boundary=notification;",
+    ] {
+        let raw = format!("To: asker@example.test\r\nContent-Type: {content_type}\r\n\r\nx");
+        let headers = raw_header_block(raw.as_bytes());
+        assert_eq!(raw_receipt_recipients(&headers), Ok(None), "{content_type}");
+    }
+}
+
+#[tokio::test]
+async fn raw_read_receipt_with_an_unclear_declaration_is_refused_before_any_call() {
+    for raw in [
+        &b"From: identity@example.test\r\nTo: asker@example.test\r\n\
+Content-Type: multipart/report; report-type=disposition-notification; boundary=b\r\n\
+Content-Type: text/plain\r\n\r\nx"[..],
+        &b"From: identity@example.test\r\n\
+Content-Type: multipart/report; report-type=disposition-notification; boundary=b\r\n\r\nx"[..],
+        // Parameter order must not decide whether this is a receipt.
+        &b"From: identity@example.test\r\nTo: asker@example.test\r\n\
+Content-Type: multipart/report; report-type=delivery-status;\r\n\
+\treport-type=disposition-notification; boundary=b\r\n\r\nx"[..],
+        // However the second value is spelled, two report-types are refused.
+        &b"From: identity@example.test\r\nTo: asker@example.test\r\n\
+Content-Type: multipart/report; report-type=delivery-status;\r\n\
+\treport-type=\"disposition-notificat\\ion\"; boundary=b\r\n\r\nx"[..],
+        &b"From: identity@example.test\r\nTo: asker@example.test\r\n\
+Content-Type: multipart/report; report-type=delivery-status;\r\n\
+\treport-type*0=disposition-noti; report-type*1=fication; boundary=b\r\n\r\nx"[..],
+        // `*0` and `*+0` are one section to the RFC 2231 decoder.
+        &b"From: identity@example.test\r\nTo: asker@example.test\r\n\
+Content-Type: multipart/report; report-type*0=delivery-status;\r\n\
+\treport-type*+0=disposition-notification; boundary=b\r\n\r\nx"[..],
+        // A dropped line could have carried a recipient field.
+        &b"From: identity@example.test\r\nTo: asker@example.test\r\nCc other@example.test\r\n\
+Content-Type: multipart/report; report-type=disposition-notification; boundary=b\r\n\r\nx"[..],
+    ] {
+        let transport = SendTransport::new(false, false, false, false);
+        let error = send_raw_message(raw_send_slot(&transport), Bytes::from(raw.to_vec()), None)
+            .await
+            .expect_err("an unclear receipt is refused");
+        assert!(
+            matches!(
+                error.kind(),
+                bifrost_types::AccountErrorKind::Request(
+                    bifrost_types::RequestErrorKind::Malformed
+                )
+            ),
+            "{error:?}"
+        );
+        assert!(transport.method_sequence().is_empty());
+        assert!(transport.uploads().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_identity_row_blocks_the_default_before_any_write() {
+    // The user's own identity is listed and the hint names it, but another
+    // row has no usable address: it could be the user's identity too, so
+    // the listing proves no default and nothing is uploaded or submitted.
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.identity_rows = Some(serde_json::json!([
+        {"id": "identity-primary", "email": TEST_SELF_ADDRESS},
+        {"id": "identity-garbled", "email": "user@"},
+    ]));
+    let error = send_raw_message(
+        raw_send_slot(&transport),
+        Bytes::from_static(b"To: to@example.test\r\n\r\nno author"),
+        None,
+    )
+    .await
+    .expect_err("no default identity is provable");
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(bifrost_types::UnsupportedReason::IdentitySelection)
+    );
+    assert_eq!(transport.method_sequence(), ["Identity/get"]);
+    assert!(transport.uploads().is_empty());
+    // A From the readable row covers still selects it.
+    send_raw_message(
+        raw_send_slot(&transport),
+        Bytes::from(
+            format!("From: {TEST_SELF_ADDRESS}\r\nTo: to@example.test\r\n\r\nx").into_bytes(),
+        ),
+        None,
+    )
+    .await
+    .expect("a covered From needs no default");
 }
 
 #[tokio::test]
@@ -4090,6 +4486,8 @@ async fn ambiguous_send_as_is_refused_before_any_write() {
         Some(ForeignSubmission {
             mode: bifrost_types::SendAs::As(bifrost_types::PrincipalId("shared".into())),
             self_address: None,
+            personal: None,
+            hints: Vec::new(),
         }),
         basic_send_request(),
     )
@@ -4115,6 +4513,8 @@ async fn on_behalf_of_send_submits_the_identity_covering_its_author() {
         Some(ForeignSubmission {
             mode: bifrost_types::SendAs::OnBehalfOf(bifrost_types::PrincipalId("shared".into())),
             self_address: Some(bifrost_types::Address::bare("delegate@example.test")),
+            personal: None,
+            hints: Vec::new(),
         }),
         request,
     )
@@ -4133,6 +4533,122 @@ async fn on_behalf_of_send_submits_the_identity_covering_its_author() {
 }
 
 #[tokio::test]
+async fn on_behalf_of_without_a_discovered_address_names_the_personal_mailbox() {
+    // Bearer credentials, no Principals, an opaque login: the delegate is
+    // the one mailbox the personal account's identities name, spelled as
+    // the server lists it, and the shared author and envelope are untouched.
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.identity_rows = Some(serde_json::json!([
+        {"id": "identity-primary", "name": "Dee Legate", "email": "Dee.Legate@example.test"},
+    ]));
+    let mut request = basic_send_request();
+    request.from = Some(bifrost_types::Address::bare("shared@example.test"));
+    send_message(
+        foreign_slot(&transport),
+        0,
+        Some(ForeignSubmission {
+            mode: bifrost_types::SendAs::OnBehalfOf(bifrost_types::PrincipalId("shared".into())),
+            self_address: None,
+            personal: Some(raw_send_slot(&transport)),
+            hints: vec!["opaque-login".into()],
+        }),
+        request,
+    )
+    .await
+    .expect("on-behalf-of submission succeeds");
+    let email = &transport.calls("Email/set")[0]["create"];
+    let email = email.as_object().unwrap().values().next().unwrap();
+    assert_eq!(email["from"][0]["email"], "shared@example.test");
+    assert_eq!(email["sender"][0]["email"], "Dee.Legate@example.test");
+    assert_eq!(email["sender"][0]["name"], "Dee Legate");
+    let submit = &transport.calls("EmailSubmission/set")[0]["create"]["submit0"];
+    assert_eq!(
+        submit["envelope"]["mailFrom"]["email"],
+        "shared@example.test"
+    );
+    let gets = transport.calls("Identity/get");
+    assert_eq!(gets[0]["accountId"], "primary");
+    assert_eq!(gets[1]["accountId"], "shared");
+}
+
+#[tokio::test]
+async fn on_behalf_of_with_no_provable_delegate_is_refused_before_any_write() {
+    // The personal account names two mailboxes, so neither is provably the
+    // user's; without a delegate the send would silently lose the
+    // delegation the request asked for.
+    for personal in [false, true] {
+        let transport = SendTransport::new(false, false, false, false);
+        let error = send_message(
+            foreign_slot(&transport),
+            0,
+            Some(ForeignSubmission {
+                mode: bifrost_types::SendAs::OnBehalfOf(bifrost_types::PrincipalId(
+                    "shared".into(),
+                )),
+                self_address: None,
+                personal: personal.then(|| raw_send_slot(&transport)),
+                hints: Vec::new(),
+            }),
+            foreign_send_request(),
+        )
+        .await
+        .expect_err("no delegate, no send");
+        assert_eq!(
+            error.unsupported_reason(),
+            Some(bifrost_types::UnsupportedReason::IdentitySelection)
+        );
+        let reads = if personal {
+            vec!["Identity/get"]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(transport.method_sequence(), reads);
+    }
+}
+
+#[tokio::test]
+async fn an_address_shaped_login_only_corroborates_the_personal_delegate() {
+    // The login is not put on the wire as Sender just because it looks like
+    // an address; it picks among the personal identities it names.
+    let transport = SendTransport::new(false, false, false, false);
+    send_message(
+        foreign_slot(&transport),
+        0,
+        Some(ForeignSubmission {
+            mode: bifrost_types::SendAs::OnBehalfOf(bifrost_types::PrincipalId("shared".into())),
+            self_address: None,
+            personal: Some(raw_send_slot(&transport)),
+            hints: vec!["SELECTED@example.test".into()],
+        }),
+        foreign_send_request(),
+    )
+    .await
+    .expect("the login names one personal identity");
+    let email = &transport.calls("Email/set")[0]["create"];
+    let email = email.as_object().unwrap().values().next().unwrap();
+    assert_eq!(email["sender"][0]["email"], "selected@example.test");
+    // A login naming no identity is not the delegate either.
+    let transport = SendTransport::new(false, false, false, false);
+    let error = send_message(
+        foreign_slot(&transport),
+        0,
+        Some(ForeignSubmission {
+            mode: bifrost_types::SendAs::OnBehalfOf(bifrost_types::PrincipalId("shared".into())),
+            self_address: None,
+            personal: Some(raw_send_slot(&transport)),
+            hints: vec!["login@example.test".into()],
+        }),
+        foreign_send_request(),
+    )
+    .await
+    .expect_err("two personal mailboxes and an unmatched login prove no delegate");
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(bifrost_types::UnsupportedReason::IdentitySelection)
+    );
+}
+
+#[tokio::test]
 async fn foreign_send_files_its_sent_copy_under_the_foreign_id() {
     let mut transport = SendTransport::new(false, false, false, false);
     transport.implicit_email_state = Some("email-after-send");
@@ -4146,6 +4662,8 @@ async fn foreign_send_files_its_sent_copy_under_the_foreign_id() {
         Some(ForeignSubmission {
             mode: bifrost_types::SendAs::As(bifrost_types::PrincipalId("shared".into())),
             self_address: None,
+            personal: None,
+            hints: Vec::new(),
         }),
         foreign_send_request(),
     )
@@ -4174,6 +4692,8 @@ async fn foreign_send_partial_commit_names_the_foreign_email() {
         Some(ForeignSubmission {
             mode: bifrost_types::SendAs::As(bifrost_types::PrincipalId("shared".into())),
             self_address: None,
+            personal: None,
+            hints: Vec::new(),
         }),
         foreign_send_request(),
     )

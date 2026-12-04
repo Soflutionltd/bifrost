@@ -129,6 +129,50 @@ impl JmapAccount {
             .collect()
     }
 
+    /// The user's own Submission account, read for an `OnBehalfOf` delegate
+    /// when discovery found no own address. Only an account the session marks
+    /// `isPersonal` qualifies, since a shared one would name a shared mailbox
+    /// as the delegate: the default Submission account when it is personal,
+    /// else the session's single personal account advertising Submission;
+    /// several, or none, prove nothing.
+    fn personal_submission(&self) -> Option<SubmissionAccount> {
+        let session = self.client.session();
+        let is_personal = |id: &str| {
+            session
+                .account(id)
+                .is_some_and(crate::core::session::Account::is_personal)
+        };
+        // The registered default is used as registered: the factory admits a
+        // `primaryAccounts` Submission account without its own capability
+        // block, so only its personal flag is asked here.
+        if let Some(slot) = self.registry.family(&self.registry.families.submission)
+            && is_personal(slot.mail.id().as_str())
+        {
+            return Some(slot.clone());
+        }
+        let personal = session
+            .accounts()
+            .filter(|id| {
+                is_personal(id.as_str())
+                    && session
+                        .account(id.as_str())
+                        .is_some_and(|account| account.submission_capabilities().is_some())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let [id] = personal.as_slice() else {
+            return None;
+        };
+        let account = self
+            .client
+            .account::<crate::core::capability::Submission>(id.clone())
+            .ok()?;
+        Some(crate::sync::registry::Slot::from_mail(
+            account,
+            session.object_limits(),
+        ))
+    }
+
     /// The contact family's routing table: the primary address-book account
     /// and every colleague account sharing address books with this user.
     fn contacts_family(&self) -> PimFamily<'_, crate::core::capability::Contacts> {
@@ -870,17 +914,28 @@ impl Account for JmapAccount {
                     return Box::pin(async move { Err(error) });
                 }
             };
+            // The delegate named in Sender: the first discovered own address
+            // (discovery keeps only addr-specs). The session username is a
+            // credential name, not evidence of a mailbox, so with no
+            // discovered address the send reads the personal account's
+            // identities, the username only corroborating which.
             let self_address = self
                 .self_emails
                 .first()
                 .cloned()
                 .map(bifrost_types::Address::bare);
+            let username = self.client.session().username().trim().to_owned();
             return pim::send_message(
                 mail,
                 0,
                 Some(pim::ForeignSubmission {
                     mode: send_as.clone(),
                     self_address,
+                    personal: self.personal_submission(),
+                    hints: (!username.is_empty())
+                        .then_some(username)
+                        .into_iter()
+                        .collect(),
                 }),
                 Vec::new(),
                 request,

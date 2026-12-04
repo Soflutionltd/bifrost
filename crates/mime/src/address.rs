@@ -66,6 +66,108 @@ pub fn parse_mailbox_list_strict(value: &str) -> Result<Vec<Address>, &'static s
     Ok(parsed.mailboxes)
 }
 
+/// One bare addr-spec split for mailbox comparison.
+///
+/// `local` is the local part with a whole quoted-string unquoted and its
+/// quoted-pairs resolved, so `"alias"@x` and `alias@x` share a key (RFC 5322
+/// section 3.4.1: the quoted and unquoted spellings are the same local part).
+/// Case is kept: RFC 5321 section 2.4 leaves local-part case to the receiving
+/// host. `domain` is as written; compare it ASCII case-insensitively.
+/// `quoted` says the local part was written as a quoted-string, which a
+/// caller interpreting a bare `*` (JMAP wildcard identities) needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddrSpec<'a> {
+    pub local: std::borrow::Cow<'a, str>,
+    pub domain: &'a str,
+    pub quoted: bool,
+}
+
+impl AddrSpec<'_> {
+    /// Whether two addr-specs name the same mailbox: identical canonical
+    /// local part, ASCII case-insensitive domain.
+    #[must_use]
+    pub fn same_mailbox(&self, other: &AddrSpec<'_>) -> bool {
+        self.local == other.local && self.domain.eq_ignore_ascii_case(other.domain)
+    }
+}
+
+/// Split a value that must be exactly one bare addr-spec (no display name,
+/// no angle brackets, no list), or `None` when it is anything else: no `@`,
+/// an empty local part or domain, a second unquoted `@`, or text the checked
+/// address grammar does not accept as that single mailbox.
+#[must_use]
+pub fn parse_addr_spec(value: &str) -> Option<AddrSpec<'_>> {
+    // No control character anywhere, escaped or not: the checked grammar
+    // does not look inside a quoted-pair, and such a value cannot be sent.
+    if value.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = parse_address_list_checked(value).ok()?;
+    let [mailbox] = parsed.as_slice() else {
+        return None;
+    };
+    if mailbox.name.is_some() || mailbox.address != value {
+        return None;
+    }
+    let (local, quoted, rest) = if let Some(inner) = value.strip_prefix('"') {
+        let mut unquoted = String::new();
+        let mut escaped = false;
+        let mut close = None;
+        for (index, ch) in inner.char_indices() {
+            if escaped {
+                unquoted.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                close = Some(index);
+                break;
+            } else {
+                unquoted.push(ch);
+            }
+        }
+        let close = close?;
+        (std::borrow::Cow::Owned(unquoted), true, &inner[close + 1..])
+    } else {
+        let at = value.find('@')?;
+        (
+            std::borrow::Cow::Borrowed(&value[..at]),
+            false,
+            &value[at..],
+        )
+    };
+    let domain = rest.strip_prefix('@')?;
+    // A domain literal's dtext excludes `[`, `]` and `\` (RFC 5322 section
+    // 3.4.1); the tokenizer only finds the closing bracket.
+    let literal = domain.len() >= 2
+        && domain.starts_with('[')
+        && domain.ends_with(']')
+        && !domain[1..domain.len() - 1].contains(['[', ']', '\\']);
+    if domain.starts_with('[') && !literal {
+        return None;
+    }
+    // An empty quoted local part (`""@x`) is valid RFC 5321 grammar; an
+    // empty bare one is no local part at all.
+    if (local.is_empty() && !quoted) || domain.is_empty() || (!literal && domain.contains('@')) {
+        return None;
+    }
+    // A bare local part and a non-literal domain are dot-atoms: no empty
+    // segment, so no leading, trailing or doubled dot (the checked list
+    // grammar reads `a..b` as one atom and would let it through).
+    let dot_atom = |text: &str| text.split('.').all(|segment| !segment.is_empty());
+    if !quoted && (local.contains('"') || !dot_atom(&local)) {
+        return None;
+    }
+    if !literal && !dot_atom(domain) {
+        return None;
+    }
+    Some(AddrSpec {
+        local,
+        domain,
+        quoted,
+    })
+}
+
 /// Shared with `HeaderMap::addresses_checked`, which collects rejections
 /// across repeated fields.
 pub(crate) fn parse_addresses(value: &str) -> (Vec<Address>, Vec<String>) {

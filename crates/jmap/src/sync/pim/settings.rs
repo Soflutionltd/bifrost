@@ -57,6 +57,9 @@ pub(crate) fn identities_list(
     })
 }
 
+/// A submittable identity row: a non-empty id and an email that is one bare
+/// addr-spec. Only [`SendingIdentity::from_row`] and tests build one, so
+/// every row a resolver ranks has a parseable address.
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct SendingIdentity {
     pub(super) id: String,
@@ -64,18 +67,46 @@ pub(super) struct SendingIdentity {
     pub(super) email: String,
 }
 
+/// An `Identity/get` answer reconciled for sending: the usable rows, and
+/// whether the account holds an identity this read could not use (no id, or
+/// an email that is not one addr-spec, such as `garbled` or `user@`). Such a
+/// row could be the user's own identity, so a listing holding one proves no
+/// default; for a by-id read it means the selected identity exists but has
+/// no usable address.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(super) struct IdentityListing {
+    pub(super) rows: Vec<SendingIdentity>,
+    pub(super) unreadable: bool,
+}
+
 impl SendingIdentity {
-    /// A wildcard identity (RFC 8621 section 6) has the local part `*`
-    /// exactly; an asterisk elsewhere is an ordinary address character.
+    /// The one conversion from a server row: `None` when the row has no id
+    /// or its email is not a single addr-spec.
+    pub(super) fn from_row(identity: &crate::identity::Identity) -> Option<Self> {
+        let id = identity.id()?.as_str().to_string();
+        let email = identity.email()?.to_string();
+        (!id.is_empty() && bifrost_mime::parse_addr_spec(&email).is_some()).then(|| Self {
+            id,
+            name: identity.name().map(str::to_string),
+            email,
+        })
+    }
+
+    fn spec(&self) -> Option<bifrost_mime::AddrSpec<'_>> {
+        bifrost_mime::parse_addr_spec(&self.email)
+    }
+
+    /// A wildcard identity (RFC 8621 section 6) has the bare local part `*`;
+    /// an asterisk elsewhere, or a quoted `"*"`, is an ordinary mailbox. An
+    /// address that does not parse is no wildcard (and no row at all).
     fn is_wildcard(&self) -> bool {
-        self.email
-            .rsplit_once('@')
-            .is_none_or(|(local, _)| local == "*")
+        self.spec()
+            .is_some_and(|spec| !spec.quoted && spec.local == "*")
     }
 
     /// The identity's own address as an RFC 5322 author, or `None` for a
     /// wildcard (`*@domain`) identity, which names no mailbox of its own.
-    fn concrete_address(&self) -> Option<bifrost_types::Address> {
+    pub(super) fn concrete_address(&self) -> Option<bifrost_types::Address> {
         (!self.is_wildcard()).then(|| bifrost_types::Address {
             name: self.name.clone(),
             address: self.email.clone(),
@@ -86,15 +117,16 @@ impl SendingIdentity {
 /// The sending identities of the submission account in one `Identity/get`:
 /// only the `selected` row when the caller named one (a listing could exceed
 /// `maxObjectsInGet` on an account with many identities), else every row.
-/// Rows without an id or an email cannot be submitted with and are dropped,
-/// and so is every row of an id the server answered twice: contradictory
-/// rows are no evidence of who the sender is, and taking the first would
-/// let response order pick the persona.
-pub(super) async fn sending_identities(
-    mail: &MailAccount,
+/// Rows without an id or an addr-spec email cannot be submitted with and
+/// mark the listing unreadable; an id the server answered twice, or listed
+/// and declared notFound, fails the read: contradictory rows are no evidence
+/// of who the sender is, and taking the first would let response order pick
+/// the persona.
+pub(super) async fn sending_identities<C: crate::core::capability::Capability>(
+    mail: &crate::sync::registry::Slot<C>,
     op: AccountOperation,
     selected: Option<&str>,
-) -> Result<Vec<SendingIdentity>, AccountError> {
+) -> Result<IdentityListing, AccountError> {
     let submission = mail
         .view::<crate::core::capability::Submission>()
         .map_err(to_acct_err(op))?;
@@ -122,46 +154,41 @@ pub(super) async fn sending_identities(
         .await
         .map_err(to_acct_err(op))
         .map_err(preflight)?;
-    let usable = |identity: &crate::identity::Identity| {
-        let id = identity.id()?.as_str().to_string();
-        let email = identity.email()?.to_string();
-        // An address without both a local part and a domain names no
-        // mailbox; it is as unreadable as a missing one.
-        let addressable = email
-            .rsplit_once('@')
-            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty());
-        (!id.is_empty() && addressable).then(|| SendingIdentity {
-            id,
-            name: identity.name().map(str::to_string),
-            email,
-        })
-    };
     if let Some(selected) = selected {
         // A declared miss is an identity not on this account, which the
         // resolver refuses by name; silence, a duplicate, or a row also
-        // listed in notFound is no evidence and fails the read.
+        // listed in notFound is no evidence and fails the read. A correlated
+        // row without a usable address is reported as such, not as absent.
         let id = JmapIdentityId::new(selected);
         let row = match response.answer(&id, |row| row.id() == Some(&id)) {
-            crate::core::answer::IdAnswer::NotFound(_) => return Ok(Vec::new()),
+            crate::core::answer::IdAnswer::NotFound(_) => {
+                return Ok(IdentityListing {
+                    rows: Vec::new(),
+                    unreadable: false,
+                });
+            }
             answer => answer
                 .into_result(id.as_str(), response.answer_context)
                 .map_err(answer_error(op))
                 .map_err(preflight)?,
         };
-        return Ok(usable(row).into_iter().collect());
+        let row = SendingIdentity::from_row(row);
+        return Ok(IdentityListing {
+            unreadable: row.is_none(),
+            rows: row.into_iter().collect(),
+        });
     }
     // Correlate every listed id before any row is judged usable: a repeated
     // id, or one also declared notFound, makes the listing no evidence of
     // which identities exist, and trimming it could promote an alias to the
     // sole candidate. Such a read fails rather than choosing a persona.
-    // A row without an id or an address cannot be submitted with, but it is
-    // still an identity the account holds: it stays as an empty placeholder
-    // so `default_identity` knows the listing cannot prove an alias is the
-    // account's only identity.
-    let mut rows = Vec::new();
+    let mut listing = IdentityListing {
+        rows: Vec::new(),
+        unreadable: false,
+    };
     for listed in response.list() {
         let row = match listed.id() {
-            Some(id) => usable(
+            Some(id) => SendingIdentity::from_row(
                 response
                     .answer(id, |row| row.id() == Some(id))
                     .into_result(id.as_str(), response.answer_context)
@@ -170,32 +197,33 @@ pub(super) async fn sending_identities(
             ),
             None => None,
         };
-        rows.push(row.unwrap_or(SendingIdentity {
-            id: String::new(),
-            name: None,
-            email: String::new(),
-        }));
+        match row {
+            Some(row) => listing.rows.push(row),
+            None => listing.unreadable = true,
+        }
     }
-    Ok(rows)
+    Ok(listing)
 }
 
 /// Whether an identity's email covers an author address (RFC 8621 section
 /// 6: the identity's own address, or any mailbox of the domain for a
 /// `*@domain` identity). `Some(true)` is a wildcard cover, `Some(false)` an
-/// exact one. The domain compares case-insensitively, the local part as
-/// written.
+/// exact one. Both sides must be one addr-spec. The domain compares
+/// case-insensitively; the local part keeps its case but compares unquoted,
+/// so an identity `alias@x` covers a raw From `"alias"@x` (RFC 5322 section
+/// 3.4.1 makes them one local part). A bare `*` identity is a wildcard even
+/// for an author whose local part is a literal `*`; a quoted `"*"` identity
+/// is that literal mailbox.
 pub(super) fn identity_covers(identity_email: &str, author: &str) -> Option<bool> {
-    let (author_local, author_domain) = author.rsplit_once('@')?;
-    let (local, domain) = identity_email.rsplit_once('@')?;
-    if !domain.eq_ignore_ascii_case(author_domain) {
+    let author = bifrost_mime::parse_addr_spec(author)?;
+    let identity = bifrost_mime::parse_addr_spec(identity_email)?;
+    if !identity.domain.eq_ignore_ascii_case(author.domain) {
         return None;
     }
-    // A literal `*` local part is a valid mailbox, matched exactly by the
-    // identical identity address.
-    if local == author_local {
-        Some(false)
-    } else if local == "*" && author_local != "*" {
+    if !identity.quoted && identity.local == "*" {
         Some(true)
+    } else if identity.local == author.local {
+        Some(false)
     } else {
         None
     }
@@ -206,14 +234,13 @@ pub(super) fn identity_covers(identity_email: &str, author: &str) -> Option<bool
 /// Identity/get order is server-defined and never selects. An empty author
 /// list covers nothing.
 pub(super) fn covering_identity<'a>(
-    rows: &'a [SendingIdentity],
+    rows: impl IntoIterator<Item = &'a SendingIdentity>,
     authors: &[&str],
 ) -> Option<&'a SendingIdentity> {
     if authors.is_empty() {
         return None;
     }
-    rows.iter()
-        .filter(|row| !row.id.is_empty())
+    rows.into_iter()
         .filter_map(|row| {
             let mut wildcard = false;
             for author in authors {
@@ -234,35 +261,83 @@ pub(super) fn covering_identity<'a>(
 /// Anything else is ambiguous and refused, since an Outlook user must not
 /// see a message go out under a persona they did not pick.
 pub(super) fn default_identity<'a>(
-    rows: &'a [SendingIdentity],
+    listing: &'a IdentityListing,
     hints: &[&str],
 ) -> Result<&'a SendingIdentity, &'static str> {
-    fn unique<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
-        let first = items.next()?;
-        items.next().is_none().then_some(first)
-    }
     const AMBIGUOUS: &str = "no single sending identity can be chosen for this account; name an identity or a From address";
-    let concrete = || {
-        rows.iter()
-            .filter(|row| !row.id.is_empty() && !row.is_wildcard())
-    };
-    for hint in hints {
-        // Case-insensitive, because discovery lowercases the addresses it
-        // finds, yet still unique: where `Sales@` and `sales@` are both
-        // identities the hint proves neither, and the next hint is tried.
-        if let Some(row) = unique(concrete().filter(|row| row.email.eq_ignore_ascii_case(hint))) {
+    // An unreadable row could be the user's own identity, so a listing
+    // holding one proves no default, a hinted one included: the hint could
+    // name that unreadable row as well as the readable one.
+    if listing.unreadable {
+        return Err(AMBIGUOUS);
+    }
+    let concrete = || listing.rows.iter().filter(|row| !row.is_wildcard());
+    let hints = hints
+        .iter()
+        .filter_map(|hint| bifrost_mime::parse_addr_spec(hint))
+        .collect::<Vec<_>>();
+    // Every hint is tried for an identity that is exactly its mailbox
+    // (discovery keeps the spelling it found) before any is tried
+    // case-insensitively: local-part case can tell mailboxes apart, so a
+    // folded match on the login address must not beat an exact one on a
+    // later address. The folded pass exists because a configured login
+    // address is often typed in another case than the identity; it still
+    // needs a unique row, so where `Sales@` and `sales@` are both identities
+    // a hint `SALES@` proves neither, and the next hint is tried.
+    for hint in &hints {
+        if let Some(row) =
+            unique(concrete().filter(|row| row.spec().is_some_and(|spec| spec.same_mailbox(hint))))
+        {
             return Ok(row);
         }
     }
-    // An unreadable row could be the user's own identity, so a listing
-    // holding one cannot show that the remaining concrete row is the only.
-    if rows
-        .iter()
-        .any(|row| row.id.is_empty() || row.email.is_empty())
-    {
-        return Err(AMBIGUOUS);
+    for hint in &hints {
+        if let Some(row) = unique(concrete().filter(|row| {
+            row.spec().is_some_and(|spec| {
+                spec.local.eq_ignore_ascii_case(&hint.local)
+                    && spec.domain.eq_ignore_ascii_case(hint.domain)
+            })
+        })) {
+            return Ok(row);
+        }
     }
     unique(concrete()).ok_or(AMBIGUOUS)
+}
+
+fn unique<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
+}
+
+/// The single mailbox a completely readable listing's concrete identities
+/// name, with the display name when every row for it agrees. Several
+/// identity ids for one mailbox (differing signatures, say) still name one
+/// mailbox; two mailboxes, a wildcard-only account or an unreadable row name
+/// none. This picks an address, not an identity id: the `OnBehalfOf`
+/// delegate Sender when discovery found no own address.
+pub(super) fn sole_concrete_mailbox(listing: &IdentityListing) -> Option<bifrost_types::Address> {
+    if listing.unreadable {
+        return None;
+    }
+    let mut concrete = listing.rows.iter().filter(|row| !row.is_wildcard());
+    let first = concrete.next()?;
+    let first_spec = first.spec()?;
+    let mut name = first.name.clone();
+    for row in concrete {
+        if !row
+            .spec()
+            .is_some_and(|spec| spec.same_mailbox(&first_spec))
+        {
+            return None;
+        }
+        if row.name != name {
+            name = None;
+        }
+    }
+    Some(bifrost_types::Address {
+        name,
+        address: first.email.clone(),
+    })
 }
 
 /// How a structured send's author relates to its identity.
@@ -286,28 +361,29 @@ pub(super) enum AuthorRule {
 /// Resolve the identity a structured send submits with and the From it
 /// carries. An explicitly selected identity always wins the association.
 pub(super) fn resolve_compose_identity(
-    rows: &[SendingIdentity],
+    listing: &IdentityListing,
     selected: Option<&str>,
     from: Option<bifrost_types::Address>,
     rule: AuthorRule,
     hints: &[&str],
 ) -> Result<(JmapIdentityId, bifrost_types::Address), &'static str> {
     let row = if let Some(selected) = selected {
-        rows.iter()
-            .find(|row| row.id == selected)
-            .ok_or("the selected sending identity is not on this account")?
+        selected_identity(listing, selected)?
     } else if let Some(from) = from.as_ref() {
-        // Under `Force` only an exact identity selects: a wildcard would
-        // let the caller's own address (often in the mailbox's domain) ride
-        // through as the author the contract says the mailbox overrides.
-        match covering_identity(rows, &[from.address.as_str()])
-            .filter(|row| rule == AuthorRule::Keep || !row.is_wildcard())
-        {
+        // Under `Force` only an exact identity selects, so the wildcard
+        // rows are set aside before ranking: a wildcard would let the
+        // caller's own address (often in the mailbox's domain) ride through
+        // as the author the contract says the mailbox overrides.
+        let candidates = listing
+            .rows
+            .iter()
+            .filter(|row| rule == AuthorRule::Keep || !row.is_wildcard());
+        match covering_identity(candidates, &[from.address.as_str()]) {
             Some(row) => row,
-            None => default_identity(rows, hints)?,
+            None => default_identity(listing, hints)?,
         }
     } else {
-        default_identity(rows, hints)?
+        default_identity(listing, hints)?
     };
     let author = match (rule, row.concrete_address(), from) {
         (AuthorRule::Force, Some(own), _) => own,
@@ -324,7 +400,7 @@ pub(super) fn resolve_compose_identity(
 /// list is not evidence of coverage. Falls back to the default association
 /// and leaves the server to judge the unchanged bytes.
 pub(super) fn resolve_fixed_author_identity(
-    rows: &[SendingIdentity],
+    listing: &IdentityListing,
     authors: Option<&[String]>,
     sender: Option<&str>,
     hints: &[&str],
@@ -337,68 +413,56 @@ pub(super) fn resolve_fixed_author_identity(
     // A message whose authors no single identity covers (several authors,
     // or one sending through a delegate) names its transmitting mailbox in
     // Sender, which is also what the server derives MAIL FROM from first.
-    let row = match covering_identity(rows, &authors)
-        .or_else(|| covering_identity(rows, sender.as_slice()))
+    let row = match covering_identity(&listing.rows, &authors)
+        .or_else(|| covering_identity(&listing.rows, sender.as_slice()))
     {
         Some(row) => row,
-        None => default_identity(rows, hints)?,
+        None => default_identity(listing, hints)?,
     };
     Ok(JmapIdentityId::new(row.id.clone()))
 }
 
+/// The row a caller named by id, telling an identity that is not on the
+/// account from one that is but has no usable address.
+fn selected_identity<'a>(
+    listing: &'a IdentityListing,
+    selected: &str,
+) -> Result<&'a SendingIdentity, &'static str> {
+    match listing.rows.iter().find(|row| row.id == selected) {
+        Some(row) => Ok(row),
+        None if listing.unreadable => {
+            Err("the selected sending identity has no usable email address")
+        }
+        None => Err("the selected sending identity is not on this account"),
+    }
+}
+
 /// Resolve a caller-selected primary identity by id, for a draft patch
-/// that names an identity but no From.
+/// that names an identity but no From. Reads through the same reconciled
+/// `Identity/get` a send does; the row must name a mailbox of its own, so a
+/// wildcard identity is refused here (it has no From to store).
 pub(super) async fn primary_sending_identity(
     mail: &MailAccount,
     requested: &bifrost_types::IdentityId,
 ) -> Result<SendingIdentity, AccountError> {
-    let submission = mail
-        .view::<crate::core::capability::Submission>()
-        .map_err(to_acct_err(AccountOperation::Send))?;
-    let response = submission
-        .call(
-            IdentityGet::new()
-                .ids([JmapIdentityId::new(requested.0.clone())])
-                .properties([
-                    crate::identity::Property::Id,
-                    crate::identity::Property::Name,
-                    crate::identity::Property::Email,
-                ]),
+    let refuse = |detail: &str| {
+        crate::sync::error::unsupported_error(
+            AccountOperation::Send,
+            None,
+            bifrost_types::UnsupportedReason::IdentitySelection,
+            detail,
         )
-        .await
-        .map_err(to_acct_err(AccountOperation::Send))?;
-    select_concrete_identity(
-        response.into_list(),
-        "requested sending identity is absent or has no concrete email",
-    )
-}
-
-/// Pure identity selection: first row with a concrete (non-empty,
-/// non-wildcard) email. Callers provide the detail for an empty or
-/// wildcard-only result, since a by-id read and a foreign account listing
-/// describe different failures.
-pub(super) fn select_concrete_identity(
-    rows: Vec<crate::identity::Identity>,
-    missing_detail: &str,
-) -> Result<SendingIdentity, AccountError> {
-    let mut concrete = rows.into_iter().filter_map(|mut identity| {
-        let id = identity.take_id().into_string();
-        let email = identity.email()?.to_string();
-        (!id.is_empty() && !email.is_empty() && !email.contains('*')).then(|| SendingIdentity {
-            id,
-            name: identity.name().map(str::to_string),
-            email,
-        })
-    });
-    if let Some(identity) = concrete.next() {
-        return Ok(identity);
+    };
+    let mut listing =
+        sending_identities(mail, AccountOperation::Send, Some(requested.0.as_str())).await?;
+    selected_identity(&listing, &requested.0).map_err(refuse)?;
+    let row = listing.rows.remove(0);
+    if row.is_wildcard() {
+        return Err(refuse(
+            "the requested sending identity is a wildcard and names no From address",
+        ));
     }
-    Err(crate::sync::error::unsupported_error(
-        AccountOperation::Send,
-        None,
-        bifrost_types::UnsupportedReason::IdentitySelection,
-        missing_detail,
-    ))
+    Ok(row)
 }
 
 pub(crate) fn identity_update(

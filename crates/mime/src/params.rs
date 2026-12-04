@@ -195,6 +195,37 @@ fn comment_leads_a_quote(bytes: &[u8], mut i: usize) -> Option<usize> {
     None
 }
 
+/// Whether a header value gives parameter `name` more than one value: a
+/// repeated name, a plain or RFC 2231 extended form beside a continued one,
+/// or a repeated continuation section. [`parse_content_type`] keeps one of
+/// them, so a reader that must not let parameter order decide asks this
+/// first. `name` compares ASCII case-insensitively.
+#[must_use]
+pub fn parameter_is_repeated(value: &str, name: &str) -> bool {
+    let (_, params) = tokenize(value);
+    let mut whole = 0usize;
+    let mut sections = HashSet::new();
+    for (key, _) in &params {
+        let key = key.to_ascii_lowercase();
+        match key.split_once('*') {
+            None if key.eq_ignore_ascii_case(name) => whole += 1,
+            Some((base, "")) if base.eq_ignore_ascii_case(name) => whole += 1,
+            // Sections compare by the index the RFC 2231 decoder parses, so
+            // `*0` and `*+0` are one section, as they are to the decoder.
+            Some((base, suffix)) if base.eq_ignore_ascii_case(name) => {
+                let index = suffix.strip_suffix('*').unwrap_or(suffix).parse::<u32>();
+                if let Ok(index) = index
+                    && !sections.insert(index)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    whole + usize::from(!sections.is_empty()) > 1
+}
+
 pub(crate) fn tokenize(value: &str) -> (String, Vec<(String, String)>) {
     let bytes = value.as_bytes();
     let mut i = 0;

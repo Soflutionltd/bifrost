@@ -60,6 +60,14 @@ impl HeaderMap {
         self.entries.is_empty()
     }
 
+    /// Whether the block held a line that is neither a field nor a
+    /// continuation. Such a line was dropped, so a field it carried (a
+    /// recipient list, say) is missing from this map.
+    #[must_use]
+    pub fn has_malformed_lines(&self) -> bool {
+        self.malformed_lines
+    }
+
     pub fn addresses(&self, name: &str) -> Vec<Address> {
         self.get_all(name).flat_map(parse_address_list).collect()
     }

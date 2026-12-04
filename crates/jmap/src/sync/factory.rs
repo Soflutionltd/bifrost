@@ -718,13 +718,18 @@ fn self_principal_lookup(
     Some((account, id))
 }
 
+/// Keep each own address in the spelling discovery found it, once: it can go
+/// on the wire as an on-behalf-of Sender, and local-part case can tell
+/// mailboxes apart (RFC 5321 section 2.4), so `Sales@` and `sales@` are both
+/// kept; the identity resolver tries exact matches before folded ones. A
+/// value that is not one addr-spec is no address of the user's.
 fn push_email_alias(emails: &mut Vec<String>, email: &str) {
-    if !email.contains('@') {
+    let email = email.trim();
+    if bifrost_mime::parse_addr_spec(email).is_none() {
         return;
     }
-    let normalized = email.to_ascii_lowercase();
-    if !emails.iter().any(|existing| existing == &normalized) {
-        emails.push(normalized);
+    if !emails.iter().any(|existing| existing == email) {
+        emails.push(email.to_owned());
     }
 }
 
@@ -1779,7 +1784,8 @@ mod tests {
             let client =
                 scripted_client_with_session(serde_json::from_value(doc).unwrap(), [response]);
             let emails = fetch_self_emails(&client, &JmapCredentials::bearer("token")).await;
-            assert_eq!(emails, ["self@example.test", "alias@example.test"]);
+            // Spelled as the Principal lists it: it may become a Sender.
+            assert_eq!(emails, ["Self@Example.Test", "alias@example.test"]);
             let requests = requests(&client);
             assert_eq!(
                 requests[0]["methodCalls"][0][1]["ids"],
@@ -3606,9 +3612,17 @@ mod tests {
 
         push_email_alias(&mut emails, "Ada@Example.Test");
         push_email_alias(&mut emails, "ada@example.test");
+        push_email_alias(&mut emails, "Ada@Example.Test");
         push_email_alias(&mut emails, "not-an-email");
+        push_email_alias(&mut emails, "user@");
+        push_email_alias(&mut emails, " bob@example.test ");
 
-        assert_eq!(emails, vec!["ada@example.test"]);
+        // Each spelling is kept as found: it may become an on-behalf-of
+        // Sender, and local-part case is the receiving host's to judge.
+        assert_eq!(
+            emails,
+            vec!["Ada@Example.Test", "ada@example.test", "bob@example.test"]
+        );
     }
 
     // ---------------------------------------------------------------

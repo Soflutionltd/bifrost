@@ -23,12 +23,12 @@ use crate::ids::LabelId;
 /// `And`, `Or`, and `Not` recurse for boolean composition. Leaf
 /// variants are the canonical intersection of provider operators.
 ///
-/// On Gmail and Graph a blank (empty or whitespace-only) operand of `From`,
-/// `To`, `Subject`, `Body`, `In` or `Labeled` is `Request(Malformed)`, judged
-/// on the tree as written, before any constant folding could drop it: a
-/// valueless operator has no defined meaning there, and folding it to "every
-/// message" could widen a stored rule that moves or deletes mail. A consumer
-/// with an empty search box sends no leaf.
+/// On Gmail, Graph and JMAP a blank (empty or whitespace-only) operand of
+/// `From`, `To`, `Subject`, `Body`, `In` or `Labeled` is `Request(Malformed)`,
+/// judged on the tree as written, before any constant folding could drop it:
+/// a valueless operator has no defined meaning there, and folding it to
+/// "every message" could widen a stored rule that moves or deletes mail. A
+/// consumer with an empty search box sends no leaf.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum SearchFilter {

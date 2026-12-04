@@ -4,7 +4,7 @@ use super::body::{address_from_jmap, address_to_jmap, build_email_create_from_se
 use super::containers::{missing_role_mailbox, role_mailboxes};
 use super::mail_mutation::destroy_emails;
 use super::settings::{
-    AuthorRule, SendingIdentity, covering_identity, resolve_compose_identity,
+    AuthorRule, IdentityListing, SendingIdentity, covering_identity, resolve_compose_identity,
     resolve_fixed_author_identity, sending_identities,
 };
 use super::{MailAccount, SubmissionAccount, checked_timestamp, to_acct_err};
@@ -506,29 +506,32 @@ pub(crate) fn send_message(
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>();
-        let (rule, hints, sender): (_, &[&str], _) = match foreign.as_ref() {
+        let (rule, hints, sender): (_, &[&str], _) = match foreign {
             // The shared mailbox is the author; no delegate is named.
             Some(foreign) if matches!(foreign.mode, bifrost_types::SendAs::As(_)) => {
                 (AuthorRule::Force, &[], None)
             }
             // The authenticated user's own address is the delegate (Sender),
             // never a hint for the shared mailbox's identity.
-            Some(foreign) => (AuthorRule::Keep, &[], foreign.self_address.clone()),
+            Some(foreign) => (
+                AuthorRule::Keep,
+                &[],
+                Some(on_behalf_delegate(foreign).await?),
+            ),
             None => (AuthorRule::Keep, &personal_hints, None),
         };
         let selected = request.identity.as_ref().map(|id| id.0.as_str());
-        let rows = sending_identities(&mail, AccountOperation::Send, selected).await?;
+        let listing = sending_identities(&mail, AccountOperation::Send, selected).await?;
         let (identity, from) =
-            resolve_compose_identity(&rows, selected, request.from.take(), rule, hints).map_err(
-                |detail| {
+            resolve_compose_identity(&listing, selected, request.from.take(), rule, hints)
+                .map_err(|detail| {
                     crate::sync::error::unsupported_error(
                         AccountOperation::Send,
                         None,
                         bifrost_types::UnsupportedReason::IdentitySelection,
                         detail,
                     )
-                },
-            )?;
+                })?;
         request.from = Some(from);
         // Every send carries an explicit envelope, so dedupe RCPT TO the way
         // a server-derived envelope would: one recipient named in To and Bcc
@@ -760,14 +763,27 @@ pub(crate) fn send_raw_message(
             .view::<crate::core::capability::Mail>()
             .map_err(to_acct_err(AccountOperation::Send))?;
 
+        let headers = raw_header_block(&raw);
+        // A read receipt (RFC 8098) is declared by its top-level
+        // `multipart/report; report-type=disposition-notification`, and
+        // section 3 asks its reverse path to be null so a receipt never
+        // bounces back to a sender who did not ask for mail. Its envelope is
+        // therefore explicit: an empty mailFrom (RFC 8621 section 7 lets a
+        // server allow it; one that does not refuses the submission, which
+        // is reported rather than sent with a non-null path) and RCPT TO
+        // from the message's own recipients. Any other message keeps the
+        // server-derived envelope.
+        let receipt_recipients = raw_receipt_recipients(&headers).map_err(|detail| {
+            crate::sync::error::request_malformed(AccountOperation::Send, detail)
+        })?;
         // RFC 8621 section 7 requires identityId here too. The bytes are the
         // caller's and are never rewritten, so the identity follows the
         // message's own From: the one covering every author, else the one
         // covering its single Sender, else the account default, leaving the
         // server to judge an unlisted alias.
-        let rows = sending_identities(&mail, AccountOperation::Send, None).await?;
-        let authors = raw_header_addresses(&raw, "from");
-        let sender = raw_header_addresses(&raw, "sender")
+        let listing = sending_identities(&mail, AccountOperation::Send, None).await?;
+        let authors = header_addresses(&headers, "from");
+        let sender = header_addresses(&headers, "sender")
             .filter(|sender| sender.len() == 1)
             .and_then(|mut sender| sender.pop());
         let hints = personal_hints
@@ -775,7 +791,7 @@ pub(crate) fn send_raw_message(
             .map(String::as_str)
             .collect::<Vec<_>>();
         let identity =
-            resolve_fixed_author_identity(&rows, authors.as_deref(), sender.as_deref(), &hints)
+            resolve_fixed_author_identity(&listing, authors.as_deref(), sender.as_deref(), &hints)
                 .map_err(|detail| {
                     crate::sync::error::unsupported_error(
                         AccountOperation::Send,
@@ -787,10 +803,10 @@ pub(crate) fn send_raw_message(
 
         // JMAP has no raw-bytes send. The pre-assembled RFC 5322 / RFC 8098
         // octets are uploaded as a blob, imported into Drafts via
-        // `Email/import`, then submitted via `EmailSubmission/set`. The
-        // submission omits an explicit envelope, so the server derives
-        // MAIL FROM / RCPT TO from the message's own header fields
-        // (RFC 8621 §7) - no MIME parse needed on our side.
+        // `Email/import`, then submitted via `EmailSubmission/set`. Except
+        // for a read receipt (above), the submission omits an explicit
+        // envelope, so the server derives MAIL FROM / RCPT TO from the
+        // message's own header fields (RFC 8621 section 7).
         // One batched Mailbox/get for both roles (see send_message).
         let mut roles = role_mailboxes(
             &mail,
@@ -826,9 +842,16 @@ pub(crate) fn send_raw_message(
         };
 
         let mut submission_set = EmailSubmissionSet::new();
-        submission_set
-            .create_with_id(SUBMISSION_CREATE_ID)
-            .identity_id(identity);
+        {
+            let submit = submission_set.create_with_id(SUBMISSION_CREATE_ID);
+            submit.identity_id(identity);
+            if let Some(recipients) = receipt_recipients {
+                submit.envelope(
+                    SubmissionAddress::new(String::new()),
+                    recipients.into_iter().map(SubmissionAddress::new),
+                );
+            }
+        }
         let on_success = if let Some(sent) = sent_mailbox.as_ref() {
             submission_set
                 .on_success_update_email(SUBMISSION_CREATE_ID)
@@ -1100,19 +1123,13 @@ pub(crate) fn draft_send(
                     .map(submission_address_from_compose),
             );
         }
-        let identities = submission
-            .call(crate::identity::IdentityGet::new().properties([
-                crate::identity::Property::Id,
-                crate::identity::Property::Email,
-            ]))
+        // The same reconciled read a send makes: a repeated or contradicted
+        // id fails it rather than letting row order choose.
+        let identities = sending_identities(&mail, op, None)
             .await
-            .map_err(to_acct_err(op))
             .map_err(read_error)?;
         // RFC 8621 requires identityId for both immediate and delayed sends.
-        submit.identity_id(draft_sending_identity(
-            identities.into_list(),
-            &from.address,
-        )?);
+        submit.identity_id(draft_sending_identity(&identities, &from.address)?);
         // A per-call `save_to_sent = Some(false)` is a JMAP provider limit on
         // this door, as it is for Gmail and Graph on every send: the draft is
         // still filed to Sent and the receipt reports what happened to it.
@@ -1221,10 +1238,8 @@ fn invalid_draft_send_input(scope: ErrorScope, detail: &str) -> AccountError {
     .expect("valid draft preflight refusal")
 }
 
-/// The addresses of one address field (`from`, `sender`) of a raw message,
-/// or `None` when the field is absent or any mailbox in it fails to parse:
-/// a partial list is not evidence that an identity covers the message.
-pub(super) fn raw_header_addresses(raw: &[u8], field: &str) -> Option<Vec<String>> {
+/// The top-level header block of a raw message, parsed once.
+pub(super) fn raw_header_block(raw: &[u8]) -> bifrost_mime::HeaderMap {
     // The header block ends at the first blank line, CRLF or bare LF,
     // whichever comes first: a later delimiter is inside the body.
     let end = raw
@@ -1236,7 +1251,89 @@ pub(super) fn raw_header_addresses(raw: &[u8], field: &str) -> Option<Vec<String
             _ => None,
         })
         .unwrap_or(raw.len());
-    let headers = bifrost_mime::HeaderMap::parse(&raw[..end]);
+    bifrost_mime::HeaderMap::parse(&raw[..end])
+}
+
+/// The addresses of one field of a raw message, as [`header_addresses`].
+#[cfg(test)]
+pub(super) fn raw_header_addresses(raw: &[u8], field: &str) -> Option<Vec<String>> {
+    header_addresses(&raw_header_block(raw), field)
+}
+
+/// The RCPT TO list of a raw read receipt, or `None` when the message is
+/// not one. A receipt is declared by a top-level `multipart/report` whose
+/// `report-type` is `disposition-notification` (RFC 8098) or
+/// `global-disposition-notification` (RFC 6533). A second Content-Type
+/// field beside such a declaration makes the message's nature depend on
+/// which field a reader takes, so it is refused, as is a receipt whose
+/// To/Cc/Bcc does not parse completely or names nobody. Recipients are
+/// deduplicated by mailbox, keeping the first spelling.
+pub(super) fn raw_receipt_recipients(
+    headers: &bifrost_mime::HeaderMap,
+) -> Result<Option<Vec<String>>, &'static str> {
+    let receipt = |kind: &str| {
+        kind.eq_ignore_ascii_case("disposition-notification")
+            || kind.eq_ignore_ascii_case("global-disposition-notification")
+    };
+    // Every Content-Type field is read. A report's type is the tolerant
+    // reader's, which resolves RFC 2231 continuations (`report-type*0`,
+    // `report-type*1`) and quoted-pairs the way a recipient's MIME reader
+    // will. That reader keeps one value of a repeated `report-type` (plain
+    // twice, or plain beside continued), so a report giving it more than one
+    // is refused: parameter order would otherwise decide whether this is a
+    // receipt, and so whether its reverse path is null.
+    let mut declarations = 0usize;
+    let mut declares_receipt = false;
+    for value in headers.get_all("content-type") {
+        declarations += 1;
+        let content_type = bifrost_mime::parse_content_type(value);
+        if content_type.essence() != "multipart/report" {
+            continue;
+        }
+        if bifrost_mime::parameter_is_repeated(value, "report-type") {
+            return Err("a multipart/report gives more than one report-type");
+        }
+        declares_receipt |= content_type.param("report-type").is_some_and(receipt);
+    }
+    if !declares_receipt {
+        return Ok(None);
+    }
+    if declarations > 1 {
+        return Err("a read receipt carries more than one Content-Type field");
+    }
+    // A header line that is neither a field nor a continuation was dropped,
+    // and a recipient field it carried would be missing from RCPT TO.
+    if headers.has_malformed_lines() {
+        return Err("a read receipt has a malformed header line");
+    }
+    let mut recipients: Vec<String> = Vec::new();
+    for field in ["to", "cc", "bcc"] {
+        let addresses = headers
+            .addresses_checked(field)
+            .map_err(|_| "a read receipt recipient does not parse")?;
+        for address in addresses {
+            let spec = bifrost_mime::parse_addr_spec(&address.address)
+                .ok_or("a read receipt recipient is not a mailbox address")?;
+            if !recipients.iter().any(|seen| {
+                bifrost_mime::parse_addr_spec(seen).is_some_and(|seen| seen.same_mailbox(&spec))
+            }) {
+                recipients.push(address.address);
+            }
+        }
+    }
+    if recipients.is_empty() {
+        return Err("a read receipt names no recipient");
+    }
+    Ok(Some(recipients))
+}
+
+/// The addresses of one address field (`from`, `sender`) of a raw message,
+/// or `None` when the field is absent or any mailbox in it fails to parse:
+/// a partial list is not evidence that an identity covers the message.
+pub(super) fn header_addresses(
+    headers: &bifrost_mime::HeaderMap,
+    field: &str,
+) -> Option<Vec<String>> {
     let addresses = headers.addresses_checked(field).ok()?;
     (!addresses.is_empty()).then(|| {
         addresses
@@ -1250,22 +1347,11 @@ pub(super) fn raw_header_addresses(raw: &[u8], field: &str) -> Option<Vec<String
 // permitted wildcard for its domain, without switching to another sender:
 // unlike a compose send, a saved draft's author has no default fallback.
 fn draft_sending_identity(
-    identities: Vec<crate::identity::Identity>,
+    identities: &IdentityListing,
     from: &str,
 ) -> Result<JmapIdentityId, AccountError> {
-    let rows = identities
-        .into_iter()
-        .filter_map(|mut identity| {
-            let id = identity.take_id().into_string();
-            let email = identity.email()?.to_string();
-            (!id.is_empty()).then_some(SendingIdentity {
-                id,
-                name: None,
-                email,
-            })
-        })
-        .collect::<Vec<_>>();
-    let matched = covering_identity(&rows, &[from]).map(|row| JmapIdentityId::new(row.id.clone()));
+    let matched =
+        covering_identity(&identities.rows, &[from]).map(|row| JmapIdentityId::new(row.id.clone()));
     matched.ok_or_else(|| {
         crate::sync::error::unsupported_error(
             AccountOperation::DraftSend,
@@ -1621,7 +1707,49 @@ async fn reschedule_preflight(
 /// layer. `mail` already targets the foreign JMAP account.
 pub(crate) struct ForeignSubmission {
     pub(crate) mode: bifrost_types::SendAs,
+    /// The authenticated user's own address as discovered (configured login
+    /// address, then the Principal's), spelling kept. The session username
+    /// is not one: RFC 8620 makes it a credential name, which need not be
+    /// the user's mailbox even when it looks like an address.
     pub(crate) self_address: Option<bifrost_types::Address>,
+    /// The user's personal submission account, read for the delegate when
+    /// discovery found no own address.
+    pub(crate) personal: Option<SubmissionAccount>,
+    /// Corroboration for that read: the session username, counted only
+    /// where it is the address of exactly one personal identity.
+    pub(crate) hints: Vec<String>,
+}
+
+/// The `OnBehalfOf` delegate, named in Sender. An Outlook user sending on
+/// behalf of a shared mailbox expects the recipient to see the delegation,
+/// so it is never silently dropped: the discovered own address, else the
+/// personal account's default identity (the one the username hint names, or
+/// its one mailbox; bearer credentials on a server without Principals leave
+/// nothing else), else the send is refused before any write.
+async fn on_behalf_delegate(
+    foreign: ForeignSubmission,
+) -> Result<bifrost_types::Address, AccountError> {
+    if let Some(address) = foreign.self_address {
+        return Ok(address);
+    }
+    if let Some(personal) = foreign.personal {
+        let listing = sending_identities(&personal, AccountOperation::Send, None).await?;
+        let hints = foreign.hints.iter().map(String::as_str).collect::<Vec<_>>();
+        let hinted = super::settings::default_identity(&listing, &hints)
+            .ok()
+            .filter(|_| !hints.is_empty())
+            .and_then(SendingIdentity::concrete_address);
+        if let Some(address) = hinted.or_else(|| super::settings::sole_concrete_mailbox(&listing)) {
+            return Ok(address);
+        }
+    }
+    Err(crate::sync::error::unsupported_error(
+        AccountOperation::Send,
+        None,
+        bifrost_types::UnsupportedReason::IdentitySelection,
+        "the signed-in user's own address is unknown, so the message cannot name them as \
+         the sender on behalf of the mailbox",
+    ))
 }
 
 #[cfg(test)]

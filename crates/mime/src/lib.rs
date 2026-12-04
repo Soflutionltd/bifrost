@@ -28,10 +28,16 @@ mod wire;
 mod words;
 mod writer;
 
-pub use address::{parse_address_list, parse_address_list_checked, parse_mailbox_list_strict};
+pub use address::{
+    AddrSpec, parse_addr_spec, parse_address_list, parse_address_list_checked,
+    parse_mailbox_list_strict,
+};
 pub use header::{HeaderMap, first_message_id};
 pub use limits::{Defect, MimeLimits};
-pub use params::{ContentType, decode_rfc2231_params, parse_content_type, parse_disposition};
+pub use params::{
+    ContentType, decode_rfc2231_params, parameter_is_repeated, parse_content_type,
+    parse_disposition,
+};
 pub use parse::{MimePart, ParsedMessage, PartBody, parse_message, parse_message_with_limits};
 pub use render::{
     ComposedMessage, RenderedMessage, SubmissionEnvelope, format_rfc5322_date, generate_message_id,
