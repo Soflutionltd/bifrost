@@ -115,7 +115,7 @@ through discovery. Bare public cursors cannot resume under the old scope.
 - `public_write.rs` - public mail flag updates, guarded category edits,
   permanent deletion and moves with a public folder on either side over EWS,
   with one verdict per submitted item.
-- `translate.rs` - `translateExchangeIds` wire types and the owner-scoped call
+- `translate.rs` - `translateExchangeIds` wire types, per-answer verdict, and the owner-scoped call
   (`/me` or `/users/{key}`) shared by EWS push and mixed public-folder moves.
 - `etag_index.rs` - the bounded `EtagIndex` and its observation transitions.
 - `capabilities.rs` - `build_capabilities` per `PushConfig`.
@@ -2486,9 +2486,12 @@ its own mailbox's `translateExchangeIds`; a mailbox source message is
 translated the same way, grouped per owner. A translation that is refused,
 omitted or fails fails that item unsent (a destination failure fails every
 public source of the chunk, destination-scoped) and nothing is moved for it.
-Each translated id needs exactly one answer that converts or refuses; a
-repeated or contradictory answer is a contract violation, and a repeated
-input is converted once. A destination route lost between admission and a
+Each translated id needs exactly one answer that converts or refuses. Moves
+and push share the per-answer rules: a blank target counts as absent, a
+nonblank target is kept verbatim and must contain no whitespace or control
+characters, and a refusal needs a nonblank error code or message. Any
+duplicate answer for a move is a contract violation, since the item or
+destination must be unambiguous. A repeated input is converted once. A destination route lost between admission and a
 mailbox source's MoveItem fails that item as unsent stale state scoped to the
 destination, never as a missing source message.
 Cross-store routing has no live verification on Exchange, and neither does

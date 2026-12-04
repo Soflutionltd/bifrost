@@ -1185,13 +1185,11 @@ async fn a_scripted_status_takes_the_shape_bifrost_net_produces() {
     .await
     {
         Err(GraphError::MailboxContext { source, .. }) => match *source {
-            GraphError::Net(bifrost_net::Error::RateLimited {
-                retry_after,
-                final_response,
-            }) => {
+            GraphError::Net(bifrost_net::Error::RateLimited { final_response }) => {
                 // The delta was resolved against the response's arrival,
                 // so the hint is an instant the server's 5 seconds end at.
-                let Some(hint @ bifrost_types::RetryHint::Until(_)) = &retry_after else {
+                let retry_after = final_response.retry_after;
+                let Some(hint @ bifrost_types::RetryHint::Until(_)) = retry_after else {
                     panic!("a delta Retry-After resolves to Until, got {retry_after:?}");
                 };
                 let remaining = hint.min_delay(std::time::SystemTime::now());

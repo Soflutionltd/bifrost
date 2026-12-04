@@ -934,7 +934,7 @@ fn retry_after_hint(err: &Error) -> Option<RetryHint> {
         Error::LocalHold { evidence, .. } => {
             evidence.attempts().iter().rev().find_map(retry_after_hint)
         }
-        Error::RateLimited { retry_after, .. } => *retry_after,
+        Error::RateLimited { final_response } => final_response.retry_after,
         Error::Status {
             code, retry_after, ..
         } if *code == reqwest::StatusCode::TOO_MANY_REQUESTS

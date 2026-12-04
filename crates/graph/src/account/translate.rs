@@ -44,6 +44,55 @@ pub(crate) struct ConvertIdError {
     pub(crate) message: Option<String>,
 }
 
+/// What one `convertIdResult` says about its id, before duplicates are
+/// reconciled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum IdVerdict {
+    Converted(String),
+    /// `errorDetails` with a non-blank code or message, and no target.
+    Refused {
+        code: Option<String>,
+        message: Option<String>,
+    },
+    /// Anything else: no target and no usable error, an unusable target, or
+    /// a target AND an error object (which one did Graph mean?).
+    Malformed,
+}
+
+/// A converted id must be something EWS can carry as an opaque `Id`
+/// attribute: non-empty, with no whitespace or control character anywhere.
+/// It is never trimmed or rewritten.
+pub(super) fn usable_ews_id(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn non_blank(text: Option<&String>) -> Option<String> {
+    text.filter(|text| !text.trim().is_empty()).cloned()
+}
+
+pub(super) fn id_verdict(answer: &TranslatedExchangeId) -> IdVerdict {
+    // A blank `targetId` is read as absent: serializers emit an empty
+    // string as readily as a null, and Microsoft's contract leaves the
+    // target out of a failed conversion.
+    let target = answer
+        .target_id
+        .as_ref()
+        .filter(|target| !target.trim().is_empty());
+    match (target, &answer.error_details) {
+        (Some(target), None) if usable_ews_id(target) => IdVerdict::Converted(target.clone()),
+        (None, Some(details)) => {
+            let code = non_blank(details.code.as_ref());
+            let message = non_blank(details.message.as_ref());
+            if code.is_none() && message.is_none() {
+                IdVerdict::Malformed
+            } else {
+                IdVerdict::Refused { code, message }
+            }
+        }
+        _ => IdVerdict::Malformed,
+    }
+}
+
 /// Graph caps `translateExchangeIds`' `inputIds` collection at 1,000 strings
 /// and rejects the whole request above it.
 pub(crate) const TRANSLATE_EXCHANGE_IDS_MAX_INPUTS: usize = 1_000;

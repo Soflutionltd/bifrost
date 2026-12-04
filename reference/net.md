@@ -566,10 +566,9 @@ feeds the per-account meter and the bandwidth-cap throttle.
   `policy.network_errors && attempt < max_attempts` **and the failure
   is replayable**. See "Replay safety" below.
 - Past `max_attempts`, or stopped by replay policy -> `Error::RetryBudgetExhausted` (or
-  `Error::RateLimited` on 429). The exhausted-attempt branch parses
-  the *final* response's `Retry-After` and pushes it onto
-  `retry_after_history` before surfacing, so consumers see the
-  server's last hint.
+  `Error::RateLimited` on 429). The exhausted-attempt error carries the
+  final response's stored hint. `RetryBudgetExhausted` also records hints
+  from the retry sequence in `retry_after_history`.
 
 `bifrost_net::request::parse_retry_after_hint(value, received)` (and
 `retry_after_hint(headers, received)`) is the shared parser, and it anchors:
@@ -1598,8 +1597,9 @@ variants:
   replay policy forbids another attempt (the latter can happen with budget
   left). `final_response` preserves the last status, headers, and capped body
   when a response was received.
-- `RateLimited { retry_after, final_response }` - 429 stopped by the retry
-  budget or the overall deadline, with preserved response evidence.
+- `RateLimited { final_response }` - 429 stopped by the retry
+  budget or the overall deadline. The preserved response carries the hint
+  in `final_response.retry_after`.
 - `AuthLost { transmission_state, final_response }` - irrecoverable
   token failure. Local token-source loss has no final response;
   repeated target 401 after forced refresh preserves the 401 status,
@@ -1966,7 +1966,7 @@ constructor retains that same strongest-verdict invariant.
 
 `RetryStopReason::{AttemptBudget, ReplayForbidden}` distinguishes exhausted
 attempts from replay-policy refusal; replay refusal wins when both apply.
-`RateLimited.retry_after`, `RetryBudgetExhausted.retry_after_history` and
+`RateLimited.final_response.retry_after`, `RetryBudgetExhausted.retry_after_history` and
 `RefreshFailed.retry_after` all store `RetryHint`. The transport caps only the
 wait it performs, preserving uncapped server advice for consumers. Terminal retry
 advice comes only from the final response; historical hints remain diagnostics.

@@ -274,9 +274,7 @@ pub enum Error {
     /// Server returned 429 and the retry budget was exhausted.
     #[error("rate limited")]
     RateLimited {
-        /// Server-supplied retry hint from `Retry-After`, if present.
-        retry_after: Option<RetryHint>,
-        /// Preserved 429 response evidence.
+        /// Preserved 429 response, including its server retry hint.
         final_response: FinalResponse,
     },
 
@@ -498,12 +496,8 @@ impl std::fmt::Debug for Error {
                 .field("transmission_state", transmission_state)
                 .field("final_response", final_response)
                 .finish(),
-            Self::RateLimited {
-                retry_after,
-                final_response,
-            } => f
+            Self::RateLimited { final_response } => f
                 .debug_struct("RateLimited")
-                .field("retry_after", retry_after)
                 .field("final_response", final_response)
                 .finish(),
             Self::Cancelled => f.write_str("Cancelled"),
@@ -573,7 +567,7 @@ impl Error {
                     && source.proves_refusal()
             }
             Self::Status { code, .. } => crate::is_proven_refusal(*code),
-            Self::RateLimited { final_response, .. }
+            Self::RateLimited { final_response }
             | Self::UnauthenticatedRedirectHop { final_response, .. }
             | Self::RetryBudgetExhausted {
                 final_response: Some(final_response),

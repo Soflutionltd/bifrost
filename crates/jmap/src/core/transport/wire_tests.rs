@@ -32,7 +32,6 @@ fn problem_details_from_every_body_bearing_transport_error() {
             retry_after: None,
         },
         bifrost_net::Error::RateLimited {
-            retry_after: None,
             final_response: final_response(reqwest::StatusCode::TOO_MANY_REQUESTS),
         },
         bifrost_net::Error::RetryBudgetExhausted {

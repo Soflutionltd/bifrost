@@ -268,10 +268,7 @@ fn translate(error: Error, ctx: NetErrorContext, policy: &HttpErrorPolicy) -> Ac
             transmission_state,
             final_response,
         } => auth_lost(&ctx, transmission_state, final_response.as_ref()),
-        Error::RateLimited {
-            retry_after,
-            final_response,
-        } => rate_limited(&ctx, retry_after, &final_response, policy),
+        Error::RateLimited { final_response } => rate_limited(&ctx, &final_response, policy),
         // Cancellation has no dispatch evidence. Google Drive upload shutdown
         // returns this directly, including after a request may have left.
         // Keep InFlight conservatively: a non-idempotent operation must read
@@ -526,11 +523,10 @@ fn refresh_failed(
 
 fn rate_limited(
     ctx: &NetErrorContext,
-    retry_after: Option<RetryHint>,
     final_response: &FinalResponse,
     policy: &HttpErrorPolicy,
 ) -> AccountError {
-    let retry_hint = retry_after;
+    let retry_hint = final_response.retry_after;
     let mut builder = base_builder(
         ctx,
         policy.apply_throttle(PrimaryCause::Server(ServerCause::RateLimited {
@@ -854,9 +850,9 @@ fn support_cause_from_source(error: &Error) -> Option<Cause> {
         }
         Error::AuthLost { .. } => Some(Cause::Auth(AuthCause::ReauthorizationRequired)),
         Error::RefreshFailed { .. } => Some(Cause::Auth(AuthCause::RefreshTransient)),
-        Error::RateLimited { retry_after, .. } => Some(Cause::Server(ServerCause::RateLimited {
+        Error::RateLimited { final_response } => Some(Cause::Server(ServerCause::RateLimited {
             throttle: Default::default(),
-            retry_hint: *retry_after,
+            retry_hint: final_response.retry_after,
         })),
         Error::RetryBudgetExhausted {
             final_response: Some(response),
@@ -964,8 +960,10 @@ mod retry_hint_tests {
                 retry_after: response.retry_after,
             },
             Error::RateLimited {
-                retry_after: Some(RetryHint::At(at)),
-                final_response: response.clone(),
+                final_response: FinalResponse {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    ..response.clone()
+                },
             },
             Error::RetryBudgetExhausted {
                 retry_after_history: vec![RetryHint::At(at)],

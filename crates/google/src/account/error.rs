@@ -507,7 +507,7 @@ pub(crate) fn response_parts(error: &Error) -> Option<(u16, &[u8])> {
     };
     match net {
         bifrost_net::Error::Status { code, body, .. } => Some((code.as_u16(), body.as_ref())),
-        bifrost_net::Error::RateLimited { final_response, .. } => {
+        bifrost_net::Error::RateLimited { final_response } => {
             Some((final_response.status.as_u16(), final_response.body.as_ref()))
         }
         bifrost_net::Error::RetryBudgetExhausted {
@@ -652,7 +652,7 @@ fn try_refine_net_with_final_response(
     ctx: &GmailErrorContext,
 ) -> Option<AccountError> {
     let response = match net_error {
-        bifrost_net::Error::RateLimited { final_response, .. } => Some(final_response),
+        bifrost_net::Error::RateLimited { final_response } => Some(final_response),
         bifrost_net::Error::RetryBudgetExhausted {
             final_response: Some(response),
             ..
@@ -2030,7 +2030,6 @@ mod tests {
         // A 429 retry loop whose final attempt returned 403 lands in
         // `RateLimited { final_response }`.
         let err = Error::Net(bifrost_net::Error::RateLimited {
-            retry_after: None,
             final_response: final_response(403, &body_with_reason("forbidden")),
         });
         assert!(is_batch_delete_scope_failure(&err));

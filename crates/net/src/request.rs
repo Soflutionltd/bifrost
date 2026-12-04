@@ -1614,7 +1614,6 @@ pub(crate) async fn send_streaming_inner(
                         pending_response = None;
                         if status == StatusCode::TOO_MANY_REQUESTS {
                             return Err(Error::RateLimited {
-                                retry_after,
                                 final_response: evidence,
                             });
                         }
@@ -1645,7 +1644,6 @@ pub(crate) async fn send_streaming_inner(
                         && (slept.is_err() || deadline.remaining().is_err())
                     {
                         return Err(Error::RateLimited {
-                            retry_after,
                             final_response: evidence,
                         });
                     }
@@ -2542,7 +2540,9 @@ mod tests {
                 .err()
                 .expect("retry budget must exhaust");
             match error.terminal() {
-                Error::RateLimited { retry_after, .. } => assert!(retry_after.is_none()),
+                Error::RateLimited { final_response } => {
+                    assert!(final_response.retry_after.is_none());
+                }
                 Error::RetryBudgetExhausted {
                     final_response: Some(response),
                     retry_after_history,
@@ -3598,8 +3598,8 @@ mod tests {
             assert!(
                 matches!(
                     error.terminal(),
-                    Error::RateLimited { retry_after, final_response }
-                        if *retry_after == hint && final_response.body.as_ref() == b"refused"
+                    Error::RateLimited { final_response }
+                        if final_response.retry_after == hint && final_response.body.as_ref() == b"refused"
                 ),
                 "{error:?}"
             );
@@ -3646,25 +3646,22 @@ mod tests {
             .expect("a stalled 429 is still a refusal");
 
         assert!(error.proves_refusal(), "{error:?}");
-        let Error::RateLimited {
-            retry_after,
-            final_response,
-        } = error.terminal()
-        else {
+        let Error::RateLimited { final_response } = error.terminal() else {
             panic!("expected a rate limit, got {error:?}");
         };
         // The hint was anchored when the headers arrived, so the five
         // seconds the body drain stalled already count against it: the
         // caller owes the server 25 more seconds, not a fresh 30.
         assert_eq!(
-            *retry_after,
+            final_response.retry_after,
             Some(bifrost_types::RetryHint::Until(
                 started + Duration::from_secs(30)
             ))
         );
-        assert_eq!(final_response.retry_after, *retry_after);
         assert_eq!(
-            retry_after.map(|hint| hint.min_delay(std::time::SystemTime::now())),
+            final_response
+                .retry_after
+                .map(|hint| hint.min_delay(std::time::SystemTime::now())),
             Some(Duration::from_secs(25))
         );
         assert!(final_response.body.starts_with(b"partial"));
@@ -5484,7 +5481,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            matches!(error, Error::RateLimited { retry_after: Some(delay), final_response } if delay == bifrost_types::RetryHint::Until(started + Duration::from_secs(60)) && final_response.body.as_ref() == b"rate refusal")
+            matches!(error, Error::RateLimited { final_response } if final_response.retry_after == Some(bifrost_types::RetryHint::Until(started + Duration::from_secs(60))) && final_response.body.as_ref() == b"rate refusal")
         );
     }
 

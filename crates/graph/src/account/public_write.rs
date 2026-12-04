@@ -11,6 +11,7 @@ use crate::ews::{EwsError, SoapFaultCode, extract_attribute, try_push_general_re
 
 use super::GraphAccount;
 use super::graph_error::{GraphErrorContext, ews_error_to_account_error, protocol_violation_on};
+use super::translate::{IdVerdict, id_verdict, usable_ews_id};
 
 pub(super) enum Write {
     // This is the shared bulk flag projection, before either wire encoding.
@@ -391,17 +392,16 @@ async fn translate_ids(
             // that is moved or a folder that is targeted must be unambiguous.
             let verdict = match answers.get(input).map(Vec::as_slice) {
                 None | Some([]) => Err(violation("translateExchangeIds omitted a moved id")),
-                Some([answer]) => match (&answer.target_id, &answer.error_details) {
-                    (Some(target), None) if usable_ews_id(target) => Ok(target.clone()),
-                    (None, Some(details)) => Err(id_translation_refused(
+                Some([answer]) => match id_verdict(answer) {
+                    IdVerdict::Converted(target) => Ok(target),
+                    IdVerdict::Refused { code, .. } => Err(id_translation_refused(
                         operation,
                         scope(input),
-                        details.code.as_deref(),
-                        details.message.as_deref(),
+                        code.as_deref(),
                         bifrost_types::TransmissionState::Unsent,
                     )),
-                    _ => Err(violation(
-                        "translateExchangeIds answered without one usable target id",
+                    IdVerdict::Malformed => Err(violation(
+                        "translateExchangeIds answered without one usable target id or error",
                     )),
                 },
                 Some(_) => Err(violation("translateExchangeIds answered a moved id twice")),
@@ -410,10 +410,6 @@ async fn translate_ids(
         }
     }
     out
-}
-
-fn usable_ews_id(id: &str) -> bool {
-    !id.is_empty() && !id.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 /// The owner-qualified REST id of an item a move landed in a Graph mailbox,
@@ -1683,7 +1679,7 @@ mod tests {
             [
                 // Mailbox sources into a public folder, primary then shared.
                 json(
-                    r#"{"value":[{"sourceId":"m1","targetId":"ews1"},{"sourceId":"m3","errorDetails":{"code":"ErrorInvalidIdMalformed","message":"bad"}}]}"#,
+                    r#"{"value":[{"sourceId":"m1","targetId":"ews1"},{"sourceId":"m3","targetId":"  ","errorDetails":{"code":"ErrorInvalidIdMalformed","message":"bad"}}]}"#,
                 ),
                 json(r#"{"value":[{"sourceId":"m2","targetId":"ews2"}]}"#),
                 soap(ok_move("new1")),
@@ -1808,6 +1804,10 @@ mod tests {
             panic!("{refused:?}");
         };
         assert_eq!(refused.item, ObjectId("m3".into()));
+        assert_eq!(
+            refused.error.kind(),
+            &AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+        );
 
         let public = |native: &str| encode_public_item_id(&source, native);
         let outcomes = items(collect(FolderId("inbox".into()), vec![public("p1")]).await);

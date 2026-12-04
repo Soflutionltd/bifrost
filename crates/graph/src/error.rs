@@ -196,7 +196,7 @@ impl GraphError {
             Self::Response(response) => Some(response.status),
             Self::Net(error) => match error.terminal() {
                 bifrost_net::Error::Status { code, .. } => Some(*code),
-                bifrost_net::Error::RateLimited { final_response, .. }
+                bifrost_net::Error::RateLimited { final_response }
                 | bifrost_net::Error::RetryBudgetExhausted {
                     final_response: Some(final_response),
                     ..

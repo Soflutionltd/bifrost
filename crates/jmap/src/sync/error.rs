@@ -1795,7 +1795,7 @@ fn wire_for_problem(error: &ProblemType) -> WireCause {
 pub(super) fn status_from_net(net: Option<&bifrost_net::Error>) -> Option<u16> {
     match net?.terminal() {
         bifrost_net::Error::Status { code, .. } => Some(code.as_u16()),
-        bifrost_net::Error::RateLimited { final_response, .. }
+        bifrost_net::Error::RateLimited { final_response }
         | bifrost_net::Error::RetryBudgetExhausted {
             final_response: Some(final_response),
             ..
@@ -1811,7 +1811,7 @@ pub(super) fn status_from_net(net: Option<&bifrost_net::Error>) -> Option<u16> {
 fn retry_after_from_net(net: Option<&bifrost_net::Error>) -> Option<RetryHint> {
     match net?.terminal() {
         bifrost_net::Error::Status { retry_after, .. } => *retry_after,
-        bifrost_net::Error::RateLimited { final_response, .. }
+        bifrost_net::Error::RateLimited { final_response }
         | bifrost_net::Error::RetryBudgetExhausted {
             final_response: Some(final_response),
             ..
@@ -2979,10 +2979,7 @@ mod tests {
             received,
         );
         let err = into_account_error(
-            from_net(bifrost_net::Error::RateLimited {
-                retry_after: final_response.retry_after,
-                final_response,
-            }),
+            from_net(bifrost_net::Error::RateLimited { final_response }),
             JmapErrorContext::new(AccountOperation::SyncChanges),
         );
 
@@ -3015,10 +3012,7 @@ mod tests {
             bytes::Bytes::from_static(br#"{"type":"urn:ietf:params:jmap:error:limit"}"#),
             received,
         );
-        let error = from_net(bifrost_net::Error::RateLimited {
-            retry_after: final_response.retry_after,
-            final_response,
-        });
+        let error = from_net(bifrost_net::Error::RateLimited { final_response });
         tokio::time::advance(Duration::from_secs(5)).await;
         let err = into_account_error(error, JmapErrorContext::new(AccountOperation::SyncChanges));
         let RecoveryClass::Retry(advice) = err.recovery() else {
@@ -3047,10 +3041,7 @@ mod tests {
                 received,
             );
             let error = into_account_error(
-                from_net(bifrost_net::Error::RateLimited {
-                    retry_after: final_response.retry_after,
-                    final_response,
-                }),
+                from_net(bifrost_net::Error::RateLimited { final_response }),
                 JmapErrorContext::new(AccountOperation::SyncChanges),
             );
 

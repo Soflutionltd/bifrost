@@ -189,7 +189,6 @@ fn rate_limited_keeps_validated_ids_without_body_text() {
 
     let err = convert_with_throttle_scope(
         Error::RateLimited {
-            retry_after: Some(bifrost_types::RetryHint::After(Duration::from_secs(30))),
             final_response: final_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 headers,

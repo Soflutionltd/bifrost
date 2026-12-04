@@ -122,7 +122,6 @@ impl AttemptLedger {
             }
             | Error::RateLimited {
                 final_response: response,
-                ..
             }
             | Error::UnauthenticatedRedirectHop {
                 final_response: response,

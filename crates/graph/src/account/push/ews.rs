@@ -42,7 +42,7 @@ pub(crate) struct EwsSubscriptionScope {
 #[cfg(test)]
 pub(super) use crate::account::translate::{ConvertIdError, TranslateExchangeIdsResponse};
 pub(super) use crate::account::translate::{
-    TRANSLATE_EXCHANGE_IDS_MAX_INPUTS, TranslatedExchangeId,
+    IdVerdict, TRANSLATE_EXCHANGE_IDS_MAX_INPUTS, TranslatedExchangeId, id_verdict,
 };
 
 /// The Graph `restId` this scope contributes to the EWS Subscribe request, or
@@ -272,55 +272,6 @@ const TRANSIENT_TRANSLATION_CODES: &[&str] = &[
 /// mailbox budget the POST was metered against.
 const THROTTLED_TRANSLATION_CODES: &[&str] = &["ErrorServerBusy", "TooManyRequests"];
 
-/// What one `convertIdResult` says about its id, before duplicates are
-/// reconciled.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum IdVerdict {
-    Converted(String),
-    /// `errorDetails` with a non-blank code or message, and no target.
-    Refused {
-        code: Option<String>,
-        message: Option<String>,
-    },
-    /// Anything else: no target and no usable error, an unusable target, or
-    /// a target AND an error object (which one did Graph mean?).
-    Malformed,
-}
-
-/// A converted id must be something EWS can carry as an opaque `Id`
-/// attribute: non-empty, with no whitespace or control character anywhere.
-/// It is never trimmed or rewritten.
-fn usable_ews_id(id: &str) -> bool {
-    !id.is_empty() && !id.chars().any(|c| c.is_control() || c.is_whitespace())
-}
-
-fn non_blank(text: Option<&String>) -> Option<String> {
-    text.filter(|text| !text.trim().is_empty()).cloned()
-}
-
-fn id_verdict(answer: &TranslatedExchangeId) -> IdVerdict {
-    // A blank `targetId` is read as absent: serializers emit an empty
-    // string as readily as a null, and Microsoft's contract leaves the
-    // target out of a failed conversion.
-    let target = answer
-        .target_id
-        .as_ref()
-        .filter(|target| !target.trim().is_empty());
-    match (target, &answer.error_details) {
-        (Some(target), None) if usable_ews_id(target) => IdVerdict::Converted(target.clone()),
-        (None, Some(details)) => {
-            let code = non_blank(details.code.as_ref());
-            let message = non_blank(details.message.as_ref());
-            if code.is_none() && message.is_none() {
-                IdVerdict::Malformed
-            } else {
-                IdVerdict::Refused { code, message }
-            }
-        }
-        _ => IdVerdict::Malformed,
-    }
-}
-
 /// Folds every answer Graph gave for one id into one verdict. Agreeing
 /// duplicates are one answer: two copies of the same conversion or the same
 /// refusal subscribe or refuse the same folder, and failing on harmless
@@ -539,11 +490,10 @@ pub(super) fn reconcile_translated_ews_scopes(
                 operational.push(item);
                 transient_translation_error(&code, error_scope, evidence.budgets.get(&source_id))
             }
-            Some(IdVerdict::Refused { code, message }) => id_translation_refused(
+            Some(IdVerdict::Refused { code, .. }) => id_translation_refused(
                 AccountOperation::PushSubscribe,
                 error_scope,
                 code.as_deref(),
-                message.as_deref(),
                 bifrost_types::TransmissionState::Acknowledged,
             ),
             Some(IdVerdict::Malformed) => {

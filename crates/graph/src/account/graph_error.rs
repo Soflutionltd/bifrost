@@ -333,7 +333,7 @@ fn graph_envelope_evidence(
             headers,
             retry_after,
         } => Some((*code, headers.clone(), body.clone(), *retry_after)),
-        bifrost_net::Error::RateLimited { final_response, .. }
+        bifrost_net::Error::RateLimited { final_response }
         | bifrost_net::Error::RetryBudgetExhausted {
             final_response: Some(final_response),
             ..
@@ -1309,7 +1309,6 @@ pub(crate) fn id_translation_refused(
     operation: AccountOperation,
     scope: ErrorScope,
     code: Option<&str>,
-    _message: Option<&str>,
     transmission: TransmissionState,
 ) -> AccountError {
     let code = code.and_then(bifrost_net::account_error::correlation_id);

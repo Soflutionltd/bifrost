@@ -3414,10 +3414,7 @@ mod tests {
         assert!(
             matches!(
                 transport.net(),
-                Some(bifrost_net::Error::RateLimited {
-                    retry_after: Some(_),
-                    ..
-                })
+                Some(bifrost_net::Error::RateLimited { final_response }) if final_response.retry_after.is_some()
             ),
             "production never produces Error::Status for a 429"
         );
