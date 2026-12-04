@@ -491,8 +491,13 @@ fn address_book_from_jmap(book: crate::address_book::AddressBook) -> crate::Resu
         .map(JmapAddressBookId::into_string)
         .filter(|id| !id.is_empty())
         .ok_or(crate::Error::MissingResponseField("AddressBook id"))?;
-    let rights = book.my_rights;
-    let can_write = address_book_can_write(rights.as_ref());
+    // RFC 9610 section 2 grants ContactCard create, update and delete via
+    // mayWrite. An Outlook user who can edit a shared book expects to delete
+    // contacts there. The separate mayDelete grant governs the book itself.
+    let can_write = book
+        .my_rights
+        .and_then(|rights| rights.may_write)
+        .unwrap_or(false);
     Ok(AddressBook {
         id: SharedAddressBookId(native.clone()),
         native_id: native.clone(),
@@ -506,16 +511,8 @@ fn address_book_from_jmap(book: crate::address_book::AddressBook) -> crate::Resu
         is_default: book.is_default.unwrap_or(false),
         can_create_contacts: can_write,
         can_update_contacts: can_write,
-        can_delete_contacts: address_book_can_delete(rights.as_ref()),
+        can_delete_contacts: can_write,
     })
-}
-
-fn address_book_can_write(rights: Option<&crate::address_book::AddressBookRights>) -> bool {
-    rights.and_then(|rights| rights.may_write).unwrap_or(false)
-}
-
-fn address_book_can_delete(rights: Option<&crate::address_book::AddressBookRights>) -> bool {
-    rights.and_then(|rights| rights.may_delete).unwrap_or(false)
 }
 
 /// Project a JSContact card onto the shared `ContactCard`.
@@ -2633,17 +2630,21 @@ mod tests {
     }
 
     #[test]
-    fn absent_address_book_rights_are_not_writable() {
-        assert!(!address_book_can_write(None));
-        assert!(!address_book_can_delete(None));
-
-        let rights = crate::address_book::AddressBookRights {
-            may_read: Some(true),
-            may_write: Some(true),
-            may_share: None,
-            may_delete: Some(false),
-        };
-        assert!(address_book_can_write(Some(&rights)));
-        assert!(!address_book_can_delete(Some(&rights)));
+    fn contact_card_rights_follow_address_book_write_grant() {
+        for (rights, expected) in [
+            (json!({"mayWrite": true, "mayDelete": false}), true),
+            (json!({"mayWrite": false, "mayDelete": true}), false),
+            (json!({"mayDelete": true}), false),
+            (serde_json::Value::Null, false),
+        ] {
+            let book = address_book_from_jmap(
+                serde_json::from_value(json!({"id": "team", "myRights": rights}))
+                    .expect("address book"),
+            )
+            .expect("listed address book");
+            assert_eq!(book.can_create_contacts, expected);
+            assert_eq!(book.can_update_contacts, expected);
+            assert_eq!(book.can_delete_contacts, expected);
+        }
     }
 }
