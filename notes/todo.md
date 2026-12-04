@@ -281,20 +281,6 @@ face.
   is reached. Whether a push-only hold should count against the account
   repair allowance at all is a pacing ruling. Reported by the spar on the
   degraded-restart change.
-- **`Error::RateLimited` carries its hint twice.** `retry_after` on the
-  variant and `final_response.retry_after` are equal by construction (both
-  set at the 429's receipt in `crates/net/src/request.rs`), and readers pick
-  one or the other (JMAP and Graph read the response's, net's translation and
-  auth read the variant's). Dropping the variant field would leave one source;
-  it is a public-shape change across every crate that builds or matches it.
-- **Two copies of the EWS id usability rule.** `usable_ews_id` exists in both
-  `crates/graph/src/account/push/ews.rs` and
-  `crates/graph/src/account/public_write.rs`, which read the same
-  `convertIdResult` shape (they also differ deliberately on duplicates:
-  the move path refuses any second answer, push coalesces agreeing ones).
-  The rule and the per-answer verdict could move into
-  `crates/graph/src/account/translate.rs` beside the wire type; and
-  `graph_error::id_translation_refused` takes a `_message` it never reads.
 - **A queued push or deferred-walk `DisableScope` can still quarantine a
   cursor restored since.** Poll and push-reconciler drives now stamp
   `Stamp::Scope` (scope incarnation and epoch, `reference/sync.md`), so their
@@ -411,12 +397,26 @@ face.
   `crates/sync/src/engine/writer/reset.rs`), so a refused delete survives a
   detach. Two cases still live only in the slot's memory
   (`DeferredScopeRepairs` in `crates/sync/src/engine/recovery/parked.rs`):
-  a restart whose ledger writes were all refused before the detach, and a
-  `Restart` parked under a pause or capacity decline that never ran before
-  the detach. Either hands the next attachment the condemned row to resume.
-  The first needs a record outside the ledger write path (the deletion
-  tombstone question below). The second needs the park to send the writer
-  a mark, which moves the delete from the restart to the next read.
+  a restart whose ledger writes were all refused before the detach (the
+  writer's drain flush included), and a `Restart` parked under a pause or
+  capacity decline that never ran before the detach. Either hands the next
+  attachment the condemned row to resume. The first needs a record outside
+  the ledger write path (the deletion tombstone entry). The second cannot
+  just send the writer a mark from `condemn_absent`
+  (`crates/sync/src/engine/recovery/scoped.rs`): `ScopeCreated` and a bare
+  classification-read failure reach the same parked `ScopeRepair::Restart`
+  through `establish_if_absent` without condemning anything, and a durable
+  mark there deletes, unclassified, a row that may be the evidence an account
+  schema reset needs. It needs (a) a classify-before-reset intent carried
+  apart from a genuine restart through parking, merging and the reattach
+  staging (`StagedWait` in `crates/sync/src/engine/reattach/transaction.rs`);
+  (b) a writer condemn operation that owes the change mark AND retires the
+  condemned walk's publications (`invalidate_scope`, both passes, debt
+  carried) before its first await, on the unloaded path too, or a retained
+  receipt of that walk settles the mark and writes the condemned position;
+  (c) a `publish_boundary_progress` after that retirement, since a waiting
+  `pause` may have no later activity drop to wake it; and (d) withdrawing
+  the scope's change lane (only) from the durable snapshot.
 - **A restart of a cursorless scope is dropped when an install lands before
   its decision.** A deferred-attach walk can finish installing (fusion's final
   `put_if` checks only the fence) between a `RestartScope` or restart-repair
@@ -582,33 +582,38 @@ Narrow edge cases, audits with no known defect, and design work.
   (`WatchEvent` or `SinkPush` side) while keeping the unattributed door;
   sampling the current generation at push time was rejected, since it labels
   an old event with the new identity.
-- **A provider-deletion purge has no retry owner.** Both lanes are now owed
-  per lane in the ledger (`DebtLedger::purges_owed`) and settled before any
-  read or write of that lane, but settling is driven only by a request for
-  the lane. `ScopeCreated` for a recreated folder can exhaust its bounded
-  reads (`crates/sync/src/engine/recovery/scoped.rs`) while the store refuses
-  the change-lane settle, and the folder then stays unestablished until the
-  next scope recovery or reattach. Relatedly, a change-lane delete the store
-  keeps refusing still fails the attach preflight read
-  (`crates/sync/src/engine/attach.rs`), which aborts attach for the whole
-  account. That now applies to a restart's durable change-lane mark too, not
-  only to a deletion's. Surviving it needs a typed purge failure handled at the scope
-  boundary, since answering absent would only move the failure to
-  `PersistEstablished`. A retry owner must not re-run the original
-  unconditional deletion after a newer establishment, or it deletes the
-  replacement.
+- **A refused change-lane purge still fails a reattach for the whole
+  account.** Initial attach now classifies a refused settle per scope
+  (`WriterRequest::GetChangeCursorClassified`, `ChangeRead::PurgeBlocked`)
+  and parks the folder for a retry, but a reattach's resume read
+  (`reattach_scope_step` in `crates/sync/src/engine/reattach/transaction.rs`)
+  still maps the settle failure to `Fail`, failing the replacement and
+  spending `restart_account`'s budget, which can pause the account. Only for
+  a mark the slot does not already record (a folder absent from initial
+  discovery, say); a scope attach blocked is staged as a restart through its
+  slot record. The fix is the same classified read there, staging the scope
+  as a purge wait instead of failing.
 - **A deletion purge is lost at detach when the store refuses every write.**
-  The deletion now attempts both deletes even when its ledger write fails (and
-  from an unloaded writer), then writes the ledger once more to release the
-  confirmed lanes and retry the marks. What remains: both ledger writes and a
-  delete refused, then a detach before any later ledger write, hands the next
-  attachment the surviving row with no mark. A store whose ledger and backfill
-  rows live in one failed backend while another backend still accepts writes
-  is the plausible shape. Closing it needs a durable record outside the ledger
-  write path that the next attachment honours before any read (a tombstone
-  with its own `CheckpointStore` method), which only helps a backend whose
-  failure modes are independent of the ledger's. A restart's change-lane mark
-  has the same residue.
+  The deletion attempts both deletes even when its ledger write fails (and
+  from an unloaded writer), writes the ledger once more to release the
+  confirmed lanes and retry the marks, and the writer's drain at detach
+  writes any still-owed mark once more. What remains: all of those writes
+  and a delete refused hands the next attachment the surviving row with no
+  mark. A store whose ledger and rows live in different backends, one failed,
+  is the plausible shape. Closing it needs a durable record outside the
+  ledger write path that the next attachment honours before any read (a
+  tombstone with its own `CheckpointStore` method), which only helps a
+  backend whose failure modes are independent of the ledger's; a 2026-09-06
+  ruling declined a new store method for a neighbouring detach loss. A
+  restart's change-lane mark has the same residue.
+- **A restart refused by an unloaded ledger does not fence its condemned
+  walk.** `Writer::dispatch` (`crates/sync/src/engine/writer/mod.rs`) latches
+  a refused `Restart`'s change mark but does not `invalidate_scope` the
+  scope's publications, as the loaded `reset_scope` does before its first
+  await. If the ledger loads later in the same attachment, an acknowledgement
+  of a publication from the condemned walk can settle the mark (deleting the
+  row) and then write the condemned position. Found while sparring the
+  parked-restart mark below; not reproduced by a test.
 - **A ceilinged ack-path discard can delete rows a newer attempt already
   read.** `discard_backfill` in `crates/sync/src/engine/writer/reset.rs` asks
   `backfill_minted_after` whether a newer attempt exists, which only sees

@@ -305,40 +305,68 @@ which touches the ledger codec.
 ## BUG-549 - A live change batch lost to a departing receiver is skipped by its replacement's acknowledgement
 
 **Reported by:** the fusion establishment-window fix (codex spar 01a23e9e,
-traced from source, not reproduced).
+traced from source, not reproduced). Re-traced by T-live (codex spar
+01a23ed0), which refused the filed fix direction; needs an owner ruling.
 
-Outside an inventory-fusion establishment the live change lane has the hole the
-establishment window closes for fusion. Receiver A takes live batch 1 (cursor
-c1) and departs without persisting or acknowledging it; B subscribes at the
-ring tail, receives batch 2 and acknowledges c2. The departure sweep
-(`PendingCoverage::sweep_undelivered`) judges only the backfill lane, so c2's
-registration, which folded c1's claim, commits a durable cursor past a batch B
-never saw. A and B can be strictly sequential, so this is not the two-live-
-acknowledger window ruled out by contract. Same-receiver lag is the other half:
-`on_lag` abandons registrations and warns the consumer to reconcile, but a
-successor minted after the lag still commits past the lost batch. Fix
-direction: a per-scope change-lane analogue of the establishment window (any
-numbered departure or controlled lag voids the scope's undurable change
-publications and restarts the scope), or a ruling that live-lane loss stays the
-consumer's to reconcile from the lag and retirement warnings.
+Receiver A takes live batch c1 and departs unacknowledged (or the acknowledger
+lags over it); B, subscribing later, acknowledges successor c2 and the durable
+cursor skips c1. A third face: a live batch sent while no numbered receiver is
+live is retired but its cursor stays installed (`multiplexer/changes.rs`,
+the `!reached` arm), so the next acknowledger commits past it too. A
+departure that loses only live batches also warns nobody
+(`ChangesReceiver::drop` returns early when nothing was retired).
 
-## BUG-550 - A voided fusion establishment recovers only when its scope next publishes, and a reattach's staged install ignores the window
+The filed direction (an establishment-window analogue: void the scope and
+restart it) is WORSE than today on `Ready`-establishing providers: the restart
+deletes the row and JMAP's fresh probe samples a server head past c1 and past
+any mail Y that arrived since, which the current drive would have delivered.
+A same-lineage inventory re-walk also keeps rows a lost deletion should have
+removed. Replaying from the last durable row fails for snapshot-diff cursors
+(IMAP known-UID, CardDAV, tokenless CalDAV: an add persisted unacked then
+deleted is never re-reported) and provisional reattach rows are not a
+certified floor. Holding the cursor back on a readerless send re-sends the
+same page to observers forever. Detection would also have to track sends
+independently of pending claims (cap eviction, checkpoint-free item batches)
+and bind the acknowledging role to a receiver session (overlapping handoff).
 
-**Reported by:** the fusion establishment-window fix (codex spar 01a23e9e,
-residual of the fix; traced from source, not reproduced).
+What a fix needs: a recorded per-scope delivery gap that blocks durable
+advance while preserving the last certified row, and a reconciliation walk
+that removes entries absent from the authoritative view, owned outside the
+drive (engine recovery, and a way to force inventory where a provider would
+answer `Ready`, which is a `bifrost-types` surface). Product question for the
+owner: is a scope blocked on a recorded gap (no new mail shown in that folder
+until reconciliation exists) acceptable, against today's silent skip?
 
-`cursor::establishment` makes a disturbed fusion walk durable nowhere and
-refuses its scope's next change registration, which restarts the scope. Two
-gaps remain. A scope whose installed live drive publishes nothing after the
-disturbance keeps its in-memory cursor until it does, so a replacement
-consumer sees the inventory the departed one lost only at that next drive
-publication; nothing durable advances meanwhile. Fix direction: have the
-disturbance request a scope restart directly rather than wait for a refused
-publication. And a reattach installs the fusion cursor into a staged registry
-and cuts over later (`engine/reattach/transaction.rs`) without consulting the
-window, so a cursor voided during staging can still go live (its
-acknowledgements and successors stay void, so this is again a liveness gap,
-not a durability one).
+## BUG-550 - A voided fusion establishment with no running drive is not restarted
+
+**Reported by:** the fusion establishment-window fix (codex spar 01a23e9e).
+Narrowed by T-live: a controlled live drive now restarts a disturbed scope at
+its start and on a disturbance wake while it waits on the provider.
+
+What remains is a scope with no drive to run that check: its poll task
+terminally parked, or every turn deferred by `defer_changes`. It keeps the
+voided in-memory cursor until a drive runs (liveness only; acknowledgements
+and successors stay void). The reattach cutover still installs a voided
+staged cursor and relies on the first drive; refusing it at admission would
+strand the scope cursorless unless the refusal also owes a re-establishment.
+Both need a restart obligation owned by engine recovery, tied to the scope
+incarnation, rather than the drive.
+
+## BUG-570 - A departure during detach voids a fusion walk's final acknowledgement
+
+**Reported by:** T-live (codex spar 01a23ed0, lateral; traced from source,
+not reproduced).
+
+`PendingCoverage::receiver_departed` disturbs every open establishment window
+before its teardown-inert check, on purpose. During a detach the sole
+consumer may persist a walk's `Done`, submit its acknowledgement and drop its
+receiver before the writer drains the request; the drop voids the window and
+the drained acknowledgement answers `Withheld(WalkNotWhole)`, so the next
+attachment re-walks a folder the consumer had fully persisted. Costs a
+re-walk, not data. A fix must tell an acknowledgement admitted before the
+departure from a successor that could cross a lost prefix; making the
+disturbance inert in teardown outright would let a replacement acknowledge
+past a prefix only the departed receiver held.
 
 ## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 
@@ -400,20 +428,6 @@ codex spar of T-mime4, lateral). Needs a product ruling, not only a fix.
   re-encode it and break the signature. Whether the Message gate should
   refuse 8bit content below a PGP/MIME signature is unruled.
 
-## BUG-552 - The inbound multipart splitter accepts malformed delimiter lines
-
-**Reported by:** codex spar of T-mime5, lateral (source-traced; pre-existing,
-unchanged by T-mime5).
-
-`split_multipart` (`crates/mime/src/parse.rs`) accepts any run of whitespace
-and `-` after `--boundary` as a delimiter, so a preamble line `--b-` opens a
-part and `--b---` closes the multipart before its real first part, which then
-never appears in the parsed tree. The wire scan (`crates/mime/src/wire.rs`
-`delimiter`) uses the RFC 2046 predicate (optional `--`, then only space or
-tab), so bifrost's own display tree and its send classification can disagree
-on the same bytes. Fix would share the strict predicate and keep any lenient
-recovery for when the strict split finds no opener.
-
 ## BUG-561 - IMAP cursors and cached messages are not tied to the UTF8=ACCEPT view
 
 **Reported by:** codex spar of T-imapcid (RFC-traced; opened by that change).
@@ -448,3 +462,16 @@ controls and overlong lines, not the `id-left@id-right` shape (RFC 2045
 section 7, RFC 5322 msg-id). `content_id = "logo"` goes out as `<logo>`.
 Refusing it would break forwarding real mail whose inline parts carry such
 ids, so the right answer (refuse, repair, or keep as received) wants a ruling.
+
+## BUG-567 - Net parses Retry-After more than once while building response evidence
+
+**Reported by:** the 429 retry-hint consolidation.
+
+`send_streaming_inner` builds a header-only `FinalResponse` at dispatch
+receipt. It constructs another `FinalResponse` after draining a terminal
+status body, and the error observer can construct another during the drain.
+The pass-through `ExchangeBody` also parses the header again. These paths
+reuse the receipt instant, so the deadline stays anchored correctly, but
+repeat the parser and header cloning. Carry the receipt hint into later
+evidence and response wrappers while preserving the header-only evidence
+available if draining fails.
