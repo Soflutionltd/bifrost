@@ -181,26 +181,23 @@ async fn a_refused_compensating_delete_is_reported_as_unconfirmed() {
     );
 }
 
-/// A reattach commit whose registry install lands after detach's take.
+/// A reattach parked before its cutover while detach runs to completion.
 ///
-/// The reattach is held inside the replacement's own `push_subscribe`, so detach
-/// runs between the reattach's last shutdown check and its commit. The swap is
-/// past the point an abort can occur, so the reattach reports success; the
-/// replacement's handle is live on the provider and no registry entry may hold
-/// it, so it must be deleted, and a later attach must inherit nothing.
+/// The reattach is held inside the replacement's own `push_subscribe`, so
+/// detach (through its reopen-lock wait's timeout, immediate under paused time)
+/// takes the registry and closes the old account first. The reattach then
+/// finds detach begun and unwinds instead of swapping, so it reports failure;
+/// the replacement's handle is live on the provider and no registry entry may
+/// hold it, so it must be deleted, and a later attach must inherit nothing.
 ///
-/// Ablation, registry: installing with the unchecked insert leaves the
-/// replacement's handle under the id, and the second incarnation's
-/// `unsubscribe_push` hands it to `later`. Ablation, teardown: dropping the
-/// refused records without deleting them leaves `replacement` with no
-/// unsubscribe.
-///
-/// Detach now waits for the reopen lock this parked reattach holds, so the
-/// interleaving is reachable only through that wait's timeout. Paused time
-/// makes the timeout immediate; the seal this pins is what holds on that
-/// fallback path.
+/// This used to commit the swap and reach the registry's sealed install, which
+/// refused it. A reattach now swaps only under the slot's cutover seal, which
+/// detach sets before it cancels, so a refused install needs detach to begin
+/// between the swap and the install on another thread and has no
+/// deterministic test here; the registry's own seal stays as the guard for it,
+/// pinned directly by the engine's reattach unit tests.
 #[tokio::test(start_paused = true)]
-async fn a_reattach_commit_after_detachs_take_tears_down_what_it_could_not_register() {
+async fn a_reattach_outlasted_by_detach_tears_down_what_it_could_not_register() {
     let id = AccountId("detach-replace-race".into());
     let log = Arc::new(PushLog::default());
     let old = pushing("old", &log);
@@ -239,9 +236,8 @@ async fn a_reattach_commit_after_detachs_take_tears_down_what_it_could_not_regis
     gate.notify_one();
     let outcome = reattach.await.expect("reattach task");
     assert!(
-        outcome.is_ok(),
-        "the swap committed before the registry refused the install, so it is not a failed \
-         reattach: {outcome:?}"
+        matches!(outcome, Err(Error::ShuttingDown)),
+        "detach began before the cutover, so nothing was swapped: {outcome:?}"
     );
     assert_eq!(
         unsubscribed_on(&log, "replacement"),

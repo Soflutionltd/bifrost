@@ -149,9 +149,9 @@ impl AccountFactory for SequenceFactory {
 /// Detach used to load `current` and close it without waiting, closing the
 /// OLD account while the reattach went on to swap the replacement in and close
 /// the old account a second time - leaving the replacement owned by nothing
-/// and never closed. Detach now waits for the reopen lock the reattach holds
-/// through its swap and close, then closes whatever is current: each account
-/// is closed exactly once.
+/// and never closed. Detach now waits for the reopen lock the reattach holds,
+/// and the reattach, finding the cutover sealed, closes its replacement
+/// instead of swapping it in: each account is closed exactly once.
 #[tokio::test(start_paused = true)]
 async fn a_detach_landing_inside_a_reattach_swap_closes_each_account_once() {
     let scopes = vec![CursorScope::Folder(FolderId("inbox".into()))];
@@ -215,16 +215,93 @@ async fn a_detach_landing_inside_a_reattach_swap_closes_each_account_once() {
     );
     gate.notify_one();
 
-    let _ = reopening.await.expect("reopen task");
+    let outcome = reopening.await.expect("reopen task");
     detaching.await.expect("detach task").expect("detach");
+    assert!(
+        outcome.is_err(),
+        "a reattach detach began under must not report a cutover"
+    );
     assert_eq!(
         first.closed.load(Ordering::SeqCst),
         1,
-        "the replaced account is closed once, by the reattach"
+        "the old account is closed once"
     );
     assert_eq!(
         replacement.closed.load(Ordering::SeqCst),
         1,
-        "the replacement is closed once, by the detach that waited for it"
+        "the replacement is closed once"
+    );
+}
+
+/// The same window when the membership read outlasts detach entirely: detach
+/// gives up on the reopen lock, closes the account it finds and returns, and
+/// only then does the reattach resume. The cutover seal detach set must refuse
+/// the swap, so the reattach closes its replacement and reports failure.
+///
+/// Without the seal the reattach swapped the replacement into the removed slot
+/// and closed the old account a second time: the old account was closed twice,
+/// the replacement never, and the reattach reported success. (Confirmed by
+/// ablation: removing the cutover's sealed check together with the two
+/// earlier shutdown checks fails it; the sealed check alone keeps it green.)
+#[tokio::test(start_paused = true)]
+async fn a_reattach_outlasting_detach_refuses_its_cutover_and_closes_its_replacement() {
+    let scopes = vec![CursorScope::Folder(FolderId("inbox".into()))];
+    let first = Arc::new(StubAccount::new(scopes.clone()));
+    let replacement = Arc::new(StubAccount::new(scopes));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (probe, parked, _destroyed) = common::StallProbe::install();
+    *replacement
+        .memberships_stall
+        .lock()
+        .expect("memberships stall lock") = Some((Arc::clone(&gate), Some(probe)));
+    let factory = Arc::new(SequenceFactory {
+        first: Arc::clone(&first),
+        replacement: Arc::clone(&replacement),
+        opens: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let engine = Arc::new(bifrost_sync::SyncEngine::builder().build().expect("engine"));
+    let account_id = AccountId("reattach-outlasts-detach".into());
+    engine
+        .attach(
+            account_id.clone(),
+            Arc::clone(&factory) as Arc<dyn AccountFactory>,
+        )
+        .await
+        .expect("attach");
+
+    let reopening = {
+        let engine = Arc::clone(&engine);
+        let account_id = account_id.clone();
+        tokio::spawn(async move { engine.reattach(&account_id).await })
+    };
+    parked
+        .await
+        .expect("the replacement's membership read parks");
+
+    // Detach runs to completion while the reattach is still parked: its
+    // reopen-lock wait times out and it closes the account it loaded.
+    engine.detach(&account_id).await.expect("detach");
+    assert_eq!(
+        first.closed.load(Ordering::SeqCst),
+        1,
+        "detach closed the installed account without the lock"
+    );
+    gate.notify_one();
+
+    let outcome = reopening.await.expect("reopen task");
+    assert!(
+        outcome.is_err(),
+        "a reattach refused at the cutover must not report success"
+    );
+    assert_eq!(
+        first.closed.load(Ordering::SeqCst),
+        1,
+        "the old account is closed once, by detach"
+    );
+    assert_eq!(
+        replacement.closed.load(Ordering::SeqCst),
+        1,
+        "the replacement is closed once, by the refused reattach"
     );
 }

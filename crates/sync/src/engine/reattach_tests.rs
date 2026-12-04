@@ -3137,3 +3137,211 @@ async fn a_refused_purge_at_a_reattach_stages_only_its_own_folder() {
     assert!(!durable.purge_owed(&blocked, crate::cursor::PurgeLane::Change));
     engine.detach(&id).await.expect("detach");
 }
+
+/// A reattach that reaches its cutover after detach sealed the slot swaps
+/// nothing: the installed account stays current (detach owns its close) and
+/// the reattach closes its own replacement and reports failure. The seal is
+/// set here without cancelling the shutdown token, which detach does just
+/// after it, so only the cutover's own check can refuse.
+///
+/// Ablation: dropping the sealed check swaps the replacement in and reports
+/// success.
+#[tokio::test(start_paused = true)]
+async fn a_sealed_slot_refuses_the_cutover_and_closes_the_replacement() {
+    let initial = Arc::new(account());
+    let replacement = Arc::new(account());
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::clone(&initial),
+        Arc::clone(&replacement),
+    ])))
+    .await;
+    let installed = fixture.slot.current.load().generation();
+    *fixture.slot.cutover_sealed.lock().expect("seal") = true;
+    let outcome = fixture.engine.reattach(&fixture.id).await;
+    assert!(
+        matches!(outcome, Err(crate::Error::ShuttingDown)),
+        "a refused cutover reported {outcome:?}"
+    );
+    assert_eq!(fixture.slot.current.load().generation(), installed);
+    assert_eq!(replacement.closed.load(Ordering::SeqCst), 1);
+    assert_eq!(initial.closed.load(Ordering::SeqCst), 0);
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+    assert_eq!(initial.closed.load(Ordering::SeqCst), 1);
+}
+
+/// The registry refuses a replacement install once detach has cancelled the
+/// slot, handing the rows back for the reattach to tear down. Since the cutover
+/// seal a reattach reaches this only when detach begins between its swap and
+/// its install, which no deterministic interleaving produces, so the registry
+/// seal is pinned here directly.
+///
+/// Ablation: installing unconditionally keeps the row under the detached id.
+#[tokio::test(start_paused = true)]
+async fn a_detached_registry_refuses_a_replacement_install() {
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::new(
+        account(),
+    )])))
+    .await;
+    fixture.slot.shutdown.cancel();
+    let row = crate::push::subscription::RegisteredSubscription {
+        handle: bifrost_types::SubscriptionHandle("replacement".into()),
+        scopes: vec![SCOPE],
+        state: crate::push::subscription::SubscriptionState::Live,
+    };
+    let refused = fixture
+        .slot
+        .subscriptions
+        .replace(vec![row], &[], &[])
+        .expect_err("a detached registry refuses the install");
+    assert_eq!(refused.len(), 1);
+    assert!(fixture.slot.subscriptions.snapshot().is_empty());
+}
+
+/// Detach seals the cutover; the refusal above depends on it.
+#[tokio::test(start_paused = true)]
+async fn detach_seals_the_cutover() {
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::new(
+        account(),
+    )])))
+    .await;
+    assert!(!*fixture.slot.cutover_sealed.lock().expect("seal"));
+    fixture.detach_promptly().await;
+    assert!(*fixture.slot.cutover_sealed.lock().expect("seal"));
+}
+
+/// Install a replacement incarnation of the same account, as an explicit
+/// reattach's cutover does, under the reopen lock the caller holds.
+fn install_successor(ctx: &RecoveryContext<'_>) {
+    let installed = ctx.current.load_full();
+    ctx.current.store(Arc::new(crate::types::Incarnation::new(
+        Arc::clone(installed.account()),
+        installed.generation().successor(),
+    )));
+}
+
+/// An unstamped restart waiting out a hold past its allowance gives up
+/// without pausing when another replacement took the account over meanwhile:
+/// the request was against the incarnation it found, and the replacement
+/// owes it nothing.
+///
+/// Ablation: dropping the recheck from the give-up pauses the account.
+#[tokio::test(start_paused = true)]
+async fn a_restart_superseded_during_its_hold_gives_up_without_pausing() {
+    let factory = Arc::new(CountingQueue {
+        inner: common::StubFactory::queue(vec![Arc::new(account()), Arc::new(account())]),
+        opens: AtomicUsize::new(0),
+    });
+    let fixture = Fixture::new(Arc::<CountingQueue>::clone(&factory)).await;
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    assert!(ctx.expected_generation.is_none());
+    ctx.throttles.record(
+        ThrottleKey::Account(fixture.id.clone()),
+        tokio::time::Instant::now() + Duration::from_secs(600),
+    );
+    let restart = restart_account(&ctx);
+    tokio::pin!(restart);
+    tokio::select! { biased; _ = &mut restart => panic!("restart must wait out the hold"), () = turns() => {} }
+    {
+        let _reopen = ctx.reopen_lock.lock().await;
+        install_successor(&ctx);
+    }
+    step(300).await;
+    assert!(restart.await.is_none());
+    assert_eq!(factory.opens.load(Ordering::SeqCst), 1);
+    assert!(
+        ctx.control.begin_activity().is_some(),
+        "a superseded restart paused the account that replaced it"
+    );
+}
+
+/// Fails every replacement open, the last one only once the test releases it.
+struct LastOpenGated {
+    initial: Arc<common::StubAccount>,
+    opens: AtomicUsize,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+impl AccountFactory for LastOpenGated {
+    fn open(
+        &self,
+        _: AccountId,
+    ) -> AccountFuture<Result<bifrost_types::OpenedAccount, AccountError>> {
+        let count = self.opens.fetch_add(1, Ordering::SeqCst);
+        if count == 0 {
+            let account = Arc::<common::StubAccount>::clone(&self.initial);
+            return Box::pin(async move {
+                Ok(bifrost_types::OpenedAccount {
+                    account,
+                    skipped_scopes: vec![],
+                })
+            });
+        }
+        let gated = (count == REOPEN_RETRY_BUDGET_FOR_TEST)
+            .then(|| (Arc::clone(&self.started), Arc::clone(&self.release)));
+        Box::pin(async move {
+            if let Some((started, release)) = gated {
+                started.notify_one();
+                release.notified().await;
+            }
+            Err(throttle(0))
+        })
+    }
+}
+/// The account-wide reopen budget, which the gated factory's last open ends.
+const REOPEN_RETRY_BUDGET_FOR_TEST: usize = 3;
+
+/// A restart whose last budgeted open fails after another replacement has
+/// queued for the reopen lock gives up without pausing, and without telling
+/// the consumer the account's restart budget ran out: the lock is fair, so
+/// the replacement installs before the give-up's recheck.
+///
+/// Ablation: dropping the recheck from the give-up publishes `Terminated` and
+/// pauses the account.
+#[tokio::test(start_paused = true)]
+async fn a_restart_superseded_before_its_budget_runs_out_gives_up_without_pausing() {
+    let factory = Arc::new(LastOpenGated {
+        initial: Arc::new(account()),
+        opens: AtomicUsize::new(0),
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+    });
+    let fixture =
+        Fixture::new(Arc::<LastOpenGated>::clone(&factory) as Arc<dyn AccountFactory>).await;
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    let mut changes = ctx.delivery.observe();
+    let restart = restart_account(&ctx);
+    tokio::pin!(restart);
+    tokio::select! {
+        biased;
+        _ = &mut restart => panic!("restart ended before its last open"),
+        () = factory.started.notified() => {}
+    }
+    // The last open is in flight under the restart's reopen guard; queue
+    // behind it, as another replacement would.
+    let replacing = ctx.reopen_lock.lock();
+    tokio::pin!(replacing);
+    tokio::select! { biased; _ = &mut replacing => panic!("the restart holds the lock"), () = turns() => {} }
+    factory.release.notify_one();
+    let reopen = tokio::select! {
+        biased;
+        _ = &mut restart => panic!("the give-up must queue behind the replacement"),
+        guard = &mut replacing => guard,
+    };
+    install_successor(&ctx);
+    drop(reopen);
+    assert!(restart.await.is_none());
+    assert_eq!(
+        factory.opens.load(Ordering::SeqCst),
+        REOPEN_RETRY_BUDGET_FOR_TEST + 1
+    );
+    assert!(
+        changes.try_recv().is_err(),
+        "a superseded restart announced an exhausted budget"
+    );
+    assert!(
+        ctx.control.begin_activity().is_some(),
+        "a superseded restart paused the account that replaced it"
+    );
+}

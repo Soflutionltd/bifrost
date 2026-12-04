@@ -456,6 +456,15 @@ pub(in crate::engine) async fn reattach_account_paced(
         pacing.observed = false;
         pacing.failed_keys.clear();
         link_discovered_memberships(next.as_ref(), &staged).await?;
+        // The membership read takes no cancellation arm and can stall past
+        // detach's whole reopen-lock wait. Stop here, before asking the
+        // replacement for push or touching the old account's subscriptions,
+        // when detach has begun meanwhile; the cutover's sealed check below is
+        // what makes the refusal exact.
+        if ctx.shutdown.is_cancelled() {
+            rollback_reattach_inserts(ctx, &mut guard).await;
+            return Err(Error::ShuttingDown);
+        }
 
         let discovered_set: HashSet<_> = discovered.iter().cloned().collect();
         let vanished: Vec<_> = ctx
@@ -701,7 +710,18 @@ pub(in crate::engine) async fn reattach_account_paced(
         // exhausted the account pauses and the records stay `torn_down` and
         // `desired`, recreated by whichever reopen next commits.
         let mut first_refusal: Option<AccountError> = None;
+        // Detach may begin during the asks above or any delete below. The old
+        // subscriptions it has not reached yet are left to it - plain detach
+        // keeps them for queue-for-later delivery, and the old account may
+        // already be closed - rather than deleted for a cutover that will be
+        // refused. A delete already in flight when detach begins is the one
+        // this cannot take back.
+        let mut detached = false;
         for record in &previous_subscriptions {
+            if ctx.shutdown.is_cancelled() {
+                detached = true;
+                break;
+            }
             if record.torn_down() {
                 // An earlier attempt already deleted it server-side and then
                 // aborted; the record is only the consumer's desire, which the
@@ -754,6 +774,16 @@ pub(in crate::engine) async fn reattach_account_paced(
                 }
             }
         }
+        // A refused cutover (here or at the seal below) loses coverage the
+        // same way the refused registry install further down does: an old
+        // handle deleted before detach began, and the replacement's handles
+        // deleted by this unwind. The accepted inconsistency recorded there
+        // covers it, for the same reason.
+        if detached {
+            unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
+            rollback_reattach_inserts(ctx, &mut guard).await;
+            return Err(Error::ShuttingDown);
+        }
         if let Some(error) = first_refusal {
             // The replacement's own subscriptions must not be stranded by this
             // unwind: `Account::close()` deliberately does not delete
@@ -770,56 +800,79 @@ pub(in crate::engine) async fn reattach_account_paced(
         // cursor minted by the retired connection into this new topology.
         // The replacement is installed together with its generation, so a
         // worker that loads it can never pair it with the retiring one.
-        let (installed_generation, previous) = {
+        let cutover = {
             let mut viewed = ctx
                 .viewed_scopes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let installed_generation = ctx.current.load().generation().successor();
-            let previous = ctx.current.swap(Arc::new(crate::types::Incarnation::new(
-                Arc::clone(&next),
-                installed_generation,
-            )));
-            // No await between the swap and this: from here a drop must close the
-            // OLD account (the replacement is live) and promote the provisional
-            // rows instead of rolling them back.
-            guard.swapped(Arc::clone(previous.account()));
-            // The established scopes whose staged cursor wins the swap: kept,
-            // and not displaced by a live cursor the swap overlays. Only their
-            // rows are promoted by the commit; every other row this attempt
-            // owns (a refused scope's, or one it claimed and then installed
-            // nothing for) is deleted there.
-            let admitted = std::cell::RefCell::new(HashSet::new());
-            let refused =
-                ctx.cursors
-                    .replace_topology_admitting(&staged, |scope, live_has_cursor| {
-                        if carried.contains(scope) {
-                            live_has_cursor
-                        } else if let Some(epoch) = established_at.get(scope) {
-                            let keep = ctx.cursors.lifecycle_epoch(scope) == *epoch;
-                            if keep && !live_has_cursor {
-                                admitted.borrow_mut().insert(scope.clone());
+            // Under the cutover seal: detach sets it before it can load
+            // `current`, so either this swap lands first and detach closes the
+            // replacement while this attempt closes the old account, or detach
+            // sealed first and nothing is swapped. Held only across the swap
+            // and the guard's close-obligation transfer.
+            let sealed = ctx
+                .cutover_sealed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *sealed {
+                None
+            } else {
+                let installed_generation = ctx.current.load().generation().successor();
+                let previous = ctx.current.swap(Arc::new(crate::types::Incarnation::new(
+                    Arc::clone(&next),
+                    installed_generation,
+                )));
+                // No await between the swap and this: from here a drop must close the
+                // OLD account (the replacement is live) and promote the provisional
+                // rows instead of rolling them back.
+                guard.swapped(Arc::clone(previous.account()));
+                drop(sealed);
+                // The established scopes whose staged cursor wins the swap: kept,
+                // and not displaced by a live cursor the swap overlays. Only their
+                // rows are promoted by the commit; every other row this attempt
+                // owns (a refused scope's, or one it claimed and then installed
+                // nothing for) is deleted there.
+                let admitted = std::cell::RefCell::new(HashSet::new());
+                let refused =
+                    ctx.cursors
+                        .replace_topology_admitting(&staged, |scope, live_has_cursor| {
+                            if carried.contains(scope) {
+                                live_has_cursor
+                            } else if let Some(epoch) = established_at.get(scope) {
+                                let keep = ctx.cursors.lifecycle_epoch(scope) == *epoch;
+                                if keep && !live_has_cursor {
+                                    admitted.borrow_mut().insert(scope.clone());
+                                }
+                                keep
+                            } else {
+                                true
                             }
-                            keep
-                        } else {
-                            true
-                        }
-                    });
-            // In the swap's own synchronous step: a drop from here on commits
-            // with this set.
-            guard.admitted = admitted.into_inner();
-            for scope in &refused {
-                tracing::info!(
-                    target: "bifrost.sync.reopen",
-                    account = ?&ctx.account_id,
-                    scope = ?scope,
-                    "scope retired during reopen; its staged cursor was not installed"
-                );
+                        });
+                // In the swap's own synchronous step: a drop from here on commits
+                // with this set.
+                guard.admitted = admitted.into_inner();
+                for scope in &refused {
+                    tracing::info!(
+                        target: "bifrost.sync.reopen",
+                        account = ?&ctx.account_id,
+                        scope = ?scope,
+                        "scope retired during reopen; its staged cursor was not installed"
+                    );
+                }
+                // A reopened mailbox name can name a different folder. Let the
+                // consumer assert interest after seeing the replacement topology.
+                viewed.clear();
+                Some((installed_generation, previous))
             }
-            // A reopened mailbox name can name a different folder. Let the
-            // consumer assert interest after seeing the replacement topology.
-            viewed.clear();
-            (installed_generation, previous)
+        };
+        // Detach sealed the slot first: it owns the installed account's close,
+        // and this attempt unwinds as an abort, its guard closing the
+        // replacement. The rollback of its provisional rows is a writer
+        // request, so it is best-effort once detach has stopped the writer.
+        let Some((installed_generation, previous)) = cutover else {
+            unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
+            rollback_reattach_inserts(ctx, &mut guard).await;
+            return Err(Error::ShuttingDown);
         };
         {
             let mut capabilities = match ctx.capabilities.write() {
@@ -1124,7 +1177,10 @@ fn guard_replacement_handle(guard: &mut ReattachGuard, result: &bifrost_types::P
 ///
 /// Returns the generation of the replacement it swapped in, read under the
 /// reopen guard its cutover ran under. `None` covers the exhausted budget (the
-/// account is now paused), a stale request, a detach, and shutdown; a caller
+/// account is now paused), a stale request, a detach, and shutdown. Every
+/// give-up rechecks staleness under the reopen lock first, so a request whose
+/// account was replaced while it waited or retried declines without pausing
+/// the replacement; a caller
 /// must not run follow-up repairs against an account that did not restart.
 /// A caller that retakes the reopen lock later compares the current
 /// generation with this one: a later replacement (another directive's restart,
@@ -1137,6 +1193,15 @@ pub(in crate::engine) async fn restart_account(
     let mut last_error: Option<AccountError> = None;
     let mut attempt = 0;
     let mut pacing = RepairPacing::default();
+    // The incarnation this request is against: its stamp, or for an
+    // unstamped request the one installed when the listener took it on. Only
+    // a successful cutover of this function's own attempts changes the
+    // generation, and that returns at once, so a later change means another
+    // replacement (an explicit reattach, another directive's restart) owns
+    // the account and this request is satisfied rather than failed.
+    let baseline = ctx
+        .expected_generation
+        .unwrap_or_else(|| ctx.current.load().generation());
     'restart: while attempt < REOPEN_RETRY_BUDGET.0 {
         // A consumer pause is a quiescence boundary. Keep this recovery
         // request queued until resume instead of opening a replacement while
@@ -1152,8 +1217,7 @@ pub(in crate::engine) async fn restart_account(
         }
         if let Err(error) = pacing.wait(ctx, None, None).await {
             if matches!(error, Error::WaitBudgetExhausted) {
-                warn_wait_budget(ctx, CursorScope::Account);
-                engine_pause(ctx, PauseReason::RetryBudgetExhausted);
+                give_up(ctx, baseline, GiveUp::WaitBudget).await;
             }
             return None;
         }
@@ -1173,9 +1237,7 @@ pub(in crate::engine) async fn restart_account(
         // A failure attributed to a scope lifecycle that has since ended (a
         // deferred walk whose scope was deleted or quarantined) must not
         // replace the account: the replacement would rediscover the scope.
-        if stale_generation(ctx)
-            || stale_attribution(ctx, &bifrost_types::EngineDirective::RestartAccount)
-        {
+        if superseded(ctx, baseline) {
             return None;
         }
         let gate = crate::engine::drive_start::DriveStart {
@@ -1252,9 +1314,14 @@ pub(in crate::engine) async fn restart_account(
                         last_error = Some(error);
                         attempt = attempt.saturating_add(1);
                     }
+                    // Detach won the cutover; the slot is going away.
+                    Err(Error::ShuttingDown) => return None,
                     Err(Error::WaitBudgetExhausted) => {
-                        warn_wait_budget(ctx, CursorScope::Account);
-                        engine_pause(ctx, PauseReason::RetryBudgetExhausted);
+                        // Still under this attempt's reopen guard.
+                        if !superseded(ctx, baseline) {
+                            warn_wait_budget(ctx, CursorScope::Account);
+                            engine_pause(ctx, PauseReason::RetryBudgetExhausted);
+                        }
                         return None;
                     }
                     Err(error) => {
@@ -1294,8 +1361,51 @@ pub(in crate::engine) async fn restart_account(
     // longer describe work the engine will perform. Preserve terminal and
     // existing operator-attention errors, and classify every other last error
     // as operator attention before pausing all scopes with the account.
-    if let Some(err) = last_error {
-        broadcast_terminated(
+    give_up(ctx, baseline, GiveUp::RetryBudget(last_error)).await;
+    None
+}
+
+/// The restart's request no longer names the installed account or a live
+/// scope lifecycle. Called under the reopen lock, which every cutover holds,
+/// so the generation read cannot straddle a swap. A scope retirement does not
+/// take that lock; one landing between this check and the effect it guards is
+/// the same residual every stale check under the lock carries.
+fn superseded(ctx: &RecoveryContext<'_>, baseline: crate::types::AccountGeneration) -> bool {
+    let replaced = ctx.current.load().generation() != baseline;
+    if replaced {
+        tracing::debug!(
+            target: "bifrost.sync.recovery",
+            account = ?&ctx.account_id,
+            "declining account restart: another replacement owns the account"
+        );
+    }
+    replaced
+        || stale_generation(ctx)
+        || stale_attribution(ctx, &bifrost_types::EngineDirective::RestartAccount)
+}
+
+/// Give up a restart whose wait allowance or retry budget ran out: report the
+/// exhaustion and pause the account, unless the request has been superseded
+/// meanwhile, in which case the account that replaced it is left running. The
+/// check and every effect run under the reopen lock, so no replacement lands
+/// between them. A request that became stale is a request the engine no
+/// longer owes, not a failure the user needs to resume from.
+async fn give_up(
+    ctx: &RecoveryContext<'_>,
+    baseline: crate::types::AccountGeneration,
+    why: GiveUp,
+) {
+    let _reopen_guard = tokio::select! {
+        biased;
+        () = ctx.shutdown.cancelled() => return,
+        guard = ctx.reopen_lock.lock() => guard,
+    };
+    if superseded(ctx, baseline) {
+        return;
+    }
+    match why {
+        GiveUp::RetryBudget(None) => {}
+        GiveUp::RetryBudget(Some(err)) => broadcast_terminated(
             &ctx.delivery,
             EventScope::Account,
             crate::engine_errors::recovery_exhaustion_error(
@@ -1303,10 +1413,18 @@ pub(in crate::engine) async fn restart_account(
                 CursorScope::Account,
                 bifrost_types::AccountOperation::EstablishCursor,
             ),
-        );
+        ),
+        GiveUp::WaitBudget => warn_wait_budget(ctx, CursorScope::Account),
     }
     engine_pause(ctx, PauseReason::RetryBudgetExhausted);
-    None
+}
+
+/// Why [`restart_account`] is giving up.
+enum GiveUp {
+    /// A pacing wait exhausted its allowance before the next attempt.
+    WaitBudget,
+    /// Every budgeted attempt failed; the last failure, when there was one.
+    RetryBudget(Option<AccountError>),
 }
 
 /// The obligation a reattach stages for a cursorless scope, published after

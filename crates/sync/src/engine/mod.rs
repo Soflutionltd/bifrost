@@ -438,6 +438,15 @@ impl DetachingAccount {
         slot.delivery.close();
         // Ask running workers to checkpoint cleanly, then stop.
         slot.control.stop();
+        // Seal the cutover before anything below can load `current`: a
+        // reattach swaps only under this lock while it is unset, so whatever
+        // `run` later loads is the account nobody else will close. The token
+        // is cancelled after the seal is released, keeping its wakeups out of
+        // the critical section. See `AccountSlot::cutover_sealed`.
+        *slot
+            .cutover_sealed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         // Trip shutdown before awaiting workers. Some account-level
         // workers park on the shutdown token rather than the boundary
         // watch, so waiting first would always run to detach_timeout.
@@ -624,9 +633,12 @@ impl DetachingAccount {
         //
         // Clamped like every other await here, on a FRESH `detach_timeout`: a
         // reattach parked inside a provider open or establish must not hang
-        // detach. On expiry the close proceeds without the lock - the race is
-        // open again, but only for a reattach that already overran a full
-        // timeout - and the log says so.
+        // detach. On expiry the close proceeds without the lock, and the log
+        // says so. Which account it closes is still exact: `begin` sealed the
+        // cutover, so an overrunning reattach either swapped before the seal
+        // (this loads its replacement, and it closes the old account) or is
+        // refused and closes its own replacement. What the lock still orders
+        // is push teardown, which is skipped and reported unconfirmed here.
         let reopen_guard =
             match tokio::time::timeout(self.timeout, Arc::clone(&slot.reopen_lock).lock_owned())
                 .await
@@ -638,8 +650,7 @@ impl DetachingAccount {
                         account = ?account_id,
                         timeout = ?self.timeout,
                         "a reattach held the reopen lock past the detach timeout; closing the \
-                         current account without waiting for it, so a replacement it installs \
-                         may be left unclosed"
+                         current account without waiting for it"
                     );
                     None
                 }

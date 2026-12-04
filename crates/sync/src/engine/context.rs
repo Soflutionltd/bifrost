@@ -41,6 +41,16 @@ pub(crate) struct AccountSlot {
     /// Orders view updates with each other and with the synchronous cutover.
     /// Epochs let a fresh assertion of a recreated scope wake its new poll.
     pub viewed_scopes: std::sync::Mutex<HashMap<CursorScope, crate::cursor::LifecycleEpoch>>,
+    /// The cutover seal. Detach sets it (in `DetachingAccount::begin`) and a
+    /// reattach swaps `current` only while holding it unset, so every swap
+    /// either lands before detach seals the slot - detach then loads and
+    /// closes the replacement - or is refused and its guard closes the
+    /// replacement. Without it a reattach that outlasted detach's reopen-lock
+    /// wait swapped into a slot whose account detach had already closed: the
+    /// replacement had no close owner and the old account was closed twice.
+    /// Never held across an await or provider code; `viewed_scopes` is taken
+    /// first when both are held.
+    pub cutover_sealed: std::sync::Mutex<bool>,
     /// Monotonic signal bumped after a successful handle swap, carrying the
     /// generation of the incarnation just installed. Long-lived push and
     /// lifecycle streams select on it so they drop the old stream even when
