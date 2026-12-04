@@ -125,6 +125,7 @@ async fn hydrate_decoded(
                 Ok::<(), crate::Error>(())
             })
             .map_err(err)?;
+            merged.observe_outside(account.observer(&walk.name));
             // An unanswered UID beside a UID-less row is settled by a
             // membership probe before anything reads it as gone. A live
             // message whose answer could not be attributed fails the whole

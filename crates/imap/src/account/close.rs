@@ -20,6 +20,8 @@ pub(crate) fn close(account: ImapAccount) -> AccountFuture<Result<(), AccountErr
                 // No selection is retained past close admission; the pool
                 // close below terminates the retained sessions with the rest.
                 account.retained.close();
+                // Every scope-wake subscription ends with the account.
+                account.wakes.close();
                 let account = account.clone();
                 let task = tokio::spawn(async move {
                     // Sends admitted before closure finish their side effects before

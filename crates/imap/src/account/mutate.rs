@@ -735,7 +735,16 @@ async fn run_folder_mutation_with(
                         account.command_timeout(),
                     )
                     .await
-                    .map(|_| StoreWireOutcome::Applied)
+                    .map(|moved| {
+                        // Removals the server reported inside the MOVE that
+                        // it did not cause are another client's. The no-MOVE
+                        // fallback's intermediate STORE result stays inside
+                        // `uid_move_messages`, so its FETCH rows are not read.
+                        account
+                            .observer(folder)
+                            .removals(&moved.expunged, uid_set.as_sequence_set());
+                        StoreWireOutcome::Applied
+                    })
             }
             MutationKind::Destroy => unreachable!("destroy handled above"),
         }),
@@ -887,6 +896,9 @@ async fn run_destroy_mutation_groups(
             .await;
         let outcome = match store {
             Ok(result) => {
+                account
+                    .observer(folder)
+                    .fetches(&result.fetches, uid_set.as_sequence_set());
                 if let Some(error) = store_permission_error(&result, operation) {
                     let error =
                         walk.error(error, super::error::ImapErrorContext::operation(operation));
@@ -1012,6 +1024,7 @@ async fn run_flag_mutation_groups(
         }
         let outcome = apply_flag_op(
             conn,
+            account.observer(folder),
             uid_set.as_sequence_set(),
             op,
             unchanged_since,
@@ -1076,8 +1089,10 @@ async fn run_patch_mutation_group(
         .uid_set()
         .cloned()
         .expect("a two-sided patch group always has at least one target");
+    let observer = account.observer(folder);
     let first = match store_flags(
         conn,
+        observer,
         set.as_sequence_set(),
         StoreOperation::AddSilent,
         work.add,
@@ -1109,6 +1124,7 @@ async fn run_patch_mutation_group(
     let second = match target_batch.subset_uid_set(&applied) {
         Some(set) => store_flags(
             conn,
+            observer,
             set.as_sequence_set(),
             StoreOperation::RemoveSilent,
             work.remove,
@@ -1202,6 +1218,7 @@ fn partition_by_modseq(
 
 async fn apply_flag_op(
     conn: &super::PooledConn,
+    observer: super::wakes::Observer<'_>,
     set: &crate::types::SequenceSet,
     op: &FlagOp,
     unchanged_since: Option<crate::types::ModSeq>,
@@ -1211,6 +1228,7 @@ async fn apply_flag_op(
         FlagOp::Add(flags) => {
             store_flags(
                 conn,
+                observer,
                 set,
                 StoreOperation::AddSilent,
                 flags,
@@ -1222,6 +1240,7 @@ async fn apply_flag_op(
         FlagOp::Remove(flags) => {
             store_flags(
                 conn,
+                observer,
                 set,
                 StoreOperation::RemoveSilent,
                 flags,
@@ -1233,6 +1252,7 @@ async fn apply_flag_op(
         FlagOp::Set(flags) => {
             store_flags(
                 conn,
+                observer,
                 set,
                 StoreOperation::ReplaceSilent,
                 flags,
@@ -1247,6 +1267,7 @@ async fn apply_flag_op(
         FlagOp::Patch { add, remove } if add.is_empty() => {
             store_flags(
                 conn,
+                observer,
                 set,
                 StoreOperation::RemoveSilent,
                 remove,
@@ -1258,6 +1279,7 @@ async fn apply_flag_op(
         FlagOp::Patch { add, remove } if remove.is_empty() => {
             store_flags(
                 conn,
+                observer,
                 set,
                 StoreOperation::AddSilent,
                 add,
@@ -1288,6 +1310,7 @@ fn store_flag_atoms(flags: &FlagSet) -> Vec<Flag> {
 
 async fn store_flags(
     conn: &super::PooledConn,
+    observer: super::wakes::Observer<'_>,
     set: &crate::types::SequenceSet,
     operation: StoreOperation,
     flags: &FlagSet,
@@ -1305,6 +1328,9 @@ async fn store_flags(
             timeout,
         )
         .await?;
+    // Before any refusal exits: a row for a message outside this operand is
+    // another client's change the server announced here once.
+    observer.fetches(&result.fetches, set);
     // Every `store_flags` caller is a flag mutation.
     if let Some(error) = store_permission_error(&result, AccountOperation::UpdateFlags) {
         return Err(error);

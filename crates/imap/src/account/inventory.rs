@@ -715,6 +715,9 @@ async fn walk_held(
             .connection()
             .uid_fetch(operand.as_sequence_set(), attrs, account.command_timeout())
             .await?;
+        // An out-of-request row does not wake the folder here: an inventory
+        // walk is itself establishing the folder, and the changes pass that
+        // follows from its cursor is the reader of that change.
         let mut rows =
             super::get::merge_requested_fetches(fetches, group, |_, _| Ok::<(), crate::Error>(()))
                 .map_err(InventoryError::Imap)?

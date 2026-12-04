@@ -839,3 +839,78 @@ async fn mutation_answers_under_the_submitted_id_spelling() {
     assert_eq!(ids, vec![submitted.0]);
     let _server = script.await.unwrap();
 }
+
+/// A STORE answer naming a message outside its operand is another client's
+/// change announced once on this session: the folder is woken. Rows for the
+/// operand itself, and rows without a UID, wake nothing.
+#[tokio::test]
+async fn a_store_answer_naming_another_message_wakes_the_folder() {
+    assert!(store_wakes("* 7 FETCH (UID 9 FLAGS (\\Seen))\r\n").await);
+    assert!(!store_wakes("* 3 FETCH (UID 3 FLAGS (\\Flagged))\r\n").await);
+    assert!(!store_wakes("* 7 FETCH (FLAGS (\\Seen))\r\n").await);
+}
+
+/// Runs one flag mutation on INBOX UID 3 whose STORE is answered with
+/// `untagged` before its tagged OK; reports whether INBOX was woken.
+async fn store_wakes(untagged: &'static str) -> bool {
+    use bifrost_types::{Account, FlagOp, SyncEvent};
+    use futures::{FutureExt, StreamExt};
+
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_account(conn, 1);
+    let mut wakes = account
+        .scope_wakes()
+        .expect("IMAP always offers scope wakes");
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        respond(&mut server, &format!(
+            "* FLAGS (\\Seen)\r\n* 7 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 10] ok\r\n{} OK [READ-WRITE] done\r\n",
+            tag_of(&select),
+        )).await;
+        let store = read_line(&mut server).await;
+        assert!(
+            store.contains("UID STORE 3 "),
+            "expected STORE, got {store}"
+        );
+        respond(
+            &mut server,
+            &format!("{untagged}{} OK done\r\n", tag_of(&store)),
+        )
+        .await;
+        server
+    });
+    let mut output = crate::account::mutate::mutation_stream(
+        account.clone(),
+        Box::pin(futures::stream::iter(vec![
+            crate::account::encode_object_id(
+                &crate::types::MailboxName::new("INBOX").unwrap(),
+                crate::types::UidValidity::new(5).expect("nonzero epoch"),
+                crate::types::Uid::new(3).unwrap(),
+            ),
+        ])),
+        crate::account::mutate::MutationKind::Flags(FlagOp::Add(bifrost_types::FlagSet::from([
+            "$flagged".to_owned(),
+        ]))),
+    );
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(5), output.next())
+        .await
+        .expect("stream must make progress")
+    {
+        if matches!(event, SyncEvent::Done(_)) {
+            break;
+        }
+    }
+    let _server = script.await.unwrap();
+    match wakes.next().now_or_never() {
+        None => false,
+        Some(scope) => {
+            assert_eq!(
+                scope,
+                Some(crate::account::folder_scope(
+                    &crate::types::MailboxName::new("INBOX").unwrap()
+                ))
+            );
+            true
+        }
+    }
+}

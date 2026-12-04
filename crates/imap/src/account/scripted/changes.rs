@@ -286,6 +286,70 @@ async fn condstore_cursor_diffs_changedsince_flags_against_a_uid_search_snapshot
     let _server = script.await.unwrap();
 }
 
+/// An unsolicited FETCH for a UID the CHANGEDSINCE answer also names arrives
+/// as a second row in the same stream; the pass announces the UID once.
+#[tokio::test]
+async fn condstore_changedsince_announces_a_uid_named_twice_once() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        respond(
+            &mut server,
+            &format!(
+                "{SELECT_PREAMBLE}\
+                 * 3 EXISTS\r\n\
+                 * OK [UIDVALIDITY 7] ok\r\n\
+                 * OK [UIDNEXT 4] ok\r\n\
+                 * OK [HIGHESTMODSEQ 60] ok\r\n\
+                 {} OK [READ-ONLY] EXAMINE done\r\n",
+                tag_of(&select)
+            ),
+        )
+        .await;
+        let fetch = read_line(&mut server).await;
+        respond(
+            &mut server,
+            &format!(
+                "* 2 FETCH (UID 2 FLAGS (\\Seen) MODSEQ (55))\r\n\
+                 * 3 FETCH (UID 3 FLAGS () MODSEQ (56))\r\n\
+                 * 2 FETCH (UID 2 FLAGS (\\Seen \\Flagged) MODSEQ (58))\r\n\
+                 {} OK UID FETCH done\r\n",
+                tag_of(&fetch)
+            ),
+        )
+        .await;
+        let search = read_line(&mut server).await;
+        respond(
+            &mut server,
+            &format!(
+                "* SEARCH 1 2 3\r\n{} OK UID SEARCH done\r\n",
+                tag_of(&search)
+            ),
+        )
+        .await;
+        server
+    });
+
+    let validity = crate::types::UidValidity::new(7).expect("nonzero epoch");
+    let events = collect_changes(
+        account,
+        cursor_for(&FolderCursor::Condstore {
+            uidvalidity: validity,
+            modseq: crate::types::ModSeq::new(50).expect("valid protocol test value"),
+            known_uids: UidSet::from_numbers([1, 2, 3]),
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        change_labels(&events),
+        vec![(id(validity, 2), "updated"), (id(validity, 3), "updated")]
+    );
+    let _server = script.await.unwrap();
+}
+
 #[tokio::test]
 async fn condstore_changes_crossing_batch_limit_are_paged() {
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE")).await;

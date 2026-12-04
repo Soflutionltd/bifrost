@@ -718,6 +718,7 @@ async fn run_condstore_from_selected(
     )?;
     tokio::pin!(fetch_fut);
     let mut changes = Vec::with_capacity(BATCH_ITEMS);
+    let mut updated = BTreeSet::new();
     let mut fetch_result = None;
     loop {
         tokio::select! {
@@ -739,8 +740,12 @@ async fn run_condstore_from_selected(
                     }
                     // CHANGEDSINCE also returns arrivals. Only a UID in the
                     // complete prior baseline is an update; the live snapshot
-                    // diff below owns additions.
-                    if known_uids.contains(uid) {
+                    // diff below owns additions. A UID is announced once per
+                    // pass, across flushed pages: an unsolicited FETCH for a
+                    // UID the CHANGEDSINCE answer also names is a second row,
+                    // and `Updated` carries no data a second copy could add.
+                    // Every row still records its MODSEQ above.
+                    if known_uids.contains(uid) && updated.insert(uid) {
                         changes.push(updated_change(&folder, uidvalidity, uid));
                         flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
                     }
@@ -811,14 +816,20 @@ async fn run_basic_walk(
     warn_if_uid_count_mismatch(&tx, &folder, selected.mailbox.exists, live_set.uid_count()).await?;
     let diff = known_uids.diff(&live_set);
     let mut changes = Vec::with_capacity(BATCH_ITEMS);
+    let mut announced = BTreeSet::new();
     for fetch in &selected.mailbox.changed_messages {
         if let Some(uid) = fetch.uid {
             if let Some(modseq) = fetch.mod_seq {
                 walk.record_modseq(uidvalidity, uid, modseq)?;
             }
-            if let Some(change) =
-                basic_updated_change(&folder, uidvalidity, uid, &known_uids, &live_set)?
-            {
+            if let Some(change) = basic_updated_change(
+                &folder,
+                uidvalidity,
+                uid,
+                &known_uids,
+                &live_set,
+                &mut announced,
+            )? {
                 changes.push(change);
                 flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
             }
@@ -858,14 +869,20 @@ async fn run_basic_from_selected(
     warn_if_uid_count_mismatch(&tx, &folder, selected.exists, live_set.uid_count()).await?;
     let diff = known_uids.diff(&live_set);
     let mut changes = Vec::with_capacity(BATCH_ITEMS);
+    let mut announced = BTreeSet::new();
     for fetch in &selected.changed_messages {
         if let Some(uid) = fetch.uid {
             if let Some(modseq) = fetch.mod_seq {
                 walk.record_modseq(uidvalidity, uid, modseq)?;
             }
-            if let Some(change) =
-                basic_updated_change(&folder, uidvalidity, uid, &known_uids, &live_set)?
-            {
+            if let Some(change) = basic_updated_change(
+                &folder,
+                uidvalidity,
+                uid,
+                &known_uids,
+                &live_set,
+                &mut announced,
+            )? {
                 changes.push(change);
                 flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
             }
@@ -1096,15 +1113,22 @@ fn updated_change(
 /// On Basic servers, SELECT's changed-message FETCH responses are only
 /// opportunistic hints. Without CONDSTORE there is no reliable way to detect
 /// flag changes for every existing UID without fetching the full mailbox.
+///
+/// `announced` holds the UIDs this pass already reported `Updated`: SELECT
+/// may carry two FETCH rows for one message, and like the CONDSTORE lane a
+/// pass announces each UID once.
 fn basic_updated_change(
     folder: &MailboxName,
     uidvalidity: crate::types::UidValidity,
     uid: u32,
     known_uids: &UidSet,
     live_uids: &UidSet,
+    announced: &mut BTreeSet<u32>,
 ) -> Result<Option<Change>, ChangeError> {
     if known_uids.contains(uid) {
-        return Ok(Some(updated_change(folder, uidvalidity, uid)));
+        return Ok(announced
+            .insert(uid)
+            .then(|| updated_change(folder, uidvalidity, uid)));
     }
     if live_uids.contains(uid) {
         return Ok(None);
@@ -1857,40 +1881,30 @@ mod tests {
         let folder = MailboxName::new("INBOX").expect("valid mailbox");
         let known = UidSet::from_numbers([1, 2]);
         let live = UidSet::from_numbers([1, 2, 3]);
+        let validity = crate::types::UidValidity::new(7).expect("valid protocol test value");
+        let mut announced = BTreeSet::new();
 
         assert!(
-            basic_updated_change(
-                &folder,
-                crate::types::UidValidity::new(7).expect("valid protocol test value"),
-                2,
-                &known,
-                &live
-            )
-            .expect("a baseline UID is a plain update")
-            .is_some(),
+            basic_updated_change(&folder, validity, 2, &known, &live, &mut announced)
+                .expect("a baseline UID is a plain update")
+                .is_some(),
             "a UID the consumer already knows must surface as Updated"
         );
         assert!(
-            basic_updated_change(
-                &folder,
-                crate::types::UidValidity::new(7).expect("valid protocol test value"),
-                3,
-                &known,
-                &live
-            )
-            .expect("an arrival is not a cursor fault")
-            .is_none(),
+            basic_updated_change(&folder, validity, 2, &known, &live, &mut announced)
+                .expect("a second row is not a cursor fault")
+                .is_none(),
+            "a pass announces each UID once"
+        );
+        assert!(
+            basic_updated_change(&folder, validity, 3, &known, &live, &mut announced)
+                .expect("an arrival is not a cursor fault")
+                .is_none(),
             "an arrival is owned by the baseline diff's Added lane, not Updated"
         );
 
-        let error = basic_updated_change(
-            &folder,
-            crate::types::UidValidity::new(7).expect("valid protocol test value"),
-            9,
-            &known,
-            &live,
-        )
-        .expect_err("a UID in neither set cannot be described at all");
+        let error = basic_updated_change(&folder, validity, 9, &known, &live, &mut announced)
+            .expect_err("a UID in neither set cannot be described at all");
         let ChangeError::Account(error) = error else {
             panic!("unknown Basic UID must be a cursor error");
         };

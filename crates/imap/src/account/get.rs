@@ -369,6 +369,7 @@ async fn run_folder_get(
         Ok::<(), crate::Error>(())
     })
     .map_err(|err| GetError::Imap(err, page_bytes_in))?;
+    fetched_by_uid.observe_outside(account.observer(folder));
     // A requested UID with no row reads as gone only when every row in the
     // reply was attributable. Otherwise a membership probe settles each
     // unanswered UID; its failure leaves only those targets uncertain, so
@@ -646,12 +647,14 @@ pub(super) fn merge_requested_fetches<E>(
     let requested: HashSet<u32> = requested.iter().copied().collect();
     let mut by_uid: HashMap<u32, crate::types::FetchResponse> = HashMap::new();
     let mut unattributed = false;
+    let mut outside = false;
     for fetch in fetches {
         let Some(uid) = fetch.uid else {
             unattributed = true;
             continue;
         };
         if !requested.contains(&uid) {
+            outside = true;
             continue;
         }
         observe(uid, &fetch)?;
@@ -667,6 +670,7 @@ pub(super) fn merge_requested_fetches<E>(
     Ok(RequestedRows {
         rows: by_uid,
         unattributed,
+        outside,
     })
 }
 
@@ -678,9 +682,21 @@ pub(super) struct RequestedRows {
     /// UID left unanswered is then not evidence of absence on its own: the
     /// UID-less row may have been its answer.
     pub(super) unattributed: bool,
+    /// The reply carried a row naming a UID outside the request: another
+    /// client's change to the selected folder. The fold reports it and each
+    /// caller decides whether it wakes the folder (`wakes.rs`).
+    pub(super) outside: bool,
 }
 
 impl RequestedRows {
+    /// Wake `observer`'s folder when the reply reported a message outside
+    /// the request.
+    pub(super) fn observe_outside(&self, observer: super::wakes::Observer<'_>) {
+        if self.outside {
+            observer.wakes.observed(observer.folder);
+        }
+    }
+
     /// The requested UIDs whose absence from the reply cannot be read as
     /// absence from the mailbox: empty unless a UID-less row was seen.
     pub(super) fn ambiguous_misses(&self, requested: &[u32]) -> Vec<u32> {
@@ -900,6 +916,7 @@ mod tests {
         .unwrap();
         assert_eq!(observed, vec![(3, Some(7)), (3, Some(0))]);
         assert!(merged.unattributed, "the UID-less row must be reported");
+        assert!(merged.outside, "the UID 99 row must be reported");
         assert_eq!(merged.rows.len(), 1);
         assert_eq!(
             merged.rows[&3].mod_seq.map(crate::types::ModSeqValzer::get),
@@ -914,6 +931,7 @@ mod tests {
         })
         .unwrap();
         assert!(clean.ambiguous_misses(&[3, 4]).is_empty());
+        assert!(!clean.outside, "only requested rows: nothing outside");
     }
 
     #[test]

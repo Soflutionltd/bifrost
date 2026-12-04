@@ -224,7 +224,9 @@ struct State {
     waiters: Vec<Waiter>,
     /// The folder incarnations the user is viewing (`set_viewed`).
     viewed: Vec<Arc<FolderEntry>>,
-    wakes: Option<tokio::sync::broadcast::Sender<bifrost_types::CursorScope>>,
+    /// The account's scope-wake channel, shared with data-command evidence
+    /// (`wakes.rs`); `None` with no slots to wake for, and after close.
+    wakes: Option<Arc<super::wakes::ScopeWakes>>,
     closed: bool,
 }
 
@@ -496,6 +498,7 @@ impl RetainedSelections {
         pool: Arc<Pool>,
         folders: Arc<super::FolderRegistry>,
         timeout: Duration,
+        wakes: Arc<super::wakes::ScopeWakes>,
     ) -> Arc<Self> {
         Arc::new(Self {
             slots,
@@ -503,7 +506,7 @@ impl RetainedSelections {
             folders,
             timeout,
             state: Mutex::new(State {
-                wakes: (slots > 0).then(|| tokio::sync::broadcast::channel(64).0),
+                wakes: (slots > 0).then_some(wakes),
                 ..State::default()
             }),
             retiring: Mutex::default(),
@@ -511,21 +514,6 @@ impl RetainedSelections {
             clock: Arc::default(),
             sweeper: std::sync::atomic::AtomicBool::new(false),
         })
-    }
-
-    pub(crate) fn scope_wakes(
-        &self,
-    ) -> Option<bifrost_types::AccountStream<bifrost_types::CursorScope>> {
-        let mut rx = self.lock().wakes.as_ref()?.subscribe();
-        Some(Box::pin(async_stream::stream! {
-            loop {
-                match rx.recv().await {
-                    Ok(scope) => yield scope,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => (),
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        }))
     }
 
     fn now(&self) -> Instant {
@@ -1306,7 +1294,7 @@ impl RetainedSelections {
             .take(available)
         {
             if std::mem::take(&mut waiter.awaiting_wake) {
-                let _ = wakes.send(super::folder_scope(&waiter.folder));
+                wakes.wake(&waiter.folder);
             }
         }
     }

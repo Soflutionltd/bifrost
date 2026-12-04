@@ -67,6 +67,7 @@ mod submission;
 mod targets;
 #[cfg(test)]
 mod test_support;
+mod wakes;
 
 // pub: consumers register this factory with bifrost-sync without naming ImapAccount.
 pub use factory::{ImapAccountConfig, ImapAccountFactory};
@@ -438,6 +439,9 @@ pub(crate) struct ImapAccountInner {
     /// Folders whose UIDs are not sticky, each held selected on a session of
     /// its own so the ids it mints stay redeemable (`retained.rs`).
     pub(crate) retained: Arc<retained::RetainedSelections>,
+    /// `Account::scope_wakes`: retention and data-command evidence
+    /// (`wakes.rs`).
+    pub(crate) wakes: Arc<wakes::ScopeWakes>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) close_completion: std::sync::OnceLock<close::Completion>,
     pub(crate) send_gate: tokio::sync::RwLock<()>,
@@ -484,6 +488,7 @@ impl ImapAccount {
                 .min(shared_headroom)
         };
         let push = push::PushState::new(parts.supports_notify, push_capacity);
+        let wakes = Arc::new(wakes::ScopeWakes::new());
         // Retained selections never take the last data session.
         let retained = retained::RetainedSelections::new(
             parts
@@ -495,6 +500,7 @@ impl ImapAccount {
             Arc::clone(&parts.pool),
             Arc::clone(&parts.folders),
             parts.config.imap.command_timeout,
+            Arc::clone(&wakes),
         );
         // The QRESYNC policy lives on the pool, which reads it at every dial
         // to bring a new member to the account's QRESYNC state. The pool
@@ -515,6 +521,7 @@ impl ImapAccount {
                 pool: parts.pool,
                 folders: parts.folders,
                 retained,
+                wakes,
                 shutdown: CancellationToken::new(),
                 close_completion: std::sync::OnceLock::new(),
                 send_gate: tokio::sync::RwLock::new(()),
@@ -542,6 +549,15 @@ impl std::ops::Deref for ImapAccount {
 impl ImapAccount {
     pub(crate) fn command_timeout(&self) -> Duration {
         self.config.imap.command_timeout
+    }
+
+    /// Out-of-operand evidence from a command this operation ran on
+    /// `folder`, which it selected itself (`wakes.rs`).
+    pub(crate) fn observer<'a>(&'a self, folder: &'a MailboxName) -> wakes::Observer<'a> {
+        wakes::Observer {
+            wakes: &self.wakes,
+            folder,
+        }
     }
 
     pub(crate) async fn checkout_for_folder(
@@ -1031,7 +1047,7 @@ impl Account for ImapAccount {
     // A folder renumbered under a new UIDVALIDITY gives every message a new
     // id; the generation is the UIDVALIDITY the id or cursor was minted under.
     fn scope_wakes(&self) -> Option<AccountStream<CursorScope>> {
-        self.retained.scope_wakes()
+        self.wakes.subscribe()
     }
 
     fn identity_generation(
