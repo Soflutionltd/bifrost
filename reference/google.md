@@ -653,9 +653,16 @@ Beside a structured filter it is conjoined as a `SearchFilter::ProviderQuery`
 leaf. That leaf is the same raw query inside the tree, parenthesised, and is
 `Request(Malformed)` when blank or when it fails a delimiter screen: `()` and
 `{}` must nest on one stack outside double quotes, quotes must close, and no
-backslash may appear (the shared balance check does not model escapes). The
-screen keeps the text from closing a group or quote it did not open; it does
-not prove the text a well-formed Gmail expression. `Body` has no body-only
+backslash may appear (no escape grammar is modelled). This is the shared
+`embeddable_raw_query` screen in bifrost-types under Gmail's delimiter pairs.
+The screen keeps the text from closing a group or quote it did not open; it does
+not prove the text a well-formed Gmail expression. A blank `From`, `To`,
+`Subject`, `Body`, `In` or `Labeled` operand is `Request(Malformed)` in search
+and in stored rules alike, judged on the tree as written, before constant
+folding: it would render as a valueless operator (`subject:`) Gmail gives no
+meaning to, and folding it to "every message" could widen a rule that moves or
+deletes mail. A rule listed from Gmail with a blank criterion is read back
+unchanged, so recreating it is refused rather than guessed at. `Body` has no body-only
 Gmail operator and is sent as a free-text term, which Gmail also matches
 against headers such as the subject: a `Body` search can return a
 subject-only hit, and beneath `Not` it drops one. That is Gmail's own

@@ -206,7 +206,7 @@ pub use page::{Page, PageCursor, SkippedScope};
 
 // Search request AST.
 pub use search::{
-    AttachmentFilter, MediaTypePattern, SearchFilter, SearchRequest, balanced_raw_query,
+    AttachmentFilter, MediaTypePattern, SearchFilter, SearchRequest, embeddable_raw_query,
 };
 
 // Settings: identities, vacation, quota.

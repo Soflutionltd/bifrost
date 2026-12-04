@@ -10,7 +10,7 @@ use crate::types::ODataCollection;
 use bifrost_types::{
     AccessErrorKind, AccountError, AccountErrorKind, AccountOperation, AttachmentFilter,
     ContainerId, ErrorScope, LabelId, ObjectId, Page, SearchFilter, SearchRequest, SkippedScope,
-    ThreadId, balanced_raw_query,
+    ThreadId, embeddable_raw_query,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -297,9 +297,17 @@ fn normalized_provider_query(request: &SearchRequest) -> Option<&str> {
 /// in the `nextLink`'s `$top`. `Debug` is a private structural rendering, not
 /// wire syntax; a change to it only refuses cursors minted by an older build,
 /// which costs a search restart and nothing else.
+///
+/// The leading tag is the KQL rendering version. A request whose binding is
+/// unchanged can still render differently after an encoder change (a value
+/// holding a backslash), and a cursor minted before it would resume the old
+/// `nextLink` and then start the next mailbox with the new encoding, mixing
+/// two searches. Bump the tag whenever the rendering of an accepted request
+/// changes.
 fn search_binding(request: &SearchRequest) -> String {
+    const RENDERING: &str = "kql2";
     format!(
-        "{:?}",
+        "{RENDERING} {:?}",
         (&request.filter, normalized_provider_query(request))
     )
 }
@@ -326,6 +334,7 @@ pub(super) async fn search_message_rows(
     request: SearchRequest,
     operation: AccountOperation,
 ) -> Result<Page<SearchRow>, AccountError> {
+    validate_search_request(&request, operation)?;
     let cursor = decode_search_cursor(account, request.page_cursor.as_deref(), operation)?;
     let (mut owner, mut next_link, mut returned) = match cursor {
         // Validated against THIS request before the walk moves anywhere: a
@@ -642,6 +651,7 @@ pub(super) fn search_url_for(
     request: &SearchRequest,
     operation: AccountOperation,
 ) -> Result<String, AccountError> {
+    validate_search_request(request, operation)?;
     let plan = plan_for_owner(request, None).expect("the request searches the primary mailbox");
     mailbox_search_url(prefix, request, &plan, operation)
 }
@@ -766,24 +776,12 @@ fn kql_compile(
         // No KQL or OData property carries an attachment's MIME type.
         SearchFilter::Attachment(_) => Err(unsupported_account_error(operation)),
         // Raw KQL (a leaf, or the request-level `provider_query` that
-        // `plan_for_owner` folded in as one), escaped and grouped by `kql_join`/`NOT (...)` like every other leaf; the balance
-        // check stops an unmatched `)` or quote from escaping that group.
-        SearchFilter::ProviderQuery(raw) => {
-            let raw = raw.trim();
-            if raw.is_empty() {
-                return Err(invalid_account_error(
-                    operation,
-                    "provider query leaf is empty",
-                ));
-            }
-            if !balanced_raw_query(raw) {
-                return Err(invalid_account_error(
-                    operation,
-                    "provider query leaf has unbalanced parentheses or quotes",
-                ));
-            }
-            Ok(format!("({})", graph_search_escape(raw)))
-        }
+        // `plan_for_owner` folded in as one), its quotes escaped for the
+        // `$search` wrapper and grouped like every other leaf.
+        SearchFilter::ProviderQuery(raw) => Ok(format!(
+            "({})",
+            graph_search_escape(kql_raw_operand(raw, operation)?)
+        )),
         // Unverified: `$filter` matches a label as exact category membership,
         // but Graph's message `$search` property list does not name
         // `category`, and KQL text properties are usually phrase-matched, so
@@ -892,9 +890,95 @@ fn kql_join(
 }
 
 /// KQL-quoted string value: wrap in double quotes (so multi-word values are
-/// one phrase, not OR-ed tokens) and escape embedded double quotes.
+/// one phrase, not OR-ed tokens) and escape embedded backslashes and double
+/// quotes. The value is generated text, so a backslash is escaped rather than
+/// refused: undoubled, a trailing one would escape the closing quote. That
+/// rests on the same backslash escape the quote escaping already assumes;
+/// neither has been probed against a live server.
 pub(super) fn kql_quoted(value: &str) -> String {
-    format!("\"{}\"", graph_search_escape(value))
+    format!("\"{}\"", graph_search_escape(&value.replace('\\', "\\\\")))
+}
+
+/// A raw KQL operand, trimmed, or `Request(Malformed)` when it is blank or
+/// could leave its group. Graph cannot send raw text as typed even alone: the
+/// whole KQL goes inside the quoted `$search` value, so a lone request-level
+/// `provider_query` is screened like a leaf (unlike Gmail, whose lone query
+/// is the whole `q`). A backslash is refused because the wrapper's escaping
+/// is unmodelled (see [`embeddable_raw_query`]); a path such as
+/// `\\fileserver\finance` cannot be searched raw on Graph.
+fn kql_raw_operand(raw: &str, operation: AccountOperation) -> Result<&str, AccountError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(invalid_account_error(
+            operation,
+            "provider query leaf is empty",
+        ));
+    }
+    if !embeddable_raw_query(raw, &[('(', ')')]) {
+        return Err(invalid_account_error(
+            operation,
+            "provider query leaf has unbalanced parentheses or quotes, or a backslash",
+        ));
+    }
+    Ok(raw)
+}
+
+/// Every operand of the request as written, before `reduce_for_owner` can
+/// fold a constant over it or lift a folder into the URL, where neither
+/// compiler would see it. Blank text, folder and label operands are
+/// `Request(Malformed)`: KQL would send `subject:""`, OData
+/// `contains(subject,'')`, and the two disagree, so a sibling leaf that moves
+/// the request onto KQL would change what the same predicate matches; and a
+/// blank folder (owner-qualified or not) would land in the URL. Raw operands,
+/// the request-level `provider_query` included, are screened here too.
+pub(super) fn validate_search_request(
+    request: &SearchRequest,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    fn blank(value: &str, what: &str, operation: AccountOperation) -> Result<(), AccountError> {
+        if value.trim().is_empty() {
+            Err(invalid_account_error(
+                operation,
+                format!("{what} search needs a value"),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+    fn walk(filter: &SearchFilter, operation: AccountOperation) -> Result<(), AccountError> {
+        match filter {
+            SearchFilter::From(value) => blank(value, "sender", operation),
+            SearchFilter::To(value) => blank(value, "recipient", operation),
+            SearchFilter::Subject(value) => blank(value, "subject", operation),
+            SearchFilter::Body(value) => blank(value, "body", operation),
+            SearchFilter::Attachment(AttachmentFilter::Name(name)) => {
+                blank(name, "attachment name", operation)
+            }
+            SearchFilter::ProviderQuery(raw) => kql_raw_operand(raw, operation).map(drop),
+            // Judged on the native id the planner would use, so an
+            // owner-qualified id with a blank folder part is caught too.
+            SearchFilter::In(container) => {
+                blank(&container.0, "folder", operation)?;
+                let parsed = crate::account::foreign::parse_folder(&bifrost_types::FolderId(
+                    container.0.clone(),
+                ));
+                blank(parsed.native_id(), "folder", operation)
+            }
+            SearchFilter::Labeled(label) => blank(&label_id_native(label), "label", operation),
+            SearchFilter::And(filters) | SearchFilter::Or(filters) => filters
+                .iter()
+                .try_for_each(|filter| walk(filter, operation)),
+            SearchFilter::Not(filter) => walk(filter, operation),
+            _ => Ok(()),
+        }
+    }
+    if let Some(filter) = &request.filter {
+        walk(filter, operation)?;
+    }
+    if let Some(raw) = normalized_provider_query(request) {
+        kql_raw_operand(raw, operation)?;
+    }
+    Ok(())
 }
 
 /// `operation` stamps every refusal, so a `SearchMessages` request refused

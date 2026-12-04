@@ -22,7 +22,7 @@ use super::flags;
 use super::flags::{LABEL_STARRED, LABEL_TRASH, LABEL_UNREAD};
 #[cfg(test)]
 use super::query::container_query;
-use super::query::{condition_query, gmail_expression, sanitize_term};
+use super::query::{condition_query, gmail_expression, refuse_blank_operands, sanitize_term};
 
 pub(crate) fn list(
     client: Arc<GmailClient>,
@@ -243,6 +243,13 @@ fn criteria_from_condition(
     condition: &FilterCondition,
     op: AccountOperation,
 ) -> Result<GmailFilterCriteria, AccountError> {
+    // A blank operand is refused before the rule splits into native fields
+    // (where `from: ""` would read as no sender restriction at all) and query
+    // fragments. A rule listed from Gmail with a blank criterion is read back
+    // unchanged and so refused here on recreation: whether Gmail reads an
+    // explicit blank (`negatedQuery: " "` above all) as absent or as a term is
+    // undocumented, and dropping it could misreport what a rule matches.
+    refuse_blank_operands(condition, op)?;
     let mut builder = CriteriaBuilder::default();
     apply_condition(&mut builder, condition, op)?;
     // A raw expression that fills its whole native field is sent as Gmail
@@ -543,6 +550,25 @@ mod tests {
             Some(spaced)
         );
         assert_eq!(recreated.subject.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn a_blank_criterion_is_refused_before_it_reaches_a_native_field() {
+        let op = AccountOperation::FilterCreate;
+        // Each blank would fill its native slot (a sender restriction of
+        // nothing) while the real criterion beside it went out as normal.
+        for blank in [
+            FilterCondition::From(" ".into()),
+            FilterCondition::Recipient(String::new()),
+            FilterCondition::Subject("\r\n".into()),
+        ] {
+            let rule =
+                FilterCondition::And(vec![FilterCondition::SizeGreaterThan(5), blank.clone()]);
+            assert!(
+                criteria_from_condition(&rule, op).is_err(),
+                "{blank:?} must be refused"
+            );
+        }
     }
 
     #[test]

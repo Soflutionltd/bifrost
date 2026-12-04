@@ -42,38 +42,52 @@ enum Origin {
     Stored,
 }
 
-/// A delimiter screen for raw Gmail query text spliced beside or inside terms
-/// the encoder builds: `()` and `{}` (Gmail's OR group) nest properly on one
-/// stack outside double quotes, quotes close, and no backslash appears. The
-/// shared `balanced_raw_query` does not model escapes, so `"a\"` reads as
-/// balanced to it while a parser honouring the escape leaves the quote, and the
-/// group after it, open; refusing a backslash is the safe side. This proves only
-/// that the text cannot close a group or quote it did not open, not that it is
-/// a well-formed Gmail expression (`subject:a OR` passes and stays confined to
-/// its own group). A standalone request `provider_query` is never screened.
-pub(super) fn gmail_raw_embeddable(raw: &str) -> bool {
-    let mut open = Vec::new();
-    let mut quoted = false;
-    for ch in raw.chars() {
-        match ch {
-            '\\' => return false,
-            '"' => quoted = !quoted,
-            _ if quoted => {}
-            '(' | '{' => open.push(ch),
-            ')' => {
-                if open.pop() != Some('(') {
-                    return false;
-                }
-            }
-            '}' => {
-                if open.pop() != Some('{') {
-                    return false;
-                }
-            }
-            _ => {}
-        }
+/// The shared raw-text screen under Gmail's group delimiters: `()` and `{}`
+/// (Gmail's OR group) on one stack, no backslash. Applied to raw Gmail text
+/// spliced beside or inside terms the encoder builds; a standalone request
+/// `provider_query` is never screened.
+fn gmail_raw_embeddable(raw: &str) -> bool {
+    bifrost_types::embeddable_raw_query(raw, &[('(', ')'), ('{', '}')])
+}
+
+/// A blank (empty or whitespace-only) value would render as a valueless
+/// operator (`subject:` with nothing after it), whose reading Gmail does not
+/// define: it may take the next term as its value. Folding it to "every
+/// message" instead could widen a stored rule that moves or deletes mail, so
+/// an explicit blank is refused, as a blank attachment name already is. An
+/// enterprise user with an empty search box expects no term, which is the
+/// consumer's absent leaf, not a blank one.
+fn refuse_blank(value: &str, what: &str, op: AccountOperation) -> Result<(), AccountError> {
+    if sanitize_term(value).is_empty() {
+        Err(invalid(op, format!("{what} search needs a value")))
+    } else {
+        Ok(())
     }
-    !quoted && open.is_empty()
+}
+
+/// Every blank operand in a condition tree as written, before `reduce` can
+/// fold a constant sibling over it and hide it (`Or(And([]), Subject(""))`).
+/// Search reaches this through `render` after `search_condition`; a stored
+/// rule reaches it at `criteria_from_condition`, before the rule splits into
+/// native fields and query fragments, and again through `render`.
+pub(super) fn refuse_blank_operands(
+    condition: &FilterCondition,
+    op: AccountOperation,
+) -> Result<(), AccountError> {
+    match condition {
+        FilterCondition::From(value) => refuse_blank(value, "sender", op),
+        FilterCondition::To(value)
+        | FilterCondition::Cc(value)
+        | FilterCondition::Recipient(value) => refuse_blank(value, "recipient", op),
+        FilterCondition::Subject(value) => refuse_blank(value, "subject", op),
+        FilterCondition::Body(value) => refuse_blank(value, "body", op),
+        FilterCondition::InContainer(container) => refuse_blank(&container.0, "folder", op),
+        FilterCondition::And(items) | FilterCondition::Or(items) => items
+            .iter()
+            .try_for_each(|item| refuse_blank_operands(item, op)),
+        FilterCondition::Not(item) => refuse_blank_operands(item, op),
+        _ => Ok(()),
+    }
 }
 
 fn search_condition(
@@ -126,10 +140,14 @@ fn search_condition(
             }
         }
         SearchFilter::In(container) => FilterCondition::InContainer(container.clone()),
-        SearchFilter::Labeled(label) => FilterCondition::ProviderExpression {
-            provider: Provider::Gmail,
-            expression: format!("label:{}", query_term(&label.0)),
-        },
+        // Checked here: past this point it is an encoder-built expression.
+        SearchFilter::Labeled(label) => {
+            refuse_blank(&label.0, "label", op)?;
+            FilterCondition::ProviderExpression {
+                provider: Provider::Gmail,
+                expression: format!("label:{}", query_term(&label.0)),
+            }
+        }
         SearchFilter::DateRange { after, before } => FilterCondition::DateRange {
             after: *after,
             before: *before,
@@ -208,6 +226,7 @@ fn render(
     op: AccountOperation,
     origin: Origin,
 ) -> Result<String, AccountError> {
+    refuse_blank_operands(condition, op)?;
     match reduce(condition) {
         // Gmail has no Boolean literals. A predicate and its complement keep
         // constants explicit without widening the mailbox scope with in:anywhere.
@@ -707,6 +726,53 @@ mod tests {
                     bifrost_types::RequestErrorKind::Malformed
                 )
             ));
+        }
+    }
+
+    #[test]
+    fn blank_operands_are_refused_even_where_folding_would_hide_them() {
+        let malformed = |err: AccountError| {
+            matches!(
+                err.kind(),
+                bifrost_types::AccountErrorKind::Request(
+                    bifrost_types::RequestErrorKind::Malformed
+                )
+            )
+        };
+        for blank in ["", "  ", "\r\n"] {
+            for leaf in [
+                SearchFilter::From(blank.into()),
+                SearchFilter::To(blank.into()),
+                SearchFilter::Subject(blank.into()),
+                SearchFilter::Body(blank.into()),
+                SearchFilter::In(ContainerId(blank.into())),
+                SearchFilter::Labeled(bifrost_types::LabelId(blank.into())),
+            ] {
+                // An empty And is constant true, so the Or would fold to
+                // true and drop the blank leaf unless it is judged first.
+                let hidden = SearchFilter::Or(vec![SearchFilter::And(vec![]), leaf.clone()]);
+                for search in [leaf, hidden] {
+                    let err = filter_query(&search).expect_err("blank operand");
+                    assert!(malformed(err), "{search:?}");
+                }
+            }
+            let op = AccountOperation::FilterCreate;
+            for rule in [
+                FilterCondition::From(blank.into()),
+                FilterCondition::Recipient(blank.into()),
+                FilterCondition::Cc(blank.into()),
+                FilterCondition::Subject(blank.into()),
+                FilterCondition::Or(vec![
+                    FilterCondition::DateRange {
+                        after: None,
+                        before: None,
+                    },
+                    FilterCondition::InContainer(ContainerId(blank.into())),
+                ]),
+            ] {
+                let err = condition_query(&rule, op).expect_err("blank operand");
+                assert!(malformed(err), "{rule:?}");
+            }
         }
     }
 

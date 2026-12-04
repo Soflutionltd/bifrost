@@ -1258,4 +1258,63 @@ fn a_raw_kql_leaf_routes_to_search_and_stays_grouped() {
 #[test]
 fn kql_quoting_escapes_embedded_double_quotes() {
     assert_eq!(kql_quoted(r#"a"b"#), r#""a\"b""#);
+    // A trailing backslash would otherwise escape the closing quote.
+    assert_eq!(kql_quoted(r"a\"), r#""a\\""#);
+    assert_eq!(kql_quoted(r#"a\"b"#), r#""a\\\"b""#);
+}
+
+#[test]
+fn a_raw_kql_backslash_is_refused_alone_or_composed() {
+    let malformed = |req: &SearchRequest| {
+        matches!(
+            search_url("/me", req).expect_err("backslash").kind(),
+            AccountErrorKind::Request(RequestErrorKind::Malformed)
+        )
+    };
+    for raw in [r"a\", r#""a\" OR b"#, r"\\fileserver\finance"] {
+        assert!(malformed(&SearchRequest::provider(raw)), "{raw}");
+        assert!(
+            malformed(&SearchRequest::filter(SearchFilter::ProviderQuery(
+                raw.into()
+            ))),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn blank_operands_are_refused_before_planning_can_hide_them() {
+    let foreign_blank = crate::account::foreign::encode_foreign("shared@example.com", " ");
+    for leaf in [
+        SearchFilter::From(" ".into()),
+        SearchFilter::To(String::new()),
+        SearchFilter::Subject("  ".into()),
+        SearchFilter::Body(String::new()),
+        SearchFilter::Attachment(bifrost_types::AttachmentFilter::Name(" ".into())),
+        SearchFilter::ProviderQuery(" ".into()),
+        SearchFilter::In(ContainerId(String::new())),
+        SearchFilter::In(ContainerId(foreign_blank.0.clone())),
+        SearchFilter::Labeled(bifrost_types::LabelId(" ".into())),
+    ] {
+        // The unbounded range folds the Or to true, which would drop the
+        // blank leaf before either compiler saw it.
+        let hidden = SearchFilter::Or(vec![
+            SearchFilter::DateRange {
+                after: None,
+                before: None,
+            },
+            leaf.clone(),
+        ]);
+        for filter in [leaf, hidden] {
+            let err = search_url("/me", &SearchRequest::filter(filter.clone()))
+                .expect_err("blank operand");
+            assert!(
+                matches!(
+                    err.kind(),
+                    AccountErrorKind::Request(RequestErrorKind::Malformed)
+                ),
+                "{filter:?}"
+            );
+        }
+    }
 }

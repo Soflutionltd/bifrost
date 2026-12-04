@@ -22,6 +22,13 @@ use crate::ids::LabelId;
 ///
 /// `And`, `Or`, and `Not` recurse for boolean composition. Leaf
 /// variants are the canonical intersection of provider operators.
+///
+/// On Gmail and Graph a blank (empty or whitespace-only) operand of `From`,
+/// `To`, `Subject`, `Body`, `In` or `Labeled` is `Request(Malformed)`, judged
+/// on the tree as written, before any constant folding could drop it: a
+/// valueless operator has no defined meaning there, and folding it to "every
+/// message" could widen a stored rule that moves or deletes mail. A consumer
+/// with an empty search box sends no leaf.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum SearchFilter {
@@ -43,9 +50,11 @@ pub enum SearchFilter {
     /// instead of conjoined with the whole request. An empty or
     /// whitespace-only operand is `Request(Malformed)`. Gmail and Graph
     /// splice the string into a query they build, so the operand must pass
-    /// [`balanced_raw_query`] and cannot escape its group; IMAP applies the
-    /// same validation it applies to `provider_query`. A failing operand is
-    /// `Request(Malformed)`. JMAP sends the operand verbatim as text data.
+    /// [`embeddable_raw_query`] under the provider's group delimiters (no
+    /// backslash, among other things) and cannot escape its group; IMAP
+    /// applies the same validation it applies to `provider_query`. A failing
+    /// operand is `Request(Malformed)`. JMAP sends the operand verbatim as
+    /// text data.
     /// On Graph the leaf routes the whole filter onto `$search`/KQL, as a
     /// `From`/`To` leaf does.
     ProviderQuery(String),
@@ -189,27 +198,43 @@ impl std::fmt::Display for MediaTypePattern {
     }
 }
 
-/// Whether a raw query operand can be spliced into a generated Gmail or
-/// KQL query without escaping its group: every double quote is closed and
-/// parentheses outside quotes balance and never close below zero. The
-/// check knows nothing of either grammar's operators; it only guards the
-/// boundary the encoder puts around the operand.
+/// Whether raw query text can be spliced inside a group a provider encoder
+/// builds without closing a group or quote it did not open. `groups` names
+/// the provider's grouping delimiter pairs (Gmail: `()` and `{}`; KQL: `()`).
+/// Outside double quotes every pair nests on one stack, so `({)}` fails; every
+/// double quote closes; and no backslash appears at all. Neither Gmail nor
+/// Graph documents an escape grammar this crate can model (Graph's quoted
+/// `$search` value is escaped with a backslash, so a trailing one can swallow
+/// the closing quote), and a check that read `"a\"` as balanced would let the
+/// quote, and every group after it, stay open; refusing the backslash is the
+/// safe side.
+///
+/// The guarantee is lexical and only that: under these delimiter pairs and
+/// double quotes the text stays inside its group. It says nothing of the
+/// provider's operators, so `subject:a OR` passes and stays confined to its
+/// own group.
 #[must_use]
-pub fn balanced_raw_query(raw: &str) -> bool {
-    let mut depth = 0usize;
+pub fn embeddable_raw_query(raw: &str, groups: &[(char, char)]) -> bool {
+    let mut open = Vec::new();
     let mut quoted = false;
     for ch in raw.chars() {
-        match ch {
-            '"' => quoted = !quoted,
-            '(' if !quoted => depth += 1,
-            ')' if !quoted => match depth.checked_sub(1) {
-                Some(next) => depth = next,
-                None => return false,
-            },
-            _ => {}
+        if ch == '\\' {
+            return false;
+        }
+        if ch == '"' {
+            quoted = !quoted;
+            continue;
+        }
+        if quoted {
+            continue;
+        }
+        if let Some(&(_, close)) = groups.iter().find(|(opening, _)| *opening == ch) {
+            open.push(close);
+        } else if groups.iter().any(|(_, close)| *close == ch) && open.pop() != Some(ch) {
+            return false;
         }
     }
-    !quoted && depth == 0
+    !quoted && open.is_empty()
 }
 
 /// Search request shape passed to `Account::search` and
@@ -297,17 +322,30 @@ mod tests {
     }
 
     #[test]
-    fn raw_query_balance_guards_the_group_boundary() {
+    fn raw_query_screen_guards_the_group_boundary() {
+        let parens = [('(', ')')];
+        let gmail = [('(', ')'), ('{', '}')];
         for good in [
             "from:a OR from:b",
             "(a OR b) c",
             "subject:\"(x\"",
             "\"a b\"",
+            "\"{\" (\")\")",
         ] {
-            assert!(balanced_raw_query(good), "{good:?}");
+            assert!(embeddable_raw_query(good, &parens), "{good:?}");
+            assert!(embeddable_raw_query(good, &gmail), "{good:?}");
         }
-        for bad in ["a) OR (b", "(a", "a)", "\"open", "(\")\""] {
-            assert!(!balanced_raw_query(bad), "{bad:?}");
+        // Braces are text where they are not a group delimiter.
+        assert!(embeddable_raw_query("{a", &parens));
+        assert!(embeddable_raw_query("{from:a from:b} (c)", &gmail));
+        for bad in [
+            "a) OR (b", "(a", "a)", "\"open", "(\")\"", "\"a\\\"", "a\\b", "\\",
+        ] {
+            assert!(!embeddable_raw_query(bad, &parens), "{bad:?}");
+            assert!(!embeddable_raw_query(bad, &gmail), "{bad:?}");
+        }
+        for bad in ["{a", "a}", "({)}", "{(})"] {
+            assert!(!embeddable_raw_query(bad, &gmail), "{bad:?}");
         }
     }
 }
