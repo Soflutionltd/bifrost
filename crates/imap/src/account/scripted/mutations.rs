@@ -850,6 +850,180 @@ async fn a_store_answer_naming_another_message_wakes_the_folder() {
     assert!(!store_wakes("* 7 FETCH (FLAGS (\\Seen))\r\n").await);
 }
 
+/// A destroy's `UID EXPUNGE` answer reporting a removal outside its operand
+/// is another client's: the folder is woken. The operand's own VANISHED, an
+/// EXPUNGE frame per operand UID, and a `VANISHED (EARLIER)` wake nothing.
+#[tokio::test]
+async fn a_destroy_expunge_naming_another_message_wakes_the_folder() {
+    assert!(destroy_wakes("* VANISHED 3,9\r\n").await);
+    assert!(destroy_wakes("* 3 EXPUNGE\r\n* 5 EXPUNGE\r\n").await);
+    assert!(!destroy_wakes("* VANISHED 3\r\n").await);
+    assert!(!destroy_wakes("* 3 EXPUNGE\r\n").await);
+    assert!(!destroy_wakes("* VANISHED (EARLIER) 9\r\n").await);
+}
+
+/// The no-MOVE fallback's intermediate STORE rows reach the account: a row
+/// naming a message outside the move wakes the source folder, and the moved
+/// message's own echo does not.
+#[tokio::test]
+async fn a_move_fallback_store_row_naming_another_message_wakes_the_folder() {
+    assert!(move_fallback_wakes("* 7 FETCH (UID 9 FLAGS (\\Seen))\r\n").await);
+    assert!(!move_fallback_wakes("* 3 FETCH (UID 3 FLAGS (\\Deleted))\r\n").await);
+}
+
+/// Moves INBOX UID 3 to Archive on a UIDPLUS server without MOVE, answering
+/// the fallback's STORE with `untagged` before its tagged OK; reports whether
+/// INBOX was woken.
+async fn move_fallback_wakes(untagged: &'static str) -> bool {
+    use bifrost_types::{Account, SyncEvent};
+    use futures::{FutureExt, StreamExt};
+
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 UIDPLUS")).await;
+    let account = scripted_account(conn, 1);
+    let mut wakes = account
+        .scope_wakes()
+        .expect("IMAP always offers scope wakes");
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        respond(&mut server, &format!(
+            "* FLAGS (\\Seen \\Deleted)\r\n* 7 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 10] ok\r\n{} OK [READ-WRITE] done\r\n",
+            tag_of(&select),
+        )).await;
+        let copy = read_line(&mut server).await;
+        assert!(copy.contains("UID COPY 3 "), "expected COPY, got {copy}");
+        respond(
+            &mut server,
+            &format!("{} OK [COPYUID 5 3 20] copied\r\n", tag_of(&copy)),
+        )
+        .await;
+        let store = read_line(&mut server).await;
+        assert!(
+            store.contains("UID STORE 3 "),
+            "expected STORE, got {store}"
+        );
+        respond(
+            &mut server,
+            &format!("{untagged}{} OK done\r\n", tag_of(&store)),
+        )
+        .await;
+        let expunge = read_line(&mut server).await;
+        assert!(
+            expunge.contains("UID EXPUNGE 3"),
+            "expected UID EXPUNGE, got {expunge}"
+        );
+        respond(
+            &mut server,
+            &format!("* 3 EXPUNGE\r\n{} OK done\r\n", tag_of(&expunge)),
+        )
+        .await;
+        server
+    });
+    let mut output = crate::account::mutate::mutation_stream(
+        account.clone(),
+        Box::pin(futures::stream::iter(vec![
+            crate::account::encode_object_id(
+                &crate::types::MailboxName::new("INBOX").unwrap(),
+                crate::types::UidValidity::new(5).expect("nonzero epoch"),
+                crate::types::Uid::new(3).unwrap(),
+            ),
+        ])),
+        crate::account::mutate::MutationKind::Move(bifrost_types::MembershipScope::Folder(
+            bifrost_types::FolderId("Archive".into()),
+        )),
+    );
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(5), output.next())
+        .await
+        .expect("stream must make progress")
+    {
+        if matches!(event, SyncEvent::Done(_)) {
+            break;
+        }
+    }
+    let _server = script.await.unwrap();
+    match wakes.next().now_or_never() {
+        None => false,
+        Some(scope) => {
+            assert_eq!(
+                scope,
+                Some(crate::account::folder_scope(
+                    &crate::types::MailboxName::new("INBOX").unwrap()
+                ))
+            );
+            true
+        }
+    }
+}
+
+/// Runs one destroy of INBOX UID 3 on a UIDPLUS server whose `UID EXPUNGE`
+/// is answered with `untagged` before its tagged OK; reports whether INBOX
+/// was woken.
+async fn destroy_wakes(untagged: &'static str) -> bool {
+    use bifrost_types::{Account, SyncEvent};
+    use futures::{FutureExt, StreamExt};
+
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 UIDPLUS")).await;
+    let account = scripted_account(conn, 1);
+    let mut wakes = account
+        .scope_wakes()
+        .expect("IMAP always offers scope wakes");
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        respond(&mut server, &format!(
+            "* FLAGS (\\Seen \\Deleted)\r\n* 7 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 10] ok\r\n{} OK [READ-WRITE] done\r\n",
+            tag_of(&select),
+        )).await;
+        let store = read_line(&mut server).await;
+        assert!(
+            store.contains("UID STORE 3 "),
+            "expected STORE, got {store}"
+        );
+        respond(&mut server, &format!("{} OK done\r\n", tag_of(&store))).await;
+        let expunge = read_line(&mut server).await;
+        assert!(
+            expunge.contains("UID EXPUNGE 3"),
+            "expected UID EXPUNGE, got {expunge}"
+        );
+        respond(
+            &mut server,
+            &format!("{untagged}{} OK done\r\n", tag_of(&expunge)),
+        )
+        .await;
+        server
+    });
+    let mut output = crate::account::mutate::mutation_stream(
+        account.clone(),
+        Box::pin(futures::stream::iter(vec![
+            crate::account::encode_object_id(
+                &crate::types::MailboxName::new("INBOX").unwrap(),
+                crate::types::UidValidity::new(5).expect("nonzero epoch"),
+                crate::types::Uid::new(3).unwrap(),
+            ),
+        ])),
+        crate::account::mutate::MutationKind::Destroy,
+    );
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(5), output.next())
+        .await
+        .expect("stream must make progress")
+    {
+        if matches!(event, SyncEvent::Done(_)) {
+            break;
+        }
+    }
+    let _server = script.await.unwrap();
+    match wakes.next().now_or_never() {
+        None => false,
+        Some(scope) => {
+            assert_eq!(
+                scope,
+                Some(crate::account::folder_scope(
+                    &crate::types::MailboxName::new("INBOX").unwrap()
+                ))
+            );
+            true
+        }
+    }
+}
+
 /// Runs one flag mutation on INBOX UID 3 whose STORE is answered with
 /// `untagged` before its tagged OK; reports whether INBOX was woken.
 async fn store_wakes(untagged: &'static str) -> bool {

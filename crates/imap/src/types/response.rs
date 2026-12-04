@@ -658,6 +658,12 @@ pub struct MoveResult {
     /// The EXPUNGE or VANISHED responses that preceded the tagged OK
     /// (RFC 6851 Section 3 / RFC 7162 Section 3.2.10).
     pub expunged: ExpungeResult,
+    /// The untagged FETCH responses the COPY + UID EXPUNGE fallback's
+    /// `STORE +FLAGS.SILENT (\Deleted)` returned. `.SILENT` suppresses the
+    /// echo for the moved messages, so a row here is usually another
+    /// client's change in the source mailbox. Always empty on the native
+    /// MOVE path, whose untagged FETCH responses reach the event queue.
+    pub fetches: Vec<FetchResponse>,
 }
 
 /// Result of a COPY or UID COPY command (RFC 3501 Section 6.4.7).

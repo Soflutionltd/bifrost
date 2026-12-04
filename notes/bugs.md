@@ -42,20 +42,21 @@ or was refused; one design item remains.
 **Reported by:** the Graph calendar and contact scope discovery work (spar
 review); narrowed by the shared-row fix.
 
-The in-process cases are fixed: rows live in a factory-shared `WebhookStore`
-(`crates/graph/src/account/push/registry.rs`) and handles lease them, so a
-reopen and overlapping subscribes attach instead of creating a duplicate. The
-residue is a row the store cannot see: one left by a previous process (a crash,
-or a teardown that never ran), or one made by a second `GraphAccountFactory`
-for the same credentials. Graph answers 409 to every create for that resource
-until the existing subscription expires, and the subscribe fails whole-request,
-so the account has no push for the remaining lifetime granted by Graph.
-A fix means listing `/subscriptions` on 409 and adopting or deleting the row
-whose resource and notification URL match. Adopting keeps a clientState that
-may have been rotated; deleting can kill another live process's identical
-subscription (the trade-off `run_subscribe`'s doc records). Product decision
-before build. Not reproduced live; the 409 rule is documented
-(subscription-post-subscriptions, Duplicate subscription behavior).
+A row the `WebhookStore` cannot see (a crashed previous process, a create in
+this process whose response was lost, or a second factory) makes Graph answer
+409 to every create for that resource until it expires, and the subscribe
+fails whole-request. The product question is settled (recorded at
+`run_subscribe` in `crates/graph/src/account/push/webhook.rs`): under the
+single-writer contract, delete the verified orphan and create once more;
+adopting is out because Graph cannot take a rotated clientState. The build is
+blocked on a live Graph probe: what an Outlook 409 body carries (Microsoft
+documents the message naming the existing subscription, in no structured
+field), and how `resource` reads back on `GET /subscriptions` for `/me`
+against `/users/{id}` and encoded folder ids. Matching on notification URL is
+wrong (Graph's duplicate key is resource plus changeType). The build
+constraints are listed at `run_subscribe`. No test scripts a create 409 yet;
+the useful one (an unresolved duplicate fails the whole request, rolls back
+this request's created rows, keeps earlier leases) belongs with the build.
 
 ## BUG-191 - A Graph claims challenge's `claims` value never reaches sign-in
 
@@ -75,6 +76,13 @@ header (the 401 header survives only as response evidence). A fix needs a
 contract across bifrost-types (structured payload and its export tier),
 bifrost-net (do not silent-refresh a claims 401; keep the claims), the token
 source, and ratatoskr's MSAL call. Covers both the 401 and 403 paths.
+Not probe-blocked: buildable hermetically, left unbuilt for size. The nearest
+precedent is `access_needed` in `crates/types/src/error/recovery.rs`, which
+fills `RemediationAction` from a chain cause; claims differ in being an owned,
+tenant-policy-revealing string, so the new cause needs a wire-ledger encoding
+and an export-tier ruling (internal only is the likely answer), and
+`Reauthorize` gains a payload (its one match outside types is in
+`crates/jmap/src/sync/error.rs`).
 
 ## BUG-200 - JMAP attachment-name search on servers without the Cyrus extension
 
@@ -92,29 +100,32 @@ enumerating a safe superset (`hasAttachment` is not a proven one; a message
 with no attachment satisfies `Not(Name)`), and thread collapse must follow
 matching.
 
-## BUG-209 - Graph contact reads never show the photo Graph now uploads
+## BUG-209 - A Graph card cannot open while its photo is unreadable
 
 **Reported by:** the Graph contact photo upload work (spar lateral).
 
-`contact_from_graph` (`crates/graph/src/account/contacts.rs`) projects
-`photo: None` and `photo_url: None`, so a photo set through
-`ContactPatch::photo` is not visible on a reopened card, and an uncertain
-upload cannot be checked. Graph documents `GET .../photo/$value`, but fetching
-it on every list read is costly. The residue is an API decision in
-bifrost-types: a dedicated on-demand photo-read method on `Account`, or an
-opt-in on `contact_get`, shaped to work across providers. Graph's read wiring
-follows that ruling.
+The REST Graph `contact_get` reads `photo/$value` and projects the photo (a
+404 projects none). Residue: a non-404 photo failure fails the whole card read,
+because `ContactCard` cannot say "card read, photo unknown" and projecting
+`None` would mislead an upload verifier. An Outlook user expects the card to
+open during a photo outage. Needs a bifrost-types ruling: an on-demand
+photo-read door on `Account` (with the sync passthrough and IMAP's composed
+CardDAV forward), or a photo-state slot on the card, after which Graph's
+`read_photo` stops failing the read.
 
 ## BUG-211 - The create-then-upload photo two-step has no identity when a create answers without one
 
 **Reported by:** the Graph contact photo upload work (spar lateral).
 
-`ContactCreate`'s doc tells a consumer to create, then `contact_update` with
-`ContactPatch::photo`. A Graph or Google create whose answer has no usable id
-is reported as created without an id (`created_or_unidentified`), so the
-second step cannot address the contact, and recreating it risks a duplicate.
-Needs a ruling on how the consumer reconciles the identity (a sync-observed
-match, or a create-side idempotency key where the provider has one).
+The consumer-side rule is settled on `ContactCreate`'s doc: an id-less
+create is saved with its photo pending, never replayed, and the photo
+uploads only once identity is established independently or the user picks
+the card. Residue: no automatic identity recovery. For Graph, a candidate is
+a per-attempt marker written as a `singleValueExtendedProperties` value in
+the create body and queried back by filter; it needs a live probe of the
+create and filter round trip. Recovered before `contact_create` returns, the
+id rides the existing `Created`; recovered later, it needs a bifrost-types
+door.
 
 ## BUG-212 - A copy flow cannot preview what a destination will refuse without attempting the write
 
@@ -127,6 +138,19 @@ will be dropped BEFORE creating anything has no safe call: on a storable
 payload the write succeeds. A dry-run door backed by the same mapper (Graph's
 `map_graph_fields`) would close it; whether it is a trait method or a
 per-provider validator needs a ruling.
+
+## BUG-718 - Graph contact delete of an already-gone contact fails at its etag read
+
+**Reported by:** the Graph contact photo read work (lateral).
+
+An unversioned Graph `contact_delete` reads the card first for its etag
+(`read_card` in `crates/graph/src/account/contacts.rs`). A contact deleted
+elsewhere answers that read 404, which now classifies as
+`NotFound(Contact)` under `ContactDelete` (before, unscoped under
+`ContactGet`). Either way the delete fails, while an Outlook user deleting
+a contact that is already gone expects it gone, not an error; the Graph
+message delete path already treats 404 as gone. Needs a ruling on whether
+contact delete absorbs a 404 at either leg.
 
 ## BUG-215 - Graph refuses a primary email it may be able to store
 
@@ -247,18 +271,22 @@ correlation while preserving the caller's MIME bytes and existing Graph access.
 **Reported by:** the cross-issuer token ordering fix (lateral, from a spar
 review; read from source, not reproduced).
 
-`SyncControl`'s durable snapshot (`crates/sync/src/control.rs`) is now the
-latest committed acknowledgement write per lane, but other store mutations
-never reach it. A completion or time-window backfill write compacts sibling
-partition rows, and discards, purge settles, and scope and account resets
-delete rows. A purge settle can delete a row and then fail to persist its
-cleared mark. `persist_backfill`, `persist_established`, and reattach
-provisional inserts, commits and abort deletes also write without an ack. So
-`pause` can list a row the store no longer holds. The open decision is what
-`pause` promises: current durable rows, which would mean applying every
-committed insert and removal to control, or only surviving ack-earned rows,
-which would mean non-ack overwrites and removals invalidate the snapshot
-entries they replace.
+Decided (product yardstick): `pause` reports a subset of the rows the store
+still holds, so only acknowledgement writes add to the snapshot and every
+non-ack path that deletes or replaces rows removes the lanes it touches
+before its store await (`SyncControl::forget_lanes_durable`,
+`forget_all_durable`). Instrumented: scope and account resets, the
+orchestrator's discard, the backfill read's purge settle, consumer
+`persist_backfill`, lineage begin. Residue, all in files another agent owned
+at the time: the acknowledgement path's calls of `discard_backfill` and
+`settle_purge` (`engine/writer/acknowledge.rs`; both are free functions
+without a control handle), the change-lane `settle_purge` on change reads,
+sibling-partition compaction by an acknowledged write (`apply_transition`
+drops siblings while `announce_durable` replaces only the written lane),
+`persist_established` and reattach provisional insert, commit and rollback
+deletes (`engine/writer/mod.rs`, `provisional.rs`), and the deletion deletes
+made when the ledger cannot load. Each still lets `pause` list a row the store
+no longer holds.
 
 ## BUG-396 - One observation can be debt-ingested more than once per attachment
 
@@ -302,34 +330,33 @@ claim, so one id's share cannot be subtracted without dropping others'. Static
 trace; whether an abandoned page's acknowledgement can land after a lag is not
 established. The same observation identity closes it.
 
-## BUG-677 - A split whose only residual is a barrier consumes its debt
+## BUG-706 - The proof union cannot tell an extreme finite time bound from an unbounded one
 
-**Reported by:** the multi-sighting ledger change (lateral, codex spar
-01a23fe6; traced from source, not reproduced).
+**Reported by:** T-replob (lateral, codex spar 01a2400a; read from source,
+not reproduced).
 
-`DebtLedger::replace_obligation` (`crates/sync/src/cursor/ledger.rs`) skips
-every barrier child (`child.is_barrier()`) and then closes the answered
-sighting as `ReplacedByChildren`. A `RegionRepairProof::Partitioned` whose
-residual is only a barrier therefore removes the debt and represents the
-remainder nowhere: no entry, and no barrier incident either. Likewise a split
-with some barrier children keeps only the non-barrier ones. The fix is to
-refuse such a split before recording any of its proofs, or to record the
-barrier residue atomically (an incident, or an entry with no repair target).
-Pre-existing; the sighting change kept the behaviour for the bound sighting.
+`time_key` (`crates/sync/src/cursor/ledger.rs`) maps an unbounded lower end
+to `i64::MIN` and an unbounded upper end to `i64::MAX`, so `ProofIndex::covers`
+treats the union of `[i64::MIN, 0)` and `[0, i64::MAX)` as covering a window
+unbounded on both ends, while `CoverageDomain::covers` keeps finite and
+unbounded ends distinct. The discharge sweep and the empty-residual split
+check both use this union. Only reachable with timestamps at the `i64`
+extremes. The fix is an endpoint key that orders "unbounded" past every
+finite value.
 
-## BUG-678 - `replace_obligation` claims a conservation check it does not run
+## BUG-707 - A repeated partial split is never charged, and a refused one counts as resolved
 
-**Reported by:** the multi-sighting ledger change (lateral, codex spar
-01a23fe6; read from source).
+**Reported by:** T-replob (lateral, codex spar 01a2400a; traced from source,
+not reproduced).
 
-The doc on `DebtLedger::replace_obligation` says that where the extent is
-expressible in the lattice "the engine verifies that `proved` plus the
-children's domains cover the parent". Nothing in the body does: it checks
-lineage and collision rules, classifies progress, records the proofs and
-swaps. A `Partitioned` result whose proved domains and children leave part of
-an expressible parent uncovered is accepted, and that part is dropped. Either
-the check is built (a union-cover test of the answered sighting's domain), or
-the doc is narrowed to what is enforced and the risk is stated.
+`classify_progress` (`crates/sync/src/cursor/ledger.rs`) returns `Progressed`
+for any split with a non-empty `proved`. An account can answer every pass
+with the same partial proof and a key-rotated replayable child that takes the
+parent's whole domain, and no pass charges the lineage, so the loop is
+unbounded. Separately, the repair pass's count of terminal resolutions
+(`crates/sync/src/repair.rs`, returned through `repair_debt`) is computed
+before the writer's verdict, so a split the ledger refuses still counts as
+resolved while its debt stays open.
 
 ## BUG-549 - A live change batch lost to a departing receiver is skipped by its replacement's acknowledgement
 
@@ -461,20 +488,18 @@ section 7, RFC 5322 msg-id). `content_id = "logo"` goes out as `<logo>`.
 Refusing it would break forwarding real mail whose inline parts carry such
 ids, so the right answer (refuse, repair, or keep as received) wants a ruling.
 
-## BUG-686 - IMAP and JMAP send a blank search field value
+## BUG-686 - IMAP sends a blank search field value
 
 **Reported by:** T-rawq implementer, lateral (source-traced; pre-existing).
 
-Gmail and Graph now refuse a blank `From`, `To`, `Subject`, `Body`, `In` or
-`Labeled` operand as `Request(Malformed)`, judged before constant folding (the
-`SearchFilter` doc in `crates/types/src/search.rs` states it for those two).
-IMAP (`crates/imap/src/account/search.rs`, the `From`/`Subject`/`Body` arms)
-sends `SUBJECT ""`, a substring search that matches every message, and JMAP
-(`crates/jmap/src/sync/pim/search.rs`) sends an empty `subject`/`from`
-condition, whose meaning is server-defined. Only a blank `Attachment(Name)` and
-`ProviderQuery` are refused there. Aligning them makes the rule universal and
-lets the `SearchFilter` doc drop its provider list; a blank leaf under an
-`Or` beside a constant would need the same before-folding check.
+Gmail, Graph and JMAP refuse a blank `From`, `To`, `Subject`, `Body`, `In` or
+`Labeled` operand as `Request(Malformed)`, judged on the tree as written (the
+`SearchFilter` doc in `crates/types/src/search.rs` names those three). IMAP
+(`crates/imap/src/account/search.rs`, the `From`/`Subject`/`Body` arms) still
+sends `SUBJECT ""`, a substring search that matches every message. Aligning it
+makes the rule universal and lets the `SearchFilter` doc drop its provider
+list; a blank leaf under an `Or` beside a constant needs the check before
+folding.
 
 ## BUG-687 - Graph `$search` escaping is unprobed
 
@@ -507,43 +532,54 @@ Gmail ever returns such a criterion, and what it matches, needs a live probe;
 the probe's answer decides between canonicalizing on read and keeping it as a
 native-field-only value.
 
-## BUG-636 - A raw-lane read receipt goes out with a non-null reverse path
+## BUG-636 - An IMAP raw-lane read receipt goes out with a non-null reverse path
 
 **Reported by:** codex spar of T-jsub, lateral (RFC-traced; pre-existing).
 
-RFC 8098 section 3 asks an MDN's SMTP reverse path to be null. JMAP
-`send_raw_message` (`crates/jmap/src/sync/pim/submission.rs`) submits with no
-explicit envelope, so the server derives MAIL FROM from Sender/From (RFC 8621
-section 7) and the receipt bounces like ordinary mail. The raw lane cannot tell
-an MDN from other raw bytes: `Account::send_raw_message(raw, save_to_sent)` in
-`crates/types/src/account.rs` carries no intent. Fixing it means either a
-receipt-specific door (JMAP `MDN/send`, RFC 9007, which also sets `$mdnsent`) or
-an envelope argument on the raw lane, and an empty `mailFrom` a server may
-refuse. A product and contract ruling.
+RFC 8098 section 3 asks an MDN's SMTP reverse path to be null. The raw lane can
+tell a receipt from other bytes after all: its top-level `multipart/report`
+declares `report-type=disposition-notification`. JMAP `send_raw_message` now
+reads that declaration (`raw_receipt_recipients` in
+`crates/jmap/src/sync/pim/submission.rs`) and submits an empty `mailFrom` with
+RCPT TO from the receipt's own recipients. IMAP's raw lane
+(`crates/imap/src/account/compose/mod.rs`) still derives MAIL FROM from
+From/Sender through `HeaderMap::submission_envelope`, so its receipts carry the
+author as reverse path. The detection could move into bifrost-mime beside
+`submission_envelope` so IMAP and SMTP share it. Gmail and Graph offer no
+envelope control on their raw sends.
 
-## BUG-637 - JMAP OnBehalfOf sends without Sender when no own address was discovered
+## BUG-709 - A JMAP send that names no identity lists every identity in one unbounded read
 
-**Reported by:** codex spar and review of T-jsub, lateral (source-traced;
-pre-existing).
+**Reported by:** codex review of T-jsub (round 7), lateral (source-traced;
+pre-existing, refiled by T-jsub2).
 
-The foreign `SendAs::OnBehalfOf` route in `crates/jmap/src/sync/account.rs`
-takes the delegate Sender from `self_emails.first()` only. With bearer
-credentials and no Principals extension that list is empty, so the message goes
-out from the shared mailbox with no Sender and the recipient loses the
-delegation the request asked for. The personal default-identity hints already
-fall back to the session username (`personal_identity_hints`); the Sender could
-use the same evidence, or the send could refuse rather than silently drop
-on-behalf-of.
+`sending_identities` (`crates/jmap/src/sync/pim/settings.rs`) sends
+`Identity/get` with no `ids` whenever the request names no identity: every
+raw send, every structured send without `identity`, `draft_send`, and the
+`OnBehalfOf` delegate fallback. An account holding more identities than the
+server's `maxObjectsInGet` gets `requestTooLarge` on each of those sends, and
+the raw lane has no way to name an identity. A fix pages the listing (or
+`Identity/query` where offered) under the session limit, keeping the rule that
+a contradictory or unreadable row anywhere proves no default.
 
-## BUG-638 - No test pins that the JMAP raw lane uploads the caller's bytes verbatim
+## BUG-710 - No account-level test drives the JMAP on-behalf-of delegate route
 
-**Reported by:** codex review of T-jsub, lateral (test gap).
+**Reported by:** T-jsub2 implementer and its cold reviews, lateral (test gap).
 
-The `SendTransport` upload double in `crates/jmap/src/sync/pim/tests.rs`
-measures the uploaded body and discards it, so a change that rewrote line
-endings or headers after `raw_header_addresses` parses them would pass every
-raw-send test, while `Account::send_raw_message` promises the original octets.
-Record the uploaded bytes and assert them in one raw-send test.
+`JmapAccount::personal_submission` and the delegate inputs the `SendAs` route
+builds (`crates/jmap/src/sync/account.rs`: first discovered address, session
+username as hint) are reached by no test: the pim tests hand
+`ForeignSubmission` a prebuilt personal slot and hints, and the
+capability harness (`crates/jmap/src/sync/capability_true_direction_tests.rs`)
+configures `user@example.test`, so a discovered own address always
+short-circuits the fallback. Missing are a session whose default Submission
+account is shared beside one personal Submission account, an opaque session
+username with no discovered address, and two personal Submission accounts
+(which must refuse). The same harness gaps left by the earlier T-jsub reviews
+stay open: no wire test of `SendAs::As` with one shared identity and a
+different caller From, no raw wire case with an uncovered From and a covering
+Sender, and the session and Basic usernames are the same string, so a lost
+session-username hint is invisible.
 
 ## BUG-639 - A zoned JMAP event time does not survive a read-modify-write echo across a fold
 
@@ -570,16 +606,18 @@ bifrost-types, projected by every provider; or, narrower, the JMAP patch path
 keeping the stored `duration` when the patched bounds equal the current
 event's projection (only when the pre-read happens).
 
-## BUG-640 - The JMAP start writer takes an offset time's clock from its offset while sending its zone
+## BUG-712 - The CalDAV time writer renders a numeric-offset value's own clock under its TZID
 
-**Reported by:** codex spar of T-jcal, lateral (pre-existing).
+**Reported by:** T-jstart, lateral (the JMAP twin is fixed).
 
-`jmap_time_from_shared` (`crates/jmap/src/sync/calendar_mapping.rs`) writes an
-`EventTimeKind::Offset` start as the wall clock in its own numeric offset,
-and the create and patch writers send `start.timezone()` as `timeZone` beside
-it. When the annotation's offset at that instant differs from the numeric
-one, the server reads a different instant. One conversion producing the wire
-start, zone and duration together would close it.
+`ical_time_from_event_time` (`crates/caldav/src/ical.rs`) projects a `Z` value
+into its TZID's wall clock, but a numeric-offset value under a TZID renders
+its own offset's wall clock (`local_datetime()`). `12:00+00:00` annotated
+`Europe/Oslo` in June goes out as `120000` under `TZID=Europe/Oslo`, two hours
+off the instant. The JMAP writer now projects every instant into its known
+zone and refuses a start in the second pass of a fall-back hour; the same
+shape fits here, and `reference/caldav.md` (time rendering) states the current
+rule and changes with it.
 
 ## BUG-641 - JMAP duration grammar refuses week combinations RFC 8984 may allow
 
@@ -660,91 +698,128 @@ Rewriting the emitted start into the series zone would fix it, but changes the
 start zone the consumer sent: a product decision. Needs a live check of an
 occurrence after a DST boundary before a design.
 
-## BUG-695 - A Graph UNTIL's time of day is lost to the date-only endDate
+## BUG-696 - A Graph range empty only by its interval phase is written
 
-**Reported by:** codex spar of T-grecend, lateral. Read from source, not run.
+**Reported by:** codex spar of T-grecend, lateral; narrowed by T-guntil.
+Needs live Graph.
 
-`GraphRecurrenceRule::anchored` (`crates/graph/src/calendar/recurrence.rs`)
-projects `UNTIL` to a date, and `project_until` drops a floating DATE-TIME's
-clock. Graph's `endDate` is inclusive, so a daily 10:00 series with
-`UNTIL=...T090000Z` gains the end day's 10:00 occurrence the RRULE excludes.
-Candidate fix: write the end date as the last date with an occurrence at or
-before the cutoff (the day before when the event's local start time is past
-the UNTIL's local clock), or refuse.
+`range_provably_empty` (`crates/graph/src/calendar/recurrence.rs`) refuses a
+range in which no date matches the pattern with the interval and
+`firstDayOfWeek` ignored. A range whose only candidate falls in a week, month
+or year the interval skips (Tuesday start, every-other-week Monday-only, end
+the next Monday) is still written. Graph's documentation leaves the interval
+phase for an off-pattern start open: its own every-other-month first-Thursday
+example from August 29 puts the first occurrence in September, which the
+Exchange start-month phase model does not. A live write of such a series, read
+back with its occurrences, decides which phase Graph counts from, and then
+whether a phase-aware walk can refuse these too.
 
-## BUG-696 - A Graph range in date order can still hold no occurrence
+## BUG-715 - A Graph series from an off-pattern start loses its first instance
 
-**Reported by:** codex spar of T-grecend, lateral. Read from source, not run.
+**Reported by:** codex spar of T-guntil, lateral. Read from source, not run.
 
-The date-order check on Graph ranges (`restarted_series`, `anchored`) refuses
-only an end before the start. A Monday-only weekly series whose start moves to
-a Tuesday with a Wednesday end date is ordered but empty. What Graph does with
-such a range (rejects it, or keeps an event with no occurrences) is unchecked;
-a live or mock check decides whether a pattern-window walk is worth adding.
+RFC 5545 counts `DTSTART` as the first instance of a series. Graph's first
+occurrence is the first pattern date on or after `startDate`. A create or
+restated rule whose start is not a date its `BYDAY` / `BYMONTHDAY` / `BYMONTH`
+select (`FREQ=WEEKLY;BYDAY=MO` from a Tuesday) is written by
+`GraphRecurrenceRule::anchored` with the Tuesday instance silently dropped.
+Only a range that holds no selected date at all is refused today. Candidate
+fixes: refuse an off-pattern start as `Unsupported`, or accept it as the
+synchronized-DTSTART case RFC 5545 leaves undefined and record the choice.
 
-## BUG-653 - A Google EXDATE or RDATE with an unresolvable TZID is lost on the next recurrence save
+## BUG-666 - A loss drained at detach before a queued reset is refused stale after it
 
-**Reported by:** codex spar of T-gexdate (bz bifrost#12), residual. Degraded
-path, no captured response reaches it.
+**Reported by:** spar on T-discard (codex), lateral; narrowed by T-sync666,
+whose spar found the residue. Read from source, not run.
 
-The Google recurrence reader (`crates/google/src/account/calendar/recurrence.rs`)
-resolves a `TZID=` value to its UTC instant through the bundled IANA tzdb. A
-TZID the tzdb cannot resolve drops that line with a warning, rather than
-guessing it as floating, which could name another occurrence. A scalar patch
-leaves recurrence alone, but a recurrence patch built from that read replaces
-the whole array, so the exclusion is deleted server-side and the meeting comes
-back after a save that reported success. Reaching it needs Google to return a
-non-IANA zone id, or one newer than the bundle. A captured v3 `recurrence[]` response like that would confirm it.
-Candidate fixes: an incompleteness marker on the shared `EventRecurrence` that
-a recurrence write refuses, or a read-before-write of the server lines on a
-recurrence patch.
+A row-preserving reset (and an account clear) now takes the scope's
+outstanding discard request after each fence raise and owes a durable
+backfill purge mark in its place (`carry_backfill_loss` in
+`crates/sync/src/engine/writer/reset.rs`). What it cannot see is a request
+already out of the map: detach (`crates/sync/src/engine/mod.rs`, the
+`take_backfill_discards` loop) drains requests outside writer order, so when a
+Restart, Disable or account clear is queued ahead of the drained discard, the
+reset finds nothing, raises the fence, keeps the rows, and the discard then
+arrives stale and is refused. The next attachment has neither the request nor
+a mark and resumes past the hole (or a `Fixed` plan skips). Fix: detach peeks
+instead of draining (a non-destructive read in `cursor/coverage.rs`), so a
+reset ordered first converts the map entry and the copy arrives stale
+harmlessly, while a discard ordered first is current and settles it; or a
+writer-turn drain message. Both were outside T-sync666's files.
 
-## BUG-655 - Google keeps only the first RRULE and drops the originalStartTime zone
+## BUG-724 - A consumer backfill permit resumes from rows a current loss condemned
 
-**Reported by:** scout of T-gexdate, lateral. Read from source, not run.
+**Reported by:** T-sync666 spar (codex), lateral. Read from source, not run.
 
-The Google event projection (`crates/google/src/account/calendar.rs`) keeps the
-first `RRULE:` line only, so the next recurrence write drops any further RRULE
-lines. RFC 5545 deprecates multiple RRULEs, but other clients still write them. `recurrence_id` takes
-`originalStartTime`'s value and drops its `timeZone`, so a zoned instance id
-is a bare wall clock with no zone.
+`issue_backfill_permit` (`crates/sync/src/engine/writer/reset.rs`) reads the
+scope's resume row directly and never passes `BackfillScan::begin_walk`, the
+one place that refuses a stored row while
+`PendingCoverage::backfill_loss_outstanding` holds a current request. A
+consumer opening a backfill attempt between a loss and its discard gets the row
+past the hole as its starting position. It should get a repaired position (the
+request turned into a purge before the read, as a reset now does) or a
+retryable refusal.
 
-## BUG-666 - A row-preserving scope reset drops the replay obligation of a backfill loss it outdated
+## BUG-725 - Coverage comments still say a reset leaves a stale discard request unowned
 
-**Reported by:** spar on T-discard (codex), lateral. Read from source, not run.
+**Reported by:** T-sync666 implementer, lateral. Read from source.
 
-A recorded backfill loss requests a discard stamped with the scope fence.
-`ScopeReset::Disable` and `ScopeReset::Restart` (`reset_scope` in
-`crates/sync/src/engine/writer/reset.rs`) raise that fence but keep the
-backfill rows, so the request goes stale and the writer refuses it, and the
-old marker's late acknowledgement is refused by the same fence before it can
-delete anything. The rows that point past the hole (or a `Fixed` plan's
-durable completion marker) survive. A walk on a new incarnation has no
-lost-page note and `PendingCoverage::backfill_loss_outstanding` deliberately
-ignores the stale request, so the walk resumes past the hole or skips the
-scope. Fix: a reset that keeps backfill rows either purges the suspect rows
-or carries the replay obligation forward under the new fence.
+`PendingCoverage::note_undelivered_publication` and
+`backfill_loss_outstanding` (`crates/sync/src/cursor/coverage.rs`) say a
+request a reset outdated is never settled, and that what a row-preserving
+reset owes for it is its own question. Writer resets now take such requests
+and owe a backfill purge mark; the comments should say so (cursor/** was
+another agent's at the time). Separately, `abandon_pending_checkpoints` in
+`crates/sync/src/control.rs` says `record_checkpoint` advances the snapshot
+for a checkpoint it no longer tracks, which describes the public
+value-identified door; engine acknowledgements go through
+`record_publication`.
 
-## BUG-689 - The RDATE/EXDATE normaliser exists twice, and neither copy reads a resource's own VTIMEZONE
+## BUG-689 - CalDAV does not read a resource's own VTIMEZONE, and JMAP counts duration days differently
 
-**Reported by:** T-caldav implementer, lateral. Read from source, not run.
+**Reported by:** T-caldav implementer, lateral; narrowed by T-rdnorm, which
+moved the RDATE/EXDATE value rules and the duration split into bifrost-types
+(`calendar::recurrence_dates`). Read from source, not run.
 
-`crates/caldav/src/ical/recurrence_dates.rs` restates the rules of
-`crates/google/src/account/calendar/recurrence.rs` (zoned value to UTC
-instant, VALUE=DATE and VALUE=PERIOD kept, unresolvable TZID dropped), because
-bifrost-types and bifrost-google were owned by other agents when CalDAV was
-fixed. Two copies of one rule drift; hoisting the value normaliser and the
-RFC 5545 duration split into bifrost-types would leave one. The copies already
-differ in three ways: CalDAV's duration grammar is strict (Google's goes
-through jiff `Span` parsing, which takes friendly syntax and fractions), CalDAV
-refuses a value its reader would drop on write while Google does not, and
-CalDAV refuses a recurrence replacement over dropped values (Google's BUG-653
-is the same hole, still open). Separately, a CalDAV resource may define a
-custom zone in its own VTIMEZONE (`TZID:Office`); `parse_vevents` skips
-VTIMEZONE, so such RDATE/EXDATE values are dropped and the resource's
-recurrence cannot be replaced. Also unshared: bifrost-jmap adds a duration's
-days to the written start wall clock, CalDAV to the resolved one, so the two
-differ for a start written inside a DST gap.
+`parse_vevents` (`crates/caldav/src/ical.rs`) skips VTIMEZONE, and TZIDs
+resolve through the tzdb only (`recurrence_dates::zone_for`). A custom zone a
+resource defines itself (`TZID:Office`, an Outlook "customized time zone")
+drops its RDATE/EXDATE values, which blocks a recurrence replacement. Worse, a
+resource whose VTIMEZONE redefines a known name (`TZID:Europe/Oslo` with a
+fixed `+0100`) resolves through the tzdb's rules, so the projection silently
+names a different instant and is NOT marked dropped. A fix builds a jiff
+`TimeZone` from the observances (a POSIX TZ string covers a single
+STANDARD/DAYLIGHT pair with yearly BYMONTH/BYDAY rules) and prefers it over
+the tzdb, with DTSTART resolution on the same path. Separately, bifrost-jmap
+adds a duration's days to the written start wall clock while the shared
+`zoned_end` counts from the resolved start, so the two differ for a start
+written inside a DST gap; JMAP could use `RfcDuration` and `zoned_end`.
+
+## BUG-726 - A CalDAV move with field changes overwrites a concurrent edit at the destination
+
+**Reported by:** T-rdnorm cold review (codex), lateral. Read from source, not run.
+
+`DavCollectionAccount::relocate` (`crates/dav-core/src/collection_account.rs`)
+MOVEs the resource without a version condition, then PUTs the body built from
+the pre-move fetch with `If-Match: *`. An edit another client made between the
+fetch and the MOVE travels to the destination and is then overwritten, and the
+update reports success. It hits every field, and it bypasses the CalDAV
+recurrence-replacement guard, which inspected the older body. Fix: condition
+the MOVE on the fetched etag where the server supports `If-Match` on MOVE, and
+the destination PUT on the etag the MOVE leaves, or re-fetch after the MOVE and
+refuse when it changed.
+
+## BUG-727 - A recurrence replacement drops parameters other than TZID and VALUE on RDATE and EXDATE
+
+**Reported by:** T-rdnorm implementer, lateral. Read from source, not run.
+
+Both readers (`crates/caldav/src/ical/recurrence_dates.rs`,
+`crates/google/src/account/calendar/recurrence.rs`) keep only TZID and VALUE
+on an RDATE/EXDATE line and do not count any other parameter (an `X-` one) as
+a loss, so a recurrence replacement rewrites the line without it. Google
+already counts a parameter on RRULE as a loss. Whether an unknown parameter on
+a date line should block a recurrence edit is a product question with little
+evidence either way.
 
 ## BUG-690 - CalDAV reads and writes RECURRENCE-ID without its TZID or VALUE
 
@@ -820,3 +895,15 @@ read it in the master's zone, and an override that patches `timeZone` gives
 the occurrence a start in a different zone from its own recurrence id. Google
 drops the `originalStartTime` zone the same way (BUG-655). A zone on the shared
 recurrence id, or a documented "series zone" rule, would close both.
+
+## BUG-701 - The post-hydration range guard keeps every zoned JMAP timed event
+
+**Reported by:** T-joverride (bz bifrost#18), lateral; unverified.
+
+`EventRange::admits` counts only explicit-offset times as instants, so a JMAP
+timed event, which reads back as a bare wall clock plus `timeZone`, is always
+admitted. The guard that drops rows outside the requested window after
+hydration therefore has no effect on JMAP timed rows, and a row the server
+returned outside the window reaches the consumer. Neighbour of the todo entry
+on calendar range reads having no viewer timezone, which is the query side of
+the same zone gap.

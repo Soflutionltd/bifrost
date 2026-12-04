@@ -165,7 +165,8 @@ async fn a_raw_read_of_an_expunged_uid_is_not_found() {
 /// A response for another UID is not this message's body.
 #[tokio::test]
 async fn a_raw_read_ignores_responses_for_other_uids() {
-    let events = raw_read_events("* 2 FETCH (UID 8 BODY[] {3}\r\nabc)\r\n").await;
+    let (events, woken) =
+        raw_read_events_and_wakes("* 2 FETCH (UID 8 BODY[] {3}\r\nabc)\r\n").await;
     assert!(
         matches!(
             events.as_slice(),
@@ -174,6 +175,11 @@ async fn a_raw_read_ignores_responses_for_other_uids() {
         ),
         "{events:?}"
     );
+    // The other UID's row is never the read's answer, but it is another
+    // client's change in the selected folder, so it wakes the folder.
+    assert!(woken);
+    let (_, woken) = raw_read_events_and_wakes("* 1 FETCH (UID 7 BODY[]<0> {0}\r\n)\r\n").await;
+    assert!(!woken, "the read's own answer is not evidence");
 }
 
 /// A UID answered without its body, or with two different bodies, is the

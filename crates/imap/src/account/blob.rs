@@ -314,6 +314,7 @@ async fn run_fetch_walk(
         tx,
         walk,
         op,
+        observer: account.observer(folder),
     };
     match mode {
         RawReadMode::Whole => read.whole().await,
@@ -356,6 +357,9 @@ struct CommandRead<'a> {
     tx: &'a tokio::sync::mpsc::Sender<SyncEvent<Bytes>>,
     walk: &'a super::FolderWalk,
     op: AccountOperation,
+    /// The walk selected `walk.name` on `connection`, so a row naming
+    /// another UID is that folder's out-of-operand evidence.
+    observer: super::wakes::Observer<'a>,
 }
 
 /// What one FETCH command said about the requested UID's `BODY[]` section.
@@ -602,7 +606,8 @@ impl CommandRead<'_> {
     ///
     /// `accept` sees the first `BODY[]` value for the UID; a repeat with the
     /// same origin and octets is dropped, and any other repeat is a protocol
-    /// violation. Responses for other UIDs are ignored. The command's tagged
+    /// violation. A response for another UID is not read, only taken as
+    /// evidence that wakes the folder. The command's tagged
     /// result is authoritative: the driver drops the streaming consumer
     /// before answering its oneshot, so the receiver closing says nothing
     /// about whether the FETCH succeeded. A local failure (limit crossed,
@@ -627,6 +632,7 @@ impl CommandRead<'_> {
             self.timeout,
         )?;
         let requested_uid = self.uid;
+        let observer = self.observer;
         // Each response is fully framed and parsed before it arrives here.
         // Dropping `rx` on the way out (every exit below) releases the
         // driver to read through the tagged completion instead of parking
@@ -653,7 +659,13 @@ impl CommandRead<'_> {
                     .filter_map(|section| section.data.as_ref().map(Bytes::len))
                     .fold(observed.spent, usize::saturating_add);
                 if fetch.uid != Some(requested_uid) {
-                    observed.unattributed |= fetch.uid.is_none();
+                    // A UID-less row is ambiguous (it may be this UID's
+                    // answer) and is never wake evidence; an explicit other
+                    // UID is another client's change in this folder.
+                    match fetch.uid {
+                        None => observed.unattributed = true,
+                        Some(_) => observer.wakes.observed(observer.folder),
+                    }
                     continue;
                 }
                 observed.matched = true;

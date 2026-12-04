@@ -633,14 +633,34 @@ account wakes that folder through `Account::scope_wakes`:
 - a flag or destroy `UID STORE` answer with a FETCH row whose UID is outside
   the operand, read before any refusal is mapped, on tagged `OK` and guarded
   `NO`;
-- a `UID MOVE` (or the fallback's `UID EXPUNGE`) whose live `VANISHED` names a
-  UID outside the operand, or that reported more sequence `EXPUNGE` frames than
-  the operand has UIDs; an unrelated `EXPUNGE` hidden inside the count is
-  accepted as a miss, and so are the fallback's intermediate STORE rows, which
-  stay inside `uid_move_messages`;
-- a hydration FETCH (`get` batch lane and `message::hydrate_decoded`) with a
-  row for an unrequested UID. The retained inventory walk does not wake: it is
-  establishing the folder itself.
+- a `UID MOVE` (or the fallback's `UID EXPUNGE`), or a destroy's `UID EXPUNGE`
+  or its no-UIDPLUS plain `EXPUNGE`, whose live `VANISHED` names a UID outside
+  the operand, or that reported more sequence `EXPUNGE` frames than the operand
+  has UIDs; an unrelated `EXPUNGE` hidden inside the count is accepted as a
+  miss. For the plain `EXPUNGE` the operand is the set the batch marked
+  `\Deleted`, not a wire operand: an extra frame there is a message another
+  client marked between the `UID SEARCH DELETED` check and the `EXPUNGE`, which
+  this command removed but the mutation does not report, so the wake is what
+  makes the next pass read that removal;
+- the no-MOVE fallback's intermediate `STORE +FLAGS.SILENT` with a FETCH row
+  outside the operand (`MoveResult::fetches` carries those rows out of
+  `uid_move_messages`; it is empty on the native path);
+- a hydration FETCH (`get` batch lane and `message::hydrate_decoded`), a raw
+  body read (`open_raw_rfc822` and the poller's `fetch_raw`), or an
+  attachment-search `BODYSTRUCTURE` FETCH with a row for an unrequested UID.
+  The retained inventory walk does not wake: it is establishing the folder
+  itself.
+
+"The operation selected the folder" includes a retained selection leased for
+that folder: the lease is bound to the mailbox and its registry incarnation, so
+its responses belong to the folder as surely as a fresh SELECT's.
+
+Evidence inside a command that ends in a tagged refusal is not read. A failing
+consumer (native `UID MOVE`, `UID EXPUNGE`) surrenders what it buffered to the
+session's undrained event queue, which is the attribution problem above; and
+when the no-MOVE fallback fails after its STORE succeeded,
+`Error::MoveFallbackIncomplete` does not carry the STORE's rows. These cases
+fall back to ordinary polling.
 
 A FETCH row without a UID is ambiguous (a target's answer with the UID left out
 reads the same) and wakes nothing. The wake carries no message state: no MODSEQ
@@ -1541,7 +1561,8 @@ race cannot be closed by this client.
   with no response was expunged and leaves the universe (so it never surfaces
   through a negation), a UID answered without BODYSTRUCTURE fails the folder
   rather than reading as "no attachment", and out-of-set or unsolicited
-  responses are ignored. Matching (`parts::attachments_match`):
+  responses are never results (one naming another UID only wakes the folder,
+  see "Scope wakes from data commands"). Matching (`parts::attachments_match`):
   `AttachmentFilter::Any` is "has any attachment entity", `Name` is a
   case-insensitive substring of the decoded filename (an empty or
   whitespace-only name is `Request(Malformed)` at compile time), `MediaType`

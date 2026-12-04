@@ -242,4 +242,25 @@ mod tests {
             assert_eq!(error.kind(), expected.kind());
         }
     }
+
+    /// Account close ends a live `scope_wakes` subscription and refuses a
+    /// new one: a consumer waiting on hints is released rather than parked
+    /// on a channel nothing will ever send on.
+    #[tokio::test]
+    async fn close_ends_a_live_scope_wakes_subscription() {
+        use futures::StreamExt;
+
+        let (conn, peer) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+        drop(peer);
+        let account = ImapAccount::new(scripted_account_parts(conn, 1));
+        let mut wakes = account
+            .scope_wakes()
+            .expect("IMAP always offers scope wakes");
+        account.close().await.unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), wakes.next())
+            .await
+            .expect("close must end the subscription");
+        assert_eq!(ended, None);
+        assert!(account.scope_wakes().is_none());
+    }
 }

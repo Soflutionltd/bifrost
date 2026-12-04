@@ -157,6 +157,19 @@ Nothing hermetic can settle these.
 Product, API-shape and error-model decisions. None is a live defect on its
 face.
 
+### Recurrence date keys
+
+- **`EventRecurrence::rdate` / `exdate` have no defined syntax or clock.**
+  `crates/types/src/calendar.rs` documents them as RFC 5545 text forms
+  (`20260603T090000`), but JMAP reads and writes them as JSCalendar
+  LocalDateTime override keys (`2026-06-03T09:00:00`) copied verbatim
+  (`recurrence_overrides_from_shared`), and neither side says whose wall clock
+  a key is in. A start written on another clock than the caller spelled (an
+  offset start projected into its zone or `Etc/UTC`) is therefore refused
+  while keys ride with it (`refuse_rekeyed_overrides`), rather than rekeyed.
+  Ruling wanted: the key syntax and clock basis across providers, after which
+  JMAP can rekey instead of refusing.
+
 ### Search semantics
 
 - **Gmail `Body` is free text, wider than the shared contract.**
@@ -327,28 +340,23 @@ face.
   since within one generation. Neighbour of
   the section 5 entry on consumer-injected terminations lacking incarnation
   attribution.
-- **Reattach discovery does not consult the pending-deletion mark.** Every
-  establishment under the reopen listener declines while a provider deletion
-  of its scope is marked pending (`PendingDeletions`,
-  `crates/sync/src/multiplexer/deletions.rs`), but reattach discovery
-  (`crates/sync/src/engine/reattach/transaction.rs`) samples the live epoch
-  after the reader's retirement and can establish the deleted scope, and
-  publish inventory and checkpoint-bearing batches for it that the later purge
-  cannot retract, until the queued deletion retires it again. Skipping the
-  scope is not the fix either: discovery may have seen a real recreation, and
-  a staged or parked obligation does not survive, because the listener's
-  `handle_deletion` (`crates/sync/src/engine/supervisor.rs`) unparks every
-  parked repair of the scope and bumps its epoch. What is owed is a new
-  obligation to revalidate discovery, bound to the installed generation and
-  with its own lifetime: eligible once the last pending mark of the scope
-  clears (the first of two deletions must not release it), it then checks the
-  generation, asks the provider again, and establishes under the current
-  epoch through the purge-gated path. It cannot wait for the deletion while
-  holding the reopen lock, which the handler needs. Two smaller gaps share the mark: between the
-  reader's mark and its epoch bump an establishment that passed every check
-  just before the mark can still install (the listener's deletion retires
-  it), and a reader aborted before enqueuing a deletion releases the mark and
-  loses the durable purge with it, as it did before the mark existed.
+- **Two gaps the pending-deletion mark leaves.** (1) Between the lifecycle
+  reader's mark and its epoch bump
+  (`crates/sync/src/multiplexer/lifecycle.rs`, `apply_lifecycle_transition`),
+  an establishment that passed every mark check just before the mark can still
+  install and publish inventory; the listener's deletion retires it, but what
+  it published reached the consumer. Closing it needs mark acquisition and
+  publication admission to share one linearization point. (2) A reader aborted
+  before enqueuing its deletion (`ReopenSender::send_deletion` takes the mark
+  by value, and a cancelled send drops request and mark together) loses the
+  durable two-lane purge, as it did before the mark existed. Since reattach
+  discovery now owes a revalidation that becomes runnable when the last mark
+  drops however its request ended
+  (`crates/sync/src/engine/supervisor.rs`, `revalidate_discovery`), a folder
+  recreated after such a lost deletion is established over its surviving
+  backfill completion marker, which can skip its cold-start walk. Fix shape:
+  deletion purge debt held independently of request ownership, settled before
+  any establishment of the scope.
 
 ### New capability
 
@@ -437,18 +445,18 @@ face.
   calendar itself) out of them; nothing in the shared type says that a
   provider's calendar-delete right is not an event-delete right, so a
   provider mapping could repeat the old JMAP mistake unchallenged.
-- **More IMAP commands could read out-of-operand evidence.** bz bifrost#9
-  wakes a folder from STORE, MOVE and hydration answers naming a UID outside
-  the operand. Still unread: the blob raw FETCH (`account/blob.rs`), the
-  attachment-search FETCH (`account/search/attachment.rs`), destroy's
-  `UID EXPUNGE` result (live VANISHED outside the operand), the MOVE
-  fallback's intermediate STORE rows (kept inside `uid_move_messages`), and
-  removals a native MOVE reports before a tagged refusal (surrendered to the
-  undrained event queue). Each falls back to ordinary polling. Two test gaps
-  from the same change: the CONDSTORE dedup transcript fits on one page, so it
-  would not catch a seen-set cleared per flush, and nothing pins that account
-  close ends a live `scope_wakes` subscription (the unit test calls
-  `ScopeWakes::close` directly).
+- **IMAP out-of-operand evidence is lost when its command fails.** Every
+  successful data command now wakes on out-of-operand rows (reference/imap.md
+  "Scope wakes from data commands"). Two failure shapes still drop it: a
+  native `UID MOVE` or a `UID EXPUNGE` that reports removals and then a tagged
+  `NO` surrenders them to the undrained event queue (the same attribution
+  decision as the queue-drain entry above; carrying them out beside the
+  refusal would need `Finalized::failure` to return data), and a no-MOVE
+  fallback whose STORE succeeded but whose `UID EXPUNGE` failed returns
+  `Error::MoveFallbackIncomplete`, which does not carry the STORE's rows.
+  Both fall back to ordinary polling. The `draft_send` draft FETCH
+  (`account/compose/mod.rs`) now wakes too, but no transcript pins it: the
+  scripted draft-send helper hard-codes its FETCH answer.
 
 - **Coalesced acks can make an incomplete baseline durable.** A consumer that
   acknowledges a later change page without committing a walk's earlier pages
@@ -576,15 +584,21 @@ Narrow edge cases, audits with no known defect, and design work.
   other work rather than how long a healthy discovery takes, or preparation
   moved outside the lock with a fenced publication. Not established whether
   each provider's own transport timeouts already bound these calls.
-- **A reattach's writer requests under the reopen lock are unbounded.** The
-  provisional inserts and the abort's rollback
-  (`crates/sync/src/engine/reattach/transaction.rs`,
-  `rollback_reattach_inserts` in `crates/sync/src/engine/reattach/guard.rs`)
-  await the account's writer while the reattach holds the reopen lock, so a
-  stalled checkpoint store holds the reopen listener, detach's lock wait and
-  `restart_account`. Since push asks are owned tasks, it also leaves an
-  abandoned ask's late answer buffered in the guard until the reattach moves
-  on, delaying its delete. Raised by a cold review of the owned push asks.
+- **Writer waits under the reopen lock that are still unbounded.** A
+  reattach's provisional inserts, rollback and commit are bounded by the close
+  budget (`crates/sync/src/engine/reattach/guard.rs`), but two waits under the
+  same lock are not. (1) `run_establish`'s writer requests (the claiming read
+  and its verdict flush, lineage load and begin, `ReattachConfirm`, restart
+  resets), shared with every scoped repair that holds the lock, including the
+  discovery revalidation, so a stalled checkpoint store still holds the reopen
+  listener, detach's lock wait and `restart_account` there. A plain timeout is
+  not enough: each needs a contract for a request that lands after its caller
+  gave up. (2) The post-cutover vanished-scope `reset_scope_for_disable` loop
+  (`crates/sync/src/engine/reattach/transaction.rs`): a timed-out
+  `ResetScope::Disable` still in the writer's queue would run after the lock
+  is released and invalidate scope publications in memory, which FIFO does not
+  order against a newer incarnation of the scope, so bounding it needs a
+  conditional cleanup fenced to the retired state.
 - **Push registration work declares no throttle keys.** `ThrottleWork`
   (`crates/types/src/error/recovery.rs`) has no push-subscribe variant, so
   `SyncEngine::subscribe_push` honours only the account-wide hold and the

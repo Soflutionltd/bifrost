@@ -603,6 +603,7 @@ impl Consumer for MoveConsumer {
                         code,
                         copy_uid,
                         expunged,
+                        fetches: Vec::new(),
                     },
                     events,
                 )

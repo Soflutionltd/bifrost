@@ -737,12 +737,12 @@ async fn run_folder_mutation_with(
                     .await
                     .map(|moved| {
                         // Removals the server reported inside the MOVE that
-                        // it did not cause are another client's. The no-MOVE
-                        // fallback's intermediate STORE result stays inside
-                        // `uid_move_messages`, so its FETCH rows are not read.
-                        account
-                            .observer(folder)
-                            .removals(&moved.expunged, uid_set.as_sequence_set());
+                        // it did not cause are another client's, as are
+                        // FETCH rows the no-MOVE fallback's STORE returned
+                        // for a message outside the operand.
+                        let observer = account.observer(folder);
+                        observer.removals(&moved.expunged, uid_set.as_sequence_set());
+                        observer.fetches(&moved.fetches, uid_set.as_sequence_set());
                         StoreWireOutcome::Applied
                     })
             }
@@ -927,6 +927,7 @@ async fn run_destroy_mutation_groups(
             && let Err(err) = expunge_uids_or_fall_back(
                 account,
                 conn,
+                folder,
                 expunge_set.as_sequence_set(),
                 &expunge_uids,
             )
@@ -1489,15 +1490,25 @@ fn mutation_error_verdict(error: &AccountError) -> Verdict<MutationSuccess> {
 /// that race without UIDPLUS. When a foreign `\Deleted` message is already
 /// present at SEARCH time, return the original `MissingCapability` and leave
 /// this batch's messages flagged rather than knowingly expunging foreign mail.
+///
+/// `conn` has `folder` selected by the caller's own walk, so a removal either
+/// command reports beyond `expunge_set` (a live VANISHED outside it, or more
+/// EXPUNGE frames than it has UIDs) wakes `folder`: another client removed or
+/// marked mail there.
 pub(super) async fn expunge_uids_or_fall_back(
     account: &ImapAccount,
     conn: &super::PooledConn,
+    folder: &MailboxName,
     expunge_set: &crate::types::SequenceSet,
     expunge_uids: &[u32],
 ) -> Result<(), crate::Error> {
     let timeout = account.command_timeout();
+    let observer = account.observer(folder);
     match conn.connection().uid_expunge(expunge_set, timeout).await {
-        Ok(_) => return Ok(()),
+        Ok(removed) => {
+            observer.removals(&removed, expunge_set);
+            return Ok(());
+        }
         Err(crate::Error::LocalRefusal(crate::error::LocalRefusal::MissingCapability(_))) => {}
         Err(err) => return Err(err),
     }
@@ -1515,7 +1526,8 @@ pub(super) async fn expunge_uids_or_fall_back(
             crate::error::LocalRefusal::MissingCapability("UIDPLUS".into()),
         ));
     }
-    conn.connection().expunge(timeout).await?;
+    let removed = conn.connection().expunge(timeout).await?;
+    observer.removals(&removed, expunge_set);
     Ok(())
 }
 pub(super) fn folder_targets(folder: &MailboxName, role: TargetRole) -> StepTargets {

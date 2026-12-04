@@ -412,6 +412,81 @@ async fn condstore_changes_crossing_batch_limit_are_paged() {
     let _server = script.await.unwrap();
 }
 
+/// The once-per-pass rule holds across a page flush: UID 1 is named again
+/// after the first page was published, and is not announced a second time.
+/// A seen-set cleared per page would pass the single-page transcript above.
+#[tokio::test]
+async fn condstore_changedsince_announces_a_uid_named_twice_once_across_pages() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        respond(
+            &mut server,
+            &format!(
+                "{SELECT_PREAMBLE}* 129 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n\
+                 * OK [UIDNEXT 130] ok\r\n* OK [HIGHESTMODSEQ 60] ok\r\n\
+                 {} OK [READ-ONLY] EXAMINE done\r\n",
+                tag_of(&select)
+            ),
+        )
+        .await;
+        let fetch = read_line(&mut server).await;
+        let mut response = String::new();
+        for uid in 1..=129 {
+            response.push_str(&format!(
+                "* {uid} FETCH (UID {uid} FLAGS (\\Seen) MODSEQ (55))\r\n"
+            ));
+        }
+        response.push_str("* 1 FETCH (UID 1 FLAGS (\\Seen \\Flagged) MODSEQ (58))\r\n");
+        response.push_str(&format!("{} OK UID FETCH done\r\n", tag_of(&fetch)));
+        respond(&mut server, &response).await;
+        let search = read_line(&mut server).await;
+        let ids = (1..=129)
+            .map(|uid| uid.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        respond(
+            &mut server,
+            &format!(
+                "* SEARCH {ids}\r\n{} OK UID SEARCH done\r\n",
+                tag_of(&search)
+            ),
+        )
+        .await;
+        server
+    });
+
+    let validity = crate::types::UidValidity::new(7).expect("nonzero epoch");
+    let events = collect_changes(
+        account,
+        cursor_for(&FolderCursor::Condstore {
+            uidvalidity: validity,
+            modseq: crate::types::ModSeq::new(50).expect("valid protocol test value"),
+            known_uids: UidSet::from_numbers(1..=129),
+        }),
+    )
+    .await;
+    let boundaries = events
+        .iter()
+        .filter_map(|event| match event {
+            SyncEvent::Batch(batch) => Some(batch.page_boundary),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(boundaries, vec![PageBoundary::Page, PageBoundary::Final]);
+    let labels = change_labels(&events);
+    assert_eq!(labels.len(), 129, "{labels:?}");
+    assert_eq!(
+        labels
+            .iter()
+            .filter(|(item, _)| *item == id(validity, 1))
+            .count(),
+        1
+    );
+    let _server = script.await.unwrap();
+}
+
 /// A QResync cursor run on a member that does not have QRESYNC enabled (here
 /// the server advertises QRESYNC without ENABLE, so no member can) selects
 /// with CONDSTORE instead - `select_for_sync` never issues ENABLE - and the

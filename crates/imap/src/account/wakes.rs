@@ -149,7 +149,7 @@ impl Observer<'_> {
         }
     }
 
-    /// Removals a MOVE over `operand` reported.
+    /// Removals a MOVE or an EXPUNGE over `operand` reported.
     pub(crate) fn removals(&self, removals: &ExpungeResult, operand: &crate::types::SequenceSet) {
         if let Some(operand) = UidSet::from_expression(operand)
             && removals_outside(removals, &operand)
@@ -167,8 +167,8 @@ pub(crate) fn fetches_outside(rows: &[FetchResponse], operand: &UidSet) -> bool 
         .any(|row| row.uid.is_some_and(|uid| !operand.contains(uid)))
 }
 
-/// Whether removals reported inside a MOVE (or its fallback's UID EXPUNGE)
-/// over `operand` include one the command did not cause: a live VANISHED UID
+/// Whether removals reported inside a MOVE (or its fallback's UID EXPUNGE),
+/// or a destroy's expunge, over `operand` include one the command did not cause: a live VANISHED UID
 /// outside the operand, or more sequence EXPUNGE frames than the operand has
 /// UIDs. Sequence numbers cannot be matched to UIDs, so an unrelated EXPUNGE
 /// hidden inside the count (a target already gone, another message expunged

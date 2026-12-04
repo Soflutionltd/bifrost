@@ -54,13 +54,16 @@ pub(super) enum Surface {
     Threads,
 }
 
-/// The exact set of matching UIDs in the selected folder.
+/// The exact set of matching UIDs in the selected folder. `observer` is the
+/// selected folder's wake evidence sink, `None` where nothing selected it
+/// for this search.
 pub(super) async fn matching_uids(
     conn: &ImapConnection,
     surface: Surface,
     tree: &FilterNode,
     universe: &SearchCriteria,
     timeout: std::time::Duration,
+    observer: Option<crate::account::wakes::Observer<'_>>,
 ) -> Result<BTreeSet<u32>, crate::Error> {
     let mut universe_uids = criteria_uids(conn, surface, universe, timeout).await?;
 
@@ -70,7 +73,7 @@ pub(super) async fn matching_uids(
 
     let mut has_sets: HashMap<AttachmentFilter, BTreeSet<u32>> = HashMap::new();
     if !values.is_empty() && !universe_uids.is_empty() {
-        let structures = fetch_attachments(conn, &universe_uids, timeout).await?;
+        let structures = fetch_attachments(conn, &universe_uids, timeout, observer).await?;
         universe_uids.retain(|uid| structures.contains_key(uid));
         for value in values {
             let set = structures
@@ -228,6 +231,7 @@ async fn fetch_attachments(
     conn: &ImapConnection,
     uids: &BTreeSet<u32>,
     timeout: std::time::Duration,
+    observer: Option<crate::account::wakes::Observer<'_>>,
 ) -> Result<HashMap<u32, Vec<crate::account::parts::AttachmentEntity>>, crate::Error> {
     let requested: Vec<u32> = uids.iter().copied().collect();
     let mut described = HashMap::new();
@@ -252,10 +256,18 @@ async fn fetch_attachments(
                     Some(fetch) => {
                         let fetch = fetch?;
                         // Unsolicited or out-of-set responses are not
-                        // observations of what was asked for.
-                        let Some(uid) = fetch.uid.filter(|uid| chunk.binary_search(uid).is_ok()) else {
+                        // observations of what was asked for. One naming
+                        // another UID only wakes the folder; a UID-less one
+                        // is ambiguous and is nothing.
+                        let Some(uid) = fetch.uid else {
                             continue;
                         };
+                        if chunk.binary_search(&uid).is_err() {
+                            if let Some(observer) = observer {
+                                observer.wakes.observed(observer.folder);
+                            }
+                            continue;
+                        }
                         answered.insert(uid);
                         if let Some(structure) = fetch.body_structure.as_ref() {
                             described.insert(uid, crate::account::parts::attachment_entities(structure));

@@ -446,7 +446,12 @@ async fn uid_move_fallback_carries_the_expunge_tagged_code_and_the_copyuid() {
         let store = read_line(&mut server).await;
         assert!(store.contains("UID STORE"), "unexpected command: {store}");
         let tag = tag_of(&store).to_owned();
-        respond(&mut server, &format!("{tag} OK stored\r\n")).await;
+        // Another client's flag change, announced inside the silent STORE.
+        respond(
+            &mut server,
+            &format!("* 2 FETCH (UID 9 FLAGS (\\Seen))\r\n{tag} OK stored\r\n"),
+        )
+        .await;
 
         let expunge = read_line(&mut server).await;
         assert!(
@@ -470,6 +475,12 @@ async fn uid_move_fallback_carries_the_expunge_tagged_code_and_the_copyuid() {
         .expect("the fallback move succeeds");
     let _server = script.await.unwrap();
 
+    // The intermediate STORE's rows reach the caller instead of being
+    // dropped inside the fallback.
+    assert_eq!(
+        result.fetches.iter().map(|row| row.uid).collect::<Vec<_>>(),
+        [Some(9)]
+    );
     assert_eq!(result.code, Some(ResponseCode::HighestModSeq(99)));
     assert_eq!(
         result.copy_uid.map(ResponseCode::CopyUid),

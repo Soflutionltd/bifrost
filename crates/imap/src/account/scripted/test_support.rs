@@ -929,10 +929,21 @@ pub(super) async fn qresync_delivery_transcript(expunge: bool, search_fails: boo
 /// EXAMINE (UIDVALIDITY 5) and one scripted FETCH answer, returning every
 /// event the stream yields.
 pub(super) async fn raw_read_events(fetch_answer: &'static str) -> Vec<SyncEvent<bytes::Bytes>> {
-    use futures::StreamExt;
+    raw_read_events_and_wakes(fetch_answer).await.0
+}
+
+/// `raw_read_events`, also reporting whether the read woke INBOX.
+pub(super) async fn raw_read_events_and_wakes(
+    fetch_answer: &'static str,
+) -> (Vec<SyncEvent<bytes::Bytes>>, bool) {
+    use bifrost_types::Account;
+    use futures::{FutureExt, StreamExt};
 
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
     let account = scripted_account(conn, 1);
+    let mut wakes = account
+        .scope_wakes()
+        .expect("IMAP always offers scope wakes");
     let folder = crate::types::MailboxName::new("INBOX").unwrap();
     let script = tokio::spawn(async move {
         let select = read_line(&mut server).await;
@@ -973,7 +984,16 @@ pub(super) async fn raw_read_events(fetch_answer: &'static str) -> Vec<SyncEvent
         events.push(event);
     }
     let _server = script.await.unwrap();
-    events
+    // The stream task owned the last account handle, so the channel may
+    // already have ended: a pending or ended stream both mean no wake.
+    let woken = match wakes.next().now_or_never() {
+        None | Some(None) => false,
+        Some(Some(scope)) => {
+            assert_eq!(scope, crate::account::folder_scope(&folder));
+            true
+        }
+    };
+    (events, woken)
 }
 
 /// Run one poller call against a scripted EXAMINE answering `select_codes`

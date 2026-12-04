@@ -528,6 +528,12 @@ async fn fetch_full_message(
         .uid_fetch_full_messages(uids, DRAFT_FETCH_BUDGET, account.command_timeout())
         .await
         .map_err(err)?;
+    // The walk selected the Drafts folder on this session, so a row naming
+    // another UID is another client's change there: it wakes the folder and
+    // is never the draft.
+    account
+        .observer(&decoded.folder)
+        .fetches(&responses, uids.as_sequence_set());
     responses
         .into_iter()
         .filter(|fetch| fetch.uid == Some(decoded.uid.get()))

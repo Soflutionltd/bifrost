@@ -62,11 +62,26 @@ async fn negated_has_complements_within_the_surviving_universe() {
     let has = FilterNode::Has(AttachmentFilter::Name("pdf".to_owned()));
     let all = SearchCriteria::new().all();
     let not_has = FilterNode::Not(Box::new(has));
-    let result = matching_uids(&conn, Surface::Messages, &not_has, &all, T)
+    let wakes = crate::account::wakes::ScopeWakes::new();
+    let mut woken = wakes.subscribe().unwrap();
+    let inbox = crate::types::MailboxName::new("INBOX").unwrap();
+    let observer = crate::account::wakes::Observer {
+        wakes: &wakes,
+        folder: &inbox,
+    };
+    let result = matching_uids(&conn, Surface::Messages, &not_has, &all, T, Some(observer))
         .await
         .unwrap();
     let _server = script.await.unwrap();
     assert_eq!(result.into_iter().collect::<Vec<_>>(), [2]);
+    // UID 99 is another client's change in the selected folder: it wakes
+    // the folder and is never a result.
+    use futures::{FutureExt, StreamExt};
+    assert_eq!(
+        woken.next().now_or_never(),
+        Some(Some(crate::account::folder_scope(&inbox)))
+    );
+    assert!(woken.next().now_or_never().is_none());
 }
 
 #[tokio::test]
@@ -92,6 +107,7 @@ async fn an_answered_uid_without_bodystructure_fails_rather_than_reads_as_no_att
         &not_has,
         &SearchCriteria::new().all(),
         T,
+        None,
     )
     .await
     .expect_err("an incomplete observation is not a negative");
@@ -138,6 +154,7 @@ async fn run_with_flagged_leaf(tree: FilterNode) -> Result<BTreeSet<u32>, crate:
         &tree,
         &SearchCriteria::new().all(),
         T,
+        None,
     )
     .await;
     let _server = script.await.unwrap();
@@ -235,15 +252,26 @@ async fn server_subtrees_are_searched_once_and_composed_with_has() {
             FilterNode::Not(Box::new(FilterNode::Has(AttachmentFilter::Any))),
         ]),
     ]);
+    let wakes = crate::account::wakes::ScopeWakes::new();
+    let mut woken = wakes.subscribe().unwrap();
+    let inbox = crate::types::MailboxName::new("INBOX").unwrap();
+    let observer = crate::account::wakes::Observer {
+        wakes: &wakes,
+        folder: &inbox,
+    };
     let result = matching_uids(
         &conn,
         Surface::Messages,
         &tree,
         &SearchCriteria::new().all(),
         T,
+        Some(observer),
     )
     .await
     .unwrap();
     let _server = script.await.unwrap();
     assert_eq!(result.into_iter().collect::<Vec<_>>(), [1, 2]);
+    // Every FETCH row named a requested UID: nothing is evidence.
+    use futures::{FutureExt, StreamExt};
+    assert!(woken.next().now_or_never().is_none());
 }

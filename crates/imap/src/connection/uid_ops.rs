@@ -317,6 +317,8 @@ impl ImapConnection {
     /// - `expunged`: the EXPUNGE or VANISHED responses (RFC 6851 Section 3).
     ///   When QRESYNC is enabled (RFC 7162 Section 3.2.10), the server sends
     ///   VANISHED instead of EXPUNGE.
+    /// - `fetches`: on the fallback path, the FETCH rows the intermediate
+    ///   STORE returned; empty on the native path.
     pub async fn uid_move_messages(
         &self,
         sequence_set: &SequenceSet,
@@ -355,19 +357,20 @@ impl ImapConnection {
             // Capture the COPYUID response code from uid_copy
             // (RFC 6851 Section 4.3, RFC 4315 Section 3).
             let copy_result = self.uid_copy(sequence_set, mailbox, timeout).await?;
-            self.uid_store(
-                sequence_set,
-                StoreOperation::AddSilent,
-                &[Flag::Deleted],
-                Option::None,
-                timeout,
-            )
-            .await
-            .map_err(|source| Error::MoveFallbackIncomplete {
-                copy: Box::new(copy_result.clone()),
-                stored_deleted: false,
-                source: Box::new(source),
-            })?;
+            let stored = self
+                .uid_store(
+                    sequence_set,
+                    StoreOperation::AddSilent,
+                    &[Flag::Deleted],
+                    Option::None,
+                    timeout,
+                )
+                .await
+                .map_err(|source| Error::MoveFallbackIncomplete {
+                    copy: Box::new(copy_result.clone()),
+                    stored_deleted: false,
+                    source: Box::new(source),
+                })?;
             let (expunged, expunge_code) = self
                 .uid_expunge_with_code(sequence_set, timeout)
                 .await
@@ -386,6 +389,7 @@ impl ImapConnection {
                 code: expunge_code.or(copy_result.code),
                 copy_uid: copy_result.copy_uid,
                 expunged,
+                fetches: stored.fetches,
             })
         } else {
             // No MOVE, no UIDPLUS  -  cannot safely move messages.
