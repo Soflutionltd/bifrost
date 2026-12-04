@@ -546,7 +546,8 @@ has no knowable local date. The echo is recognised before the rule is
 compiled, both before the fetch (where only a malformed rule is refused) and
 after it, since Graph may hold a series in a shape this writer would refuse to
 produce (a relative yearly pattern with its `index` left to Graph's default
-reads back as every Monday of a month). On an event that does not recur yet a startless rule is `Unsupported`, since its UTC-normalised start can sit on a
+reads back as every Monday of a month). On an event that does not recur yet a
+startless rule is `Unsupported`, since its UTC-normalised start can sit on a
 different day than the local one Graph wants and an empty `startDate` is never
 sent. A patch that moves `start` on a recurring event without restating the
 recurrence re-sends the event's own recurrence with the range start moved along;
@@ -651,8 +652,20 @@ is refused `Unsupported`: a Graph `dateTime` names that wall clock's earlier
 hour. A REST `calendarView` window bound that names an instant (explicit, or
 a zoned clock resolved in its zone) is sent as that UTC instant, since Graph
 reads a zoneless bound as UTC; the public-folder CalendarView reads the same
-instant. An explicit patch `is_all_day` remains a
-conversion request; otherwise supplied typed bounds determine `isAllDay`.
+instant. A patch's requested mode is its explicit `is_all_day`, else the kind
+of its supplied start, else of its supplied non-empty end. A patch carrying
+both bounds sends that mode as `isAllDay` beside them. A patch carrying fewer
+is `Unsupported` when its requested mode differs from the fetched item's own
+`isAllDay` (absent read as timed, as the read projection shows it), as on
+Google: Graph needs an all-day event's two bounds at midnight in one zone and a
+timed one's clocks stated, and filling the missing bound from the fetched
+event would choose a zone, span and series anchor nobody chose, from a
+UTC-projected read that does not establish a stored all-day bound's civil
+date. An Outlook editor holds both bounds while "All day" is toggled and can
+restate them. A partial patch in the stored mode sends no `isAllDay`, so a
+conversion made between the fetch and the write is not undone by a flag
+alone; a startless recurrence replacement is therefore always in the stored
+mode, and its timed `UNTIL` is judged against the stored clock.
 Graph and public-folder EWS reads retain provider timezone names, while range
 and recurrence writers consume the shared parsed clock rather than re-parsing
 its spelling. An `EventId` without

@@ -1051,10 +1051,11 @@ struct CurrentSeries<'a> {
 impl CurrentSeries<'_> {
     /// The anchor of a rule replacing this series' rule without moving its
     /// start: the fetched event start, the rule's DTSTART (see
-    /// `RecurrenceAnchor::of_stored_start`). `all_day` is the patch's own
-    /// all-day mode where it sets one. `None` when the series has no range or
-    /// the start cannot be decoded.
-    fn start_anchor(&self, all_day: Option<bool>) -> Option<RecurrenceAnchor> {
+    /// `RecurrenceAnchor::of_stored_start`), in the stored mode: a startless
+    /// patch cannot change the mode (`graph_event_from_patch` refuses that),
+    /// so a timed `UNTIL` is judged against the clock the series keeps. `None`
+    /// when the series has no range or the start cannot be decoded.
+    fn start_anchor(&self) -> Option<RecurrenceAnchor> {
         let range = self.recurrence?.range.as_ref()?;
         let start = self.start?;
         let stored_all_day = self.is_all_day.unwrap_or(false);
@@ -1066,7 +1067,6 @@ impl CurrentSeries<'_> {
             range.recurrence_time_zone.clone(),
             (start.date_time.as_deref()?, start.time_zone.as_deref()),
             stored_all_day,
-            all_day.unwrap_or(stored_all_day),
         )
     }
 
@@ -1135,7 +1135,7 @@ fn patch_recurrence(
             RecurrenceAnchor::in_series_zone(start, &series.zone()).map_err(refuse)?
         }
         (Some(start), None) => RecurrenceAnchor::from_event_time(start).map_err(refuse)?,
-        (None, Some(_)) => series.start_anchor(patch.is_all_day).ok_or_else(|| {
+        (None, Some(_)) => series.start_anchor().ok_or_else(|| {
             unsupported_error(
                 operation,
                 "Graph recurrence replacement needs the event's start date in the series' time \
@@ -1236,14 +1236,37 @@ fn graph_event_from_patch(
     // patch it leaves the stored end alone, so it is dropped here before it
     // can drive the all-day inference or be sent as `dateTime: ""`.
     let end = patch.end.as_ref().filter(|time| !is_blank_time(time));
-    let effective_all_day = patch.is_all_day.unwrap_or_else(|| {
+    let requested_all_day = patch.is_all_day.or_else(|| {
         patch
             .start
             .as_ref()
             .map(EventTime::is_all_day)
             .or_else(|| end.map(EventTime::is_all_day))
-            .unwrap_or(false)
     });
+    // The fetched item's own mode, read as timed when Graph omits it, which
+    // is how the read projection showed it to the consumer.
+    let stored_all_day = series.is_all_day.unwrap_or(false);
+    let both_bounds = patch.start.is_some() && end.is_some();
+    // A mode change needs both bounds on the wire: Graph wants an all-day
+    // event's start and end at midnight in one zone, and turning one timed
+    // leaves its clocks unsaid. Synthesizing the missing bound from the
+    // fetched event would choose a zone, a span and (on a series) a range
+    // anchor nobody chose, and the UTC-projected read of a stored all-day
+    // bound does not establish its civil date. So a partial conversion is
+    // `Unsupported`, as on Google: the patch is valid shared input another
+    // provider applies, and an Outlook editor holds both bounds while the
+    // user toggles "All day" and can restate them.
+    if !both_bounds
+        && let Some(requested) = requested_all_day
+        && requested != stored_all_day
+    {
+        return Err(unsupported_error(
+            AccountOperation::EventUpdate,
+            "Graph event all-day/timed change needs both start and end in the same patch"
+                .to_string(),
+        ));
+    }
+    let effective_all_day = requested_all_day.unwrap_or(stored_all_day);
     // The recurrence is anchored on the start as it is sent, after the
     // all-day conversion: a date sent as a timed midnight, or a timed value
     // sent as a date, sits on the date it is emitted with.
@@ -1252,12 +1275,11 @@ fn graph_event_from_patch(
         .as_ref()
         .map(|time| time.converted(effective_all_day));
     let recurrence = patch_recurrence(patch, emitted_start.as_ref(), series)?;
-    // Only emit `isAllDay` when the patch actually touches a time field
-    // (or set it explicitly): a metadata-only patch must not flip the
-    // event's all-day state as a side effect.
-    let is_all_day_out = patch
-        .is_all_day
-        .or_else(|| (patch.start.is_some() || end.is_some()).then_some(effective_all_day));
+    // `isAllDay` goes out only beside both bounds. A partial patch has been
+    // checked to keep the stored mode, so restating the flag would only let a
+    // conversion made between the fetch and this write be undone by a flag
+    // alone; a metadata-only patch never flips the mode as a side effect.
+    let is_all_day_out = both_bounds.then_some(effective_all_day);
     Ok(GraphEventPatch {
         subject: patch.title.clone().map(|value| match value {
             Some(value) => Value::String(value),
@@ -2183,16 +2205,15 @@ mod tests {
     }
 
     #[test]
-    fn date_only_start_patch_infers_all_day_flag() {
-        // A date-only start with no explicit is_all_day must emit
-        // isAllDay:true alongside the midnight dateTime, else Graph keeps
+    fn date_only_bounds_patch_infers_all_day_flag() {
+        // Date-only bounds with no explicit is_all_day must emit
+        // isAllDay:true alongside the midnight dateTimes, else Graph keeps
         // the event timed at midnight.
+        let date = |value: &str| EventTime::from_observed(value.to_string(), Some("UTC".into()));
         let patch = graph_event_from_patch(
             &EventPatch {
-                start: Some(EventTime::from_observed(
-                    "2026-06-02".to_string(),
-                    Some("UTC".to_string()),
-                )),
+                start: Some(date("2026-06-02")),
+                end: Some(date("2026-06-03")),
                 ..EventPatch::default()
             },
             CurrentSeries::default(),
@@ -2210,7 +2231,7 @@ mod tests {
     }
 
     #[test]
-    fn timed_start_patch_does_not_set_all_day() {
+    fn timed_start_patch_keeps_the_stored_mode_without_restating_it() {
         let patch = graph_event_from_patch(
             &EventPatch {
                 start: Some(EventTime::from_observed(
@@ -2219,11 +2240,93 @@ mod tests {
                 )),
                 ..EventPatch::default()
             },
-            CurrentSeries::default(),
+            CurrentSeries {
+                is_all_day: Some(false),
+                ..CurrentSeries::default()
+            },
         )
         .expect("patch payload");
         let value = serde_json::to_value(&patch).expect("patch json");
-        assert_eq!(value.get("isAllDay"), Some(&json!(false)));
+        assert!(value.get("start").is_some());
+        assert_eq!(value.get("isAllDay"), None);
+    }
+
+    /// A mode change without both bounds would send `isAllDay` beside at most
+    /// one bound, which Graph refuses or fills with times nobody chose. A
+    /// partial edit in the stored mode and a flag restating it stay writable.
+    #[test]
+    fn a_partial_all_day_or_timed_conversion_is_refused() {
+        let date = |value: &str| EventTime::from_observed(value.to_string(), Some("UTC".into()));
+        let timed = CurrentSeries {
+            is_all_day: Some(false),
+            ..CurrentSeries::default()
+        };
+        let all_day = CurrentSeries {
+            is_all_day: Some(true),
+            ..CurrentSeries::default()
+        };
+        let refusals = [
+            (
+                EventPatch {
+                    is_all_day: Some(true),
+                    ..EventPatch::default()
+                },
+                timed,
+            ),
+            (
+                EventPatch {
+                    is_all_day: Some(false),
+                    ..EventPatch::default()
+                },
+                all_day,
+            ),
+            (
+                EventPatch {
+                    end: Some(date("2026-06-03")),
+                    ..EventPatch::default()
+                },
+                timed,
+            ),
+            (
+                EventPatch {
+                    start: Some(date("2026-06-02")),
+                    ..EventPatch::default()
+                },
+                CurrentSeries::default(),
+            ),
+            (
+                EventPatch {
+                    end: Some(date("2026-06-03T10:00:00")),
+                    ..EventPatch::default()
+                },
+                all_day,
+            ),
+        ];
+        for (patch, series) in refusals {
+            let error = graph_event_from_patch(&patch, series).expect_err("partial conversion");
+            assert_eq!(
+                error.kind(),
+                &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+            );
+        }
+        let restated = graph_event_from_patch(
+            &EventPatch {
+                is_all_day: Some(true),
+                end: Some(date("2026-06-04")),
+                ..EventPatch::default()
+            },
+            all_day,
+        )
+        .expect("same-mode end edit");
+        let value = serde_json::to_value(&restated).expect("patch json");
+        assert_eq!(value.get("isAllDay"), None);
+        assert_eq!(
+            value
+                .get("end")
+                .and_then(|end| end.get("dateTime"))
+                .and_then(Value::as_str),
+            Some("2026-06-04T00:00:00.0000000")
+        );
     }
 
     #[test]
@@ -2782,8 +2885,14 @@ mod tests {
             time_zone: Some("Pacific Standard Time"),
             ..CurrentSeries::default()
         };
+        // A start-only patch keeps the stored mode, so each case runs
+        // against a series already in the mode it emits.
         let all_day = utc_start("2026-03-09");
-        let patch = graph_event_from_patch(&all_day, series).expect("patch payload");
+        let stored_all_day = CurrentSeries {
+            is_all_day: Some(true),
+            ..series
+        };
+        let patch = graph_event_from_patch(&all_day, stored_all_day).expect("patch payload");
         assert_eq!(range_start(&patch), Some("2026-03-09"));
 
         let timed = EventPatch {

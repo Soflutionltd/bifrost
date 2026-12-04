@@ -346,10 +346,10 @@ impl RecurrenceAnchor {
     /// DTSTART, read as its date and time of day in the series zone.
     /// `stored_start` is that start, a wall clock in its own `timeZone` (UTC
     /// under the read's `Prefer`). It is decoded under the event's fetched
-    /// all-day mode (`stored_all_day`), since that is how Graph wrote it;
-    /// `all_day` is the patch's effective mode, which only decides the clock
-    /// a timed `UNTIL` is judged against (midnight for all-day, none when a
-    /// stored all-day start turns timed).
+    /// all-day mode (`all_day`), since that is how Graph wrote it, and that
+    /// mode also decides the clock a timed `UNTIL` is judged against
+    /// (midnight for all-day): a patch that does not restate the start cannot
+    /// change the mode, since a partial all-day/timed conversion is refused.
     ///
     /// The stored range start is not the anchor. Graph may hold one earlier
     /// than the event start, and a replacement anchored there would let
@@ -362,11 +362,10 @@ impl RecurrenceAnchor {
         series: &SeriesZone,
         zone_name: Option<String>,
         stored_start: (&str, Option<&str>),
-        stored_all_day: bool,
         all_day: bool,
     ) -> Option<Self> {
         let (value, zone) = stored_start;
-        let (date, clock) = if stored_all_day {
+        let (date, clock) = if all_day {
             (parse_start_date(value)?, civil::Time::midnight())
         } else {
             let local: civil::DateTime = value.parse().ok()?;
@@ -375,18 +374,11 @@ impl RecurrenceAnchor {
             let there = series.zone.as_ref()?.to_datetime(instant);
             (there.date(), there.time())
         };
-        let clocks = if all_day {
-            vec![civil::Time::midnight()]
-        } else if stored_all_day {
-            Vec::new()
-        } else {
-            vec![clock]
-        };
         Some(Self {
             start: date,
             zone: series.zone.clone(),
             zone_name,
-            clocks,
+            clocks: vec![clock],
         })
     }
 }

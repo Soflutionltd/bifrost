@@ -3180,14 +3180,6 @@ checkpoint has already been ruled out as a resume position, so reading it costs
 a round trip whose answer is discarded and whose failure logged a "resume read
 failed" degrade for a walk that was starting over regardless.
 
-**One recorded gap.** A receiver dropped between `detach`'s drain of the
-request set and the slot being dropped records a request nobody can act on,
-because the writer is gone. The cost is the ordinary one for an unrepaired
-loss on an `OpenPages` scope: the next attach resumes past the hole. The
-ruling is to close it by contract (a page delivered but unacknowledged at
-detach is the consumer's to have persisted or to forfeit, as at a crash) and
-it is not yet built.
-
 Two consumer-visible answers describe one durable outcome: an acknowledgement
 that lands after the pre-retry discard is refused as an unknown publication,
 one a moment earlier is answered `Ok` with the row withheld. In both cases
