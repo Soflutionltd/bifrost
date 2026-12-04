@@ -3256,6 +3256,84 @@ async fn a_restart_superseded_during_its_hold_gives_up_without_pausing() {
     );
 }
 
+/// Install a replacement and publish its generation, as a cutover does.
+fn install_and_publish_successor(ctx: &RecoveryContext<'_>) {
+    install_successor(ctx);
+    ctx.account_generation_tx
+        .send_replace(ctx.current.load().generation());
+}
+
+/// A restart waiting out a hold declines the moment another replacement
+/// publishes, instead of holding the serial listener for the rest of the hold.
+///
+/// Ablation: dropping the race around the pacing wait makes the restart wait
+/// out the allowance.
+#[tokio::test(start_paused = true)]
+async fn a_restart_superseded_while_it_waits_out_a_hold_declines_at_once() {
+    let factory = Arc::new(CountingQueue {
+        inner: common::StubFactory::queue(vec![Arc::new(account()), Arc::new(account())]),
+        opens: AtomicUsize::new(0),
+    });
+    let fixture = Fixture::new(Arc::<CountingQueue>::clone(&factory)).await;
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    ctx.throttles.record(
+        ThrottleKey::Account(fixture.id.clone()),
+        tokio::time::Instant::now() + Duration::from_secs(600),
+    );
+    let restart = restart_account(&ctx);
+    tokio::pin!(restart);
+    tokio::select! { biased; _ = &mut restart => panic!("restart must wait out the hold"), () = turns() => {} }
+    let started = tokio::time::Instant::now();
+    {
+        let _reopen = ctx.reopen_lock.lock().await;
+        install_and_publish_successor(&ctx);
+    }
+    assert!(restart.await.is_none());
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "a stale restart paid the hold"
+    );
+    assert_eq!(factory.opens.load(Ordering::SeqCst), 1);
+    assert!(ctx.control.begin_activity().is_some());
+}
+
+/// A restart parked on a consumer pause declines when another replacement
+/// publishes during the pause, and the pause stays in force.
+///
+/// Ablation: dropping the race around the pause wait leaves the restart
+/// parked until resume.
+#[tokio::test(start_paused = true)]
+async fn a_restart_superseded_while_paused_declines_and_keeps_the_pause() {
+    let factory = Arc::new(CountingQueue {
+        inner: common::StubFactory::queue(vec![Arc::new(account()), Arc::new(account())]),
+        opens: AtomicUsize::new(0),
+    });
+    let fixture = Fixture::new(Arc::<CountingQueue>::clone(&factory)).await;
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    ctx.control
+        .engine_pause(crate::PauseReason::ConsumerRequested);
+    let restart = restart_account(&ctx);
+    tokio::pin!(restart);
+    tokio::select! { biased; _ = &mut restart => panic!("restart must wait for resume"), () = turns() => {} }
+    {
+        let _reopen = ctx.reopen_lock.lock().await;
+        install_and_publish_successor(&ctx);
+    }
+    tokio::select! {
+        biased;
+        restarted = &mut restart => assert!(restarted.is_none()),
+        () = turns() => panic!("a superseded restart stayed parked on the pause"),
+    }
+    assert_eq!(factory.opens.load(Ordering::SeqCst), 1);
+    assert!(
+        ctx.control.begin_activity().is_none(),
+        "the pause was lifted"
+    );
+}
+
 /// Fails every replacement open, the last one only once the test releases it.
 struct LastOpenGated {
     initial: Arc<common::StubAccount>,

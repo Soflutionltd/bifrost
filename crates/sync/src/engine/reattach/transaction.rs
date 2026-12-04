@@ -1529,7 +1529,8 @@ pub(in crate::engine) async fn restart_account_watching(
     // Only the generation is read here; the attribution and presence checks
     // are not monotone (`ScopePresence::Absent` can become satisfied again)
     // and stay under the lock below. A supersession landing while a wait is
-    // already running is still waited out; nothing here wakes it.
+    // running ends that wait too: every wait before the lock is raced
+    // against it through `unless_replaced`.
     let replaced = || ctx.current.load().generation() != baseline;
     'restart: while attempt < REOPEN_RETRY_BUDGET.0 {
         if replaced() {
@@ -1537,20 +1538,28 @@ pub(in crate::engine) async fn restart_account_watching(
         }
         // A consumer pause is a quiescence boundary. Keep this recovery
         // request queued until resume instead of opening a replacement while
-        // the account has promised to be idle.
-        if !ctx.control.wait_until_running(&ctx.shutdown).await {
+        // the account has promised to be idle. A replacement installed
+        // during the pause declines it: the pause stays in force, and resume
+        // does not carry a restart of an incarnation that is gone.
+        if !unless_replaced(ctx, baseline, ctx.control.wait_until_running(&ctx.shutdown)).await? {
             return None;
         }
         if attempt > 0 && pacing.local_deadline.is_none() {
             let sleep_for = backoff.record_failure(crate::backoff::jitter_seed());
-            if !sleep_unless_shutdown(sleep_for, &ctx.shutdown).await {
+            if !unless_replaced(
+                ctx,
+                baseline,
+                sleep_unless_shutdown(sleep_for, &ctx.shutdown),
+            )
+            .await?
+            {
                 return None;
             }
         }
         if replaced() {
             return None;
         }
-        if let Err(error) = pacing.wait(ctx, None, None).await {
+        if let Err(error) = unless_replaced(ctx, baseline, pacing.wait(ctx, None, None)).await? {
             if matches!(error, Error::WaitBudgetExhausted) {
                 give_up(ctx, baseline, GiveUp::WaitBudget).await;
             }
@@ -1563,11 +1572,21 @@ pub(in crate::engine) async fn restart_account_watching(
         if boundary.peek() != BoundaryRequest::Run {
             continue 'restart;
         }
-        let reopen_guard = tokio::select! {
-            biased;
-            () = ctx.shutdown.cancelled() => return None,
-            _ = boundary.changed() => continue 'restart,
-            guard = Arc::clone(&ctx.reopen_lock).lock_owned() => guard,
+        // Queued here, the restart can see another cutover take the lock
+        // first, swap and publish, then run its tail with the lock still
+        // held; the race declines as soon as the publication lands.
+        let locking = async {
+            tokio::select! {
+                biased;
+                () = ctx.shutdown.cancelled() => None,
+                _ = boundary.changed() => Some(None),
+                guard = Arc::clone(&ctx.reopen_lock).lock_owned() => Some(Some(guard)),
+            }
+        };
+        let reopen_guard = match unless_replaced(ctx, baseline, locking).await? {
+            None => return None,
+            Some(None) => continue 'restart,
+            Some(Some(guard)) => guard,
         };
         // A failure attributed to a scope lifecycle that has since ended (a
         // deferred walk whose scope was deleted or quarantined) must not
@@ -1760,6 +1779,44 @@ fn superseded(ctx: &RecoveryContext<'_>, baseline: crate::types::AccountGenerati
         || stale_attribution(ctx, &bifrost_types::EngineDirective::RestartAccount)
 }
 
+/// Run `wait` unless another replacement takes the account off `baseline`
+/// first, in which case the wait is dropped and `None` returned. Every wait
+/// it wraps is cancel-safe here: a dropped wait owns nothing shared, and the
+/// restart that dropped it ends, discarding its pacing state.
+///
+/// Woken by the account generation's publication, which the cutover sends
+/// after its swap with no await between them, and decided by the installed
+/// generation, not the published one: an unstamped baseline sampled between
+/// a swap and its publication already names the new incarnation, and the
+/// published value would still read as moved. The check runs before the
+/// first await, so a swap that preceded the subscription is not missed.
+/// Residual: a panic unwinding between the swap and the publication leaves a
+/// waiter that already checked unwoken; a timed wait still ends on its clock,
+/// but the pause wait stays parked until resume, shutdown or a later
+/// publication.
+async fn unless_replaced<F: std::future::Future>(
+    ctx: &RecoveryContext<'_>,
+    baseline: crate::types::AccountGeneration,
+    wait: F,
+) -> Option<F::Output> {
+    let mut published = ctx.account_generation_tx.subscribe();
+    let lands = async {
+        if published
+            .wait_for(|_| ctx.current.load().generation() != baseline)
+            .await
+            .is_err()
+        {
+            // The slot owns the sender for as long as a restart can run.
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = lands => None,
+        output = wait => Some(output),
+    }
+}
+
 /// Give up a restart whose wait allowance or retry budget ran out: report the
 /// exhaustion and pause the account, unless the request has been superseded
 /// meanwhile, in which case the account that replaced it is left running. The
@@ -1771,10 +1828,17 @@ async fn give_up(
     baseline: crate::types::AccountGeneration,
     why: GiveUp,
 ) {
-    let _reopen_guard = tokio::select! {
-        biased;
-        () = ctx.shutdown.cancelled() => return,
-        guard = ctx.reopen_lock.lock() => guard,
+    let locking = async {
+        tokio::select! {
+            biased;
+            () = ctx.shutdown.cancelled() => None,
+            guard = ctx.reopen_lock.lock() => Some(guard),
+        }
+    };
+    // A replacement holding the lock ahead of this give-up declines it as
+    // soon as it publishes, rather than after its tail releases the lock.
+    let Some(Some(_reopen_guard)) = unless_replaced(ctx, baseline, locking).await else {
+        return;
     };
     if superseded(ctx, baseline) {
         return;

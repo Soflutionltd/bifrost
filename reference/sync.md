@@ -3656,10 +3656,14 @@ is announced once the restart has installed the replacement, before the tail,
 and never for a request the restart declined as stale or abandoned after its
 budget. A request already stale is declined under the reopen lock before the
 restart. The restart itself declines, without the lock, when the installed
-generation has moved off its target before its pause gate or its pacing wait
-(the generation never returns once moved, so a stale read is final); a
-supersession landing while one of those waits is running is still waited out,
-and the locked check after it declines then. A capability downgrade is announced when its
+generation has moved off its target, and every wait it makes before taking
+the lock (the pause gate, the backoff, the pacing wait, the reopen-lock queue,
+and the give-up's own lock queue) is raced against the account generation's
+publication, so a supersession landing during one ends it at once (the
+generation never returns once moved, so a stale read is final). The decision
+reads the installed generation, not the published value, and the locked
+checks stay for a swap that lands after the race was polled and for scope
+attribution. A capability downgrade is announced when its
 restart passes its recheck under the scope's owner, or when a cursorless scope's obligation is parked, since
 the parked restart that runs after resume announces nothing; a registered
 scope declined or deferred is announced by the repair its poll's re-raise
