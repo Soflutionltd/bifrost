@@ -271,49 +271,44 @@ face.
   admission trigger (a fresh definitive refusal as an eligibility rule, and a
   route back into admission when access returns), distinct from the deferral
   evidence of a reader, purge or capacity wait.
-- **Gmail answers an all-refused push ask with `Err`.**
-  `crates/google/src/account/push.rs` (`push_subscribe`) refuses a nonempty
-  list holding only non-`Account` scopes with the first scope's error, though
-  the same scopes go on the failed lane beside `CursorScope::Account`. The
-  `push_subscribe` contract in `crates/types/src/account.rs` now makes a
-  request whose every scope is refused for its own reason a handle-less `Ok`
-  (Graph, IMAP and JMAP answer so), so Gmail loses the other verdicts and
-  `Engine::subscribe_push` records no intent for it. Found by the cold review
-  of the Graph all-refused change; the crate was owned by another agent then.
-- **Sync comments still describe the old push-handle premises.**
-  `crates/sync/src/engine/reattach/transaction.rs` (the RETRY ask) says Graph
-  answers an all-refused ask with `Err`, which is now true only for an
-  operational fault; `crates/sync/src/engine/reattach/guard.rs` says Graph,
-  IMAP and JMAP keep handle state in the instance so a retry on a newer one is
-  a no-op, which was never true for Graph (handles carry subscription ids)
-  and is true for IMAP and JMAP only now that their handles are random; and
-  `reference/sync.md` (orphan retry, "accepted limit") says IMAP and JMAP
-  answer an unknown handle without touching the wire, which JMAP now does but
-  did not. Reword to the per-provider facts in `reference/graph.md`,
-  `reference/imap.md` and `reference/jmap.md`.
-- **A partly translated EWS subscribe hides an outage or lost authorization
-  from the reopen.** `crates/graph/src/account/push/ews.rs` registers the
-  translated scopes and returns `Ok` with the failed chunks' transport,
-  throttle or `AuthLost` errors on the failed lane. Reopen's RECREATE ask
-  (`crates/sync/src/engine/reattach/transaction.rs`) reads only the handle,
-  so it commits degraded push with no reauthorization prompt and no pacing,
-  and the failed scopes wait for the next reopen. Predates the all-refused
-  change (which only fixed the zero-success case). Either the provider fails
-  the request when an operational fault touched coverage the caller held, or
-  the engine reads failed-lane recovery on RECREATE.
-- **Two throttled EWS chunks promote the lower position's hold, not the
-  longer one.** `promotion_rank` in `crates/graph/src/account/push/common.rs`
-  prefers a throttled failure but breaks ties by submission position, and the
-  engine paces only from the promoted error's own hold, so a longer
-  `Retry-After` on the other chunk is lost. Narrow; merge holds or rank by
-  hint if it is ever seen.
-- **IMAP `push_subscribe` answers an empty scope list `Ok` and commits before
-  validating its ledger.** `crates/imap/src/account/push.rs` returns a
-  handle-less `Ok` for `[]`, where the trait reserves `Err` for an empty list
-  (Graph and JMAP refuse it), and inserts the subscription and wakes workers
-  before `finalize` and `PushSubscription::new`, so their (currently
-  unreachable) failure would return `Err` over a live watch. Reported by the
-  spar on the push-handle change.
+- **An EWS push `Err` carries only one hold target.** EWS subscribe now fails
+  the whole request on any operational translation fault and promotes the
+  longest throttle wait (`promotion_rank`, `crates/graph/src/account/push/common.rs`),
+  but the engine records holds per target from the promoted error alone
+  (`AccountError::throttle_holds` reads partial-commit legs, not `chain()`
+  causes), so a sibling's hold on a DIFFERENT budget, or every sibling hold
+  when `AuthLost` is promoted, is lost. Carrying siblings as effectless
+  `PartialCommit` legs would deliver them but changes the recovery projection
+  (an omitted-answer leg beside a 429 must not turn the headline terminal);
+  needs a bifrost-types look. Reported by the spar on the push-resolution
+  change.
+- **EWS translation trusts duplicate and ambiguous per-id answers.**
+  `reconcile_translated_ews_scopes` (`crates/graph/src/account/push/ews.rs`)
+  collapses duplicate answers for one id last-wins, accepts a non-blank
+  `targetId` even when the same answer carries `errorDetails`, and treats any
+  non-blank `errorDetails` code or message as a standing refusal, though a
+  transient per-id code would be an outage. Since a refusal is `Ok` and an
+  operational fault is `Err`, a misread answer decides whether a reopen
+  retries. Reported by the spar on the push-resolution change.
+- **A persistently omitted EWS translation can pause the account.** An
+  operational translation fault now fails the whole EWS subscribe, so a
+  reopen's recreate ask aborts while Graph keeps omitting one id, and
+  repeated aborts can exhaust the reopen restart budget
+  (`crates/sync/src/engine/reattach/transaction.rs`) rather than leaving the
+  account polling. Accepted as the cost of not hiding outages; an engine-side
+  bound for a provider-attributed contract violation would close it.
+- **Sync push test stubs still model Graph all-refused as `Err`.**
+  `crates/sync/tests/common/mod.rs` (`scripted_push_subscribe`,
+  `all_refused_is_err`) and `crates/sync/tests/reopen_push_intent.rs` say
+  "as Graph does"; no provider answers a pure refusal with `Err` now (Gmail
+  was the last). The flag still models an operational `Err`, so reword, not
+  delete. Same family as the sync push-handle comments entry.
+- **JMAP inner push `subscribe` still answers unmappable scopes with `Err`.**
+  `crates/jmap/src/sync/push.rs` returns `no_mappable_push_scopes()` while the
+  outer `push_subscribe` (`crates/jmap/src/sync/account.rs`) answers
+  all-unroutable as a handle-less `Ok`; an empty scope list reaches the inner
+  `Err` past both outer guards (the right answer, by an untested route).
+  Untraced whether the outer filter and `data_type_for_scope` can disagree.
 - **A queued push or deferred-walk `DisableScope` can still quarantine a
   cursor restored since.** Poll and push-reconciler drives now stamp
   `Stamp::Scope` (scope incarnation and epoch, `reference/sync.md`), so their
@@ -528,15 +523,6 @@ Narrow edge cases, audits with no known defect, and design work.
   the retention sweep's `PageRange` / `ProviderRegion` arms scan their scope's
   targets. Fine while one scope holds few same-kind proofs; revisit if a
   provider makes one bucket large.
-- **A standalone writer's generation allocator is not seeded from its
-  ledger.** `WriterHandle::spawn` (`crates/sync/src/engine/writer/handle.rs`)
-  takes the allocator `SyncControl::new` starts at zero, and the writer's lazy
-  ledger load (`crates/sync/src/engine/writer/mod.rs`) never raises it, while
-  engine-managed attach seeds it through `restore_proof_order`. Split residue
-  now raises the floor itself before minting, so the repair path is safe; any
-  other generation issued on that path sits below restored debt and cannot
-  discharge it. Found by the split-residue review; seed at the lazy load.
-
 - **Graph `close` cannot certify late EWS releases.** A `PushTasks::join`
   covers the tasks tracked when it starts and gives up waiting after five
   seconds while the tasks keep running; a Subscribe answered after close
@@ -668,11 +654,6 @@ Narrow edge cases, audits with no known defect, and design work.
   ids) can only be lifted by declaring accepted loss, though the replacement
   walk might find no loss at all. A "re-observe" decision that returns the
   incident to `Undecided` would let the walk run without waiving anything.
-- **`BarrierIncident::resume_from` promises more than its producer
-  establishes.** Its doc says it is "where a later walk resumes from", but
-  `InventoryWalk` fills it with the walk's last ACCEPTED checkpoint, which may
-  never have been acknowledged by a consumer, and no engine path reads it.
-  Either make it acknowledged progress or document it as an observed position.
 - **A terminal checkpoint and the announcement before it are still two
   records.** The live drive's pair now goes out in one fenced send under one
   delivery lock (`crates/sync/src/delivery/mod.rs`

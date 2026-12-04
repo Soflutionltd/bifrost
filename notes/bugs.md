@@ -302,60 +302,56 @@ generation). Needs a multi-observation entry (each observation's domain and
 target, a repair binding to one, discharge only when all are accounted for),
 which touches the ledger codec.
 
-## BUG-504 - A page proof claims the whole domain for the part of it a walk has covered
+## BUG-516 - A walk's proof can be acknowledged by a receiver that missed its earlier pages
 
-**Reported by:** the walk-generation ordering ruling (traced from source in
-codex spar 01a23e28, not reproduced).
+**Reported by:** the page-proof fix (codex spars 01a23e47 and 01a23e54,
+traced from source, not reproduced; predates that fix).
 
-`DebtLedger::record_proof` (`crates/sync/src/cursor/ledger.rs`) discharges any
-open entry whose domain a `Complete` report's domain covers, at an equal or
-newer generation. That is only sound if the domain is covered by what the
-acknowledged enumeration actually walked. Two producers report more:
+A proof is admitted when a receiver acknowledges the publication it rides
+(`engine/writer/acknowledge.rs` `persist_ack_request`), which proves that
+receiver committed that publication, not the walk's earlier pages. Receiver A
+holds or loses an earlier data page (the departure sweep in
+`PendingCoverage::sweep_undelivered` records the loss for backfill only),
+receiver B subscribes before the walk ends, and B acknowledges the proof:
+the backfill runner's last data page (`BackfillRunner::run_partition`) or
+fusion's terminal `Done` (`InventoryFusion::run_stream_with`, whose
+checkpointless pages carry no receipt at all). The ledger discharges debt the
+lost page was the delivery of; the backfill marker's later
+undelivered-watermark refusal and resume-row discard do not undo it. Fix
+direction: bind a proof to the data publications it depends on, through
+supersession folding and receipt replay, and admit it only when they are
+durably acknowledged or the walk's loss watermark is unchanged at the
+acknowledgement.
 
-- IMAP inventory (`crates/imap/src/account/inventory.rs`, the stream adapter)
-  stamps each page with only the obligations drained since the previous page,
-  over the whole folder or UID-window domain. Page 2 `Degraded(k)` then page 3
-  `Complete(folder)` at the same generation durably discharges `k`; so does a
-  LATER walk's clean early page before it reaches `k`. The fixed backfill plan
-  rewalks the partition after an interruption, so the repair obligation is
-  erased rather than the object made unreachable, but nothing re-raises it
-  until a walk reaches `k` again and the repair planner stops selecting it.
-- Graph REST inventory (`crates/graph/src/account/inventory.rs` `coverage_of`,
-  `delta.rs`) resumes a delta walk from an acknowledged next link at a fresh
-  generation and still reports `Full`. A waived barrier crossed before the
-  resume becomes a waived, unresolved entry behind the resume point, and the
-  resumed walk's first clean page marks it discharged: a coverage record
-  claiming proof for accepted loss. No unwaived object debt was found on that
-  path (Graph REST raises only an id-less barrier).
-- Gmail and Graph report every page over `CoverageDomain::full(scope)`, so a
-  clean first page records `Full` at the walk's generation for a prefix. If
-  another open target keeps that proof retained, debt the same walk raises on
-  a later page is discharged by it at the next proof sweep in the scope (the
-  earlier-proof order of the same over-claim). Not traced to a sweep trigger
-  in a bundled flow.
+## BUG-517 - A multi-batch backfill partition resumes past its end after one acknowledged batch
 
-Strict generation ordering was weighed and refused: it closes neither case
-(the next walk's prefix over-claims at a newer generation). The fix is on the
-producer side, a `Complete` domain that describes what this walk covered
-(cumulative obligations at least, and a domain bounded by the resume point
-and the acknowledged boundary), or an engine rule that a page report proves
-only the prefix it rides.
+**Reported by:** the page-proof fix (codex spar 01a23e47, traced from source,
+not reproduced).
 
-## BUG-505 - A region recovery whose entries never reached a consumer still discharges the region
+Every batch of one partition mints its `BackfillCheckpoint` under the same
+partition key (`backfill/runner.rs` `HeldPage::publish`), and
+`backfill/plan.rs` `open_pages_resume` resumes at a stored `page:F:T` row's
+`T`. For a provider that yields several batches per page window,
+acknowledging batch one and crashing before `Done` lets the next attach skip
+the rest of `[F,T)`. Reserve the resume-past-`T` row for a delivery-verified
+terminal boundary, or store progress that resumes inside the partition.
 
-**Reported by:** the split-residue fix (latent: no bundled provider emits
-`RegionRecovered`; traced from source in codex spar 01a23e28).
+## BUG-518 - Graph calendar backfill can discharge debt outside the window it read
 
-`crates/sync/src/repair.rs` turns `InventoryRepairOutcome::RegionRecovered {
-entries, proof }` into the same `RepairResolution::Replaced` a proof-only
-`Replaced` outcome produces, and queues the entries' ids for publication. When
-no numbered receiver takes them, the writer applies the resolutions with
-`published_and_acknowledged = false`
-(`crates/sync/src/engine/writer/repair.rs`), and only `Recovered` checks that
-flag: the `ExactReplay`, `CoveredBy` or `Partitioned` proof discharges the
-region although the recovered objects were never delivered. The resolution
-needs to say whether its proof depends on delivering recovered ids, and such a
-proof must wait for the acknowledgement as `Recovered` does.
+**Reported by:** the page-proof fix (codex spars 01a23e47 and 01a23e54,
+traced from source, not reproduced; predates that fix).
+
+An events scope's inventory is a calendarView delta over a window anchored at
+the walk's start (`GraphScope::delta_path`), reported over the whole scope
+(`coverage_of` in `crates/graph/src/account/inventory.rs`, whose comment
+records why that is right when the walk installs its window as the scope's
+view, as fusion's change cursor does). A backfill walk through the default
+`Account::inventory_partition_stream` persists only a positional backfill
+checkpoint, so the installed change cursor keeps following an older window:
+the backfill's clean completion can discharge debt for an event that has left
+the backfill's window but is still in the installed view, and nothing rereads
+it. Fix direction: report a backfill walk of an events scope over the window
+it queried, or have it reseed the change cursor to the same window.
 
 ## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 
@@ -402,34 +398,33 @@ paths, and the renderer's attachment classification in
 until then). The tolerant inbound `bifrost-mime` parser cannot serve: it
 falls back on malformed input and resolves RFC 2231 parameters.
 
-## BUG-491 - A message declaring binary is sent over DATA by the typed send path
+## BUG-519 - Raw send bytes are classified by declaration, never checked against the wire
 
-**Reported by:** SMTP digest, raw-edit and CTE-case fix (cold review, lateral).
+**Reported by:** the binary-over-BDAT and SMTPUTF8 fix (codex spar
+01a23e44, lateral; traced from source, not reproduced).
 
-`Transport::send` and `AsyncTransport::send` (`crates/smtp/src/transport/mod.rs`)
-format the `Message` and hand the bytes to `send_raw`, which uses DATA. A
-message whose root (or, now that the message gate settles nested transfer
-domains, any part) declares `binary` therefore never gets BDAT with
-`BODY=BINARYMIME`: a binary body holding a NUL is ASCII, so the envelope's
-`!email.is_ascii()` heuristic adds nothing, and one holding a high octet gets
-`BODY=8BITMIME`, which is still wrong for binary. Proposed fix: carry the
-settled root transfer domain on `Message` and have the typed DATA path
-refuse a binary message before submission (or dispatch it to BDAT when the
-server advertises CHUNKING and BINARYMIME), for both traits; the explicit
-`send_raw_bdat` path stays the remedy.
+`EnvelopeBuilder::mail_options` (`crates/smtp/src/transport/smtp/client/envelope.rs`)
+now reads SMTPUTF8 and BINARYMIME needs off the bytes through
+`bifrost_mime::scan_wire_requirements`, but it never checks the physical
+octets against what they declare. Caller-supplied raw bytes with an
+undeclared NUL, a bare CR or an over-998-octet line in a nominally 7bit body
+pass `is_ascii()` and go over DATA; a non-ASCII header octet that is not
+valid UTF-8 (raw Latin-1) gets SMTPUTF8, which does not legalize it (RFC 6532
+section 3.1). The typed builders never produce these. Fix would refuse such
+bytes as `invalid_input` before MAIL FROM; that is a new refusal on the raw
+path and wants its own ruling.
 
-## BUG-495 - An 8bit message/rfc822 part with UTF-8 headers is submitted without SMTPUTF8
+## BUG-520 - A typed multipart's settled domain ignores raw UTF-8 in child part headers
 
-**Reported by:** the attachment-encoding and transfer-domain fix (codex spar
-01a23e27, lateral; traced from source, not reproduced).
+**Reported by:** the binary-over-BDAT and SMTPUTF8 fix (codex spar
+01a23e44, lateral; not reproduced, and not verified that a typed part header
+can carry raw UTF-8).
 
-The SMTP body builders choose 8bit for a `message/rfc822` body or part that
-holds non-ASCII (`crates/smtp/src/message/body.rs`, identity-only automatic
-selection). If those octets are raw UTF-8 in the encapsulated message's
-header fields, that is internationalized header content (RFC 6532 section
-3.7), which needs SMTPUTF8 even with an ASCII envelope. The envelope logic
-(`crates/smtp/src/transport/smtp/client/envelope.rs`, `mail_options`) asks
-for SMTPUTF8 only for a non-ASCII envelope and adds just `BODY=8BITMIME`
-for a non-ASCII message. Candidate fixes: refuse or retype such a part, label
-it `message/global` (which permits base64), or have the typed send path
-request SMTPUTF8 when the message declares internationalized content.
+`settle_transfer_domains` (`crates/smtp/src/message/mimebody.rs`) ranks the
+children's declared Content-Transfer-Encoding only. A child's header section
+is octets of the enclosing multipart body, so a child header holding raw
+UTF-8 (an EAI address field, say) makes a parent declared or filled in as
+`7bit` false. The transaction is still correct (the wire scan requests
+SMTPUTF8 and the non-ASCII bytes infer `BODY=8BITMIME`); the MIME
+declaration is not. First establish whether any typed part header writer
+emits raw UTF-8; if one does, fold the header bytes into the settled domain.
