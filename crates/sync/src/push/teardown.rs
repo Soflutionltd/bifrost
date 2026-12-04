@@ -36,8 +36,11 @@ impl SubscriptionRegistry {
 impl SubscriptionTeardown<'_> {
     /// The caller keeps its record until this future returns. Cancellation must
     /// leave that obligation with its existing guard or registered orphan.
-    /// Only timer retries impose a timeout; replacement cleanup must retain its
-    /// close and subscription obligations until their provider calls answer.
+    /// No timeout here: each caller bounds its own wait. A reattach unwind and
+    /// a dropped reattach's cleanup bound it by the close budget, the timer by
+    /// its longer attempt timeout. A handle whose delete did not answer in
+    /// time stays an obligation: it is retained as an orphan (or counted as
+    /// stranded once detach sealed the registry), never forgotten.
     pub(crate) async fn delete(
         &self,
         account: &dyn Account,

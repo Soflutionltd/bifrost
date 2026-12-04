@@ -21,6 +21,21 @@ use super::*;
 /// synchronous step that removes it. A drop parked inside a delete therefore
 /// leaves that record (and every later one) in the guard, whose `Drop` retires
 /// them; nothing is ever held only by a local that a drop would discard.
+///
+/// Bounded: the whole delete phase shares ONE deadline of `ctx.close_wait`,
+/// because every caller holds the slot's reopen lock, and a provider whose
+/// `push_unsubscribe` never answers would otherwise keep the reattach from
+/// reaching its close, hold detach off the lock, and wedge `restart_account`'s
+/// retry loop. A per-delete bound would not do: a replacement can hold two
+/// handles (the RECREATE and the RETRY asks), so two parked deletes would
+/// spend two intervals under the lock. A delete that times out or panics, and
+/// every handle the deadline leaves untried, is retained as an orphan exactly
+/// like a refused one (or, once detach has sealed the registry, counted as
+/// stranded for the departure to report unconfirmed), so the obligation moves
+/// to the orphan retrier rather than being abandoned. The retention runs here,
+/// under the lock this reattach already holds, which is what orders it against
+/// a later reattach's snapshot. Only an answered refusal carries a local hold
+/// into `pacing`; an unanswered delete supplies none.
 pub(super) async fn unwind_replacement_subscriptions(
     ctx: &RecoveryContext<'_>,
     next: &dyn Account,
@@ -28,15 +43,40 @@ pub(super) async fn unwind_replacement_subscriptions(
     pacing: &mut RepairPacing,
 ) {
     let teardown = ctx.subscriptions.teardown(&ctx.account_id, &ctx.throttles);
+    let deadline = tokio::time::Instant::now() + ctx.close_wait;
     while let Some(front) = replacements.live.first() {
-        let result = teardown.delete(next, &front.handle).await;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            // Taken and transferred in one synchronous step, one debt unit
+            // per handle, so a drop cannot see the tail half-moved.
+            let tail = std::mem::take(&mut replacements.live);
+            let owed = tail.len();
+            teardown.retain_orphans(tail, owed);
+            return;
+        }
+        let deleted =
+            crate::engine::within_caught(deadline - now, || teardown.delete(next, &front.handle))
+                .await;
         // Out of the guard before its debt unit is settled, so a panic in the
         // settlement (a log line) cannot leave the record for the guard's
         // `Drop` to settle a second time.
         let record = replacements.live.remove(0);
-        teardown.settle_replacement(record, &result);
-        if let Err(refusal) = result {
-            pacing.local_deadline = pacing.local_deadline.max(refusal.local_deadline);
+        match deleted {
+            crate::engine::Caught::Answered(result) => {
+                teardown.settle_replacement(record, &result);
+                if let Err(refusal) = result {
+                    pacing.local_deadline = pacing.local_deadline.max(refusal.local_deadline);
+                }
+            }
+            crate::engine::Caught::TimedOut | crate::engine::Caught::Panicked => {
+                tracing::warn!(
+                    target: "bifrost.sync.reopen",
+                    account = ?&ctx.account_id,
+                    timeout = ?ctx.close_wait,
+                    "replacement push teardown did not answer in time; retaining the handle as an orphan"
+                );
+                teardown.retain_orphans(vec![record], 1);
+            }
         }
     }
 }
@@ -572,6 +612,57 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(slot.subscriptions.orphans().len(), 1);
+        engine.detach(&id).await.expect("detach");
+    }
+
+    /// An abort's unwind runs under the reopen lock, so a replacement
+    /// `push_unsubscribe` that never answers must not hold it forever. The
+    /// whole delete phase shares one close budget: the parked first delete
+    /// spends it, the second handle is transferred untried, and both stay
+    /// obligations as orphans rather than vanishing.
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_replacement_unsubscribe_bounds_the_unwind_and_retains_every_handle() {
+        let engine = SyncEngine::builder().build().expect("engine");
+        let id = AccountId("parked-unwind".into());
+        engine
+            .attach(
+                id.clone(),
+                Arc::new(StubFactory::queue(vec![Arc::new(StubAccount::new(vec![]))])),
+            )
+            .await
+            .expect("attach");
+        let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+        let replacement = Arc::new(StubAccount::new(vec![]));
+        *replacement.push_unsubscribe_park.lock().expect("park lock") =
+            Some(Arc::new(tokio::sync::Notify::new()));
+        let writer = slot.writer();
+        let reopen = slot.reopen_lock.lock().await;
+        let ctx = slot.recovery(&writer);
+        let mut guard = ReattachGuard::new(&ctx, Arc::<StubAccount>::clone(&replacement));
+        for name in ["first", "second"] {
+            guard.push(RegisteredSubscription {
+                handle: bifrost_types::SubscriptionHandle(name.into()),
+                scopes: vec![],
+                state: crate::push::subscription::SubscriptionState::Live,
+            });
+        }
+        let started = tokio::time::Instant::now();
+        let mut pacing = RepairPacing::default();
+        unwind_replacement_subscriptions(&ctx, replacement.as_ref(), &mut guard, &mut pacing).await;
+        assert_eq!(started.elapsed(), ctx.close_wait);
+        assert!(guard.live.is_empty());
+        assert_eq!(replacement.push_log.unsubscribed().len(), 1);
+        let mut orphans: Vec<_> = slot
+            .subscriptions
+            .orphans()
+            .into_iter()
+            .map(|record| record.handle.0)
+            .collect();
+        orphans.sort();
+        assert_eq!(orphans, ["first", "second"]);
+        assert!(pacing.local_deadline.is_none());
+        drop(guard);
+        drop(reopen);
         engine.detach(&id).await.expect("detach");
     }
 }

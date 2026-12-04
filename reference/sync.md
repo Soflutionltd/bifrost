@@ -763,7 +763,8 @@ step's await has answered:
   ordinary abort
   empties them through `unwind_replacement_subscriptions` (which removes a
   record only after its delete answered, restoring a refusal as an orphan in
-  the same synchronous step).
+  the same synchronous step, and bounds the whole delete phase by one close
+  budget, retaining an unanswered or untried handle as an orphan).
 - The close owed to an account. Until the swap that is the replacement; the
   swap (`swapped`, with no await after it) hands the guard the previous account
   instead, so a drop between the swap and `previous.close()` closes the old
@@ -3224,9 +3225,21 @@ coverage if registration changed while the delete was pending. Orphan retention
 and detached-provider-expiry diagnostics share the same registry service.
 Snapshot/replace ordering remains the caller's reopen lock, and cancellation
 ownership remains with the existing reattach guard or registered timer row.
-The timer alone retains its five-minute attempt timeout. Applying that timeout
-to replacement cleanup would introduce a new abandonment policy and could
-truncate a provider's multi-id teardown; it is intentionally not generalized.
+The delete itself imposes no timeout; each caller bounds its own wait. The
+timer allows a generous five-minute attempt, because a retry holds no lock and
+a provider's multi-id teardown should be given time to finish. Replacement
+cleanup is bounded by the close budget (`detach_timeout`) instead: a reattach
+unwind runs under the reopen lock, and an unanswered `push_unsubscribe` there
+would otherwise hold the reattach short of its close, hold detach off the lock,
+and stall `restart_account`'s retries. The unwind shares one deadline across
+its whole delete phase rather than one per delete, since a replacement can hold
+two handles (the RECREATE and the RETRY asks); a dropped reattach's cleanup,
+which runs outside the lock, bounds each delete instead. Neither bound abandons
+anything: a handle whose delete timed out or panicked, and on the unwind every
+handle the deadline left untried, is retained as an orphan for the timer (or,
+once detach has sealed the registry, counted as stranded for the departure to
+report unconfirmed). What the unwind does not shorten is the old-handle delete
+loop before the cutover, which still waits on the provider.
 
 The consumer can later call
 `SyncEngine::unsubscribe_push(account)` to walk the handles back
