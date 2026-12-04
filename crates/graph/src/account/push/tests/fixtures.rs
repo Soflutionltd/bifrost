@@ -6,8 +6,6 @@
 //! through the EWS arm. Keeping them in one module is what lets the split
 //! avoid duplicating a fixture whose shape is itself an assertion.
 
-use std::collections::HashMap;
-
 use bifrost_types::{CursorScope, FolderId, ObjectType};
 
 use crate::account::push::common::PushEndpoint;
@@ -108,8 +106,8 @@ pub(super) fn ledger()
 
 /// No translation chunk's POST failed, for the reconciliation tests that
 /// script an answered request.
-pub(super) fn no_chunk_failures() -> HashMap<String, bifrost_types::AccountError> {
-    HashMap::new()
+pub(super) fn no_chunk_failures() -> crate::account::push::ews::TranslationEvidence {
+    crate::account::push::ews::TranslationEvidence::default()
 }
 
 pub(super) fn converted(source_id: &str, target_id: &str) -> TranslatedExchangeId {

@@ -82,9 +82,7 @@ async fn exchange_id_translation_posts_each_wire_chunk_and_accumulates_answers()
         ),
     ]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::EwsStreaming);
-    let translated = translate_ews_scopes(&account, pending, &mut ledger(), &mut Vec::new())
-        .await
-        .expect("wire fan-out translates all folders");
+    let translated = translate_ews_scopes(&account, pending, &mut ledger(), &mut Vec::new()).await;
     assert_eq!(translated.len(), TRANSLATE_EXCHANGE_IDS_MAX_INPUTS + 1);
     let requests = client.take_rest_requests();
     assert_eq!(requests.len(), 2);
@@ -265,6 +263,168 @@ fn a_translation_answer_with_neither_target_nor_error_is_a_contract_violation() 
     }
 }
 
+fn refused(source_id: &str, code: Option<&str>, message: &str) -> TranslatedExchangeId {
+    TranslatedExchangeId {
+        source_id: source_id.to_string(),
+        target_id: None,
+        error_details: Some(ConvertIdError {
+            code: code.map(str::to_string),
+            message: Some(message.to_string()),
+        }),
+    }
+}
+
+/// Reconcile one pending folder against `translated`, returning whether it
+/// subscribed, whether it was filed operational, and its failure if any.
+fn reconcile_one(
+    translated: Vec<TranslatedExchangeId>,
+) -> (bool, bool, Option<bifrost_types::AccountError>) {
+    let mut outcomes = ledger();
+    let mut operational = Vec::new();
+    let resolved = reconcile_translated_ews_scopes(
+        pending(&["rest-inbox"]),
+        translated,
+        &no_chunk_failures(),
+        &mut outcomes,
+        &mut operational,
+    );
+    let outcomes = outcomes
+        .finalize(&push_item_ids(1))
+        .expect("every scope is accounted for");
+    (
+        !resolved.is_empty(),
+        !operational.is_empty(),
+        outcomes
+            .failed()
+            .first()
+            .map(|failure| failure.error.clone()),
+    )
+}
+
+fn is_contract_violation(error: Option<&bifrost_types::AccountError>) -> bool {
+    matches!(
+        error.map(bifrost_types::AccountError::kind),
+        Some(AccountErrorKind::Protocol(
+            ProtocolErrorKind::ContractViolation
+        ))
+    )
+}
+
+/// Agreeing duplicates are one answer; disagreeing ones are a contract
+/// violation (an operational fault), never decided last-wins.
+#[test]
+fn duplicate_translation_answers_count_once_only_when_they_agree() {
+    let (subscribed, operational, _) = reconcile_one(vec![
+        converted("rest-inbox", "ews-inbox"),
+        converted("rest-inbox", "ews-inbox"),
+    ]);
+    assert!(subscribed && !operational);
+
+    let (subscribed, operational, error) = reconcile_one(vec![
+        converted("rest-inbox", "ews-inbox"),
+        converted("rest-inbox", "ews-other"),
+    ]);
+    assert!(!subscribed && operational && is_contract_violation(error.as_ref()));
+
+    // A conversion and a refusal for one id: which did Graph mean?
+    let (subscribed, operational, error) = reconcile_one(vec![
+        refused("rest-inbox", Some("ErrorInvalidIdMalformed"), "no"),
+        converted("rest-inbox", "ews-inbox"),
+    ]);
+    assert!(!subscribed && operational && is_contract_violation(error.as_ref()));
+
+    // Two refusals with one code agree whatever their messages say.
+    let (subscribed, operational, error) = reconcile_one(vec![
+        refused("rest-inbox", Some("ErrorInvalidIdMalformed"), "one"),
+        refused("rest-inbox", Some("ErrorInvalidIdMalformed"), "two"),
+    ]);
+    assert!(!subscribed && !operational);
+    assert!(error.is_some_and(|error| error.recovery().is_terminal()));
+}
+
+/// A target beside an error object, even an empty one, is contradictory,
+/// and a target EWS cannot carry is not a conversion.
+#[test]
+fn a_target_beside_an_error_or_an_unusable_target_is_a_contract_violation() {
+    for answer in [
+        TranslatedExchangeId {
+            source_id: "rest-inbox".to_string(),
+            target_id: Some("ews-inbox".to_string()),
+            error_details: Some(ConvertIdError {
+                code: Some("ErrorInvalidIdMalformed".to_string()),
+                message: None,
+            }),
+        },
+        TranslatedExchangeId {
+            source_id: "rest-inbox".to_string(),
+            target_id: Some("ews-inbox".to_string()),
+            error_details: Some(ConvertIdError {
+                code: None,
+                message: None,
+            }),
+        },
+        converted("rest-inbox", "ews inbox"),
+        converted("rest-inbox", " ews-inbox"),
+    ] {
+        let (subscribed, operational, error) = reconcile_one(vec![answer]);
+        assert!(!subscribed && operational && is_contract_violation(error.as_ref()));
+    }
+}
+
+/// A per-id code reporting a busy or unavailable mailbox is an outage, not
+/// a verdict on the folder; a throttling code holds the budget the POST was
+/// metered against. Unknown codes stay standing refusals.
+#[test]
+fn a_transient_per_id_code_is_an_operational_fault_not_a_refusal() {
+    let budget = bifrost_types::ThrottleBudget::new("mailbox-test");
+    let mut evidence = no_chunk_failures();
+    evidence
+        .budgets
+        .insert("rest-inbox".to_string(), budget.clone());
+    for (code, throttled) in [
+        ("ErrorServerBusy", true),
+        ("TooManyRequests", true),
+        ("ErrorMailboxStoreUnavailable", false),
+        ("ErrorTimeoutExpired", false),
+    ] {
+        let mut outcomes = ledger();
+        let mut operational = Vec::new();
+        let resolved = reconcile_translated_ews_scopes(
+            pending(&["rest-inbox"]),
+            vec![refused("rest-inbox", Some(code), "busy")],
+            &evidence,
+            &mut outcomes,
+            &mut operational,
+        );
+        assert!(resolved.is_empty());
+        assert_eq!(operational, push_item_ids(1), "{code}");
+        let outcomes = outcomes.finalize(&push_item_ids(1)).expect("accounted");
+        let error = &outcomes.failed()[0].error;
+        assert!(!error.recovery().is_terminal(), "{code}");
+        assert!(
+            error
+                .chain()
+                .iter()
+                .any(|cause| matches!(cause.wire(), Some(bifrost_types::WireCause::Graph(_)))),
+            "{code}: the provider code survives to support"
+        );
+        let holds = error.throttle_holds();
+        if throttled {
+            assert_eq!(
+                holds.first().map(|(target, _)| target),
+                Some(&bifrost_types::HoldTarget::Budget(budget.clone())),
+                "{code}"
+            );
+        } else {
+            assert!(holds.is_empty(), "{code}");
+        }
+    }
+    let (subscribed, operational, error) =
+        reconcile_one(vec![refused("rest-inbox", Some("ErrorSomethingNew"), "?")]);
+    assert!(!subscribed && !operational);
+    assert!(error.is_some_and(|error| error.recovery().is_terminal()));
+}
+
 /// A `restId` is per folder, not per scope, so one answer serves every
 /// scope over that folder. Asking twice would waste a slot against
 /// Graph's cap for no gain.
@@ -363,9 +523,7 @@ async fn an_unsolicited_answer_cannot_cover_another_chunks_failure() {
     let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
     let mut outcomes = ledger();
     let mut operational = Vec::new();
-    let translated = translate_ews_scopes(&account, pending, &mut outcomes, &mut operational)
-        .await
-        .expect("chunk failures are per scope");
+    let translated = translate_ews_scopes(&account, pending, &mut outcomes, &mut operational).await;
     assert_eq!(translated.len(), TRANSLATE_EXCHANGE_IDS_MAX_INPUTS);
     assert_eq!(
         operational,
@@ -412,9 +570,7 @@ async fn a_failed_translation_chunk_fails_only_its_own_scopes() {
     let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
     let mut outcomes = ledger();
     let mut operational = Vec::new();
-    let translated = translate_ews_scopes(&account, pending, &mut outcomes, &mut operational)
-        .await
-        .expect("a failed chunk is a per-scope failure, not a request failure");
+    let translated = translate_ews_scopes(&account, pending, &mut outcomes, &mut operational).await;
     assert_eq!(
         translated.len(),
         TRANSLATE_EXCHANGE_IDS_MAX_INPUTS,

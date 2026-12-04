@@ -1140,7 +1140,8 @@ those transitions therefore live on the registry holding the relevant lock.
     is decided where the failure is filed, never read back off a
     `RecoveryClass`: the EWS translation reports the positions it filed for
     a failed chunk POST or for an answer Graph owed and did not give
-    (omitted, or with neither target nor a non-blank `errorDetails`), and
+    (omitted, malformed, contradictory, or refused with a transient code;
+    see the per-id rules under REST-to-EWS id translation), and
     when any such fault exists the arm answers `Err` built by
     `push/common.rs operational_push_fault` and registers nothing, even if
     other scopes translated. Each chunk keeps only the answers for ids its
@@ -1152,7 +1153,12 @@ those transitions therefore live on the registry holding the relevant lock.
     first, then one carrying a throttle hold, the longest wait first
     (`min_delay` against one sampled `now`), because the engine paces only
     from the promoted error's own hold and must not retry before Graph's
-    `Retry-After`, then plain `RecoveryClass::severity`. An outage answered
+    `Retry-After`, then plain `RecoveryClass::severity`. Every other
+    operational failure's throttle holds ride on the promoted error too
+    (`AccountErrorBuilder::displaced_throttle`, read back by
+    `throttle_holds`), so a 429 outranked by lost authorization, a
+    rejected proxy or a cancellation still paces the next attempt; a
+    standing refusal displaces nothing. An outage answered
     with `Ok` - even beside translated siblings - would let a reopen's
     recreate ask, which reads only the handle, commit with push silently
     degraded and no reauthorization prompt or pacing, where a user who lost
@@ -2321,7 +2327,22 @@ because the request itself has no in-process seam:
   declines to convert. An omitted answer, or one with neither a target nor
   error details (an `errorDetails` whose code and message are absent or
   blank counts as none: it is no evidence of a refusal), is `Protocol(ContractViolation)` with
-  the same scope, and an operational fault rather than a refusal. No
+  the same scope, and an operational fault rather than a refusal. So is
+  a contradictory answer: a target beside any `errorDetails` object, a
+  target EWS cannot carry (empty, or holding whitespace or a control
+  character; it is never trimmed), or several answers for one id that
+  disagree. Agreeing duplicates (one target, or refusals with one code,
+  else one message) count as one answer, since failing on harmless
+  redundancy would cost what an omission costs. A blank `targetId` reads
+  as absent. A refusal code in `TRANSIENT_TRANSLATION_CODES` (Exchange's
+  busy, unavailable, timeout and throttling codes) is an outage rather
+  than a verdict: an operational fault classified as a retryable server
+  failure, and for `ErrorServerBusy` / `TooManyRequests` a hintless
+  throttle stamped with the mailbox budget that chunk's POST was metered
+  against. The list is closed on purpose: a code read as transient fails
+  the whole request and aborts a reopen's recreate ask every time it
+  recurs, while a transient code read as a refusal only leaves that
+  folder polling until the next push ask asks for it again. No
   arm degrades to sending the untranslated `restId`.
 - **Idempotent despite the operation** (`GraphErrorContext::idempotent`). The
   call keeps `operation: PushSubscribe` - that is what the caller asked for -

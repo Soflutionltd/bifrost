@@ -23,7 +23,7 @@ use super::violation::FieldViolation;
 pub const HINTLESS_HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A throttle target before the observing account identity is supplied.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HoldTarget {
     Account,
@@ -59,6 +59,7 @@ struct AccountErrorInner {
     idempotency_override: Option<bool>,
     unsupported_reason: Option<UnsupportedReason>,
     field_violations: Vec<FieldViolation>,
+    displaced_holds: Vec<(HoldTarget, super::RetryHint)>,
 }
 
 impl AccountError {
@@ -150,6 +151,9 @@ impl AccountError {
                 idempotency_override: self.inner.idempotency_override,
                 unsupported_reason: None,
                 field_violations: Vec::new(),
+                // The provider's pacing does not change because the scope
+                // was quarantined.
+                displaced_holds: self.inner.displaced_holds.clone(),
             });
         builder
             .text(super::diagnostic::DiagnosticText::support_only(format!(
@@ -181,6 +185,7 @@ impl AccountError {
                 idempotency_override: parts.idempotency_override,
                 unsupported_reason: parts.unsupported_reason,
                 field_violations: parts.field_violations,
+                displaced_holds: parts.displaced_holds,
             }),
         }
     }
@@ -304,7 +309,8 @@ impl AccountError {
         &self.inner.field_violations
     }
 
-    /// Holds across primary, sibling and cleanup failures, with budget precedence.
+    /// Holds across primary, sibling and cleanup failures, with budget precedence,
+    /// then any holds displaced onto this error by a promotion.
     /// Local gate refusals pace only the observer; their owner already holds
     /// the shared deadline.
     #[must_use]
@@ -362,7 +368,20 @@ impl AccountError {
             };
             holds.push((target, hint.unwrap_or(fallback)));
         }
+        for hold in &self.inner.displaced_holds {
+            if !holds.contains(hold) {
+                holds.push(hold.clone());
+            }
+        }
         holds
+    }
+
+    /// Holds that sibling failures of one request carried when this error
+    /// was promoted over them (see `AccountErrorBuilder::displaced_throttle`).
+    /// Already included in [`Self::throttle_holds`].
+    #[must_use]
+    pub fn displaced_holds(&self) -> &[(HoldTarget, super::RetryHint)] {
+        &self.inner.displaced_holds
     }
 
     #[must_use]
@@ -508,6 +527,7 @@ impl AccountError {
             idempotency_override: inner.idempotency_override,
             unsupported_reason: inner.unsupported_reason,
             field_violations: inner.field_violations,
+            displaced_holds: inner.displaced_holds,
         })
     }
 }
@@ -546,6 +566,7 @@ pub(crate) struct AccountErrorParts {
     pub idempotency_override: Option<bool>,
     pub unsupported_reason: Option<UnsupportedReason>,
     pub field_violations: Vec<FieldViolation>,
+    pub displaced_holds: Vec<(HoldTarget, super::RetryHint)>,
 }
 
 impl<'a> TelemetryView<'a> {

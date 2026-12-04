@@ -134,6 +134,7 @@ pub(crate) struct RebuildParts {
     pub idempotency_override: Option<bool>,
     pub unsupported_reason: Option<UnsupportedReason>,
     pub field_violations: Vec<FieldViolation>,
+    pub displaced_holds: Vec<(super::HoldTarget, super::RetryHint)>,
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +154,7 @@ pub struct AccountErrorBuilder {
     idempotency_override: Option<bool>,
     unsupported_reason: Option<UnsupportedReason>,
     field_violations: Vec<FieldViolation>,
+    displaced_holds: Vec<(super::HoldTarget, super::RetryHint)>,
 }
 
 impl AccountErrorBuilder {
@@ -195,6 +197,7 @@ impl AccountErrorBuilder {
             idempotency_override: None,
             unsupported_reason: None,
             field_violations: Vec::new(),
+            displaced_holds: Vec::new(),
         }
     }
 
@@ -224,6 +227,7 @@ impl AccountErrorBuilder {
             idempotency_override: parts.idempotency_override,
             unsupported_reason: parts.unsupported_reason,
             field_violations: parts.field_violations,
+            displaced_holds: parts.displaced_holds,
         }
     }
 
@@ -414,6 +418,28 @@ impl AccountErrorBuilder {
         self
     }
 
+    /// Carry the provider pacing a sibling failure of the same request held,
+    /// when this error is promoted to speak for that request and `sibling`
+    /// is not.
+    ///
+    /// Only `sibling`'s resolved holds are kept, flattened and deduplicated,
+    /// never the error itself: they reach [`AccountError::throttle_holds`]
+    /// (so the engine's pacing honours a `Retry-After` the promoted failure
+    /// did not carry) and nothing else - not recovery, remediation, the
+    /// message key, the cause chain or any export. A provider that promotes,
+    /// say, lost authorization over a sibling 429 would otherwise let the
+    /// next attempt resend before the provider's wait, since the engine paces
+    /// only from the error it is handed. Live-only.
+    #[must_use]
+    pub fn displaced_throttle(mut self, sibling: &AccountError) -> Self {
+        for hold in sibling.throttle_holds() {
+            if !self.displaced_holds.contains(&hold) {
+                self.displaced_holds.push(hold);
+            }
+        }
+        self
+    }
+
     /// Construct the `AccountError`. Returns `Err` only on producer-bug
     /// invariants (see [`AccountErrorBuildError`]); protocol-crate
     /// translation boundaries call `.expect("valid account error
@@ -526,6 +552,7 @@ impl AccountErrorBuilder {
             idempotency_override: self.idempotency_override,
             unsupported_reason: self.unsupported_reason,
             field_violations: self.field_violations,
+            displaced_holds: self.displaced_holds,
         }))
     }
 }
@@ -538,6 +565,51 @@ mod tests {
         AttemptCause, Cause, PrimaryCause, RequestCause, TransmissionState, TransportCause,
         TransportErrorKind,
     };
+
+    /// A promoted failure that carries no hold of its own (lost
+    /// authorization) still hands the engine a displaced sibling's wait, and
+    /// carrying it changes nothing else about the error, across decoration.
+    #[test]
+    fn a_displaced_sibling_hold_reaches_throttle_holds_and_nothing_else() {
+        use crate::error::{AuthCause, HoldTarget, RetryHint, ServerCause, Throttle};
+        let budget = ThrottleBudget::new("mailbox-a");
+        let throttled = AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::RateLimited {
+            retry_hint: Some(RetryHint::After(std::time::Duration::from_secs(90))),
+            throttle: Throttle {
+                budgets: vec![budget.clone()],
+                ..Throttle::default()
+            },
+        }))
+        .try_build()
+        .unwrap();
+        let bare = AccountErrorBuilder::new(PrimaryCause::Auth(AuthCause::Revoked))
+            .try_build()
+            .unwrap();
+        assert!(bare.throttle_holds().is_empty());
+        let promoted = AccountErrorBuilder::new(PrimaryCause::Auth(AuthCause::Revoked))
+            .displaced_throttle(&throttled)
+            .displaced_throttle(&throttled)
+            .try_build()
+            .unwrap();
+        let expected = vec![(
+            HoldTarget::Budget(budget),
+            RetryHint::After(std::time::Duration::from_secs(90)),
+        )];
+        assert_eq!(promoted.throttle_holds(), expected, "deduplicated");
+        assert_eq!(promoted.recovery(), bare.recovery());
+        assert_eq!(
+            promoted.suggested_remediation(),
+            bare.suggested_remediation()
+        );
+        assert_eq!(promoted.message_key(), bare.message_key());
+        assert_eq!(promoted.chain().iter().count(), bare.chain().iter().count());
+        let decorated = promoted
+            .into_builder()
+            .scope(ErrorScope::Account)
+            .try_build()
+            .unwrap();
+        assert_eq!(decorated.throttle_holds(), expected);
+    }
 
     #[test]
     fn idempotency_override_is_monotone_across_decoration() {

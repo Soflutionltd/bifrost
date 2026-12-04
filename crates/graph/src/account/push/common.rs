@@ -59,12 +59,16 @@ pub(super) fn unsupported_push_scope_error(scope: CursorScope) -> AccountError {
 /// enterprise user who lost the network expects a retry.
 ///
 /// The promoted failure is chosen by `promotion_rank`, the lowest submission
-/// position among equals (one `now` is sampled for the whole choice), so the answer does not depend on the order chunks
-/// were filed in. It is promoted verbatim - already classified, already
-/// scope-correlated, never flattened into a caller fault - and every other
-/// failure's causes ride along as secondary chain evidence. Only the
-/// promoted error's own throttle hold reaches the engine's pacing; siblings'
-/// causes are diagnostics.
+/// position among equals (one `now` is sampled for the whole choice), so the
+/// answer does not depend on the order chunks were filed in. It is promoted
+/// verbatim - already classified, already scope-correlated, never flattened
+/// into a caller fault - and every other failure's causes ride along as
+/// secondary chain evidence. The engine paces only from the error it is
+/// handed, so every other OPERATIONAL failure's throttle holds are carried
+/// too (`displaced_throttle`): when lost authorization, a rejected proxy or
+/// a cancellation outranks a 429, the reopen's next attempt still waits out
+/// Graph's `Retry-After` instead of resending every chunk into it. A
+/// standing refusal holds nothing and contributes only its causes.
 pub(super) fn operational_push_fault(
     operational: &[bifrost_types::SubmissionIndex],
     failed: &[bifrost_types::BatchFailure<bifrost_types::SubmissionIndex>],
@@ -82,6 +86,9 @@ pub(super) fn operational_push_fault(
     for failure in failed.iter().filter(|failure| failure.item != primary.item) {
         for cause in failure.error.chain().iter() {
             builder = builder.push_cause(cause.clone());
+        }
+        if operational.contains(&failure.item) {
+            builder = builder.displaced_throttle(&failure.error);
         }
     }
     // Rebuilding preserves the first failure's classification evidence. Sibling
@@ -453,6 +460,16 @@ mod tests {
             super::operational_push_fault(&[SubmissionIndex(0), SubmissionIndex(1)], &with_auth)
                 .expect("promoted");
         assert_eq!(promoted.recovery(), auth_lost.recovery());
+        // ...and the throttle it outranked still paces the next attempt.
+        assert_eq!(promoted.throttle_holds(), mixed[1].error.throttle_holds());
+        // A refusal beside it displaces nothing.
+        let with_refusal = [
+            BatchFailure::new(SubmissionIndex(0), auth_lost.clone()),
+            BatchFailure::new(SubmissionIndex(1), mixed[1].error.clone()),
+        ];
+        let promoted =
+            super::operational_push_fault(&[SubmissionIndex(0)], &with_refusal).expect("promoted");
+        assert!(promoted.throttle_holds().is_empty());
 
         assert!(
             super::operational_push_fault(&[], &[BatchFailure::new(SubmissionIndex(0), refusal)])
@@ -461,8 +478,8 @@ mod tests {
     }
 
     /// Two throttled chunks: the longer `Retry-After` is promoted even from
-    /// the higher position, since the engine paces only from the promoted
-    /// error's own hold.
+    /// the higher position, and the promoted error also carries the displaced
+    /// shorter hold.
     #[test]
     fn of_two_throttled_failures_the_longer_hold_is_promoted() {
         use bifrost_types::{AccountErrorBuilder, BatchFailure, PrimaryCause, ServerCause};
@@ -491,9 +508,13 @@ mod tests {
         let promoted =
             super::operational_push_fault(&[SubmissionIndex(0), SubmissionIndex(1)], &failed)
                 .expect("promoted");
+        // The longer hold leads; the displaced shorter hold rides along.
         assert_eq!(
             waits(&promoted),
-            vec![RetryHint::After(Duration::from_secs(120))]
+            vec![
+                RetryHint::After(Duration::from_secs(120)),
+                RetryHint::After(Duration::from_secs(5)),
+            ]
         );
     }
 

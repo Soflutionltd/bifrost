@@ -115,7 +115,7 @@ pub(super) async fn subscribe_ews(
         return Err(account_closed_error());
     }
     let mut operational = Vec::new();
-    let scopes = translate_ews_scopes(&account, pending, &mut outcomes, &mut operational).await?;
+    let scopes = translate_ews_scopes(&account, pending, &mut outcomes, &mut operational).await;
     let outcomes = finalize_push_outcomes(outcomes, expected)?;
     // An operational fault on ANY scope (a failed POST, an answer Graph owed
     // and did not give) fails the whole request, even when other scopes
@@ -180,28 +180,34 @@ pub(super) async fn translate_ews_scopes(
     pending: Vec<PendingEwsScope>,
     outcomes: &mut bifrost_types::BatchOutcomeBuilder<CursorScope, bifrost_types::SubmissionIndex>,
     operational: &mut Vec<bifrost_types::SubmissionIndex>,
-) -> Result<Vec<EwsSubscriptionScope>, AccountError> {
+) -> Vec<EwsSubscriptionScope> {
     let mut translated = Vec::new();
     let mut chunk_failures: HashMap<String, AccountError> = HashMap::new();
+    let mut budgets: HashMap<String, bifrost_types::ThrottleBudget> = HashMap::new();
     for input_ids in translation_input_chunks(&pending) {
-        match crate::account::translate::translate(
-            account.mailboxes.primary(),
-            input_ids.clone(),
-            "restId",
-            "ewsId",
-        )
-        .await
+        let client = account.mailboxes.primary();
+        match crate::account::translate::translate(client, input_ids.clone(), "restId", "ewsId")
+            .await
         {
             // Only answers for ids THIS POST asked about are kept. The
             // answers are pooled across chunks, so an unsolicited answer for
             // an id another chunk carried would otherwise satisfy that id
             // even when its own POST failed, and hide the failure.
-            Ok(response) => translated.extend(
-                response
-                    .value
-                    .into_iter()
-                    .filter(|answer| input_ids.contains(&answer.source_id)),
-            ),
+            Ok(response) => {
+                // The budget this POST was metered against, read when it
+                // answered, so a per-id throttle inside it holds that budget
+                // even if the primary address changes before reconciling.
+                let budget = client.mailbox_budget();
+                for id in &input_ids {
+                    budgets.insert(id.clone(), budget.clone());
+                }
+                translated.extend(
+                    response
+                        .value
+                        .into_iter()
+                        .filter(|answer| input_ids.contains(&answer.source_id)),
+                );
+            }
             Err(error) => {
                 // The chunk fan-out exists because Graph caps `inputIds`, so a
                 // large mailbox's folders are split across POSTs for a reason
@@ -220,13 +226,184 @@ pub(super) async fn translate_ews_scopes(
             }
         }
     }
-    Ok(reconcile_translated_ews_scopes(
+    reconcile_translated_ews_scopes(
         pending,
         translated,
-        &chunk_failures,
+        &TranslationEvidence {
+            chunk_failures,
+            budgets,
+        },
         outcomes,
         operational,
-    ))
+    )
+}
+
+/// What the translation POSTs left beside their answers: the transport error
+/// for every id whose chunk failed, and the mailbox budget each answered
+/// chunk was metered against.
+#[derive(Default)]
+pub(super) struct TranslationEvidence {
+    pub(super) chunk_failures: HashMap<String, AccountError>,
+    pub(super) budgets: HashMap<String, bifrost_types::ThrottleBudget>,
+}
+
+/// Per-id `errorDetails` codes that report the mailbox or service being
+/// momentarily unable to convert, rather than a verdict on the id. Graph
+/// does not document the codes a `convertIdResult` can carry, so this is
+/// the Exchange transient vocabulary, matched exactly.
+///
+/// The list is deliberately closed. A code read as transient fails the
+/// whole subscribe with `Err`, and a reopen's recreate ask aborts on it, so
+/// a misread permanent code would keep the reopen failing; a transient code
+/// misread as a refusal only leaves that folder polling until the next push
+/// ask, which asks for a refused scope again. Unknown and message-only
+/// `errorDetails` therefore stay refusals.
+const TRANSIENT_TRANSLATION_CODES: &[&str] = &[
+    "ErrorServerBusy",
+    "TooManyRequests",
+    "ErrorMailboxStoreUnavailable",
+    "MailboxStoreUnavailable",
+    "ErrorTimeoutExpired",
+    "ErrorInternalServerTransientError",
+    "ErrorMailboxMoveInProgress",
+];
+
+/// The throttling subset of `TRANSIENT_TRANSLATION_CODES`: these hold the
+/// mailbox budget the POST was metered against.
+const THROTTLED_TRANSLATION_CODES: &[&str] = &["ErrorServerBusy", "TooManyRequests"];
+
+/// What one `convertIdResult` says about its id, before duplicates are
+/// reconciled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IdVerdict {
+    Converted(String),
+    /// `errorDetails` with a non-blank code or message, and no target.
+    Refused {
+        code: Option<String>,
+        message: Option<String>,
+    },
+    /// Anything else: no target and no usable error, an unusable target, or
+    /// a target AND an error object (which one did Graph mean?).
+    Malformed,
+}
+
+/// A converted id must be something EWS can carry as an opaque `Id`
+/// attribute: non-empty, with no whitespace or control character anywhere.
+/// It is never trimmed or rewritten.
+fn usable_ews_id(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn non_blank(text: Option<&String>) -> Option<String> {
+    text.filter(|text| !text.trim().is_empty()).cloned()
+}
+
+fn id_verdict(answer: &TranslatedExchangeId) -> IdVerdict {
+    // A blank `targetId` is read as absent: serializers emit an empty
+    // string as readily as a null, and Microsoft's contract leaves the
+    // target out of a failed conversion.
+    let target = answer
+        .target_id
+        .as_ref()
+        .filter(|target| !target.trim().is_empty());
+    match (target, &answer.error_details) {
+        (Some(target), None) if usable_ews_id(target) => IdVerdict::Converted(target.clone()),
+        (None, Some(details)) => {
+            let code = non_blank(details.code.as_ref());
+            let message = non_blank(details.message.as_ref());
+            if code.is_none() && message.is_none() {
+                IdVerdict::Malformed
+            } else {
+                IdVerdict::Refused { code, message }
+            }
+        }
+        _ => IdVerdict::Malformed,
+    }
+}
+
+/// Folds every answer Graph gave for one id into one verdict. Agreeing
+/// duplicates are one answer: two copies of the same conversion or the same
+/// refusal subscribe or refuse the same folder, and failing on harmless
+/// redundancy would give it an omission's cost. Refusals agree on their
+/// code when they carry one (the message is diagnostics), else on the
+/// message. Any malformed copy makes the id malformed; answers that
+/// disagree otherwise are `None`.
+fn fold_verdicts(answers: &[&TranslatedExchangeId]) -> Option<IdVerdict> {
+    let verdicts: Vec<IdVerdict> = answers.iter().map(|answer| id_verdict(answer)).collect();
+    if verdicts.contains(&IdVerdict::Malformed) {
+        return Some(IdVerdict::Malformed);
+    }
+    let mut verdicts = verdicts.into_iter();
+    let first = verdicts.next()?;
+    for next in verdicts {
+        let agrees = match (&first, &next) {
+            (IdVerdict::Converted(a), IdVerdict::Converted(b)) => a == b,
+            (
+                IdVerdict::Refused {
+                    code: Some(a),
+                    message: _,
+                },
+                IdVerdict::Refused {
+                    code: Some(b),
+                    message: _,
+                },
+            ) => a == b,
+            (
+                IdVerdict::Refused {
+                    code: None,
+                    message: a,
+                },
+                IdVerdict::Refused {
+                    code: None,
+                    message: b,
+                },
+            ) => a == b,
+            _ => false,
+        };
+        if !agrees {
+            return None;
+        }
+    }
+    Some(first)
+}
+
+/// The operational fault for a per-id answer carrying a transient code:
+/// an idempotent preflight that did not convert, so a plain retry, and for
+/// a throttling code a hold on the budget the POST was metered against
+/// (no provider timing exists per id, so the hold takes the hintless wait).
+fn transient_translation_error(
+    code: &str,
+    error_scope: ErrorScope,
+    budget: Option<&bifrost_types::ThrottleBudget>,
+) -> AccountError {
+    use bifrost_types::{AccountErrorBuilder, Cause, PrimaryCause, ServerCause, WireCause};
+    let primary = if THROTTLED_TRANSLATION_CODES.contains(&code) {
+        PrimaryCause::Server(ServerCause::RateLimited {
+            retry_hint: None,
+            throttle: bifrost_types::Throttle {
+                scope: Some(bifrost_types::ThrottleScope::Account),
+                budgets: budget.cloned().into_iter().collect(),
+                local_hold: false,
+            },
+        })
+    } else {
+        PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None })
+    };
+    AccountErrorBuilder::new(primary)
+        .operation(AccountOperation::PushSubscribe)
+        .context(translate_error_context().identity())
+        .idempotency_override(true)
+        .scope(error_scope)
+        .native_code(code.to_string())
+        .push_cause(Cause::Wire(WireCause::Graph(crate::error::classify_code(
+            code,
+        ))))
+        // A preflight: the subscription it gates was never sent.
+        .push_cause(Cause::Attempt(bifrost_types::AttemptCause::new(
+            bifrost_types::TransmissionState::Unsent,
+        )))
+        .try_build()
+        .expect("valid transient translation classification")
 }
 
 /// One scope that passed the shape checks, carried with its lane id and the
@@ -261,54 +438,59 @@ pub(super) fn translation_input_chunks(pending: &[PendingEwsScope]) -> Vec<Vec<S
 /// subscription.
 ///
 /// One answer can serve several scopes (the deduplicated request asked once
-/// for a folder two scopes share), and the three ways an answer can fail are
-/// distinct enough to classify apart:
+/// for a folder two scopes share). Each id's answers are first folded into
+/// one verdict (`fold_verdicts`), and the ways that can fail are distinct
+/// enough to classify apart:
 ///
-/// - refused (`errorDetails`, no target): Graph answered, and the answer is
-///   "not this id". Terminal, scope-correlated, carries Graph's code.
+/// - refused (`errorDetails` with a non-blank code or message, no target):
+///   Graph answered, and the answer is "not this id". Terminal,
+///   scope-correlated, carries Graph's code. A code in
+///   `TRANSIENT_TRANSLATION_CODES` is the exception: the mailbox could not
+///   convert just now, which is an outage, not a verdict.
 /// - the chunk carrying it never got an answer at all, because its POST
-///   failed. `chunk_failures` maps those ids to the transport error, which is
-///   re-filed against each affected scope as an operational fault, which
-///   fails the whole request in `subscribe_ews`.
+///   failed. `TranslationEvidence::chunk_failures` maps those ids to the
+///   transport error, re-filed against each affected scope.
 /// - omitted: Graph must answer every id it was given. A missing answer is
 ///   the provider breaking its own contract, not a malformed request. Checked
 ///   only after the chunk-failure lane, so a failed POST is never reported as
 ///   a contract violation.
-/// - answered with neither a target nor an error: the same contract
-///   violation in a different shape, and the one case where falling through
-///   would leave a scope with no id at all.
+/// - malformed or contradictory: neither a usable target nor a usable error,
+///   a target beside an error object, or two answers for the id that
+///   disagree. The same contract violation in other shapes; reading any of
+///   them as a conversion or a refusal would claim a verdict Graph never
+///   gave.
 ///
-/// Every position filed for a failed chunk or a contract violation is also
+/// Every position filed for anything but a non-transient refusal is also
 /// pushed onto `operational`: those are faults of the request, not verdicts
-/// on the folder, and only a refusal (`errorDetails` carrying a non-blank
-/// code or message) is a standing per-scope answer. An `errorDetails` with
-/// nothing in it is no evidence of a refusal, so it is the contract
-/// violation too.
+/// on the folder, and `subscribe_ews` fails the whole request on them.
 ///
-/// None of the three may degrade to sending the untranslated `restId`: EWS
+/// None of these may degrade to sending the untranslated `restId`: EWS
 /// cannot parse it, so the Subscribe would fail as an opaque
 /// `SoapFaultCode::Unknown` instead of the diagnosable local error.
 pub(super) fn reconcile_translated_ews_scopes(
     pending: Vec<PendingEwsScope>,
     translated: Vec<TranslatedExchangeId>,
-    chunk_failures: &HashMap<String, AccountError>,
+    evidence: &TranslationEvidence,
     outcomes: &mut bifrost_types::BatchOutcomeBuilder<CursorScope, bifrost_types::SubmissionIndex>,
     operational: &mut Vec<bifrost_types::SubmissionIndex>,
 ) -> Vec<EwsSubscriptionScope> {
-    let answers: HashMap<String, TranslatedExchangeId> = translated
-        .into_iter()
-        .map(|entry| (entry.source_id.clone(), entry))
-        .collect();
+    let mut answers: HashMap<&str, Vec<&TranslatedExchangeId>> = HashMap::new();
+    for entry in &translated {
+        answers
+            .entry(entry.source_id.as_str())
+            .or_default()
+            .push(entry);
+    }
     let mut subscribed = Vec::new();
     for (item, scope, source_id) in pending {
         let error_scope = ErrorScope::Cursor(scope.clone());
-        let Some(answer) = answers.get(&source_id) else {
+        let Some(answer) = answers.get(source_id.as_str()) else {
             // A chunk whose POST failed has no answers, and the failure is
             // this scope's, not the provider breaking its contract. Re-file
             // the transport error against the scope so the ledger names the
             // folder rather than reporting an omission Graph never had the
             // chance to commit.
-            if let Some(error) = chunk_failures.get(&source_id) {
+            if let Some(error) = evidence.chunk_failures.get(&source_id) {
                 let error = error
                     .clone()
                     .into_builder()
@@ -333,41 +515,44 @@ pub(super) fn reconcile_translated_ews_scopes(
             );
             continue;
         };
-        if let Some(ews_folder_id) = answer
-            .target_id
-            .as_ref()
-            .filter(|target| !target.trim().is_empty())
-        {
-            outcomes.push_succeeded(item, scope.clone());
-            subscribed.push(EwsSubscriptionScope {
-                scope,
-                ews_folder_id: ews_folder_id.clone(),
-            });
-            continue;
-        }
-        let refusal = answer.error_details.as_ref().filter(|details| {
-            [&details.code, &details.message]
-                .into_iter()
-                .flatten()
-                .any(|text| !text.trim().is_empty())
-        });
-        let error = match refusal {
-            Some(details) => id_translation_refused(
+        let violation = |detail: &'static str| {
+            protocol_violation(
+                ProtocolErrorKind::ContractViolation,
+                AccountOperation::PushSubscribe,
+                Some(error_scope.clone()),
+                bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+                detail,
+            )
+        };
+        let error = match fold_verdicts(answer) {
+            Some(IdVerdict::Converted(ews_folder_id)) => {
+                outcomes.push_succeeded(item, scope.clone());
+                subscribed.push(EwsSubscriptionScope {
+                    scope,
+                    ews_folder_id,
+                });
+                continue;
+            }
+            Some(IdVerdict::Refused {
+                code: Some(code), ..
+            }) if TRANSIENT_TRANSLATION_CODES.contains(&code.as_str()) => {
+                operational.push(item);
+                transient_translation_error(&code, error_scope, evidence.budgets.get(&source_id))
+            }
+            Some(IdVerdict::Refused { code, message }) => id_translation_refused(
                 AccountOperation::PushSubscribe,
                 error_scope,
-                details.code.as_deref(),
-                details.message.as_deref(),
+                code.as_deref(),
+                message.as_deref(),
                 bifrost_types::TransmissionState::Acknowledged,
             ),
+            Some(IdVerdict::Malformed) => {
+                operational.push(item);
+                violation("translateExchangeIds answered without one usable target id or error")
+            }
             None => {
                 operational.push(item);
-                protocol_violation(
-                    ProtocolErrorKind::ContractViolation,
-                    AccountOperation::PushSubscribe,
-                    Some(error_scope),
-                    bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
-                    "translateExchangeIds answered without a target id or error details",
-                )
+                violation("translateExchangeIds answered a subscribed folder twice, differently")
             }
         };
         outcomes.push_failed(item, error);
@@ -423,8 +608,7 @@ mod replay_tests {
             &mut outcomes,
             &mut Vec::new(),
         )
-        .await
-        .unwrap();
+        .await;
         assert_eq!(translated.len(), 1);
         assert_eq!(client.rest_requests().len(), 2);
     }

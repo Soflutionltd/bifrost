@@ -1209,6 +1209,20 @@ holds require a hint. Unresolved mailbox identities and operation-only advice
 remain `CurrentOperation`, which paces repair without widening shared holds.
 The engine supplies account identity and anchors hints on its monotonic clock.
 
+A producer that answers a multi-part request with ONE promoted failure (Graph's
+EWS push subscribe, whose whole-request `Err` speaks for every failed scope)
+attaches the other failures' holds with
+`AccountErrorBuilder::displaced_throttle(&sibling)`. Only the sibling's
+resolved `(HoldTarget, RetryHint)` pairs are kept, flattened and deduplicated;
+`throttle_holds()` appends them after its own observations and
+`displaced_holds()` exposes them alone. They touch nothing else: not recovery,
+remediation, message key, cause chain, `throttle_observations()` or any export.
+They survive decoration and foreign-scope revocation. Without them, a 429
+outranked by lost authorization would let the next attempt resend before the
+provider's wait, since the engine paces only from the error it is handed. A
+`PartialCommit` leg was not used: that record asserts committed effects, and an
+`Err` here means nothing was committed.
+
 `Throttle::local_hold` marks a gate refusal against a hold already
 recorded by its transport owner; `AccountError::is_local_hold()` exposes this
 per-leg provenance. Net sets it when translating `Error::LocalHold`; provider
