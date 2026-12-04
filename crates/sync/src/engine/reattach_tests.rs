@@ -1,7 +1,7 @@
 //! Recovery pacing tests use the engine's own writer and in-process accounts.
 use super::establish::{EstablishOrigin, run_establish};
 use super::reattach::{
-    ReattachScopeStep, reattach_account_paced, reattach_scope_step, restart_account,
+    ReattachScopeStep, RecreateFault, reattach_account_paced, reattach_scope_step, restart_account,
 };
 use super::recovery::{
     engine_pause, establish_if_absent, handle_schema_incompatible, pacing::RepairPacing,
@@ -849,12 +849,16 @@ async fn round1_teardown_records_every_refusal_before_next_call() {
     fixture
         .slot
         .subscriptions
-        .replace(vec![
-            subscription("first", false),
-            subscription("second", false),
-            subscription("third", true),
-            subscription("fourth", true),
-        ])
+        .replace(
+            vec![
+                subscription("first", false),
+                subscription("second", false),
+                subscription("third", true),
+                subscription("fourth", true),
+            ],
+            &[],
+            &[],
+        )
         .expect("install subscriptions");
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
@@ -862,7 +866,8 @@ async fn round1_teardown_records_every_refusal_before_next_call() {
         .await
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
-    let result = reattach_account_paced(&ctx, activity, next, &mut pacing).await;
+    let result =
+        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
     assert!(
         matches!(result, Err(Error::Account(ref error)) if error.kind() == common::push_teardown_refused().kind()),
         "the first refusal must remain the returned error"
@@ -886,7 +891,7 @@ async fn round1_teardown_records_unconfirmed_refusal_even_when_swap_succeeds() {
     fixture
         .slot
         .subscriptions
-        .replace(vec![subscription("orphan", true)])
+        .replace(vec![subscription("orphan", true)], &[], &[])
         .expect("subscriptions");
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
@@ -895,7 +900,7 @@ async fn round1_teardown_records_unconfirmed_refusal_even_when_swap_succeeds() {
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
     assert!(
-        reattach_account_paced(&ctx, activity, next, &mut pacing)
+        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort)
             .await
             .is_ok()
     );
@@ -991,7 +996,7 @@ async fn round2_unwind_records_every_refusal_and_preserves_original_error() {
     fixture
         .slot
         .subscriptions
-        .replace(records)
+        .replace(records, &[], &[])
         .expect("subscriptions");
     assert!(
         fixture
@@ -1005,7 +1010,14 @@ async fn round2_unwind_records_every_refusal_and_preserves_original_error() {
         .await
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
-    let result = reattach_account_paced(&ctx, activity, replacement, &mut pacing).await;
+    let result = reattach_account_paced(
+        &ctx,
+        activity,
+        replacement,
+        &mut pacing,
+        RecreateFault::Abort,
+    )
+    .await;
     assert!(
         matches!(result, Err(Error::Account(ref error)) if error.kind() == common::push_teardown_refused().kind()),
         "cleanup must preserve the original returned error"
@@ -1042,7 +1054,14 @@ async fn round2_aborted_replacement_close_records_hold_without_replacing_error()
         .await
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
-    let result = reattach_account_paced(&ctx, activity, replacement, &mut pacing).await;
+    let result = reattach_account_paced(
+        &ctx,
+        activity,
+        replacement,
+        &mut pacing,
+        RecreateFault::Abort,
+    )
+    .await;
     let Err(Error::Account(error)) = result else {
         panic!("original account error must be preserved")
     };
@@ -1073,9 +1092,15 @@ async fn round2_old_account_close_records_hold_without_failing_committed_swap() 
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
     assert!(
-        reattach_account_paced(&ctx, activity, replacement, &mut pacing)
-            .await
-            .is_ok()
+        reattach_account_paced(
+            &ctx,
+            activity,
+            replacement,
+            &mut pacing,
+            RecreateFault::Abort
+        )
+        .await
+        .is_ok()
     );
     assert_eq!(peer_hold(&ctx, "old-close"), Some(Duration::from_secs(70)));
     assert_eq!(
@@ -1551,10 +1576,11 @@ async fn consumer_teardown_records_shared_holds_and_keeps_only_orphans() {
     fixture
         .slot
         .subscriptions
-        .replace(vec![
-            subscription("first", false),
-            subscription("second", false),
-        ])
+        .replace(
+            vec![subscription("first", false), subscription("second", false)],
+            &[],
+            &[],
+        )
         .expect("subscriptions");
     fixture
         .engine
@@ -2851,5 +2877,115 @@ async fn a_scope_retired_during_a_reattach_is_not_installed_or_persisted() {
             .is_none(),
         "a staged cursor of a retired scope must not be made durable"
     );
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
+/// Push intent that never held coverage, so a reopen asks it best effort.
+const NEVER_COVERED: CursorScope = CursorScope::Type(ObjectType::Contact);
+
+/// A push-capable account labelled `label` that discovers [`SCOPE`] and
+/// [`NEVER_COVERED`] and refuses `refused` per scope, failing the whole ask with a network error
+/// when nothing is accepted.
+fn push_scripted(
+    label: &str,
+    refused: Vec<CursorScope>,
+    asks: &common::PushAsks,
+) -> Arc<common::StubAccount> {
+    let mut account = account();
+    account.scopes = vec![SCOPE, NEVER_COVERED];
+    account.caps.push = bifrost_types::PushCapability::InProcess;
+    account.push_lane_specs = common::StubAccount::registration_lanes();
+    account.push_label = label.into();
+    account.lanes.push.push_subscribe =
+        Some(common::scripted_push_subscribe(label, refused, true, asks));
+    Arc::new(account)
+}
+
+fn asks_of(asks: &common::PushAsks, label: &str) -> Vec<Vec<CursorScope>> {
+    asks.lock()
+        .expect("asks lock")
+        .iter()
+        .filter(|(called, _)| called == label)
+        .map(|(_, scopes)| scopes.clone())
+        .collect()
+}
+
+/// A push fault on the recreate ask that outlives a restart's earlier
+/// attempts does not pause the account: the final attempt commits with push
+/// polled, warns `PushDegraded` once the cutover committed, and owes the
+/// coverage to the next reopen, whose recreate ask restores it.
+#[tokio::test(start_paused = true)]
+async fn a_persistent_recreate_fault_degrades_the_final_restart_attempt() {
+    let asks = common::PushAsks::default();
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        push_scripted("old", vec![], &asks),
+        push_scripted("first", vec![SCOPE, NEVER_COVERED], &asks),
+        push_scripted("second", vec![SCOPE, NEVER_COVERED], &asks),
+        push_scripted("final", vec![SCOPE, NEVER_COVERED], &asks),
+        push_scripted("healed", vec![], &asks),
+    ])))
+    .await;
+    // Intent order puts the never-covered scope first, so only the owed
+    // coverage's place in the recreate ask can put `SCOPE` ahead of it.
+    assert!(
+        fixture
+            .slot
+            .subscriptions
+            .record(&[NEVER_COVERED], None, vec![])
+    );
+    assert!(fixture.slot.subscriptions.record(
+        &[SCOPE],
+        Some(bifrost_types::SubscriptionHandle("old".into())),
+        vec![SCOPE]
+    ));
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    let mut changes = ctx.delivery.observe();
+
+    assert!(
+        restart_account(&ctx).await.is_some(),
+        "the final attempt commits instead of pausing the account"
+    );
+    // The aborting attempts stop at the recreate ask; the degraded one skips
+    // the best-effort ask rather than spend the faulting provider on it.
+    for label in ["first", "second", "final"] {
+        assert_eq!(asks_of(&asks, label), vec![vec![SCOPE]], "{label}");
+    }
+    assert_eq!(fixture.slot.boundary.snapshot(), BoundaryRequest::Run);
+    assert_eq!(fixture.slot.subscriptions.owed(), vec![SCOPE]);
+    assert!(fixture.slot.subscriptions.is_empty());
+    let mut degraded = 0;
+    while let Ok(event) = changes.try_recv() {
+        match event.event.as_ref() {
+            SyncEvent::Terminated(error) => panic!("no termination expected: {error}"),
+            SyncEvent::Warning(warning)
+                if warning.kind
+                    == bifrost_types::WarningKind::Engine(
+                        bifrost_types::EngineNotice::PushDegraded { lane: None },
+                    ) =>
+            {
+                assert!(warning.error.is_some(), "the warning carries the fault");
+                degraded += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(degraded, 1, "one PushDegraded warning, after the commit");
+
+    assert!(restart_account(&ctx).await.is_some());
+    assert_eq!(
+        asks_of(&asks, "healed"),
+        vec![vec![SCOPE], vec![NEVER_COVERED]],
+        "the owed coverage is recreated, not demoted to the best-effort ask"
+    );
+    assert!(fixture.slot.subscriptions.owed().is_empty());
+    let rows: Vec<Vec<CursorScope>> = fixture
+        .slot
+        .subscriptions
+        .snapshot()
+        .into_iter()
+        .map(|row| row.scopes)
+        .collect();
+    assert_eq!(rows, vec![vec![SCOPE], vec![NEVER_COVERED]]);
     fixture.engine.detach(&fixture.id).await.expect("detach");
 }

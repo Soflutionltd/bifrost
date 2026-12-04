@@ -165,7 +165,29 @@ pub(in crate::engine) async fn reattach_account(
     activity: SyncActivityGuard,
     replacement: Replacement,
 ) -> Result<(), Error> {
-    reattach_account_paced(ctx, activity, replacement, &mut RepairPacing::default()).await
+    reattach_account_paced(
+        ctx,
+        activity,
+        replacement,
+        &mut RepairPacing::default(),
+        RecreateFault::Abort,
+    )
+    .await
+}
+
+/// How a reopen answers a failed recreate ask (the ask for the push coverage
+/// the user already had).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) enum RecreateFault {
+    /// Abort and let the caller retry: an outage gets its retry rather than a
+    /// silently degraded commit. Every attempt but a restart's last.
+    Abort,
+    /// Commit with that coverage polled and owed to the next reopen, and warn
+    /// the consumer once the cutover has committed. `restart_account`'s final
+    /// budgeted attempt: the only alternative left there is pausing an account
+    /// whose replacement opened, discovered and established, and an enterprise
+    /// user whose live updates fail still expects mail to keep arriving.
+    Degrade,
 }
 
 pub(in crate::engine) async fn reattach_account_paced(
@@ -173,6 +195,7 @@ pub(in crate::engine) async fn reattach_account_paced(
     activity: SyncActivityGuard,
     replacement: Replacement,
     pacing: &mut RepairPacing,
+    on_recreate_fault: RecreateFault,
 ) -> Result<(), Error> {
     pacing.local_deadline = None;
     pacing.failed_keys.clear();
@@ -450,9 +473,18 @@ pub(in crate::engine) async fn reattach_account_paced(
         // hints for a cursorless scope are discarded.
         let previous_subscriptions = ctx.subscriptions.snapshot();
         let next_has_push = !bifrost_types::effective_push_lanes(next.as_ref()).is_empty();
+        // What the recreate ask named, and what it could not restore under
+        // `RecreateFault::Degrade`: the registry settles its coverage debt
+        // from these at the cutover, and only there.
+        let mut asked: Vec<CursorScope> = Vec::new();
+        let mut newly_owed: Vec<CursorScope> = Vec::new();
+        // Published only after the cutover commits: an abort later in this
+        // attempt must not report a fallback that never happened.
+        let mut degraded: Option<AccountError> = None;
         if next_has_push {
             let (recreate, retry) = push_asks(
                 &previous_subscriptions,
+                &ctx.subscriptions.owed(),
                 &ctx.subscriptions.intent(),
                 &discovered_set,
             );
@@ -467,6 +499,17 @@ pub(in crate::engine) async fn reattach_account_paced(
             // commit degraded push for an operational fault or leak an
             // unowned watch.
             //
+            // Except on a restart's final budgeted attempt
+            // (`RecreateFault::Degrade`): a push fault that outlived every
+            // earlier attempt would otherwise pause an account whose
+            // replacement opened, discovered and established. That attempt
+            // commits with the whole intent polled, the recreate scopes owed
+            // to the next reopen's recreate ask, and a `PushDegraded` warning
+            // carrying the fault. `AccountClosed` still aborts: it says the
+            // replacement itself is unusable. The RETRY ask is skipped then,
+            // so never-covered scopes cannot take a bounded provider budget
+            // ahead of the owed coverage, nor spend a hold just recorded.
+            //
             // Neither ask STARTS once detach has sealed the slot: a provider
             // subscription created after the account departed is only
             // cleanup. An ask already in flight is left to answer rather than
@@ -478,8 +521,27 @@ pub(in crate::engine) async fn reattach_account_paced(
                     unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
                     return Err(Error::ShuttingDown);
                 }
+                asked.clone_from(&recreate);
                 match next.push_subscribe(&recreate).await {
                     Ok(result) => guard_replacement_handle(&mut guard, &result),
+                    Err(error)
+                        if on_recreate_fault == RecreateFault::Degrade
+                            && error.kind() != &bifrost_types::AccountErrorKind::AccountClosed =>
+                    {
+                        // Throttle evidence only, as for the RETRY ask below:
+                        // this attempt goes on to commit.
+                        pacing.record_holds(ctx, &error);
+                        tracing::warn!(
+                            target: "bifrost.sync.reopen",
+                            account = ?&ctx.account_id,
+                            error = %error,
+                            "push request for previous coverage failed on the final reopen \
+                             attempt; continuing without it, so a commit leaves push polled \
+                             and owed to the next reopen"
+                        );
+                        newly_owed.clone_from(&recreate);
+                        degraded = Some(error);
+                    }
                     Err(error) => {
                         pacing.observe(ctx, &error);
                         unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing)
@@ -500,7 +562,7 @@ pub(in crate::engine) async fn reattach_account_paced(
             // for an optional ask must not hold the reopen lock, and the
             // replacement's cutover, indefinitely. The expiry drops the call,
             // with the cancellation caveat above.
-            if !retry.is_empty() {
+            if !retry.is_empty() && degraded.is_none() {
                 if ctx.shutdown.is_cancelled() {
                     unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
                     return Err(Error::ShuttingDown);
@@ -768,20 +830,26 @@ pub(in crate::engine) async fn reattach_account_paced(
             .cloned()
             .chain(carried_unconfirmed)
             .collect();
-        let refused_install = match ctx.subscriptions.replace(installed_subscriptions) {
-            Ok(()) => {
-                drop(guard.disarm());
-                0
-            }
-            Err(refused) => {
-                // Every desired record is a clone of one the guard still owns.
-                // The carried orphans are not counted in the registry's
-                // stranded tally: each is a clone of a row the refused
-                // `replace` left in place, so a `detach_with_teardown` takes
-                // and retries the original.
-                refused.iter().filter(|record| !record.desired()).count()
-            }
-        };
+        let refused_install =
+            match ctx
+                .subscriptions
+                .replace(installed_subscriptions, &asked, &newly_owed)
+            {
+                Ok(()) => {
+                    drop(guard.disarm());
+                    0
+                }
+                Err(refused) => {
+                    // Detach owns the slot: nobody is left to warn.
+                    degraded = None;
+                    // Every desired record is a clone of one the guard still owns.
+                    // The carried orphans are not counted in the registry's
+                    // stranded tally: each is a clone of a row the refused
+                    // `replace` left in place, so a `detach_with_teardown` takes
+                    // and retries the original.
+                    refused.iter().filter(|record| !record.desired()).count()
+                }
+            };
         // The replacement open's skip lane supersedes the previous
         // one: a healed namespace disappears from it, a still-degraded
         // one reappears with a fresh classification.
@@ -795,6 +863,19 @@ pub(in crate::engine) async fn reattach_account_paced(
         }
         let retiring_generation = previous.generation();
         ctx.account_generation_tx.send_replace(installed_generation);
+        if let Some(error) = degraded {
+            crate::engine::recovery::broadcast_warning(
+                &ctx.delivery,
+                None,
+                bifrost_types::Warning::user_safe(
+                    bifrost_types::WarningKind::Engine(bifrost_types::EngineNotice::PushDegraded {
+                        lane: None,
+                    }),
+                    "push could not be restored after reconnecting; polling continues",
+                )
+                .with_error(error),
+            );
+        }
 
         // The replacement now owns these scopes. Users keep their last
         // committed listing while capacity is scarce. The retry can resume
@@ -952,10 +1033,13 @@ pub(in crate::engine) fn accepted_push_scopes(
 /// holds as accepted, in row order (first occurrence), the
 /// coverage the user had; an orphan's scopes are not coverage, and a `desired`
 /// row stays one whatever its teardown state, since an earlier aborted
-/// attempt may have torn its handle down already. RETRY is the rest of the
-/// intent, in first-request order.
+/// attempt may have torn its handle down already. The registry's owed coverage
+/// (scopes an earlier degraded reopen committed without restoring) follows the
+/// rows in its own order: still coverage the user had, behind coverage that is
+/// live now. RETRY is the rest of the intent, in first-request order.
 fn push_asks(
     rows: &[RegisteredSubscription],
+    owed: &[CursorScope],
     intent: &[CursorScope],
     discovered: &HashSet<CursorScope>,
 ) -> (Vec<CursorScope>, Vec<CursorScope>) {
@@ -964,6 +1048,7 @@ fn push_asks(
         .iter()
         .filter(|row| row.desired())
         .flat_map(|row| row.scopes.iter())
+        .chain(owed)
     {
         if discovered.contains(scope) && !recreate.contains(scope) {
             recreate.push(scope.clone());
@@ -994,7 +1079,10 @@ fn guard_replacement_handle(guard: &mut ReattachGuard, result: &bifrost_types::P
 /// budget. After three consecutive failed attempts - a `factory.open`
 /// failure or a replacement that could not be swapped in, an old-side push
 /// teardown failure included - the account is paused with
-/// `PauseReason::RetryBudgetExhausted`. Its final error preserves terminal
+/// `PauseReason::RetryBudgetExhausted`. The final attempt runs under
+/// `RecreateFault::Degrade`, so a push fault on its recreate ask does not by
+/// itself fail it: it commits with push polled. A pacing wait that exhausts
+/// its allowance, or any other abort, can still pause. Its final error preserves terminal
 /// and existing operator-attention classifications; retry, reconcile, and
 /// other engine-action classifications become operator attention because no
 /// automatic action remains.
@@ -1104,7 +1192,16 @@ pub(in crate::engine) async fn restart_account(
             // replacement (if one was opened at all) has already been closed.
             Err(ReplacementOpen::Detached) => return None,
             Ok((_reopen_guard, activity, next)) => {
-                match reattach_account_paced(ctx, activity, next, &mut pacing).await {
+                // The last budgeted attempt does not let a push fault on
+                // the recreate ask pause the account; see `RecreateFault`.
+                let on_recreate_fault = if attempt.saturating_add(1) >= REOPEN_RETRY_BUDGET.0 {
+                    RecreateFault::Degrade
+                } else {
+                    RecreateFault::Abort
+                };
+                match reattach_account_paced(ctx, activity, next, &mut pacing, on_recreate_fault)
+                    .await
+                {
                     // Read while the cutover's reopen guard is still held, so
                     // no later replacement can have been installed yet.
                     Ok(()) => return Some(ctx.current.load().generation()),

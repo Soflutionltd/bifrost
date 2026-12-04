@@ -79,6 +79,16 @@ pub(crate) struct PushDebt {
 /// once the provider stops refusing it, and expects it gone only when they
 /// unsubscribe. Reattach reads `intent` to decide what to ask the replacement;
 /// only [`take`](Self::take) (unsubscribe, detach, removal) clears it.
+///
+/// `owed` is the third piece: scopes that held push before a reopen which
+/// committed without restoring them (its final budgeted attempt met a push
+/// fault on the recreate ask and fell back to polling rather than pausing the
+/// account). They are still the coverage the user had, so the next reopen
+/// asks for them in its recreate ask, ahead of scopes that never held push,
+/// instead of demoting them to the best-effort ask. Written only by
+/// [`replace`](Self::replace) at a committed cutover, shrunk by
+/// [`record`](Self::record) when a subscribe restores a scope, and cleared by
+/// `take` with the intent it belongs to.
 #[derive(Debug)]
 pub struct SubscriptionRegistry {
     inner: Mutex<Inner>,
@@ -92,6 +102,7 @@ pub struct SubscriptionRegistry {
 struct Inner {
     rows: Vec<RegisteredSubscription>,
     intent: Vec<CursorScope>,
+    owed: Vec<CursorScope>,
 }
 
 impl Default for SubscriptionRegistry {
@@ -143,6 +154,8 @@ impl SubscriptionRegistry {
             }
         }
         if let Some(handle) = handle {
+            // A live row is coverage again: the debt for it is settled.
+            inner.owed.retain(|scope| !accepted.contains(scope));
             inner.rows.push(RegisteredSubscription {
                 handle,
                 scopes: accepted,
@@ -158,6 +171,13 @@ impl SubscriptionRegistry {
         self.lock().intent.clone()
     }
 
+    /// Coverage a committed reopen could not restore, in the order it held
+    /// push. See the type documentation.
+    #[must_use]
+    pub(crate) fn owed(&self) -> Vec<CursorScope> {
+        self.lock().owed.clone()
+    }
+
     /// Drain the rows that still hold a provider handle and clear the
     /// consumer's intent with them, in one critical section: every caller is
     /// an unsubscribe or a departure, after which nothing should be asked
@@ -167,6 +187,7 @@ impl SubscriptionRegistry {
     pub(crate) fn take(&self) -> Vec<RegisteredSubscription> {
         let mut inner = self.lock();
         inner.intent.clear();
+        inner.owed.clear();
         std::mem::take(&mut inner.rows)
             .into_iter()
             .filter(|record| !record.torn_down())
@@ -292,16 +313,43 @@ impl SubscriptionRegistry {
         self.lock().rows.clone()
     }
 
+    /// Install a committed reopen's rows and settle the coverage debt in the
+    /// same critical section. `asked` is the scopes the reopen's recreate ask
+    /// named, `newly_owed` the ones it could not restore (empty unless that
+    /// ask failed and the reopen committed anyway). Debt the reopen did not
+    /// ask about (the scope was not discovered, or the replacement has no push)
+    /// or still could not restore keeps its place; an asked scope is settled by
+    /// any answer, accepted or refused, and returns to ordinary intent; scopes
+    /// owed for the first time follow in ask order; and a scope an installed
+    /// desired row accepted is never owed.
     pub(crate) fn replace(
         &self,
         replacement: Vec<RegisteredSubscription>,
+        asked: &[CursorScope],
+        newly_owed: &[CursorScope],
     ) -> Result<(), Vec<RegisteredSubscription>> {
         let mut inner = self.lock();
-        if !replacement.is_empty() && self.shutdown.is_cancelled() {
+        if (!replacement.is_empty() || !newly_owed.is_empty()) && self.shutdown.is_cancelled() {
             return Err(replacement);
         }
-        // Rows only: a reattach swaps handles, never what the consumer asked
-        // for.
+        // A reattach swaps handles, never what the consumer asked for.
+        let mut owed: Vec<CursorScope> = inner
+            .owed
+            .iter()
+            .filter(|scope| !asked.contains(scope) || newly_owed.contains(scope))
+            .cloned()
+            .collect();
+        for scope in newly_owed {
+            if !owed.contains(scope) {
+                owed.push(scope.clone());
+            }
+        }
+        owed.retain(|scope| {
+            !replacement
+                .iter()
+                .any(|row| row.desired() && row.scopes.contains(scope))
+        });
+        inner.owed = owed;
         inner.rows = replacement;
         Ok(())
     }
@@ -437,10 +485,78 @@ mod tests {
             vec![scope("c")]
         ));
         assert_eq!(registry.intent(), vec![scope("a"), scope("b"), scope("c")]);
-        assert!(registry.replace(vec![orphan("swapped")]).is_ok());
+        assert!(registry.replace(vec![orphan("swapped")], &[], &[]).is_ok());
         assert_eq!(registry.intent(), vec![scope("a"), scope("b"), scope("c")]);
         let _ = registry.take();
         assert!(registry.intent().is_empty());
+    }
+
+    fn live(handle: &str, scopes: &[&str]) -> RegisteredSubscription {
+        RegisteredSubscription {
+            handle: SubscriptionHandle(handle.to_owned()),
+            scopes: scopes.iter().map(|name| scope(name)).collect(),
+            state: SubscriptionState::Live,
+        }
+    }
+
+    /// Coverage debt keeps its order across a reopen that could not ask for
+    /// part of it or failed again, first-time debt follows it, an answered ask settles it, a row
+    /// always wins over it, and a take clears it.
+    #[test]
+    fn owed_coverage_settles_only_when_asked_or_restored() {
+        let registry = SubscriptionRegistry::new(CancellationToken::new());
+        assert!(registry.record(&[scope("a"), scope("b"), scope("c")], None, vec![]));
+        assert!(
+            registry
+                .replace(
+                    Vec::new(),
+                    &[scope("a"), scope("b")],
+                    &[scope("a"), scope("b")]
+                )
+                .is_ok()
+        );
+        assert_eq!(registry.owed(), vec![scope("a"), scope("b")]);
+        // `b` was not discovered and `a` failed again: both keep their
+        // places, and only first-time debt is appended.
+        assert!(
+            registry
+                .replace(
+                    Vec::new(),
+                    &[scope("a"), scope("c")],
+                    &[scope("a"), scope("c")]
+                )
+                .is_ok()
+        );
+        assert_eq!(registry.owed(), vec![scope("a"), scope("b"), scope("c")]);
+        // An answered ask settles `b` even though only `a` was accepted, and
+        // the row that accepted `a` wins over its debt.
+        assert!(
+            registry
+                .replace(vec![live("h", &["a"])], &[scope("a"), scope("b")], &[])
+                .is_ok()
+        );
+        assert_eq!(registry.owed(), vec![scope("c")]);
+        // A subscribe that restores `c` settles it between reopens.
+        assert!(registry.record(
+            &[scope("c")],
+            Some(SubscriptionHandle("h2".to_owned())),
+            vec![scope("c")]
+        ));
+        assert!(registry.owed().is_empty());
+        assert!(registry.replace(Vec::new(), &[], &[scope("a")]).is_ok());
+        let _ = registry.take();
+        assert!(registry.owed().is_empty());
+    }
+
+    /// A debt-only commit after detach's take is refused like a row install.
+    #[test]
+    fn a_cancelled_slot_refuses_new_debt() {
+        let shutdown = CancellationToken::new();
+        let registry = SubscriptionRegistry::new(shutdown.clone());
+        shutdown.cancel();
+        assert!(registry.take().is_empty());
+        assert!(registry.replace(Vec::new(), &[], &[scope("a")]).is_err());
+        assert!(registry.owed().is_empty());
     }
 
     /// A reattach commit landing after detach's take is refused, hands its
@@ -452,11 +568,11 @@ mod tests {
         shutdown.cancel();
         assert!(registry.take().is_empty());
         let refused = registry
-            .replace(vec![orphan("late")])
+            .replace(vec![orphan("late")], &[], &[])
             .expect_err("a cancelled slot refuses the install");
         assert_eq!(refused.len(), 1);
         assert_eq!(registry.len(), 0);
-        assert!(registry.replace(Vec::new()).is_ok());
+        assert!(registry.replace(Vec::new(), &[], &[]).is_ok());
     }
 
     /// A live slot's replacement swaps the whole entry.
@@ -465,7 +581,7 @@ mod tests {
         let shutdown = CancellationToken::new();
         let registry = SubscriptionRegistry::new(shutdown.clone());
         assert!(registry.record(&[], Some(SubscriptionHandle("old".to_owned())), vec![]));
-        assert!(registry.replace(vec![orphan("new")]).is_ok());
+        assert!(registry.replace(vec![orphan("new")], &[], &[]).is_ok());
         let held = registry.snapshot();
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].handle, SubscriptionHandle("new".to_owned()));

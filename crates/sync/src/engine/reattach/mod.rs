@@ -10,7 +10,9 @@ mod guard;
 mod transaction;
 
 #[cfg(test)]
-pub(super) use transaction::{ReattachScopeStep, reattach_account_paced, reattach_scope_step};
+pub(super) use transaction::{
+    ReattachScopeStep, RecreateFault, reattach_account_paced, reattach_scope_step,
+};
 
 pub use guard::ReattachAttempt;
 use guard::{
