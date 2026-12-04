@@ -850,12 +850,12 @@ fn week_durations_preserve_timed_and_all_day_event_ends() {
 #[test]
 fn end_from_duration_handles_timed_and_all_day_events() {
     assert_eq!(
-        end_from_start_duration("2026-06-02T12:00:00Z", "PT90M", false).unwrap(),
+        end_from_start_duration("2026-06-02T12:00:00Z", "PT90M", false, None).unwrap(),
         "2026-06-02T13:30:00+00:00"
     );
     // Exclusive end: start 2026-06-02 + P3D = 2026-06-05.
     assert_eq!(
-        end_from_start_duration("2026-06-02", "P3D", true).unwrap(),
+        end_from_start_duration("2026-06-02", "P3D", true, None).unwrap(),
         "2026-06-05"
     );
 }
@@ -864,10 +864,10 @@ fn end_from_duration_handles_timed_and_all_day_events() {
 fn end_from_duration_rejects_invalid_start_but_preserves_absence() {
     for all_day in [false, true] {
         for start in ["not a time", " ", "2026-99-99", "2026-06-02T99:99:99"] {
-            assert_eq!(end_from_start_duration(start, "PT90M", all_day), None);
+            assert_eq!(end_from_start_duration(start, "PT90M", all_day, None), None);
         }
         assert_eq!(
-            end_from_start_duration("", "PT90M", all_day),
+            end_from_start_duration("", "PT90M", all_day, None),
             Some(String::new())
         );
     }
@@ -1930,11 +1930,11 @@ fn an_all_day_start_is_written_as_a_jscalendar_local_datetime() {
     );
     // The exclusive all-day end still lands a day out from either form.
     assert_eq!(
-        end_from_start_duration("2026-06-02T00:00:00", "P1D", true).unwrap(),
+        end_from_start_duration("2026-06-02T00:00:00", "P1D", true, None).unwrap(),
         "2026-06-03"
     );
     assert_eq!(
-        end_from_start_duration("2026-06-02", "P1D", true).unwrap(),
+        end_from_start_duration("2026-06-02", "P1D", true, None).unwrap(),
         "2026-06-03"
     );
 }
@@ -2829,22 +2829,123 @@ fn create_payload_writes_recurrence_rules_as_objects() {
 }
 
 #[test]
-fn absent_calendar_rights_are_not_writable() {
-    assert!(!rights_can_write(None));
-    assert!(!rights_can_delete(None));
+fn calendar_event_rights_come_from_the_write_rights_not_may_delete() {
+    assert!(!rights_can_write_events(None));
+    let rights =
+        |write_all: Option<bool>, write_own: Option<bool>, delete: Option<bool>| CalendarRights {
+            may_read_free_busy: Some(true),
+            may_read_items: Some(true),
+            may_write_all: write_all,
+            may_write_own: write_own,
+            may_update_private: None,
+            may_rsvp: None,
+            may_share: None,
+            may_delete: delete,
+        };
+    // A writer share: event writes, but not the right to delete the calendar.
+    let writer = calendar_from_jmap(
+        serde_json::from_value(json!({
+            "id": "team",
+            "myRights": {"mayWriteAll": true, "mayWriteOwn": true, "mayDelete": false}
+        }))
+        .expect("calendar"),
+    )
+    .expect("listed calendar");
+    assert!(writer.can_create_events && writer.can_update_events && writer.can_delete_events);
+    // An own-only grant: a `false` mayWriteAll must not mask mayWriteOwn.
+    assert!(rights_can_write_events(Some(&rights(
+        Some(false),
+        Some(true),
+        Some(false)
+    ))));
+    assert!(rights_can_write_events(Some(&rights(
+        None,
+        Some(true),
+        None
+    ))));
+    // Calendar deletion alone grants no event write.
+    assert!(!rights_can_write_events(Some(&rights(
+        Some(false),
+        Some(false),
+        Some(true)
+    ))));
+    assert!(!rights_can_write_events(Some(&rights(None, None, None))));
+}
 
-    let rights = CalendarRights {
-        may_read_free_busy: Some(true),
-        may_read_items: Some(true),
-        may_write_all: None,
-        may_write_own: Some(true),
-        may_update_private: None,
-        may_rsvp: None,
-        may_share: None,
-        may_delete: Some(false),
-    };
-    assert!(rights_can_write(Some(&rights)));
-    assert!(!rights_can_delete(Some(&rights)));
+/// RFC 8984 section 1.4.6 across the Oslo spring-forward on 2026-03-29:
+/// whole days move the wall clock, the time part is exact elapsed time.
+#[test]
+fn zoned_durations_add_days_to_the_wall_clock_and_time_exactly() {
+    let oslo = Some("Europe/Oslo");
+    for (start, duration, end) in [
+        // 11 elapsed hours across the gap end at 08:00, not 07:00.
+        ("2026-03-28T20:00:00", "PT11H", "2026-03-29T08:00:00"),
+        ("2026-03-28T00:30:00", "PT27H", "2026-03-29T04:30:00"),
+        // A whole day keeps the wall clock.
+        ("2026-03-28T20:00:00", "P1D", "2026-03-29T20:00:00"),
+        // Day first on the wall clock, then the exact hour.
+        ("2026-03-28T01:30:00", "P1DT1H", "2026-03-29T03:30:00"),
+    ] {
+        assert_eq!(
+            end_from_start_duration(start, duration, false, oslo).as_deref(),
+            Some(end),
+            "{start} + {duration}"
+        );
+    }
+    // Floating: no zone, civil arithmetic.
+    assert_eq!(
+        end_from_start_duration("2026-03-28T20:00:00", "PT11H", false, None).as_deref(),
+        Some("2026-03-29T07:00:00")
+    );
+
+    let zoned = |value: &str| EventTime::from_observed(value, Some("Europe/Oslo".into()));
+    let op = AccountOperation::EventCreate;
+    for (start, end, duration) in [
+        ("2026-03-28T20:00:00", "2026-03-29T08:00:00", "PT39600S"),
+        ("2026-03-28T00:30:00", "2026-03-29T04:30:00", "P1DT10800S"),
+        ("2026-03-28T20:00:00", "2026-03-29T20:00:00", "P1D"),
+        ("2026-06-02T12:00:00", "2026-06-02T13:30:00", "PT5400S"),
+    ] {
+        let written = event_duration(&zoned(start), &zoned(end), false, op).expect("duration");
+        assert_eq!(written, duration, "{start} to {end}");
+        assert_eq!(
+            end_from_start_duration(start, written.as_str(), false, oslo).as_deref(),
+            Some(end),
+            "round trip {start} to {end}"
+        );
+    }
+    // Each bound is resolved in its own zone: noon Oslo to noon New York.
+    let new_york = EventTime::from_observed("2026-06-02T12:00:00", Some("America/New_York".into()));
+    assert_eq!(
+        event_duration(&zoned("2026-06-02T12:00:00"), &new_york, false, op).expect("cross zone"),
+        "PT21600S"
+    );
+    // Ordered by instant: 02:45 in the gap resolves to 03:45, after 03:15.
+    assert_eq!(
+        event_duration(
+            &zoned("2026-03-29T03:15:00"),
+            &zoned("2026-03-29T02:45:00"),
+            false,
+            op
+        )
+        .expect("gap end"),
+        "PT1800S"
+    );
+    // A fold across midnight: the end is still 2009-10-31 in both written
+    // zones, yet one whole day of St. John's wall clock fits before it.
+    assert_eq!(
+        event_duration(
+            &EventTime::from_observed("2009-10-31T00:00:00", Some("America/St_Johns".into())),
+            &EventTime::from_observed("2009-10-31T23:00:00", Some("America/New_York".into())),
+            false,
+            op
+        )
+        .expect("fold seed"),
+        "P1DT1800S"
+    );
+    let error = event_duration(&time("2026-06-02T12:00:00"), &new_york, false, op)
+        .expect_err("floating start, zoned end");
+    assert_malformed_field(&error, "end");
 }
 #[test]
 fn invalid_recurrence_is_malformed_before_provider_projection() {
@@ -2874,9 +2975,9 @@ fn fractional_duration_survives_the_conversion_boundary() {
         AccountOperation::EventCreate,
     )
     .unwrap();
-    assert_eq!(duration, "PT0.125000000S");
+    assert_eq!(duration, "PT0.125S");
     assert_eq!(
-        end_from_start_duration("2026-06-02T12:00:00", duration.as_str(), false).unwrap(),
+        end_from_start_duration("2026-06-02T12:00:00", duration.as_str(), false, None).unwrap(),
         "2026-06-02T12:00:00.125"
     );
 }

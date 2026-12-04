@@ -40,8 +40,7 @@ pub(super) fn calendar_from_jmap(calendar: JmapCalendar) -> crate::Result<Calend
         .map(JmapCalendarId::into_string)
         .filter(|id| !id.is_empty())
         .ok_or(crate::Error::MissingResponseField("Calendar id"))?;
-    let rights = calendar.my_rights();
-    let can_write = rights_can_write(rights);
+    let can_write = rights_can_write_events(calendar.my_rights());
     Ok(Calendar {
         id: CalendarId(native.clone()),
         native_id: native.clone(),
@@ -55,7 +54,7 @@ pub(super) fn calendar_from_jmap(calendar: JmapCalendar) -> crate::Result<Calend
         is_default: calendar.is_default().unwrap_or(false),
         can_create_events: can_write,
         can_update_events: can_write,
-        can_delete_events: rights_can_delete(rights),
+        can_delete_events: can_write,
     })
 }
 
@@ -88,14 +87,19 @@ pub(super) fn event_from_jmap(
             "JSCalendar duration is outside the representable range".into(),
         )));
     }
-    let raw_end =
-        end_from_start_duration(raw_start, duration.as_str(), is_all_day).ok_or_else(|| {
-            to_acct_err(operation)(crate::Error::NotParsable(
-                "JSCalendar event start is invalid or its end is outside the representable range"
-                    .into(),
-            ))
-        })?;
     let timezone = event.time_zone().as_value().map(ToString::to_string);
+    let raw_end = end_from_start_duration(
+        raw_start,
+        duration.as_str(),
+        is_all_day,
+        timezone.as_deref(),
+    )
+    .ok_or_else(|| {
+        to_acct_err(operation)(crate::Error::NotParsable(
+            "JSCalendar event start is invalid or its end is outside the representable range"
+                .into(),
+        ))
+    })?;
     // Keep the provider's all-day mode even without a start: the user should
     // still see an all-day row, without a fabricated date.
     let start = EventTime::from_observed(
@@ -1333,11 +1337,35 @@ pub(super) fn event_duration(
     is_all_day: bool,
     operation: AccountOperation,
 ) -> Result<CalendarDuration, AccountError> {
+    // The writer sends `start.timezone()` as the event `timeZone`, so the day
+    // anchors are taken in that zone; the end is resolved in its own zone
+    // when it names one, so a noon-Oslo to noon-New-York pair is six hours,
+    // not zero.
+    let zone = known_zone(start.timezone());
+    let end_zone = known_zone(end.timezone());
+    // A floating start has no time basis a zoned end could be measured
+    // against; the start would go on the wire floating, so any duration
+    // derived here would be invented.
+    let floating_start_zoned_end = matches!(start.kind(), EventTimeKind::Floating(_))
+        && matches!(end.kind(), EventTimeKind::Zoned(_));
     let effective_start = start.converted(is_all_day);
     let effective_end = end.converted(is_all_day);
-    let validate_pair = !is_all_day || start.instant().is_none() && end.instant().is_none();
+    let mut validate_pair = !is_all_day || start.instant().is_none() && end.instant().is_none();
     let start = parse_time(start, "start", is_all_day, operation)?;
     let end = parse_time(end, "end", is_all_day, operation)?;
+    if !is_all_day && matches!((&start, &end), (Moment::Local(_), Moment::Local(_))) {
+        // Timed wall clocks are ordered by their resolved instants below: in
+        // a spring-forward gap an end written earlier on the wall clock can
+        // still be the later instant.
+        validate_pair = false;
+        if floating_start_zoned_end {
+            return Err(malformed_time(
+                operation,
+                "end",
+                "JMAP calendar event `end` names a time zone but `start` is floating".to_string(),
+            ));
+        }
+    }
     if validate_pair {
         effective_start.validate_end(&effective_end).map_err(|_| {
             malformed_time(
@@ -1366,29 +1394,67 @@ pub(super) fn event_duration(
             .parse::<CalendarDuration>()
             .map_err(|error| malformed_time(operation, "end", error.into()))
     };
-    let seconds = |start: Timestamp, end: Timestamp| {
-        let elapsed = end.duration_since(start);
+    let render = |days: i64, elapsed: jiff::SignedDuration| {
         if elapsed.is_negative() {
             return Err(before_start());
         }
         let seconds = elapsed.as_secs();
         let fraction = elapsed.subsec_nanos();
-        let text = if fraction == 0 {
-            format!("PT{seconds}S")
+        let day_part = if days > 0 {
+            format!("{days}D")
         } else {
-            format!("PT{seconds}.{fraction:09}S")
+            String::new()
+        };
+        let text = if days > 0 && elapsed.is_zero() {
+            format!("P{day_part}")
+        } else if fraction == 0 {
+            format!("P{day_part}T{seconds}S")
+        } else {
+            // RFC 8984 fractional seconds carry no trailing zeros.
+            let digits = format!("{fraction:09}");
+            format!("P{day_part}T{seconds}.{}S", digits.trim_end_matches('0'))
         };
         text.parse::<CalendarDuration>()
             .map_err(|error| malformed_time(operation, "end", error.into()))
     };
-    let local = |datetime: civil::DateTime| {
-        Offset::UTC.to_timestamp(datetime).map_err(|_| {
-            malformed_time(
-                operation,
-                "end",
-                "JMAP calendar event time is outside the representable range".to_string(),
-            )
-        })
+    let seconds = |start: Timestamp, end: Timestamp| render(0, end.duration_since(start));
+    let out_of_range = || {
+        malformed_time(
+            operation,
+            "end",
+            "JMAP calendar event time is outside the representable range".to_string(),
+        )
+    };
+    // RFC 8984 section 1.4.6, the inverse of `local_end`: as many whole days
+    // as land the start's wall clock, resolved in the event zone, at or before
+    // the end, then the exact time that remains. Subtracting the two wall
+    // clocks as if both were UTC would make an overnight event across a DST
+    // change an hour long or short on the server.
+    let local = |start: civil::DateTime, end: civil::DateTime| {
+        let zone = zone.as_ref();
+        let end_at = resolve_wall(end, end_zone.as_ref().or(zone)).ok_or_else(out_of_range)?;
+        let anchor = |days: i64| {
+            let wall = start.checked_add(Span::new().try_days(days).ok()?).ok()?;
+            resolve_wall(wall, zone)
+        };
+        let start_at = anchor(0).ok_or_else(out_of_range)?;
+        if end_at < start_at {
+            return Err(before_start());
+        }
+        // The search only counts down, so it is seeded above any answer: a
+        // day anchor never lands more than a day and a bit of zone shift
+        // (a gap, a fold, a differing end zone) away from the elapsed time,
+        // so elapsed whole days plus two always bounds it.
+        let elapsed_days = end_at.duration_since(start_at).as_secs() / 86_400;
+        let mut days = elapsed_days.saturating_add(2);
+        let anchor_at = loop {
+            match anchor(days) {
+                Some(at) if at <= end_at => break at,
+                _ if days > 0 => days -= 1,
+                _ => break start_at,
+            }
+        };
+        render(days, end_at.duration_since(anchor_at))
     };
     if is_all_day {
         return days(start.date(), end.date());
@@ -1396,7 +1462,7 @@ pub(super) fn event_duration(
     match (start, end) {
         (Moment::Date(start), Moment::Date(end)) => days(start, end),
         (Moment::Instant(start), Moment::Instant(end)) => seconds(start, end),
-        (Moment::Local(start), Moment::Local(end)) => seconds(local(start)?, local(end)?),
+        (Moment::Local(start), Moment::Local(end)) => local(start, end),
         _ => Err(malformed_time(
             operation,
             "end",
@@ -1479,12 +1545,53 @@ pub(super) fn shared_rfc3339(at: Timestamp) -> String {
     format!("{}+00:00", Offset::UTC.to_datetime(at))
 }
 
+/// The zone a JSCalendar `timeZone` names, when the tz database knows it.
+/// An unknown or absent zone leaves the wall clock floating, and its
+/// arithmetic civil.
+fn known_zone(timezone: Option<&str>) -> Option<TimeZone> {
+    TimeZone::get(timezone?).ok()
+}
+
+/// A wall clock resolved in `zone` with RFC 8984's disambiguation, which is
+/// Temporal's `compatible`: a fold takes the earlier instant, a gap moves the
+/// time forward by the gap's length. Without a zone the wall clock is read at
+/// UTC, where civil and exact arithmetic agree.
+fn resolve_wall(datetime: civil::DateTime, zone: Option<&TimeZone>) -> Option<Timestamp> {
+    match zone {
+        Some(zone) => zone.to_timestamp(datetime).ok(),
+        None => Offset::UTC.to_timestamp(datetime).ok(),
+    }
+}
+
+/// RFC 8984 section 1.4.6: the whole days of a duration are added to the
+/// wall clock, the time part as exact elapsed time to the instant that
+/// results. Flattening both into one civil addition ends any exact-hours
+/// event crossing a DST change an hour off.
+fn local_end(
+    start: civil::DateTime,
+    days: i64,
+    exact: jiff::SignedDuration,
+    zone: Option<&TimeZone>,
+) -> Option<civil::DateTime> {
+    let anchor = start.checked_add(Span::new().try_days(days).ok()?).ok()?;
+    match zone {
+        Some(zone) => {
+            let at = resolve_wall(anchor, Some(zone))?.checked_add(exact).ok()?;
+            Some(zone.to_datetime(at))
+        }
+        None => anchor.checked_add(exact).ok(),
+    }
+}
+
 pub(super) fn end_from_start_duration(
     start: &str,
     duration: &str,
     is_all_day: bool,
+    timezone: Option<&str>,
 ) -> Option<String> {
-    let offset = duration.parse::<CalendarDuration>().ok()?.signed()?;
+    let parsed = duration.parse::<CalendarDuration>().ok()?;
+    let offset = parsed.signed()?;
+    let (days, exact) = parsed.nominal_days_and_exact()?;
     if start.is_empty() {
         return Some(String::new());
     }
@@ -1504,11 +1611,13 @@ pub(super) fn end_from_start_duration(
         return Some(shared_rfc3339(at.checked_add(offset).ok()?));
     }
     Some(
-        start
-            .local_datetime()?
-            .checked_add(offset)
-            .ok()?
-            .to_string(),
+        local_end(
+            start.local_datetime()?,
+            days,
+            exact,
+            known_zone(timezone).as_ref(),
+        )?
+        .to_string(),
     )
 }
 
@@ -1517,14 +1626,22 @@ pub(super) fn parse_duration_seconds(value: &str) -> Option<u64> {
     value.parse::<CalendarDuration>().ok()?.whole_seconds()
 }
 
-pub(super) fn rights_can_write(rights: Option<&CalendarRights>) -> bool {
-    rights
-        .and_then(|rights| rights.may_write_all.or(rights.may_write_own))
-        .unwrap_or(false)
-}
-
-pub(super) fn rights_can_delete(rights: Option<&CalendarRights>) -> bool {
-    rights.and_then(|rights| rights.may_delete).unwrap_or(false)
+/// Event create, update and delete all come from the event-write rights
+/// (JMAP Calendars draft 26 section 4): `mayWriteAll`, or `mayWriteOwn`
+/// for events the user owns or that have no owner. Either one granted is
+/// enough; a `false` on one never masks a `true` on the other.
+///
+/// `mayDelete` is the right to delete the CALENDAR, not its events, so it
+/// plays no part here. A writer share serves `mayWriteAll: true` with
+/// `mayDelete: false`, and an Outlook user who can edit a team calendar
+/// expects to delete an event in it too. The shared `Calendar` has one
+/// flag per operation with no per-event owner test, so an own-only grant
+/// reports delete the same as create and update: the user may delete the
+/// events they could have written, and the server refuses the rest.
+pub(super) fn rights_can_write_events(rights: Option<&CalendarRights>) -> bool {
+    rights.is_some_and(|rights| {
+        rights.may_write_all == Some(true) || rights.may_write_own == Some(true)
+    })
 }
 
 pub(super) fn event_status(value: Option<&str>) -> EventStatus {

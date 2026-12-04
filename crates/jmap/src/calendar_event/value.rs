@@ -87,7 +87,15 @@ impl LocalDateTime {
 /// Unsigned duration in RFC 8984: ordered days and time units, or weeks
 /// alone. Seconds can carry up to nine fractional decimal places.
 fn duration_nanos(value: &str) -> Option<u128> {
+    let (days, time) = duration_parts(value)?;
+    days.checked_mul(86_400_000_000_000)?.checked_add(time)
+}
+
+/// The two halves RFC 8984 section 1.4.6 keeps apart: whole nominal days
+/// (weeks count seven) and the exact time part in nanoseconds.
+fn duration_parts(value: &str) -> Option<(u128, u128)> {
     let mut rest = value.strip_prefix('P')?;
+    let mut days = 0_u128;
     let mut total = 0_u128;
     let mut in_time = false;
     let mut rank = 0;
@@ -113,8 +121,20 @@ fn duration_nanos(value: &str) -> Option<u128> {
         let unit = *rest.as_bytes().get(end)?;
         rest = &rest[end + 1..];
         let (next, multiplier) = match (unit, in_time) {
-            (b'W', false) if fields == 0 && rest.is_empty() => (1, 604_800_u128),
-            (b'D', false) => (2, 86_400),
+            (b'W', false) | (b'D', false) => {
+                if unit == b'W' && !(fields == 0 && rest.is_empty()) || number.contains('.') {
+                    return None;
+                }
+                let next = if unit == b'W' { 1 } else { 2 };
+                if next <= rank {
+                    return None;
+                }
+                rank = next;
+                let count = number.parse::<u128>().ok()?;
+                days = count.checked_mul(if unit == b'W' { 7 } else { 1 })?;
+                fields += 1;
+                continue;
+            }
             (b'H', true) => (3, 3_600),
             (b'M', true) => (4, 60),
             (b'S', true) => (5, 1),
@@ -150,7 +170,7 @@ fn duration_nanos(value: &str) -> Option<u128> {
             time_fields += 1;
         }
     }
-    (fields > 0 && (!in_time || time_fields > 0)).then_some(total)
+    (fields > 0 && (!in_time || time_fields > 0)).then_some((days, total))
 }
 fn valid_duration(value: &str) -> bool {
     duration_nanos(value).is_some()
@@ -161,6 +181,18 @@ impl Duration {
         let seconds = i64::try_from(nanos / 1_000_000_000).ok()?;
         let fraction = i32::try_from(nanos % 1_000_000_000).ok()?;
         Some(jiff::SignedDuration::new(seconds, fraction))
+    }
+    /// Whole nominal days (weeks as seven) and the exact time remainder,
+    /// which RFC 8984 adds to a zoned start in that order: the days to the
+    /// wall clock, the time to the resulting instant.
+    pub(crate) fn nominal_days_and_exact(&self) -> Option<(i64, jiff::SignedDuration)> {
+        let (days, time) = duration_parts(&self.0)?;
+        let seconds = i64::try_from(time / 1_000_000_000).ok()?;
+        let fraction = i32::try_from(time % 1_000_000_000).ok()?;
+        Some((
+            i64::try_from(days).ok()?,
+            jiff::SignedDuration::new(seconds, fraction),
+        ))
     }
     #[cfg(test)]
     pub(crate) fn whole_seconds(&self) -> Option<u64> {
