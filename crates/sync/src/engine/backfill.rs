@@ -339,6 +339,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     &delivery,
                     fence_at_walk_start,
                     backfill_floor,
+                    undelivered_before,
                     &cursors,
                     incarnation,
                     &mut held,
@@ -571,6 +572,7 @@ async fn run_backfill_partition_at_boundary(
     delivery: &Arc<crate::delivery::ChangeDelivery>,
     fence_at_walk_start: crate::cursor::ScopeFence,
     backfill_floor: crate::cursor::ScopeFence,
+    undelivered_before: crate::cursor::UndeliveredMark,
     cursors: &CursorRegistry,
     incarnation: crate::cursor::ScopeIncarnation,
     // Report a scope-local hold without retaining admission or a provider stream.
@@ -665,6 +667,7 @@ async fn run_backfill_partition_at_boundary(
             Some(backfill_permit),
             fence_at_walk_start,
             Some(backfill_floor),
+            undelivered_before,
         )
         .await;
         if matches!(result, Err(Error::Paused)) {

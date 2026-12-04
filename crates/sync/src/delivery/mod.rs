@@ -339,6 +339,12 @@ impl PagePublisher {
     /// not reached. [`PageClaim::Terminal`] is the last data page of a walk
     /// carrying that walk's completion report, which does describe the whole
     /// walk.
+    ///
+    /// `walk_watermark` is the scope's undelivered watermark when the walk
+    /// began, for a backfill page; the receipt carries it so the ack writer
+    /// can refuse the page's row and proof once a page of that walk has been
+    /// recorded lost (see `acknowledge::walk_whole`). `None` for a page whose
+    /// walk tracks no per-page loss.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_inventory<'a>(
         &self,
@@ -351,6 +357,7 @@ impl PagePublisher {
         fence: crate::cursor::ScopeFence,
         announced: Option<&bifrost_types::IdentityGeneration>,
         claim: PageClaim<'_>,
+        walk_watermark: Option<crate::cursor::UndeliveredMark>,
     ) -> Result<InventoryPublication, bifrost_types::AccountError> {
         if checkpoint.is_none() && self.coverage.scope_fence(scope) != fence {
             return Ok(InventoryPublication::Refused(
@@ -387,7 +394,7 @@ impl PagePublisher {
             publication: None,
         };
         let reached = if checkpoint.is_some() {
-            match self.publish_page_claimed(
+            match self.register_and_send(
                 scope,
                 event,
                 match claim {
@@ -401,6 +408,7 @@ impl PagePublisher {
                 },
                 fence,
                 &lineage,
+                walk_watermark,
             ) {
                 PagePublish::Sent(reached) => reached,
                 PagePublish::Refused(claim) => return Ok(InventoryPublication::Refused(claim)),
@@ -570,10 +578,24 @@ impl PagePublisher {
     pub(crate) fn publish_page_claimed(
         &self,
         scope: &CursorScope,
+        event: MultiplexerEvent,
+        claim: crate::cursor::CoverageClaim,
+        fence: crate::cursor::ScopeFence,
+        lineage: &crate::cursor::coverage::LineageClaim,
+    ) -> PagePublish {
+        self.register_and_send(scope, event, claim, fence, lineage, None)
+    }
+
+    /// [`Self::publish_page_claimed`] with the walk's undelivered watermark
+    /// stamped into the receipt (see [`Self::publish_inventory`]).
+    fn register_and_send(
+        &self,
+        scope: &CursorScope,
         mut event: MultiplexerEvent,
         claim: crate::cursor::CoverageClaim,
         fence: crate::cursor::ScopeFence,
         lineage: &crate::cursor::coverage::LineageClaim,
+        walk_watermark: Option<crate::cursor::UndeliveredMark>,
     ) -> PagePublish {
         let Some(checkpoint) = event.checkpoint.clone() else {
             tracing::error!("refusing page without checkpoint");
@@ -603,10 +625,13 @@ impl PagePublisher {
             return PagePublish::LedgerMismatch(claim);
         }
         let generation = claim.generation;
-        let id = match self
-            .control
-            .publish_checkpoint_if_fence(checkpoint, claim, fence, lineage)
-        {
+        let id = match self.control.publish_checkpoint_if_fence(
+            checkpoint,
+            claim,
+            fence,
+            lineage,
+            walk_watermark,
+        ) {
             Ok(id) => id,
             Err(claim) => return PagePublish::Refused(claim),
         };

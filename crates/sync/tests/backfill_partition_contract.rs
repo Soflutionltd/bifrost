@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bifrost_sync::Error;
+use bifrost_sync::backfill::partitioner::WindowMark;
 use bifrost_sync::backfill::{BackfillRunner, LiveSupersedes};
 use bifrost_sync::delivery::{ChangeDelivery, PagePublisher};
 use bifrost_types::{
@@ -98,6 +99,7 @@ async fn run(
         None,
         bifrost_sync::cursor::PendingCoverage::initial_fence(),
         None,
+        bifrost_sync::cursor::PendingCoverage::initial_undelivered_mark(),
     )
     .await
 }
@@ -136,6 +138,7 @@ async fn run_observed(
         None,
         bifrost_sync::cursor::PendingCoverage::initial_fence(),
         None,
+        bifrost_sync::cursor::PendingCoverage::initial_undelivered_mark(),
     )
     .await
     .expect("the partition runs");
@@ -302,15 +305,29 @@ async fn last_claim_proves(done: InventoryCompletion) -> bool {
         None,
         bifrost_sync::cursor::PendingCoverage::initial_fence(),
         None,
+        bifrost_sync::cursor::PendingCoverage::initial_undelivered_mark(),
     )
     .await
     .expect("the partition runs");
     let mut last = None;
+    let mut marks = Vec::new();
     while let Ok(event) = receiver.try_recv() {
         if let Some(token) = event.ack_token() {
             last = Some(token.clone());
         }
+        if let Some(bifrost_types::Checkpoint::Backfill(row)) = &event.checkpoint {
+            marks.push(WindowMark::of(row.progress_marker.as_ref()));
+        }
     }
+    // Both batches share the partition's key, so only the batch that carries
+    // the completion may resume a positional walk past the window. Without
+    // that, acknowledging the first batch and crashing before the second
+    // skips the rest of the window on the next attach.
+    assert_eq!(
+        marks,
+        vec![WindowMark::Open, WindowMark::Closed],
+        "only the batch published at the completion closes its window"
+    );
     match publisher
         .coverage()
         .claim(last.expect("the pages carried tokens"))

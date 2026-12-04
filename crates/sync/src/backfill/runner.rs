@@ -21,8 +21,10 @@
 //!
 //! This closes the at-least-once gap an eager engine-side write would
 //! open: a crash between broadcast and the consumer's write re-walks the
-//! partition on restart (the orchestrator always restarts a scope from
-//! its first partition), so no inventory page is lost. An eager write
+//! partition on restart, so no inventory page is lost. A fixed plan
+//! restarts from its first partition; an open-ended page walk resumes from
+//! the furthest acknowledged row, past its window only when that row's batch
+//! closed the window (`partitioner::WindowMark`). An eager write
 //! would let the store record progress the consumer never durably
 //! persisted, permanently losing that page's objects on cold start.
 //!
@@ -317,6 +319,15 @@ impl BackfillRunner {
         // `WalkStamp`). `None` for a caller that runs no discards around its
         // walk.
         backfill_floor: Option<crate::cursor::ScopeFence>,
+        // The scope's undelivered watermark when the WALK began, before its
+        // first partition (`PendingCoverage::undelivered_watermark`). Every
+        // page carries it in its receipt, and the ack writer neither writes
+        // the page's row nor admits its proof once a page has been recorded
+        // lost since: the acknowledging consumer may be one that never
+        // received it. A caller driving several partitions as one walk passes
+        // ONE reading for all of them, or a loss in an earlier window would be
+        // adopted as the next window's baseline.
+        undelivered_before: crate::cursor::UndeliveredMark,
     ) -> Result<BackfillPartitionOutcome, Error> {
         if let Some(pass) = &admission
             && !publisher.shares_bound_ledger(pass.bound())
@@ -345,6 +356,7 @@ impl BackfillRunner {
             envelope_version,
             generation,
             walk_fence,
+            undelivered_before,
         };
         let mut held: Option<HeldPage> = None;
         // Every page of this pass is judged against `walk_fence`, the scope
@@ -450,6 +462,7 @@ impl BackfillRunner {
                             walk_fence,
                             batch.identity.as_ref(),
                             PageClaim::Debt,
+                            None,
                         )? {
                             InventoryPublication::Refused(claim) => {
                                 if let Err(error) = crate::inventory_walk::record_refused_debt(
@@ -682,6 +695,7 @@ struct PageMint {
     envelope_version: bifrost_types::TraitEnvelopeVersion,
     generation: crate::cursor::WalkGeneration,
     walk_fence: crate::cursor::ScopeFence,
+    undelivered_before: crate::cursor::UndeliveredMark,
 }
 
 /// A judged, accepted-for-delivery page waiting to learn whether it is the
@@ -737,10 +751,17 @@ impl HeldPage {
         }
         let (kept, kept_removed) =
             filter_inventory_supersedes(&self.batch.items, &self.batch.removed, live);
+        // Only the page carrying the completion's report was the partition's
+        // last: it alone closes the window for a positional resume (see
+        // `WindowMark`). The barrier and failure paths publish debt-only, and
+        // their rows resume at the window's start.
+        let closes_window = matches!(claim, PageClaim::Terminal(_));
         let bf = BackfillCheckpoint {
             scope: mint.scope.clone(),
             partition: mint.partition.clone(),
-            progress_marker: None,
+            progress_marker: Some(crate::backfill::partitioner::WindowMark::marker(
+                closes_window,
+            )),
             progress: BackfillProgress {
                 items_done: self.seen_total,
                 items_estimated: None,
@@ -761,6 +782,7 @@ impl HeldPage {
             mint.walk_fence,
             self.batch.identity.as_ref(),
             claim,
+            Some(mint.undelivered_before),
         )? {
             InventoryPublication::Published | InventoryPublication::Undelivered => None,
             InventoryPublication::Refused(claim) => Some((claim, Error::Superseded)),
@@ -855,6 +877,94 @@ mod tests {
         }
     }
 
+    /// Every page the runner mints carries the walk's starting watermark in its
+    /// receipt: that reading is what the ack writer compares to refuse a row
+    /// and a proof once a page of the walk was lost. A page without it would be
+    /// acknowledged as a whole walk whatever was lost before it.
+    ///
+    /// Ablation: publishing with `None` instead of the mint's reading.
+    #[tokio::test]
+    async fn every_page_carries_the_walks_starting_watermark() {
+        use bifrost_types::{
+            CoverageDomain, InventoryBatch, InventoryCompletion, InventoryCoverageReport,
+            InventoryEvent, PageBoundary, PageCheckpoint, PartitionEnd,
+        };
+        let scope = CursorScope::Account;
+        let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+        let (boundary, _view) = crate::cancel::Boundary::new();
+        let (priority, _p) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+        let (bandwidth, _b) = tokio::sync::watch::channel(None);
+        let control = crate::control::SyncControl::new_with_publications(
+            bifrost_types::AccountId("walk-watermark".into()),
+            boundary,
+            priority,
+            bandwidth,
+            Arc::clone(&coverage),
+        );
+        let (tx, _rx) = tokio::sync::broadcast::channel(8);
+        let delivery = Arc::new(crate::delivery::ChangeDelivery::new(tx));
+        let mut receiver = delivery.subscribe(Some(control.clone()), Arc::clone(&coverage));
+        let publisher = crate::delivery::PagePublisher::new(
+            Arc::clone(&delivery),
+            control,
+            crate::engine::writer::WriterHandle::closed(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let clean = InventoryCoverageReport::complete(CoverageDomain::full(scope.clone()));
+        let page = |id: &str| {
+            InventoryEvent::Batch(InventoryBatch {
+                items: vec![entry(id)],
+                removed: Vec::new(),
+                page_boundary: PageBoundary::Page,
+                server_latency: std::time::Duration::ZERO,
+                bytes_in: 0,
+                checkpoint: PageCheckpoint::None,
+                coverage: clean.clone(),
+                identity: None,
+            })
+        };
+        let events = Arc::new(Mutex::new(Some(vec![
+            page("a"),
+            page("b"),
+            InventoryEvent::Done(InventoryCompletion::complete(
+                CoverageDomain::full(scope.clone()),
+                None,
+                PartitionEnd::Exhausted,
+            )),
+        ])));
+        let mut account = crate::test_common::StubAccount::new(vec![scope.clone()]);
+        account.partition_hook = Some(Arc::new(move |_, _| {
+            events.lock().expect("events").take().expect("one walk")
+        }));
+        // A reading other than the initial one, so a missing stamp cannot
+        // compare equal by accident.
+        coverage.note_undelivered(&scope, 1);
+        let at_start = coverage.undelivered_watermark(&scope);
+        BackfillRunner::run_partition(
+            &account,
+            scope.clone(),
+            InventoryPartition::Full,
+            &LiveSupersedes::new(),
+            bifrost_types::TraitEnvelopeVersion::new(1),
+            &publisher,
+            coverage.next_generation(),
+            None,
+            coverage.scope_fence(&scope),
+            None,
+            at_start,
+        )
+        .await
+        .expect("the partition runs");
+        let mut pages = 0;
+        while let Ok(event) = receiver.try_recv() {
+            if let Some(token) = event.ack_token() {
+                pages += 1;
+                assert_eq!(coverage.walk_watermark(token), Some(at_start));
+            }
+        }
+        assert_eq!(pages, 2);
+    }
+
     #[tokio::test]
     async fn a_barrier_page_under_a_moved_fence_is_not_forwarded() {
         use bifrost_types::{
@@ -906,6 +1016,7 @@ mod tests {
         }));
         let fence = coverage.scope_fence(&scope);
         coverage.raise_scope_fence(&scope);
+        let undelivered = coverage.undelivered_watermark(&scope);
         let outcome = BackfillRunner::run_partition(
             &account,
             scope,
@@ -917,6 +1028,7 @@ mod tests {
             None,
             fence,
             None,
+            undelivered,
         )
         .await;
         assert!(matches!(outcome, Err(Error::Superseded)), "{outcome:?}");

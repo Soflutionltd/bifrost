@@ -755,6 +755,9 @@ impl InventoryFusion {
             fence,
             announced,
             crate::delivery::PageClaim::Debt,
+            // Fusion's checkpoint-free pages are never registered, so their
+            // loss is recorded nowhere and no watermark could judge it.
+            None,
         )
     }
 

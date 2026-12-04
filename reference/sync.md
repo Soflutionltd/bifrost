@@ -2172,9 +2172,20 @@ is whether positional resume is also possible:
 - **`OpenPages`** (no current producer; see `PageCount` above): the
   orchestrator runs the persisted
   checkpoint through the pure `open_pages_resume` decision - completion
-  sentinel -> **skip entirely**; any other `page:F:T` -> resume the walk
-  at `T` rather than page 0; no checkpoint or an unrecognised partition
-  kind -> start fresh at 0. A SHORT page (`items_done < T - F`) is
+  sentinel -> **skip entirely**; a `page:F:T` row whose batch closed its
+  window -> resume the walk at `T`; a `page:F:T` row of a batch that did not
+  close its window -> resume at `F`; a `page:F:T` row with no window mark ->
+  start fresh at 0; no checkpoint or an unrecognised partition kind -> start
+  fresh at 0. A provider may answer one window in several batches, all minted
+  under the window's key (the key is the publication lane), so whether a
+  batch closed its window rides the row's `progress_marker`
+  (`partitioner::WindowMark`): only the batch published at the partition's
+  barrier-free completion is `Closed`. A row with no mark was written when any
+  batch resumed past its window, so its position may already sit past a hole;
+  the one-time re-walk is what an enterprise user would choose over mail that
+  never appears. `BackfillCheckpointWriter` callers can write any mark, as
+  they can write the completion sentinel: there the mark is caller-asserted.
+  A SHORT page (`items_done < T - F`) is
   deliberately not read as exhaustion: a partition may emit fewer entries
   than its window width while the scope still has results (ids deleted
   between the listing call and the hydration call, id-less objects
@@ -2190,9 +2201,14 @@ is whether positional resume is also possible:
   on re-attach; re-emitting consumer-acked pages is idempotent, so nothing
   is lost. Positional mid-plan resume is a possible future refinement.
 
-Because `get_backfill` returns a consumer-acked checkpoint, resume never
-skips a window the consumer has not durably persisted; a read error falls
-back to a full walk.
+Resume never skips a window the consumer has not durably persisted:
+`get_backfill` returns a consumer-acked checkpoint, the consumer persists
+pages in order before acknowledging (so an acknowledged row in a later window
+implies the earlier windows are persisted, across their different publication
+keys), a row moves past its window only when its batch closed it, and the ack
+writer writes no row for a walk that has recorded a lost page since it began
+(see "Only a walk's completion proves" below). A read error falls back to a
+full walk.
 
 Both decisions land in `BackfillPlan::resume`, which returns a
 `ScopeResume` of either `Skip` or `Walk(ScopeWalkDriver)`. That is the
@@ -4946,10 +4962,35 @@ prove, and that is settled once, in the engine, rather than per producer:
 
 Pinned by `only_a_terminal_page_claim_carries_proof`,
 `only_the_completion_decides_whether_a_backfill_walk_proves` and
-`a_resumed_walk_proves_nothing`. What this does not settle: an acknowledgement
-proves that the acknowledging receiver committed the publication it names, not
-the walk's earlier pages, so a receiver that joined mid-walk can acknowledge a
-completion over pages another receiver lost.
+`a_resumed_walk_proves_nothing`.
+
+An acknowledgement proves only that the acknowledging receiver committed the
+publication it names, not the walk's earlier pages: a receiver that joined
+mid-walk could otherwise acknowledge a completion over pages another receiver
+lost. For backfill this is closed by the walk's undelivered watermark. Every
+runner-minted page carries the scope's reading from the start of the WALK
+(`run_partition`'s `undelivered_before`, one reading for every partition of the
+walk) in its receipt, as the completion marker does. When the writer
+acknowledges a page whose reading no longer matches, it writes no row and admits
+no proof; the claim's debt is kept, and the consumer is answered
+`Withheld(WalkNotWhole)`. This covers every lookup arm, the receipt replay
+included. Registration folding on the backfill lane keeps a predecessor's
+proof only when its receipt carries the survivor's reading. A page evicted at
+the registration cap is counted as lost, because the departure sweep can no
+longer see it. `BackfillScan::begin_walk` re-checks the previous attempt's
+baseline, so a loss landing between selection and the next walk restarts that
+walk from scratch rather than becoming its baseline. A loss recorded while the
+writer awaits the store, after its check, is the one-acknowledger contract
+window ruled for the completion marker: the walk's discard removes the row, but
+the proof stands. Pinned by `a_walk_that_lost_a_page_neither_writes_its_row_nor_proves`,
+`a_fold_across_walk_watermarks_keeps_debt_and_drops_proof`,
+`an_evicted_backfill_page_counts_as_lost`,
+`every_page_carries_the_walks_starting_watermark` and
+`a_loss_before_the_next_attempt_begins_restarts_it_from_scratch`.
+
+Fusion is NOT covered. Its checkpoint-free pages are never registered, so their
+loss is recorded nowhere, and its terminal `Done` installs the change cursor,
+which a proof check alone would not withhold.
 
 Restart seeds the allocator from durable rows only, so a receipt the previous
 attachment minted can carry a generation this attachment issues again. No

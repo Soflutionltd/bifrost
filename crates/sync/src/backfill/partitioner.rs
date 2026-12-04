@@ -143,6 +143,51 @@ pub fn parse_page_partition(partition: &Partition) -> Option<(u32, u32)> {
     }
 }
 
+/// Whether a runner-minted backfill row's batch closed its partition window.
+///
+/// A provider may answer one page window in several batches, and every batch
+/// of a partition is minted under the SAME partition key: the key is the
+/// publication lane, so splitting it would stop a later batch superseding an
+/// earlier one. Whether the window is finished therefore rides the row's
+/// `progress_marker` instead, which the runner owns for the checkpoints it
+/// mints. Only the batch published at the partition's own barrier-free
+/// completion is `Closed`; every other batch is `Open`. A positional resume
+/// moves past a window only on a `Closed` row: resuming at `T` after an `Open`
+/// one would skip the rest of `[F,T)` that the provider had not yet sent.
+///
+/// A row with no marker was written before this distinction existed, when
+/// every batch of a window resumed past it, so its position may already sit
+/// past a hole; it is `Unmarked` and trusted for nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowMark {
+    Open,
+    Closed,
+    Unmarked,
+}
+
+const WINDOW_OPEN: &[u8] = b"window:open";
+const WINDOW_CLOSED: &[u8] = b"window:closed";
+
+impl WindowMark {
+    /// The `progress_marker` the runner mints for a batch.
+    #[must_use]
+    pub fn marker(closed: bool) -> bifrost_types::OpaqueProgressBytes {
+        bifrost_types::OpaqueProgressBytes(
+            if closed { WINDOW_CLOSED } else { WINDOW_OPEN }.to_vec(),
+        )
+    }
+
+    /// Read a stored row's marker. Anything unrecognised is `Unmarked`.
+    #[must_use]
+    pub fn of(marker: Option<&bifrost_types::OpaqueProgressBytes>) -> Self {
+        match marker.map(|bytes| bytes.0.as_slice()) {
+            Some(WINDOW_OPEN) => Self::Open,
+            Some(WINDOW_CLOSED) => Self::Closed,
+            _ => Self::Unmarked,
+        }
+    }
+}
+
 /// Sentinel partition key marking a scope's backfill as fully exhausted.
 /// It does not name a window (no `from:to`); it is a durable "backfill is
 /// done" flag the orchestrator writes via the normal consumer-ack path on

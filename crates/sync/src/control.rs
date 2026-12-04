@@ -460,16 +460,25 @@ impl SyncControl {
     /// A refusal mints nothing and hands the claim back; the producer must not
     /// broadcast, and owes the writer the claim's debt
     /// (`inventory_walk::record_refused_debt`).
+    ///
+    /// `walk_watermark` is a backfill walk's starting undelivered watermark,
+    /// stamped into the receipt so the ack writer can tell whether the walk
+    /// is still whole when the page is acknowledged; `None` elsewhere.
     pub(crate) fn publish_checkpoint_if_fence(
         &self,
         checkpoint: Checkpoint,
         claim: crate::cursor::CoverageClaim,
         expected_fence: crate::cursor::ScopeFence,
         lineage: &crate::cursor::coverage::LineageClaim,
+        walk_watermark: Option<crate::cursor::UndeliveredMark>,
     ) -> Result<crate::cursor::AckToken, crate::cursor::CoverageClaim> {
-        self.inner
-            .publications
-            .register_if_fence(checkpoint, claim, expected_fence, None, lineage)
+        self.inner.publications.register_if_fence(
+            checkpoint,
+            claim,
+            expected_fence,
+            walk_watermark,
+            lineage,
+        )
     }
 
     /// The completion-marker flavour of [`Self::publish_checkpoint_if_fence`]:

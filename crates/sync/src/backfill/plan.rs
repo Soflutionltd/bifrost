@@ -33,29 +33,47 @@ pub(crate) fn backfill_complete_recorded(checkpoint: Option<&BackfillCheckpoint>
 ///
 /// - The completion sentinel means a prior run reached exhaustion and the
 ///   consumer acked it: skip entirely.
-/// - Any other `page:F:T` resumes at `T`. A SHORT page (`items_done <
-///   T - F`) is deliberately NOT read as exhaustion: only a partition's
-///   declared `PartitionEnd::Exhausted` ends a walk, and a partition may
-///   legitimately emit fewer entries than its window width while the
-///   scope still has results - ids that vanished between listing and
-///   hydration, or objects dropped for arriving without an id. Only the
-///   completion marker proves exhaustion; a final page without one costs
-///   a single probe window on re-attach, whereas skipping on it would
-///   silently drop every message past the window.
+/// - A `page:F:T` row whose batch CLOSED its window (see
+///   [`WindowMark`](crate::backfill::partitioner::WindowMark)) resumes at
+///   `T`. A SHORT page (`items_done < T - F`) is deliberately NOT read as
+///   exhaustion: only a partition's declared `PartitionEnd::Exhausted` ends a
+///   walk, and a partition may legitimately emit fewer entries than its
+///   window width while the scope still has results - ids that vanished
+///   between listing and hydration, or objects dropped for arriving without
+///   an id. Only the completion marker proves exhaustion; a final page
+///   without one costs a single probe window on re-attach, whereas skipping
+///   on it would silently drop every message past the window.
+/// - A `page:F:T` row of a batch that did NOT close its window resumes at
+///   `F`: a provider may answer one window in several batches, and the rest
+///   of `[F,T)` was never sent.
+/// - A `page:F:T` row with no window mark predates the distinction, when any
+///   batch resumed past its window, so the position may already sit past a
+///   hole: it starts fresh at 0. An enterprise user would rather the client
+///   re-read a folder once than never show the mail behind the hole.
 /// - No checkpoint, or an unrecognised partition kind, starts fresh at 0.
 ///
-/// Resume never skips a window the consumer has not durably persisted,
-/// because `get_backfill` only ever returns consumer-acked checkpoints.
+/// Resume never skips a window the consumer has not durably persisted:
+/// `get_backfill` only ever returns consumer-acked checkpoints, the consumer
+/// persists in order before it acknowledges, and the ack writer refuses to
+/// write a runner row whose walk has recorded a lost page since it began.
 pub(crate) fn open_pages_resume(checkpoint: Option<&BackfillCheckpoint>) -> OpenPagesResume {
+    use crate::backfill::partitioner::WindowMark;
     if backfill_complete_recorded(checkpoint) {
         return OpenPagesResume::Skip;
     }
     let Some(checkpoint) = checkpoint else {
         return OpenPagesResume::ResumeFrom(0);
     };
-    if let Some((_, to)) = crate::backfill::partitioner::parse_page_partition(&checkpoint.partition)
+    if let Some((from, to)) =
+        crate::backfill::partitioner::parse_page_partition(&checkpoint.partition)
     {
-        return OpenPagesResume::ResumeFrom(to);
+        return OpenPagesResume::ResumeFrom(
+            match WindowMark::of(checkpoint.progress_marker.as_ref()) {
+                WindowMark::Closed => to,
+                WindowMark::Open => from,
+                WindowMark::Unmarked => 0,
+            },
+        );
     }
     OpenPagesResume::ResumeFrom(0)
 }
@@ -216,6 +234,42 @@ mod tests {
         }
     }
 
+    /// A runner row whose batch closed (`true`) or did not close its window.
+    fn page_row(from: u32, to: u32, items_done: u64, closed: bool) -> BackfillCheckpoint {
+        let mut row = checkpoint_on(
+            crate::backfill::partitioner::partition_key(&InventoryPartition::Page(
+                bifrost_types::PageWindow::new(from, to).expect("ordered window"),
+            )),
+            items_done,
+        );
+        row.progress_marker = Some(crate::backfill::partitioner::WindowMark::marker(closed));
+        row
+    }
+
+    /// A provider may answer one window in several batches, all minted under
+    /// the window's key. Acknowledging the first and crashing before the
+    /// window's completion must re-read the window, not resume past it.
+    #[test]
+    fn a_window_resumes_past_its_end_only_on_the_batch_that_closed_it() {
+        assert_eq!(
+            open_pages_resume(Some(&page_row(500, 1000, 120, false))),
+            OpenPagesResume::ResumeFrom(500),
+            "a batch that did not close its window resumes at the window's start"
+        );
+        assert_eq!(
+            open_pages_resume(Some(&page_row(500, 1000, 500, true))),
+            OpenPagesResume::ResumeFrom(1000)
+        );
+        // Written before window closure was recorded, when any batch resumed
+        // past its window: its position may sit past a hole already.
+        let mut legacy = page_row(500, 1000, 500, true);
+        legacy.progress_marker = None;
+        assert_eq!(
+            open_pages_resume(Some(&legacy)),
+            OpenPagesResume::ResumeFrom(0)
+        );
+    }
+
     #[test]
     fn backfill_complete_recorded_detects_sentinel() {
         use super::backfill_complete_recorded;
@@ -255,11 +309,7 @@ mod tests {
         // hydration, id-less objects dropped). Only the completion marker
         // proves exhaustion. Skipping here would silently drop every
         // message past the window on re-attach.
-        let key =
-            crate::backfill::partitioner::partition_key(&bifrost_types::InventoryPartition::Page(
-                bifrost_types::PageWindow::new(0, 500).expect("ordered window"),
-            ));
-        let ck = checkpoint_on(key, 256);
+        let ck = page_row(0, 500, 256, true);
         assert_eq!(
             open_pages_resume(Some(&ck)),
             OpenPagesResume::ResumeFrom(500)
@@ -269,11 +319,7 @@ mod tests {
     #[test]
     fn open_pages_resume_full_page_resumes_after_it() {
         use super::{OpenPagesResume, open_pages_resume};
-        let key =
-            crate::backfill::partitioner::partition_key(&bifrost_types::InventoryPartition::Page(
-                bifrost_types::PageWindow::new(500, 1000).expect("ordered window"),
-            ));
-        let ck = checkpoint_on(key, 500);
+        let ck = page_row(500, 1000, 500, true);
         assert_eq!(
             open_pages_resume(Some(&ck)),
             OpenPagesResume::ResumeFrom(1000)
@@ -338,11 +384,7 @@ mod tests {
         let plan = BackfillPlan::OpenPages { chunk: 500 };
         assert!(matches!(plan.resume(Some(&marker)), ScopeResume::Skip));
 
-        let key =
-            crate::backfill::partitioner::partition_key(&bifrost_types::InventoryPartition::Page(
-                bifrost_types::PageWindow::new(0, 500).expect("ordered window"),
-            ));
-        let acked = checkpoint_on(key, 500);
+        let acked = page_row(0, 500, 500, true);
         let plan = BackfillPlan::OpenPages { chunk: 500 };
         let ScopeResume::Walk(mut driver) = plan.resume(Some(&acked)) else {
             panic!("an unfinished page walk must resume, not skip");

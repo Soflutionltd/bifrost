@@ -321,6 +321,7 @@ fn checkpoint_free_inventory_checks_the_fence_at_the_send() {
                 fence,
                 None,
                 crate::delivery::PageClaim::Debt,
+                None,
             )
             .expect("valid inventory projection");
         assert!(matches!(result, InventoryPublication::Refused(_)));
@@ -341,6 +342,7 @@ fn checkpoint_free_inventory_checks_the_fence_at_the_send() {
                 h.coverage.scope_fence(&scope),
                 None,
                 crate::delivery::PageClaim::Debt,
+                None,
             )
             .expect("replacement inventory projection");
         assert!(matches!(result, InventoryPublication::Published));
@@ -490,6 +492,7 @@ fn page_marker_inventory_and_backfill_doors_refuse_a_gate_bound_to_another_ledge
             fence,
             None,
             crate::delivery::PageClaim::Debt,
+            None,
         )
         .expect("valid inventory projection");
     assert!(matches!(result, InventoryPublication::LedgerMismatch(_)));
@@ -557,6 +560,7 @@ fn only_a_terminal_page_claim_carries_proof() {
                 h.coverage.scope_fence(&scope),
                 None,
                 claim,
+                None,
             )
             .expect("valid inventory projection");
         assert!(matches!(result, InventoryPublication::Published));
@@ -1383,6 +1387,7 @@ fn registered_pages_and_markers_are_not_sent_after_invalidation() {
                         claim,
                         fence,
                         &crate::cursor::coverage::LineageClaim::Announcing(None),
+                        None,
                     )
                     .expect("page registered")
             };
@@ -1439,6 +1444,7 @@ fn a_superseded_change_inventory_page_is_still_sent() {
             claim(),
             fence,
             &crate::cursor::coverage::LineageClaim::Announcing(None),
+            None,
         )
         .expect("inventory registered");
     let live = h
@@ -1448,6 +1454,7 @@ fn a_superseded_change_inventory_page_is_still_sent() {
             claim(),
             fence,
             &crate::cursor::coverage::LineageClaim::Announcing(None),
+            None,
         )
         .expect("live publication supersedes inventory");
     assert_ne!(inventory, live);

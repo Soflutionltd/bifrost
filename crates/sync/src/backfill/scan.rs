@@ -274,6 +274,18 @@ impl BackfillScan {
         let watermark = coverage.undelivered_watermark(&key.0);
         let mut state = self.state.lock().expect("backfill scan poisoned");
         let entry = state.incarnations.entry(key.clone()).or_default();
+        // The previous attempt's baseline is checked once more before it is
+        // replaced. `select` compared it, but the orchestrator can wait between
+        // selection and here (other scopes, the subscriber gate), and a loss in
+        // that gap would otherwise be adopted as this walk's baseline: the walk
+        // would resume from the stored rows that sit past the hole and certify
+        // itself against the post-loss reading.
+        if entry.baseline.is_some_and(|baseline| baseline != watermark) && !entry.lost_pages {
+            entry.lost_pages = true;
+            tracing::warn!(target: "bifrost.sync.backfill", scope = ?key.0,
+                "a previous backfill attempt lost pages before this one began; restarting \
+                 from the beginning");
+        }
         entry.baseline = Some(watermark);
         entry.phase = ScanPhase::Running;
         entry.operator_blocked = false;
@@ -414,6 +426,37 @@ mod scan_projection_tests {
         );
         registry.forget_account(&account);
         assert_eq!(registry.snapshot(&account, &scope), None);
+    }
+
+    /// A loss landing between `select` and the next attempt's `begin_walk` (the
+    /// orchestrator can wait there, on other scopes or the subscriber gate) must
+    /// not be adopted as the new attempt's baseline: the attempt would resume
+    /// from rows past the hole and certify itself against the post-loss reading.
+    ///
+    /// Ablation: dropping the baseline comparison from `begin_walk` leaves
+    /// `restarts_from_scratch` false.
+    #[test]
+    fn a_loss_before_the_next_attempt_begins_restarts_it_from_scratch() {
+        let mut scan = BackfillScan::default();
+        let coverage = PendingCoverage::new();
+        let scope = CursorScope::Account;
+        let key = (scope.clone(), crate::cursor::ScopeIncarnation::for_test(1));
+        scan.begin_walk(&key, &coverage);
+        scan.record_attempt(key.clone(), false);
+        let selected = scan.select(
+            vec![key.clone()],
+            &HashSet::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3600),
+            &coverage,
+        );
+        assert_eq!(selected, vec![key.clone()]);
+        assert!(!scan.restarts_from_scratch(&key));
+        coverage.note_undelivered(&scope, 1);
+        scan.begin_walk(&key, &coverage);
+        assert!(
+            scan.restarts_from_scratch(&key),
+            "the previous attempt lost a page before this one began"
+        );
     }
 
     #[test]

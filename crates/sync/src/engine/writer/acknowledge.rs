@@ -297,6 +297,24 @@ fn completion_refusal(
     None
 }
 
+/// Whether the walk that published this backfill DATA page is still whole: no
+/// page of the scope recorded lost since the walk began, the reading its
+/// receipt carries. A completion marker answers `true` here; it is judged by
+/// [`completion_refusal`]. So does a page whose receipt carries no reading (a
+/// caller-built publication, or a prior attachment's receipt, which was
+/// withheld before this is asked).
+fn walk_whole(coverage: &PendingCoverage, req: &AckRequest) -> bool {
+    let Checkpoint::Backfill(checkpoint) = &req.checkpoint else {
+        return true;
+    };
+    if crate::backfill::marker::BackfillKey::decode(&checkpoint.partition).is_completion() {
+        return true;
+    }
+    coverage
+        .walk_watermark(&req.publication)
+        .is_none_or(|at_start| at_start == coverage.undelivered_watermark(&checkpoint.scope))
+}
+
 /// Three reasons, kept apart because they call for different repairs.
 ///
 /// `OpenDebt` is about the scope's obligations and says nothing about the walk:
@@ -326,7 +344,7 @@ impl CompletionRefusal {
         match self {
             Self::OpenDebt => "the scope has open, unwaived debt",
             Self::WalkNotWhole => {
-                "the walk that produced this marker did not reach a consumer with every page"
+                "the walk that produced this publication did not reach a consumer with every page"
             }
             Self::Unvouchable => {
                 "this ledger cannot judge the walk behind the marker: its publication was \
@@ -462,6 +480,42 @@ pub(super) async fn persist_ack_request(
                 AckRejection::UnknownPublication,
             )));
         }
+    }
+
+    // A backfill page of a walk that has lost a page since it began writes no
+    // row and proves nothing, whichever lookup arm answered. Every arm above
+    // has already put the claim's DEBT into the live ledger; only the staged
+    // candidate holds proof, and it is dropped here.
+    //
+    // An acknowledgement proves only that the acknowledging consumer committed
+    // this publication. When another consumer was handed an earlier page of the
+    // walk and left without persisting it (the departure sweep records that
+    // loss), or the page was evicted from the ledger untracked, the consumer
+    // acknowledging now may be one that joined behind the lost page. Its row
+    // would be a resume position past the hole, and the walk's proof, which
+    // rides the last data page, would discharge debt the lost page was the
+    // delivery of. Deleting earlier rows stays with the walk's own discard and
+    // the completion marker's refusal; this arm only refuses to write a new row
+    // over a known hole. The completion marker is judged by
+    // `completion_refusal`, against the same reading.
+    //
+    // A loss recorded AFTER this check, while the write below awaits the
+    // store, is not caught: A still holding the page while B acknowledges is
+    // two live acknowledgers, outside the one-acknowledger contract (ruled
+    // 2026-09-06, close by contract, the same window the completion marker
+    // has). The walk's discard still removes the row; the proof stands.
+    if !walk_whole(coverage, req) {
+        tracing::warn!(
+            target: "bifrost.sync.backfill",
+            account = ?account_id,
+            scope = ?req.scope,
+            "withholding a backfill row and its proof: a page of the walk that \
+             published it was lost since the walk began"
+        );
+        persist_ledger_only(account_id, store, ledger)
+            .await
+            .map_err(AckFailure::Store)?;
+        return Ok(AckPersistOutcome::Withheld(CompletionRefusal::WalkNotWhole));
     }
 
     // A change acknowledgement whose publication this ledger did not mint

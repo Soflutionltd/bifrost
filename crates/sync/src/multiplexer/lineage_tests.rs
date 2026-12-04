@@ -885,6 +885,7 @@ async fn an_empty_backfill_of_another_generation_concludes_nothing() {
         None,
         h.coverage.scope_fence(&scope()),
         None,
+        h.coverage.undelivered_watermark(&scope()),
     )
     .await;
     assert!(matches!(result, Err(Error::Superseded)), "{result:?}");

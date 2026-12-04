@@ -575,6 +575,7 @@ mod tests {
                 },
                 old,
                 None,
+                h.bound.coverage.undelivered_watermark(&scope),
             )
             .await;
             assert!(matches!(result, Err(Error::Superseded)));

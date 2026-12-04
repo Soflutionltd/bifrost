@@ -1150,6 +1150,11 @@ async fn a_retry_after_lost_pages_restarts_an_open_ended_walk_from_its_beginning
 /// is the only tolerated outcome; any other error still fails the test, and a
 /// live-lane acknowledgement is not affected by the fence at all, which is why
 /// these tests never tolerate a failure there.
+///
+/// A page of a walk that has recorded a lost page, acknowledged before the
+/// discard fences it, is answered `Withheld(WalkNotWhole)`: the writer will not
+/// write a row past the hole. That is the same decision one step earlier, and is
+/// tolerated for the same reason.
 async fn ack_page_or_fenced(engine: &SyncEngine, account_id: &AccountId, event: &MultiplexerEvent) {
     let outcome = engine
         .ack(
@@ -1161,7 +1166,16 @@ async fn ack_page_or_fenced(engine: &SyncEngine, account_id: &AccountId, event: 
         )
         .await;
     if let Ok(outcome) = &outcome {
-        assert_eq!(*outcome, bifrost_sync::AckOutcome::Durable);
+        assert!(
+            matches!(
+                outcome,
+                bifrost_sync::AckOutcome::Durable
+                    | bifrost_sync::AckOutcome::Withheld(
+                        bifrost_sync::CompletionRefusal::WalkNotWhole
+                    )
+            ),
+            "{outcome:?}"
+        );
     }
     if let Err(error) = outcome {
         assert!(
@@ -2816,9 +2830,11 @@ async fn an_incomplete_positional_walk_restarts_after_a_detach() {
         .account_changes_stream(&account_id)
         .expect("attached account has a change stream");
 
-    // B acknowledges the FIRST walk's remaining windows - installing exactly the
-    // dangerous resume position - and stops acknowledging once a retry begins, so
-    // the durable rows under test are the first walk's alone.
+    // B acknowledges the FIRST walk's remaining windows - which would install
+    // exactly the dangerous resume position, and is now refused at the writer
+    // (`Withheld(WalkNotWhole)`) once A's departure has recorded the loss - and
+    // stops acknowledging once a retry begins, so the durable rows under test
+    // are the first walk's alone. Either way the next attach must re-offer.
     let drain = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let event = second.recv().await.expect("the broadcast stays open");
@@ -2830,18 +2846,25 @@ async fn an_incomplete_positional_walk_restarts_after_a_detach() {
                 // whatever it is now.
                 return;
             }
-            assert_eq!(
-                engine
-                    .ack(
-                        &account_id,
-                        event
-                            .ack_token()
-                            .cloned()
-                            .expect("acknowledgeable publication"),
-                    )
-                    .await
-                    .expect("the ack persists"),
-                bifrost_sync::AckOutcome::Durable,
+            let outcome = engine
+                .ack(
+                    &account_id,
+                    event
+                        .ack_token()
+                        .cloned()
+                        .expect("acknowledgeable publication"),
+                )
+                .await
+                .expect("the ack is honoured");
+            assert!(
+                matches!(
+                    outcome,
+                    bifrost_sync::AckOutcome::Durable
+                        | bifrost_sync::AckOutcome::Withheld(
+                            bifrost_sync::CompletionRefusal::WalkNotWhole
+                        )
+                ),
+                "{outcome:?}"
             );
         }
     })

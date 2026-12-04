@@ -457,3 +457,6 @@ mod repair_publication_tests;
 
 #[cfg(test)]
 mod lineage_snapshot_tests;
+
+#[cfg(test)]
+mod walk_whole_tests;

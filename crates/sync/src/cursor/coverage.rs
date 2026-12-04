@@ -58,8 +58,11 @@ pub struct PublicationReceipt {
     pub(crate) checkpoint: Option<Checkpoint>,
     /// The coverage evidence that must land atomically with the checkpoint.
     pub(crate) claim: CoverageClaim,
-    /// For a backfill COMPLETION marker: the walk's undelivered watermark as of
-    /// the moment it was published. `None` for every other publication.
+    /// For a backfill walk's publications: the scope's undelivered watermark
+    /// when the walk began. A completion marker and every runner-minted page
+    /// carry it; `None` for every other publication. A page whose walk has
+    /// recorded a loss since is acknowledged without its row or its proof
+    /// (the ack writer's `walk_whole`), and a marker is refused.
     ///
     /// It rides the RECEIPT rather than the boundary registration because the
     /// question it answers - "is the walk this marker concludes still whole?" -
@@ -1464,7 +1467,17 @@ impl PendingCoverage {
             // the persisted watermark, or by nothing - it must not be handed a
             // second, empty acknowledgement on the strength of this fold.
             if let Some(old) = ledger.claims.pending.remove(&superseded) {
-                claim.absorb(old.claim);
+                // On the backfill lane the absorbed proof is judged, at
+                // acknowledgement, against THIS receipt's walk watermark. A
+                // predecessor minted under a different reading belongs to a
+                // walk with a different loss history, so keeping its proof
+                // would let a later walk vouch for pages an earlier one lost.
+                // Its debt is kept; its proof costs only a re-walk.
+                if charged && superseded.1.walk_watermark != walk_watermark {
+                    claim.absorb(old.claim.debt_only());
+                } else {
+                    claim.absorb(old.claim);
+                }
                 let mark = ledger
                     .claims
                     .folded
@@ -1476,17 +1489,32 @@ impl PendingCoverage {
             }
         }
 
-        // Backstop for an unkeyed `Checkpoint` variant, which never supersedes.
-        // The debt still carries forward; only the boundary registration goes.
+        // Backstop for more outstanding lanes than the cap: an unkeyed
+        // `Checkpoint` variant, which never supersedes, or enough distinct
+        // scopes and partitions publishing unacknowledged at once. The debt
+        // still carries forward; only the boundary registration goes.
         let mut freed_capacity = false;
         if ledger.ring.boundaries.len() >= PENDING_BOUNDARY_CAP {
             let evicted = ledger.ring.boundaries.remove(0);
             // Evicting a charged entry FREES backfill capacity, and anything
             // parked on the bound has to be told. Every other path that lightens
-            // the ledger pulses the notify; this one is reached only through an
-            // unkeyed `Checkpoint` variant, which is exactly the sort of rarely-
-            // walked arm where a missing wake sits undiscovered.
+            // the ledger pulses the notify; this one is a rarely-walked arm,
+            // exactly where a missing wake sits undiscovered.
             freed_capacity = matches!(evicted.stream, PublicationStream::Backfill(..));
+            // An evicted backfill page, and every page it subsumed, leaves the
+            // ledger before anyone can say whether a consumer persisted it:
+            // the departure sweep that would have counted it as lost can no
+            // longer see it. Count it lost now, so its walk's later pages are
+            // not acknowledged as a whole walk (row and proof) over it. The
+            // fence check mirrors `note_undelivered_publication`: a page a
+            // reset already revoked is not the current walk's loss.
+            if let PublicationStream::Backfill(scope, _) = &evicted.stream {
+                let fence = ledger.fences.scope_fence(scope);
+                if !fence.excludes(&evicted.id) {
+                    self.loss
+                        .record(scope, 1 + evicted.subsumed.len(), self.segment, fence);
+                }
+            }
             tracing::warn!(
                 target: "bifrost.sync.control",
                 cap = PENDING_BOUNDARY_CAP,
@@ -1748,8 +1776,9 @@ impl PendingCoverage {
         debt.debt_only()
     }
 
-    /// The watermark the walk that published this marker was running under, if
-    /// this publication is one of THIS ledger's completion markers.
+    /// The watermark the walk that published this was running under, if this
+    /// publication is one of THIS ledger's backfill walk publications (a
+    /// completion marker or a runner-minted page).
     ///
     /// Scoped to the issuing ledger on purpose. The receipt travels with the id
     /// the consumer holds, so an acknowledgement replayed after a detach and
