@@ -73,6 +73,34 @@ pub(crate) struct GoogleEventPatch {
     pub(crate) transparency: Option<String>,
 }
 
+impl GoogleEventPatch {
+    /// True when the patch would serialize to `{}`: it writes nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self {
+            summary,
+            description,
+            location,
+            start,
+            end,
+            status,
+            attendees,
+            recurrence,
+            visibility,
+            transparency,
+        } = self;
+        summary.is_none()
+            && description.is_none()
+            && location.is_none()
+            && start.is_none()
+            && end.is_none()
+            && status.is_none()
+            && attendees.is_none()
+            && recurrence.is_none()
+            && visibility.is_none()
+            && transparency.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GoogleEventTime {

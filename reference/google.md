@@ -960,14 +960,24 @@ A present `EventPatch.recurrence` always writes the `recurrence` key; an
 empty `EventRecurrence` sends `[]` (the Google idiom for clearing
 RRULE/RDATE/EXDATE), while an absent recurrence patch omits the key.
 Google carries the timed/all-day distinction in the `start`/`end` shape
-(`date` vs `dateTime`), not a flag, so an `is_all_day` flip is rejected
-as `Unsupported(EventUpdate)` unless the patch also carries both `start` and
-`end` (`reject_unexpressible_all_day_patch`). `Unsupported`, not
-`Request(Malformed)`: the patch is valid shared input that other providers
-apply as it stands (CalDAV re-emits the stored DTSTART/DTEND under the new
-value type, JMAP sets `showWithoutTime`); it is this implementation that
-cannot express it without reading the current bounds, so a `ClientBug`
-classification would be false.
+(`date` vs `dateTime`), not a flag. A patch with fewer than both bounds (an
+empty `end` echo does not count) that asks for a mode - its explicit
+`is_all_day`, else the kind of its `start`, else of its `end` - is checked
+against the stored event's mode before any move (`partial_mode_request`,
+`write_snapshot`): the event is read, a mode differing from the stored
+`start` shape, or a stored `start` that shows neither, is refused
+`Unsupported(EventUpdate)` before anything is written, the missing bound is
+never filled in from the read, and the PATCH is conditioned on the read's
+etag (a caller version differing from it is a conflict before send). After a
+move the same check runs on the move response. Changing mode needs both
+bounds. `Unsupported`, not `Request(Malformed)`: the patch is valid shared
+input that other providers apply as it stands (CalDAV re-emits the stored
+DTSTART/DTEND under the new value type, JMAP sets `showWithoutTime`), so a
+`ClientBug` classification would be false. One all-day bound in the stored
+all-day mode is written as it stands: unlike Graph, Google returns the stored
+`date` verbatim. A patch left with nothing to write (an `is_all_day` equal to
+the stored mode) sends no PATCH. A one-bound patch is not yet ordered against
+the stored other bound.
 Create and update attendee payloads accept only Google's `accepted`,
 `declined`, `tentative`, and `needsAction` response statuses. Shared
 `Delegated`, `Unknown`, and future statuses are refused as

@@ -251,28 +251,35 @@ pub(crate) fn update(
         // Validate and encode the field patch before a move. The patch's
         // times and attendee statuses cannot be repaired by moving the event,
         // so refusing them afterwards would strand it in the destination.
-        let google_patch = if has_field_patch {
-            reject_unexpressible_all_day_patch(&patch)?;
+        let (google_patch, partial_mode) = if has_field_patch {
             reject_unusable_write_times(
                 AccountOperation::EventUpdate,
                 patch.start.as_ref(),
                 patch.end.as_ref(),
                 patch.is_all_day,
             )?;
-            Some(google_event_from_patch(&patch)?)
+            (
+                Some(google_event_from_patch(&patch)?),
+                partial_mode_request(&patch),
+            )
         } else {
-            None
+            (None, None)
         };
         // A recurrence patch replaces Google's whole `recurrence[]` array from
-        // the shared projection, so it is checked against the server state it
-        // replaces, and conditioned on exactly the version that passed: see
-        // `recurrence_snapshot`. The source is checked before any move, so a
-        // refusal leaves nothing committed.
-        let replaces_recurrence = google_patch
-            .as_ref()
-            .is_some_and(|patch| patch.recurrence.is_some());
+        // the shared projection, and a patch with fewer than both bounds keeps
+        // the other bound's stored shape, so each is checked against the
+        // server state it writes over and conditioned on exactly the version
+        // that passed: see `write_snapshot`. The source is checked before any
+        // move, so a refusal leaves nothing committed.
+        let checks = SnapshotChecks {
+            recurrence: google_patch
+                .as_ref()
+                .is_some_and(|patch| patch.recurrence.is_some()),
+            mode: partial_mode,
+        };
+        let needs_snapshot = checks.recurrence || checks.mode.is_some();
         let mut if_match = expected.clone();
-        if replaces_recurrence {
+        if needs_snapshot {
             let current: GoogleEvent = client
                 .calendar()
                 .get(&event_url(
@@ -284,7 +291,7 @@ pub(crate) fn update(
                 .map_err(|error| {
                     event_error(error, AccountOperation::EventUpdate, event.0.clone())
                 })?;
-            if_match = Some(recurrence_snapshot(&current, expected.as_deref())?);
+            if_match = Some(write_snapshot(&current, expected.as_deref(), checks)?);
         }
         let mut moved = false;
         if let Some(target_calendar) = patch.calendar_id.as_ref()
@@ -312,8 +319,8 @@ pub(crate) fn update(
             // the PATCH below is conditioned on. A change that landed between
             // the source check and the move is caught here, after the move
             // committed, so it reports through the partial-commit path.
-            if replaces_recurrence {
-                if_match = Some(recurrence_snapshot(&destination, None).map_err(|error| {
+            if needs_snapshot {
+                if_match = Some(write_snapshot(&destination, None, checks).map_err(|error| {
                     moved_event_patch_error(
                         error,
                         &event,
@@ -322,7 +329,10 @@ pub(crate) fn update(
                 })?);
             }
         }
-        if !has_field_patch {
+        // A patch whose only fields have no Google wire form (an `is_all_day`
+        // equal to the stored mode, an echoed empty `end`) is satisfied by the
+        // checks above: an empty PATCH would only bump the etag.
+        if google_patch.as_ref().is_none_or(GoogleEventPatch::is_empty) {
             return Ok(());
         }
         let url = event_url(client.calendar_base(), &calendar_id, &native_event_id);
@@ -369,22 +379,89 @@ pub(crate) fn update(
     })
 }
 
-/// The `If-Match` a recurrence replacement over `current` is conditioned on,
-/// or why it may not run.
+/// What an update checks against the stored event before it writes.
+#[derive(Clone, Copy)]
+struct SnapshotChecks {
+    /// The patch replaces the whole `recurrence[]` array.
+    recurrence: bool,
+    /// The all-day mode a patch with fewer than both bounds asks for: see
+    /// `partial_mode_request`.
+    mode: Option<bool>,
+}
+
+/// The all-day mode a patch asks for while carrying fewer than both bounds,
+/// or `None` when it carries both or asks for no mode at all.
 ///
-/// The replacement is the shared projection written back over the whole
-/// `recurrence[]` array, so a line the projection did not carry whole (a
+/// The mode is the explicit `is_all_day`, else the kind of the supplied
+/// `start`, else of a non-empty `end` (an empty `end` is the projection's
+/// "no end" echo, which `google_event_from_patch` omits). Google carries the
+/// mode only in the shape of `start`/`end` (`date` vs `dateTime`), so a patch
+/// sending one bound in a kind the stored other bound does not share would
+/// leave the event half converted, and one sending none cannot convert it.
+fn partial_mode_request(patch: &EventPatch) -> Option<bool> {
+    let end = patch.end.as_ref().filter(|time| !is_blank_time(time));
+    if patch.start.is_some() && end.is_some() {
+        return None;
+    }
+    patch.is_all_day.or_else(|| {
+        patch
+            .start
+            .as_ref()
+            .map(EventTime::is_all_day)
+            .or_else(|| end.map(EventTime::is_all_day))
+    })
+}
+
+/// The stored event's all-day mode, from the shape of its `start`; `None`
+/// when the snapshot does not say (no usable `start`), which is not read as
+/// timed: Google has no separate flag to fall back on.
+fn stored_all_day(current: &GoogleEvent) -> Option<bool> {
+    let start = current.start.as_ref()?;
+    if start
+        .date_time
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+    {
+        return Some(false);
+    }
+    start
+        .date
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+        .then_some(true)
+}
+
+/// The `If-Match` an update checked against `current` is conditioned on, or
+/// why it may not run.
+///
+/// A recurrence replacement is the shared projection written back over the
+/// whole `recurrence[]` array, so a line the projection did not carry whole (a
 /// dropped RDATE/EXDATE value, a second RRULE, an EXRULE) would be deleted by
 /// a save that reports success, and an Outlook-style user who only changed the
 /// repeat rule would see a cancelled meeting come back. That is refused as
-/// `Unsupported`; scalar edits stay available. The PATCH then carries the
-/// exact etag of the snapshot that passed, so a change landing between this
-/// read and the write is a conflict, not a silent overwrite. A caller version
-/// the snapshot already proves stale is that conflict now, before anything is
-/// inspected or sent.
-fn recurrence_snapshot(
+/// `Unsupported`; scalar edits stay available.
+///
+/// A patch with fewer than both bounds keeps the stored other bound, so it
+/// may not ask for a mode the stored event is not in: Google would hold a
+/// `date` beside a `dateTime`. Changing all-day mode needs both bounds, and
+/// the missing one is never filled in from this snapshot, which would choose
+/// a zone and a span nobody chose; an Outlook editor holds both bounds while
+/// the user toggles "All day" and can restate them. `Unsupported`, not
+/// `Request(Malformed)`: the patch is valid shared input other providers apply
+/// (CalDAV re-emits the stored DTSTART/DTEND under the new value type, JMAP
+/// sets `showWithoutTime`). A snapshot whose mode cannot be read refuses the
+/// same way rather than guess. One bound in the stored mode is written as it
+/// stands, all-day included: Google returns an all-day `date` verbatim, so
+/// unlike Graph's UTC-projected read nothing here misstates the stored date.
+///
+/// The PATCH then carries the exact etag of the snapshot that passed, so a
+/// change landing between this read and the write is a conflict, not a silent
+/// overwrite. A caller version the snapshot already proves stale is that
+/// conflict now, before anything is inspected or sent.
+fn write_snapshot(
     current: &GoogleEvent,
     caller: Option<&str>,
+    checks: SnapshotChecks,
 ) -> Result<String, AccountError> {
     let operation = AccountOperation::EventUpdate;
     if let Some(caller) = caller
@@ -398,14 +475,30 @@ fn recurrence_snapshot(
             GmailErrorContext::calendar_collection(operation),
         )
     };
-    if recurrence::read(current.recurrence.as_deref()).lossy {
+    if let Some(requested) = checks.mode {
+        match stored_all_day(current) {
+            Some(stored) if stored == requested => {}
+            Some(_) => {
+                return Err(unsupported(
+                    "Google Calendar all-day/timed change needs both start and end in the same patch",
+                ));
+            }
+            None => {
+                return Err(unsupported(
+                    "Google event start does not say whether it is all-day; a partial time patch cannot be checked against it",
+                ));
+            }
+        }
+    }
+    if checks.recurrence && recurrence::read(current.recurrence.as_deref()).lossy {
         return Err(unsupported(
             "Google event recurrence holds lines the shared model cannot carry; replacing it would delete them",
         ));
     }
-    current.etag.clone().ok_or_else(|| {
-        unsupported("Google event carries no etag to condition a recurrence replacement on")
-    })
+    current
+        .etag
+        .clone()
+        .ok_or_else(|| unsupported("Google event carries no etag to condition the update on"))
 }
 
 /// The conflict a caller version the server has already moved past reports,
@@ -420,7 +513,7 @@ fn stale_caller_version(operation: AccountOperation) -> AccountError {
     .operation(operation)
     .context(GmailErrorContext::calendar_collection(operation).identity())
     .text(bifrost_types::DiagnosticText::support_only(
-        "Google event changed since the caller read it; refresh before replacing its recurrence",
+        "Google event changed since the caller read it; refresh before updating it",
     ))
     .try_build()
     .expect("valid account error classification")
@@ -1389,32 +1482,6 @@ fn event_patch_has_non_move_fields(patch: &EventPatch) -> bool {
         || patch.visibility.is_some()
         || patch.attendees.is_some()
         || patch.recurrence.is_some()
-}
-
-// Google Calendar carries the timed/all-day distinction in the shape of
-// the `start`/`end` objects (`date` vs `dateTime`), not in a standalone
-// flag. An `is_all_day` flip can only be expressed when the patch also
-// carries the start/end values to re-emit under the new shape. A patch
-// that sets `is_all_day` without both bounds would issue a PATCH that
-// silently never converts the event, so reject it rather than accept a
-// no-op (reject-not-drop).
-//
-// `Unsupported`, not `Request(Malformed)`: the patch is well-formed shared
-// input that other providers apply as it stands (CalDAV re-emits the stored
-// DTSTART/DTEND under the new value type, JMAP sets `showWithoutTime`). It is
-// this implementation that cannot express it without a read of the current
-// bounds, so calling it a caller bug (`ClientBug`) would be false.
-fn reject_unexpressible_all_day_patch(patch: &EventPatch) -> Result<(), AccountError> {
-    if patch.is_all_day.is_some() && !(patch.start.is_some() && patch.end.is_some()) {
-        return Err(error::into_account_error(
-            crate::error::Error::unsupported_with(
-                AccountOperation::EventUpdate,
-                "Google Calendar all-day conversion requires both start and end in the same patch",
-            ),
-            GmailErrorContext::calendar_collection(AccountOperation::EventUpdate),
-        ));
-    }
-    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2964,14 +3031,17 @@ mod tests {
         assert_eq!(script.requests().len(), 3);
     }
 
-    /// Local patch validation is purely a function of the patch, so it
-    /// can run before the move. Doing so keeps a patch that could never
+    /// Patch validation, local and against the source snapshot a partial
+    /// time patch is checked on, runs before the move. Doing so keeps a patch that could never
     /// be valid from stranding the event in a new calendar: the cheap
     /// prevention, as opposed to the `TransmissionState` evidence that
     /// covers second-leg failures which genuinely cannot be prevented.
     #[tokio::test]
     async fn an_unexpressible_patch_is_rejected_before_the_move() {
-        let (client, script) = scripted_client(Vec::new());
+        let (client, script) = scripted_client(vec![canned_json(
+            StatusCode::OK,
+            json!({"etag": "\"v1\"", "start": {"dateTime": "2026-06-02T09:00:00Z"}}),
+        )]);
         let patch = EventPatch {
             calendar_id: Some(CalendarId("destination".to_string())),
             is_all_day: Some(true),
@@ -2986,10 +3056,13 @@ mod tests {
             error.kind(),
             AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
         ));
-        assert!(
-            script.requests().is_empty(),
+        let requests = script.requests();
+        assert_eq!(
+            requests.len(),
+            1,
             "no move may be issued for a patch that can never be applied"
         );
+        assert_eq!(requests[0].method, reqwest::Method::GET);
     }
 
     #[tokio::test]
@@ -3396,28 +3469,163 @@ mod tests {
     }
 
     #[test]
-    fn all_day_only_patch_is_rejected_as_unsupported() {
-        let error = reject_unexpressible_all_day_patch(&EventPatch {
-            is_all_day: Some(true),
-            ..EventPatch::default()
-        })
-        .expect_err("all-day-only patch should be rejected");
-
-        assert!(matches!(
-            error.kind(),
-            bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
-        ));
+    fn a_partial_patch_requests_the_mode_of_its_flag_or_its_bound() {
+        let date = || Some(write_time("2026-06-02"));
+        let timed = || Some(write_time("2026-06-02T09:00:00Z"));
+        let blank = || Some(write_time(""));
+        let cases = [
+            (
+                EventPatch {
+                    is_all_day: Some(true),
+                    ..EventPatch::default()
+                },
+                Some(true),
+            ),
+            (
+                EventPatch {
+                    end: date(),
+                    ..EventPatch::default()
+                },
+                Some(true),
+            ),
+            (
+                EventPatch {
+                    start: timed(),
+                    ..EventPatch::default()
+                },
+                Some(false),
+            ),
+            (
+                EventPatch {
+                    start: timed(),
+                    end: blank(),
+                    ..EventPatch::default()
+                },
+                Some(false),
+            ),
+            (
+                EventPatch {
+                    end: blank(),
+                    ..EventPatch::default()
+                },
+                None,
+            ),
+            (
+                EventPatch {
+                    start: date(),
+                    end: date(),
+                    is_all_day: Some(true),
+                    ..EventPatch::default()
+                },
+                None,
+            ),
+            (
+                EventPatch {
+                    title: Some(Some("t".to_string())),
+                    ..EventPatch::default()
+                },
+                None,
+            ),
+        ];
+        for (patch, expected) in cases {
+            assert_eq!(partial_mode_request(&patch), expected, "{patch:?}");
+        }
     }
 
-    #[test]
-    fn all_day_patch_with_both_bounds_is_accepted() {
-        reject_unexpressible_all_day_patch(&EventPatch {
-            is_all_day: Some(true),
-            start: Some(EventTime::from_observed("2026-06-02".to_string(), None)),
-            end: Some(EventTime::from_observed("2026-06-03".to_string(), None)),
-            ..EventPatch::default()
-        })
-        .expect("all-day patch carrying both bounds is expressible");
+    fn stored_event(start: Value) -> Value {
+        json!({"etag": "\"v1\"", "start": start, "end": start})
+    }
+
+    #[tokio::test]
+    async fn a_one_bound_patch_changing_the_stored_mode_is_refused_unsent() {
+        let cases = [
+            (
+                json!({"dateTime": "2026-06-02T09:00:00Z"}),
+                EventPatch {
+                    end: Some(write_time("2026-06-04")),
+                    ..EventPatch::default()
+                },
+            ),
+            (
+                json!({"date": "2026-06-02"}),
+                EventPatch {
+                    start: Some(write_time("2026-06-02T09:00:00Z")),
+                    ..EventPatch::default()
+                },
+            ),
+            (
+                json!({"dateTime": "2026-06-02T09:00:00Z"}),
+                EventPatch {
+                    is_all_day: Some(true),
+                    ..EventPatch::default()
+                },
+            ),
+            // A start that does not say its mode is not read as timed.
+            (
+                json!({}),
+                EventPatch {
+                    start: Some(write_time("2026-06-02T09:00:00Z")),
+                    ..EventPatch::default()
+                },
+            ),
+        ];
+        for (start, patch) in cases {
+            let (client, script) =
+                scripted_client(vec![canned_json(StatusCode::OK, stored_event(start))]);
+            let error = update(client, EventId(join_event_id("primary", "e1")), patch)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+            ));
+            let requests = script.requests();
+            assert_eq!(requests.len(), 1, "only the read went out");
+            assert_eq!(requests[0].method, reqwest::Method::GET);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_one_bound_patch_in_the_stored_mode_is_conditioned_on_the_read() {
+        let (client, script) = scripted_client(vec![
+            canned_json(StatusCode::OK, stored_event(json!({"date": "2026-06-02"}))),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        update(
+            client,
+            EventId(join_event_id("primary", "e1")),
+            EventPatch {
+                end: Some(write_time("2026-06-05")),
+                ..EventPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, reqwest::Method::PATCH);
+        assert_eq!(requests[1].headers.get("If-Match").unwrap(), "\"v1\"");
+        let body: Value = serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body, json!({"end": {"date": "2026-06-05"}}));
+    }
+
+    #[tokio::test]
+    async fn a_flag_only_patch_in_the_stored_mode_writes_nothing() {
+        let (client, script) = scripted_client(vec![canned_json(
+            StatusCode::OK,
+            stored_event(json!({"date": "2026-06-02"})),
+        )]);
+        update(
+            client,
+            EventId(join_event_id("primary", "e1")),
+            EventPatch {
+                is_all_day: Some(true),
+                ..EventPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(script.requests().len(), 1, "no empty PATCH");
     }
 
     fn write_time(value: &str) -> EventTime {
@@ -3497,7 +3705,15 @@ mod tests {
     /// carries `start`.
     #[tokio::test]
     async fn update_echoing_start_with_an_empty_end_sends_start_and_omits_end() {
-        let (client, script) = scripted_client(vec![canned_json(StatusCode::OK, json!({}))]);
+        // The start alone is a one-bound patch, checked against the stored
+        // mode first.
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                json!({"etag": "\"v1\"", "start": {"dateTime": "2026-06-02T11:00:00Z"}, "endTimeUnspecified": true}),
+            ),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
         let patch = EventPatch {
             title: Some(Some("Renamed".to_string())),
             start: Some(write_time("2026-06-02T12:00:00Z")),
@@ -3510,9 +3726,9 @@ mod tests {
             .expect("an echoed start with an empty end is written");
 
         let requests = script.requests();
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 2);
         let body: serde_json::Value =
-            serde_json::from_slice(requests[0].body.as_ref().expect("body")).expect("json");
+            serde_json::from_slice(requests[1].body.as_ref().expect("body")).expect("json");
         assert_eq!(body["start"]["dateTime"], json!("2026-06-02T12:00:00Z"));
         assert!(body.get("end").is_none());
         assert!(body.get("endTimeUnspecified").is_none());
