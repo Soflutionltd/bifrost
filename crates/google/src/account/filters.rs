@@ -22,7 +22,7 @@ use super::flags;
 use super::flags::{LABEL_STARRED, LABEL_TRASH, LABEL_UNREAD};
 #[cfg(test)]
 use super::query::container_query;
-use super::query::{condition_query, sanitize_term};
+use super::query::{condition_query, gmail_expression, sanitize_term};
 
 pub(crate) fn list(
     client: Arc<GmailClient>,
@@ -233,6 +233,10 @@ fn gmail_filter_from_rule(
 struct CriteriaBuilder {
     criteria: GmailFilterCriteria,
     query: Vec<String>,
+    /// Top-level raw expressions, and raw children of top-level `Not`s, held
+    /// back until the shape of the whole query is known.
+    raw: Vec<String>,
+    negated_raw: Vec<String>,
 }
 
 fn criteria_from_condition(
@@ -241,10 +245,39 @@ fn criteria_from_condition(
 ) -> Result<GmailFilterCriteria, AccountError> {
     let mut builder = CriteriaBuilder::default();
     apply_condition(&mut builder, condition, op)?;
+    // A raw expression that fills its whole native field is sent as Gmail
+    // returned it, so a filter listed from Gmail (including one this crate
+    // wrote, whose escaped quotes the delimiter screen refuses) recreates as
+    // read. Composed with anything else it is screened and grouped, so it
+    // cannot merge with or borrow a sibling across the join.
+    if builder.negated_raw.len() == 1 {
+        builder.criteria.negated_query = builder.negated_raw.pop();
+    }
+    for raw in std::mem::take(&mut builder.negated_raw) {
+        builder.query.push(condition_query(
+            &FilterCondition::Not(Box::new(raw_condition(raw))),
+            op,
+        )?);
+    }
+    if builder.raw.len() == 1 && builder.query.is_empty() {
+        builder.criteria.query = builder.raw.pop();
+    }
+    for raw in std::mem::take(&mut builder.raw) {
+        builder
+            .query
+            .push(condition_query(&raw_condition(raw), op)?);
+    }
     if !builder.query.is_empty() {
         builder.criteria.query = Some(builder.query.join(" "));
     }
     Ok(builder.criteria)
+}
+
+fn raw_condition(expression: String) -> FilterCondition {
+    FilterCondition::ProviderExpression {
+        provider: Provider::Gmail,
+        expression,
+    }
 }
 
 fn apply_condition(
@@ -303,18 +336,34 @@ fn apply_condition(
         FilterCondition::Body(_)
         | FilterCondition::InContainer(_)
         | FilterCondition::DateRange { .. }
-        | FilterCondition::ProviderExpression { .. }
         | FilterCondition::Or(_) => builder.query.push(condition_query(condition, op)?),
+        FilterCondition::ProviderExpression {
+            provider,
+            expression,
+        } => {
+            // Validated now, kept unsanitized: a whole native field goes out
+            // byte for byte, and embedding sanitizes it on the way in.
+            gmail_expression(*provider, expression, op)?;
+            builder.raw.push(expression.clone());
+        }
         FilterCondition::And(items) => {
             for item in items {
                 apply_condition(builder, item, op)?;
             }
         }
-        FilterCondition::Not(_) => {
+        FilterCondition::Not(child) => match &**child {
+            // A negated raw expression is Gmail's own `negatedQuery` shape.
+            FilterCondition::ProviderExpression {
+                provider,
+                expression,
+            } => {
+                gmail_expression(*provider, expression, op)?;
+                builder.negated_raw.push(expression.clone());
+            }
             // Compile the negation itself so fractional bounds round inward.
             // Compiling its child into negatedQuery would lose that polarity.
-            builder.query.push(condition_query(condition, op)?);
-        }
+            _ => builder.query.push(condition_query(condition, op)?),
+        },
         FilterCondition::HeaderContains { .. } => {
             return Err(invalid(
                 op,
@@ -430,6 +479,70 @@ mod tests {
         let criteria = criteria_from_condition(&condition, AccountOperation::FilterCreate).unwrap();
         assert_eq!(criteria.query.as_deref(), Some("-(after:2 before:1)"));
         assert!(criteria.negated_query.is_none());
+    }
+
+    #[test]
+    fn flattened_raw_fragments_cannot_merge_across_the_join() {
+        // Joined with a space, these two would become one phrase.
+        let raw = |value: &str| FilterCondition::ProviderExpression {
+            provider: Provider::Gmail,
+            expression: value.into(),
+        };
+        let condition = FilterCondition::And(vec![raw("\"invoice"), raw("urgent\"")]);
+        assert!(criteria_from_condition(&condition, AccountOperation::FilterCreate).is_err());
+        let op = AccountOperation::FilterCreate;
+        let fine = FilterCondition::And(vec![raw("larger:5M"), raw("{a b}")]);
+        let criteria = criteria_from_condition(&fine, op).unwrap();
+        assert_eq!(criteria.query.as_deref(), Some("(larger:5M) ({a b})"));
+        // An incomplete OR cannot take its sibling as a right-hand side.
+        let borrow = FilterCondition::And(vec![raw("subject:a OR"), raw("subject:b")]);
+        let criteria = criteria_from_condition(&borrow, op).unwrap();
+        assert_eq!(
+            criteria.query.as_deref(),
+            Some("(subject:a OR) (subject:b)")
+        );
+        let beside =
+            FilterCondition::And(vec![FilterCondition::Body("x".into()), raw("subject:a OR")]);
+        let criteria = criteria_from_condition(&beside, op).unwrap();
+        assert_eq!(criteria.query.as_deref(), Some("x (subject:a OR)"));
+    }
+
+    #[test]
+    fn whole_field_raw_queries_recreate_as_read() {
+        let op = AccountOperation::FilterCreate;
+        // What this crate writes for a subject holding a backslash, as Gmail
+        // returns it: the delimiter screen refuses it, the whole field is
+        // still sent back unchanged.
+        let written = criteria_from_condition(
+            &FilterCondition::Or(vec![
+                FilterCondition::Subject("a\\b".into()),
+                FilterCondition::Subject("c".into()),
+            ]),
+            op,
+        )
+        .unwrap()
+        .query
+        .unwrap();
+        assert_eq!(written, "((subject:\"a\\\\b\") OR (subject:c))");
+        let read = condition_from_criteria(GmailFilterCriteria {
+            subject: Some("s".into()),
+            query: Some(written.clone()),
+            negated_query: Some(" a) b\r\nc ".into()),
+            ..GmailFilterCriteria::default()
+        });
+        let recreated = criteria_from_condition(&read, op).unwrap();
+        assert_eq!(recreated.query.as_deref(), Some(written.as_str()));
+        assert_eq!(recreated.negated_query.as_deref(), Some(" a) b\r\nc "));
+        let spaced = "  subject:a\nsubject:b  ";
+        let read = condition_from_criteria(GmailFilterCriteria {
+            query: Some(spaced.into()),
+            ..GmailFilterCriteria::default()
+        });
+        assert_eq!(
+            criteria_from_condition(&read, op).unwrap().query.as_deref(),
+            Some(spaced)
+        );
+        assert_eq!(recreated.subject.as_deref(), Some("s"));
     }
 
     #[test]

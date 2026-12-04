@@ -4,7 +4,6 @@ use std::time::SystemTime;
 
 use bifrost_types::{
     AccountError, AccountOperation, AttachmentFilter, FilterCondition, Provider, SearchFilter,
-    balanced_raw_query,
 };
 
 use super::error::{GmailErrorContext, into_account_error};
@@ -28,7 +27,53 @@ pub(super) fn filter_query(
     op: AccountOperation,
 ) -> Result<String, AccountError> {
     let condition = search_condition(filter, op)?;
-    condition_query(&condition, op)
+    render(&condition, op, Origin::Search)
+}
+
+/// Where a condition tree came from, which decides whether its
+/// `ProviderExpression`s are trusted. Search builds them itself (`filename:`,
+/// `label:`) or has already checked the raw leaf in `search_condition`; a stored
+/// rule's expression is caller (or Gmail `criteria.query`) text, so once it is
+/// composed with anything it is screened and grouped. The one exemption, a raw
+/// expression filling the whole native query field, is `filters.rs`'s call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Search,
+    Stored,
+}
+
+/// A delimiter screen for raw Gmail query text spliced beside or inside terms
+/// the encoder builds: `()` and `{}` (Gmail's OR group) nest properly on one
+/// stack outside double quotes, quotes close, and no backslash appears. The
+/// shared `balanced_raw_query` does not model escapes, so `"a\"` reads as
+/// balanced to it while a parser honouring the escape leaves the quote, and the
+/// group after it, open; refusing a backslash is the safe side. This proves only
+/// that the text cannot close a group or quote it did not open, not that it is
+/// a well-formed Gmail expression (`subject:a OR` passes and stays confined to
+/// its own group). A standalone request `provider_query` is never screened.
+pub(super) fn gmail_raw_embeddable(raw: &str) -> bool {
+    let mut open = Vec::new();
+    let mut quoted = false;
+    for ch in raw.chars() {
+        match ch {
+            '\\' => return false,
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '(' | '{' => open.push(ch),
+            ')' => {
+                if open.pop() != Some('(') {
+                    return false;
+                }
+            }
+            '}' => {
+                if open.pop() != Some('{') {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    !quoted && open.is_empty()
 }
 
 fn search_condition(
@@ -68,10 +113,11 @@ fn search_condition(
             if raw.is_empty() {
                 return Err(invalid(op, "provider query leaf is empty"));
             }
-            if !balanced_raw_query(&raw) {
+            if !gmail_raw_embeddable(&raw) {
                 return Err(invalid(
                     op,
-                    "provider query leaf has unbalanced parentheses or quotes",
+                    "provider query leaf has unbalanced parentheses, braces or quotes, \
+                     or a backslash",
                 ));
             }
             FilterCondition::ProviderExpression {
@@ -149,9 +195,18 @@ fn reduce(condition: &FilterCondition) -> Reduced {
     }
 }
 
+/// Stored-filter entry: the rule's `ProviderExpression`s are raw text.
 pub(super) fn condition_query(
     condition: &FilterCondition,
     op: AccountOperation,
+) -> Result<String, AccountError> {
+    render(condition, op, Origin::Stored)
+}
+
+fn render(
+    condition: &FilterCondition,
+    op: AccountOperation,
+    origin: Origin,
 ) -> Result<String, AccountError> {
     match reduce(condition) {
         // Gmail has no Boolean literals. A predicate and its complement keep
@@ -159,8 +214,22 @@ pub(super) fn condition_query(
         // Users expect an all/none query to compose with provider terms too.
         Reduced::Constant(true) => Ok("(has:attachment OR -has:attachment)".into()),
         Reduced::Constant(false) => Ok("has:attachment -has:attachment".into()),
-        Reduced::Condition(condition) => compile_condition(&condition, op, true),
+        Reduced::Condition(condition) => compile_condition(
+            &condition,
+            op,
+            Context {
+                positive: true,
+                origin,
+            },
+        ),
     }
+}
+
+#[derive(Clone, Copy)]
+struct Context {
+    /// Even negation depth; decides date rounding.
+    positive: bool,
+    origin: Origin,
 }
 
 fn nonempty(fragment: String, op: AccountOperation) -> Result<String, AccountError> {
@@ -177,14 +246,20 @@ fn nonempty(fragment: String, op: AccountOperation) -> Result<String, AccountErr
 fn compile_condition(
     condition: &FilterCondition,
     op: AccountOperation,
-    positive: bool,
+    cx: Context,
 ) -> Result<String, AccountError> {
+    let positive = cx.positive;
     let fragment = match condition {
         FilterCondition::From(value) => Ok(format!("from:{}", query_term(value))),
         FilterCondition::To(value)
         | FilterCondition::Cc(value)
         | FilterCondition::Recipient(value) => Ok(format!("to:{}", query_term(value))),
         FilterCondition::Subject(value) => Ok(format!("subject:{}", query_term(value))),
+        // Gmail has no body-only operator: a bare term is its free-text search,
+        // which also matches headers such as the subject. Kept because it is
+        // what Gmail's own search does for message text and refusing it would
+        // remove body search from Gmail accounts; the widening (and the
+        // narrowing it causes beneath `Not`) is recorded in reference/google.md.
         FilterCondition::Body(value) => Ok(query_term(value)),
         FilterCondition::HasAttachment(true) => Ok("has:attachment".to_string()),
         FilterCondition::HasAttachment(false) => Ok("-has:attachment".to_string()),
@@ -227,28 +302,49 @@ fn compile_condition(
             provider,
             expression,
         } => {
-            if *provider == Provider::Gmail {
-                nonempty(sanitize_term(expression), op)
-            } else {
-                Err(invalid(
+            let expression = gmail_expression(*provider, expression, op)?;
+            match cx.origin {
+                Origin::Search => Ok(expression),
+                // Composed with anything, raw text is screened and grouped: a
+                // balanced but incomplete `subject:a OR` would otherwise take
+                // the next term as its right-hand side.
+                Origin::Stored if gmail_raw_embeddable(&expression) => {
+                    Ok(format!("({expression})"))
+                }
+                Origin::Stored => Err(invalid(
                     op,
-                    "Gmail filters accept only Provider::Gmail expressions; \
-                     Provider::Google names the non-mail Google APIs",
-                ))
+                    "Gmail query expression has unbalanced parentheses, \
+                     braces or quotes, or a backslash",
+                )),
             }
         }
         FilterCondition::And(items) => items
             .iter()
-            .map(|item| compile_condition(item, op, positive))
+            .map(|item| compile_condition(item, op, cx))
             .collect::<Result<Vec<_>, _>>()
             .map(|items| items.join(" ")),
+        // Gmail binds OR tighter than juxtaposition, so `a b OR c` is
+        // `a AND (b OR c)`. Every operand is grouped, not only the ones that
+        // look multi-term: no text test can tell one term from `(a)(b)` or a
+        // bare `OR`, and a two-sided date range or the Archive container is
+        // several terms too.
         FilterCondition::Or(items) => items
             .iter()
-            .map(|item| compile_condition(item, op, positive))
+            .map(|item| compile_condition(item, op, cx).map(|item| format!("({item})")))
             .collect::<Result<Vec<_>, _>>()
             .and_then(|items| nonempty(items.join(" OR "), op))
             .map(|items| format!("({items})")),
-        FilterCondition::Not(item) => Ok(format!("-({})", compile_condition(item, op, !positive)?)),
+        FilterCondition::Not(item) => Ok(format!(
+            "-({})",
+            compile_condition(
+                item,
+                op,
+                Context {
+                    positive: !positive,
+                    origin: cx.origin,
+                },
+            )?
+        )),
         FilterCondition::HeaderContains { .. } => Err(invalid(
             op,
             "Gmail filters do not support arbitrary header conditions",
@@ -256,6 +352,24 @@ fn compile_condition(
         _ => Err(invalid(op, "unsupported Gmail filter condition")),
     }?;
     nonempty(fragment, op)
+}
+
+/// A Gmail `ProviderExpression`'s text, sanitized and nonempty, unscreened.
+/// Stored filters send it as is when it fills the whole native query field.
+pub(super) fn gmail_expression(
+    provider: Provider,
+    expression: &str,
+    op: AccountOperation,
+) -> Result<String, AccountError> {
+    if provider == Provider::Gmail {
+        nonempty(sanitize_term(expression), op)
+    } else {
+        Err(invalid(
+            op,
+            "Gmail filters accept only Provider::Gmail expressions; \
+             Provider::Google names the non-mail Google APIs",
+        ))
+    }
 }
 
 pub(super) fn sanitize_term(value: &str) -> String {
@@ -267,11 +381,18 @@ pub(super) fn sanitize_term(value: &str) -> String {
         .to_string()
 }
 
+/// A value Gmail would read as itself, bare; anything that could lex as syntax
+/// is quoted. A colon would make `in:trash` (a `Body` search, or `re:x` after
+/// `subject:`) an operator, a leading `-` a negation, and a bare `OR` / `AND`
+/// the keyword. A quoted phrase is the only literal form Gmail documents; it is
+/// still a phrase search, not proof that every string round-trips.
 fn query_term(value: &str) -> String {
     let sanitized = sanitize_term(value);
     if sanitized
         .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '@' | '/' | ':'))
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '@' | '/'))
+        && !sanitized.starts_with('-')
+        && !matches!(sanitized.as_str(), "OR" | "AND")
     {
         sanitized
     } else {
@@ -282,6 +403,12 @@ fn query_term(value: &str) -> String {
     }
 }
 
+// User labels are sent by id (`label:Label_123`). Gmail documents `label:` as
+// taking the display name; whether REST `q` also resolves an id is unverified
+// and needs a live probe. Resolving to a name is not a safe substitute: Gmail's
+// name spelling (space and `/` become `-`) can make two labels collide, and a
+// stored rule written by name drifts on rename. `labelIds` on the list calls
+// only expresses a positive top-level conjunct.
 pub(super) fn container_query(id: &str) -> String {
     super::flags::container_search_operator(id)
         .map(str::to_owned)
@@ -373,7 +500,11 @@ mod tests {
             FilterCondition::And(vec![]),
             FilterCondition::Or(vec![]),
         ] {
-            let err = compile_condition(&condition, AccountOperation::Search, true)
+            let cx = Context {
+                positive: true,
+                origin: Origin::Search,
+            };
+            let err = compile_condition(&condition, AccountOperation::Search, cx)
                 .expect_err("constant must have been folded");
             assert!(matches!(
                 err.kind(),
@@ -511,7 +642,7 @@ mod tests {
         assert_eq!(
             encoded,
             format!(
-                "from:\"Ada Example\" ({} OR -(has:attachment))",
+                "from:\"Ada Example\" (({}) OR (-(has:attachment)))",
                 container_query("Archive"),
             ),
         );
@@ -568,8 +699,99 @@ mod tests {
             .unwrap(),
             "-((larger:5M))"
         );
-        for bad in ["", " ", "a) OR (b", "\"open"] {
+        for bad in ["", " ", "a) OR (b", "\"open", "{from:a", "\"a\\\"", "a\\b"] {
             let err = filter_query(&SearchFilter::ProviderQuery(bad.into())).expect_err(bad);
+            assert!(matches!(
+                err.kind(),
+                bifrost_types::AccountErrorKind::Request(
+                    bifrost_types::RequestErrorKind::Malformed
+                )
+            ));
+        }
+    }
+
+    #[test]
+    fn every_or_operand_is_its_own_group() {
+        let subject = |value: &str| SearchFilter::Subject(value.into());
+        let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let search = SearchFilter::Or(vec![
+            SearchFilter::And(vec![subject("a"), subject("b")]),
+            subject("c"),
+            SearchFilter::DateRange {
+                after: Some(t),
+                before: Some(t),
+            },
+            SearchFilter::In(ContainerId("Archive".into())),
+        ]);
+        assert_eq!(
+            filter_query(&search).unwrap(),
+            format!(
+                "((subject:a subject:b) OR (subject:c) OR (after:100 before:100) OR ({}))",
+                container_query("Archive"),
+            ),
+        );
+    }
+
+    #[test]
+    fn values_that_would_lex_as_syntax_are_quoted() {
+        for (value, encoded) in [
+            ("in:trash", "\"in:trash\""),
+            ("OR", "\"OR\""),
+            ("AND", "\"AND\""),
+            ("-draft", "\"-draft\""),
+            ("+draft", "\"+draft\""),
+            ("or", "or"),
+            ("re-run", "re-run"),
+            ("ada@example.com", "ada@example.com"),
+        ] {
+            assert_eq!(
+                filter_query(&SearchFilter::Body(value.into())).unwrap(),
+                encoded,
+                "{value}"
+            );
+        }
+        assert_eq!(
+            filter_query(&SearchFilter::Subject("re:budget".into())).unwrap(),
+            "subject:\"re:budget\""
+        );
+    }
+
+    #[test]
+    fn generated_quoted_atoms_are_not_raw_checked() {
+        // The encoder's own escaped quote must not trip the raw boundary.
+        let name = SearchFilter::Attachment(AttachmentFilter::Name("a\"b.pdf".into()));
+        let search = SearchFilter::Or(vec![name.clone(), SearchFilter::Not(Box::new(name))]);
+        assert_eq!(
+            filter_query(&search).unwrap(),
+            "((filename:\"a\\\"b.pdf\") OR (-(filename:\"a\\\"b.pdf\")))"
+        );
+    }
+
+    #[test]
+    fn stored_raw_expressions_are_screened_everywhere() {
+        let op = AccountOperation::FilterCreate;
+        let raw = |value: &str| FilterCondition::ProviderExpression {
+            provider: Provider::Gmail,
+            expression: value.into(),
+        };
+        assert_eq!(
+            condition_query(&raw("{from:a from:b} \"x (y\""), op).unwrap(),
+            "({from:a from:b} \"x (y\")"
+        );
+        // Grouped inside a nested And, so an incomplete OR keeps to itself.
+        let and = FilterCondition::And(vec![raw("subject:a OR"), raw("subject:b")]);
+        assert_eq!(
+            condition_query(&FilterCondition::Not(Box::new(and)), op).unwrap(),
+            "-((subject:a OR) (subject:b))"
+        );
+        for grouped in [
+            raw("a) b"),
+            raw("\"invoice"),
+            raw("({)}"),
+            FilterCondition::Or(vec![raw("a) OR (b"), FilterCondition::Subject("c".into())]),
+            FilterCondition::Not(Box::new(raw("{a"))),
+        ] {
+            let err = condition_query(&grouped, op).expect_err("escapes its group");
             assert!(matches!(
                 err.kind(),
                 bifrost_types::AccountErrorKind::Request(

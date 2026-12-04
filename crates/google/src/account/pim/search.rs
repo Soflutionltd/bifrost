@@ -4,7 +4,9 @@ use super::super::error;
 use super::super::query::filter_query;
 use super::{account_error_for, non_negative_i64};
 use crate::client::GmailClient;
-use bifrost_types::{AccountError, AccountFuture, ObjectId, Page, SearchRequest, ThreadId};
+use bifrost_types::{
+    AccountError, AccountFuture, ObjectId, Page, SearchFilter, SearchRequest, ThreadId,
+};
 use std::sync::Arc;
 
 const MAX_GMAIL_PAGE_SIZE: u32 = 500;
@@ -114,16 +116,28 @@ fn gmail_query(
     request: &SearchRequest,
     operation: bifrost_types::AccountOperation,
 ) -> Result<Option<String>, AccountError> {
-    let mut parts = Vec::new();
-    if let Some(filter) = &request.filter {
-        parts.push(filter_query(filter, operation)?);
+    let provider = request
+        .provider_query
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty());
+    match (&request.filter, provider) {
+        // Conjoined, the raw query is a `ProviderQuery` leaf: checked and
+        // grouped so it cannot close or join a term of the structured part.
+        (Some(filter), Some(raw)) => filter_query(
+            &SearchFilter::And(vec![
+                filter.clone(),
+                SearchFilter::ProviderQuery(raw.to_string()),
+            ]),
+            operation,
+        )
+        .map(Some),
+        (Some(filter), None) => filter_query(filter, operation).map(Some),
+        // Alone it is the whole query and goes to Gmail as typed: refusing a
+        // stray quote in a user's own search would be hostile.
+        (None, Some(raw)) => Ok(Some(raw.to_string())),
+        (None, None) => Ok(None),
     }
-    if let Some(provider) = &request.provider_query
-        && !provider.trim().is_empty()
-    {
-        parts.push(provider.trim().to_string());
-    }
-    Ok((!parts.is_empty()).then(|| parts.join(" ")))
 }
 
 /// The resumed provider token, refused unless the cursor was minted for this
@@ -140,7 +154,6 @@ fn page_token(
 mod tests {
     use super::super::super::query::container_query;
     use super::*;
-    use bifrost_types::SearchFilter;
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
@@ -163,7 +176,23 @@ mod tests {
         let query = gmail_query(&request, bifrost_types::AccountOperation::Search)
             .expect("query")
             .expect("some query");
-        assert_eq!(query, "from:ada@example.com larger:5M");
+        assert_eq!(query, "from:ada@example.com (larger:5M)");
+
+        request.provider_query = Some("a) OR (b".to_string());
+        assert!(gmail_query(&request, bifrost_types::AccountOperation::Search).is_err());
+
+        request.filter = None;
+        assert_eq!(
+            gmail_query(&request, bifrost_types::AccountOperation::Search)
+                .unwrap()
+                .as_deref(),
+            Some("a) OR (b")
+        );
+        request.provider_query = Some("  ".to_string());
+        assert_eq!(
+            gmail_query(&request, bifrost_types::AccountOperation::Search).unwrap(),
+            None
+        );
     }
 
     #[test]
