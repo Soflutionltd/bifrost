@@ -13,8 +13,10 @@ use bifrost_types::{
 };
 use caldata::{ContentLineParser, LineReader};
 use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
-use jiff::{SignedDuration, Timestamp, civil};
+use jiff::{Timestamp, civil};
 use uuid::Uuid;
+
+mod recurrence_dates;
 
 /// Projection failed because the resource body could not be tokenized into
 /// content lines (unclosed quoted parameter, missing property name/value,
@@ -170,16 +172,8 @@ fn project_event(
         .collect::<Vec<_>>();
     let recurrence = EventRecurrence {
         rrule: props.first("RRULE").map(ToString::to_string),
-        rdate: props
-            .all("RDATE")
-            .into_iter()
-            .map(ToString::to_string)
-            .collect(),
-        exdate: props
-            .all("EXDATE")
-            .into_iter()
-            .map(ToString::to_string)
-            .collect(),
+        rdate: recurrence_dates::read(&props.0, recurrence_dates::DateProperty::Rdate).values,
+        exdate: recurrence_dates::read(&props.0, recurrence_dates::DateProperty::Exdate).values,
         recurrence_id: props.first("RECURRENCE-ID").map(ToString::to_string),
     };
     CalendarEvent {
@@ -304,6 +298,11 @@ pub(crate) enum PatchError {
     /// shared recurrence model cannot rewrite those instances losslessly, so
     /// this is a request this client cannot express - `Unsupported`.
     RecurrenceOverride,
+    /// A recurrence replacement on a resource whose RDATE / EXDATE values did
+    /// not all project (an unresolvable TZID, a value type the property does
+    /// not allow, a malformed member). The replacement would delete them, so
+    /// this too is `Unsupported`.
+    UnreadableRecurrenceDates,
     /// The body holds no complete VEVENT to splice into, or will not tokenize.
     ///
     /// Unreachable through `event_update` / `event_rsvp`, and so an internal
@@ -362,6 +361,19 @@ pub(crate) fn patch_to_ical(
         .ok()
         .and_then(|index| blocks.get(index))
         .ok_or(PatchError::NoSpliceableVevent)?;
+    // A replacement is built from the projected RDATE / EXDATE lists, so a
+    // value the reader had to drop would be deleted by it. See
+    // `recurrence_dates` for why that is refused rather than written.
+    if patch.recurrence.is_some()
+        && [
+            recurrence_dates::DateProperty::Rdate,
+            recurrence_dates::DateProperty::Exdate,
+        ]
+        .into_iter()
+        .any(|property| recurrence_dates::read(&master.props, property).dropped)
+    {
+        return Err(PatchError::UnreadableRecurrenceDates);
+    }
 
     let mut replacements = Vec::new();
     let mut replace_names = Vec::new();
@@ -403,13 +415,31 @@ pub(crate) fn patch_to_ical(
             replace_names.push("DTSTART");
         }
     }
+    // An end echoed back unchanged over an unchanged start, on a body that
+    // states its end as a DURATION, is left as the DURATION. The projected
+    // end is a bare wall clock, so rewriting it as DTEND can move it: an end
+    // in the second occurrence of a fall-back hour would be written as the
+    // first, and a nominal day would stop following DST in later occurrences
+    // of a series. The same pair is not re-validated below either: such an
+    // end can read as earlier than its start (02:45 + PT30M is the second
+    // 02:15), and refusing it would refuse every edit that echoes it.
+    let duration_kept = current.end.as_ref() == Some(&merged.end)
+        && current.start == merged.start
+        && !master
+            .props
+            .iter()
+            .any(|prop| prop.name.eq_ignore_ascii_case("DTEND"))
+        && master
+            .props
+            .iter()
+            .any(|prop| prop.name.eq_ignore_ascii_case("DURATION"));
     if patch.end.is_some() || patch.is_all_day.is_some() {
         // An empty end is "not stated", and it leaves the stored DTEND and
         // DURATION exactly as they are: the projection yields no end for a
         // body with no DTEND and no DURATION, and ALSO for a DURATION it
         // cannot resolve, so neither an echoed `None` (merged here as the
         // empty time) nor an explicit empty end may delete either.
-        if !merged.end.value().is_empty() {
+        if !merged.end.value().is_empty() && !duration_kept {
             push_end(&mut replacements, &merged.end)?;
             replace_names.extend(["DTEND", "DURATION"]);
         }
@@ -417,6 +447,7 @@ pub(crate) fn patch_to_ical(
     if (patch.start.is_some() || patch.end.is_some() || patch.is_all_day.is_some())
         && !merged.start.is_unspecified()
         && !merged.end.is_unspecified()
+        && !duration_kept
     {
         merged
             .start
@@ -954,13 +985,6 @@ impl Props {
         self.first_with_name(name).map(|prop| prop.value.as_str())
     }
 
-    fn all(&self, name: &str) -> Vec<&str> {
-        self.all_with_name(name)
-            .into_iter()
-            .map(|prop| prop.value.as_str())
-            .collect()
-    }
-
     fn first_with_name(&self, name: &str) -> Option<&Prop> {
         self.0.iter().find(|prop| prop.name == name)
     }
@@ -1063,23 +1087,18 @@ fn ical_offset_suffix(value: &str) -> String {
     String::new()
 }
 
+/// The end a `DURATION` gives a VEVENT with no `DTEND`, or `None` when the
+/// duration is malformed, negative, or carries a time part on an all-day
+/// start (RFC 5545 allows only days and weeks there).
 fn event_end_from_duration(start: &EventTime, duration: &str) -> Option<EventTime> {
-    // `caldata` still speaks chrono, so cross the boundary as a plain
-    // second count rather than naming its duration type. This is the ONLY
-    // place bifrost crosses that boundary: no bifrost source names chrono or
-    // chrono-tz any more, and they remain in the dependency tree solely
-    // because caldata depends on both. Converting through `.num_seconds()`
-    // instead of the type is deliberate - it keeps caldav free of a chrono
-    // dependency - but it is a structural shim rather than a checked
-    // conversion: if caldata ever changed `parse_duration` to return some
-    // other type that also exposes `num_seconds`, this would keep compiling
-    // and silently change meaning. Nothing to fix while caldata speaks
-    // chrono; the shim goes away when caldata drops it or is replaced.
-    let raw_duration = duration;
-    let duration =
-        SignedDuration::from_secs(caldata::types::parse_duration(duration).ok()?.num_seconds());
+    let duration = recurrence_dates::parse_duration(duration)?;
+    if duration.negative {
+        return None;
+    }
     let value = if let Some(value) = start.instant() {
-        let end = Offset::UTC.to_datetime(value.checked_add(duration).ok()?);
+        // An instant start has no wall clock to keep, so a nominal day is 24
+        // elapsed hours here.
+        let end = Offset::UTC.to_datetime(value.checked_add(duration.as_exact()?).ok()?);
         if start.value().ends_with('Z') {
             end.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
         } else {
@@ -1090,23 +1109,40 @@ fn event_end_from_duration(start: &EventTime, duration: &str) -> Option<EventTim
     {
         // RFC 5545 s3.3.6 splits a duration in two: the DAY and WEEK parts are
         // NOMINAL (a day is "the same wall time tomorrow", DST or not) while
-        // the time parts are EXACT seconds. Civil addition is right for the
-        // first and wrong for the second, and this branch is exactly where a
-        // TZID-bearing DTSTART lands - so an exact duration under a known zone
-        // is added through the zone, and everything else keeps the civil
-        // arithmetic that was already correct for it.
-        match exact_zone_end(start.timezone(), value, duration, raw_duration) {
-            Some(end) => end,
-            None => value.checked_add(duration).ok()?,
+        // the time parts are EXACT seconds. Under a known zone the days run on
+        // the zone's wall clock from the resolved start and the time part is
+        // then added as elapsed time, so `P1DT1H` from 01:30 the day before a
+        // spring-forward ends at 03:30, not in the gap at 02:30. This is the
+        // rule bifrost-jmap applies to a JMAP duration, so the same event
+        // ends at the same time through either crate. A floating start, or a
+        // zone the tzdb does not know, has no transitions to honour and adds
+        // both parts on the wall clock.
+        //
+        // Known limit: the end is projected back to a bare wall clock, so an
+        // end inside the SECOND occurrence of a fall-back hour reads as the
+        // first; the shared `EventTime` carries no offset to tell them apart.
+        // The patch writer keeps the stored `DURATION` when the end comes
+        // back unchanged, so an echo does not write the earlier instant.
+        match start.timezone().and_then(recurrence_dates::zone_for) {
+            Some(zone) => {
+                let start_at = recurrence_dates::resolve(&zone, value)?;
+                zone.to_datetime(recurrence_dates::zoned_end(&zone, start_at, &duration)?)
+            }
+            None => value
+                .checked_add(duration.day_span()?)
+                .ok()?
+                .checked_add(duration.signed_exact())
+                .ok()?,
         }
         .strftime("%Y-%m-%dT%H:%M:%S")
         .to_string()
     } else if let bifrost_types::EventTimeKind::Date(value) = start.kind() {
+        if duration.has_time {
+            return None;
+        }
         value
-            .to_datetime(civil::Time::MIN)
-            .checked_add(duration)
+            .checked_add(duration.day_span()?)
             .ok()?
-            .date()
             .strftime("%Y-%m-%d")
             .to_string()
     } else {
@@ -1116,43 +1152,6 @@ fn event_end_from_duration(start: &EventTime, duration: &str) -> Option<EventTim
         value,
         start.timezone().map(str::to_owned),
     ))
-}
-
-/// Add an EXACT (time-only) duration to a wall clock through its named zone,
-/// so a `DTSTART;TZID=...` plus `PT10H` crossing a DST transition lands on the
-/// wall clock that is really that many seconds later.
-///
-/// Returns `None` - meaning "use civil arithmetic" - when the duration carries
-/// a nominal day or week part, when there is no zone, or when the zone is not
-/// in the tzdb. Ambiguity discipline matches the rest of this module: a
-/// fall-back fold takes the earlier instant, a spring-forward gap the post-gap
-/// offset.
-fn exact_zone_end(
-    timezone: Option<&str>,
-    start: civil::DateTime,
-    duration: SignedDuration,
-    raw_duration: &str,
-) -> Option<civil::DateTime> {
-    if !duration_is_exact(raw_duration) {
-        return None;
-    }
-    let tz = TimeZone::get(&canonical_tzid(timezone?)).ok()?;
-    let start = match tz.to_ambiguous_timestamp(start).offset() {
-        AmbiguousOffset::Unambiguous { offset } => offset,
-        AmbiguousOffset::Fold { before, .. } => before,
-        AmbiguousOffset::Gap { after, .. } => after,
-    }
-    .to_timestamp(start)
-    .ok()?;
-    Some(tz.to_datetime(start.checked_add(duration).ok()?))
-}
-
-/// True when every component of an RFC 5545 duration is an exact one. `D` and
-/// `W` are nominal by the spec and stay on the civil path.
-fn duration_is_exact(duration: &str) -> bool {
-    !duration
-        .chars()
-        .any(|character| matches!(character.to_ascii_uppercase(), 'D' | 'W'))
 }
 
 fn ical_time_from_event_time(time: &EventTime) -> String {
@@ -1505,15 +1504,16 @@ fn push_recurrence(
         })?;
         lines.push(format!("RRULE:{}", plain_value("recurrence rrule", rrule)?));
     }
-    for rdate in &recurrence.rdate {
-        lines.push(format!("RDATE:{}", plain_value("recurrence rdate", rdate)?));
-    }
-    for exdate in &recurrence.exdate {
-        lines.push(format!(
-            "EXDATE:{}",
-            plain_value("recurrence exdate", exdate)?
-        ));
-    }
+    recurrence_dates::write_lines(
+        lines,
+        &recurrence.rdate,
+        recurrence_dates::DateProperty::Rdate,
+    )?;
+    recurrence_dates::write_lines(
+        lines,
+        &recurrence.exdate,
+        recurrence_dates::DateProperty::Exdate,
+    )?;
     if let Some(recurrence_id) = &recurrence.recurrence_id {
         lines.push(format!(
             "RECURRENCE-ID:{}",
@@ -1779,6 +1779,253 @@ mod tests {
             event("P1D").end.expect("resolved end").value(),
             "2026-03-30T01:00:00"
         );
+    }
+
+    fn duration_event(dtstart: &str, duration: &str) -> CalendarEvent {
+        parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            &format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+                 {dtstart}\r\nDURATION:{duration}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            ),
+        )
+    }
+
+    /// RFC 5545 s3.3.6: days nominal, time exact, the same split bifrost-jmap
+    /// makes, so a mixed duration across a DST change ends where JMAP ends it.
+    #[test]
+    fn a_mixed_duration_adds_days_on_the_wall_clock_and_time_exactly() {
+        let end = |dtstart: &str, duration: &str| {
+            duration_event(dtstart, duration)
+                .end
+                .map(|end| end.value().to_string())
+        };
+        // 01:30 + one day is 01:30 on the spring-forward day, + one exact hour
+        // crosses the 02:00 -> 03:00 jump: 03:30, not 02:30 in the gap.
+        assert_eq!(
+            end("DTSTART;TZID=Europe/Oslo:20260328T013000", "P1DT1H").as_deref(),
+            Some("2026-03-29T03:30:00")
+        );
+        // A gap start resolves forward first; the day runs from there.
+        assert_eq!(
+            end("DTSTART;TZID=Europe/Oslo:20260329T023000", "P1D").as_deref(),
+            Some("2026-03-30T03:30:00")
+        );
+        // Weeks are nominal days too.
+        assert_eq!(
+            end("DTSTART;TZID=Europe/Oslo:20260322T013000", "P1WT1H").as_deref(),
+            Some("2026-03-29T03:30:00")
+        );
+        // Floating: wall-clock arithmetic, no transitions to honour.
+        assert_eq!(
+            end("DTSTART:20260328T013000", "P1DT1H").as_deref(),
+            Some("2026-03-29T02:30:00")
+        );
+        // An instant start: a day is 24 elapsed hours.
+        assert_eq!(
+            end("DTSTART:20260328T013000Z", "P1DT1H").as_deref(),
+            Some("2026-03-29T02:30:00Z")
+        );
+        // All-day: days and weeks only.
+        assert_eq!(
+            end("DTSTART;VALUE=DATE:20260328", "P1W").as_deref(),
+            Some("2026-04-04")
+        );
+        assert_eq!(end("DTSTART;VALUE=DATE:20260328", "PT24H"), None);
+        // Negative and malformed durations give no end.
+        assert_eq!(
+            end("DTSTART;TZID=Europe/Oslo:20260328T013000", "-PT1H"),
+            None
+        );
+        assert_eq!(
+            end("DTSTART;TZID=Europe/Oslo:20260328T013000", "P1.5D"),
+            None
+        );
+    }
+
+    /// A projected end in the second occurrence of a fall-back hour reads as
+    /// a bare wall clock that names the first; an echo of it must leave the
+    /// DURATION alone rather than write that earlier instant as DTEND.
+    #[test]
+    fn an_echoed_end_keeps_the_stored_duration() {
+        let current = duration_event("DTSTART;TZID=Europe/Oslo:20261024T024500", "P1DT30M");
+        let end = current.end.clone().expect("resolved end");
+        assert_eq!(end.value(), "2026-10-25T02:15:00");
+
+        let echo = patch_to_ical(
+            &current,
+            &EventPatch {
+                title: Some(Some("renamed".to_string())),
+                start: Some(current.start.clone()),
+                end: Some(end),
+                ..EventPatch::default()
+            },
+        )
+        .expect("echo patch");
+        assert!(echo.contains("DURATION:P1DT30M"), "{echo}");
+        assert!(!echo.contains("DTEND"), "{echo}");
+
+        let moved = patch_to_ical(
+            &current,
+            &EventPatch {
+                end: Some(EventTime::from_observed(
+                    "2026-10-25T05:00:00".to_string(),
+                    Some("Europe/Oslo".to_string()),
+                )),
+                ..EventPatch::default()
+            },
+        )
+        .expect("end patch");
+        assert!(
+            moved.contains("DTEND;TZID=Europe/Oslo:20261025T050000"),
+            "{moved}"
+        );
+        assert!(!moved.contains("DURATION"), "{moved}");
+
+        // Inside the fold the projected end reads as earlier than the start;
+        // an echo of the pair must still go through.
+        let inside = duration_event("DTSTART;TZID=Europe/Oslo:20261025T024500", "PT30M");
+        let inside_end = inside.end.clone().expect("resolved end");
+        assert_eq!(inside_end.value(), "2026-10-25T02:15:00");
+        let echo = patch_to_ical(
+            &inside,
+            &EventPatch {
+                title: Some(Some("renamed".to_string())),
+                start: Some(inside.start.clone()),
+                end: Some(inside_end),
+                ..EventPatch::default()
+            },
+        )
+        .expect("echo inside the fold");
+        assert!(echo.contains("DURATION:PT30M"), "{echo}");
+    }
+
+    #[test]
+    fn an_unrepresentable_duration_projects_no_end() {
+        assert_eq!(
+            duration_event("DTSTART:20260328T013000Z", "P106751991167301D").end,
+            None
+        );
+    }
+
+    #[test]
+    fn parameterised_recurrence_dates_project_to_parameter_free_values() {
+        let event = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+             DTSTART;TZID=Europe/Oslo:20260302T090000\r\nRRULE:FREQ=DAILY\r\n\
+             EXDATE;TZID=Europe/Oslo:20260303T090000,20260701T090000\r\n\
+             EXDATE;VALUE=DATE:20260406\r\n\
+             EXDATE:20260420T070000Z\r\n\
+             RDATE;VALUE=PERIOD;TZID=Europe/Oslo:20260328T120000/P1D,20260328T120000/PT2H\r\n\
+             RDATE;TZID=\"Europe/Oslo\":20261025T023000\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(
+            event.recurrence.exdate,
+            [
+                "20260303T080000Z",
+                "20260701T070000Z",
+                "20260406",
+                "20260420T070000Z"
+            ]
+        );
+        // Noon to noon across the spring change is 23 hours; the fold takes
+        // the earlier instant.
+        assert_eq!(
+            event.recurrence.rdate,
+            [
+                "20260328T110000Z/20260329T100000Z",
+                "20260328T110000Z/PT2H",
+                "20261025T003000Z"
+            ]
+        );
+
+        let mut lines = Vec::new();
+        push_recurrence(&mut lines, &event.recurrence).expect("writes");
+        assert_eq!(
+            lines,
+            [
+                "RRULE:FREQ=DAILY",
+                "RDATE;VALUE=PERIOD:20260328T110000Z/20260329T100000Z",
+                "RDATE;VALUE=PERIOD:20260328T110000Z/PT2H",
+                "RDATE:20261025T003000Z",
+                "EXDATE:20260303T080000Z",
+                "EXDATE:20260701T070000Z",
+                "EXDATE;VALUE=DATE:20260406",
+                "EXDATE:20260420T070000Z",
+            ]
+        );
+    }
+
+    #[test]
+    fn recurrence_date_writer_splits_packed_values_and_refuses_bad_members() {
+        let write = |rdate: &[&str], exdate: &[&str]| {
+            let recurrence = EventRecurrence {
+                rdate: rdate.iter().map(ToString::to_string).collect(),
+                exdate: exdate.iter().map(ToString::to_string).collect(),
+                ..EventRecurrence::default()
+            };
+            let mut lines = Vec::new();
+            push_recurrence(&mut lines, &recurrence).map(|()| lines)
+        };
+        assert_eq!(
+            write(&["20260406,20260413"], &[]).expect("packed dates"),
+            ["RDATE;VALUE=DATE:20260406", "RDATE;VALUE=DATE:20260413"]
+        );
+        let period = write(&[], &["20260401T090000Z/PT1H"]).unwrap_err();
+        assert_eq!(period.field, "recurrence exdate");
+        let empty = write(&[], &["20260401T090000Z,"]).unwrap_err();
+        assert_eq!(empty.field, "recurrence exdate");
+        // What the reader would drop on the next fetch is not stored.
+        for bad in ["20260602T130000Z/20260602T120000Z", "20261340", "tomorrow"] {
+            let error = write(&[bad], &[]).unwrap_err();
+            assert_eq!(error.field, "recurrence rdate", "{bad}");
+        }
+    }
+
+    #[test]
+    fn unreadable_recurrence_dates_are_dropped_and_block_a_recurrence_replacement() {
+        let current = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+             DTSTART:20260602T090000Z\r\nRRULE:FREQ=DAILY\r\n\
+             EXDATE;TZID=Office:20260603T090000\r\n\
+             EXDATE;VALUE=PERIOD:20260604T090000Z/PT1H\r\n\
+             EXDATE:20260606T090099Z\r\n\
+             EXDATE:20260605T090000Z\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(current.recurrence.exdate, ["20260605T090000Z"]);
+
+        let replaced = patch_to_ical(
+            &current,
+            &EventPatch {
+                recurrence: Some(EventRecurrence {
+                    rrule: Some("FREQ=WEEKLY".to_string()),
+                    ..current.recurrence.clone()
+                }),
+                ..EventPatch::default()
+            },
+        );
+        assert_eq!(replaced, Err(PatchError::UnreadableRecurrenceDates));
+
+        // A patch that leaves recurrence alone splices around the raw lines.
+        let renamed = patch_to_ical(
+            &current,
+            &EventPatch {
+                title: Some(Some("renamed".to_string())),
+                ..EventPatch::default()
+            },
+        )
+        .expect("scalar patch");
+        assert!(renamed.contains("EXDATE;TZID=Office:20260603T090000"));
     }
 
     #[test]

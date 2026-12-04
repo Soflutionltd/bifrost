@@ -1035,7 +1035,7 @@ async fn hydrated_event_page<K: Fn(&CalendarEvent) -> bool>(
 /// not the server erring - which is why it is not the provider's fault.
 fn patch_error(operation: AccountOperation, error: PatchError) -> AccountError {
     let detail = match error {
-        PatchError::RecurrenceOverride => {
+        PatchError::RecurrenceOverride | PatchError::UnreadableRecurrenceDates => {
             return unsupported_error(operation)
                 .into_builder()
                 .unsupported_reason(bifrost_types::UnsupportedReason::DataRepresentation)
@@ -2897,18 +2897,20 @@ mod tests {
     /// provider.
     #[test]
     fn an_unspliceable_patch_is_classified_by_cause() {
-        let refused = patch_error(
-            AccountOperation::EventUpdate,
+        for cause in [
             PatchError::RecurrenceOverride,
-        );
-        assert_eq!(
-            refused.unsupported_reason(),
-            Some(bifrost_types::UnsupportedReason::DataRepresentation)
-        );
-        assert_eq!(
-            refused.kind(),
-            &AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
-        );
+            PatchError::UnreadableRecurrenceDates,
+        ] {
+            let refused = patch_error(AccountOperation::EventUpdate, cause);
+            assert_eq!(
+                refused.unsupported_reason(),
+                Some(bifrost_types::UnsupportedReason::DataRepresentation)
+            );
+            assert_eq!(
+                refused.kind(),
+                &AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+            );
+        }
 
         for cause in [
             PatchError::NoSpliceableVevent,

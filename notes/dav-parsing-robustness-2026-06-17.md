@@ -53,12 +53,6 @@ destroy-suppression).
   `crates/types` and every contact provider (jmap, google, graph,
   carddav) - a shared-model contract change, deferred for a decision.
 
-- **RDATE/EXDATE multi-value modeling (caldav).** A single
-  RDATE/EXDATE property carrying a comma-separated date list (or RDATE
-  PERIOD) is treated as one opaque token. Lossless on pass-through
-  (the string is preserved); a modeling gap only, for any consumer that
-  wants one entry per date.
-
 ## Deliberately kept as-is
 
 - iCal projects only the first VEVENT (recurrence overrides preserved

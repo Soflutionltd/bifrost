@@ -370,8 +370,8 @@ its scope and action.
   scheduled. CalDAV is the only calendar crate with the problem, because it is
   the only one whose provider exposes no per-occurrence resource: Graph syncs
   through `calendarView`, whose occurrences carry genuine Graph ids; JMAP keeps
-  overrides inside the master object and returns `Unsupported` for one it cannot
-  represent; Google's `{calendar}::{event}` ids wrap the provider's own instance
+  overrides inside the master object, projects each edited one under the same
+  `{native}#{key}` id shape, and refuses writes to that id before I/O; Google's `{calendar}::{event}` ids wrap the provider's own instance
   ids. None can inherit this shape, so fixing it here buys them nothing.
 
   A nested component this projection does not model - a vendor X-component, a
@@ -423,12 +423,23 @@ its scope and action.
   proprietary-TZID table. A non-ASCII DATE or DATE-TIME grammar value is
   preserved verbatim rather than sliced at fixed byte offsets. `DTSTART`
   plus `DURATION` projects an end when `DTEND` is absent, splitting the
-  duration the way RFC 5545 s3.3.6 does: the DAY and WEEK parts are nominal and
-  keep their wall clock, while a time-only duration under a known TZID is added
-  THROUGH the zone (same fold-earlier / gap-post-offset discipline as the rest
-  of the module), so `PT10H` across a DST transition no longer lands an hour
-  off. An unknown zone or a mixed duration falls back to civil addition; an explicit end
-  patch removes DURATION before emitting DTEND. A resource with no VEVENT
+  duration the way RFC 5545 s3.3.6 does, the same split bifrost-jmap makes:
+  under a known TZID the start is resolved (fold earlier, gap forward, jiff's
+  `compatible`), the DAY and WEEK parts are added on the zone's wall clock from
+  that resolved start, and the time part is then added as elapsed time, so
+  `P1DT1H` from 01:30 the day before a spring-forward ends at 03:30, not in
+  the gap. Days run from the RESOLVED start, as the RDATE period rule below
+  does; bifrost-jmap adds them to the written wall clock, so the two differ
+  only for a start written inside a gap. A floating start or an unknown zone
+  adds both parts on the wall clock; an instant start adds both as elapsed
+  time. The duration grammar is the strict RFC one (`recurrence_dates::
+  parse_duration`): a negative or malformed duration, or a time part on a
+  DATE start, projects no end. Known limit: the end is a bare wall clock, so
+  one in the second occurrence of a fall-back hour reads as the first. A patch
+  that echoes the projected end unchanged over an unchanged start keeps the
+  stored `DURATION` instead of materialising that wall clock as `DTEND`
+  (`an_echoed_end_keeps_the_stored_duration`); an explicit end change removes
+  DURATION before emitting DTEND. A resource with no VEVENT
   (a VTODO or VJOURNAL sharing the collection) maps to
   `NotFound(Calendar)` for `event_get`/`event_update` - stamped with an
   acknowledged attempt, since it is read out of the server's answer, and scoped
@@ -461,6 +472,29 @@ its scope and action.
   CR or LF in an `RRULE` injected arbitrary content lines into the stored
   resource. An empty TZID (`TZID=` projects as `Some("")`) is no zone and
   writes no parameter.
+
+  **RDATE and EXDATE values** (`ical/recurrence_dates.rs`). The shared
+  `EventRecurrence.rdate` / `exdate` carry bare values with no parameters, so
+  the reader normalises each one the way bifrost-google does: a zoned
+  date-time (`TZID=`, Windows names through the same alias table) becomes the
+  UTC instant it names, with `compatible` disambiguation; a `VALUE=DATE` value
+  stays a bare `YYYYMMDD`; an RDATE `VALUE=PERIOD` keeps both ends, a nominal
+  duration end under a zone becoming an explicit UTC end; UTC and floating
+  values stay as they are; a comma-packed line yields one value per member.
+  The writer splits packed strings (after `plain_value` checks each whole),
+  restores `;VALUE=DATE:` / `;VALUE=PERIOD:`, and refuses as `WriteError` an
+  empty member, a period in EXDATE, and any member the reader would drop on
+  the next fetch. A value the reader cannot normalise - a TZID
+  the tzdb does not know (including one the resource defines only in its own
+  VTIMEZONE), a value type the property does not allow, a malformed or empty
+  member, a period whose ends are unordered or in no shared time domain - is
+  dropped with a warning, never guessed: read as floating it would name a
+  different occurrence. Because a recurrence replacement is built from the
+  projection, a patch carrying `recurrence` over a target whose dates did not
+  all read is refused as `UnreadableRecurrenceDates` (`Unsupported`): a user
+  who only changed the repeat rule must not see a cancelled meeting come back.
+  Scalar patches splice around the stored lines and keep them. `RECURRENCE-ID`
+  is still read and written as its bare value.
 
   **Empty event times.** A provider projects an empty `start` for "did not
   say" and this crate's own projection does too (no `DTSTART`), and a
@@ -515,7 +549,10 @@ its scope and action.
   VEVENTs, an override being a VEVENT with a top-level `RECURRENCE-ID`) is
   `Unsupported`. The refusal still stands after the target selection above: the
   replacement would orphan the overrides when the target is the master, and
-  rewrite an override's own `RECURRENCE-ID` when it is not. `NoSpliceableVevent`
+  rewrite an override's own `RECURRENCE-ID` when it is not.
+  `UnreadableRecurrenceDates` (a recurrence replacement on a target VEVENT
+  whose RDATE / EXDATE values did not all project, see below) is `Unsupported`
+  too. `NoSpliceableVevent`
   (which also covers a body whose lines the splice cannot pair with the
   reader's) and `MissingSourceBody` are
   `Internal(InvariantViolated)` with no attempt, because an event projected
@@ -866,7 +903,8 @@ Supported calendar primitives:
   override components are preserved for scalar patches, but recurrence
   replacement is rejected as `Unsupported` for resources with override VEVENTs
   because the shared recurrence model cannot rewrite those instances
-  losslessly.
+  losslessly, and for a target whose RDATE / EXDATE values did not all
+  project, because the replacement would delete them.
 - `event_delete` - deletes the DAV resource. A target already gone (404 /
   410) is a success, and the DELETE replays after a mid-flight drop; see
   "DELETE is replayable" below.
