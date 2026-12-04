@@ -491,60 +491,83 @@ Narrow edge cases, audits with no known defect, and design work.
   leaving a durable unmarked row the queued purge must delete, kept by a
   process exit in between: a retirement landing while the write (or an
   acknowledgement's, or a commit's pardon) is inside the store, which has no
-  durable ordering point under the current retirement ordering; and a
-  retirement whose epoch bump preceded `run_establish`'s epoch sample
-  (`crates/sync/src/engine/establish.rs`) but whose fence raise is delayed
-  past the write. The second closes if the callers that own the walk's
-  baseline epoch (`establish_if_absent` in
-  `crates/sync/src/engine/recovery/scoped.rs`, the reattach in
-  `crates/sync/src/engine/reattach/transaction.rs`) pass it in instead of
-  `run_establish` sampling its own. Moving the retirement's commit point ahead
-  of in-store writes is a separate, unruled design.
-- **A reattach commit pardons by scope, not by row.** `ReattachCommit`
-  carries the set of scopes the cutover admitted
-  (`crates/sync/src/engine/reattach/transaction.rs`), and the writer pardons
-  the attempt's provisional row for each. If a replacement classified a
-  claimed `Ready` row as an inventory-resume position, fusion could install a
-  different terminal cursor without an acknowledgement, and the scope-only
-  verdict would pardon the claimed input row the cutover never installed.
-  Not established that any supported provider changes that classification;
-  the same gap existed when the commit promoted rows. Closing it needs the
-  verdict to name the row selected, or the claiming path to enforce that it
-  installs the row it read. Raised by the codex spar of the born-condemned
-  reattach rows.
-- **A reattach's RECREATE ask still waits on the provider under the reopen
-  lock.** `reattach_account_paced`
-  (`crates/sync/src/engine/reattach/transaction.rs`) awaits the RECREATE
-  `push_subscribe` with no bound, so a provider that never answers holds the
-  reattach, the reopen lock and `restart_account`'s retries. A plain timeout
-  is ruled out: an in-flight ask is never cancelled, because a dropped call
-  may have created a subscription it never returned. Bounding the wait needs
-  the still-running ask and its eventual handle handed to a continuation that
-  owns their cleanup, fenced from committing, and counted by detach; spawning
-  the transaction with the same guard only moves the lock hold. The bounded
-  old-handle teardown feeds it: Graph runs a delete in a spawned task holding
-  the webhook exchange every account from the factory shares
-  (`crates/graph/src/account/push/webhook.rs`), so a delete the teardown
-  stopped waiting for can still hold that exchange when the retry's RECREATE
-  ask needs it, moving the stall into this unbounded wait until the DELETE
-  ends on its own. The RETRY ask's
-  close-budget timeout already drops an in-flight ask, against that same
-  ruling, as its own comment admits; it is no model for this one.
-- **`SyncEngine::subscribe_push` holds the reopen lock across an unbounded
-  provider call.** `crates/sync/src/engine/mod.rs` keeps the slot's reopen
-  guard through `account.push_subscribe(scopes).await`, the shape the reattach
-  RETRY ask is bounded against. Same constraint as the RECREATE ask: the
-  in-flight call must not simply be dropped. Raised by the scout of the
-  reattach old-handle bound.
-- **A restart exhausted on a provider refusal of an old push teardown
-  reports an establishment.** A blocking refusal in the reattach old-handle
-  teardown returns `Error::Account`, which `restart_account`
-  (`crates/sync/src/engine/reattach/transaction.rs`) handles like any account
-  error, so an exhaustion can carry `EstablishCursor` as the operation. The
-  bounded teardown's own abort (`PushTeardownUnconfirmed`) is attributed to
-  `PushUnsubscribe` instead, but its reason still reads as the automatic
-  re-establishment budget; a teardown-specific reason needs a new
-  `OperatorOverrideReason` in bifrost-types.
+  durable ordering point under the current retirement ordering; and, for a
+  deletion that took no pending mark (one raised through a consumer-built
+  `ReopenSender`), a retirement whose epoch bump preceded `run_establish`'s
+  epoch sample (`crates/sync/src/engine/establish.rs`) but whose fence raise
+  is delayed past the write. A marked deletion no longer opens the second:
+  the fresh live establishment declines while the mark is held. The unmarked
+  case closes if the callers that own the walk's baseline epoch
+  (`establish_if_absent` in `crates/sync/src/engine/recovery/scoped.rs`)
+  pass it in instead of `run_establish` sampling its own. Moving the
+  retirement's commit point ahead of in-store writes is a separate, unruled
+  design.
+- **A stale comment on the reattach insert's epoch check.**
+  `crates/sync/src/engine/reattach/transaction.rs`, at the check before
+  `reattach_insert_at`, still says a process exit before the commit or the
+  retirement's purge "keeps the row" and that closing it needs the retirement
+  made durable. Since reattach rows are born condemned the kept row carries
+  its purge mark and the next read purges it; the comment describes the
+  behaviour before that change. Reword it to the born-condemned guarantee.
+- **A reattach awaits the replacement's open with no bound and no shutdown
+  arm, and its discovery and membership read with no time bound.**
+  `open_replacement_admitted` (`crates/sync/src/engine/reattach/transaction.rs`)
+  awaits `ctx.factory.open` under the reopen guard. It cannot simply be
+  abandoned: the open would then run outside the lock that orders it against
+  `remove_account`'s `forget_account`, and a factory may record per-account
+  state while it opens (JMAP's refusal history), so a late open could
+  repopulate forgotten state, or a late cleanup forget a successor's. It needs
+  a factory contract first: an open that can be abandoned, or a publication
+  fenced against a forget. The discovery and membership read now end on
+  detach's shutdown token, but while the slot stays attached a provider that
+  never answers either still holds the serial reopen listener (and every
+  queued provider deletion and restart of the account). A time bound needs a
+  ruling on a preparation budget, which is how long the engine will block
+  other work rather than how long a healthy discovery takes, or preparation
+  moved outside the lock with a fenced publication. Not established whether
+  each provider's own transport timeouts already bound these calls.
+- **A reattach's writer requests under the reopen lock are unbounded.** The
+  provisional inserts and the abort's rollback
+  (`crates/sync/src/engine/reattach/transaction.rs`,
+  `rollback_reattach_inserts` in `crates/sync/src/engine/reattach/guard.rs`)
+  await the account's writer while the reattach holds the reopen lock, so a
+  stalled checkpoint store holds the reopen listener, detach's lock wait and
+  `restart_account`. Since push asks are owned tasks, it also leaves an
+  abandoned ask's late answer buffered in the guard until the reattach moves
+  on, delaying its delete. Raised by a cold review of the owned push asks.
+- **The one-unresolved-push-ask limit is per attachment, not per account.**
+  The slot lives in each attachment's `SubscriptionRegistry`
+  (`crates/sync/src/push/subscription.rs`), and an unanswered ask outlives a
+  detach, so a consumer that detaches and attaches the same account
+  repeatedly against a provider that never answers leaves one pending task
+  (and its account `Arc`) per cycle. Bounded by the consumer's own calls; a
+  per-account-id limit needs engine-level state across attachments. Raised by
+  a cold review of the owned push asks.
+- **`SyncEngine::subscribe_push` does not consult throttle holds before its
+  provider call.** `crates/sync/src/engine/mod.rs`: a consumer calling again
+  during a hold a previous refusal recorded (in time or late, now that late
+  refusals are recorded) reaches the provider. Predates the owned asks;
+  reopen asks are paced by `RepairPacing`, the public entry is not. Whether
+  it should wait, refuse, or report the hold is a product question. Raised by
+  a cold review of the owned push asks.
+- **A replacement retirement's paced retry can starve a late delete's
+  timeout.** In `retire_stranded` (`crates/sync/src/engine/reattach/guard.rs`)
+  the timer arm that retries refused known handles on the issuer awaits its
+  deletes while the abandoned asks' settlement, which may have a late
+  handle's bounded delete in flight, is not polled, so that delete's timeout
+  runs down meanwhile and it can be counted refused. The handle still gets the
+  final retry on the issuer before the close. Raised by a cold review of the
+  owned push asks.
+- **A Graph webhook release holding the factory-shared exchange can stall a
+  reopen's RECREATE ask.** Graph runs a delete in a spawned task holding the
+  webhook exchange every account from the factory shares
+  (`crates/graph/src/account/push/webhook.rs`), so a delete the reattach
+  stopped waiting for can still hold it when the retry's RECREATE ask needs
+  it. The ask is now bounded, so this costs an aborted attempt (and holds the
+  account's ask slot until the subscribe answers) rather than a wedged reopen;
+  if the old-handle teardown also needs the exchange, a restart can still
+  exhaust and pause. The fix is Graph's: not holding the shared exchange across
+  a release the engine no longer waits for.
 - **Two standalone `InventoryFusion` walks of one scope can overwrite each
   other's terminal cursor.** `crates/sync/src/multiplexer/fusion.rs` (`run`,
   `run_with_broadcast`, `run_resume_with_broadcast` take no establishment
