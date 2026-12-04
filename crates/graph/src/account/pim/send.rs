@@ -67,10 +67,17 @@ pub(crate) async fn send_message(
         owner,
         &format!("{SEND_DRAFT_HANDLE_PREFIX}{token}"),
     ));
-    message["singleValueExtendedProperties"] = json!([{
+    // Appended, never assigned: the array may already carry the reply
+    // threading properties, and the token must ride the same create so a
+    // draft resumed by lookup after a lost answer is already threaded.
+    let token_property = json!({
         "id": SEND_DRAFT_PROPERTY_ID,
         "value": token,
-    }]);
+    });
+    match message.get_mut("singleValueExtendedProperties") {
+        Some(Value::Array(properties)) => properties.push(token_property),
+        _ => message["singleValueExtendedProperties"] = json!([token_property]),
+    }
     let created = post_draft_message(client, &message)
         .await
         .map_err(|error| draft_create_error(error, lookup_targets(&lookup_handle)))?;

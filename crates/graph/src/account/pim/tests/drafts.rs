@@ -55,7 +55,8 @@ fn a_draft_patch_of_one_field_touches_only_that_field() {
     let patch = draft_patch(|patch| {
         patch.subject = Some(Some("Renamed".to_string()));
     });
-    let message = message_from_draft_patch(&patch, false).expect("patch builds");
+    let message = message_from_draft_patch(&patch, false, AccountOperation::DraftUpdate)
+        .expect("patch builds");
     let object = message.as_object().expect("object");
     assert_eq!(object.get("subject"), Some(&json!("Renamed")));
     for untouched in [
@@ -84,7 +85,8 @@ fn an_explicitly_cleared_draft_field_still_emits_its_clear() {
         patch.from = Some(None);
         patch.cc = Some(Vec::new());
     });
-    let message = message_from_draft_patch(&patch, false).expect("patch builds");
+    let message = message_from_draft_patch(&patch, false, AccountOperation::DraftUpdate)
+        .expect("patch builds");
     assert_eq!(message.get("subject"), Some(&json!("")));
     assert_eq!(message.get("from"), Some(&Value::Null));
     assert_eq!(message.get("cc"), None);
@@ -150,6 +152,195 @@ async fn direct_draft_writes_evict_only_after_success() {
             assert!(requests[0].url.ends_with(suffix));
         }
     }
+}
+
+fn threading_of(body: &Value) -> Vec<(String, String)> {
+    body.get("singleValueExtendedProperties")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            (
+                p["id"].as_str().unwrap().to_owned(),
+                p["value"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_structured_reply_carries_its_threading_on_every_door() {
+    use super::super::drafts::{IN_REPLY_TO_PROPERTY_ID, REFERENCES_PROPERTY_ID, draft_create};
+    use super::super::send::send_message;
+    use reqwest::StatusCode;
+
+    let client = GraphClient::new("token");
+    client.script_rest([
+        ScriptedRestResponse::json(StatusCode::CREATED, json!({"id": "draft"})),
+        ScriptedRestResponse::empty(StatusCode::OK),
+        ScriptedRestResponse::json(StatusCode::CREATED, json!({"id": "sent"})),
+        ScriptedRestResponse::empty(StatusCode::ACCEPTED),
+    ]);
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    let threaded = |patch: &mut DraftPatch| {
+        patch.in_reply_to = Some(Some("<parent@example.org>".into()));
+        patch.references = Some(vec![
+            "<root@example.org>".into(),
+            "<parent@example.org>".into(),
+        ]);
+    };
+    let _created = draft_create(account.clone(), draft_patch(threaded))
+        .await
+        .unwrap();
+    draft_update(
+        account.clone(),
+        bifrost_types::DraftHandle("draft".into()),
+        draft_patch(threaded),
+    )
+    .await
+    .unwrap();
+    let mut request = bifrost_types::SendRequest::default();
+    request.in_reply_to = Some("<parent@example.org>".into());
+    request.references = vec!["<root@example.org>".into(), "<parent@example.org>".into()];
+    send_message(account.clone(), request).await.unwrap();
+
+    let expected = vec![
+        (
+            IN_REPLY_TO_PROPERTY_ID.to_owned(),
+            "<parent@example.org>".to_owned(),
+        ),
+        (
+            REFERENCES_PROPERTY_ID.to_owned(),
+            "<root@example.org> <parent@example.org>".to_owned(),
+        ),
+    ];
+    let requests = client.take_rest_requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests[..2] {
+        assert_eq!(threading_of(request.body.as_ref().unwrap()), expected);
+    }
+    // The send's create carries the threading and its lookup token in one
+    // POST, so a draft resumed after a lost answer is already threaded.
+    let send_create = threading_of(requests[2].body.as_ref().unwrap());
+    assert_eq!(send_create.len(), 3);
+    assert_eq!(send_create[..2], expected[..]);
+    assert!(send_create[2].0.ends_with("Name BifrostSendDraft"));
+    // Literal tags, not the production constants, so a wrong tag cannot
+    // pass by agreeing with itself.
+    assert_eq!(IN_REPLY_TO_PROPERTY_ID, "String 0x1042");
+    assert_eq!(REFERENCES_PROPERTY_ID, "String 0x1039");
+}
+
+#[tokio::test]
+async fn a_threading_id_with_a_control_character_is_refused_before_any_write() {
+    let client = GraphClient::new("token");
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    let error = draft_update(
+        account,
+        bifrost_types::DraftHandle("draft".into()),
+        draft_patch(|patch| {
+            patch.references = Some(vec!["<a@b>\r\nBcc: x@y".into()]);
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.operation(), Some(AccountOperation::DraftUpdate));
+    assert!(client.take_rest_requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_threading_clear_deletes_the_properties_after_the_patch() {
+    use reqwest::StatusCode;
+
+    let clear = |patch: &mut DraftPatch| {
+        patch.in_reply_to = Some(None);
+        patch.references = Some(Vec::new());
+    };
+    let committed_steps = |error: &bifrost_types::AccountError| {
+        let record = error.partial_commit().expect("committed legs are recorded");
+        assert_eq!(
+            record.primary().effect,
+            Some(bifrost_types::StepEffect::Updated)
+        );
+        record
+            .steps()
+            .iter()
+            .filter(|step| matches!(step.outcome(), bifrost_types::StepOutcome::Committed))
+            .count()
+    };
+    // A shared-mailbox draft: every leg routes to its owner.
+    let mailbox = "shared@contoso.com";
+    let handle = || {
+        bifrost_types::DraftHandle(crate::account::foreign::qualify_with_owner(
+            Some(mailbox),
+            "draft",
+        ))
+    };
+    let run = |script: Vec<ScriptedRestResponse>| async move {
+        let client = GraphClient::new("token");
+        client.script_rest(script);
+        let account = GraphAccount::new_for_tests_with_shared(
+            client.clone(),
+            PushMode::GraphSubscriptions,
+            &[mailbox.into()],
+        );
+        let prefix = account
+            .mailboxes
+            .client_for_owner(Some(mailbox))
+            .unwrap()
+            .api_path_prefix()
+            .clone();
+        let result = draft_update(account, handle(), draft_patch(clear)).await;
+        (result, client.take_rest_requests(), prefix)
+    };
+
+    // A 404 on a DELETE is already clear only once a probe shows the draft
+    // is still there.
+    let (result, requests, prefix) = run(vec![
+        ScriptedRestResponse::empty(StatusCode::OK),
+        ScriptedRestResponse::empty(StatusCode::NO_CONTENT),
+        ScriptedRestResponse::empty(StatusCode::NOT_FOUND),
+        ScriptedRestResponse::json(StatusCode::OK, json!({"id": "draft"})),
+    ])
+    .await;
+    result.unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].method, "PATCH");
+    assert!(threading_of(requests[0].body.as_ref().unwrap()).is_empty());
+    for (request, tag) in requests[1..3]
+        .iter()
+        .zip(["String 0x1042", "String 0x1039"])
+    {
+        assert_eq!(request.method, "DELETE");
+        let url = reqwest::Url::parse(&request.url).unwrap();
+        let path = url.path().replace("%20", " ");
+        assert!(
+            path.ends_with(&format!(
+                "{prefix}/messages/draft/singleValueExtendedProperties/{tag}"
+            )),
+            "{path}"
+        );
+    }
+    assert_eq!(requests[3].method, "GET");
+
+    // A draft that vanished after the PATCH is not a saved clear.
+    let (result, requests, _) = run(vec![
+        ScriptedRestResponse::empty(StatusCode::OK),
+        ScriptedRestResponse::empty(StatusCode::NOT_FOUND),
+        ScriptedRestResponse::empty(StatusCode::NOT_FOUND),
+    ])
+    .await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(committed_steps(&result.unwrap_err()), 1);
+
+    // A refused clear after the PATCH and one clear committed lists both.
+    let (result, _, _) = run(vec![
+        ScriptedRestResponse::empty(StatusCode::OK),
+        ScriptedRestResponse::empty(StatusCode::NO_CONTENT),
+        ScriptedRestResponse::empty(StatusCode::FORBIDDEN),
+    ])
+    .await;
+    assert_eq!(committed_steps(&result.unwrap_err()), 2);
 }
 
 #[tokio::test]

@@ -518,7 +518,10 @@ pub struct DraftPatch {
     pub body_html: Option<Option<String>>,
     pub attachments_inline: Option<Vec<AttachmentInline>>,
     pub attachments_uploaded: Option<Vec<AttachmentHandle>>,
+    /// In-Reply-To for threading: `None` leaves it, `Some(None)` clears it.
     pub in_reply_to: Option<Option<String>>,
+    /// References for threading, in order: `None` leaves it, an empty list
+    /// clears it.
     pub references: Option<Vec<String>>,
 }
 

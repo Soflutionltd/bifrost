@@ -24,7 +24,7 @@ pub(crate) async fn draft_create(
     {
         return Err(unsupported_account_error(AccountOperation::DraftCreate));
     }
-    let message = message_from_draft_patch(&patch, true)?;
+    let message = message_from_draft_patch(&patch, true, AccountOperation::DraftCreate)?;
     create_draft_message(account.mailboxes.primary(), message).await
 }
 
@@ -36,14 +36,18 @@ pub(crate) async fn draft_update(
     if patch.attachments_inline.is_some() || patch.attachments_uploaded.is_some() {
         return Err(unsupported_account_error(AccountOperation::DraftUpdate));
     }
-    let message = message_from_draft_patch(&patch, false)?;
+    let operation = AccountOperation::DraftUpdate;
+    let message = message_from_draft_patch(&patch, false, operation)?;
     let (owner, native) = split_draft_handle(&draft);
-    let client = draft_client(&account, owner, AccountOperation::DraftUpdate)?;
+    let client = draft_client(&account, owner, operation)?;
     let path = format!(
         "{}/messages/{}",
         client.api_path_prefix(),
         bifrost_net::url::encode_path_component(&native.0)
     );
+    // The PATCH always goes first, even with an empty body on a clear-only
+    // update, so a vanished draft still answers 404 here rather than being
+    // mistaken below for an already-absent property.
     client
         .patch(
             Resource::Outlook,
@@ -52,11 +56,73 @@ pub(crate) async fn draft_update(
             bifrost_net::ReplayPolicy::Idempotent,
         )
         .await
-        .map_err(|e| {
-            into_account_error(e, GraphErrorContext::graph(AccountOperation::DraftUpdate))
-        })?;
+        .map_err(|e| into_account_error(e, GraphErrorContext::graph(operation)))?;
     evict_draft_etag(&account, owner, &native).await;
+    // The PATCH is committed leg one; each landed clear adds one.
+    for (committed, property) in (1..).zip(cleared_threading_properties(&patch)) {
+        let property_path = format!(
+            "{path}/singleValueExtendedProperties/{}",
+            bifrost_net::url::encode_path_component(property)
+        );
+        let deleted = client
+            .delete(
+                Resource::Outlook,
+                &property_path,
+                bifrost_net::ReplayPolicy::Idempotent,
+            )
+            .await;
+        let failure = match deleted {
+            Ok(()) => None,
+            // A 404 is either a property never set (already clear) or a
+            // draft that vanished since the PATCH; only a draft still there
+            // makes it the former, so a gone draft is never a saved clear.
+            Err(error) if error.response_status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                let probe = format!("{path}?$select=id");
+                match client.get_json::<Value>(Resource::Outlook, &probe).await {
+                    Ok(_) => None,
+                    Err(_) => Some(error),
+                }
+            }
+            Err(error) => Some(error),
+        };
+        if let Some(error) = failure {
+            let leaf = into_account_error(error, GraphErrorContext::graph(operation));
+            return Err(threading_clear_error(leaf, &draft, committed));
+        }
+        evict_draft_etag(&account, owner, &native).await;
+    }
     Ok(())
+}
+
+/// A threading clear that failed after the update's PATCH (and any earlier
+/// clear) committed. The draft already changed, so the record lists each
+/// committed leg; every leg is repeatable, and retrying the same
+/// `draft_update` converges.
+fn threading_clear_error(
+    leaf: AccountError,
+    draft: &DraftHandle,
+    committed: usize,
+) -> AccountError {
+    use bifrost_types::{
+        Application, ErrorScope, ObjectId, PartialCommitBuilder, PrimaryLeg, StepEffect,
+        StepReplay, StepTargets, TargetRef, TargetRole,
+    };
+    let targets = StepTargets::complete(vec![TargetRef::new(
+        TargetRole::Subject,
+        ErrorScope::Message {
+            id: ObjectId(draft.0.clone()),
+        },
+    )]);
+    let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
+        StepEffect::Updated,
+        targets.clone(),
+        StepReplay::Repeatable,
+        Application::from_leaf(&leaf),
+    ));
+    for _ in 0..committed {
+        record.committed(StepEffect::Updated, targets.clone(), StepReplay::Repeatable);
+    }
+    super::common::finish_partial(leaf, record)
 }
 
 pub(crate) async fn draft_discard(
@@ -188,7 +254,7 @@ pub(super) fn message_from_send_request(
     patch.attachments_uploaded = Some(request.attachments_uploaded.clone());
     patch.in_reply_to = request.in_reply_to.clone().map(Some);
     patch.references = Some(request.references.clone());
-    let mut message = message_from_draft_patch(&patch, true)?;
+    let mut message = message_from_draft_patch(&patch, true, AccountOperation::Send)?;
     // RFC 8098 read receipt: Graph models this as the message-level
     // `isReadReceiptRequested` bit rather than a MIME header. Set it only
     // when requested so existing sends are unaffected.
@@ -203,6 +269,7 @@ pub(super) fn message_from_send_request(
 pub(super) fn message_from_draft_patch(
     patch: &DraftPatch,
     include_empty: bool,
+    operation: AccountOperation,
 ) -> Result<Value, AccountError> {
     if patch
         .attachments_uploaded
@@ -212,6 +279,13 @@ pub(super) fn message_from_draft_patch(
         return Err(unsupported_account_error(AccountOperation::DraftCreate));
     }
     let mut message = Map::new();
+    let threading = threading_properties(patch, operation)?;
+    if !threading.is_empty() {
+        message.insert(
+            "singleValueExtendedProperties".to_string(),
+            Value::Array(threading),
+        );
+    }
     if let Some(from) = &patch.from {
         insert_nullable_address(&mut message, "from", from);
     } else if let Some(identity) = &patch.identity {
@@ -264,6 +338,77 @@ pub(super) fn message_from_draft_patch(
         );
     }
     Ok(Value::Object(message))
+}
+
+/// `PidTagInReplyToId`, the MAPI property Exchange renders as the outbound
+/// `In-Reply-To` header (MS-OXCMAIL).
+pub(super) const IN_REPLY_TO_PROPERTY_ID: &str = "String 0x1042";
+/// `PidTagInternetReferences`, the MAPI property Exchange renders as the
+/// outbound `References` header (MS-OXCMAIL).
+pub(super) const REFERENCES_PROPERTY_ID: &str = "String 0x1039";
+
+/// The reply-threading writes a patch asks for, as Graph extended properties.
+///
+/// Graph's JSON message refuses standard headers in `internetMessageHeaders`
+/// (only `x-` names are accepted), and `createReply` needs the parent's Graph
+/// id in this mailbox, which a request carrying only Message-IDs does not
+/// have. The two MAPI properties Exchange itself maps to `In-Reply-To` and
+/// `References` are writable on create and PATCH alike, so a reply threads
+/// for its recipients on every structured door: an Outlook user answering a
+/// message expects the answer to join that conversation, and silently
+/// dropping the headers is the one wrong outcome.
+///
+/// Values go out verbatim (References joined by one space, order kept). A
+/// blank id or one holding a control character (CR and LF included) is
+/// refused before any write, since Exchange would render it raw; no message-id
+/// grammar is imposed, as the MIME renderer other providers send through
+/// imposes none either. A clear emits nothing here; `draft_update` deletes
+/// the property after its PATCH, since an empty value would still be a value.
+fn threading_properties(
+    patch: &DraftPatch,
+    operation: AccountOperation,
+) -> Result<Vec<Value>, AccountError> {
+    let mut properties = Vec::new();
+    if let Some(Some(in_reply_to)) = &patch.in_reply_to {
+        let value = threading_value(std::slice::from_ref(in_reply_to), "in_reply_to", operation)?;
+        properties.push(json!({ "id": IN_REPLY_TO_PROPERTY_ID, "value": value }));
+    }
+    if let Some(references) = patch.references.as_ref().filter(|r| !r.is_empty()) {
+        let value = threading_value(references, "references", operation)?;
+        properties.push(json!({ "id": REFERENCES_PROPERTY_ID, "value": value }));
+    }
+    Ok(properties)
+}
+
+fn threading_value(
+    ids: &[String],
+    field: &'static str,
+    operation: AccountOperation,
+) -> Result<String, AccountError> {
+    for id in ids {
+        if id.trim().is_empty() || id.chars().any(char::is_control) {
+            return Err(crate::account::graph_error::invalid_argument_account_error(
+                operation,
+                field,
+                "message id is empty or contains a control character",
+            ));
+        }
+    }
+    Ok(ids.join(" "))
+}
+
+/// The threading properties a patch explicitly clears. A clear is a DELETE of
+/// the property, not an empty value, which Exchange would render as an empty
+/// header rather than none.
+fn cleared_threading_properties(patch: &DraftPatch) -> Vec<&'static str> {
+    let mut cleared = Vec::new();
+    if matches!(patch.in_reply_to, Some(None)) {
+        cleared.push(IN_REPLY_TO_PROPERTY_ID);
+    }
+    if patch.references.as_ref().is_some_and(Vec::is_empty) {
+        cleared.push(REFERENCES_PROPERTY_ID);
+    }
+    cleared
 }
 
 pub(super) fn insert_nullable_address(
