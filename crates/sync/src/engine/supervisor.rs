@@ -290,7 +290,9 @@ impl ReopenSender {
 
     /// Send a deletion of `scope` carrying its `mark`, which then ends with the
     /// request: released by the listener once handled, or here when the queue
-    /// refuses it or the send is cancelled. Without a mark it is a plain
+    /// refuses it or the send is cancelled. Either of the latter loses the
+    /// deletion's durable purge; both happen only as the listener or the
+    /// multiplexer stops. Without a mark it is a plain
     /// [`ReopenRequest::ScopeDeleted`].
     pub(crate) async fn send_deletion(
         &self,

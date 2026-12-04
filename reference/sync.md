@@ -482,7 +482,26 @@ it is handled, so the reader also marks each deletion pending before it bumps
 any epoch (`PendingDeletions` in `multiplexer/deletions.rs`). The mark travels
 inside the engine-private `SupervisorRequest::Deletion` envelope and is
 released by the listener under the reopen lock once the deletion is purged, or
-dropped with the request when the send is refused or cancelled. While a scope's
+dropped with the request when the send is refused or cancelled. A reattach
+never cancels a send already under way: the reader notices a new generation
+only when it next pulls its stream. The send is cancelled when the multiplexer
+exits at detach or shutdown, and refused once the listener's queue has closed.
+Either way the request never reaches the writer, so the deletion's durable
+purge is lost, exactly as it is for a deletion still queued, not yet
+dispatched, when the listener stops.
+
+The mark gates establishment decisions; it is not a publication barrier. What
+orders a scope's retirement against publication is the scope fence raise,
+which `PendingCoverage::with_scope_fence` serializes against every
+fence-guarded send under the coverage lock. A send that wins that lock is
+ordered before the retirement even if the reader has already taken the mark,
+and is indistinguishable from one admitted a moment before the mark: the
+provider deletion had already happened either way, and the retirement and the
+listener's purge follow it as they follow any established folder. A send
+holding the retired fence that loses the race is refused. Advisory sends that
+take no fence (warnings, terminations) are outside this ordering.
+
+While a scope's
 mark holds, every fresh establishment of it declines: `establish_if_absent`
 (a queued `ScopeCreated`, a parked or recorded restart), `establish_without_reset`,
 the schema reset's owed scopes, and a scope restart, which rechecks it, with
@@ -1470,7 +1489,27 @@ issued before it are stale, whatever the store then answers; a later `persist`
 on such a permit answers `Error::Superseded` and writes nothing. Fence readings
 cannot carry this: they are publication cutoffs, and a bounded discard's two
 passes can leave the backfill fence where it was across a real delete. A
-change-cursor restart deletes no backfill rows and revokes nothing. A helper
+change-cursor restart deletes no backfill rows and revokes nothing, unless it
+carries a recorded backfill loss into a purge mark.
+
+A lost page condemns the rows past it before anything has deleted them, so the
+permit is also bound to the scope's undelivered-page watermark, validated the
+way a walk validates its resume position. Issue samples the watermark first,
+and while the scope holds a current discard request it answers
+`Error::Superseded` (retry once the loss is settled) rather than a position
+past the lost page. It does not repair the loss itself: an engine walk
+publishes concurrently with the writer, and an unbounded discard run from the
+permit turn would retire a page registered before either of its fences without
+counting it lost, so a page a departing receiver never read would leave no
+trace and a walk settled on an unchanged watermark would never rerun. Otherwise
+it issues the permit and reads. A watermark that moved by the end of the read answers
+`Error::Superseded` instead of the position, and a `persist` under a permit
+whose watermark has since moved answers `Error::Superseded` and writes
+nothing: a user whose backfill lost a page expects it replayed, not resumed
+past. Two windows stay open: a request `detach` drained before the issue turn
+(its discard revokes the permit when it deletes, after the position was
+handed out), and a loss recorded while a persist's store write is in flight. A
+helper
 built after a reset for work begun before it is indistinguishable from fresh
 work; the method's doc makes that ordering the caller's. A completion partition
 the ledger does not permit (`completion_permitted`) is answered
@@ -3083,7 +3122,8 @@ restarts from scratch while a current request is unsettled, whichever
 incarnation's walk lost the page. A loss recorded after the baseline poisons the
 walk through the watermark: no row, no proof, a withheld marker and a fresh
 retry. Either way the delete costs re-work, never a resume past the hole. A
-request a reset outdated does not count, because a reset does not leave one
+consumer backfill permit is held to the same rule at issue and at `persist`
+(see "Lifecycle"). A request a reset outdated does not count, because a reset does not leave one
 behind: a restart or disable, which keeps the backfill rows, takes the scope's
 request right after each of its fence raises and turns it into a durable
 backfill purge mark (`carry_backfill_loss` in the writer's reset), revoking the
@@ -5181,6 +5221,15 @@ hands a permit to a cancelled waiter.
 Provider deferrals and stream termination record all throttle observations.
 The public low-level `repair::run_repair_pass` remains available for callers
 that own their own admission; `SyncEngine::repair_debt` supplies these gates.
+Both return how many requested sightings the pass's writer turns closed or
+replaced, counted from the writer's verdicts once each turn is durable, never
+from the account's answers: a refused split, a stale binding, a non-covering
+proof and a deferred attempt count nothing, so a failed attempt is never
+reported as progress. An accepted split counts though its residue stays owed:
+the sighting was answered and its debt moved onto the children. A scope whose
+recovered ids were published parks its resolutions until the consumer
+acknowledges the batch; they apply then, if their bindings still hold, and are
+not in the count.
 It takes no coverage ledger: the writer publishes the recovered ids against
 its own ledger, so the delivery gate passed in must be bound to that same
 ledger. It takes no debt ledger either: it plans from the writer's own,
@@ -5366,10 +5415,19 @@ over-charge bounded by the results in flight, which is the conservative
 direction. A `Stalled` replacement is charged through `charge_lineage` with a
 lineage the writer's repair handler (`engine/writer/repair.rs`) resolved via `open_lineage` BEFORE the swap, since the swap
 discharges the key it came from.
-Progress is judged across extent, granularity, proof gained and repair
-authority, not extent equality: turning one opaque region into three addressable
-objects is progress at identical extent, while repartitioning into equally
-opaque children is not, and only the multi-dimensional test gets both right.
+Progress is judged across closure, granularity and repair authority, not
+extent equality: turning one opaque region into three addressable objects is
+progress at identical extent, while repartitioning into equally opaque children
+is not, and only the multi-dimensional test gets both right. A proof is
+progress only when it leaves no residue (the split's own proofs were checked to
+cover the sighting): every residual child takes the answered sighting's whole
+domain, so the ledger cannot see a partial proof shrink what is owed, and
+crediting one let an account repeat the same partial proof with a fresh child
+key every pass and never be charged. Remembering what a lineage proved was
+refused: it measures novelty but bounds nothing, since an account can prove a
+new sliver of an unbounded window forever. The cost is that a provider making
+real partial progress over more passes than the budget blocks the lineage for
+an operator.
 
 **Still not built:** region repair has no provider implementing it (Graph's
 region is a barrier by construction), so `ExactReplay`, `Partitioned` and
@@ -7094,10 +7152,10 @@ occurrence wins, so a message selected twice is changed once and answered once;
 a provider that still answers one target twice is the contract violation above.
 
 
-Repair pass counts exclude deferred attempts, including unanswered requests.
-The count describes non-deferred outcomes submitted to the writer, not a claim
-that every recovered publication has already been acknowledged or every stale
-proof accepted. An operator must not see a failed repair attempt as progress.
+Repair pass counts come from the writer's verdicts (see "Repair"): deferred,
+unanswered, refused and stale results count nothing, and resolutions parked for
+a consumer acknowledgement are not counted. An operator must not see a failed
+repair attempt as progress.
 
 `engine::maintenance::MaintenanceGate` holds a read-only `BoundaryView`: it
 observes control requests without authority to overwrite a concurrent pause,

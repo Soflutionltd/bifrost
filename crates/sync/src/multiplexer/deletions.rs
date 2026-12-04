@@ -35,6 +35,16 @@ use bifrost_types::CursorScope;
 /// mark can still install in that gap; the listener's handling of the
 /// deletion retires it.
 ///
+/// The mark gates establishment decisions and is deliberately not a
+/// publication barrier. Publication is ordered against the retirement by the
+/// scope fence raise, which `PendingCoverage::with_scope_fence` serializes
+/// against every fence-guarded send under the coverage lock. A send admitted
+/// between the mark and the raise is ordered before the retirement, exactly
+/// like one admitted a moment before the mark: the provider deletion had
+/// already happened in both cases, and the retirement and the listener's
+/// purge follow it as they would any established folder. Making the mark the
+/// barrier would buy nothing a consumer can observe.
+///
 /// It also holds the reattach discovery revalidations the marks hold back
 /// ([`Self::owe_revalidation`]): a replacement's discovery that found a scope
 /// whose deletion is pending cannot tell a stale listing from a folder
@@ -274,6 +284,15 @@ impl PendingDeletions {
 /// torn-down queue - the claim ends with it and no plain `ScopeDeleted` can
 /// consume another deletion's claim. The last claim of a scope to end makes
 /// any revalidation owed for it runnable, however its request ended.
+///
+/// A request that ends without reaching the listener loses the deletion's
+/// durable purge, and nothing here owes it again. That is not a hole a debt
+/// held in this struct could fill: a reattach never cancels a send already
+/// under way (the reader notices a new generation only at its next stream
+/// pull), so the send is cancelled only when the multiplexer exits at
+/// detach or shutdown, and refused only once the listener's queue has closed.
+/// In both cases the listener and the writer behind it are stopping, and a
+/// deletion still queued, not yet dispatched, is lost in the same way.
 #[derive(Debug)]
 pub(crate) struct DeletionMark {
     deletions: Arc<PendingDeletions>,

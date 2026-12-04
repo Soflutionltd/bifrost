@@ -340,23 +340,27 @@ face.
   since within one generation. Neighbour of
   the section 5 entry on consumer-injected terminations lacking incarnation
   attribution.
-- **Two gaps the pending-deletion mark leaves.** (1) Between the lifecycle
-  reader's mark and its epoch bump
-  (`crates/sync/src/multiplexer/lifecycle.rs`, `apply_lifecycle_transition`),
-  an establishment that passed every mark check just before the mark can still
-  install and publish inventory; the listener's deletion retires it, but what
-  it published reached the consumer. Closing it needs mark acquisition and
-  publication admission to share one linearization point. (2) A reader aborted
-  before enqueuing its deletion (`ReopenSender::send_deletion` takes the mark
-  by value, and a cancelled send drops request and mark together) loses the
-  durable two-lane purge, as it did before the mark existed. Since reattach
-  discovery now owes a revalidation that becomes runnable when the last mark
-  drops however its request ended
-  (`crates/sync/src/engine/supervisor.rs`, `revalidate_discovery`), a folder
-  recreated after such a lost deletion is established over its surviving
-  backfill completion marker, which can skip its cold-start walk. Fix shape:
-  deletion purge debt held independently of request ownership, settled before
-  any establishment of the scope.
+- **A provider deletion that never reaches the writer before detach loses
+  its durable purge.** The lifecycle reader's `ScopeDeleted` send
+  (`crates/sync/src/multiplexer/lifecycle.rs`, `delete_scopes`) is cancelled
+  only when the multiplexer exits at detach or shutdown (a reattach never
+  aborts a transition in progress), and refused only once the listener's queue
+  has closed; a deletion queued but not yet dispatched when the listener stops
+  is lost the same way. The scope was retired in memory, but the two-lane purge
+  `handle_deletion` would have handed the writer never happened, so a folder
+  recreated under the same id before the next attach is established over its
+  surviving backfill completion marker and can skip its cold-start walk. An
+  in-memory debt in `PendingDeletions` settles nothing here, since the
+  listener and the writer are stopping. Two fix shapes, not exclusive:
+  a bounded detach drain that keeps unhandled deletion intent outside the
+  supervisor queue and submits its purges through the teardown-owned writer
+  (as detach already drains outstanding backfill discards,
+  `crates/sync/src/engine/mod.rs`), covering a responsive store; or a durable
+  tombstone through a new `CheckpointStore` method for process loss, which
+  still leaves a window between the in-memory mark and the durable write.
+  Shares its consequence with "A deletion purge is lost at detach when the
+  store refuses every write", whose failure point differs: there the writer
+  received the purge and could not record or complete it.
 
 ### New capability
 
@@ -457,6 +461,13 @@ face.
   Both fall back to ordinary polling. The `draft_send` draft FETCH
   (`account/compose/mod.rs`) now wakes too, but no transcript pins it: the
   scripted draft-send helper hard-codes its FETCH answer.
+- **No test pins an account clear's backfill-loss carry.**
+  `reset_account_for_schema_recovery` (`crates/sync/src/engine/writer/reset.rs`)
+  turns every outstanding discard request into a backfill purge mark, which a
+  committed clear forgets with the rows and a failed clear persists. The new
+  `engine/reset_loss_tests.rs` covers only the scope reset, and the failed-clear
+  tests in `engine/tests.rs` record no loss, so a failed clear that drops the
+  marks again (rows past the hole resumed on the next attachment) passes.
 
 - **Coalesced acks can make an incomplete baseline durable.** A consumer that
   acknowledges a later change page without committing a walk's earlier pages
@@ -585,20 +596,30 @@ Narrow edge cases, audits with no known defect, and design work.
   moved outside the lock with a fenced publication. Not established whether
   each provider's own transport timeouts already bound these calls.
 - **Writer waits under the reopen lock that are still unbounded.** A
-  reattach's provisional inserts, rollback and commit are bounded by the close
-  budget (`crates/sync/src/engine/reattach/guard.rs`), but two waits under the
-  same lock are not. (1) `run_establish`'s writer requests (the claiming read
-  and its verdict flush, lineage load and begin, `ReattachConfirm`, restart
-  resets), shared with every scoped repair that holds the lock, including the
-  discovery revalidation, so a stalled checkpoint store still holds the reopen
-  listener, detach's lock wait and `restart_account` there. A plain timeout is
-  not enough: each needs a contract for a request that lands after its caller
-  gave up. (2) The post-cutover vanished-scope `reset_scope_for_disable` loop
-  (`crates/sync/src/engine/reattach/transaction.rs`): a timed-out
-  `ResetScope::Disable` still in the writer's queue would run after the lock
-  is released and invalidate scope publications in memory, which FIFO does not
-  order against a newer incarnation of the scope, so bounding it needs a
-  conditional cleanup fenced to the retired state.
+  reattach's provisional inserts (`crates/sync/src/engine/reattach/transaction.rs`,
+  `insert_deadline`), rollback and commit (`reattach/guard.rs`) are bounded by
+  the close budget, but every other writer wait under the same lock is not, so
+  a stalled checkpoint store still holds the reopen listener, detach's lock
+  wait and `restart_account`. (1) `run_establish`'s requests
+  (`crates/sync/src/engine/establish.rs`: the claiming read and its verdict
+  flush, lineage load and begin, `ReattachConfirm`, `persist_established_at`,
+  restart resets), shared with every scoped repair and the discovery
+  revalidation. (2) The scoped repairs' own requests
+  (`engine/recovery/scoped.rs`: `establish_if_absent`'s read and restart reset,
+  quarantine's `Disable`), schema recovery's account reset
+  (`engine/recovery/schema.rs`), and `handle_deletion`'s two-lane reset
+  (`engine/supervisor.rs`). (3) The post-cutover vanished-scope
+  `reset_scope_for_disable` loop (`reattach/transaction.rs`). A timeout on the
+  reply is not enough: an enqueued request runs whether or not its caller still
+  waits, so each mutating request needs a contract for landing after its caller
+  gave up, and moving the wait into a task that keeps the lock only hides the
+  stall. For `Disable` that contract must protect a newer incarnation of the
+  scope through the whole writer operation, not only at dequeue: it forgets the
+  scope's durable backfill lanes, runs two publication invalidation passes, and
+  can turn a recorded backfill loss into an owed backfill purge
+  (`engine/writer/reset.rs`), none of which FIFO orders against a successor, so
+  bounding it needs a conditional cleanup fenced to the retired state. The
+  contracts live in `engine/writer/`.
 - **Push registration work declares no throttle keys.** `ThrottleWork`
   (`crates/types/src/error/recovery.rs`) has no push-subscribe variant, so
   `SyncEngine::subscribe_push` honours only the account-wide hold and the

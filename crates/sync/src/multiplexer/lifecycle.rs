@@ -387,7 +387,16 @@ pub(super) async fn apply_lifecycle_transition(
         // `ScopeCreated`, which reads the epoch only when the listener
         // handles it) declines instead of reinstalling the deleted folder;
         // see `PendingDeletions`. The mark travels in the request and ends
-        // with it, so a refused or cancelled send releases it here.
+        // with it, so a refused or cancelled send releases it here. A
+        // cancelled send means the multiplexer is exiting (a reattach never
+        // aborts this reader mid-transition), and the purge is lost with it.
+        //
+        // The marks are a gate for establishment decisions, not a
+        // publication barrier: each scope's fence raise in
+        // `retire_deleted_scope` is what orders its retirement against
+        // fence-guarded publication, under the coverage lock. A send that
+        // wins that lock between the marks and the raise is ordered before
+        // the retirement, like one admitted before the marks.
         let marks: Vec<_> = indexed
             .iter()
             .chain(&unindexed)
