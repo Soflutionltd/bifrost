@@ -327,14 +327,6 @@ face.
   since within one generation. Neighbour of
   the section 5 entry on consumer-injected terminations lacking incarnation
   attribution.
-- **An account restart superseded while it waits still waits.**
-  `restart_account` (`crates/sync/src/engine/reattach/transaction.rs`)
-  declines, without the lock, a request whose account was replaced before its
-  pause gate or its pacing wait, but a replacement landing while one of those
-  waits runs is noticed only when it ends, so the serial listener stays held
-  for the rest of a throttle hold or until resume. Nothing is opened or paused.
-  Closing it means racing each wait against the account generation's
-  publication (`account_generation_tx`).
 - **Reattach discovery does not consult the pending-deletion mark.** Every
   establishment under the reopen listener declines while a provider deletion
   of its scope is marked pending (`PendingDeletions`,
@@ -432,6 +424,19 @@ face.
 
 ## 5. Low priority
 
+- **The Gmail container-query test exists twice.**
+  `container_queries_share_case_insensitive_system_vocabulary` is defined
+  byte for byte in both `crates/google/src/account/pim/search.rs` and
+  `crates/google/src/account/filters.rs`, while `container_query` lives in
+  `crates/google/src/account/query.rs`. One copy beside the function it pins
+  is enough; the other only doubles the edit when the label encoding changes.
+- **The shared calendar rights fields carry no meaning.**
+  `Calendar::can_create_events`, `can_update_events` and `can_delete_events`
+  (`crates/types/src/calendar.rs`) have no doc comment. JMAP now derives all
+  three from the event write rights and keeps `mayDelete` (deleting the
+  calendar itself) out of them; nothing in the shared type says that a
+  provider's calendar-delete right is not an event-delete right, so a
+  provider mapping could repeat the old JMAP mistake unchallenged.
 - **More IMAP commands could read out-of-operand evidence.** bz bifrost#9
   wakes a folder from STORE, MOVE and hydration answers naming a UID outside
   the operand. Still unread: the blob raw FETCH (`account/blob.rs`), the
@@ -592,14 +597,6 @@ Narrow edge cases, audits with no known defect, and design work.
   read through `declared_keys` at admission. Scope keys are the wrong
   substitute: they describe polling and would refuse a webhook on a
   mailbox-budget hold it never consumes.
-- **A manual `reattach` throws away a healthy replacement when the RECREATE
-  ask meets a held ask slot.** `crates/sync/src/engine/reattach/transaction.rs`:
-  `Backpressure` aborts the one-attempt public reattach (only
-  `restart_account`'s final attempt degrades), and reopening again cannot
-  settle the ask that holds the slot. Reachable once an attachment with live
-  push coverage has abandoned an ask of its own. Local backpressure could
-  degrade RECREATE at once (owed coverage, `PushDegraded`) on any attempt.
-  Raised by the review of per-account push-ask admission.
 - **A Graph webhook release holding the factory-shared exchange can stall a
   reopen's RECREATE ask.** Graph runs a delete in a spawned task holding the
   webhook exchange every account from the factory shares

@@ -190,7 +190,9 @@ pub(in crate::engine) async fn reattach_account(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::engine) enum RecreateFault {
     /// Abort and let the caller retry: an outage gets its retry rather than a
-    /// silently degraded commit. Every attempt but a restart's last.
+    /// silently degraded commit. Every attempt but a restart's last. An ask
+    /// that never started because an earlier one holds the account's ask slot
+    /// degrades under either variant: it is no outage of the replacement.
     Abort,
     /// Commit with that coverage polled and owed to the next reopen, and warn
     /// the consumer once the cutover has committed. `restart_account`'s final
@@ -253,9 +255,6 @@ pub(in crate::engine) enum AbortPhase {
     /// The RECREATE ask failed the attempt: a provider fault, no answer
     /// within the close budget, or a panic in its provider call.
     PushRecreate,
-    /// The RECREATE ask was not started: an earlier push ask still holds the
-    /// account's single ask slot.
-    PushAskBackpressure,
 }
 
 /// A failed reattach, with the step that failed when it is one of the
@@ -684,11 +683,28 @@ pub(in crate::engine) async fn reattach_phased(
                             .await;
                         return Err(Error::ShuttingDown);
                     }
-                    AskOutcome::Stalled(stall) if on_recreate_fault == RecreateFault::Degrade => {
+                    AskOutcome::Stalled(stall)
+                        if on_recreate_fault == RecreateFault::Degrade
+                            || stall == crate::PushAskStall::Backpressure =>
+                    {
                         // The final attempt treats an ask that did not answer
-                        // (or could not start behind an earlier one) like a
-                        // push fault: an enterprise user whose live updates
-                        // are stuck still expects mail to keep arriving.
+                        // like a push fault: an enterprise user whose live
+                        // updates are stuck still expects mail to keep
+                        // arriving.
+                        //
+                        // An ask that could not START behind an earlier one
+                        // degrades on EVERY attempt, the public reattach
+                        // included. It says nothing about the replacement, and
+                        // only the earlier ask's settlement frees the slot,
+                        // which no reopen hastens: aborting threw away a
+                        // replacement that opened, discovered and established,
+                        // and a one-attempt public reattach would fail every
+                        // time until that ask answered. Aborting early restart
+                        // attempts instead was rejected too: it spends the
+                        // budget before old-side teardown ever runs, so a
+                        // first teardown refusal lands on the final attempt
+                        // and pauses the account where an earlier attempt
+                        // would have carried it as an orphan.
                         tracing::warn!(
                             target: "bifrost.sync.reopen",
                             account = ?&ctx.account_id,
@@ -701,10 +717,7 @@ pub(in crate::engine) async fn reattach_phased(
                         degraded = true;
                     }
                     AskOutcome::Stalled(stall) => {
-                        *phase = Some(match stall {
-                            crate::PushAskStall::Backpressure => AbortPhase::PushAskBackpressure,
-                            _ => AbortPhase::PushRecreate,
-                        });
+                        *phase = Some(AbortPhase::PushRecreate);
                         unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing)
                             .await;
                         return Err(Error::PushSubscribeStalled {
@@ -1891,7 +1904,7 @@ impl RestartExhaustion {
                 operation: bifrost_types::AccountOperation::PushUnsubscribe,
                 reason: bifrost_types::OperatorOverrideReason::PushTeardownRetryBudgetExhausted,
             },
-            AbortPhase::PushRecreate | AbortPhase::PushAskBackpressure => Self {
+            AbortPhase::PushRecreate => Self {
                 operation: bifrost_types::AccountOperation::PushSubscribe,
                 reason: bifrost_types::OperatorOverrideReason::PushRecreateRetryBudgetExhausted,
             },

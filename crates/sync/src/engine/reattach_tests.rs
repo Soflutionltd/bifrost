@@ -3709,16 +3709,18 @@ async fn an_unanswered_recreate_ask_bounds_the_reopen_and_is_settled_before_the_
 }
 
 /// One unresolved ask per account. A restart whose first replacement's
-/// RECREATE ask never answers does not start another on the next attempts: the
-/// second aborts on the held slot without calling the provider, and the final
-/// one degrades instead, committing with push polled, owed to the next reopen,
-/// and a `PushDegraded` warning that carries no provider error. The first
-/// replacement is closed only once its ask has answered and been deleted.
+/// RECREATE ask never answers does not start another on the next attempt:
+/// the second finds the slot held, sends nothing, and degrades at once rather
+/// than spending the budget, committing with push polled, owed to the next
+/// reopen, and a `PushDegraded` warning that carries no provider error. The
+/// third replacement is never opened. The first replacement is closed only
+/// once its ask has answered and been deleted.
 ///
 /// Ablation: without the slot every attempt asks (and abandons) its own
-/// replacement; without the degraded arm for a stalled ask the account pauses.
+/// replacement; aborting on the held slot spends the second attempt and the
+/// third commits instead.
 #[tokio::test(start_paused = true)]
-async fn a_stalled_recreate_ask_holds_the_slot_and_the_final_attempt_degrades() {
+async fn a_stalled_recreate_ask_holds_the_slot_and_the_next_attempt_degrades() {
     let gate = Arc::new(tokio::sync::Notify::new());
     let first = Arc::new(push_capable("first"));
     *first.push_subscribe_park.lock().expect("park lock") = Some((0, Arc::clone(&gate)));
@@ -3742,11 +3744,16 @@ async fn a_stalled_recreate_ask_holds_the_slot_and_the_final_attempt_degrades() 
 
     assert!(
         restart_account(&ctx).await.is_some(),
-        "the final attempt commits instead of pausing the account"
+        "the held slot degrades instead of pausing the account"
     );
     assert_eq!(first.push_log.subscribed().len(), 1);
     assert!(second.push_log.subscribed().is_empty(), "never sent");
-    assert!(last.push_log.subscribed().is_empty(), "never sent");
+    assert_eq!(
+        last.inventory_calls.load(Ordering::SeqCst),
+        0,
+        "the second attempt committed, so no third replacement was used"
+    );
+    assert_eq!(second.closed.load(Ordering::SeqCst), 0, "installed");
     assert_eq!(fixture.slot.subscriptions.owed(), vec![SCOPE]);
     let mut degraded = 0;
     while let Ok(event) = changes.try_recv() {
@@ -3774,6 +3781,57 @@ async fn a_stalled_recreate_ask_holds_the_slot_and_the_final_attempt_degrades() 
         fixture.slot.subscriptions.debt(),
         crate::push::subscription::PushDebt::default()
     );
+}
+
+/// The one-attempt public reattach does not throw away a healthy replacement
+/// because an earlier ask holds the account's ask slot: the RECREATE ask is
+/// never sent, the replacement is installed with the old coverage polled and
+/// owed to the next reopen, and one `PushDegraded`
+/// warning carries no provider error.
+///
+/// Ablation: aborting on the held slot returns `PushSubscribeStalled` with
+/// the old account still installed.
+#[tokio::test(start_paused = true)]
+async fn a_public_reattach_behind_a_held_ask_slot_commits_degraded() {
+    let replacement = Arc::new(push_capable("replacement"));
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(push_capable("old")),
+        Arc::<common::StubAccount>::clone(&replacement),
+    ])))
+    .await;
+    assert!(fixture.slot.subscriptions.record(
+        &[SCOPE],
+        Some(bifrost_types::SubscriptionHandle("old".into())),
+        vec![SCOPE]
+    ));
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    let mut changes = ctx.delivery.observe();
+    assert!(
+        ctx.subscriptions.try_reserve_ask(),
+        "an earlier ask holds the slot"
+    );
+    let installed = fixture.slot.current.load().generation();
+
+    fixture.engine.reattach(&fixture.id).await.expect("cutover");
+    assert_ne!(fixture.slot.current.load().generation(), installed);
+    assert!(replacement.push_log.subscribed().is_empty(), "never sent");
+    assert_eq!(replacement.closed.load(Ordering::SeqCst), 0, "installed");
+    assert_eq!(fixture.slot.subscriptions.owed(), vec![SCOPE]);
+    let mut degraded = 0;
+    while let Ok(event) = changes.try_recv() {
+        if let SyncEvent::Warning(warning) = event.event.as_ref()
+            && warning.kind
+                == bifrost_types::WarningKind::Engine(bifrost_types::EngineNotice::PushDegraded {
+                    lane: None,
+                })
+        {
+            assert!(warning.error.is_none(), "no provider error to carry");
+            degraded += 1;
+        }
+    }
+    assert_eq!(degraded, 1);
+    ctx.subscriptions.release_ask();
 }
 
 /// Serves `initial`, then fails `failures` opens with a retryable error, then

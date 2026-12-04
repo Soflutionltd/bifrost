@@ -274,13 +274,20 @@ prefix that folded it, and by the survivor's acknowledgement
 (`persist_ack_request` in `crates/sync/src/engine/writer/acknowledge.rs`). An
 entry a repair discharged between two of those is reopened by the same
 observation: a redundant repair, or `OperatorBlocked` if its lineage budget is
-spent. Folded admission now reopens a discharged entry at any stamp, so an
-older prefix's acknowledgement reopens one too. Cost, never loss. Closing it
-needs an observation identity (the origin publication) carried through
-absorb, carry-forward across streams, invalidation, and the token codec, with
-writer-owned admission state reclaimed only when no copy can be presented
-again; pruning by the persisted watermark was shown unsound (codex spar
-01a23dc7).
+spent. Folded admission reopens a discharged entry at any stamp, so an older
+prefix's acknowledgement reopens one too. Since entries hold a list of
+sightings, a re-admission of an OPEN sighting coalesces into it but still
+stamps a fresh revision (deliberately: neither a generation nor a target names
+a sighting), so a repair in flight against it is refused and planned again.
+And folded admission no longer has its older-open gate, so an older prefix's
+duplicate now refreshes that revision where it was ignored before. Cost, never
+loss. Closing it needs an observation identity (the origin publication)
+carried through absorb, carry-forward across streams, invalidation, and the
+token codec, with writer-owned admission state reclaimed only when no copy can
+be presented again; pruning by the persisted watermark was shown unsound
+(codex spar 01a23dc7), and `(domain, generation)` is not an identity, since a
+later attachment can reissue a generation the durable ledger never saw and one
+walk stamp labels several reports (codex spar 01a23fe6).
 
 The same observation is also ingested twice through the carry-forward slot:
 `disturb_establishments`, `release_undelivered` and `abandon_checkpoints`
@@ -295,25 +302,34 @@ claim, so one id's share cannot be subtracted without dropping others'. Static
 trace; whether an abandoned page's acknowledgement can land after a lag is not
 established. The same observation identity closes it.
 
-## BUG-450 - A ledger entry holds one domain, so two observations of a key cannot both be owed
+## BUG-677 - A split whose only residual is a barrier consumes its debt
 
-**Reported by:** the per-report stamp change (latent; traced from source in
-codex spar 01a23dc7, not reproduced).
+**Reported by:** the multi-sighting ledger change (lateral, codex spar
+01a23fe6; traced from source, not reproduced).
 
-`DebtLedger::upsert_evidence` (`crates/sync/src/cursor/ledger.rs`) rebinds an
-OPEN entry's domain and target to whatever report arrives, on the
-acknowledgement and replay paths alike; folded admission now does the same
-only for a merge at least as new. So a key observed missing in disjoint
-domains A then B ends owed in B alone, and a proof of B closes it with A never
-covered; the reverse order on the replay path lets an older observation's
-domain replace a newer one's. Every single-domain alternative was shown to
-lose somewhere (keeping the old domain is the mirror loss; widening to
-`Full(scope)` breaks repair authority, since an `ExactReplay` of the one kept
-target closes the whole widened entry; a bare generation raise inflates the
-stamp on the repair's proofs, which `replace_obligation` stamps with the entry
-generation). Needs a multi-observation entry (each observation's domain and
-target, a repair binding to one, discharge only when all are accounted for),
-which touches the ledger codec.
+`DebtLedger::replace_obligation` (`crates/sync/src/cursor/ledger.rs`) skips
+every barrier child (`child.is_barrier()`) and then closes the answered
+sighting as `ReplacedByChildren`. A `RegionRepairProof::Partitioned` whose
+residual is only a barrier therefore removes the debt and represents the
+remainder nowhere: no entry, and no barrier incident either. Likewise a split
+with some barrier children keeps only the non-barrier ones. The fix is to
+refuse such a split before recording any of its proofs, or to record the
+barrier residue atomically (an incident, or an entry with no repair target).
+Pre-existing; the sighting change kept the behaviour for the bound sighting.
+
+## BUG-678 - `replace_obligation` claims a conservation check it does not run
+
+**Reported by:** the multi-sighting ledger change (lateral, codex spar
+01a23fe6; read from source).
+
+The doc on `DebtLedger::replace_obligation` says that where the extent is
+expressible in the lattice "the engine verifies that `proved` plus the
+children's domains cover the parent". Nothing in the body does: it checks
+lineage and collision rules, classifies progress, records the proofs and
+swaps. A `Partitioned` result whose proved domains and children leave part of
+an expressible parent uncovered is accepted, and that part is dropped. Either
+the check is built (a union-cover test of the answered sighting's domain), or
+the doc is narrowed to what is enforced and the risk is stated.
 
 ## BUG-549 - A live change batch lost to a departing receiver is skipped by its replacement's acknowledgement
 
@@ -445,31 +461,51 @@ section 7, RFC 5322 msg-id). `content_id = "logo"` goes out as `<logo>`.
 Refusing it would break forwarding real mail whose inline parts carry such
 ids, so the right answer (refuse, repair, or keep as received) wants a ruling.
 
-## BUG-633 - The shared raw-query balance check does not model escapes or nesting
+## BUG-686 - IMAP and JMAP send a blank search field value
 
-**Reported by:** codex spar of T-gq, lateral (source-traced; pre-existing).
+**Reported by:** T-rawq implementer, lateral (source-traced; pre-existing).
 
-`balanced_raw_query` (`crates/types/src/search.rs`) counts `"` as a toggle and
-`()` depth independently of quotes' escapes, so `"a\"` reads as balanced while
-a parser honouring the backslash leaves the quote, and any group the caller
-wraps around it, open. Gmail now screens its own embedded raw text with a
-stricter local check (no backslash, `()` and `{}` on one stack); Graph's KQL
-`ProviderQuery` leaf (`crates/graph/src/account/pim/search.rs`) still relies on
-the shared helper alone, so a raw KQL operand can escape its parentheses.
-Either the helper learns the escape rules of the providers that use it, or each
-caller refuses a backslash the way Gmail does.
+Gmail and Graph now refuse a blank `From`, `To`, `Subject`, `Body`, `In` or
+`Labeled` operand as `Request(Malformed)`, judged before constant folding (the
+`SearchFilter` doc in `crates/types/src/search.rs` states it for those two).
+IMAP (`crates/imap/src/account/search.rs`, the `From`/`Subject`/`Body` arms)
+sends `SUBJECT ""`, a substring search that matches every message, and JMAP
+(`crates/jmap/src/sync/pim/search.rs`) sends an empty `subject`/`from`
+condition, whose meaning is server-defined. Only a blank `Attachment(Name)` and
+`ProviderQuery` are refused there. Aligning them makes the rule universal and
+lets the `SearchFilter` doc drop its provider list; a blank leaf under an
+`Or` beside a constant would need the same before-folding check.
 
-## BUG-634 - A blank Gmail field value renders as a bare operator
+## BUG-687 - Graph `$search` escaping is unprobed
 
-**Reported by:** codex spar of T-gq, lateral (source-traced; pre-existing).
+**Reported by:** codex spar of T-rawq (source-traced; pre-existing).
 
-`compile_condition` (`crates/google/src/account/query.rs`) renders
-`Subject("")`, `From("  ")` and the other field leaves as `subject:` / `from:`
-with nothing after the colon; `nonempty` checks only the whole fragment.
-Gmail's reading of a valueless operator is unspecified (it may take the next
-term as the value). A blank field value should be refused as
-`Request(Malformed)`, as `Attachment(Name)` already is, or folded to a
-constant; the shared types do not say which.
+`mailbox_search_url` (`crates/graph/src/account/pim/search.rs`) wraps the whole
+KQL in double quotes for `$search` without escaping the quotes the generated
+phrases add (`subject:"q3"` sits bare inside the wrapper), while a quote inside
+a value is sent as backslash-quote and a backslash inside a value is now
+doubled. Microsoft documents the backslash escape for directory objects only;
+for mail it names the inner language as KQL. Nobody has checked against a live
+mailbox what the wrapper consumes. A probe should send a trailing backslash, a
+value holding backslash-quote, a raw phrase with quotes, and a multi-phrase
+query, and compare the matches, not only whether the request is accepted. Raw
+KQL holding a backslash is refused meanwhile, so a UNC path cannot be searched
+raw on Graph.
+
+## BUG-688 - A Gmail rule listed with a blank criterion cannot be recreated
+
+**Reported by:** codex spar of T-rawq (source-traced; pre-existing shape).
+
+`condition_from_criteria` (`crates/google/src/account/filters.rs`) maps every
+present criterion to a leaf, `Some("")` and `Some(" ")` included, and
+`criteria_from_condition` now refuses a blank operand, so such a listed rule is
+refused on recreation. Reading a blank as absent was rejected: Gmail does not
+document that an explicitly present blank equals an omitted field, and for
+`negatedQuery: " "` the two readings differ (match nothing versus no
+restriction), which would misreport a rule that deletes or forwards. Whether
+Gmail ever returns such a criterion, and what it matches, needs a live probe;
+the probe's answer decides between canonicalizing on read and keeping it as a
+native-field-only value.
 
 ## BUG-636 - A raw-lane read receipt goes out with a non-null reverse path
 
@@ -560,28 +596,54 @@ allows them, accept and split them like any other days-plus-time duration.
 
 **Reported by:** codex spar of T-gdraft, lateral.
 
-Structured Graph replies now carry In-Reply-To and References as the MAPI
-properties `String 0x1042` and `String 0x1039`
-(`crates/graph/src/account/pim/drafts.rs`, `threading_properties`), which
-Exchange renders into the outbound headers. Exchange computes the sender-side
-`conversationId` from conversation metadata (PidTagConversationIndex), not from
-those properties, so the sent copy may sit in a conversation of its own, and
-Graph thread queries (`crates/graph/src/account/pim/threads.rs`) key on
-`conversationId`. Joining the parent's conversation needs `createReply` /
-`createReplyAll` on a mailbox-local parent resolved from its Message-ID, or a
-stamped conversation index. Needs live confirmation of what Exchange does
-before a design.
+Live question only; nothing hermetic is left. Structured Graph replies carry
+threading as `String 0x1042` / `String 0x1039`
+(`crates/graph/src/account/pim/drafts.rs`), and Graph thread queries
+(`crates/graph/src/account/pim/threads.rs`) key on `conversationId`. MS-OXOMSG
+derives the conversation id from the PidTagConversationIndex GUID when index
+tracking applies, with a conversation-topic fallback, so whether the sent copy
+lands in the parent's conversation is unknown. Check against Exchange Online:
+does a structured reply's sent copy get the parent's `conversationId`, and if
+not, does Graph accept and preserve a stamped conversation index through draft
+create and send. `createReply` stays ruled out.
 
-## BUG-643 - A reopened Graph draft does not read back its reply threading
+## BUG-643 - Graph inventory reads no reply threading for a draft
 
-**Reported by:** codex spar of T-gdraft, lateral.
+**Reported by:** codex spar of T-gdraft, lateral; narrowed by T-gthread.
 
-Graph hydration reads In-Reply-To and References from `internetMessageHeaders`
-(`crates/graph/src/account/pim/hydrate.rs`), which Exchange does not populate
-for an unsent draft, so a draft saved with threading reopens with none. A
-consumer that saves a full patch built from the reopened draft would send a
-clear and strip the threading. Reading `String 0x1042` / `String 0x1039` via
-`$expand=singleValueExtendedProperties` for drafts would close it.
+`message_hydrate` and `thread_hydrate` now read a draft's threading from its
+extended properties (one by-id GET per property, single-id filtered
+`$expand`). Left: (1) the inventory lane (`inventory_entry_from_value` in
+`crates/graph/src/account/inventory.rs`, used by the delta walk and the
+`$batch` metadata reads in `get.rs`) still reads headers only, so a draft's
+`InventoryEntry` shows no threading and disagrees with its hydration. Delta
+documents `$expand`, but whether the filtered expansion is accepted, whether a
+property-only write produces a delta row, and that resumed cursors keep their
+old query shape are live questions. (2) Live confirmation that Graph accepts
+the hydration follow-up's query shape (a refusal fails every draft reopen),
+and that Graph omits the expansion only when nothing matched rather than
+ever dropping it silently, since an omission reads as a clear.
+
+## BUG-683 - A Graph References entry holding whitespace splits on read-back
+
+**Reported by:** codex spar of T-gthread, lateral.
+
+The draft writer (`crates/graph/src/account/pim/drafts.rs`) joins References
+entries with one space and refuses only blank entries and control characters,
+so `["a b"]` and `["a", "b"]` serialize identically and every reader (headers
+or property) splits the first into two. Refusing whitespace inside an entry
+is a grammar check the T-gdraft ruling declined; needs a ruling on whether an
+internal-whitespace refusal is in or out of that.
+
+## BUG-684 - Graph public-folder messages never report reply threading
+
+**Reported by:** scout of T-gthread, lateral.
+
+The EWS public-item projections (`message_from_ews_item` in
+`crates/graph/src/account/pim/hydrate.rs`, and `public_folder.rs`) set
+`in_reply_to: None` and `references` empty unconditionally; the `GetItem`
+shape asks for neither `InReplyTo` nor `References`. Asking for them would
+let a public-folder discussion thread.
 
 ## BUG-645 - A Graph series start moved via a UTC round-trip may rezone the series to UTC
 
@@ -598,16 +660,27 @@ Rewriting the emitted start into the series zone would fix it, but changes the
 start zone the consumer sent: a product decision. Needs a live check of an
 occurrence after a DST boundary before a design.
 
-## BUG-646 - A Graph start move can carry a range start past the series end
+## BUG-695 - A Graph UNTIL's time of day is lost to the date-only endDate
 
-**Reported by:** codex cold review of T-grec, lateral.
+**Reported by:** codex spar of T-grecend, lateral. Read from source, not run.
 
-`restarted_series` (`crates/graph/src/account/calendar.rs`) moves only
-`range.startDate` and keeps `endDate`, and a restated rule maps a UTC `UNTIL`
-without comparing it to the anchor, so moving a bounded series' start past its
-end writes a range with no occurrences. Pre-existing: the series-zone anchoring
-only moves which date that is. Decide whether such a patch is refused as
-caller input or the range end is moved along.
+`GraphRecurrenceRule::anchored` (`crates/graph/src/calendar/recurrence.rs`)
+projects `UNTIL` to a date, and `project_until` drops a floating DATE-TIME's
+clock. Graph's `endDate` is inclusive, so a daily 10:00 series with
+`UNTIL=...T090000Z` gains the end day's 10:00 occurrence the RRULE excludes.
+Candidate fix: write the end date as the last date with an occurrence at or
+before the cutoff (the day before when the event's local start time is past
+the UNTIL's local clock), or refuse.
+
+## BUG-696 - A Graph range in date order can still hold no occurrence
+
+**Reported by:** codex spar of T-grecend, lateral. Read from source, not run.
+
+The date-order check on Graph ranges (`restarted_series`, `anchored`) refuses
+only an end before the start. A Monday-only weekly series whose start moves to
+a Tuesday with a Wednesday end date is ordered but empty. What Graph does with
+such a range (rejects it, or keeps an event with no occurrences) is unchecked;
+a live or mock check decides whether a pattern-window walk is worth adding.
 
 ## BUG-653 - A Google EXDATE or RDATE with an unresolvable TZID is lost on the next recurrence save
 
@@ -625,19 +698,6 @@ non-IANA zone id, or one newer than the bundle. A captured v3 `recurrence[]` res
 Candidate fixes: an incompleteness marker on the shared `EventRecurrence` that
 a recurrence write refuses, or a read-before-write of the server lines on a
 recurrence patch.
-
-## BUG-654 - CalDAV EXDATE and RDATE lose their TZID and VALUE parameters on read
-
-**Reported by:** scout of T-gexdate, lateral. Read from source, not run.
-
-`crates/caldav/src/ical.rs` builds `rdate` / `exdate` from `Props::all`, which
-returns the bare value and drops `TZID` and `VALUE`, and the writer emits
-`RDATE:` / `EXDATE:` without parameters. A zoned exclusion read and written
-back becomes floating, and a `VALUE=DATE` exclusion is written as a malformed
-date-time. A comma-packed value is kept as one string. The Google side now
-normalises: a zoned value becomes its UTC instant, a date or period keeps its
-`VALUE`. CalDAV could share that code, or the shared type could carry the
-parameters.
 
 ## BUG-655 - Google keeps only the first RRULE and drops the originalStartTime zone
 
@@ -664,3 +724,99 @@ lost-page note and `PendingCoverage::backfill_loss_outstanding` deliberately
 ignores the stale request, so the walk resumes past the hole or skips the
 scope. Fix: a reset that keeps backfill rows either purges the suspect rows
 or carries the replay obligation forward under the new fence.
+
+## BUG-689 - The RDATE/EXDATE normaliser exists twice, and neither copy reads a resource's own VTIMEZONE
+
+**Reported by:** T-caldav implementer, lateral. Read from source, not run.
+
+`crates/caldav/src/ical/recurrence_dates.rs` restates the rules of
+`crates/google/src/account/calendar/recurrence.rs` (zoned value to UTC
+instant, VALUE=DATE and VALUE=PERIOD kept, unresolvable TZID dropped), because
+bifrost-types and bifrost-google were owned by other agents when CalDAV was
+fixed. Two copies of one rule drift; hoisting the value normaliser and the
+RFC 5545 duration split into bifrost-types would leave one. The copies already
+differ in three ways: CalDAV's duration grammar is strict (Google's goes
+through jiff `Span` parsing, which takes friendly syntax and fractions), CalDAV
+refuses a value its reader would drop on write while Google does not, and
+CalDAV refuses a recurrence replacement over dropped values (Google's BUG-653
+is the same hole, still open). Separately, a CalDAV resource may define a
+custom zone in its own VTIMEZONE (`TZID:Office`); `parse_vevents` skips
+VTIMEZONE, so such RDATE/EXDATE values are dropped and the resource's
+recurrence cannot be replaced. Also unshared: bifrost-jmap adds a duration's
+days to the written start wall clock, CalDAV to the resolved one, so the two
+differ for a start written inside a DST gap.
+
+## BUG-690 - CalDAV reads and writes RECURRENCE-ID without its TZID or VALUE
+
+**Reported by:** T-caldav scout, lateral. Read from source, not run.
+
+`project_event` and `block_recurrence_id` (`crates/caldav/src/ical.rs`) take
+`RECURRENCE-ID` from the bare value, and `push_recurrence` writes
+`RECURRENCE-ID:` with no parameters, so a `RECURRENCE-ID;TZID=Europe/Oslo:...`
+override read and rewritten becomes floating, and a `VALUE=DATE` one a
+malformed date-time. The value mints the override's `EventId` and is the
+exact-match key of `select_block_index`, so a normalisation like RDATE/EXDATE
+changes ids that consumers have stored: a design question, not a mechanical
+fix. Today the write path is reached only through a recurrence patch, which is
+refused on any resource that has overrides.
+
+## BUG-691 - A CalDAV end inside the second occurrence of a fall-back hour cannot be written
+
+**Reported by:** codex spar of T-caldav, residual. Read from source, not run.
+
+The shared `EventTime` carries a zoned end as a bare wall clock, so
+`DTSTART;TZID=Europe/Oslo:20261025T024500` with `DURATION:PT30M` projects an
+end of 02:15 that names the FIRST 02:15, half an hour before the real end. A
+patch that echoes start and end unchanged now keeps the stored DURATION and
+skips ordering validation, but a genuine end edit to a time in the second
+occurrence is written as the first, and a start edit with the end echoed
+materialises it as DTEND. Same shared-type limit as JMAP's fall-back end;
+fixing it needs an offset on the shared zoned time, or refusing such ends.
+
+## BUG-656 - A CalDAV range page can return a master without the exception that moved one of its occurrences
+
+**Reported by:** codex spar of T-joverride (bz bifrost#18), lateral. Read from
+source, not run.
+
+The CalDAV range lane (`crates/caldav/src/account.rs`, the `range.admits`
+filter) judges every projected VEVENT on its own, so a recurring master
+(always admitted) comes back while the override VEVENT that moved one of its
+occurrences out of the window is filtered away. A consumer that expands the
+master's RRULE then puts the meeting back at its original slot: an Outlook
+user sees a meeting that is not happening. The same holds for any provider
+that hands back masters and exceptions as separate rows, and the shared model
+has no field that says "this occurrence is taken by an exception". JMAP now
+avoids it locally by admitting a series whole (master plus every edited
+occurrence). Fix candidates: the same whole-series admission in CalDAV, or a
+shared contract (an exception-key list on `EventRecurrence`, or a documented
+"substitute by recurrence_id before clipping" consumer rule) that every
+provider and ratatoskr follow.
+
+## BUG-657 - JMAP cannot update, delete or answer a single edited occurrence
+
+**Reported by:** T-joverride (bz bifrost#18), residue of the landed read side.
+
+JMAP now lists each edited occurrence of a series as `{native}#{key}`, but
+`update`, `delete` and `rsvp` on that id are refused `Unsupported` before any
+I/O (`refuse_occurrence_write` in `crates/jmap/src/sync/calendar_ops.rs`). An
+Outlook user cannot decline or delete one meeting of a series. JMAP can express
+all three in one patch on the master: `recurrenceOverrides/{key}/...` pointers
+for an edit or a participant's `participationStatus`, and for a delete either
+`recurrenceOverrides/{key}` set to `{"excluded": true}` (an occurrence the rule
+generates) or the entry removed (an added occurrence), which needs RRULE
+expansion to tell apart. Each must be guarded by the read's state, and the
+scheduling side (`sendSchedulingMessages`, an attendee's delete versus the
+organizer's cancellation) needs its own ruling. CalDAV refuses the same
+delete and RSVP for the same reason.
+
+## BUG-658 - A JMAP occurrence's recurrence id carries no zone
+
+**Reported by:** T-joverride (bz bifrost#18), lateral.
+
+An edited JMAP occurrence carries its override key as `recurrence_id`: a bare
+`LocalDateTime` in the series' `timeZone` (RFC 8984 s4.3.5). The shared value
+names no zone, so a consumer matching it against an occurrence must know to
+read it in the master's zone, and an override that patches `timeZone` gives
+the occurrence a start in a different zone from its own recurrence id. Google
+drops the `originalStartTime` zone the same way (BUG-655). A zone on the shared
+recurrence id, or a documented "series zone" rule, would close both.

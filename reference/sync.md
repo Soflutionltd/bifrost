@@ -2899,7 +2899,7 @@ behind a reset or discard fence too: the lookup answers `Unknown` there, and
 the writer reads the receipt's debt itself (`receipt_debt`). The fence refuses
 a pre-reset POSITION; this attachment's own pending debt crosses the same
 reset, so a departed attachment's debt crosses it as well. Import is a
-rediscovery (rebind and reopen, keeping the maximum generation), because no
+rediscovery (its sightings join the entry, reopening it), because no
 order relates a prior attachment's receipt to this ledger and refusing a
 replay can drop a gap the receipt alone records; the accepted costs are a
 redundant repair per replay, and a delayed receipt's expired token spending
@@ -3438,7 +3438,7 @@ is settled by any `Ok` answer and returns to ordinary intent, and a scope an
 installed `desired` row accepted, or a later `subscribe_push` accepted, is
 never owed; `take` clears it with intent. A pacing wait that exhausts its
 allowance, or any other abort on that attempt, can still pause. The public
-`SyncEngine::reattach` is one attempt and always aborts. Pinned by
+`SyncEngine::reattach` is one attempt and aborts on a push fault. Pinned by
 `a_persistent_recreate_fault_degrades_the_final_restart_attempt`. It then asks, best
 effort, for the rest of the intent: an `Err` there is recorded as throttle
 evidence and logged, never fails the reopen, and the scopes stay polled and
@@ -3492,14 +3492,25 @@ asks are not checked here; repair pacing paces them. Pinned by
 
 What a stalled ask does to its caller:
 
-- A reopen's RECREATE ask aborts the attempt
+- A reopen's RECREATE ask that timed out or panicked aborts the attempt
   (`Error::PushSubscribeStalled`), except on `restart_account`'s final
   budgeted attempt, which degrades exactly as for a push fault (the
   recreate scopes owed, `PushDegraded` with no provider error attached). An
   enterprise user whose live updates are stuck still expects mail to keep
   arriving. Pinned by
-  `an_unanswered_recreate_ask_bounds_the_reopen_and_is_settled_before_the_close`
-  and `a_stalled_recreate_ask_holds_the_slot_and_the_final_attempt_degrades`.
+  `an_unanswered_recreate_ask_bounds_the_reopen_and_is_settled_before_the_close`.
+- A RECREATE ask that could not start because an earlier ask holds the slot
+  (`Backpressure`) degrades the same way on EVERY attempt, the public
+  `SyncEngine::reattach` included. It says nothing against the replacement,
+  and only the earlier ask's settlement frees the slot, which no reopen
+  hastens: aborting threw away a replacement that opened, discovered and
+  established, and failed every manual reattach until that ask answered.
+  Aborting only a restart's earlier attempts was rejected as well: they abort
+  before the old account's push teardown runs, so a first teardown refusal
+  would land on the final attempt and pause an account an earlier attempt
+  could have committed with the refused handle carried as an orphan. Pinned
+  by `a_stalled_recreate_ask_holds_the_slot_and_the_next_attempt_degrades`
+  and `a_public_reattach_behind_a_held_ask_slot_commits_degraded`.
 - The RETRY ask is skipped and the reopen goes on, as for a fault.
 - `subscribe_push` answers `Error::PushSubscribeStalled` (`TimedOut`,
   `Backpressure` when another ask holds the slot and nothing was sent,
@@ -4939,21 +4950,56 @@ use those per-report stamps. A claim-wide stamp let an older proof discharge
 debt a newer walk observed, or made older debt require a newer proof than its
 original observation warranted. `absorb` collapses adjacent equal
 proofs only at equal stamps.
-`DebtLedger::admit_folded_debt` admits the receipt as one observation set: its
-reports are merged in receipt order first (per key, the last report's domain
-and target and the newest stamp, as an unfolded acknowledgement would leave
-it), then each key is admitted: an absent key is inserted; a discharged one
-reopens whatever the stamps, because a generation is not an observation order
-(walks overlap, and an imported receipt can stamp an entry above walks already
-issued) and ignoring a real re-observation lets this acknowledgement commit a
-position past an unrecorded gap; an open one is rebound like an unfolded
-acknowledgement (domain, target, newest stamp, fresh revision) when the merge
-is at least as new, and left alone when it is older, so an older domain never
-replaces a newer observation's. The survivor's acknowledgement later ingests
-the same reports through the ordinary path, so one observation can reopen an
-entry repaired between the two acknowledgements: a redundant repair, accepted
-over loss. Across partitions this is the only thing keeping partition A's debt
-alive when B supersedes it.
+`DebtLedger::admit_folded_debt` admits the receipt's reports like any other
+admission: every sighting they carry joins its key's entry (see "One entry,
+many sightings" below), an absent key is inserted, and a discharged one reopens
+whatever the stamps, because a generation is not an observation order (walks
+overlap, and an imported receipt can stamp an entry above walks already issued)
+and ignoring a real re-observation lets this acknowledgement commit a position
+past an unrecorded gap. No sighting displaces another, so there is no
+generation gate to get wrong: an older sighting in another domain stays owed
+beside a newer one. The survivor's acknowledgement later ingests the same
+reports through the ordinary path, so one observation can reopen an entry
+repaired between the two acknowledgements, or refresh a revision a repair in
+flight was bound to: a redundant repair, accepted over loss. Closing that
+needs an identity for each admission (its origin publication) carried through
+absorb, carry-forward and the token codec; a walk generation cannot serve,
+because a later attachment can reissue a generation the durable ledger never
+saw. Across partitions this is the only thing keeping partition A's debt alive
+when B supersedes it.
+
+#### One entry, many sightings
+
+A `LedgerEntry` is keyed by `ObligationKey`, which owns identity, policy and
+the lineage; what is owed is its list of `Observation`s, each one sighting of
+the gap (domain, walk generation, repair target, error, revision). An entry
+holding one domain could not owe a key seen missing in disjoint domains A and
+B: the later sighting replaced the earlier, so a proof of B closed the key
+with A never covered, and on the replay path an older sighting's domain
+replaced a newer one's. Every single-domain rule loses somewhere: keeping the
+old domain is the mirror loss, widening to `Full(scope)` lets an `ExactReplay`
+of one region close the rest, and raising only the generation gives a repair's
+proofs the new stamp over the old domain.
+
+- Every admission (ingest, acknowledgement replay, folded admission, a crossed
+  barrier) merges into the list. A sighting with an equal domain AND an equal
+  repair target is the same evidence and coalesces, keeping the newer stamp;
+  anything else is held beside it. Value-equal domains with different targets
+  stay apart, because two unnamed snapshots compare equal while denoting
+  different pages. Every admission stamps a fresh revision, even when it
+  coalesces at the same stamp: neither a generation nor a target names one
+  sighting, and a negative result read before a re-sighting must not close it.
+  A provider that rotates its repair token per walk grows the list until a
+  proof or the repairs drain it.
+- A covering proof closes each sighting it covers at that sighting's own
+  generation; the entry discharges when none is left.
+- A crossed barrier merges the removed incident's sighting as well as the
+  crossing's, so a delayed crossing stamped older than the wall cannot let a
+  proof the wall could never have cleared close the debt.
+- The entry's `generation` is a high-water of every sighting merged since,
+  kept across partial closes and reopens. It gates nothing; it keeps
+  `latest_generation`, which seeds proof ordering after a restart, and the
+  compaction audit from losing a stamp the ledger once held.
 
 ### One atomic transition
 
@@ -5058,22 +5104,31 @@ its own ledger, so the delivery gate passed in must be bound to that same
 ledger. It takes no debt ledger either: it plans from the writer's own,
 read through the handle.
 
-**A repair result answers only the evidence it was planned against.** Every
-evidence write to a ledger entry (insert, rediscovery, a replayed or imported
-receipt, a split's children, a crossed barrier) stamps a fresh
-`EntryRevision`, and every `RepairResolution` carries the `RepairBinding`
-(revision plus the walk generation a split checks its parent against and
-stamps its proofs with) of the
-entry it was planned from. The writer applies a result - discharge, split or
-attempt charge - only while the entry is open and still holds that revision
-(`DebtLedger::binds`); anything else is refused and the next pass plans
-against what the entry now holds. The walk generation cannot decide this:
-rediscovery keeps the maximum generation while replacing the target, a prior
-attachment's receipt can carry a generation this attachment's walks have not
-reached so a fresh observation lands under it unseen, and a replay is
-indistinguishable from a new observation. Revisions are process-unique and
-never encoded, so a decoded entry is a fresh incarnation and a result planned
-against another writer's ledger matches nothing.
+**A repair result answers only the sighting it was planned against.** A pass
+plans one request per open sighting with a repair target
+(`DebtLedger::repairable` yields a `RepairCandidate` each), so a key seen
+missing in two domains is repaired once per sighting. Every evidence write to
+a sighting (insert, rediscovery, a replayed or imported receipt, a split's
+children, a crossed barrier) stamps a fresh `EntryRevision`, and every
+`RepairResolution` carries the `RepairBinding` (revision plus the walk
+generation a split stamps its proofs with) of the sighting it was planned
+from. The writer applies a result - discharge, split or attempt charge - only
+while the entry is open and still holds a sighting at that revision
+(`DebtLedger::binds`), and `discharge_repaired` and `replace_obligation` take
+the binding, not a generation; anything else is refused and the next pass
+plans against what the entry now holds. A result closes ONLY its own sighting,
+for an object target too: an `OutOfScope` answer for scope A says nothing
+about the same object missing in scope B, and a recovery was published to the
+scope that owed it. `CoveredBy` is checked against the bound sighting's
+domain; a split consumes the bound sighting, its children take that sighting's
+domain, and the parent stays open on any other. A split's proved domains still
+enter the global proof sweep at the binding generation, as any coverage proof
+does. The walk generation cannot decide binding: a prior attachment's receipt
+can carry a generation this attachment's walks have not reached so a fresh
+observation lands under it unseen, and a replay is indistinguishable from a
+new observation. Revisions are process-unique and never encoded, so a decoded
+entry is a fresh incarnation and a result planned against another writer's
+ledger matches nothing.
 
 `Account::repair_inventory` takes a stream of `InventoryRepairRequest` and
 yields correlated outcomes. Not `get_stream`, which hydrates known ids at a
@@ -5793,7 +5848,12 @@ versions reject it, and that window was 3 through 17. Version 20 appends the
 table of scopes owed a backfill-lane deletion purge after the lineage budgets,
 and version 21 the change-lane table after it; a version-20 row reads its
 backfill marks as owing the change lane too (see the provider-deletion
-paragraph under "Lifecycle"). The versions between, and any later one, are
+paragraph under "Lifecycle"). Version 22 gives every entry its list of
+sightings and a separate generation high-water (see "One entry, many
+sightings"), and keys entry refusal reasons by entry and sighting position; an
+older row decodes as one sighting at its stored stamp, and sightings an older
+binary had already rebound over are not in the row to recover. The versions
+between, and any later one, are
 listed beside `LEDGER_ENVELOPE_VERSION` in `cursor/ledger_envelope.rs`; the
 readable window runs from `MIN_MIGRATABLE_LEDGER` through
 `LEDGER_ENVELOPE_VERSION`. Unknown tags, duplicate reason records, missing referenced records and reasons
@@ -6184,7 +6244,7 @@ returns its failed step with its error, and an attempt aborted by the old
 account's push teardown (a refused or unanswered delete of a live handle)
 exhausts as `PushUnsubscribe` with
 `OperatorOverrideReason::PushTeardownRetryBudgetExhausted`, one aborted by the
-RECREATE ask (a fault, no answer, or a held ask slot) as `PushSubscribe` with
+RECREATE ask (a fault or no answer; a held ask slot degrades instead) as `PushSubscribe` with
 `PushRecreateRetryBudgetExhausted`, and every other failure as
 `EstablishCursor` with `EstablishRetryBudgetExhausted`. Pinned by
 `a_restart_exhausted_on_an_old_push_teardown_refusal_names_the_teardown`. The
