@@ -152,8 +152,10 @@ pub(crate) enum PatternShape {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RRuleUntil {
-    /// A DATE, or a floating DATE-TIME: already the event's local date.
-    Local(civil::Date),
+    /// A DATE: the whole local day is inside the series.
+    Date(civil::Date),
+    /// A floating DATE-TIME: a wall clock in the series zone.
+    Floating(civil::DateTime),
     /// A UTC DATE-TIME, whose local date depends on the event's time zone.
     Utc(civil::DateTime),
 }
@@ -175,11 +177,17 @@ pub(crate) struct GraphRecurrenceRule {
 /// `zone` is `None` when the zone cannot be resolved, which leaves such an
 /// `UNTIL` on its UTC date. `zone_name` is `None` for a series being created,
 /// whose range zone Graph takes from the event start.
+///
+/// `clocks` is the series' local start time of day in that same zone, which a
+/// timed `UNTIL` is compared against: one clock, or two when a DST fold leaves
+/// the start's instant with two readings there, and empty when it cannot be
+/// determined. An all-day series starts at midnight.
 #[derive(Debug, Clone)]
 pub(crate) struct RecurrenceAnchor {
     pub(crate) start: civil::Date,
     pub(crate) zone: Option<TimeZone>,
     pub(crate) zone_name: Option<String>,
+    pub(crate) clocks: Vec<civil::Time>,
 }
 
 /// The zone an existing series recurs in, as the event fetched for an update
@@ -234,18 +242,14 @@ impl RecurrenceAnchor {
     /// The anchor of a series the write creates: the start's own date, read
     /// in the start's own zone.
     pub(crate) fn from_event_time(time: &EventTime) -> Result<Self, RecurrenceRefusal> {
-        let start = time
-            .local_datetime()
-            .map(civil::DateTime::date)
-            .ok_or_else(|| {
-                start_refusal(
-                    "Graph recurrence needs the event start to begin with a YYYY-MM-DD date",
-                )
-            })?;
+        let local = time.local_datetime().ok_or_else(|| {
+            start_refusal("Graph recurrence needs the event start to begin with a YYYY-MM-DD date")
+        })?;
         Ok(Self {
-            start,
+            start: local.date(),
             zone: resolve_time_zone(time.timezone().unwrap_or("UTC")),
             zone_name: None,
+            clocks: vec![local.time()],
         })
     }
 
@@ -279,13 +283,14 @@ impl RecurrenceAnchor {
         let local = time.local_datetime().ok_or_else(|| {
             start_refusal("Graph recurrence needs the event start to begin with a YYYY-MM-DD date")
         })?;
-        let anchor = |start| Self {
+        let anchor = |start, clocks| Self {
             start,
             zone: series.zone.clone(),
             zone_name: series.name.clone(),
+            clocks,
         };
         if time.is_all_day() {
-            return Ok(anchor(local.date()));
+            return Ok(anchor(local.date(), vec![civil::Time::midnight()]));
         }
         // The zone Graph will read the start's wall clock in: the name it is
         // sent as, resolved back.
@@ -301,7 +306,7 @@ impl RecurrenceAnchor {
                 && wire_name.is_some()
                 && wire_name == graph_time_zone_name(series.reported.as_deref());
             return if same_zone {
-                Ok(anchor(local.date()))
+                Ok(anchor(local.date(), vec![local.time()]))
             } else {
                 Err(undeterminable())
             };
@@ -319,14 +324,252 @@ impl RecurrenceAnchor {
                 }
             }
         };
-        let date = series_zone.to_datetime(earlier).date();
-        if series_zone.to_datetime(later).date() != date {
+        let (first, second) = (
+            series_zone.to_datetime(earlier),
+            series_zone.to_datetime(later),
+        );
+        if first.date() != second.date() {
             return Err(unexpressible(
                 "Graph recurrence range start cannot be placed in the series' time zone: a DST \
                  transition makes the moved start's local date ambiguous there",
             ));
         }
-        Ok(anchor(date))
+        let mut clocks = vec![first.time()];
+        if second.time() != first.time() {
+            clocks.push(second.time());
+        }
+        Ok(anchor(first.date(), clocks))
+    }
+
+    /// The anchor of a series a patch restates without moving its start: the
+    /// range start date Graph holds, and the start's time of day read from the
+    /// fetched event. `stored_start` is that event's start, a wall clock in
+    /// its own `timeZone` (UTC under the read's `Prefer`), turned into its
+    /// series-zone clock. An all-day series starts at midnight. A clock that
+    /// cannot be read is left empty, which refuses only a timed `UNTIL` it
+    /// would decide.
+    pub(crate) fn of_stored_series(
+        start: civil::Date,
+        series: &SeriesZone,
+        zone_name: Option<String>,
+        stored_start: Option<(&str, Option<&str>)>,
+        all_day: bool,
+    ) -> Self {
+        let clocks = if all_day {
+            vec![civil::Time::midnight()]
+        } else {
+            stored_start
+                .and_then(|(value, zone)| {
+                    let local: civil::DateTime = value.parse().ok()?;
+                    let own = resolve_time_zone(zone?)?;
+                    let instant = own.to_ambiguous_timestamp(local).unambiguous().ok()?;
+                    Some(vec![series.zone.as_ref()?.to_datetime(instant).time()])
+                })
+                .unwrap_or_default()
+        };
+        Self {
+            start,
+            zone: series.zone.clone(),
+            zone_name,
+            clocks,
+        }
+    }
+}
+
+/// Whether Graph's pattern can put an occurrence on `date`, with the interval
+/// and `firstDayOfWeek` ignored. Those only remove dates, so `Some(false)`
+/// proves no occurrence on that date under any phase Graph may count the
+/// interval from; `Some(true)` proves nothing, since the date may fall in a
+/// week, month or year the interval skips. `None` when the pattern cannot be
+/// read. An absolute day a month lacks is read the way Graph places it, on
+/// the month's last day.
+pub(crate) fn pattern_may_admit(
+    pattern: &GraphRecurrencePattern,
+    date: civil::Date,
+) -> Option<bool> {
+    let month_ok = |month: Option<u32>| -> Option<bool> {
+        let month = month.filter(|month| (1..=12).contains(month))?;
+        Some(month == u32::from(date.month().unsigned_abs()))
+    };
+    let absolute_day = || -> Option<bool> {
+        let day = pattern.day_of_month.filter(|day| (1..=31).contains(day))?;
+        let last = u32::from(date.days_in_month().unsigned_abs());
+        Some(day.min(last) == u32::from(date.day().unsigned_abs()))
+    };
+    let weekdays = || -> Option<Vec<&'static str>> {
+        let days = pattern.days_of_week.as_ref()?;
+        if days.is_empty() {
+            return None;
+        }
+        days.iter()
+            .map(|day| {
+                GRAPH_WEEKDAYS
+                    .iter()
+                    .copied()
+                    .find(|known| known.eq_ignore_ascii_case(day))
+            })
+            .collect()
+    };
+    let relative = || -> Option<bool> {
+        let days = weekdays()?;
+        let index = pattern.index.as_deref().unwrap_or("first");
+        let nth = match index.to_ascii_lowercase().as_str() {
+            "first" => Some(0),
+            "second" => Some(1),
+            "third" => Some(2),
+            "fourth" => Some(3),
+            "last" => None,
+            _ => return None,
+        };
+        let first = date.first_of_month();
+        let mut matches = (0..i64::from(date.days_in_month()))
+            .filter_map(|offset| first.checked_add(jiff::Span::new().days(offset)).ok())
+            .filter(|day| days.contains(&graph_weekday(*day)));
+        let hit = match nth {
+            Some(nth) => matches.nth(nth),
+            None => matches.next_back(),
+        };
+        Some(hit == Some(date))
+    };
+    match pattern.kind.as_deref()? {
+        "daily" => Some(true),
+        "weekly" => Some(weekdays()?.contains(&graph_weekday(date))),
+        "absoluteMonthly" => absolute_day(),
+        "absoluteYearly" => Some(month_ok(pattern.month)? && absolute_day()?),
+        "relativeMonthly" => relative(),
+        "relativeYearly" => Some(month_ok(pattern.month)? && relative()?),
+        _ => None,
+    }
+}
+
+/// Whether no date from `start` to `end`, both inclusive, can hold an
+/// occurrence of `pattern`: a proof of emptiness, never of an occurrence. A
+/// readable pattern admits some date within about thirteen months, so the
+/// walk ends at the first such date or at `end`; an unreadable one proves
+/// nothing and ends it at once.
+pub(crate) fn range_provably_empty(
+    pattern: &GraphRecurrencePattern,
+    start: civil::Date,
+    end: civil::Date,
+) -> bool {
+    let mut date = start;
+    while date <= end {
+        if pattern_may_admit(pattern, date) != Some(false) {
+            return false;
+        }
+        match date.tomorrow() {
+            Ok(next) => date = next,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn undeterminable_end(reason: &str) -> RecurrenceRefusal {
+    unexpressible(format!(
+        "Graph recurrence UNTIL cannot be placed on an inclusive end date: {reason}"
+    ))
+}
+
+/// The inclusive Graph `endDate` for a timed `UNTIL`: the cutoff's date in
+/// the series zone, or the day before when the occurrence on that date
+/// starts after the cutoff. Graph's `endDate` is a date and admits that
+/// whole day, so writing the cutoff's date alone would add an occurrence the
+/// rule excludes (a daily 10:00 meeting with `UNTIL` at 09:00 gains its last
+/// day). Where the occurrence's position against the cutoff is not
+/// determinable, the write is refused rather than written on a guess: a
+/// start clock that cannot be read, a fold reading the start clock or the
+/// occurrence both sides of the cutoff, an occurrence clock a DST gap skips
+/// on that date, a UTC cutoff in a series zone that cannot be resolved, and a
+/// UTC cutoff a rollback across midnight leaves inside a repeated day, where
+/// no date bound separates the occurrences before it from those after.
+fn timed_until_end(
+    until: RRuleUntil,
+    anchor: &RecurrenceAnchor,
+    pattern: &GraphRecurrencePattern,
+) -> Result<civil::Date, RecurrenceRefusal> {
+    // Each verdict says whether one reading of the occurrence on the
+    // cutoff's date is at or before the cutoff.
+    let decide = |date: civil::Date, verdicts: Vec<bool>| {
+        if verdicts.is_empty() {
+            return Err(undeterminable_end(
+                "the series start's time of day is not determinable",
+            ));
+        }
+        if verdicts.iter().all(|kept| *kept) {
+            Ok(date)
+        } else if verdicts.iter().all(|kept| !kept) {
+            date.yesterday()
+                .map_err(|_| undeterminable_end("the day before the cutoff is out of range"))
+        } else {
+            Err(undeterminable_end(
+                "a DST fold puts the occurrence on the cutoff date on both sides of it",
+            ))
+        }
+    };
+    match until {
+        RRuleUntil::Date(date) => Ok(date),
+        RRuleUntil::Floating(at) => {
+            let date = at.date();
+            if pattern_may_admit(pattern, date) == Some(false) {
+                return Ok(date);
+            }
+            let verdicts = anchor.clocks.iter().map(|clock| *clock <= at.time());
+            decide(date, verdicts.collect())
+        }
+        RRuleUntil::Utc(at) => {
+            let zone = anchor.zone.as_ref().ok_or_else(|| {
+                undeterminable_end(
+                    "a UTC cutoff has no local date while the series' time zone cannot be \
+                     resolved",
+                )
+            })?;
+            let cutoff = Offset::UTC
+                .to_timestamp(at)
+                .map_err(|_| undeterminable_end("the UTC cutoff is out of range"))?;
+            let date = zone.to_datetime(cutoff).date();
+            // Every reading of the cutoff date's midnight must lie at or
+            // before the cutoff, and every reading of the next date's after
+            // it; otherwise part of a neighbouring date sits on the wrong
+            // side and no date bound is exact.
+            let readings = |day: civil::Date| {
+                let ambiguous =
+                    zone.to_ambiguous_timestamp(day.to_datetime(civil::Time::midnight()));
+                [ambiguous.earlier(), ambiguous.later()]
+            };
+            let next = date
+                .tomorrow()
+                .map_err(|_| undeterminable_end("the day after the cutoff is out of range"))?;
+            let separated = readings(date)
+                .into_iter()
+                .all(|reading| reading.is_ok_and(|reading| reading <= cutoff))
+                && readings(next)
+                    .into_iter()
+                    .all(|reading| reading.is_ok_and(|reading| reading > cutoff));
+            if !separated {
+                return Err(undeterminable_end(
+                    "a DST rollback across midnight puts the cutoff inside a repeated day",
+                ));
+            }
+            if pattern_may_admit(pattern, date) == Some(false) {
+                return Ok(date);
+            }
+            let mut verdicts = Vec::new();
+            for clock in &anchor.clocks {
+                let ambiguous = zone.to_ambiguous_timestamp(date.to_datetime(*clock));
+                if matches!(ambiguous.offset(), jiff::tz::AmbiguousOffset::Gap { .. }) {
+                    return Err(undeterminable_end(
+                        "a DST gap skips the series' start time on the cutoff date",
+                    ));
+                }
+                for reading in [ambiguous.earlier(), ambiguous.later()] {
+                    let reading = reading
+                        .map_err(|_| undeterminable_end("the occurrence is out of range"))?;
+                    verdicts.push(reading <= cutoff);
+                }
+            }
+            decide(date, verdicts)
+        }
     }
 }
 
@@ -457,42 +700,8 @@ impl GraphRecurrenceRule {
             first_day_of_week: None,
             index: None,
         };
-        // The end date, and whether it was read in the series' own frame: a
-        // UTC `UNTIL` with no resolvable zone falls back to its UTC date,
-        // which can be a day off the local one.
-        let projected = self.until.map(|until| match until {
-            RRuleUntil::Local(date) => (date, true),
-            RRuleUntil::Utc(at) => anchor
-                .zone
-                .as_ref()
-                .and_then(|zone| {
-                    let instant = Offset::UTC.to_timestamp(at).ok()?;
-                    Some((zone.to_datetime(instant).date(), true))
-                })
-                .unwrap_or_else(|| (at.date(), false)),
-        });
-        // A range ending before it starts holds no occurrence, and Graph
-        // takes no such range. It is refused rather than repaired: moving
-        // either bound would write a series the caller did not ask for, and
-        // an Outlook user is told an end before the start is not accepted.
-        // Equal dates are a valid range. Only the date order is checked here;
-        // a time-of-day cutoff inside the end date is not.
-        if let Some((end, reliable)) = projected
-            && end < start
-        {
-            let message = format!(
-                "Graph recurrence UNTIL ends on {end}, before the series starts on {start}"
-            );
-            return Err(if reliable {
-                malformed_rrule(message)
-            } else {
-                unexpressible(format!(
-                    "{message}, read on its UTC date because the series' time zone cannot be \
-                     resolved"
-                ))
-            });
-        }
-        let until = projected.map(|(date, _)| date);
+        // An absolute pattern's month walk, run once the end date is known.
+        let mut absolute = None;
         let kind = match self.shape {
             PatternShape::Daily => "daily",
             PatternShape::Weekly(days) => {
@@ -502,7 +711,7 @@ impl GraphRecurrenceRule {
             }
             PatternShape::AbsoluteMonthly(day) => {
                 let day = day.unwrap_or(start_day);
-                check_absolute_series(start, start_month, self.interval, day, self.count, until)?;
+                absolute = Some((start_month, self.interval, day));
                 pattern.day_of_month = Some(day);
                 "absoluteMonthly"
             }
@@ -514,14 +723,7 @@ impl GraphRecurrenceRule {
             PatternShape::AbsoluteYearly { month, day } => {
                 let month = month.unwrap_or(start_month);
                 let day = day.unwrap_or(start_day);
-                check_absolute_series(
-                    start,
-                    month,
-                    self.interval.saturating_mul(12),
-                    day,
-                    self.count,
-                    until,
-                )?;
+                absolute = Some((month, self.interval.saturating_mul(12), day));
                 pattern.month = Some(month);
                 pattern.day_of_month = Some(day);
                 "absoluteYearly"
@@ -534,6 +736,39 @@ impl GraphRecurrenceRule {
             }
         };
         pattern.kind = Some(kind.to_string());
+        let until = self
+            .until
+            .map(|until| timed_until_end(until, anchor, &pattern))
+            .transpose()?;
+        if let Some(end) = until {
+            // A range ending before it starts holds no occurrence, and Graph
+            // takes no such range. It is refused rather than repaired: moving
+            // either bound would write a series the caller did not ask for,
+            // and an Outlook user is told an end before the start is not
+            // accepted. Equal dates are a valid range. The end here is
+            // already the last date the cutoff admits an occurrence on, so a
+            // cutoff before the first occurrence's time of day on the start
+            // date is refused too.
+            if end < start {
+                return Err(malformed_rrule(format!(
+                    "Graph recurrence UNTIL ends on {end}, before the series starts on {start}"
+                )));
+            }
+            // An ordered range can still hold no date the pattern selects (a
+            // Monday-only series from a Tuesday to the Wednesday after).
+            // Outlook refuses a recurrence with no occurrence in its range,
+            // and Graph would hold the event with none, while the rule's own
+            // start is its first instance under RFC 5545: the rule is well
+            // formed, and Graph cannot hold it.
+            if range_provably_empty(&pattern, start, end) {
+                return Err(unexpressible(format!(
+                    "Graph recurrence from {start} to {end} holds no date its pattern selects"
+                )));
+            }
+        }
+        if let Some((first_month, step, day)) = absolute {
+            check_absolute_series(start, first_month, step, day, self.count, until)?;
+        }
         let range_kind = if self.count.is_some() {
             "numbered"
         } else if until.is_some() {
@@ -562,8 +797,9 @@ pub(crate) fn graph_recurrence_from_rrule(
     let anchor = RecurrenceAnchor {
         start: parse_start_date(start_date)
             .ok_or_else(|| malformed_rrule("test start is not a date"))?,
-        zone: None,
+        zone: resolve_time_zone("UTC"),
         zone_name: None,
+        clocks: vec![civil::Time::midnight()],
     };
     graph_recurrence_rule(rrule)?.anchored(&anchor)
 }
@@ -888,7 +1124,7 @@ fn project_until(
 ) -> Result<RRuleUntil, RecurrenceRefusal> {
     use bifrost_types::calendar::RecurrenceUntil;
     match until {
-        RecurrenceUntil::Date(date) => Ok(RRuleUntil::Local(date)),
+        RecurrenceUntil::Date(date) => Ok(RRuleUntil::Date(date)),
         RecurrenceUntil::DateTime {
             date,
             hour,
@@ -907,9 +1143,162 @@ fn project_until(
             Ok(if utc {
                 RRuleUntil::Utc(date.to_datetime(time))
             } else {
-                RRuleUntil::Local(date)
+                RRuleUntil::Floating(date.to_datetime(time))
             })
         }
         _ => Err(unexpressible("Graph cannot express this UNTIL shape")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pattern(kind: &str) -> GraphRecurrencePattern {
+        GraphRecurrencePattern {
+            kind: Some(kind.to_string()),
+            interval: Some(1),
+            month: None,
+            day_of_month: None,
+            days_of_week: None,
+            first_day_of_week: None,
+            index: None,
+        }
+    }
+
+    fn date(value: &str) -> civil::Date {
+        value.parse().expect("test date")
+    }
+
+    fn anchor(zone: TimeZone, clock: &str) -> RecurrenceAnchor {
+        RecurrenceAnchor {
+            start: date("2026-01-05"),
+            zone: Some(zone),
+            zone_name: None,
+            clocks: vec![clock.parse().expect("test clock")],
+        }
+    }
+
+    fn utc(value: &str) -> RRuleUntil {
+        RRuleUntil::Utc(value.parse().expect("test datetime"))
+    }
+
+    /// A relative pattern indexes over the union of its weekdays across the
+    /// whole month, and an absolute day a month lacks lands on its last day,
+    /// as Graph places it. Ignoring the interval only adds dates.
+    #[test]
+    fn pattern_admission_follows_graph_placement() {
+        let mut relative = pattern("relativeMonthly");
+        relative.days_of_week = Some(vec!["monday".to_string(), "tuesday".to_string()]);
+        relative.index = Some("second".to_string());
+        // March 2026: Monday the 2nd, Tuesday the 3rd.
+        assert_eq!(pattern_may_admit(&relative, date("2026-03-03")), Some(true));
+        assert_eq!(
+            pattern_may_admit(&relative, date("2026-03-09")),
+            Some(false)
+        );
+        relative.index = Some("last".to_string());
+        assert_eq!(pattern_may_admit(&relative, date("2026-03-31")), Some(true));
+        assert_eq!(
+            pattern_may_admit(&relative, date("2026-03-30")),
+            Some(false)
+        );
+
+        let mut absolute = pattern("absoluteMonthly");
+        absolute.day_of_month = Some(31);
+        absolute.interval = Some(5);
+        assert_eq!(pattern_may_admit(&absolute, date("2026-02-28")), Some(true));
+        assert_eq!(
+            pattern_may_admit(&absolute, date("2026-02-27")),
+            Some(false)
+        );
+
+        let mut weekly = pattern("weekly");
+        assert_eq!(pattern_may_admit(&weekly, date("2026-03-02")), None);
+        weekly.days_of_week = Some(vec!["monday".to_string()]);
+        assert!(range_provably_empty(
+            &weekly,
+            date("2026-03-03"),
+            date("2026-03-08")
+        ));
+        assert!(!range_provably_empty(
+            &weekly,
+            date("2026-03-03"),
+            date("2026-03-09")
+        ));
+        weekly.days_of_week = Some(vec!["funday".to_string()]);
+        assert!(!range_provably_empty(
+            &weekly,
+            date("2026-03-03"),
+            date("2026-03-08")
+        ));
+    }
+
+    /// A UTC cutoff the occurrence on its date starts after ends the range
+    /// the day before; one at or after it keeps the date.
+    #[test]
+    fn a_timed_until_ends_on_the_last_date_it_admits() {
+        let oslo = resolve_time_zone("Europe/Oslo").expect("Oslo resolves");
+        let daily = pattern("daily");
+        let at_ten = anchor(oslo.clone(), "10:00");
+        let end = |until| timed_until_end(until, &at_ten, &daily).expect("end date");
+        assert_eq!(end(utc("2026-01-15T09:00:00")), date("2026-01-15"));
+        assert_eq!(end(utc("2026-01-15T08:59:59")), date("2026-01-14"));
+        assert_eq!(
+            end(RRuleUntil::Floating("2026-01-15T09:59:59".parse().unwrap())),
+            date("2026-01-14")
+        );
+        assert_eq!(
+            end(RRuleUntil::Floating("2026-01-15T10:00:00".parse().unwrap())),
+            date("2026-01-15")
+        );
+        assert_eq!(
+            end(RRuleUntil::Date(date("2026-01-15"))),
+            date("2026-01-15")
+        );
+
+        // A start clock nothing can read refuses only a cutoff it decides.
+        let mut unknown = at_ten.clone();
+        unknown.clocks.clear();
+        assert!(timed_until_end(utc("2026-01-15T08:00:00"), &unknown, &daily).is_err());
+        let mut mondays = pattern("weekly");
+        mondays.days_of_week = Some(vec!["monday".to_string()]);
+        // 2026-01-18 is a Sunday: no occurrence for the cutoff to cut.
+        assert_eq!(
+            timed_until_end(utc("2026-01-18T08:00:00"), &unknown, &mondays).ok(),
+            Some(date("2026-01-18"))
+        );
+
+        // A UTC cutoff with no zone to read it in has no local date.
+        let mut zoneless = at_ten;
+        zoneless.zone = None;
+        assert!(timed_until_end(utc("2026-01-15T12:00:00"), &zoneless, &daily).is_err());
+    }
+
+    /// Where the occurrence's position against the cutoff is not
+    /// determinable, the end is refused rather than guessed.
+    #[test]
+    fn an_undeterminable_cutoff_is_refused() {
+        let oslo = resolve_time_zone("Europe/Oslo").expect("Oslo resolves");
+        let daily = pattern("daily");
+        // 02:30 on 2026-10-25 happens at 00:30Z and again at 01:30Z.
+        let fold = anchor(oslo.clone(), "02:30");
+        let refusal = timed_until_end(utc("2026-10-25T01:00:00"), &fold, &daily);
+        assert!(refusal.is_err());
+        assert_eq!(
+            timed_until_end(utc("2026-10-25T02:00:00"), &fold, &daily).ok(),
+            Some(date("2026-10-25"))
+        );
+        // 02:30 on 2026-03-29 never happens.
+        let gap = timed_until_end(utc("2026-03-29T12:00:00"), &fold, &daily);
+        assert!(gap.is_err());
+
+        // A zone falling back from 00:15 to 23:15 the day before: a cutoff
+        // in the repeated 23:30 comes after that day's midnight occurrence
+        // of the next date, so no date bound is exact.
+        let rollback = TimeZone::posix("STD-1DST,M3.5.0/2,M10.5.0/0:15").expect("test POSIX zone");
+        let midnight = anchor(rollback, "00:00");
+        let refusal = timed_until_end(utc("2026-10-24T22:30:00"), &midnight, &daily);
+        assert!(refusal.is_err());
     }
 }

@@ -396,6 +396,8 @@ pub(crate) async fn update(
     let series = CurrentSeries {
         recurrence: current.recurrence.as_ref(),
         time_zone: current.original_start_time_zone.as_deref(),
+        start: current.start.as_ref(),
+        is_all_day: current.is_all_day,
     };
     let body = graph_event_from_patch(&patch, series)?;
     let path = event_url(&account, &event_calendar_id, &native_event_id);
@@ -947,23 +949,34 @@ struct CurrentSeries<'a> {
     recurrence: Option<&'a GraphRecurrence>,
     /// The event's `originalStartTimeZone`.
     time_zone: Option<&'a str>,
+    /// The event's start as fetched, which a recurrence-only patch reads the
+    /// series' time of day from.
+    start: Option<&'a GraphDateTime>,
+    /// The event's `isAllDay` as fetched.
+    is_all_day: Option<bool>,
 }
 
 impl CurrentSeries<'_> {
     /// The anchor of the series as it stands. The range `startDate` is a
     /// plain date Graph reports untouched by the UTC `Prefer` the read uses,
-    /// so it is the series' local start date.
-    fn start_anchor(&self) -> Option<RecurrenceAnchor> {
+    /// so it is the series' local start date. `all_day` is the patch's own
+    /// all-day mode where it sets one.
+    fn start_anchor(&self, all_day: Option<bool>) -> Option<RecurrenceAnchor> {
         let range = self.recurrence?.range.as_ref()?;
         let start = parse_start_date(range.start_date.as_deref()?)?;
         // The event's start is not moving, so Graph's own reading of the range
         // stands: only a range zone it already holds is sent back, never one
         // inferred from `originalStartTimeZone`.
-        Some(RecurrenceAnchor {
+        let stored_start = self
+            .start
+            .and_then(|start| Some((start.date_time.as_deref()?, start.time_zone.as_deref())));
+        Some(RecurrenceAnchor::of_stored_series(
             start,
-            zone: self.zone().zone,
-            zone_name: range.recurrence_time_zone.clone(),
-        })
+            &self.zone(),
+            range.recurrence_time_zone.clone(),
+            stored_start,
+            all_day.or(self.is_all_day).unwrap_or(false),
+        ))
     }
 
     /// The zone the series recurs in: the range's `recurrenceTimeZone`, else
@@ -1013,7 +1026,7 @@ fn patch_recurrence(
         return Ok(Some(None));
     };
     let rule = graph_recurrence_rule(rrule).map_err(refuse)?;
-    let anchor = match (start, series.start_anchor()) {
+    let anchor = match (start, series.start_anchor(patch.is_all_day)) {
         (Some(start), _) if series.recurrence.is_some() => {
             RecurrenceAnchor::in_series_zone(start, &series.zone()).map_err(refuse)?
         }
@@ -1047,7 +1060,7 @@ fn restarted_series(
     };
     let anchor = RecurrenceAnchor::in_series_zone(start, &series.zone())?;
     let mut recurrence = current.clone();
-    let Some(range) = recurrence.range.as_mut() else {
+    let Some(range) = current.range.as_ref() else {
         return Ok(None);
     };
     // A start moved past a series' end date would leave a range ending
@@ -1073,6 +1086,25 @@ fn restarted_series(
             ),
         });
     }
+    // A start moved inside the range can still leave no date the pattern
+    // selects before the end (a Monday-only series moved to a Tuesday with a
+    // Wednesday end). Refused on `start` for the same reason as a move past
+    // the end; only a pattern this crate can read proves the range empty.
+    if let (Some(end), Some(pattern)) = (stored_end, recurrence.pattern.as_ref())
+        && range_provably_empty(pattern, anchor.start, end)
+    {
+        return Err(RecurrenceRefusal::Malformed {
+            field: "start",
+            message: format!(
+                "the moved start falls on {}, leaving no occurrence before the series end date \
+                 {end}: choose a start with an occurrence or restate the recurrence",
+                anchor.start
+            ),
+        });
+    }
+    let Some(range) = recurrence.range.as_mut() else {
+        return Ok(None);
+    };
     range.start_date = Some(anchor.start.to_string());
     range.recurrence_time_zone = anchor.zone_name;
     Ok(Some(recurrence))
@@ -2419,6 +2451,7 @@ mod tests {
         let series = CurrentSeries {
             recurrence: Some(&existing),
             time_zone: None,
+            ..CurrentSeries::default()
         };
 
         let anchored = graph_event_from_patch(&patch, series).expect("series start anchors");
@@ -2448,6 +2481,7 @@ mod tests {
         let series = CurrentSeries {
             recurrence: Some(&existing),
             time_zone: None,
+            ..CurrentSeries::default()
         };
         let moved = EventPatch {
             start: Some(EventTime::from_observed(
@@ -2502,10 +2536,12 @@ mod tests {
             CurrentSeries {
                 recurrence: Some(&oslo),
                 time_zone: Some("UTC"),
+                ..CurrentSeries::default()
             },
             CurrentSeries {
                 recurrence: Some(&unzoned),
                 time_zone: Some("W. Europe Standard Time"),
+                ..CurrentSeries::default()
             },
         ] {
             let patch = graph_event_from_patch(&moved, series).expect("patch payload");
@@ -2526,6 +2562,7 @@ mod tests {
             CurrentSeries {
                 recurrence: Some(&oslo),
                 time_zone: None,
+                ..CurrentSeries::default()
             },
         )
         .expect("patch payload");
@@ -2549,6 +2586,7 @@ mod tests {
         let series = CurrentSeries {
             recurrence: Some(&existing),
             time_zone: Some("Pacific Standard Time"),
+            ..CurrentSeries::default()
         };
         let all_day = utc_start("2026-03-09");
         let patch = graph_event_from_patch(&all_day, series).expect("patch payload");
@@ -2570,6 +2608,7 @@ mod tests {
         let unresolved = CurrentSeries {
             recurrence: Some(&custom),
             time_zone: Some("tzone://Microsoft/Custom"),
+            ..CurrentSeries::default()
         };
         let error = graph_event_from_patch(&utc_start("2026-03-08T23:30:00"), unresolved)
             .expect_err("an unresolvable series zone cannot place a UTC start");
@@ -2587,6 +2626,7 @@ mod tests {
         let series = CurrentSeries {
             recurrence: Some(&cape_verde),
             time_zone: None,
+            ..CurrentSeries::default()
         };
         let oslo_start = |value: &str| EventPatch {
             start: Some(EventTime::from_observed(
@@ -2614,6 +2654,7 @@ mod tests {
         let series = CurrentSeries {
             recurrence: Some(&utc),
             time_zone: None,
+            ..CurrentSeries::default()
         };
         let anchored = graph_event_from_patch(&oslo_start("2026-10-25T02:30:00"), series)
             .expect("a fold on one series date anchors");
@@ -2625,6 +2666,7 @@ mod tests {
         let series = CurrentSeries {
             recurrence: Some(&unzoned),
             time_zone: None,
+            ..CurrentSeries::default()
         };
         let anchored = graph_event_from_patch(&oslo_start("2026-10-26T00:30:00"), series)
             .expect("an unzoned series anchors on the start's own date");
@@ -2642,6 +2684,7 @@ mod tests {
         let series = CurrentSeries {
             recurrence: Some(&existing),
             time_zone: None,
+            ..CurrentSeries::default()
         };
         for value in ["2026-06-2\u{e9}", "not a date at all"] {
             let moved = EventPatch {
@@ -2683,6 +2726,7 @@ mod tests {
         let series = |recurrence| CurrentSeries {
             recurrence: Some(recurrence),
             time_zone: None,
+            ..CurrentSeries::default()
         };
         let error = graph_event_from_patch(&utc_start("2026-03-08T23:30:00"), series(&ends_8th))
             .expect_err("a start past the series end is refused");
@@ -2727,6 +2771,7 @@ mod tests {
         let series = CurrentSeries {
             recurrence: Some(&oslo),
             time_zone: Some("W. Europe Standard Time"),
+            ..CurrentSeries::default()
         };
         let error = graph_event_from_patch(
             &restated("FREQ=DAILY;UNTIL=20260308T120000Z", "2026-03-08T23:30:00"),
@@ -2750,6 +2795,7 @@ mod tests {
         let unresolved_zone = CurrentSeries {
             recurrence: Some(&custom_zone),
             time_zone: None,
+            ..CurrentSeries::default()
         };
         // An all-day start keeps its own date even in an unresolvable zone,
         // so the UNTIL is the only thing read on a guessed date.
@@ -2766,6 +2812,153 @@ mod tests {
             error.kind(),
             &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
         );
+    }
+
+    fn range_end(patch: &GraphEventPatch) -> Option<&str> {
+        patch
+            .recurrence
+            .as_ref()
+            .and_then(Option::as_ref)
+            .and_then(|recurrence| recurrence.range.as_ref())
+            .and_then(|range| range.end_date.as_deref())
+    }
+
+    /// Graph's `endDate` admits its whole day, so a timed UNTIL the
+    /// occurrence on its date starts after ends the range the day before: a
+    /// 10:00 Oslo series cut at 09:59:59 local stops on the 14th. A patch
+    /// that moves no start reads the series' time of day from the fetched
+    /// start; without it, only a cutoff that decides nothing is written.
+    #[test]
+    fn a_restated_timed_until_ends_on_the_last_date_it_admits() {
+        let oslo = {
+            let mut series = existing_series("2026-03-02");
+            if let Some(range) = series.range.as_mut() {
+                range.recurrence_time_zone = Some("Europe/Oslo".to_string());
+            }
+            series
+        };
+        let stored_start = GraphDateTime {
+            date_time: Some("2026-03-02T09:00:00.0000000".to_string()),
+            time_zone: Some("UTC".to_string()),
+        };
+        let restated = |rrule: &str| EventPatch {
+            recurrence: Some(EventRecurrence {
+                rrule: Some(rrule.to_string()),
+                ..EventRecurrence::default()
+            }),
+            ..EventPatch::default()
+        };
+        let read = CurrentSeries {
+            recurrence: Some(&oslo),
+            time_zone: None,
+            start: Some(&stored_start),
+            is_all_day: Some(false),
+        };
+        let end = |rrule: &str, series| {
+            let patch = graph_event_from_patch(&restated(rrule), series).expect("patch payload");
+            range_end(&patch).map(str::to_string)
+        };
+        assert_eq!(
+            end("FREQ=DAILY;UNTIL=20260315T085959Z", read).as_deref(),
+            Some("2026-03-14")
+        );
+        assert_eq!(
+            end("FREQ=DAILY;UNTIL=20260315T090000Z", read).as_deref(),
+            Some("2026-03-15")
+        );
+
+        let unread = CurrentSeries {
+            start: None,
+            ..read
+        };
+        let error = graph_event_from_patch(&restated("FREQ=DAILY;UNTIL=20260315T085959Z"), unread)
+            .expect_err("an unknown start clock cannot place the cutoff");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        // 2026-03-15 is a Sunday; a Monday-only series has nothing to cut.
+        assert_eq!(
+            end("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260315T050000Z", unread).as_deref(),
+            Some("2026-03-15")
+        );
+        // An all-day series starts at midnight, so any cutoff on a date
+        // keeps it.
+        let all_day = CurrentSeries {
+            is_all_day: Some(true),
+            ..unread
+        };
+        assert_eq!(
+            end("FREQ=DAILY;UNTIL=20260315T000000", all_day).as_deref(),
+            Some("2026-03-15")
+        );
+
+        // A cutoff before the first occurrence's time of day on the start
+        // date leaves no occurrence: the caller's contradiction.
+        let moved = EventPatch {
+            start: Some(EventTime::from_observed(
+                "2026-03-09T10:00:00".to_string(),
+                Some("Europe/Oslo".to_string()),
+            )),
+            ..restated("FREQ=DAILY;UNTIL=20260309T085959Z")
+        };
+        let error = graph_event_from_patch(&moved, read).expect_err("cutoff before the start");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+        );
+    }
+
+    /// An ordered range can still hold no date the pattern selects. A new
+    /// rule like that is `Unsupported`; a start move that empties the stored
+    /// range is refused on `start`. A range holding one selected date is
+    /// written.
+    #[test]
+    fn a_range_with_no_selected_date_is_refused() {
+        let weekly = |start: &str, rrule: &str| EventPatch {
+            recurrence: Some(EventRecurrence {
+                rrule: Some(rrule.to_string()),
+                ..EventRecurrence::default()
+            }),
+            ..utc_start(start)
+        };
+        let error = graph_event_from_patch(
+            &weekly("2026-03-03T12:00:00", "FREQ=WEEKLY;BYDAY=MO;UNTIL=20260304"),
+            CurrentSeries::default(),
+        )
+        .expect_err("Tuesday to Wednesday holds no Monday");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        graph_event_from_patch(
+            &weekly("2026-03-03T12:00:00", "FREQ=WEEKLY;BYDAY=MO;UNTIL=20260309"),
+            CurrentSeries::default(),
+        )
+        .expect("the range reaches a Monday");
+
+        let mut mondays = existing_series("2026-03-02");
+        if let Some(pattern) = mondays.pattern.as_mut() {
+            pattern.kind = Some("weekly".to_string());
+            pattern.days_of_week = Some(vec!["monday".to_string()]);
+        }
+        if let Some(range) = mondays.range.as_mut() {
+            range.kind = Some("endDate".to_string());
+            range.end_date = Some("2026-03-11".to_string());
+        }
+        let series = CurrentSeries {
+            recurrence: Some(&mondays),
+            ..CurrentSeries::default()
+        };
+        let error = graph_event_from_patch(&utc_start("2026-03-10T12:00:00"), series)
+            .expect_err("a Tuesday start leaves no Monday before the end");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+        );
+        let patch = graph_event_from_patch(&utc_start("2026-03-09T12:00:00"), series)
+            .expect("a Monday start holds an occurrence");
+        assert_eq!(range_start(&patch), Some("2026-03-09"));
     }
 
     /// RFC 5545 skips a date the month lacks; Graph's absolute patterns move
