@@ -310,6 +310,16 @@ pub(crate) enum FencedSend {
     Closed,
 }
 
+/// What an inventory page's acknowledgement may make durable; see
+/// [`PagePublisher::publish_inventory`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PageClaim<'a> {
+    /// An ordinary page: its obligations only.
+    Debt,
+    /// The walk's last data page, carrying the walk's completion report.
+    Terminal(&'a bifrost_types::InventoryCoverageReport),
+}
+
 impl PagePublisher {
     /// Both inventory front ends use this projection and fence-before-forward
     /// rule. The caller supplies only its accepted or minted checkpoint.
@@ -319,6 +329,16 @@ impl PagePublisher {
     /// `crate::cursor::lineage`), the page carries the
     /// `Change::MembershipGeneration` at its head and is admitted only while
     /// the scope's lineage names that generation; elsewhere it is ignored.
+    ///
+    /// `claim` decides what the page's acknowledgement may make durable.
+    /// [`PageClaim::Debt`] is every ordinary page: its report's obligations
+    /// are recorded, its completeness is not. A page has walked only a prefix
+    /// of the domain its report names, and no provider coordinate lets it name
+    /// that prefix (Gmail and Graph delta have none), so a `Complete` page
+    /// report over the whole domain would discharge debt on ground the walk had
+    /// not reached. [`PageClaim::Terminal`] is the last data page of a walk
+    /// carrying that walk's completion report, which does describe the whole
+    /// walk.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_inventory<'a>(
         &self,
@@ -330,6 +350,7 @@ impl PagePublisher {
         generation: crate::cursor::WalkGeneration,
         fence: crate::cursor::ScopeFence,
         announced: Option<&bifrost_types::IdentityGeneration>,
+        claim: PageClaim<'_>,
     ) -> Result<InventoryPublication, bifrost_types::AccountError> {
         if checkpoint.is_none() && self.coverage.scope_fence(scope) != fence {
             return Ok(InventoryPublication::Refused(
@@ -369,7 +390,15 @@ impl PagePublisher {
             match self.publish_page_claimed(
                 scope,
                 event,
-                crate::cursor::CoverageClaim::new(batch.coverage.clone(), generation),
+                match claim {
+                    PageClaim::Debt => {
+                        crate::cursor::CoverageClaim::new(batch.coverage.clone(), generation)
+                            .debt_only()
+                    }
+                    PageClaim::Terminal(report) => {
+                        crate::cursor::CoverageClaim::new(report.clone(), generation)
+                    }
+                },
                 fence,
                 &lineage,
             ) {

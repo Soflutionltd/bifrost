@@ -156,8 +156,12 @@ fn inventory_walk(
     // The channel carries `SyncEvent<InventoryEntry>` internally; this walk
     // terminates wholesale on a wire failure, so coverage is COMPLETE except
     // for the per-object obligations `run_inventory` records in the ledger
-    // (a FETCH response missing a data item the entry needs). Those are
-    // attached to the next page and, cumulatively, to `Done`.
+    // (a FETCH response missing a data item the entry needs). A page carries
+    // the obligations recorded since the previous page, and `Done` all of
+    // them. The engine records a page's report as debt only, so a page need
+    // name only its own debt (earlier debt rode earlier pages' claims, and
+    // repeating it would grow every folded receipt quadratically), while
+    // `Done` is the walk's proof and must be cumulative.
     // Abort-on-drop for the same reason as `changes_stream`: a dropped
     // stream must stop the work and release the pooled connection rather
     // than leave a second driver running against the same account.

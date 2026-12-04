@@ -311,7 +311,17 @@ fn checkpoint_free_inventory_checks_the_fence_at_the_send() {
             &id
         });
         let result = publisher
-            .publish_inventory(&scope, &batch, ids, [], None, generation, fence, None)
+            .publish_inventory(
+                &scope,
+                &batch,
+                ids,
+                [],
+                None,
+                generation,
+                fence,
+                None,
+                crate::delivery::PageClaim::Debt,
+            )
             .expect("valid inventory projection");
         assert!(matches!(result, InventoryPublication::Refused(_)));
         assert!(matches!(
@@ -330,6 +340,7 @@ fn checkpoint_free_inventory_checks_the_fence_at_the_send() {
                 generation,
                 h.coverage.scope_fence(&scope),
                 None,
+                crate::delivery::PageClaim::Debt,
             )
             .expect("replacement inventory projection");
         assert!(matches!(result, InventoryPublication::Published));
@@ -478,6 +489,7 @@ fn page_marker_inventory_and_backfill_doors_refuse_a_gate_bound_to_another_ledge
             h.coverage.next_generation(),
             fence,
             None,
+            crate::delivery::PageClaim::Debt,
         )
         .expect("valid inventory projection");
     assert!(matches!(result, InventoryPublication::LedgerMismatch(_)));
@@ -494,6 +506,70 @@ fn page_marker_inventory_and_backfill_doors_refuse_a_gate_bound_to_another_ledge
     assert_eq!(h.coverage.pending_checkpoints(), 1);
     h.control.retire_publication(token);
     assert_eq!(h.coverage.pending_checkpoints(), 0);
+}
+
+/// An ordinary page's acknowledgement records its obligations and never its
+/// completeness: the page walked a prefix while its report names the whole
+/// domain, so a clean early page would otherwise discharge debt the walk had
+/// not reached. Only the terminal claim, the walk's completion report riding
+/// its last data page, proves.
+///
+/// Ablation: building the `Debt` claim from the whole page report makes the
+/// first claim carry the `Complete` proof.
+#[test]
+fn only_a_terminal_page_claim_carries_proof() {
+    let h = delivery_harness(4);
+    let mut receiver = h.subscribe();
+    let (writer_tx, writer_rx) = mpsc::channel(4);
+    drop(writer_rx);
+    let publisher = PagePublisher::new(
+        Arc::clone(&h.delivery),
+        h.control.clone(),
+        writer_tx,
+        CancellationToken::new(),
+    );
+    let scope = CursorScope::Account;
+    let clean = bifrost_types::InventoryCoverageReport::complete(
+        bifrost_types::CoverageDomain::full(scope.clone()),
+    );
+    let batch = bifrost_types::InventoryBatch {
+        items: Vec::new(),
+        removed: Vec::new(),
+        page_boundary: bifrost_types::PageBoundary::Page,
+        server_latency: std::time::Duration::ZERO,
+        bytes_in: 0,
+        checkpoint: bifrost_types::PageCheckpoint::None,
+        coverage: clean.clone(),
+        identity: None,
+    };
+    for (partition, claim, proves) in [
+        ("page", crate::delivery::PageClaim::Debt, false),
+        ("last", crate::delivery::PageClaim::Terminal(&clean), true),
+    ] {
+        let result = publisher
+            .publish_inventory(
+                &scope,
+                &batch,
+                [],
+                [],
+                Some(Delivery::backfill_page(partition)),
+                h.coverage.next_generation(),
+                h.coverage.scope_fence(&scope),
+                None,
+                claim,
+            )
+            .expect("valid inventory projection");
+        assert!(matches!(result, InventoryPublication::Published));
+        let token = receiver
+            .try_recv()
+            .expect("the page was sent")
+            .publication
+            .expect("a checkpoint page carries a token");
+        let crate::cursor::ClaimLookup::Apply(claim) = h.coverage.claim(token) else {
+            panic!("a fresh publication is applied");
+        };
+        assert_eq!(claim.proves(), proves, "{partition}");
+    }
 }
 
 fn backfill_page_event(partition: &str) -> MultiplexerEvent {

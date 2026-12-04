@@ -106,6 +106,12 @@ pub enum RepairResolution {
         key: ObligationKey,
         proof: Box<RegionRepairProof>,
         binding: RepairBinding,
+        /// The proof counts the region's recovered entries as accounted for,
+        /// so it holds only once they reached a consumer: applied without the
+        /// acknowledged publication, it would discharge a region whose
+        /// recovered messages nobody received. Such a resolution waits for
+        /// the acknowledgement as an object `Recovered` does.
+        needs_delivery: bool,
     },
     /// This attempt did not resolve it. Costs one attempt against the lineage.
     Deferred {
@@ -272,6 +278,7 @@ pub(crate) async fn run_repair_pass_observed(
                         key: planned.request.key.clone(),
                         proof: Box::new(proof),
                         binding: planned.binding,
+                        needs_delivery: !entries.is_empty(),
                     },
                 ));
             }
@@ -302,6 +309,7 @@ pub(crate) async fn run_repair_pass_observed(
                         key: planned.request.key.clone(),
                         proof: Box::new(proof),
                         binding: planned.binding,
+                        needs_delivery: false,
                     },
                 ));
             }
@@ -428,7 +436,16 @@ fn validate_object_recovery(
     Ok(entry.id.clone())
 }
 
-/// Publish recovered ids as ordinary `Created` signals.
+/// One scope's recovered ids, handed to the writer to publish.
+#[derive(Debug)]
+pub(crate) struct RepairPublication {
+    pub(crate) delivery: Arc<ChangeDelivery>,
+    pub(crate) scope: CursorScope,
+    pub(crate) ids: Vec<bifrost_types::ObjectId>,
+}
+
+/// Publish recovered ids as ordinary `Created` signals. Mint, broadcast, and
+/// answer the token only if a numbered receiver took it.
 ///
 /// Ids only, exactly as a successful inventory walk publishes them. Nothing
 /// here carries object state, which is what keeps repair free of the
@@ -439,15 +456,6 @@ fn validate_object_recovery(
 /// residual obligations for whichever ids did not land. Ids from another scope
 /// ride their own event and their own publication - an event carries exactly
 /// the ids its `scope` field names.
-/// One scope's recovered ids, handed to the writer to publish.
-#[derive(Debug)]
-pub(crate) struct RepairPublication {
-    pub(crate) delivery: Arc<ChangeDelivery>,
-    pub(crate) scope: CursorScope,
-    pub(crate) ids: Vec<bifrost_types::ObjectId>,
-}
-
-/// Mint, broadcast, and answer the token only if a numbered receiver took it.
 ///
 /// Called only from inside the writer's own turn, with no await from the mint
 /// to the send: the resolutions are parked under the token before that turn

@@ -358,6 +358,40 @@ async fn a_return_to_an_earlier_generation_does_not_revive_its_writes() {
     );
 }
 
+/// A walk resumed from an acknowledged position walked only the suffix after
+/// it, while its completion report names the whole scope, so its terminal
+/// claim records debt and no proof; the same completion from a walk that
+/// started at the beginning proves.
+///
+/// Ablation: dropping the `resumed` check makes the resumed walk prove.
+#[tokio::test]
+async fn a_resumed_walk_proves_nothing() {
+    for resumed in [None, Some(cursor(b"G2"))] {
+        let (mut h, _) = Harness::seeded().await;
+        let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+        account.cursor_identity = Some(classify);
+        h.fusion()
+            .run_stream_with(
+                Some(&account),
+                scope(),
+                empty_walk(G, b"G3"),
+                resumed.as_ref(),
+            )
+            .await
+            .expect("walk");
+        let token = h
+            .drain()
+            .iter()
+            .rev()
+            .find_map(|event| event.ack_token().cloned())
+            .expect("the completion carries a token");
+        let crate::cursor::ClaimLookup::Apply(claim) = h.coverage.claim(token) else {
+            panic!("the completion's claim is outstanding");
+        };
+        assert_eq!(claim.proves(), resumed.is_none(), "resumed: {resumed:?}");
+    }
+}
+
 /// A resumed walk whose selection is no longer its input cursor's generation
 /// would skip the new generation's prefix. It publishes nothing, begins
 /// nothing, and asks for the fresh walk a restart runs.

@@ -282,9 +282,10 @@ pub struct CoverageClaim {
     /// publication supersedes an older outstanding one for acknowledgement
     /// purposes, the survivor has to absorb the superseded claim or the
     /// control path stops waiting for it while its obligations are quietly
-    /// discarded. Within one inventory walk reports are cumulative and this is
-    /// harmless duplication; across backfill partitions it is the only thing
-    /// that keeps partition A's debt alive when B supersedes it.
+    /// discarded. Within one inventory walk a page may name only its own
+    /// obligations, so folding is what keeps an earlier page's debt alive when
+    /// a later page supersedes it; across backfill partitions it is what keeps
+    /// partition A's debt alive when B supersedes it.
     ///
     /// Each report keeps the generation of the walk that produced it. Folded
     /// and carried reports come from other publications, often other walks,
@@ -374,6 +375,13 @@ impl CoverageClaim {
     #[must_use]
     fn is_empty(&self) -> bool {
         self.reports.is_empty()
+    }
+
+    /// Whether acknowledging this claim records any proof: whether it holds a
+    /// `Complete` report.
+    #[must_use]
+    pub fn proves(&self) -> bool {
+        self.reports.iter().any(|report| report.is_complete())
     }
 }
 

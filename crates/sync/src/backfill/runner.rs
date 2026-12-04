@@ -52,7 +52,7 @@ use bifrost_types::{
 };
 use futures::stream::StreamExt;
 
-use crate::delivery::{EventScope, InventoryPublication};
+use crate::delivery::{EventScope, InventoryPublication, PageClaim};
 use crate::error::Error;
 use crate::inventory_walk::{InventoryWalk, PageVerdict};
 
@@ -339,6 +339,14 @@ impl BackfillRunner {
             fence: walk_fence,
             backfill_floor,
         };
+        let mint = PageMint {
+            scope: scope.clone(),
+            partition: partition_key.clone(),
+            envelope_version,
+            generation,
+            walk_fence,
+        };
+        let mut held: Option<HeldPage> = None;
         // Every page of this pass is judged against `walk_fence`, the scope
         // fence the WALK started under, never against a reading taken here. A
         // reset that closes between the orchestrator's own fence check and this
@@ -384,6 +392,21 @@ impl BackfillRunner {
             let Some(event) = next else { break };
             match event {
                 bifrost_types::InventoryEvent::Batch(batch) => {
+                    // A successor exists, so the held page was not the last:
+                    // it goes out debt-only, and before this page is judged,
+                    // because a barrier here records the last ACCEPTED
+                    // checkpoint as its resume point.
+                    if let Some(page) = held.take() {
+                        page.publish(
+                            &mint,
+                            publisher,
+                            live,
+                            &mut admission,
+                            &mut walk,
+                            PageClaim::Debt,
+                        )
+                        .await?;
+                    }
                     if let Err(violation) = batch.validate_boundary() {
                         let error = crate::engine_errors::batch_boundary_violation(
                             violation,
@@ -426,6 +449,7 @@ impl BackfillRunner {
                             generation,
                             walk_fence,
                             batch.identity.as_ref(),
+                            PageClaim::Debt,
                         )? {
                             InventoryPublication::Refused(claim) => {
                                 if let Err(error) = crate::inventory_walk::record_refused_debt(
@@ -462,88 +486,15 @@ impl BackfillRunner {
                         });
                     }
                     walk.warn_coverage(delivery, &scope, &batch.coverage, verdict, false);
-                    // Forward the page as a synthetic Batch carrying a
-                    // BackfillCheckpoint. Durable persistence awaits the
-                    // consumer ack (see module docs); the runner never
-                    // writes to CheckpointStore.
-                    {
-                        // FLOW CONTROL, and it belongs exactly here: after the
-                        // page has been read off the provider stream and BEFORE
-                        // it is registered. Parking here stops the stream being
-                        // polled again, so the account is not asked for the next
-                        // page while `lane_capacity` are unanswered.
-                        //
-                        // Before the registration and not after, because the
-                        // registration IS the capacity: waiting afterwards would
-                        // be waiting on a bound this page has already consumed.
-                        // The wait also hands the account's scheduler admission
-                        // back for its duration, so a parked cold start is not
-                        // sitting on the permit polling needs.
-                        if let Some(pass) = admission.take() {
-                            match pass.wait_for_capacity().await {
-                                Ok(pass) => admission = Some(pass),
-                                // The account is detaching. Publishing now would
-                                // broadcast into a teardown; the partition fails,
-                                // the scope stays Pending, and the next attach
-                                // re-walks it.
-                                Err(crate::engine::backfill_bound::WaitFailed::ShuttingDown) => {
-                                    return Err(Error::ShuttingDown);
-                                }
-                                // Transient scheduler pressure. Same treatment as
-                                // any other refused admission on a repeating work
-                                // path: fail the partition, leave the scope
-                                // Pending, come back on the rescan ramp.
-                                Err(crate::engine::backfill_bound::WaitFailed::Refused(error)) => {
-                                    return Err(error);
-                                }
-                            }
-                        }
-                        let bf = BackfillCheckpoint {
-                            scope: scope.clone(),
-                            partition: partition_key.clone(),
-                            progress_marker: None,
-                            progress: BackfillProgress {
-                                items_done: seen_total,
-                                items_estimated: None,
-                            },
-                            envelope_version,
-                        };
-                        // Accept only the minted positional checkpoint; the
-                        // publisher registers it and its claim in one transition.
-                        let expected = Checkpoint::Backfill(bf);
-                        walk.accept(Some(expected.clone()));
-                        let refused = match publisher.publish_inventory(
-                            &scope,
-                            &batch,
-                            kept.iter().map(|entry| &entry.id),
-                            kept_removed.iter().copied(),
-                            Some(expected),
-                            generation,
-                            walk_fence,
-                            batch.identity.as_ref(),
-                        )? {
-                            InventoryPublication::Published | InventoryPublication::Undelivered => {
-                                None
-                            }
-                            InventoryPublication::Refused(claim) => {
-                                Some((claim, Error::Superseded))
-                            }
-                            // A wiring fault: the walk stops rather than
-                            // pulling page after page into a foreign gate.
-                            InventoryPublication::LedgerMismatch(claim) => {
-                                Some((claim, Error::DeliveryLedgerMismatch))
-                            }
-                        };
-                        if let Some((claim, error)) = refused {
-                            if let Err(error) =
-                                crate::inventory_walk::record_refused_debt(Some(writer_tx), claim)
-                                    .await
-                            {
-                                tracing::warn!(%error, "could not record refused page debt");
-                            }
-                            return Err(error);
-                        }
-                    }
+                    // The page is HELD rather than published: only the walk's
+                    // completion knows whether it was the last data page, and
+                    // the last one carries the completion's report as the
+                    // walk's proof. A page published at once could only ever
+                    // carry debt, and a separate proof-only publication after
+                    // the last page would let a receiver that never saw that
+                    // page acknowledge the proof. Its seen count is taken now,
+                    // so its checkpoint names this page's position.
+                    held = Some(HeldPage { batch, seen_total });
                 }
                 bifrost_types::InventoryEvent::Done(completion) => {
                     // The same contract check every page gets. The runner mints
@@ -559,6 +510,12 @@ impl BackfillRunner {
                             bifrost_types::AccountOperation::SyncInventory,
                             &scope,
                         );
+                        // The held page was really seen and is still owed to
+                        // the consumer; only the completion is untrustworthy.
+                        if let Some(page) = held.take() {
+                            flush_debt(page, &mint, publisher, live, &mut admission, &mut walk)
+                                .await;
+                        }
                         delivery
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
                         return Err(Error::Account(error));
@@ -581,9 +538,31 @@ impl BackfillRunner {
                     )
                     .is_err()
                     {
+                        if let Some(page) = held.take() {
+                            flush_debt(page, &mint, publisher, live, &mut admission, &mut walk)
+                                .await;
+                        }
                         return Err(Error::Superseded);
                     }
                     end = Some(completion.end);
+                    // A barrier in the completion records the last ACCEPTED
+                    // checkpoint as its resume point, so the held page is
+                    // accepted (published debt-only) before it is judged. Only
+                    // a completion without a barrier can prove, and judging
+                    // one cannot stop the walk.
+                    if completion.coverage.has_barrier()
+                        && let Some(page) = held.take()
+                    {
+                        page.publish(
+                            &mint,
+                            publisher,
+                            live,
+                            &mut admission,
+                            &mut walk,
+                            PageClaim::Debt,
+                        )
+                        .await?;
+                    }
                     let verdict = walk
                         .judge(&completion.coverage, publisher, generation, &stamp)
                         .await?;
@@ -591,6 +570,21 @@ impl BackfillRunner {
                     if verdict == PageVerdict::Stop {
                         scope_walk = ScopeWalkStep::StopScopeWalk;
                         break;
+                    }
+                    // The last data page carries the completion's report, the
+                    // one report that describes everything this walk covered:
+                    // its acknowledgement is the walk's proof. A partition
+                    // with no data page proves nothing, as before.
+                    if let Some(page) = held.take() {
+                        page.publish(
+                            &mint,
+                            publisher,
+                            live,
+                            &mut admission,
+                            &mut walk,
+                            PageClaim::Terminal(&completion.coverage),
+                        )
+                        .await?;
                     }
                     if !completion.coverage.is_complete() && !verdict.crossed() {
                         // The terminal summary has no checkpoint of its own to
@@ -616,6 +610,9 @@ impl BackfillRunner {
                     break;
                 }
                 bifrost_types::InventoryEvent::Terminated(err) => {
+                    if let Some(page) = held.take() {
+                        flush_debt(page, &mint, publisher, live, &mut admission, &mut walk).await;
+                    }
                     delivery.publish_terminated(EventScope::Cursor(scope.clone()), err.clone());
                     return Err(Error::Account(err));
                 }
@@ -631,6 +628,18 @@ impl BackfillRunner {
                 bifrost_types::InventoryEvent::Progress(_) => {}
                 _ => {}
             }
+        }
+        // A stream that ended without `Done` still owes its last page.
+        if let Some(page) = held.take() {
+            page.publish(
+                &mint,
+                publisher,
+                live,
+                &mut admission,
+                &mut walk,
+                PageClaim::Debt,
+            )
+            .await?;
         }
         // Every completion sets `end` before its `break`, so `None` here means
         // the stream ended with neither `Done` nor `Terminated`. Nothing proved
@@ -663,6 +672,132 @@ impl BackfillRunner {
                 }
             },
         })
+    }
+}
+
+/// What every page of one partition pass is minted and published under.
+struct PageMint {
+    scope: CursorScope,
+    partition: bifrost_types::Partition,
+    envelope_version: bifrost_types::TraitEnvelopeVersion,
+    generation: crate::cursor::WalkGeneration,
+    walk_fence: crate::cursor::ScopeFence,
+}
+
+/// A judged, accepted-for-delivery page waiting to learn whether it is the
+/// walk's last.
+struct HeldPage {
+    batch: bifrost_types::InventoryBatch,
+    /// Entries observed up to and including this page.
+    seen_total: u64,
+}
+
+impl HeldPage {
+    /// Forward the page as a synthetic Batch carrying a BackfillCheckpoint.
+    /// Durable persistence awaits the consumer ack (see module docs); the
+    /// runner never writes to CheckpointStore.
+    async fn publish(
+        self,
+        mint: &PageMint,
+        publisher: &crate::delivery::PagePublisher,
+        live: &LiveSupersedes,
+        admission: &mut Option<crate::engine::backfill_bound::BackfillAdmission<'_>>,
+        walk: &mut InventoryWalk,
+        claim: PageClaim<'_>,
+    ) -> Result<(), Error> {
+        // FLOW CONTROL, and it belongs exactly here: after the page has been
+        // read off the provider stream and BEFORE it is registered. Parking
+        // here stops the stream being polled again, so the account is not
+        // asked for the next page while `lane_capacity` are unanswered. The
+        // held page adds one page of lookahead per running partition, never
+        // an unbounded one: the stream is not polled again until this returns.
+        //
+        // Before the registration and not after, because the registration IS
+        // the capacity: waiting afterwards would be waiting on a bound this
+        // page has already consumed. The wait also hands the account's
+        // scheduler admission back for its duration, so a parked cold start is
+        // not sitting on the permit polling needs.
+        if let Some(pass) = admission.take() {
+            match pass.wait_for_capacity().await {
+                Ok(pass) => *admission = Some(pass),
+                // The account is detaching. Publishing now would broadcast
+                // into a teardown; the partition fails, the scope stays
+                // Pending, and the next attach re-walks it.
+                Err(crate::engine::backfill_bound::WaitFailed::ShuttingDown) => {
+                    return Err(Error::ShuttingDown);
+                }
+                // Transient scheduler pressure. Same treatment as any other
+                // refused admission on a repeating work path: fail the
+                // partition, leave the scope Pending, come back on the rescan
+                // ramp.
+                Err(crate::engine::backfill_bound::WaitFailed::Refused(error)) => {
+                    return Err(error);
+                }
+            }
+        }
+        let (kept, kept_removed) =
+            filter_inventory_supersedes(&self.batch.items, &self.batch.removed, live);
+        let bf = BackfillCheckpoint {
+            scope: mint.scope.clone(),
+            partition: mint.partition.clone(),
+            progress_marker: None,
+            progress: BackfillProgress {
+                items_done: self.seen_total,
+                items_estimated: None,
+            },
+            envelope_version: mint.envelope_version,
+        };
+        // Accept only the minted positional checkpoint; the publisher
+        // registers it and its claim in one transition.
+        let expected = Checkpoint::Backfill(bf);
+        walk.accept(Some(expected.clone()));
+        let refused = match publisher.publish_inventory(
+            &mint.scope,
+            &self.batch,
+            kept.iter().map(|entry| &entry.id),
+            kept_removed.iter().copied(),
+            Some(expected),
+            mint.generation,
+            mint.walk_fence,
+            self.batch.identity.as_ref(),
+            claim,
+        )? {
+            InventoryPublication::Published | InventoryPublication::Undelivered => None,
+            InventoryPublication::Refused(claim) => Some((claim, Error::Superseded)),
+            // A wiring fault: the walk stops rather than pulling page after
+            // page into a foreign gate.
+            InventoryPublication::LedgerMismatch(claim) => {
+                Some((claim, Error::DeliveryLedgerMismatch))
+            }
+        };
+        if let Some((claim, error)) = refused {
+            if let Err(error) =
+                crate::inventory_walk::record_refused_debt(Some(&publisher.writer), claim).await
+            {
+                tracing::warn!(%error, "could not record refused page debt");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+/// Publish a held page debt-only on a path that is already failing the
+/// partition with its own error, which is the one reported. A refused flush
+/// leaves the attempt incomplete, and the partition is re-walked.
+async fn flush_debt(
+    page: HeldPage,
+    mint: &PageMint,
+    publisher: &crate::delivery::PagePublisher,
+    live: &LiveSupersedes,
+    admission: &mut Option<crate::engine::backfill_bound::BackfillAdmission<'_>>,
+    walk: &mut InventoryWalk,
+) {
+    if let Err(error) = page
+        .publish(mint, publisher, live, admission, walk, PageClaim::Debt)
+        .await
+    {
+        tracing::warn!(%error, "could not publish the held inventory page");
     }
 }
 

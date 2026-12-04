@@ -244,18 +244,26 @@ impl std::fmt::Display for BatchBoundaryError {
 
 impl std::error::Error for BatchBoundaryError {}
 
-/// One page of an inventory walk, plus what the walk PROVED up to here.
+/// One page of an inventory walk, plus what the walk OWES up to here.
 ///
 /// Distinct from `Batch<InventoryEntry>` because a page of an enumeration has
 /// to say more than a page of anything else: an advancing checkpoint must name
-/// every unresolved obligation preceding it, in the same event, or the
-/// checkpoint certifies coverage it does not have.
+/// every unresolved obligation preceding it that no earlier page named, in the
+/// same event, or the checkpoint certifies coverage it does not have.
 ///
-/// `coverage` describes THIS batch and everything before it, not just this
-/// batch. Obligations ride checkpoint-bearing batches rather than only the
-/// terminal completion because Graph and `BackfillRunner` both advance
-/// per page - waiting for `Done` would let a page checkpoint become durable
-/// across a gap it never declared.
+/// Obligations ride checkpoint-bearing batches rather than only the terminal
+/// completion because Graph and `BackfillRunner` both advance per page -
+/// waiting for `Done` would let a page checkpoint become durable across a gap
+/// it never declared. A page may repeat earlier pages' obligations, but need
+/// not: each page's debt rides its own claim.
+///
+/// A page's report is DEBT, never proof. Its domain names the whole partition
+/// or scope while the walk has covered only a prefix of it, so `bifrost-sync`
+/// records a page's obligations and ignores its completeness. Only the walk's
+/// [`InventoryCompletion`] can prove, so ITS coverage must be cumulative over
+/// the whole walk: every obligation any page raised that the walk did not
+/// resolve. A walk resumed from an acknowledged position proves nothing, since
+/// it walked only the suffix after it.
 ///
 /// `checkpoint` is a [`PageCheckpoint`], not an `Option<Checkpoint>`, so a page
 /// whose coverage holds a barrier cannot be read as an ordinary advancing page:

@@ -273,7 +273,15 @@ pub(super) async fn apply_repair_resolutions(
                 key,
                 proof,
                 binding,
+                needs_delivery,
             } => {
+                if needs_delivery && !published_and_acknowledged {
+                    // The proof accounts for recovered entries no consumer
+                    // received: the region stays owed, as an undelivered
+                    // object recovery does.
+                    candidate.record_attempt(&key, crate::repair::DEFAULT_REPAIR_BUDGET);
+                    continue;
+                }
                 apply_replacement(
                     &mut candidate,
                     coverage,

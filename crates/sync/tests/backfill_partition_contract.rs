@@ -237,6 +237,134 @@ async fn a_completion_whose_checkpoint_disagrees_with_its_coverage_fails_the_par
     assert_contract_violation(run(vec![done]).await, "a mislabelled completion");
 }
 
+/// Run a partition of clean pages ending in `done`, and return whether the
+/// outstanding claim of the last page the consumer can acknowledge proves
+/// anything.
+async fn last_claim_proves(done: InventoryCompletion) -> bool {
+    let scope = CursorScope::Account;
+    let page = || {
+        InventoryEvent::Batch(InventoryBatch {
+            removed: Vec::new(),
+            items: Vec::new(),
+            page_boundary: PageBoundary::Page,
+            server_latency: Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: PageCheckpoint::None,
+            coverage: InventoryCoverageReport::complete(CoverageDomain::full(scope.clone())),
+            identity: None,
+        })
+    };
+    let events = vec![page(), page(), InventoryEvent::Done(done)];
+    let mut stub = StubAccount::new(vec![scope.clone()]);
+    let events = Arc::new(std::sync::Mutex::new(Some(events)));
+    stub.partition_hook = Some(Arc::new(move |_, _| {
+        events
+            .lock()
+            .expect("events lock")
+            .take()
+            .expect("one partition")
+    }));
+    let account: Arc<dyn Account> = Arc::new(stub);
+    let (tx, _rx) = tokio::sync::broadcast::channel(16);
+    let delivery = Arc::new(ChangeDelivery::new(tx));
+    let (boundary, _view) = bifrost_sync::Boundary::new();
+    let (priority, _p) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _b) = tokio::sync::watch::channel(None);
+    let control = bifrost_sync::SyncControl::new(
+        bifrost_types::AccountId("partition-proof".into()),
+        boundary,
+        priority,
+        bandwidth,
+    );
+    let (writer_tx, writer_task) = bifrost_sync::engine::writer::WriterHandle::spawn(
+        bifrost_types::AccountId("partition-proof".into()),
+        Arc::new(bifrost_sync::InMemoryCheckpointStore::new()),
+        control.clone(),
+        4,
+    );
+    writer_task.abort();
+    let publisher = PagePublisher::new(
+        Arc::clone(&delivery),
+        control.clone(),
+        writer_tx,
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let mut receiver = delivery.subscribe(Some(control), Arc::clone(publisher.coverage()));
+    let live = LiveSupersedes::new();
+    BackfillRunner::run_partition(
+        account.as_ref(),
+        scope,
+        InventoryPartition::Full,
+        &live,
+        bifrost_types::TraitEnvelopeVersion::new(1),
+        &publisher,
+        walk_generation(0),
+        None,
+        bifrost_sync::cursor::PendingCoverage::initial_fence(),
+        None,
+    )
+    .await
+    .expect("the partition runs");
+    let mut last = None;
+    while let Ok(event) = receiver.try_recv() {
+        if let Some(token) = event.ack_token() {
+            last = Some(token.clone());
+        }
+    }
+    match publisher
+        .coverage()
+        .claim(last.expect("the pages carried tokens"))
+    {
+        bifrost_sync::cursor::ClaimLookup::Apply(claim) => claim.proves(),
+        other => panic!("the newest page is applied, got {other:?}"),
+    }
+}
+
+/// Every page of a backfill walk reports `Complete` over the whole partition,
+/// though each has walked only a prefix of it. Only the completion describes
+/// the whole walk, so only the completion decides whether the walk proves: it
+/// rides the last data page. A clean page proves nothing by itself, so a walk
+/// whose completion is degraded publishes no proof at all.
+///
+/// Ablation: publishing pages with their own report as the claim makes the
+/// degraded walk's last claim prove.
+#[tokio::test]
+async fn only_the_completion_decides_whether_a_backfill_walk_proves() {
+    let scope = CursorScope::Account;
+    assert!(
+        last_claim_proves(InventoryCompletion::complete(
+            CoverageDomain::full(scope.clone()),
+            None,
+            PartitionEnd::Exhausted,
+        ))
+        .await,
+        "a clean completion proves on the last page"
+    );
+    let degraded = InventoryCoverageReport::degraded(
+        CoverageDomain::full(scope.clone()),
+        vec![InventoryObligation::Object {
+            key: ObligationKey(b"lost".to_vec()),
+            id: bifrost_types::ObjectId("lost".into()),
+            error: AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::Malformed {
+                detail: DiagnosticText::support_only("unreadable"),
+            }))
+            .try_build()
+            .expect("valid account error classification"),
+            repair: Vec::new(),
+        }],
+    );
+    assert!(
+        !last_claim_proves(InventoryCompletion {
+            checkpoint: PageCheckpoint::None,
+            coverage: degraded,
+            end: PartitionEnd::Exhausted,
+            identity: None,
+        })
+        .await,
+        "clean pages under a degraded completion prove nothing"
+    );
+}
+
 // Mint test proof orders through the same owner as production walks.
 fn walk_generation(value: u64) -> bifrost_sync::cursor::WalkGeneration {
     let coverage = bifrost_sync::cursor::PendingCoverage::new();

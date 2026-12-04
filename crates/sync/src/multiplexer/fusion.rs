@@ -479,13 +479,26 @@ impl InventoryFusion {
                             checkpoint: Some(cp),
                             publication: None,
                         };
+                        // A walk resumed from an acknowledged position walked
+                        // only the suffix after it, while its report names the
+                        // whole domain: proving it would discharge debt behind
+                        // the resume point (a waived barrier a previous
+                        // invocation crossed, say) that this walk never
+                        // re-enumerated. It records debt only; the next walk
+                        // from the domain's start is what proves.
+                        let claim = crate::cursor::CoverageClaim::new(
+                            completion.coverage.clone(),
+                            self.generation,
+                        );
+                        let claim = if resumed.is_some() {
+                            claim.debt_only()
+                        } else {
+                            claim
+                        };
                         match self.publisher.publish_page_claimed(
                             &scope,
                             me,
-                            crate::cursor::CoverageClaim::new(
-                                completion.coverage.clone(),
-                                self.generation,
-                            ),
+                            claim,
                             fence,
                             &crate::cursor::coverage::LineageClaim::Announcing(announced.clone()),
                         ) {
@@ -741,6 +754,7 @@ impl InventoryFusion {
             self.generation,
             fence,
             announced,
+            crate::delivery::PageClaim::Debt,
         )
     }
 

@@ -2582,6 +2582,42 @@ async fn definitive_irrelevance_discharges_without_publishing() {
     writer.await.expect("writer exits");
 }
 
+/// A region proof that accounts for recovered entries holds only once those
+/// entries reached a consumer. Applied without the acknowledged publication it
+/// stays owed and costs an attempt; the same proof with nothing to deliver
+/// discharges at once.
+///
+/// Ablation: dropping the `needs_delivery` check in the writer discharges the
+/// first entry.
+#[tokio::test]
+async fn an_undelivered_region_recovery_does_not_discharge() {
+    let (account, store, coverage, tx, writer) = writer_harness();
+    for (name, needs_delivery, discharged) in [("recovered", true, false), ("empty", false, true)] {
+        seed_debt(&tx, &coverage, name).await;
+        let key = bifrost_types::ObligationKey(name.as_bytes().to_vec());
+        apply_repair(
+            &tx,
+            vec![crate::repair::RepairResolution::Replaced {
+                key: key.clone(),
+                proof: Box::new(bifrost_types::RegionRepairProof::ExactReplay),
+                binding: binding_of(&tx, &key).await,
+                needs_delivery,
+            }],
+            None,
+        )
+        .await;
+        let ledger = store.get_ledger(&account).await.expect("ledger");
+        assert_eq!(
+            !ledger.entry(&key).expect("entry").is_open(),
+            discharged,
+            "{name}"
+        );
+    }
+
+    drop(tx);
+    writer.await.expect("writer exits");
+}
+
 /// Deferrals spend the lineage budget and land on `OperatorBlocked` - never
 /// on a discharge, and never on a waiver. A counter running out is evidence
 /// that retrying is not working, not a decision about acceptable loss.
@@ -2650,6 +2686,7 @@ async fn repeated_stalled_splits_exhaust_the_lineage() {
                     authority: "test".into(),
                 }),
                 binding: binding_of(&tx, &current).await,
+                needs_delivery: false,
             }],
             None,
         )

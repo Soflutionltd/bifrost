@@ -1569,7 +1569,7 @@ impl DebtLedger {
             //
             // An EQUAL generation discharges, by decision. Same-walk reports
             // are not ordered against each other, and need not be, in either
-            // order. A walk's reports are cumulative, so a later clean report
+            // order. A walk's completion is cumulative, so a later clean report
             // of the same walk that omits a gap says the walk resolved it. And
             // an earlier same-walk proof of D that meets debt the walk raised
             // in D afterwards (retained, then swept on another proof) can only
@@ -1583,8 +1583,12 @@ impl DebtLedger {
             // scope) discharges debt it never reached at ANY generation,
             // the next walk's as easily as this one's - and it would strand
             // a barrier a split proof at the binding generation clears. The
-            // safety property lives with the producer: a Complete domain
-            // must be covered by what the acknowledged enumeration walked.
+            // safety property is that a Complete domain is covered by what
+            // the acknowledged enumeration walked, and the engine enforces it
+            // where claims are built rather than here: a page's report is
+            // recorded as debt only, and only a walk's cumulative completion,
+            // from a walk that began at the domain's start, reaches this
+            // function as proof (`PagePublisher::publish_inventory`).
             // Split residue, which is NOT the planning walk's observation, is
             // stamped above it instead (`replace_obligation`).
             if index.covers(entry.generation, &entry.domain) {

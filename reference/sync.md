@@ -4727,7 +4727,13 @@ Region discharge needs proof, never just entries. `RegionRepairProof` is
 `ExactReplay` (identity-checked: the account consumed the exact region its own
 token named), `CoveredBy` (checked with `CoverageDomain::covers`), or
 `Partitioned` (the account asserts the split where the extent is opaque and the
-lattice cannot do set algebra over it).
+lattice cannot do set algebra over it). A `RegionRecovered` with entries has a
+proof that counts those entries as accounted for, so its
+`RepairResolution::Replaced` carries `needs_delivery` and waits for the
+acknowledged publication exactly as an object recovery does: without it, the
+region stays owed and the pass costs an attempt. A proof-only `Replaced`, or a
+recovery with no entries, applies at once. Pinned by
+`an_undelivered_region_recovery_does_not_discharge`.
 
 Retry budgets accrue per LINEAGE, counting completed outcomes only. A crash
 after provider work but before acknowledgement must cost a repeated attempt, not
@@ -4907,7 +4913,7 @@ Pinned by `a_split_residue_is_not_discharged_by_its_own_proofs` and
 `a_split_residue_outlives_a_walk_issued_before_it`.
 
 A proof discharges an entry at an EQUAL generation, by decision, in either
-order. A walk's reports are cumulative, so a later clean report of the same
+order. A walk's completion is cumulative, so a later clean report of the same
 walk that omits a gap says the walk resolved it; and an earlier same-walk
 proof of a domain that meets debt the walk raised there afterwards (kept
 alive by another target, then swept on another proof) can only arise if the
@@ -4916,8 +4922,34 @@ the hazard the question points at, a `Complete` domain that claims more than
 the acknowledged enumeration walked (a prefix, or a resumed suffix, reported
 over the whole scope), which discharges debt it never reached at a newer
 generation as easily as at an equal one, and it would strand a barrier that a
-split proof at the binding generation clears. Soundness rests on the producer:
-a `Complete` domain must be covered by what the acknowledged walk covered.
+split proof at the binding generation clears. Soundness rests on what may
+prove, and that is settled once, in the engine, rather than per producer:
+
+- **A page never proves.** A page has walked a prefix of the domain its report
+  names, and no provider coordinate lets it name that prefix (Gmail and Graph
+  delta have none), so `PagePublisher::publish_inventory` records an ordinary
+  page's report as debt only (`PageClaim::Debt`, the report through
+  `CoverageClaim::debt_only`).
+- **Only a walk's completion proves**, and only for a walk that began at the
+  domain's start. The producer contract is that the completion report is
+  cumulative over the whole walk (`InventoryBatch` coverage doc). Fusion
+  publishes it on the terminal `Done`, recording debt only when the walk was
+  resumed from an acknowledged position, which walked a suffix while naming the
+  whole scope. The backfill runner HOLDS each page until the next stream event
+  and publishes the last data page with the completion's report
+  (`PageClaim::Terminal`), so the proof reaches only a receiver that also got
+  the walk's last data page; a separate proof-only publication after it would
+  let a receiver that never saw that page acknowledge the proof. A partition
+  with no data page proves nothing. A completion holding a barrier flushes the
+  held page debt-only before it is judged, because the barrier records the last
+  accepted checkpoint as its resume point.
+
+Pinned by `only_a_terminal_page_claim_carries_proof`,
+`only_the_completion_decides_whether_a_backfill_walk_proves` and
+`a_resumed_walk_proves_nothing`. What this does not settle: an acknowledgement
+proves that the acknowledging receiver committed the publication it names, not
+the walk's earlier pages, so a receiver that joined mid-walk can acknowledge a
+completion over pages another receiver lost.
 
 Restart seeds the allocator from durable rows only, so a receipt the previous
 attachment minted can carry a generation this attachment issues again. No

@@ -356,7 +356,24 @@ pub(crate) fn inventory_batch(
 ///
 /// The domain is the whole scope: a Graph delta enumeration walks the scope in
 /// one logical pass, paging through it, rather than serving engine-chosen
-/// partitions.
+/// partitions. A page's report over the whole scope is not an over-claim the
+/// engine acts on, because it records a page's report as debt only; the
+/// walk's `Done` is its one proof. That `Done` carries only the final page's
+/// obligations, which is cumulative only because the one obligation this walk
+/// raises (an id-less value's barrier) ends the walk on the page that raised
+/// it, so a walk that reaches `Done` raised nothing earlier. A walk that went
+/// on past an obligation would have to accumulate them.
+///
+/// An events scope is a calendarView delta over a window anchored at the walk's
+/// start, so two fresh walks of one scope enumerate different windows under one
+/// `Full` domain, and a later walk's proof discharges debt in a day that has
+/// since left the window. That is deliberate. The scope IS the rolling window
+/// the consumer syncs, and the event that aged out is no longer in the view an
+/// Outlook user sees, so it is no longer owed. A `TimeRange` domain would
+/// instead leave that debt open for ever (the window only moves forward),
+/// withholding the scope's completion and repair over an event nobody can see.
+/// This holds where the clean walk installs the new window as the scope's
+/// view, as the fusion walk's change cursor does.
 pub(crate) fn coverage_of(
     scope: &CursorScope,
     obligations: &[bifrost_types::InventoryObligation],
