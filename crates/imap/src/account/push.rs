@@ -125,14 +125,19 @@ pub(crate) fn push_subscribe(
     scopes: Vec<CursorScope>,
 ) -> AccountFuture<Result<bifrost_types::PushSubscription, AccountError>> {
     Box::pin(async move {
-        // Drawn before anything is admitted, so a failing entropy source
-        // leaves the subscription set untouched.
-        let handle = new_push_handle()?;
+        // An empty request covers nothing and is the caller's mistake, the
+        // one `Err` the trait reserves for it (Graph and JMAP answer alike).
+        if scopes.is_empty() {
+            return Err(super::error::malformed(
+                "push_subscribe called with no scopes",
+                AccountOperation::PushSubscribe,
+            ));
+        }
         // Batch item ids are submission positions, per the cross-crate
         // contract in `reference/error-model.md`.
         let expected: Vec<_> = (0..scopes.len()).map(SubmissionIndex).collect();
         let mut outcomes = BatchOutcomeBuilder::new();
-        let accepted = {
+        let (subscription, inserted) = {
             let mut subscriptions = account
                 .push
                 .scopes
@@ -204,44 +209,56 @@ pub(crate) fn push_subscribe(
                     outcomes.push_failed(item, idle_budget_error());
                 }
             }
-            if !accepted.is_empty() {
-                subscriptions
-                    .by_handle
-                    .insert(handle.0.clone(), accepted.clone());
-                subscriptions.version = subscriptions.version.wrapping_add(1);
-            }
-            accepted
-        };
-        // Only an accepted scope changes the subscription set. A bump for an
-        // all-refused subscribe would wake every live worker to re-choose an
-        // unchanged assignment, cancelling its IDLE round for nothing.
-        if !accepted.is_empty() {
-            account.push.bump_generation();
-        }
-        let outcomes = outcomes.finalize(&expected).map_err(|error| {
-            account_error_with(
-                crate::Error::Internal {
-                    kind: crate::error::InternalFailure::Invariant(error.to_string()),
-                    mid_exchange: None,
-                },
-                ImapErrorContext::operation(AccountOperation::PushSubscribe),
-            )
-        })?;
-        // No handle when nothing was accepted: a handle bifrost-sync records
-        // would claim coverage this account is not providing, and there is
-        // nothing for the matching unsubscribe to tear down.
-        bifrost_types::PushSubscription::new((!accepted.is_empty()).then_some(handle), outcomes)
-            .map_err(|failure| {
+            // Everything fallible - closing the ledger, drawing the handle,
+            // building the answer - happens BEFORE the insert, so an `Err`
+            // always means nothing was committed: an insert ahead of a
+            // failure would leave a watch the caller holds no handle for. It
+            // all stays inside this lock interval, so admission and insert
+            // still see the same subscription set.
+            let outcomes = outcomes.finalize(&expected).map_err(|error| {
                 account_error_with(
                     crate::Error::Internal {
-                        kind: crate::error::InternalFailure::Invariant(format!(
-                            "IMAP push subscription invariant failed: {failure}"
-                        )),
+                        kind: crate::error::InternalFailure::Invariant(error.to_string()),
                         mid_exchange: None,
                     },
                     ImapErrorContext::operation(AccountOperation::PushSubscribe),
                 )
-            })
+            })?;
+            // No handle when nothing was accepted: a handle bifrost-sync
+            // records would claim coverage this account is not providing, and
+            // there is nothing for the matching unsubscribe to tear down. Nor
+            // is one drawn, so an entropy failure cannot turn a deterministic
+            // all-refused answer into an `Err`.
+            let handle = if accepted.is_empty() {
+                None
+            } else {
+                Some(new_push_handle()?)
+            };
+            let subscription = bifrost_types::PushSubscription::new(handle.clone(), outcomes)
+                .map_err(|failure| {
+                    account_error_with(
+                        crate::Error::Internal {
+                            kind: crate::error::InternalFailure::Invariant(format!(
+                                "IMAP push subscription invariant failed: {failure}"
+                            )),
+                            mid_exchange: None,
+                        },
+                        ImapErrorContext::operation(AccountOperation::PushSubscribe),
+                    )
+                })?;
+            if let Some(handle) = &handle {
+                subscriptions.by_handle.insert(handle.0.clone(), accepted);
+                subscriptions.version = subscriptions.version.wrapping_add(1);
+            }
+            (subscription, handle.is_some())
+        };
+        // Only an accepted scope changes the subscription set. A bump for an
+        // all-refused subscribe would wake every live worker to re-choose an
+        // unchanged assignment, cancelling its IDLE round for nothing.
+        if inserted {
+            account.push.bump_generation();
+        }
+        Ok(subscription)
     })
 }
 
@@ -1476,6 +1493,28 @@ mod assignment_tests {
             .await
             .unwrap();
         assert_ne!(*account.push.assignment.borrow(), before);
+    }
+
+    /// The trait reserves `Err` for an empty scope list: it covers nothing.
+    #[tokio::test]
+    async fn an_empty_scope_list_is_refused_and_changes_nothing() {
+        let (account, _peer) = account().await;
+        let before = *account.push.assignment.borrow();
+        let set = |account: &ImapAccount| {
+            let subscriptions = account.push.scopes.lock().expect("push scopes lock");
+            (subscriptions.version, subscriptions.by_handle.len())
+        };
+        let set_before = set(&account);
+        let error = account
+            .push_subscribe(&[])
+            .await
+            .expect_err("an empty list is the caller's mistake");
+        assert!(matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+        ));
+        assert_eq!(*account.push.assignment.borrow(), before);
+        assert_eq!(set(&account), set_before);
     }
     /// An orphaned handle from an earlier instance, retried against the
     /// replacement (what the engine's orphan teardown does after a reopen),

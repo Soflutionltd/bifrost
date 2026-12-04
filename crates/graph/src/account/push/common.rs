@@ -59,7 +59,7 @@ pub(super) fn unsupported_push_scope_error(scope: CursorScope) -> AccountError {
 /// enterprise user who lost the network expects a retry.
 ///
 /// The promoted failure is chosen by `promotion_rank`, the lowest submission
-/// position among equals, so the answer does not depend on the order chunks
+/// position among equals (one `now` is sampled for the whole choice), so the answer does not depend on the order chunks
 /// were filed in. It is promoted verbatim - already classified, already
 /// scope-correlated, never flattened into a caller fault - and every other
 /// failure's causes ride along as secondary chain evidence. Only the
@@ -69,12 +69,13 @@ pub(super) fn operational_push_fault(
     operational: &[bifrost_types::SubmissionIndex],
     failed: &[bifrost_types::BatchFailure<bifrost_types::SubmissionIndex>],
 ) -> Option<AccountError> {
+    let now = std::time::SystemTime::now();
     let primary = failed
         .iter()
         .filter(|failure| operational.contains(&failure.item))
         .min_by(|left, right| {
-            promotion_rank(&right.error)
-                .cmp(&promotion_rank(&left.error))
+            promotion_rank(&right.error, now)
+                .cmp(&promotion_rank(&left.error, now))
                 .then(left.item.0.cmp(&right.item.0))
         })?;
     let mut builder = primary.error.clone().into_builder();
@@ -99,12 +100,27 @@ pub(super) fn operational_push_fault(
 /// retrying past it is pointless. Next a throttled failure, because the
 /// engine paces its retry only from the promoted error's own hold, and
 /// promoting, say, an omitted translation answer over a 429 would let the
-/// reopen retry before Graph's `Retry-After`. Then plain severity.
-fn promotion_rank(error: &AccountError) -> (bool, bool, u8) {
+/// reopen retry before Graph's `Retry-After`. Among failures carrying a hold,
+/// the longest wait wins, for the same reason: two throttled chunks of one
+/// request answer for the same Graph budget, and promoting the shorter hold
+/// would retry while the longer one still stands. The wait is measured as
+/// `min_delay` against one `now` for the whole comparison, so a past
+/// deadline ties at zero and no header-sized delay is added to a clock.
+/// Then plain severity.
+fn promotion_rank(
+    error: &AccountError,
+    now: std::time::SystemTime,
+) -> (bool, Option<std::time::Duration>, u8) {
     let severity = error.recovery().severity();
     (
         severity >= bifrost_types::RecoveryClass::AuthLost.severity(),
-        !error.throttle_holds().is_empty(),
+        // `None` (no hold) orders below every `Some`, a hold already due
+        // included.
+        error
+            .throttle_holds()
+            .iter()
+            .map(|(_, hint)| hint.min_delay(now))
+            .max(),
         severity,
     )
 }
@@ -441,6 +457,43 @@ mod tests {
         assert!(
             super::operational_push_fault(&[], &[BatchFailure::new(SubmissionIndex(0), refusal)])
                 .is_none()
+        );
+    }
+
+    /// Two throttled chunks: the longer `Retry-After` is promoted even from
+    /// the higher position, since the engine paces only from the promoted
+    /// error's own hold.
+    #[test]
+    fn of_two_throttled_failures_the_longer_hold_is_promoted() {
+        use bifrost_types::{AccountErrorBuilder, BatchFailure, PrimaryCause, ServerCause};
+        use bifrost_types::{RetryHint, SubmissionIndex};
+        use std::time::Duration;
+
+        let throttled = |secs| {
+            AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::RateLimited {
+                retry_hint: Some(RetryHint::After(Duration::from_secs(secs))),
+                throttle: bifrost_types::Throttle::default(),
+            }))
+            .try_build()
+            .expect("valid throttle")
+        };
+        let waits = |error: &bifrost_types::AccountError| -> Vec<RetryHint> {
+            error
+                .throttle_holds()
+                .into_iter()
+                .map(|(_, hint)| hint)
+                .collect()
+        };
+        let failed = [
+            BatchFailure::new(SubmissionIndex(0), throttled(5)),
+            BatchFailure::new(SubmissionIndex(1), throttled(120)),
+        ];
+        let promoted =
+            super::operational_push_fault(&[SubmissionIndex(0), SubmissionIndex(1)], &failed)
+                .expect("promoted");
+        assert_eq!(
+            waits(&promoted),
+            vec![RetryHint::After(Duration::from_secs(120))]
         );
     }
 

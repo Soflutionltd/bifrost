@@ -1136,20 +1136,29 @@ those transitions therefore live on the registry holding the relevant lock.
     an empty scope list, push not configured (`PushConfig::None`, answered
     before any scope is judged so the answer does not depend on the shapes
     asked for), a closed account, a transient create failure (which rolls
-    back what it created), and an OPERATIONAL fault that left nothing
-    subscribed. The last is decided where the failure is filed, never read
-    back off a `RecoveryClass`: the EWS translation reports the positions it
-    filed for a failed chunk POST or for an answer Graph owed and did not
-    give (omitted, or with neither target nor a non-blank `errorDetails`),
-    and when nothing translated and any such fault exists the arm answers
-    `Err` built by `push/common.rs operational_push_fault`. That PROMOTES
-    one operational failure verbatim and appends every other entry's causes
-    as secondary chain evidence. The pick (`promotion_rank`, lowest
-    submission position among equals): a failure the user must act on
-    (`AuthLost` severity and above) first, then a throttled one, because the
-    engine paces only from the promoted error's own hold and must not retry
-    before Graph's `Retry-After`, then plain `RecoveryClass::severity`. An outage answered with `Ok` would let a reopen commit with
-    push silently gone, where a user who lost the network expects a retry.
+    back what it created), and an OPERATIONAL fault on any scope. The last
+    is decided where the failure is filed, never read back off a
+    `RecoveryClass`: the EWS translation reports the positions it filed for
+    a failed chunk POST or for an answer Graph owed and did not give
+    (omitted, or with neither target nor a non-blank `errorDetails`), and
+    when any such fault exists the arm answers `Err` built by
+    `push/common.rs operational_push_fault` and registers nothing, even if
+    other scopes translated. Each chunk keeps only the answers for ids its
+    own POST carried, so an unsolicited answer cannot cover another chunk's
+    failure. `operational_push_fault` PROMOTES one operational failure
+    verbatim and appends every other entry's causes as secondary chain
+    evidence. The pick (`promotion_rank`, lowest submission position among
+    equals): a failure the user must act on (`AuthLost` severity and above)
+    first, then one carrying a throttle hold, the longest wait first
+    (`min_delay` against one sampled `now`), because the engine paces only
+    from the promoted error's own hold and must not retry before Graph's
+    `Retry-After`, then plain `RecoveryClass::severity`. An outage answered
+    with `Ok` - even beside translated siblings - would let a reopen's
+    recreate ask, which reads only the handle, commit with push silently
+    degraded and no reauthorization prompt or pacing, where a user who lost
+    the network or their sign-in expects a retry. The accepted cost: a chunk
+    Graph persistently fails denies push to its translated siblings, and a
+    reopen recreating them fails each time until it clears.
 - The built `AccountCapabilities`, `PushConfig`, shared lane lease and shutdown
   token, plus `PushTasks` for effects that survive a dropped session.
 - An `Arc<RwLock<CursorIndex>>` (scope list) and `Arc<RwLock<FolderTree>>`
@@ -1995,8 +2004,10 @@ with no lease, as cleanup debt the next subscribe for that resource retries
 before creating. The EWS arm closes its ledger
 the same way before it installs scopes or bumps the topology; it creates
 nothing server-side beforehand, so there is nothing to undo.
-The arm answers with `(Option<handle>, outcomes)`, and the dispatcher passes a
-handle-less answer through as the per-scope refusal it is. The handle's random token is
+Each arm also BUILDS its `PushSubscription` answer before it commits or
+registers (the webhook arm rolls back its creates if that fails), and the
+dispatcher returns it unchanged; a handle-less answer is the per-scope
+refusal it is. The handle's random token is
 minted BEFORE the first create: `new_handle_token` is fallible (a failed host
 entropy source is `Internal(RuntimeFailure)`, never retried), and a failure
 there has written nothing. Minted afterwards, the same failure would return an
@@ -2278,12 +2289,11 @@ because the request itself has no in-process seam:
   property of the folders, so one chunk's transport failure attributes to
   THAT chunk's scopes on the failed lane (`chunk_failures`, checked in
   `reconcile_translated_ews_scopes` before the omitted-answer arm, so a failed
-  POST is never reported as a contract violation) and the other chunks'
-  translations stand. Failing the whole request instead discarded answers
-  already collected and denied push to folders Graph had converted
-  successfully. Those scopes are also reported as operational faults, so
-  when nothing translated the arm answers `Err` (the operational-fault rule
-  above) instead of the handle-less `Ok` a pure refusal gets.
+  POST is never reported as a contract violation), and each POST's answers
+  are kept only for the ids it carried. Those scopes are reported as
+  operational faults, so the arm answers `Err` (the operational-fault rule
+  above) rather than registering the other chunks' translations: an outage
+  is not a refusal, and a partial `Ok` hid it from the reopen.
 - **Per-id answers, per-id errors** (`reconcile_translated_ews_scopes`).
   Graph's `convertIdResult` reports failure PER id inside an otherwise
   successful 200: a converted id carries `targetId`, a refused one carries

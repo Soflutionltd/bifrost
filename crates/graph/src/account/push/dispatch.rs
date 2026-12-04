@@ -73,13 +73,17 @@ pub(crate) async fn push_subscribe(
 /// the account's push reported broken, and expects the reopen of an account
 /// carrying them to go through. Operational faults that left nothing
 /// subscribed never reach here: the arm that met them answers `Err`.
-fn handle_less(
+pub(super) fn handle_less(
     outcomes: bifrost_types::BatchOutcome<CursorScope, bifrost_types::SubmissionIndex>,
 ) -> Result<bifrost_types::PushSubscription, AccountError> {
     push_subscription(None, outcomes)
 }
 
-fn push_subscription(
+/// Builds the answer a request returns. Each arm calls it BEFORE it registers
+/// anything, so its (invariant) failure is raised while nothing is live: built
+/// after the registration, an `Err` would leave a registered handle no caller
+/// was ever told about.
+pub(super) fn push_subscription(
     handle: Option<SubscriptionHandle>,
     outcomes: bifrost_types::BatchOutcome<CursorScope, bifrost_types::SubmissionIndex>,
 ) -> Result<bifrost_types::PushSubscription, AccountError> {
@@ -93,17 +97,15 @@ fn push_subscription(
     })
 }
 
-/// What an arm answers once its ledger is closed: the handle it registered
-/// (none when every eligible scope failed) and the finalized outcomes.
-pub(super) type ArmOutcome = (
-    Option<SubscriptionHandle>,
-    bifrost_types::BatchOutcome<CursorScope, bifrost_types::SubmissionIndex>,
-);
+/// What an arm answers: the finished subscription, built before the arm
+/// registered its handle (none when every eligible scope failed).
+pub(super) type ArmOutcome = bifrost_types::PushSubscription;
 
-/// Dispatch the eligible scopes to the configured arm and shape its answer.
+/// Dispatch the eligible scopes to the configured arm.
 ///
-/// Each arm closes the ledger ITSELF, immediately before it registers
-/// anything: a `finalize` failure must be raised while nothing is live yet.
+/// Each arm closes the ledger and builds its answer ITSELF, immediately before
+/// it registers anything: a `finalize` or `PushSubscription::new` failure must
+/// be raised while nothing is live yet.
 /// Finalizing here, after the arm returned, meant the handle was already
 /// registered and visible to push sessions when the `Err` - carrying no handle -
 /// went back to a caller who could therefore never unsubscribe it.
@@ -120,18 +122,17 @@ pub(super) async fn subscribe_eligible(
     outcomes: bifrost_types::BatchOutcomeBuilder<CursorScope, bifrost_types::SubmissionIndex>,
     expected: &[bifrost_types::SubmissionIndex],
 ) -> Result<bifrost_types::PushSubscription, AccountError> {
-    let (handle, outcomes) = match &account.push_config {
-        PushConfig::Webhook(_) => subscribe_graph(account, eligible, outcomes, expected).await?,
-        PushConfig::EwsStreaming => subscribe_ews(account, eligible, outcomes, expected).await?,
-        PushConfig::None => return Err(unsupported_push_error()),
-    };
     // An arm answers no handle only when every eligible scope is on the failed
     // lane for a standing, per-scope reason: the webhook arm lanes nothing
     // else (a transient create failure rolls the request back as `Err`), and
-    // the EWS arm itself raises `Err` when an operational fault left nothing
-    // translated. So a handle-less answer is the per-scope refusal, never a
+    // the EWS arm raises `Err` whenever an operational fault touched any
+    // scope. So a handle-less answer is the per-scope refusal, never a
     // disguised outage.
-    push_subscription(handle, outcomes)
+    match &account.push_config {
+        PushConfig::Webhook(_) => subscribe_graph(account, eligible, outcomes, expected).await,
+        PushConfig::EwsStreaming => subscribe_ews(account, eligible, outcomes, expected).await,
+        PushConfig::None => Err(unsupported_push_error()),
+    }
 }
 
 /// Positional ids for one `push_subscribe` request's scopes. The lanes are

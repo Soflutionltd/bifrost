@@ -21,7 +21,7 @@ use super::common::{
     DecodedHandle, PushEndpoint, account_closed_error, decode_handle, graph_handle,
     new_handle_token, unsupported_push_error, unsupported_push_scope_error,
 };
-use super::dispatch::{ArmOutcome, finalize_push_outcomes};
+use super::dispatch::{ArmOutcome, finalize_push_outcomes, handle_less, push_subscription};
 use super::registry::{Exchange, RowStatus, WebhookRegistry, WebhookStore};
 
 type Grouped = BTreeMap<String, Vec<(bifrost_types::SubmissionIndex, CursorScope)>>;
@@ -77,7 +77,7 @@ pub(super) async fn subscribe_graph(
         }
     }
     if grouped.is_empty() {
-        return Ok((None, finalize_push_outcomes(outcomes, expected)?));
+        return handle_less(finalize_push_outcomes(outcomes, expected)?);
     }
 
     // Mint the handle's random token BEFORE the first request.
@@ -183,7 +183,11 @@ async fn run_subscribe(
     // every other row-lifecycle step of the factory.
     let result = create_and_register(&account, request).await;
     // Only a success committed leases, and the success names its handle.
-    let Some(handle) = result.as_ref().ok().and_then(|(handle, _)| handle.clone()) else {
+    let Some(handle) = result
+        .as_ref()
+        .ok()
+        .and_then(|subscription| subscription.handle().cloned())
+    else {
         // Nothing committed, so nothing to release; a dropped waiter has
         // nobody to tell.
         let _ = result_tx.send(result);
@@ -328,7 +332,7 @@ async fn create_and_register(
     // Every group refused on permission: the handle-less outcome, which the
     // dispatcher turns into the whole-request refusal carrying each cause.
     if leased.is_empty() {
-        return Ok((None, outcomes));
+        return handle_less(outcomes);
     }
 
     store.pass_commit_gate().await;
@@ -349,6 +353,15 @@ async fn create_and_register(
         own_binding(account).as_deref(),
         ids.iter().map(String::as_str),
     );
+    // The answer is built before the commit for the same reason the ledger
+    // is closed before it: its failure must leave nothing leased.
+    let subscription = match push_subscription(Some(handle.clone()), outcomes) {
+        Ok(subscription) => subscription,
+        Err(error) => {
+            roll_back_created(account, &exchange, &created).await;
+            return Err(error);
+        }
+    };
     let mut leases = Vec::with_capacity(leased.len());
     for Leased {
         resource,
@@ -368,7 +381,7 @@ async fn create_and_register(
         reconcile_scopes_in_background(account, revision);
     }
     drop(exchange);
-    Ok((Some(handle), outcomes))
+    Ok(subscription)
 }
 
 /// What a resource step did to the row it leases.

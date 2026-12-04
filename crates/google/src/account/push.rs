@@ -415,15 +415,27 @@ pub(crate) fn push_subscribe(
                 error::GmailErrorContext::push_subscribe(),
             ));
         }
-        if !scopes
-            .iter()
-            .any(|scope| matches!(scope, CursorScope::Account))
-        {
-            return Err(unsupported_push_scope_error(scopes[0].clone()));
-        }
+        // A closed account is a whole-request fault whatever the scopes are,
+        // so it is answered before any scope is judged.
         if pubsub.shutdown.is_cancelled() {
             return Err(super::account_closed_error(AccountOperation::PushSubscribe));
         }
+        // Push unavailable (no Pub/Sub topic) is likewise the account's
+        // answer, not any scope's: without this, a folder-only request would
+        // read as a per-scope refusal while `[Account]` got the same
+        // unavailability as `Err`.
+        if !pubsub.available {
+            return Err(error::into_account_error(
+                crate::error::Error::unsupported_with(
+                    AccountOperation::PushSubscribe,
+                    "no Pub/Sub topic configured",
+                ),
+                error::GmailErrorContext::push_subscribe(),
+            ));
+        }
+        let watches = scopes
+            .iter()
+            .any(|scope| matches!(scope, CursorScope::Account));
 
         // Gmail exposes one account-wide history cursor. One watch therefore
         // covers every Account entry in this request, while unsupported
@@ -448,6 +460,15 @@ pub(crate) fn push_subscribe(
                 error::GmailErrorContext::push_subscribe(),
             )
         })?;
+        // No account scope: every scope was refused for its own standing
+        // reason (Gmail watches only the account-wide history), so the answer
+        // is a handle-less `Ok` carrying each verdict, and no watch is
+        // created. An enterprise user expects those folders shown as polled,
+        // not the account's push reported broken; an `Err` here also lost
+        // every scope's verdict and recorded no push intent.
+        if !watches {
+            return subscription(None, outcomes);
+        }
 
         let (reply, response) = oneshot::channel();
         pubsub
@@ -458,14 +479,21 @@ pub(crate) fn push_subscribe(
         let handle = response.await.unwrap_or_else(|_| {
             Err(super::account_closed_error(AccountOperation::PushSubscribe))
         })?;
-        bifrost_types::PushSubscription::new(Some(handle), outcomes).map_err(|failure| {
-            error::into_account_error(
-                crate::error::Error::internal(format!(
-                    "gmail push subscription invariant failed: {failure}"
-                )),
-                error::GmailErrorContext::push_subscribe(),
-            )
-        })
+        subscription(Some(handle), outcomes)
+    })
+}
+
+fn subscription(
+    handle: Option<SubscriptionHandle>,
+    outcomes: bifrost_types::BatchOutcome<CursorScope, SubmissionIndex>,
+) -> Result<bifrost_types::PushSubscription, AccountError> {
+    bifrost_types::PushSubscription::new(handle, outcomes).map_err(|failure| {
+        error::into_account_error(
+            crate::error::Error::internal(format!(
+                "gmail push subscription invariant failed: {failure}"
+            )),
+            error::GmailErrorContext::push_subscribe(),
+        )
     })
 }
 
@@ -1240,6 +1268,58 @@ mod tests {
         let requests = script.requests();
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[2].url.path(), "/stop");
+    }
+
+    #[tokio::test]
+    async fn a_request_with_no_account_scope_is_a_handle_less_answer() {
+        let (client, script) = scripted_client([]);
+        let control = Arc::new(PubSubControl::new(
+            Arc::clone(&client),
+            Some(PubSubConfig::new("projects/p/topics/t")),
+            CancellationToken::new(),
+            "no-account-scope@push.test",
+        ));
+        let archive = CursorScope::Folder(bifrost_types::FolderId("archive".to_owned()));
+        let inbox = CursorScope::Folder(bifrost_types::FolderId("inbox".to_owned()));
+
+        let subscription = push_subscribe(Arc::clone(&control), vec![archive.clone(), inbox])
+            .await
+            .expect("every scope refused for its own reason is not a request fault");
+        assert!(subscription.handle().is_none());
+        assert!(subscription.outcomes().succeeded().is_empty());
+        assert_eq!(subscription.outcomes().failed().len(), 2);
+        assert_eq!(
+            subscription.outcomes().failed()[0].error.scope(),
+            Some(&ErrorScope::Cursor(archive)),
+        );
+        assert!(script.requests().is_empty(), "no watch is created");
+
+        let unconfigured = Arc::new(PubSubControl::new(
+            Arc::clone(&client),
+            None,
+            CancellationToken::new(),
+            "no-topic@push.test",
+        ));
+        assert!(
+            push_subscribe(
+                unconfigured,
+                vec![CursorScope::Folder(bifrost_types::FolderId("x".to_owned()))]
+            )
+            .await
+            .is_err(),
+            "push unavailable is a whole-request fault before any scope is judged"
+        );
+
+        control.shutdown.cancel();
+        assert!(
+            push_subscribe(
+                control,
+                vec![CursorScope::Folder(bifrost_types::FolderId("x".to_owned()))]
+            )
+            .await
+            .is_err(),
+            "a closed account is a whole-request fault before any scope is judged"
+        );
     }
 
     #[tokio::test]

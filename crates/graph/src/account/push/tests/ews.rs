@@ -329,11 +329,59 @@ fn translation_requests_stay_inside_the_graph_input_id_cap() {
     assert_eq!(flattened, folders, "order and coverage both survive");
 }
 
+/// Answers are pooled across chunks, so an answer one POST volunteers for an
+/// id another chunk carried must not satisfy that id: here it would hide the
+/// other chunk's failed POST and subscribe a folder Graph never translated in
+/// answer to its own request.
+#[tokio::test]
+async fn an_unsolicited_answer_cannot_cover_another_chunks_failure() {
+    let client = GraphClient::new("token");
+    let pending: Vec<PendingEwsScope> = (0..=TRANSLATE_EXCHANGE_IDS_MAX_INPUTS)
+        .map(|index| {
+            (
+                bifrost_types::SubmissionIndex(index),
+                email_scope(&format!("f{index}")),
+                format!("f{index}"),
+            )
+        })
+        .collect();
+    let first_chunk = serde_json::json!({
+        "value": (0..=TRANSLATE_EXCHANGE_IDS_MAX_INPUTS)
+            .map(|index| serde_json::json!({
+                "sourceId": format!("f{index}"),
+                "targetId": format!("e{index}"),
+            }))
+            .collect::<Vec<_>>()
+    });
+    client.script_rest([
+        ScriptedRestResponse::json(reqwest::StatusCode::OK, first_chunk),
+        ScriptedRestResponse::json(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error":{"code":"InternalServerError","message":"no"}}),
+        ),
+    ]);
+    let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
+    let mut outcomes = ledger();
+    let mut operational = Vec::new();
+    let translated = translate_ews_scopes(&account, pending, &mut outcomes, &mut operational)
+        .await
+        .expect("chunk failures are per scope");
+    assert_eq!(translated.len(), TRANSLATE_EXCHANGE_IDS_MAX_INPUTS);
+    assert_eq!(
+        operational,
+        vec![bifrost_types::SubmissionIndex(
+            TRANSLATE_EXCHANGE_IDS_MAX_INPUTS
+        )],
+        "the failed chunk's scope stays an operational fault"
+    );
+}
+
 /// The translation fan-out exists only because Graph caps `inputIds`, so a
 /// chunk boundary is an artifact of the request size, not a property of the
-/// folders. One chunk's transport failure used to fail the whole request and
-/// discard every answer already collected - denying push to folders Graph had
-/// successfully translated because an unrelated later POST died.
+/// folders. One chunk's transport failure is attributed to the scopes that
+/// chunk carried, as an operational fault, and the other chunks' answers are
+/// still paired. (`subscribe_ews` then fails the whole request on that fault;
+/// see the dispatch tests.)
 #[tokio::test]
 async fn a_failed_translation_chunk_fails_only_its_own_scopes() {
     let client = GraphClient::new("token");
@@ -532,11 +580,11 @@ async fn a_received_ews_subscribe_keeps_its_registration() {
     // A worker already occupies the slot, so none is spawned against the
     // scripted wire.
 
-    let (handle, _) = spawn_subscribe_ews(&account)
+    let subscription = spawn_subscribe_ews(&account)
         .await
         .expect("not aborted")
         .expect("subscribe succeeds");
-    assert!(handle.is_some());
+    assert!(subscription.handle().is_some());
     for _ in 0..200 {
         tokio::task::yield_now().await;
     }

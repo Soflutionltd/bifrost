@@ -1342,10 +1342,15 @@ for unsubscribe.
 Gmail only accepts the account-wide `CursorScope::Account` push scope. A
 `push_subscribe` request with at least one account scope creates one watch and
 reports every account entry succeeded; each other scope is reported as an
-`Unsupported(PushSubscribe)` failure correlated to its `CursorScope`. An empty
-request or one with no account scope returns `Err` because no watch was
-created. A failed `users.watch` also returns `Err`, so no successful scope is
-claimed when the request itself failed.
+`Unsupported(PushSubscribe)` failure correlated to its `CursorScope`. A
+request with no account scope is `Ok` with no handle, every scope on the
+failed lane and no watch created: each was refused for its own standing
+reason, and an enterprise user expects those folders shown as polled, not the
+account's push reported broken. `Err` is kept for whole-request faults,
+answered before any scope is judged: an empty request, a closed account, and
+push unavailable (no Pub/Sub topic configured). A failed `users.watch` also
+returns `Err`, so no successful scope is claimed when the request itself
+failed.
 
 The account exposes one Registration lane when Pub/Sub is configured. The
 watch actor owns handles, mailbox ownership and all server effects, but no

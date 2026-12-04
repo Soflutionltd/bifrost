@@ -479,6 +479,64 @@ async fn an_ews_request_whose_translation_post_fails_is_a_whole_request_error() 
     );
 }
 
+/// An operational fault fails the request even when a sibling translated:
+/// returned as `Ok` it sat on the failed lane, where a reopen's recreate ask
+/// (which reads only the handle) committed with push silently degraded.
+#[tokio::test]
+async fn an_ews_request_with_one_translation_and_one_operational_fault_is_an_error() {
+    let client = GraphClient::new("token");
+    client.script_rest([ScriptedRestResponse::json(
+        reqwest::StatusCode::OK,
+        serde_json::json!({"value":[{"sourceId":"inbox","targetId":"ews-inbox"}]}),
+    )]);
+    let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
+    let error = push_subscribe(
+        account.clone(),
+        vec![email_scope("inbox"), email_scope("archive")],
+    )
+    .await
+    .expect_err("an omitted answer is Graph's fault, not the folder's refusal");
+    assert!(matches!(
+        error.kind(),
+        AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::ContractViolation)
+    ));
+    assert!(
+        account
+            .ews
+            .registrations_for_tests()
+            .read()
+            .await
+            .is_empty(),
+        "the translated sibling is not registered under an Err"
+    );
+    assert_eq!(*account.ews.topology_for_tests().borrow(), 0);
+}
+
+/// The partial answer the rule above leaves in place: a standing refusal
+/// beside a translation subscribes the translation.
+#[tokio::test]
+async fn an_ews_request_with_one_translation_and_one_refusal_subscribes_the_translation() {
+    let client = GraphClient::new("token");
+    client.script_rest([ScriptedRestResponse::json(
+        reqwest::StatusCode::OK,
+        serde_json::json!({"value":[
+            {"sourceId":"inbox","targetId":"ews-inbox"},
+            {"sourceId":"archive","errorDetails":{"code":"ErrorInvalidIdMalformed","message":"no"}}
+        ]}),
+    )]);
+    let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
+    let result = push_subscribe(
+        account.clone(),
+        vec![email_scope("inbox"), email_scope("archive")],
+    )
+    .await
+    .expect("a refusal fails only its own scope");
+    assert!(result.handle().is_some());
+    assert_eq!(result.outcomes().succeeded().len(), 1);
+    assert_eq!(result.outcomes().failed().len(), 1);
+    assert_eq!(account.ews.registrations_for_tests().read().await.len(), 1);
+}
+
 #[tokio::test]
 async fn shared_non_mail_scopes_are_refused_before_either_push_transport() {
     for mode in [PushMode::GraphSubscriptions, PushMode::EwsStreaming] {

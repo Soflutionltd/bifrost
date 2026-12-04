@@ -21,7 +21,7 @@ use super::common::{
     account_closed_error, ews_handle, new_handle_token, operational_push_fault,
     unsupported_push_scope_error,
 };
-use super::dispatch::{ArmOutcome, finalize_push_outcomes};
+use super::dispatch::{ArmOutcome, finalize_push_outcomes, handle_less, push_subscription};
 
 #[derive(Debug, Clone)]
 pub(crate) struct EwsSubscriptionState {
@@ -104,7 +104,7 @@ pub(super) async fn subscribe_ews(
         pending.push((item, scope, source_id));
     }
     if pending.is_empty() {
-        return Ok((None, finalize_push_outcomes(outcomes, expected)?));
+        return handle_less(finalize_push_outcomes(outcomes, expected)?);
     }
     // A closed account is refused before the translation request, as the
     // webhook arm refuses before its first POST: registering here would only
@@ -117,23 +117,33 @@ pub(super) async fn subscribe_ews(
     let mut operational = Vec::new();
     let scopes = translate_ews_scopes(&account, pending, &mut outcomes, &mut operational).await?;
     let outcomes = finalize_push_outcomes(outcomes, expected)?;
+    // An operational fault on ANY scope (a failed POST, an answer Graph owed
+    // and did not give) fails the whole request, even when other scopes
+    // translated. The request failed rather than being refused, and the
+    // caller is told so as a whole: a reopen retries and paces, lost
+    // authorization reaches the reauthorization prompt, a consumer sees the
+    // outage. Registering the translated part and returning `Ok` instead put
+    // the fault on the failed lane, where the reopen's recreate ask (which
+    // reads only the handle) committed with push silently degraded - not what
+    // an enterprise user who lost the network or their sign-in expects.
+    // Nothing is undone by refusing: the translation POST is a read-only id
+    // conversion and nothing is registered yet. The cost is that a chunk
+    // Graph persistently fails denies push to its translated siblings until
+    // it clears; they keep polling meanwhile. Only a request whose failures
+    // are all standing per-scope refusals answers `Ok`.
+    if let Some(fault) = operational_push_fault(&operational, outcomes.failed()) {
+        return Err(fault);
+    }
     if scopes.is_empty() {
-        // Nothing translated. If an operational fault is among the reasons
-        // (a failed POST, an answer Graph owed and did not give), the
-        // request failed rather than being refused, and the caller is told
-        // so as a whole: a reopen retries, a consumer sees the outage. Only a
-        // request whose every scope was refused for its own standing reason
-        // is the handle-less `Ok`.
-        if let Some(fault) = operational_push_fault(&operational, outcomes.failed()) {
-            return Err(fault);
-        }
-        return Ok((None, outcomes));
+        return handle_less(outcomes);
     }
     // An EWS handle carries no server state: the streaming subscription is
     // the session's and is released with it, so a handle retried on a
     // newer instance has nothing left to delete (`unsubscribe_ews` on an
     // unknown handle is the correct no-op).
     let handle = ews_handle(&new_handle_token()?);
+    // Built before the registration, so its failure leaves nothing live.
+    let subscription = push_subscription(Some(handle.clone()), outcomes)?;
     if !account
         .ews
         .register(&account.shutdown, handle.clone(), scopes)
@@ -141,7 +151,7 @@ pub(super) async fn subscribe_ews(
     {
         return Err(account_closed_error());
     }
-    Ok((Some(handle), outcomes))
+    Ok(subscription)
 }
 
 /// The error context for the translation request itself.
@@ -182,7 +192,16 @@ pub(super) async fn translate_ews_scopes(
         )
         .await
         {
-            Ok(response) => translated.extend(response.value),
+            // Only answers for ids THIS POST asked about are kept. The
+            // answers are pooled across chunks, so an unsolicited answer for
+            // an id another chunk carried would otherwise satisfy that id
+            // even when its own POST failed, and hide the failure.
+            Ok(response) => translated.extend(
+                response
+                    .value
+                    .into_iter()
+                    .filter(|answer| input_ids.contains(&answer.source_id)),
+            ),
             Err(error) => {
                 // The chunk fan-out exists because Graph caps `inputIds`, so a
                 // large mailbox's folders are split across POSTs for a reason
@@ -190,12 +209,10 @@ pub(super) async fn translate_ews_scopes(
                 // failure is evidence about that chunk's ids only: failing the
                 // whole request discarded every answer already collected and
                 // denied push to folders Graph had successfully translated.
-                // Attribute it to the scopes that chunk carried and let the
-                // rest subscribe - the same per-scope lane rule every other
-                // refusal on this path follows. The scopes are also reported
-                // as OPERATIONAL failures: when nothing translated, the arm
-                // turns this error back into a whole-request `Err`, because
-                // an outage is not a refusal.
+                // Attribute it to the scopes that chunk carried, so the error
+                // names the folders it was about. The scopes are also reported
+                // as OPERATIONAL failures, and the arm turns any of those into
+                // a whole-request `Err`, because an outage is not a refusal.
                 let error = into_account_error(error, translate_error_context());
                 for source_id in &input_ids {
                     chunk_failures.insert(source_id.clone(), error.clone());
@@ -251,8 +268,8 @@ pub(super) fn translation_input_chunks(pending: &[PendingEwsScope]) -> Vec<Vec<S
 ///   "not this id". Terminal, scope-correlated, carries Graph's code.
 /// - the chunk carrying it never got an answer at all, because its POST
 ///   failed. `chunk_failures` maps those ids to the transport error, which is
-///   re-filed against each affected scope; the other chunks' translations
-///   stand.
+///   re-filed against each affected scope as an operational fault, which
+///   fails the whole request in `subscribe_ews`.
 /// - omitted: Graph must answer every id it was given. A missing answer is
 ///   the provider breaking its own contract, not a malformed request. Checked
 ///   only after the chunk-failure lane, so a failed POST is never reported as
