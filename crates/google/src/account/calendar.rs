@@ -33,6 +33,9 @@ use crate::calendar::types::*;
 use crate::client::GmailClient;
 
 use super::error::{self, GmailErrorContext};
+use recurrence::DateProperty;
+
+mod recurrence;
 use bifrost_types::{AccountError, AccountFuture, AccountOperation};
 
 const EVENT_ID_SEPARATOR: &str = "::";
@@ -839,8 +842,8 @@ fn event_from_google(
                 .as_ref()
                 .and_then(|values| values.iter().find_map(|value| value.strip_prefix("RRULE:")))
                 .map(ToString::to_string),
-            rdate: prefixed_values(event.recurrence.as_deref(), "RDATE:"),
-            exdate: prefixed_values(event.recurrence.as_deref(), "EXDATE:"),
+            rdate: recurrence::read_values(event.recurrence.as_deref(), DateProperty::Rdate),
+            exdate: recurrence::read_values(event.recurrence.as_deref(), DateProperty::Exdate),
             recurrence_id: event
                 .original_start_time
                 .map(event_time)
@@ -1303,27 +1306,16 @@ fn recurrence_lines(
     if let Some(rrule) = &recurrence.rrule {
         lines.push(format!("RRULE:{rrule}"));
     }
-    lines.extend(
-        recurrence
-            .rdate
-            .iter()
-            .map(|value| format!("RDATE:{value}")),
-    );
-    lines.extend(
-        recurrence
-            .exdate
-            .iter()
-            .map(|value| format!("EXDATE:{value}")),
-    );
+    for (values, property) in [
+        (&recurrence.rdate, DateProperty::Rdate),
+        (&recurrence.exdate, DateProperty::Exdate),
+    ] {
+        lines.extend(
+            recurrence::write_lines(values, property)
+                .map_err(|message| caller_input_error(operation, message))?,
+        );
+    }
     Ok((!lines.is_empty()).then_some(lines))
-}
-
-fn prefixed_values(values: Option<&[String]>, prefix: &str) -> Vec<String> {
-    values
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|value| value.strip_prefix(prefix).map(ToString::to_string))
-        .collect()
 }
 
 fn event_status(value: Option<&str>) -> EventStatus {

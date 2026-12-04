@@ -646,12 +646,25 @@ learns blind recipients:
 
 Search translates the shared `SearchRequest` AST into Gmail query
 strings and uses `users.threads.list` for thread-shaped search and
-`users.messages.list` for message-shaped search. `provider_query` is
-appended verbatim so consumers can use Gmail-specific operators such
-as `larger:5M`; a `SearchFilter::ProviderQuery` leaf takes the same raw
-query inside the tree, parenthesised, and is `Request(Malformed)` when blank
-or when its parentheses or double quotes do not balance (so it cannot escape
-its group). `Attachment(Any)` is `has:attachment`, `Attachment(Name)` is
+`users.messages.list` for message-shaped search. `provider_query` lets
+consumers use Gmail-specific operators such as `larger:5M`. Alone it is the
+whole `q`, trimmed and otherwise sent as typed (whitespace-only is absent).
+Beside a structured filter it is conjoined as a `SearchFilter::ProviderQuery`
+leaf. That leaf is the same raw query inside the tree, parenthesised, and is
+`Request(Malformed)` when blank or when it fails a delimiter screen: `()` and
+`{}` must nest on one stack outside double quotes, quotes must close, and no
+backslash may appear (the shared balance check does not model escapes). The
+screen keeps the text from closing a group or quote it did not open; it does
+not prove the text a well-formed Gmail expression. `Body` has no body-only
+Gmail operator and is sent as a free-text term, which Gmail also matches
+against headers such as the subject: a `Body` search can return a
+subject-only hit, and beneath `Not` it drops one. That is Gmail's own
+message-text search, kept so Gmail accounts have body search at all. A value
+that would lex as syntax (a colon, a leading `-` or `+`, a bare `OR` / `AND`)
+is quoted in every field, so `Body("in:trash")` is a phrase, not the folder
+operator. User labels (`Labeled`, and `In` for a non-system id) are sent as
+`label:<id>`, though Gmail documents `label:` as taking the display name; that
+id form is unverified against live Gmail. `Attachment(Any)` is `has:attachment`, `Attachment(Name)` is
 Gmail's `filename:` (name or extension, word matching; blank is
 `Request(Malformed)`), and `Attachment(MediaType)` is `Unsupported`: Gmail
 has no MIME-type operator, and `filename:application/pdf` would be a
@@ -2117,7 +2130,22 @@ use `has:attachment` paired with its complement (OR for true, AND for false),
 so they compose with provider terms without changing the mailbox search scope.
 The compiler refuses an unfolded constant or an empty fragment as
 `Request(Malformed)` instead of emitting empty groups or OR operands.
-Both search and stored filters use this encoder.
+Gmail binds OR tighter than juxtaposition (`a b OR c` is `a AND (b OR c)`),
+so every `Or` operand is parenthesised on its own, `((x) OR (y))`; a
+two-sided date range, the Archive container and an `And` are several terms.
+A stored rule's raw `ProviderExpression` that fills its whole native field
+(the only `query` fragment, or the only negated raw expression, which becomes
+`negatedQuery`) is sent as written, so a filter listed from Gmail recreates as
+read, including one this crate wrote whose escaped quotes the screen refuses.
+Composed with any other query fragment, or nested in a group, it passes the
+same delimiter screen as the search leaf and is parenthesised: stored criteria
+join fragments with spaces, so `"invoice` and `urgent"` would merge into one
+phrase and `subject:a OR` would take the next fragment as its right-hand side.
+Expressions the encoder
+builds itself (`filename:`, `label:`) are not screened: its own escaped quote
+would fail it. Both search and stored filters use this encoder. Any change to
+the emitted `q` makes a search cursor minted for the old string fail
+validation; the caller restarts the search.
 
 ## API attribution and organization sharing validation
 
@@ -2297,6 +2325,19 @@ Calendar create and recurrence patch rendering call `EventRecurrence::parsed_rul
 before writing RRULE text. A malformed rule is a local malformed-request refusal;
 an omitted patch still leaves recurrence alone, and an empty recurrence patch
 still clears it. Users expect invalid meeting rules to fail before a write.
+
+RDATE and EXDATE lines go through `account/calendar/recurrence.rs`. The reader
+parses property parameters and comma lists. A `TZID=` date-time becomes the UTC
+instant it names (`YYYYMMDDTHHMMSSZ`, using the RFC 5545 fold and gap rule). A
+`VALUE=DATE` date stays a bare date. An RDATE period keeps both ends, and a
+nominal day or week duration on a zoned start becomes an explicit UTC end
+computed on the zone's clock. A declared `VALUE` that does not match its payload
+or property, a malformed value, and a TZID the bundled tzdb cannot resolve are
+dropped with a warning; a floating guess could name a different meeting. The
+writer emits `;VALUE=DATE:` for a date and `RDATE;VALUE=PERIOD:` for a period.
+It refuses a period in `exdate` as caller input. So a zoned exclusion written
+by another client still excludes the same meeting after a bifrost recurrence
+save.
 Single-label writes admit Message or Thread before accepting an empty patch.
 Those are currently the only constructible target variants; the order preserves
 that refusal contract if the shared target vocabulary grows.
