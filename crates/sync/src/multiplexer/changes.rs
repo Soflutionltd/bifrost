@@ -187,13 +187,51 @@ pub async fn drive_changes_stream(
     {
         return Err(Error::DeliveryLedgerMismatch);
     }
+    // An establishment window a delivery disturbance voided refuses every
+    // later change registration of the scope, and that refusal is what asks
+    // for the fresh walk. A scope that publishes nothing more never reaches
+    // it, so the drive asks for the walk itself: at its start (which also
+    // catches a voided cursor a reattach staged and cut over) and on any
+    // disturbance while it waits on the provider. Subscribed before the first
+    // question, so a disturbance landing between the two still wakes it.
+    let mut disturbances = gate.as_ref().map(|(coverage, _)| coverage.disturbances());
+    if let Some((coverage, _)) = &gate
+        && coverage.establishment_disturbed(&scope)
+    {
+        return Ok(disturbed_outcome(
+            &cursors,
+            &delivery,
+            &scope,
+            registry_generation,
+        ));
+    }
     let lineage = crate::cursor::coverage::LineageClaim::Announcing(announced.clone());
     let mut stream = account.changes_stream(cursor);
     loop {
-        let event = match poll_next_event(&mut stream, &mut boundary).await {
+        let event = match poll_next_event(&mut stream, &mut boundary, disturbances.as_mut()).await {
             PolledEvent::Event(event) => event,
             PolledEvent::StreamEnded => return Ok(ChangesEvent::Done),
             PolledEvent::Boundary(outcome) => return Ok(outcome),
+            PolledEvent::Disturbed => {
+                // The wake is account-wide and may be stale; the window is
+                // the authority. A lifecycle request already in force wins,
+                // as it does at the top of every poll.
+                let request = boundary.peek();
+                if matches!(request, BoundaryRequest::Pause | BoundaryRequest::Stop) {
+                    return Ok(refused_activity_outcome(request));
+                }
+                if let Some((coverage, _)) = &gate
+                    && coverage.establishment_disturbed(&scope)
+                {
+                    return Ok(disturbed_outcome(
+                        &cursors,
+                        &delivery,
+                        &scope,
+                        registry_generation,
+                    ));
+                }
+                continue;
+            }
         };
         // A batch the account should never have produced. Returning a bare
         // engine error here would be a livelock: the poll loop logs it,
@@ -513,6 +551,15 @@ pub async fn drive_changes_stream(
         if !reached && let (Some(control), Some(expected)) = (&control, expected) {
             // No numbered receiver saw this batch - only the slot's sentinel
             // and any observers - so no consumer ack is coming for it.
+            //
+            // Its cursor is still installed, so a receiver subscribing later
+            // and acknowledging a successor commits past a batch nobody
+            // persisted. Known and deliberately not answered here: neither
+            // holding the cursor back (the poll re-sends the same page to
+            // observers forever while no acknowledger exists) nor the
+            // establishment window's scope restart (a `Ready` provider's fresh
+            // probe skips the batch and everything since) is a recovery; it
+            // needs a recorded delivery gap and a reconciliation walk.
             control.retire_publication(expected);
         }
         if let Some(outcome) =
@@ -535,6 +582,33 @@ enum PolledEvent {
     StreamEnded,
     /// The boundary asked the drive to stop before another event arrived.
     Boundary(ChangesEvent),
+    /// The ledger voided some establishment window while the drive waited.
+    /// Possibly another scope's: the caller asks the ledger.
+    Disturbed,
+}
+
+/// The answer to a scope whose establishment window a delivery disturbance
+/// voided: the same restart the refused registration arm asks for, fenced to
+/// this drive's generation. A closed delivery (detach in flight) ends quietly
+/// instead, as the closed send does: the account is going away, and a
+/// departure during teardown must not turn into a recovery request.
+fn disturbed_outcome(
+    cursors: &CursorRegistry,
+    delivery: &ChangeDelivery,
+    scope: &CursorScope,
+    registry_generation: Option<crate::cursor::DriveGeneration>,
+) -> ChangesEvent {
+    if delivery.is_closed() {
+        return ChangesEvent::Done;
+    }
+    let error = crate::engine_errors::restart_scope_error(
+        scope.clone(),
+        bifrost_types::AccountOperation::SyncChanges,
+    );
+    if !publish_contract_termination(cursors, delivery, scope, registry_generation, &error) {
+        return ChangesEvent::Done;
+    }
+    ChangesEvent::Terminated(error)
 }
 
 /// Poll the provider stream for one event, cutting the poll short if the
@@ -571,6 +645,7 @@ enum PolledEvent {
 async fn poll_next_event(
     stream: &mut bifrost_types::AccountStream<SyncEvent<Change>>,
     boundary: &mut BoundaryView,
+    mut disturbances: Option<&mut tokio::sync::watch::Receiver<u64>>,
 ) -> PolledEvent {
     loop {
         match boundary.peek() {
@@ -578,7 +653,7 @@ async fn poll_next_event(
             BoundaryRequest::Pause => return PolledEvent::Boundary(ChangesEvent::Paused),
             BoundaryRequest::Run | BoundaryRequest::CheckpointNow => {}
         }
-        tokio::select! {
+        let woke = tokio::select! {
             next = stream.next() => {
                 return match next {
                     Some(event) => PolledEvent::Event(event),
@@ -599,7 +674,19 @@ async fn poll_next_event(
                 // end the drive.
                 Some(BoundaryRequest::Run | BoundaryRequest::CheckpointNow) => continue,
             },
+            // A ledger that is gone can disturb nothing more: wait forever
+            // rather than spin on the closed channel.
+            woke = async {
+                match disturbances.as_deref_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            } => woke,
+        };
+        if woke {
+            return PolledEvent::Disturbed;
         }
+        disturbances = None;
     }
 }
 

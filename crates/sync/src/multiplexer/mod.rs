@@ -12,6 +12,8 @@
 //! broadcast channel.
 
 pub mod changes;
+#[cfg(test)]
+mod disturbance_tests;
 pub mod fusion;
 mod lifecycle;
 pub mod poll;

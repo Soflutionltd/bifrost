@@ -424,7 +424,14 @@ pub(super) async fn persist_ack_request(
     // obligation that only this receipt records is not lost. An Outlook user
     // whose cold-start inventory was cut short expects the folder to be read
     // again, which the refused successors' scope restart does.
-    if coverage.establishment_void(&req.publication) {
+    //
+    // The verdict and the lookup are one ledger transition
+    // (`claim_checkpoint_unless_void`): checked apart, a disturbance landing
+    // between them retires the live claim and the lookup answers the void
+    // publication from its receipt as an ordinary one.
+    let Some(lookup) =
+        coverage.claim_checkpoint_unless_void(req.publication.clone(), &req.checkpoint)
+    else {
         tracing::warn!(
             target: "bifrost.sync.changes",
             account = ?account_id,
@@ -440,9 +447,9 @@ pub(super) async fn persist_ack_request(
             .await
             .map_err(AckFailure::Store)?;
         return Ok(AckPersistOutcome::Withheld(CompletionRefusal::WalkNotWhole));
-    }
+    };
     let mut candidate = ledger.stage();
-    match coverage.claim_checkpoint(req.publication.clone(), &req.checkpoint) {
+    match lookup {
         ClaimLookup::Apply(claim) => {
             let now = jiff::Timestamp::now().as_second();
             // Each report at its OWN walk generation. A claim that folded or

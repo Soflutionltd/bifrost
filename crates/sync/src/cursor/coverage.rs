@@ -993,6 +993,11 @@ pub struct PendingCoverage {
     /// publishes through this ledger (the live one and a reattach's staged
     /// one). See [`PendingCoverage::establishment_owner`].
     owners: Mutex<HashMap<CursorScope, std::sync::Arc<crate::cursor::lineage::EstablishmentOwner>>>,
+    /// Bumped whenever a delivery disturbance voids an establishment window.
+    /// A wake only: a live drive watching it re-asks
+    /// [`PendingCoverage::establishment_disturbed`] for its own scope, which is
+    /// the authority. See [`PendingCoverage::disturbances`].
+    disturbances: tokio::sync::watch::Sender<u64>,
 }
 
 /// A publication proven minted by one specific ledger
@@ -1126,6 +1131,7 @@ impl Default for PendingCoverage {
             loss: LossLedger::default(),
             capacity: tokio::sync::Notify::new(),
             owners: Mutex::new(HashMap::new()),
+            disturbances: tokio::sync::watch::Sender::new(0),
         }
     }
 }
@@ -1790,6 +1796,16 @@ impl PendingCoverage {
         self.guard().fences.establishments.arm_terminal(scope);
     }
 
+    /// A wake that fires whenever a delivery disturbance voids any
+    /// establishment window of this ledger. Subscribe BEFORE asking
+    /// [`Self::establishment_disturbed`], so a disturbance landing between the
+    /// two is still seen; on every wake ask again, because the wake is
+    /// account-wide and a fresh walk or a reset may already have cleared the
+    /// scope's window.
+    pub(crate) fn disturbances(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.disturbances.subscribe()
+    }
+
     /// Whether a delivery disturbance voided `scope`'s establishment window.
     #[must_use]
     pub(crate) fn establishment_disturbed(&self, scope: &CursorScope) -> bool {
@@ -1798,6 +1814,8 @@ impl PendingCoverage {
 
     /// Whether `id` is a change publication of this ledger that a delivery
     /// disturbance voided: its acknowledgement writes no row and proves nothing.
+    /// The writer asks this inside [`Self::claim_checkpoint_unless_void`].
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn establishment_void(&self, id: &AckToken) -> bool {
         if !self.minted_here(id) {
@@ -1822,6 +1840,12 @@ impl PendingCoverage {
         if disturbed.is_empty() {
             return 0;
         }
+        // Wake every live drive watching: a scope whose installed drive
+        // publishes nothing more would otherwise keep the voided cursor until
+        // its next publication was refused. Non-blocking, and the receivers
+        // re-enter nothing under this guard.
+        self.disturbances
+            .send_modify(|count| *count = count.wrapping_add(1));
         let mut ids = Vec::new();
         ledger.ring.boundaries.retain(|entry| {
             let void = disturbed.iter().any(|(scope, from)| {
@@ -2052,6 +2076,14 @@ impl PendingCoverage {
         // Before the sweep, and whatever the teardown state: a departing
         // receiver may hold unpersisted pages of an establishment in flight,
         // which the sweep cannot see because they were never registered.
+        //
+        // Ordinary live change batches it held unacknowledged are judged
+        // nowhere, deliberately: voiding their scope would route it to the
+        // window's scope restart, and for a provider whose fresh establishment
+        // is `Ready` that restart samples a head past the lost batch and past
+        // anything newer, losing mail the successor's acknowledgement would
+        // at least have delivered. That hole needs a delivery-gap record and
+        // a reconciliation walk, not this window.
         let voided = if was_live {
             self.disturb_establishments(&mut ledger)
         } else {
@@ -2962,6 +2994,11 @@ impl PendingCoverage {
     /// The checkpoint names the stream, so an id belonging to a repair
     /// publication - or to a different stream entirely - resolves to `Unknown`
     /// rather than consuming a claim it does not name.
+    ///
+    /// Test door: the writer resolves through
+    /// [`Self::claim_checkpoint_unless_void`], which is this plus the
+    /// establishment-window verdict under the same guard.
+    #[cfg(test)]
     pub(crate) fn claim_checkpoint(&self, id: AckToken, checkpoint: &Checkpoint) -> ClaimLookup {
         if !self.receipt_binds(&id, checkpoint) {
             return ClaimLookup::Unknown;
@@ -2992,13 +3029,61 @@ impl PendingCoverage {
         self.claim_in(id, &PublicationStream::Repair)
     }
 
+    /// [`Self::claim_checkpoint`] for the writer's change acknowledgement,
+    /// with the establishment-window verdict taken under the SAME guard as the
+    /// lookup: `None` when the publication is a change publication of this
+    /// ledger that a delivery disturbance voided (`cursor::establishment`).
+    ///
+    /// One transition rather than a void check followed by a lookup. Between
+    /// two guards a disturbance can retire the live claim, sending the lookup
+    /// down the receipt fallback to answer a void publication as if it were
+    /// an ordinary one. The void verdict is asked before the fence and the
+    /// claims, as the separate check was, so no persisted watermark can answer
+    /// it `AlreadyPersisted`.
+    pub(crate) fn claim_checkpoint_unless_void(
+        &self,
+        id: AckToken,
+        checkpoint: &Checkpoint,
+    ) -> Option<ClaimLookup> {
+        if !self.receipt_binds(&id, checkpoint) {
+            return Some(ClaimLookup::Unknown);
+        }
+        self.claim_resolved(id, &PublicationStream::of(checkpoint), true)
+    }
+
     fn claim_in(&self, id: AckToken, stream: &PublicationStream) -> ClaimLookup {
+        self.claim_resolved(id, stream, false)
+            .unwrap_or(ClaimLookup::Unknown)
+    }
+
+    fn claim_resolved(
+        &self,
+        id: AckToken,
+        stream: &PublicationStream,
+        refuse_void: bool,
+    ) -> Option<ClaimLookup> {
         // Check before numeric identity, live claims, or replay fallback. Process
         // restarts can reuse numeric segments; account identity is durable.
         if id.1.account != self.account {
-            return ClaimLookup::Unknown;
+            return Some(ClaimLookup::Unknown);
         }
         let mut ledger = self.guard();
+        if refuse_void
+            && self.minted_here(&id)
+            && let Some(Checkpoint::Change(cursor)) = id.1.checkpoint.as_ref()
+            && ledger.fences.establishments.void(&cursor.scope, id.0)
+        {
+            return None;
+        }
+        Some(self.claim_locked(&mut ledger, id, stream))
+    }
+
+    fn claim_locked(
+        &self,
+        ledger: &mut std::sync::MutexGuard<'_, Ledger>,
+        id: AckToken,
+        stream: &PublicationStream,
+    ) -> ClaimLookup {
         // The fence is checked before the live claims, not only after them: a
         // publication registered DURING a scope reset's store deletes is still
         // live in `claims`, and applying it would re-create the cursor row the
