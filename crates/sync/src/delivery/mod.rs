@@ -318,6 +318,18 @@ pub(crate) enum PageClaim<'a> {
     Debt,
     /// The walk's last data page, carrying the walk's completion report.
     Terminal(&'a bifrost_types::InventoryCoverageReport),
+    /// The walk's last data page, carrying a completion report that may not
+    /// prove: it names more than the partition the walk requested. The page
+    /// still ends its window, and the report's obligations are recorded under
+    /// their own domain, but nothing is discharged.
+    TerminalDebt(&'a bifrost_types::InventoryCoverageReport),
+}
+
+impl PageClaim<'_> {
+    /// Whether this page ends its walk's window.
+    pub(crate) fn closes_window(self) -> bool {
+        matches!(self, Self::Terminal(_) | Self::TerminalDebt(_))
+    }
 }
 
 impl PagePublisher {
@@ -404,6 +416,9 @@ impl PagePublisher {
                     }
                     PageClaim::Terminal(report) => {
                         crate::cursor::CoverageClaim::new(report.clone(), generation)
+                    }
+                    PageClaim::TerminalDebt(report) => {
+                        crate::cursor::CoverageClaim::new(report.clone(), generation).debt_only()
                     }
                 },
                 fence,

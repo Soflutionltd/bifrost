@@ -838,6 +838,11 @@ struct Fences {
     /// untouched by any of it and stay acknowledgeable. One entry per scope, so
     /// it stays bounded exactly as `fenced` does.
     fenced_backfill: HashMap<CursorScope, ScopeFence>,
+    /// Inventory-fusion establishment windows: which change publications a
+    /// delivery disturbance has voided. See `cursor::establishment`. Kept with
+    /// the fences because it is one: a reset or lineage begin that raises a
+    /// scope's fence clears the scope's state, and an account fence clears all.
+    establishments: super::establishment::Establishments,
 }
 
 impl Fences {
@@ -852,6 +857,12 @@ impl Fences {
     fn raise_scope(&mut self, scope: &CursorScope, watermark: ScopeFence) {
         let entry = self.fenced.entry(scope.clone()).or_insert(watermark);
         *entry = (*entry).max(watermark);
+        self.establishments.clear(scope);
+    }
+
+    fn raise_account(&mut self, watermark: ScopeFence) {
+        self.fenced_account = watermark;
+        self.establishments.clear_all();
     }
 
     fn raise_backfill(&mut self, scope: &CursorScope, watermark: ScopeFence) {
@@ -869,6 +880,7 @@ impl Default for Fences {
             fenced: HashMap::new(),
             fenced_account: PendingCoverage::initial_fence(),
             fenced_backfill: HashMap::new(),
+            establishments: super::establishment::Establishments::default(),
         }
     }
 }
@@ -1378,6 +1390,16 @@ impl PendingCoverage {
                 Err(()) => return Err(claim),
             },
         };
+        // A change publication of a scope whose establishment window a delivery
+        // disturbance voided depends on a prefix some acknowledger may never
+        // have persisted. Refused before the mint, so it cannot fold anything:
+        // the fusion walk answers `Undelivered` and a live drive restarts the
+        // scope, which is the fresh walk the lost prefix needs.
+        if let PublicationStream::Change(scope) = &stream
+            && ledger.fences.establishments.disturbed(scope)
+        {
+            return Err(claim);
+        }
         let receipt = PublicationReceipt {
             account: self.account.clone(),
             replay: None,
@@ -1389,6 +1411,9 @@ impl PendingCoverage {
         };
         let mut id = self.mint(&mut ledger, receipt);
         let mut claim = claim;
+        if let PublicationStream::Change(scope) = &stream {
+            ledger.fences.establishments.registered(scope, id.0);
+        }
         if let PublicationStream::Backfill(scope, _) = &stream {
             let mint = ledger
                 .last_backfill_mint
@@ -1736,9 +1761,80 @@ impl PendingCoverage {
     /// the store.
     pub(crate) fn raise_account_fence(&self) {
         let mut ledger = self.guard();
-        ledger.fences.fenced_account = self.burn_fence(&mut ledger);
+        let fence = self.burn_fence(&mut ledger);
+        ledger.fences.raise_account(fence);
         drop(ledger);
         self.wake_capacity();
+    }
+
+    /// Open the establishment window of an inventory-fusion walk of `scope`,
+    /// before the walk's first send of any kind and after any fence its own
+    /// lineage begin moved (a begin raises the scope fence, which clears the
+    /// window). See `cursor::establishment`.
+    ///
+    /// Only an establishment of a scope with no installed cursor opens one:
+    /// the engine's walks hold the scope's establishment owner and run only
+    /// when the registry holds no cursor for it. A live drive of an older
+    /// install still running beside the walk would have its publications
+    /// judged by this window too, which only ever withholds; it never admits.
+    pub(crate) fn open_establishment(&self, scope: &CursorScope) {
+        let mut ledger = self.guard();
+        let next = PublicationNumber(ledger.mint.next);
+        ledger.fences.establishments.open(scope, next);
+    }
+
+    /// The fusion walk is about to register its terminal publication: the next
+    /// change registration of `scope` is the one whose durable write confirms
+    /// the window.
+    pub(crate) fn arm_establishment_terminal(&self, scope: &CursorScope) {
+        self.guard().fences.establishments.arm_terminal(scope);
+    }
+
+    /// Whether a delivery disturbance voided `scope`'s establishment window.
+    #[must_use]
+    pub(crate) fn establishment_disturbed(&self, scope: &CursorScope) -> bool {
+        self.guard().fences.establishments.disturbed(scope)
+    }
+
+    /// Whether `id` is a change publication of this ledger that a delivery
+    /// disturbance voided: its acknowledgement writes no row and proves nothing.
+    #[must_use]
+    pub(crate) fn establishment_void(&self, id: &AckToken) -> bool {
+        if !self.minted_here(id) {
+            return false;
+        }
+        let Some(Checkpoint::Change(cursor)) = id.1.checkpoint.as_ref() else {
+            return false;
+        };
+        self.guard().fences.establishments.void(&cursor.scope, id.0)
+    }
+
+    /// A numbered receiver departed or a controlled receiver lagged: some
+    /// receiver may have lost pages of an establishment in flight, and nothing
+    /// records which (its checkpoint-free pages are never registered). Every
+    /// open window is voided, and each voided scope's outstanding change
+    /// registrations from the window's opening on are retired with their debt
+    /// carried, so none can fold into a later token. Returns how many were
+    /// retired. Caller holds the ledger guard and wakes capacity after.
+    fn disturb_establishments(&self, ledger: &mut Ledger) -> usize {
+        let next = PublicationNumber(ledger.mint.next);
+        let disturbed = ledger.fences.establishments.disturb(next);
+        if disturbed.is_empty() {
+            return 0;
+        }
+        let mut ids = Vec::new();
+        ledger.ring.boundaries.retain(|entry| {
+            let void = disturbed.iter().any(|(scope, from)| {
+                entry.stream == PublicationStream::Change(scope.clone()) && entry.id.0 >= *from
+            });
+            if void {
+                ids.push(entry.id.clone());
+            }
+            !void
+        });
+        let count = ids.len();
+        ledger.claims.carry_and_forget(ids);
+        count
     }
 
     /// The account-wide form of [`PendingCoverage::invalidate_scope`]: retire
@@ -1770,7 +1866,8 @@ impl PendingCoverage {
                 debt.absorb(publication.claim.debt_only());
             }
         }
-        ledger.fences.fenced_account = self.burn_fence(&mut ledger);
+        let fence = self.burn_fence(&mut ledger);
+        ledger.fences.raise_account(fence);
         drop(ledger);
         self.wake_capacity();
         debt.debt_only()
@@ -1952,12 +2049,21 @@ impl PendingCoverage {
     ) -> usize {
         let mut ledger = self.guard();
         let was_live = ledger.ring.live.remove(&receiver_seq);
-        let retired = if self.loss.tearing_down.load(Ordering::Acquire) {
-            0
+        // Before the sweep, and whatever the teardown state: a departing
+        // receiver may hold unpersisted pages of an establishment in flight,
+        // which the sweep cannot see because they were never registered.
+        let voided = if was_live {
+            self.disturb_establishments(&mut ledger)
         } else {
-            let min_live = ledger.ring.live.iter().next().copied();
-            self.sweep_undelivered(&mut ledger, min_live)
+            0
         };
+        let retired = voided
+            + if self.loss.tearing_down.load(Ordering::Acquire) {
+                0
+            } else {
+                let min_live = ledger.ring.live.iter().next().copied();
+                self.sweep_undelivered(&mut ledger, min_live)
+            };
         drop(ledger);
         if was_live || retired > 0 {
             self.wake_capacity();
@@ -2533,6 +2639,11 @@ impl PendingCoverage {
         let mut by_scope: HashMap<CursorScope, usize> = HashMap::new();
         let count = {
             let mut ledger = self.guard();
+            // A lag destroyed pages in the ring, and an establishment's pages
+            // are mostly checkpoint-free, so finding nothing registered proves
+            // nothing about them: every open establishment window is voided,
+            // registrations or not.
+            let voided = self.disturb_establishments(&mut ledger);
             let ids: Vec<_> = ledger
                 .ring
                 .boundaries
@@ -2576,7 +2687,7 @@ impl PendingCoverage {
                     ledger.fences.scope_fence(scope),
                 );
             }
-            count
+            count + voided
         };
         self.wake_capacity();
         count
@@ -3021,6 +3132,12 @@ impl PendingCoverage {
             return;
         }
         let mut ledger = self.guard();
+        // A change row landing is what confirms an establishment window (or,
+        // for a publication a disturbance voided while its write was pending,
+        // what keeps a retry of it answered durable).
+        if let PublicationStream::Change(scope) = &stream {
+            ledger.fences.establishments.committed(scope, id.0);
+        }
         let watermark = ledger.claims.persisted.entry(stream).or_insert(id.clone());
         if *watermark < id {
             *watermark = id;

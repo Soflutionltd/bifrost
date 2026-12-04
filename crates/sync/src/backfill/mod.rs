@@ -11,6 +11,7 @@
 //! `partitioner`. There is no separate engine-side policy to configure.
 
 pub mod checkpoint;
+pub(crate) mod extent;
 pub(crate) mod marker;
 pub mod partitioner;
 pub(crate) mod plan;

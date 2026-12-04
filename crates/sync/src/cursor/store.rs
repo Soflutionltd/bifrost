@@ -72,10 +72,12 @@ pub struct CheckpointTransition {
 /// progress and ledger debt if historical rows exist under both tags.
 ///
 /// Backfill resume selection MUST use [`backfill_checkpoint_is_later`].
-/// Selecting the greatest `items_done` is a contract violation: completion
-/// counts are honest counts, can tie or fall below earlier page counts, and
-/// are not ordering keys. Use the helper for maintained indexes as well as
-/// scans; do not reproduce a historical ordering from item counts.
+/// Selecting the greatest `items_done` is a contract violation: item counts
+/// are per-partition honest counts, so a completion can tie or fall below a
+/// page row's count and a sparse later window below a dense earlier one. The
+/// helper uses a count only to break a tie between rows at the same resume
+/// position. Use it for maintained indexes as well as scans; do not reproduce
+/// an ordering from item counts.
 pub trait CheckpointStore: Send + Sync {
     /// Persist a checkpoint advance and the account's ledger, atomically.
     ///
@@ -128,8 +130,11 @@ pub trait CheckpointStore: Send + Sync {
 
     /// Read the latest backfill checkpoint for `(account, scope)`.
     /// Select using [`backfill_checkpoint_is_later`], the engine-owned resume
-    /// policy. A proven completion wins independently of item counts; other
-    /// rows retain the historical count, page-bound and raw-byte ordering.
+    /// policy. A proven completion wins independently of item counts; then a
+    /// page row over any other row, page rows by their resume position (a
+    /// closed window's end, an open window's start, 0 unmarked), and only then
+    /// item count, page end and raw bytes. The order is total, so the winner
+    /// does not depend on the order rows are scanned in.
     /// Implementations must call this helper, including when updating an index.
     /// [`Self::apply_transition`] also compacts redundant rows using
     /// [`backfill_checkpoint_compacts`].
@@ -590,7 +595,6 @@ pub fn backfill_checkpoint_is_later(
     candidate: &BackfillCheckpoint,
     current: &BackfillCheckpoint,
 ) -> bool {
-    use crate::backfill::partitioner::BackfillKey;
     // A completed walk must stay complete even if an older partition saw more
     // mail. Enterprise users expect completion to survive shrinking folders.
     // Because completion outranks every partition row, each path that must
@@ -598,34 +602,46 @@ pub fn backfill_checkpoint_is_later(
     // (`reset_scope_for_deletion` -> `delete_backfill`) and schema recovery
     // (`clear_account_checkpoints`). A routine restart or a disable keeps the
     // marker on purpose, so ordinary recovery does not re-walk history.
-    let complete = |ck: &BackfillCheckpoint| {
-        BackfillKey::decode(&ck.partition).proves_completion(ck.progress.items_done)
-    };
-    match complete(candidate).cmp(&complete(current)) {
-        std::cmp::Ordering::Greater => return true,
-        std::cmp::Ordering::Less => return false,
-        std::cmp::Ordering::Equal => {}
-    }
-    match candidate
-        .progress
-        .items_done
-        .cmp(&current.progress.items_done)
-    {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => {
-            let candidate_page =
-                crate::backfill::partitioner::parse_page_partition(&candidate.partition);
-            let current_page =
-                crate::backfill::partitioner::parse_page_partition(&current.partition);
-            match (candidate_page, current_page) {
-                (Some((_, candidate_to)), Some((_, current_to))) if candidate_to != current_to => {
-                    candidate_to > current_to
-                }
-                _ => candidate.partition.0 > current.partition.0,
-            }
+    //
+    // After completion, a page row outranks every other partition row, and two
+    // page rows are ordered by where an open-ended walk would RESUME from them
+    // (`open_pages_resume`: a closed window at its end, an open one at its
+    // start, an unmarked one at 0) before their item counts. `items_done` is the
+    // runner's count for one partition, not a scope-wide position, so ordering
+    // by it first kept a dense earlier window over a sparse later one and
+    // re-walked the gap: rework, never a skip, but the furthest position the
+    // consumer durably reached is the one an Outlook user expects sync to
+    // continue from. Only an open-ended page walk reads a page row back; a fixed
+    // plan reads only completion, and a non-page row resumes a page walk from 0
+    // anyway, so promoting page rows loses nothing. Rows past a known hole do
+    // not survive to be chosen: a walk that lost a page has its rows discarded.
+    //
+    // One sort key compared lexicographically, so the order is total and
+    // transitive whatever mix of row kinds a store retains: a store reducing its
+    // rows in any order picks the same winner.
+    sort_key(candidate) > sort_key(current)
+}
+
+/// The resume-selection order [`backfill_checkpoint_is_later`] compares.
+fn sort_key(ck: &BackfillCheckpoint) -> (bool, bool, u32, u64, u32, &[u8]) {
+    use crate::backfill::partitioner::{BackfillKey, WindowMark};
+    let complete = BackfillKey::decode(&ck.partition).proves_completion(ck.progress.items_done);
+    let page = crate::backfill::partitioner::parse_page_partition(&ck.partition);
+    let resume = page.map_or(0, |(from, to)| {
+        match WindowMark::of(ck.progress_marker.as_ref()) {
+            WindowMark::Closed => to,
+            WindowMark::Open => from,
+            WindowMark::Unmarked => 0,
         }
-    }
+    });
+    (
+        complete,
+        page.is_some(),
+        resume,
+        ck.progress.items_done,
+        page.map_or(0, |(_, to)| to),
+        &ck.partition.0,
+    )
 }
 
 #[cfg(test)]
@@ -646,6 +662,64 @@ mod resume_tests {
                 crate::cursor::ENGINE_VERSION,
             ),
         }
+    }
+
+    fn marked(key: &[u8], count: u64, closed: bool) -> BackfillCheckpoint {
+        let mut ck = row(key, count);
+        ck.progress_marker = Some(crate::backfill::partitioner::WindowMark::marker(closed));
+        ck
+    }
+
+    /// A sparse later closed window resumes further than a dense earlier one;
+    /// the per-partition count must not pull resume back to the earlier window.
+    ///
+    /// Ablation: ordering by `items_done` before the resume position selects
+    /// `page:0:10` and the walk resumes at 10.
+    #[test]
+    fn a_sparse_later_window_outranks_a_dense_earlier_one() {
+        let dense = marked(b"page:0:10", 10, true);
+        let sparse = marked(b"page:10:20", 3, true);
+        assert!(backfill_checkpoint_is_later(&sparse, &dense));
+        assert!(!backfill_checkpoint_is_later(&dense, &sparse));
+        // An open later window resumes at its start, 10: tied with the closed
+        // earlier window's end, and the count breaks the tie.
+        let open = marked(b"page:10:20", 3, false);
+        assert!(backfill_checkpoint_is_later(&dense, &open));
+        // An unmarked row resumes at 0, below any marked one.
+        let unmarked = row(b"page:50:60", 100);
+        assert!(backfill_checkpoint_is_later(&sparse, &unmarked));
+    }
+
+    /// Page rows and other partition rows of one scope order transitively, so
+    /// a store reducing them in any order picks one winner.
+    #[test]
+    fn mixed_row_kinds_order_transitively() {
+        let rows = [
+            marked(b"page:0:10", 10, true),
+            marked(b"page:10:20", 3, true),
+            row(b"time:1:2", 6),
+            row(b"uid:1:1:100", 50),
+        ];
+        for a in &rows {
+            for b in &rows {
+                for c in &rows {
+                    if backfill_checkpoint_is_later(a, b) && backfill_checkpoint_is_later(b, c) {
+                        assert!(backfill_checkpoint_is_later(a, c));
+                    }
+                }
+            }
+        }
+        let winner = rows
+            .iter()
+            .reduce(|best, next| {
+                if backfill_checkpoint_is_later(next, best) {
+                    next
+                } else {
+                    best
+                }
+            })
+            .unwrap();
+        assert_eq!(winner.partition.0, b"page:10:20");
     }
 
     #[tokio::test]

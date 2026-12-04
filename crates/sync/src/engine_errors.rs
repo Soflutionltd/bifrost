@@ -75,6 +75,28 @@ pub(crate) fn inventory_removal_scope_contract_failure(scope: &CursorScope) -> A
     .expect("valid inventory removal scope contract error")
 }
 
+/// A partition's completion named an extent unrelated to the partition the
+/// walk requested: another scope, another UIDVALIDITY epoch, or a coordinate
+/// kind with no relation to the request. It may describe a different
+/// enumeration altogether, so neither its proof nor its `end` declaration can
+/// be taken for the requested window.
+#[must_use]
+pub(crate) fn inventory_completion_extent_contract_failure(scope: &CursorScope) -> AccountError {
+    let kind = bifrost_types::InternalErrorKind::AccountContract;
+    bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Internal(
+        bifrost_types::InternalCause::new(
+            kind,
+            Some(bifrost_types::DiagnosticText::support_only(
+                "an inventory partition's completion names an extent unrelated to the partition",
+            )),
+        ),
+    ))
+    .operation(AccountOperation::SyncInventory)
+    .scope(bifrost_types::ErrorScope::Cursor(scope.clone()))
+    .try_build()
+    .expect("valid inventory completion extent contract error")
+}
+
 /// Make the final recovery event match the action still available after its
 /// automatic budget is spent. A terminal provider error remains useful as
 /// authored, and an existing operator-attention verdict remains useful too.

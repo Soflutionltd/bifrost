@@ -412,6 +412,35 @@ pub(super) async fn persist_ack_request(
             .map_err(AckFailure::Store)?;
         return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
     }
+    // A change publication of an inventory-fusion establishment that a delivery
+    // disturbance voided (`cursor::establishment`): a receiver holding part of
+    // the walk's checkpoint-free prefix departed, or the acknowledging one
+    // lagged over it, so this acknowledgement cannot vouch for the prefix its
+    // cursor stands past. No row, no proof. Asked BEFORE the claim lookup, so
+    // a later row's watermark can never answer it `AlreadyPersisted`, durable,
+    // for a write that never happened, nor promote a provisional row. The
+    // registration was retired at the disturbance with its debt carried; the
+    // receipt's debt is imported again here (re-raising is idempotent) so an
+    // obligation that only this receipt records is not lost. An Outlook user
+    // whose cold-start inventory was cut short expects the folder to be read
+    // again, which the refused successors' scope restart does.
+    if coverage.establishment_void(&req.publication) {
+        tracing::warn!(
+            target: "bifrost.sync.changes",
+            account = ?account_id,
+            scope = ?req.scope,
+            "withholding a position whose establishment walk lost delivery before it \
+             was durable; the scope is walked again"
+        );
+        let now = jiff::Timestamp::now().as_second();
+        for report in &crate::cursor::coverage::receipt_debt(&req.publication) {
+            ledger.accrue().replay_ack_debt(report, now);
+        }
+        persist_ledger_only(account_id, store, ledger)
+            .await
+            .map_err(AckFailure::Store)?;
+        return Ok(AckPersistOutcome::Withheld(CompletionRefusal::WalkNotWhole));
+    }
     let mut candidate = ledger.stage();
     match coverage.claim_checkpoint(req.publication.clone(), &req.checkpoint) {
         ClaimLookup::Apply(claim) => {

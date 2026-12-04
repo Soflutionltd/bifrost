@@ -4,11 +4,21 @@
 //! IMAP-Basic / IMAP-CONDSTORE-only folders) the inventory walk IS the
 //! cursor establishment. The multiplexer consumes the inventory stream
 //! and registers the cursor exactly once, on the inventory's terminal
-//! `Done` event. Mid-stream `Batch` checkpoints (if any) advance the
-//! inventory progress marker only; the change cursor is established in
-//! memory when the inventory's terminal `Done` arrives. Durable cursor
-//! persistence still waits for the consumer ack of the terminal
-//! checkpoint.
+//! `Done` event. A mid-stream `Batch` checkpoint (if any) is published as an
+//! acknowledgeable position of its own, which an acknowledgement can make
+//! durable before the walk ends, but it never installs the live change
+//! cursor; that is established in memory when the inventory's terminal
+//! `Done` arrives. Durable cursor persistence still waits for the consumer
+//! ack of the terminal checkpoint.
+//!
+//! Most pages carry no checkpoint and are never registered, so a page lost to
+//! a departing or lagging receiver is recorded nowhere. The walk therefore
+//! runs inside an establishment window (`cursor::establishment`): any numbered
+//! receiver's departure or controlled receiver's lag before the terminal
+//! position is durable voids the walk. A void walk installs nothing and
+//! answers `Undelivered`, its acknowledgements and those of the installed
+//! drive's successors write no row and prove nothing, and the drive's next
+//! publication is refused, restarting the scope.
 //!
 //! Inventory data: every `Batch` is forwarded to the per-account
 //! broadcast as an `ObjectChange::Created` signal before the cursor
@@ -45,8 +55,10 @@ pub enum FusionOutcome {
     /// Inventory completed without yielding a cursor; the engine emits
     /// a Warning.
     NoCursor,
-    /// A page reached no numbered receiver. No terminal cursor was installed;
-    /// the owner must arrange another establishment, not treat this as Done.
+    /// A page reached no numbered receiver, or a numbered receiver departed or
+    /// lagged while the walk was in flight (its establishment window was
+    /// voided). No terminal cursor was installed; the owner must arrange
+    /// another establishment, not treat this as Done.
     Undelivered,
     /// Inventory terminated with an account error. Carries the full
     /// `AccountError` so the caller dispatches through
@@ -394,6 +406,7 @@ impl InventoryFusion {
                             Err(outcome) => return Ok(outcome),
                         }
                         stamp.fence = fence;
+                        self.publisher.coverage.open_establishment(&scope);
                     }
                     let announced = decided.clone().flatten();
                     if crate::cursor::lineage::announced_generation(
@@ -495,6 +508,10 @@ impl InventoryFusion {
                         } else {
                             claim
                         };
+                        // Only a durable write of this publication, or of a live
+                        // successor, confirms the establishment window; an
+                        // earlier page's row certifies only its own prefix.
+                        self.publisher.coverage.arm_establishment_terminal(&scope);
                         match self.publisher.publish_page_claimed(
                             &scope,
                             me,
@@ -570,6 +587,10 @@ impl InventoryFusion {
                             Err(outcome) => return Ok(outcome),
                         }
                         stamp.fence = fence;
+                        // After the lineage decision (a begin moves the scope
+                        // fence, which clears any window) and before this
+                        // walk's first send: see `open_establishment`.
+                        self.publisher.coverage.open_establishment(&scope);
                     }
                     // One selection per walk: every later page must name the
                     // generation the first one decided.
@@ -712,6 +733,12 @@ impl InventoryFusion {
         {
             tracing::warn!(%error, "could not record refused inventory debt");
         }
+        // A registration refused because delivery was disturbed under this
+        // walk is not a reset: the walk lost a receiver, and the owner retries
+        // it, as for a page that reached nobody.
+        if self.publisher.coverage.establishment_disturbed(scope) {
+            return Ok(FusionOutcome::Undelivered);
+        }
         Self::warn_invalidated(scope, delivery);
         Ok(FusionOutcome::Invalidated)
     }
@@ -745,6 +772,14 @@ impl InventoryFusion {
         fence: crate::cursor::ScopeFence,
         announced: Option<&bifrost_types::IdentityGeneration>,
     ) -> Result<Forwarded, AccountError> {
+        // A walk whose establishment window was voided can no longer make
+        // anything durable, so it stops rather than sending the rest of a
+        // prefix nobody will acknowledge. Not the guarantee (that is the
+        // registration refusal and the ack writer's void check), only the
+        // early exit: a disturbance after this read still voids the walk.
+        if self.publisher.coverage.establishment_disturbed(scope) {
+            return Ok(Forwarded::Undelivered);
+        }
         self.publisher.publish_inventory(
             scope,
             batch,
@@ -755,8 +790,9 @@ impl InventoryFusion {
             fence,
             announced,
             crate::delivery::PageClaim::Debt,
-            // Fusion's checkpoint-free pages are never registered, so their
-            // loss is recorded nowhere and no watermark could judge it.
+            // Fusion's checkpoint-free pages are never registered, so no
+            // per-scope loss count could judge them; the establishment window
+            // (`cursor::establishment`) judges the whole walk instead.
             None,
         )
     }
@@ -778,9 +814,24 @@ impl InventoryFusion {
                 actual: cursor.scope,
             });
         }
+        // A walk whose establishment window a delivery disturbance voided
+        // installs nothing: its prefix may be missing from the consumer that
+        // will acknowledge the cursor. Best effort at this instant (the
+        // predicate and the insert are not one ledger transition); a
+        // disturbance landing after it still voids every acknowledgement of
+        // this walk and refuses the installed drive's next publication, which
+        // restarts the scope.
+        let mut disturbed = false;
         if !self.cursors.put_if(cursor, || {
-            self.publisher.coverage.scope_fence(&expected_scope) == fence
+            disturbed = self
+                .publisher
+                .coverage
+                .establishment_disturbed(&expected_scope);
+            !disturbed && self.publisher.coverage.scope_fence(&expected_scope) == fence
         }) {
+            if disturbed {
+                return Ok(FusionOutcome::Undelivered);
+            }
             return Ok(FusionOutcome::Invalidated);
         }
         Ok(FusionOutcome::Established)
@@ -939,6 +990,52 @@ mod tests {
                 SyncEvent::Batch(_)
             ));
             assert!(observer.try_recv().is_err());
+        }
+    }
+
+    /// Receiver A takes a checkpoint-free page of the walk and departs without
+    /// persisting it; B, still subscribed, would receive `Done` and acknowledge
+    /// a cursor past that page. The walk sends no `Done`, installs nothing and
+    /// answers `Undelivered`, so its owner walks again.
+    ///
+    /// Ablation: dropping the establishment disturbance from
+    /// `PendingCoverage::receiver_departed` publishes `Done` to B and installs
+    /// the cursor.
+    #[tokio::test]
+    async fn a_receiver_departing_mid_walk_voids_the_establishment() {
+        let (fusion, delivery, _observer, _views) = guarded_fusion();
+        let coverage = Arc::clone(&fusion.publisher.coverage);
+        let departing = Arc::new(std::sync::Mutex::new(Some(
+            delivery.subscribe(None, Arc::clone(&coverage)),
+        )));
+        let mut staying = delivery.subscribe(None, Arc::clone(&coverage));
+        let leave = Arc::clone(&departing);
+        let stream = Box::pin(
+            futures::stream::iter(vec![(false, page(false, false)), (true, clean_done())]).map(
+                move |(depart, event)| {
+                    if depart {
+                        drop(leave.lock().unwrap().take());
+                    }
+                    event
+                },
+            ),
+        );
+        let outcome = fusion
+            .run_stream(CursorScope::Account, stream)
+            .await
+            .expect("walk");
+        assert!(matches!(outcome, FusionOutcome::Undelivered));
+        assert!(fusion.cursors.snapshot(&CursorScope::Account).is_none());
+        assert!(matches!(
+            staying.try_recv().expect("page").event.as_ref(),
+            SyncEvent::Batch(_)
+        ));
+        // Only the departure's retirement notice may follow; no `Done`.
+        while let Ok(event) = staying.try_recv() {
+            assert!(
+                !matches!(event.event.as_ref(), SyncEvent::Done(_)),
+                "Done must not reach the receiver that missed nothing but stands in for one that did"
+            );
         }
     }
 

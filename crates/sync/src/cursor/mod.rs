@@ -14,6 +14,7 @@ pub mod ack_token;
 pub use ack_token::{AckKey, AckKeyring, decode_ack_token, encode_ack_token};
 pub mod coverage;
 pub mod envelope;
+mod establishment;
 pub mod ledger;
 pub mod ledger_envelope;
 pub mod lineage;

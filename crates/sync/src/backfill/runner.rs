@@ -339,6 +339,8 @@ impl BackfillRunner {
         let delivery = &publisher.delivery;
         let _activity = control.begin_activity().ok_or(Error::Paused)?;
         let partition_key = partition_key(&partition);
+        // What the walk asked for, so its completion's proof can be held to it.
+        let requested = bifrost_types::CoverageDomain::for_partition(scope.clone(), &partition);
         let mut stream = account.inventory_partition_stream(scope.clone(), partition);
         let mut seen_total: u64 = 0;
         let mut kept_total: u64 = 0;
@@ -533,6 +535,28 @@ impl BackfillRunner {
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
                         return Err(Error::Account(error));
                     }
+                    // The completion's report becomes the walk's proof, so its
+                    // extent is held to the partition requested. One naming an
+                    // unrelated extent may describe another enumeration: its
+                    // `end` cannot stand for this window either, so it is
+                    // refused like a contract violation, the held page flushed
+                    // as debt. An over-wide one closes the window but proves
+                    // nothing (`TerminalExtent::OverWide`).
+                    let extent =
+                        super::extent::terminal_extent(&requested, &completion.coverage.domain);
+                    if extent == super::extent::TerminalExtent::Unrelated {
+                        let error =
+                            crate::engine_errors::inventory_completion_extent_contract_failure(
+                                &scope,
+                            );
+                        if let Some(page) = held.take() {
+                            flush_debt(page, &mint, publisher, live, &mut admission, &mut walk)
+                                .await;
+                        }
+                        delivery
+                            .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
+                        return Err(Error::Account(error));
+                    }
                     // A completion's `end` decides whether the scope's walk can
                     // conclude, and an EMPTY partition publishes no page whose
                     // admission would have checked its generation. Hold the
@@ -587,17 +611,22 @@ impl BackfillRunner {
                     // The last data page carries the completion's report, the
                     // one report that describes everything this walk covered:
                     // its acknowledgement is the walk's proof. A partition
-                    // with no data page proves nothing, as before.
+                    // with no data page proves nothing, as before. A report
+                    // wider than the request rides it debt-only.
                     if let Some(page) = held.take() {
-                        page.publish(
-                            &mint,
-                            publisher,
-                            live,
-                            &mut admission,
-                            &mut walk,
-                            PageClaim::Terminal(&completion.coverage),
-                        )
-                        .await?;
+                        let claim = if extent == super::extent::TerminalExtent::Proves {
+                            PageClaim::Terminal(&completion.coverage)
+                        } else {
+                            tracing::warn!(
+                                target: "bifrost.sync.backfill",
+                                scope = ?scope,
+                                "a backfill partition's completion names more than the \
+                                 partition walked; its window closes but proves nothing"
+                            );
+                            PageClaim::TerminalDebt(&completion.coverage)
+                        };
+                        page.publish(&mint, publisher, live, &mut admission, &mut walk, claim)
+                            .await?;
                     }
                     if !completion.coverage.is_complete() && !verdict.crossed() {
                         // The terminal summary has no checkpoint of its own to
@@ -755,7 +784,7 @@ impl HeldPage {
         // last: it alone closes the window for a positional resume (see
         // `WindowMark`). The barrier and failure paths publish debt-only, and
         // their rows resume at the window's start.
-        let closes_window = matches!(claim, PageClaim::Terminal(_));
+        let closes_window = claim.closes_window();
         let bf = BackfillCheckpoint {
             scope: mint.scope.clone(),
             partition: mint.partition.clone(),
