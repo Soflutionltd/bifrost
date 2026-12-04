@@ -305,6 +305,14 @@ pub enum ReplacementRefusal {
     /// and discharge the only entry carrying that decision. The parent stays
     /// open with its policy intact, and nothing is charged.
     PolicyNoLongerRetrying,
+    /// A residual child is a barrier. A repair has no walk stamp or resume
+    /// point to record it as an incident, and an entry for it would be debt
+    /// nothing retries, so the split is refused and the parent stays owed.
+    BarrierResidual,
+    /// The residual is empty but the result's own proofs do not cover the
+    /// answered sighting's domain: accepting it would let the uncovered part
+    /// vanish with nothing naming it.
+    ResidueUnaccounted,
 }
 
 /// Why an obligation is considered discharged.
@@ -2119,10 +2127,24 @@ impl DebtLedger {
     /// forever.
     ///
     /// Conservation is the safety property: nothing may vanish from the parent
-    /// merely because no child names it. Where the extent is expressible in the
-    /// lattice the engine verifies that `proved` plus the children's domains
-    /// cover the parent; where it is opaque it cannot, so the account's
-    /// assertion is recorded rather than the engine pretending it verified one.
+    /// merely because no child names it. Children carry no domain of their
+    /// own; each takes the answered sighting's whole domain, so any surviving
+    /// child keeps the full extent owed. The one way extent can vanish is an
+    /// EMPTY residual, which claims `proved` accounted for everything: that
+    /// claim is checked here against the answered domain, from this result's
+    /// own proofs alone (a retained proof must not complete the account's
+    /// partition for it), and refused when the lattice cannot confirm it. An
+    /// account that consumed an opaque region whole answers with an exact
+    /// replay, whose identity the engine checks, not an empty partition.
+    ///
+    /// A barrier child is refused, the whole split with it. A repair cannot
+    /// honestly mint a `BarrierIncident` (no walk stopped, no resume point),
+    /// and a target-less automatic entry would be debt the planner never
+    /// retries. Refused, the parent stays owed with its repair target, the
+    /// refusal is charged, and a repeating account exhausts the budget into
+    /// an operator-visible block: an enterprise user sees the gap as still
+    /// owed, never silently forgotten. The cost is that repairable siblings of
+    /// a barrier child wait with it.
     ///
     /// Children inherit the lineage root, so the retry budget follows the
     /// unresolved lineage rather than resetting per generated key. The swap
@@ -2204,6 +2226,16 @@ impl DebtLedger {
             }
         }
 
+        if children.iter().any(InventoryObligation::is_barrier) {
+            return Err(ReplacementRefusal::BarrierResidual);
+        }
+        if children.is_empty() {
+            let own: Vec<_> = proved.iter().map(|d| (generation, d.clone())).collect();
+            if !ProofIndex::new(&own).covers(generation, &answered.domain) {
+                return Err(ReplacementRefusal::ResidueUnaccounted);
+            }
+        }
+
         let progress = self.classify_progress(&answered, proved, children);
 
         // The answered sighting is closed FIRST, so the record says what
@@ -2230,9 +2262,6 @@ impl DebtLedger {
             self.record_proof(domain.clone(), generation);
         }
         for child in children {
-            if child.is_barrier() {
-                continue;
-            }
             self.upsert(child, &answered.domain, residue, now);
             if let Some(entry) = self.entries.get_mut(child.key()) {
                 entry.parent = Some(root.clone());
@@ -3799,6 +3828,72 @@ mod tests {
                 .is_open()
         );
         assert_eq!(ledger.open_debt().count(), 1);
+    }
+
+    /// A split's residual barrier has nowhere honest to go: no walk stopped
+    /// at it, and an entry for it would be debt nothing retries. Refused, the
+    /// parent stays owed, whether the barrier stands alone or beside a
+    /// repairable sibling.
+    #[test]
+    fn a_split_leaving_a_barrier_is_refused_and_the_parent_stays_owed() {
+        for residual in [
+            vec![region("b", RegionRecovery::barrier())],
+            vec![object("c"), region("b", RegionRecovery::barrier())],
+        ] {
+            let mut ledger = DebtLedger::new();
+            ingest_one(&mut ledger, replayable("parent"), g(1));
+            let parent = ObligationKey(b"parent".to_vec());
+            assert_eq!(
+                ledger.replace_obligation(
+                    &parent,
+                    &[],
+                    &residual,
+                    ledger.binding_at(&parent, g(1)),
+                    g(2),
+                    200,
+                ),
+                Err(ReplacementRefusal::BarrierResidual)
+            );
+            assert!(ledger.entry(&parent).expect("parent").is_open());
+            assert_eq!(ledger.open_debt().count(), 1);
+        }
+    }
+
+    /// An empty residual claims the proofs accounted for everything. Proofs
+    /// that leave a gap in the answered domain are refused; proofs whose
+    /// union covers it, though none does alone, are accepted.
+    #[test]
+    fn an_empty_residual_must_be_covered_by_the_splits_own_proofs() {
+        let parent = ObligationKey(b"parent".to_vec());
+        let split = |proved: &[CoverageDomain]| {
+            let mut ledger = DebtLedger::new();
+            ledger.ingest(
+                &InventoryCoverageReport::degraded(time_domain(0, 10), vec![replayable("parent")]),
+                g(1),
+                100,
+            );
+            let outcome = ledger.replace_obligation(
+                &parent,
+                proved,
+                &[],
+                ledger.binding_at(&parent, g(1)),
+                g(2),
+                200,
+            );
+            (outcome, ledger.entry(&parent).expect("parent").is_open())
+        };
+        assert_eq!(
+            split(&[time_domain(0, 4), time_domain(6, 10)]),
+            (Err(ReplacementRefusal::ResidueUnaccounted), true)
+        );
+        assert_eq!(
+            split(&[]),
+            (Err(ReplacementRefusal::ResidueUnaccounted), true)
+        );
+        assert_eq!(
+            split(&[time_domain(0, 5), time_domain(5, 10)]),
+            (Ok(ReplacementProgress::Progressed), false)
+        );
     }
 
     /// Turning one opaque region into addressable objects is real progress even

@@ -165,10 +165,13 @@ pub enum RegionRepairProof {
     /// The region was split. `proved` is what is now accounted for, `residual`
     /// is what remains owed.
     ///
-    /// The engine enforces conservation - no part of the parent may vanish
-    /// merely because no child names it - but where the extent is opaque it
-    /// cannot verify the union itself, so the account asserts the partition
-    /// explicitly rather than the engine pretending byte equality proved it.
+    /// Each residual child inherits the parent's whole domain, so a non-empty
+    /// residual keeps the parent's extent owed. An EMPTY residual claims
+    /// `proved` accounts for everything, and the engine refuses it unless
+    /// the union of `proved` covers the parent in the lattice: an account
+    /// that consumed an opaque region whole answers `ExactReplay` instead.
+    /// A residual containing a barrier is refused whole, since a repair has
+    /// no walk position to record a barrier against.
     Partitioned {
         proved: Vec<CoverageDomain>,
         residual: Vec<InventoryObligation>,

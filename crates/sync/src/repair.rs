@@ -270,8 +270,10 @@ pub(crate) async fn run_repair_pass_observed(
                     recovered_ids.push((planned.scope.clone(), entry.id.clone()));
                 }
                 // Some entries never discharge a region; the completeness proof
-                // is what does, and the writer checks it against the
-                // obligation's own domain.
+                // is what does, and the writer checks it against the answered
+                // sighting's domain wherever the lattice can (a `CoveredBy`
+                // domain, or an empty-residual split's proofs); `ExactReplay`
+                // is checked by identity alone.
                 resolutions.push((
                     planned.scope.clone(),
                     RepairResolution::Replaced {
