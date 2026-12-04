@@ -271,32 +271,33 @@ face.
   admission trigger (a fresh definitive refusal as an eligibility rule, and a
   route back into admission when access returns), distinct from the deferral
   evidence of a reader, purge or capacity wait.
-- **An EWS push `Err` carries only one hold target.** EWS subscribe now fails
-  the whole request on any operational translation fault and promotes the
-  longest throttle wait (`promotion_rank`, `crates/graph/src/account/push/common.rs`),
-  but the engine records holds per target from the promoted error alone
-  (`AccountError::throttle_holds` reads partial-commit legs, not `chain()`
-  causes), so a sibling's hold on a DIFFERENT budget, or every sibling hold
-  when `AuthLost` is promoted, is lost. Carrying siblings as effectless
-  `PartialCommit` legs would deliver them but changes the recovery projection
-  (an omitted-answer leg beside a 429 must not turn the headline terminal);
-  needs a bifrost-types look. Reported by the spar on the push-resolution
-  change.
-- **EWS translation trusts duplicate and ambiguous per-id answers.**
-  `reconcile_translated_ews_scopes` (`crates/graph/src/account/push/ews.rs`)
-  collapses duplicate answers for one id last-wins, accepts a non-blank
-  `targetId` even when the same answer carries `errorDetails`, and treats any
-  non-blank `errorDetails` code or message as a standing refusal, though a
-  transient per-id code would be an outage. Since a refusal is `Ok` and an
-  operational fault is `Err`, a misread answer decides whether a reopen
-  retries. Reported by the spar on the push-resolution change.
-- **A persistently omitted EWS translation can pause the account.** An
-  operational translation fault now fails the whole EWS subscribe, so a
-  reopen's recreate ask aborts while Graph keeps omitting one id, and
-  repeated aborts can exhaust the reopen restart budget
-  (`crates/sync/src/engine/reattach/transaction.rs`) rather than leaving the
-  account polling. Accepted as the cost of not hiding outages; an engine-side
-  bound for a provider-attributed contract violation would close it.
+- **A persistent operational EWS push fault can pause the account.** Any
+  operational translation fault (an omitted, malformed or contradictory
+  per-id answer, a per-id transient code, a failed chunk POST) fails the
+  whole EWS subscribe with `Err`, so a reopen's recreate ask aborts every
+  time Graph repeats it, and `restart_account` spends a reopen attempt each
+  time (`crates/sync/src/engine/reattach/transaction.rs`) until it pauses
+  the account `RetryBudgetExhausted` rather than leaving it polling. No
+  Graph-side closure exists under the standing rulings (`Err` must carry
+  the outage, and a counter on the provider instance resets with each
+  reopen). The open question is engine-owned: what a reopen should do when
+  the SAME operational push failure persists through RECREATE, for example
+  commit with that coverage polling once the restart budget is spent.
+- **A relative `Retry-After` restarts when observed late.** The engine
+  anchors `RetryHint::After` on its own clock when it observes the error,
+  so time spent between the 429 and the observation (later translation
+  chunks of the same EWS subscribe, a slow batch) is added to the wait
+  rather than subtracted. Resolving relative hints to a deadline at the
+  response boundary would fix it for promoted and displaced holds alike.
+  Reported by the spar on the EWS hold-carrier change.
+- **Two copies of the EWS id usability rule.** `usable_ews_id` exists in both
+  `crates/graph/src/account/push/ews.rs` and
+  `crates/graph/src/account/public_write.rs`, which read the same
+  `convertIdResult` shape (they also differ deliberately on duplicates:
+  the move path refuses any second answer, push coalesces agreeing ones).
+  The rule and the per-answer verdict could move into
+  `crates/graph/src/account/translate.rs` beside the wire type; and
+  `graph_error::id_translation_refused` takes a `_message` it never reads.
 - **A queued push or deferred-walk `DisableScope` can still quarantine a
   cursor restored since.** Poll and push-reconciler drives now stamp
   `Stamp::Scope` (scope incarnation and epoch, `reference/sync.md`), so their

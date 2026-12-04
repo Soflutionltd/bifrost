@@ -302,39 +302,62 @@ generation). Needs a multi-observation entry (each observation's domain and
 target, a repair binding to one, discharge only when all are accounted for),
 which touches the ledger codec.
 
-## BUG-516 - A walk's proof can be acknowledged by a receiver that missed its earlier pages
+## BUG-516 - A fusion walk's Done can be acknowledged by a receiver that missed its earlier pages
 
-**Reported by:** the page-proof fix (codex spars 01a23e47 and 01a23e54,
-traced from source, not reproduced; predates that fix).
+**Reported by:** the page-proof fix (traced from source, not reproduced). The
+backfill half is closed (walk-watermark guard on every runner page, see
+`reference/sync.md` "Only a walk's completion proves"); this is the fusion
+residue.
 
-A proof is admitted when a receiver acknowledges the publication it rides
-(`engine/writer/acknowledge.rs` `persist_ack_request`), which proves that
-receiver committed that publication, not the walk's earlier pages. Receiver A
-holds or loses an earlier data page (the departure sweep in
-`PendingCoverage::sweep_undelivered` records the loss for backfill only),
-receiver B subscribes before the walk ends, and B acknowledges the proof:
-the backfill runner's last data page (`BackfillRunner::run_partition`) or
-fusion's terminal `Done` (`InventoryFusion::run_stream_with`, whose
-checkpointless pages carry no receipt at all). The ledger discharges debt the
-lost page was the delivery of; the backfill marker's later
-undelivered-watermark refusal and resume-row discard do not undo it. Fix
-direction: bind a proof to the data publications it depends on, through
-supersession folding and receipt replay, and admit it only when they are
-durably acknowledged or the walk's loss watermark is unchanged at the
-acknowledgement.
+Fusion's data pages (`InventoryFusion::run_stream_with`, forwarded through
+`publish_inventory` with no checkpoint) are never registered, so a page lost to
+a departing receiver or to a lag is recorded nowhere. Receiver A gets an early
+page and leaves without persisting it; B, subscribed behind it, receives and
+acknowledges the terminal `Done`, whose claim carries the walk's proof and
+whose checkpoint is the change cursor. The proof discharges debt over the lost
+page, and the cursor becomes durable past it; a clean lost page owes no debt,
+so nothing drives a re-walk. Demoting the proof alone does not fix it: fusion
+installs the cursor in memory right after sending `Done`, and live changes can
+publish on the scope before `Done` is acknowledged, fold its claim into a
+successor, and write a later cursor. Also a same-receiver case with no
+membership change: the receiver lags, loses a checkpoint-free page, gets the
+lag warning, then reads a retained `Done` (lag can be observed after `Done` was
+sent). And fusion can publish checkpoint-bearing inventory batches before
+`Done`, which a replacement can acknowledge over the missing prefix. Fix
+direction (sparred, not built): a delivery-disturbance verdict over the whole
+walk (numbered receiver joins and departures read under the delivery lock from
+the walk's first send to `Done`'s send, and controlled-receiver lag, firing
+even when abandonment finds no registration) that governs cursor installation
+and every cursor advance depending on the walk's prefix, not only the proof;
+a disturbed walk answers `Undelivered` so attach retries.
 
-## BUG-517 - A multi-batch backfill partition resumes past its end after one acknowledged batch
+## BUG-534 - Backfill resume selection can keep a dense older window over a sparse later one
 
-**Reported by:** the page-proof fix (codex spar 01a23e47, traced from source,
-not reproduced).
+**Reported by:** the multi-batch window fix (codex spar, traced from source).
 
-Every batch of one partition mints its `BackfillCheckpoint` under the same
-partition key (`backfill/runner.rs` `HeldPage::publish`), and
-`backfill/plan.rs` `open_pages_resume` resumes at a stored `page:F:T` row's
-`T`. For a provider that yields several batches per page window,
-acknowledging batch one and crashing before `Done` lets the next attach skip
-the rest of `[F,T)`. Reserve the resume-past-`T` row for a delivery-verified
-terminal boundary, or store progress that resumes inside the partition.
+`cursor/store.rs` `backfill_checkpoint_is_later` orders rows by `items_done`,
+then the page window's end. `items_done` is the runner's per-partition count,
+so a closed `page:0:10` with 10 entries outranks a closed `page:10:20` with 3,
+and an open-ended walk interrupted after the second resumes at 10 and walks a
+window again. Rework only, never a skip, now that a row moves past its window
+only when its batch closed it. Fix direction: order two page rows by their
+resume coordinate (closed: `T`, open: `F`) before the count. The ordering is a
+contract every `CheckpointStore` implements, so the change reaches
+downstream stores.
+
+## BUG-535 - A backfill partition's terminal proof is not checked against the partition it walked
+
+**Reported by:** the multi-batch window fix (codex spar, traced from source,
+not reproduced; predates it).
+
+`BackfillRunner::run_partition` publishes the last data page with the
+completion's report as its proof (`PageClaim::Terminal`), and
+`InventoryCompletion::validate` checks only that the checkpoint and coverage
+agree. A provider that answers a page or UID window with a `Complete` report
+over the whole scope passes, and the acknowledged proof discharges debt
+outside the window the partition enumerated. Fix direction: the engine checks
+the completion's domain against the partition (or treats a domain wider than
+the partition as debt only).
 
 ## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 
@@ -354,33 +377,6 @@ the hit as a lone message. Neither provider has been observed sending such a
 hit.
 
 
-## BUG-489 - SMTP ContentType accepts malformed media types and odd but legal spellings badly
-
-**Reported by:** SMTP digest, raw-edit and CTE-case fix (cold review, lateral).
-
-`ContentType::parse` in `crates/smtp/src/message/header/content_type.rs`
-delegates to the `mime` crate, which is lenient and strict in the wrong
-places, and `ContentType::display` re-emits the parsed source verbatim, so
-"re-set from the parsed value" is not canonical. Accepted though malformed:
-an empty subtype (`application/`), a trailing `;`. A child of
-multipart/digest typed `application/` with base64 bytes passes the digest
-gate (it has a Content-Type), and a raw-body edit to
-`multipart/mixed; boundary=old;` passes the freeze. Refused though legal,
-now that the body builders refuse a present Content-Type that does not
-parse: comments (`application/pdf (invoice)`), a bare HTAB after a
-semicolon, an empty quoted string (`example=""`), and a quoted-pair in a raw
-multipart Content-Type (refused deliberately, because the parser ends a
-quoted string at an escaped quote and can expose a hidden `boundary`). A
-fold inside a quoted parameter value turns its HTAB into SP. The structured
-`MultiPart` path now strips `boundary*` with `boundary` and refuses a
-quoted-pair, but its boundary edit is still a string splice reparsed by the
-`mime` crate. The fix is an owned outbound Content-Type grammar with a
-canonical writer, used by every door (smtp `ContentType`, both multipart
-paths, and the renderer's attachment classification in
-`crates/mime/src/render.rs`, which accepts only a bare `token/token` essence
-until then). The tolerant inbound `bifrost-mime` parser cannot serve: it
-falls back on malformed input and resolves RFC 2231 parameters.
-
 ## BUG-519 - Raw send bytes are classified by declaration, never checked against the wire
 
 **Reported by:** the binary-over-BDAT and SMTPUTF8 fix (codex spar
@@ -397,17 +393,76 @@ section 3.1). The typed builders never produce these. Fix would refuse such
 bytes as `invalid_input` before MAIL FROM; that is a new refusal on the raw
 path and wants its own ruling.
 
-## BUG-520 - A typed multipart's settled domain ignores raw UTF-8 in child part headers
+## BUG-543 - Inbound Content-Type readers disagree with the outbound media-type grammar
 
-**Reported by:** the binary-over-BDAT and SMTPUTF8 fix (codex spar
-01a23e44, lateral; not reproduced, and not verified that a typed part header
-can carry raw UTF-8).
+**Reported by:** the owned outbound Content-Type grammar (cold reviews of
+T-mime4, lateral; traced from source, the wire case reproduced in a test that
+was then reverted).
 
-`settle_transfer_domains` (`crates/smtp/src/message/mimebody.rs`) ranks the
-children's declared Content-Transfer-Encoding only. A child's header section
-is octets of the enclosing multipart body, so a child header holding raw
-UTF-8 (an EAI address field, say) makes a parent declared or filled in as
-`7bit` false. The transaction is still correct (the wire scan requests
-SMTPUTF8 and the non-ASCII bytes infer `BODY=8BITMIME`); the MIME
-declaration is not. First establish whether any typed part header writer
-emits raw UTF-8; if one does, fold the header bytes into the settled domain.
+Two readers in `bifrost-mime` read a Content-Type differently from what the
+outbound grammar (`crates/mime/src/media_type.rs`) checked and wrote:
+
+- The SMTP wire scan (`scan_wire_requirements`, `crates/mime/src/wire.rs`)
+  reads type and boundary through the tolerant `parse_content_type`, which
+  RFC 2047-decodes a parameter value. A legal boundary shaped like an encoded
+  word (`boundary="=?UTF-8?B?Yg==?="`, which the builders accepted before the
+  grammar too) is walked as `b`, so a child declaring `binary` under the
+  literal delimiter is missed and the message goes over DATA without
+  `BODY=BINARYMIME`. It also falls back to text/plain on a commented type
+  (`multipart/mixed (x); boundary=b`), which builders now canonicalize away
+  but `send_raw` bytes can still carry. A first fix (walk under both
+  readings) was reverted from T-mime4: it needs the type taken from both
+  readings and de-duplication against the entity budget, which is its own
+  change.
+- The RFC 2231 decoder (`decode_rfc2231_params`, `crates/mime/src/params.rs`)
+  treats the first encoded section it sees as the `charset'lang'` initial one
+  and keys "have I seen the charset" on a non-empty charset. So
+  `charset*0*=''%75tf; charset*1*=%2D8` keeps `%2D8` literally, and
+  `charset*0=utf; charset*1*=%2D8` decodes to `utf%2D8`. Both are legal
+  RFC 2231 the outbound grammar accepts.
+
+The fix for both is to read the identity the way the writer wrote it: framing
+through the outbound grammar where it parses, and section 0 alone as the
+initial section in the decoder.
+
+## BUG-544 - Opaque composite attachments and signed entities are not checked against their container
+
+**Reported by:** the owned outbound Content-Type grammar (cold reviews and
+codex spar of T-mime4, lateral). Needs a product ruling, not only a fix.
+
+- The renderer (`attachment_encoding`, `crates/mime/src/render.rs`) emits a
+  declared `multipart/*` or ordinary `message/*` attachment as its own bytes
+  in 7bit when they are 7bit-legal. It now requires one plain legal boundary
+  on a multipart, but does not walk the bytes: a body that never uses its
+  boundary (or closes before it opens) reaches the recipient as a multipart
+  with no part, and an ASCII child declaring `binary` makes the SMTP wire
+  scan refuse the send on DATA. A byte scan was tried and dropped after three
+  review rounds found new holes in it. The ruling needed is between an
+  explicit structured MIME-entity input backed by a shared validator, and
+  always sending such attachments as `application/octet-stream` (which drops
+  recipient-side MIME interpretation, such as verifying an attached
+  `multipart/signed`, and so is a capability question). The metadata rule
+  also narrowed one case: a multipart attachment whose boundary is given only
+  in RFC 2231 form now goes as octet-stream.
+- `bifrost-smtp` builds a `multipart/signed` (PGP/MIME) whose signed part has
+  raw UTF-8 headers (an EAI `Reply-To` written by the address writer), now
+  correctly labelled 8bit on the wrapper. RFC 3156 sections 3 and 5 require
+  the signed data, MIME headers included, to be 7bit, so a gateway may
+  re-encode it and break the signature. Whether the Message gate should
+  refuse 8bit content below a PGP/MIME signature is unruled.
+
+## BUG-545 - The renderer writes a raw UTF-8 Content-ID under an implicitly 7bit multipart
+
+**Reported by:** the owned outbound Content-Type grammar (cold review of
+T-mime4, lateral; traced from source).
+
+`attachment_entity` (`crates/mime/src/render.rs`) writes an attachment's
+Content-ID through `HeaderValue::MessageIds`, which keeps UTF-8 identifiers
+raw (RFC 6532). The enclosing `multipart/mixed` the renderer builds declares
+no Content-Transfer-Encoding, so it is implicitly 7bit while its body holds
+8bit header octets, and the renderer documents itself as 7bit-clean (a draft
+may later go through a relay without 8BITMIME). bifrost-smtp's Message gate
+now counts such header octets toward the parent's domain; the renderer has
+no equivalent. Either refuse a non-ASCII Content-ID at render as
+`Request(Malformed)` (keeping the 7bit promise), or declare 8bit on the
+wrapper and accept that the draft needs 8BITMIME.
