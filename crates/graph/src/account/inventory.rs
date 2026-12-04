@@ -27,15 +27,34 @@ pub(crate) fn inventory_stream(
     scope: CursorScope,
 ) -> AccountStream<bifrost_types::InventoryEvent> {
     let parsed = super::scope::GraphScope::parse(&scope);
-    inventory_stream_admitted(account, scope, parsed)
+    inventory_stream_admitted(account, scope, parsed, ProofExtent::Scope)
+}
+
+/// What a clean fresh walk's coverage proof speaks for.
+///
+/// An events scope is a calendarView delta over a window anchored at the
+/// walk's start, so the two differ only there. The fusion walk installs its
+/// window as the scope's view (its terminal cursor becomes the change
+/// cursor), so its proof is the whole scope: see `coverage_of`. A backfill
+/// walk installs nothing; the change cursor keeps following the older window
+/// it was established under, so a whole-scope proof from the backfill would
+/// discharge debt for events in that older window the backfill never read.
+/// It proves only the window it queried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProofExtent {
+    /// The walk installs its view: prove the whole scope.
+    Scope,
+    /// The walk installs nothing: prove only the calendar window it queried.
+    QueriedWindow,
 }
 
 pub(crate) fn inventory_stream_admitted(
     account: GraphAccount,
     scope: CursorScope,
     parsed: Result<super::scope::GraphScope, super::cursor::CursorError>,
+    extent: ProofExtent,
 ) -> AccountStream<bifrost_types::InventoryEvent> {
-    inventory_stream_from(account, scope, parsed, None)
+    inventory_stream_from(account, scope, parsed, None, extent)
 }
 
 /// The single acceptance condition for resuming a stored inventory page.
@@ -82,6 +101,9 @@ pub(crate) fn resume_inventory_stream(
         cursor.scope,
         Ok(parsed),
         Some(payload),
+        // A resumed walk continues the fusion walk the cursor belongs to,
+        // which installs its window as the scope's view.
+        ProofExtent::Scope,
     ))
 }
 
@@ -90,6 +112,7 @@ fn inventory_stream_from(
     scope: CursorScope,
     parsed: Result<super::scope::GraphScope, super::cursor::CursorError>,
     resume: Option<GraphCursorPayload>,
+    extent: ProofExtent,
 ) -> AccountStream<bifrost_types::InventoryEvent> {
     Box::pin(async_stream::stream! {
         let sync_ctx = CursorErrorContext::new(AccountOperation::SyncInventory, scope.clone());
@@ -117,7 +140,7 @@ fn inventory_stream_from(
             // names.
             Some(payload) => match payload.advanced_through() {
                 Some(marker) => super::cursor::admit_resume_url(&client, &marker.next_link)
-                    .map(|url| (url, payload.calendar_window_end())),
+                    .map(|url| (url, payload.calendar_window_end(), None)),
                 None => {
                     yield bifrost_types::InventoryEvent::Terminated(cursor_error_to_account_error(
                         // The envelope and payload are understood. The
@@ -131,8 +154,8 @@ fn inventory_stream_from(
                 }
             },
             None => match parsed.delta_path(&account, jiff::Timestamp::now()) {
-                Ok((path, window_end)) => match client.api_url(&path) {
-                    Ok(url) => Ok((url, window_end)),
+                Ok((path, window)) => match client.api_url(&path) {
+                    Ok(url) => Ok((url, window.and_then(bifrost_types::TimeWindow::to), window)),
                     Err(error) => {
                         yield bifrost_types::InventoryEvent::Terminated(super::graph_error::into_account_error(
                             error,
@@ -145,17 +168,23 @@ fn inventory_stream_from(
                 Err(error) => Err(error),
             },
         };
-        let (current_url, calendar_window_end) = match start {
+        let (current_url, calendar_window_end, window) = match start {
             Ok(start) => start,
             Err(error) => {
                 yield bifrost_types::InventoryEvent::Terminated(cursor_error_to_account_error(error, sync_ctx));
                 return;
             }
         };
+        let proof = match (extent, window) {
+            (ProofExtent::QueriedWindow, Some(window)) => bifrost_types::CoverageDomain::for_partition(
+                scope.clone(), &bifrost_types::InventoryPartition::Time(window),
+            ),
+            _ => bifrost_types::CoverageDomain::full(scope.clone()),
+        };
         use futures::StreamExt;
         let mut walk = super::delta::walk(
             account, scope, parsed, client, current_url,
-            super::delta::DeltaLane::Inventory { calendar_window_end },
+            super::delta::DeltaLane::Inventory { calendar_window_end, proof },
         );
         while let Some(event) = walk.next().await {
             match event {
@@ -274,13 +303,6 @@ pub(crate) fn graph_change_key_etag(change_key: &str) -> GraphETag {
     GraphETag::from_change_key(change_key)
 }
 
-/// A `calendarView` window bound, `days` from `now`, in the second-precision
-/// UTC form Graph expects. A bound that runs off the representable range
-/// falls back to `now` rather than widening the window unpredictably.
-pub(super) fn calendar_view_bound(now: jiff::Timestamp, days: i64) -> String {
-    format_calendar_timestamp(calendar_view_timestamp(now, days))
-}
-
 /// A page marker names a resumable page, so it takes an admitted link: an
 /// unadmitted server link cannot be persisted.
 pub(crate) fn page_marker(
@@ -306,11 +328,14 @@ fn initial_delta_request(
     account: &GraphAccount,
     scope: &CursorScope,
     now: jiff::Timestamp,
-) -> Result<(String, Option<i64>), super::cursor::CursorError> {
+) -> Result<(String, Option<bifrost_types::TimeWindow>), super::cursor::CursorError> {
     let parsed = super::scope::GraphScope::parse(scope)?;
     parsed.delta_path(account, now)
 }
 
+/// A `calendarView` window bound, `days` from `now`. A bound that runs off the
+/// representable range falls back to `now` rather than widening the window
+/// unpredictably.
 pub(super) fn calendar_view_timestamp(now: jiff::Timestamp, days: i64) -> jiff::Timestamp {
     // A Timestamp is an absolute UTC instant, so its arithmetic accepts fixed
     // durations rather than calendar-day spans. Treat these UTC window bounds
@@ -372,8 +397,16 @@ pub(crate) fn inventory_batch(
 /// Outlook user sees, so it is no longer owed. A `TimeRange` domain would
 /// instead leave that debt open for ever (the window only moves forward),
 /// withholding the scope's completion and repair over an event nobody can see.
-/// This holds where the clean walk installs the new window as the scope's
-/// view, as the fusion walk's change cursor does.
+/// This holds only where the clean walk installs the new window as the scope's
+/// view, as the fusion walk's change cursor does. A backfill walk installs
+/// nothing, so its clean pages and `Done` prove only the window they queried
+/// (`ProofExtent::QueriedWindow`). Its obligation-bearing pages still raise
+/// debt over the whole scope, through this function: Graph documents
+/// `@removed` records for events outside the queried window, and a value with
+/// no usable id cannot be placed inside it. A barrier a backfill raises in the
+/// part of its window a later, forward-shifted backfill no longer reads is
+/// therefore settled by the next fusion walk (the horizon reseed at the
+/// latest) or a waiver, not by the shifted backfill, which never read it.
 pub(crate) fn coverage_of(
     scope: &CursorScope,
     obligations: &[bifrost_types::InventoryObligation],
@@ -952,8 +985,19 @@ mod tests {
             ty: ObjectType::CalendarEvent,
         };
         let now = jiff::Timestamp::new(1_700_000_000, 0).expect("fixed test timestamp");
-        let (url, end) =
+        let (url, window) =
             initial_delta_request(&account, &scope, now).expect("event scope is supported");
+        let window = window.expect("an events scope queries a window");
+        assert_eq!(
+            window.from(),
+            Some(
+                now.checked_sub(jiff::SignedDuration::from_secs(90 * 24 * 60 * 60))
+                    .expect("ninety days back is representable")
+                    .as_second()
+            ),
+            "the window a backfill proves must start where the URL's start bound does"
+        );
+        let end = window.to();
         assert!(url.starts_with("/me/calendars/calendar/calendarView/delta?"));
         assert!(url.contains("startDateTime="), "{url}");
         assert!(url.contains("endDateTime="), "{url}");
@@ -1011,6 +1055,96 @@ mod tests {
                 Some("odata.maxpagesize=50, outlook.timezone=\"UTC\"")
             );
         }
+    }
+
+    /// A backfill walk installs no change cursor, so its clean proof must be
+    /// the calendar window it queried, never the whole scope the installed
+    /// (older) window also belongs to. The fusion door keeps the whole scope,
+    /// and a page carrying an unplaceable value raises whole-scope debt on
+    /// either door.
+    #[tokio::test]
+    async fn event_backfill_proves_only_the_window_it_queried() {
+        use bifrost_types::{Account as _, CoverageCoordinate, InventoryEvent, InventoryPartition};
+        fn walk_pages() -> [ScriptedRestResponse; 2] {
+            [
+                ScriptedRestResponse::json(
+                    reqwest::StatusCode::OK,
+                    json!({
+                        "value": [{ "id": "event-1", "changeKey": "ck1" }],
+                        "@odata.nextLink": "https://graph.microsoft.com/v1.0/next?page=2"
+                    }),
+                ),
+                ScriptedRestResponse::json(
+                    reqwest::StatusCode::OK,
+                    json!({
+                        "value": [],
+                        "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta?token=done"
+                    }),
+                ),
+            ]
+        }
+        fn domains(events: &[InventoryEvent]) -> Vec<CoverageCoordinate> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    InventoryEvent::Batch(batch) => Some(batch.coverage.domain.coordinate.clone()),
+                    InventoryEvent::Done(done) => Some(done.coverage.domain.coordinate.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+        let scope = CursorScope::FolderType {
+            folder: FolderId("calendar".to_string()),
+            ty: ObjectType::CalendarEvent,
+        };
+        let client = GraphClient::new("token");
+        let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+
+        client.script_rest(walk_pages());
+        let backfill: Vec<_> = account
+            .inventory_partition_stream(scope.clone(), InventoryPartition::Full)
+            .collect()
+            .await;
+        assert!(matches!(backfill.last(), Some(InventoryEvent::Done(_))));
+        let backfill = domains(&backfill);
+        assert_eq!(backfill.len(), 3, "two pages and Done: {backfill:?}");
+        for coordinate in &backfill {
+            assert!(
+                matches!(coordinate, CoverageCoordinate::TimeRange(window)
+                    if window.from().is_some() && window.to().is_some()),
+                "a backfill proof must be the bounded window it queried: {coordinate:?}"
+            );
+        }
+
+        client.script_rest(walk_pages());
+        let fusion: Vec<_> = account.inventory_stream(scope.clone()).collect().await;
+        assert!(
+            domains(&fusion)
+                .iter()
+                .all(|coordinate| *coordinate == CoverageCoordinate::Full),
+            "the fusion walk installs its window as the view and proves the scope"
+        );
+
+        client.script_rest([ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            json!({
+                "value": [{ "changeKey": "no-id" }],
+                "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta?token=done"
+            }),
+        )]);
+        let barrier: Vec<_> = account
+            .inventory_partition_stream(scope, InventoryPartition::Full)
+            .collect()
+            .await;
+        let InventoryEvent::Batch(page) = &barrier[0] else {
+            panic!("the barrier page is delivered first: {barrier:?}");
+        };
+        assert!(page.coverage.has_barrier());
+        assert_eq!(
+            page.coverage.domain.coordinate,
+            CoverageCoordinate::Full,
+            "an unplaceable value may lie outside the queried window, so its debt is whole-scope"
+        );
     }
 
     #[test]

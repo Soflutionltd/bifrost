@@ -336,23 +336,6 @@ acknowledging batch one and crashing before `Done` lets the next attach skip
 the rest of `[F,T)`. Reserve the resume-past-`T` row for a delivery-verified
 terminal boundary, or store progress that resumes inside the partition.
 
-## BUG-518 - Graph calendar backfill can discharge debt outside the window it read
-
-**Reported by:** the page-proof fix (codex spars 01a23e47 and 01a23e54,
-traced from source, not reproduced; predates that fix).
-
-An events scope's inventory is a calendarView delta over a window anchored at
-the walk's start (`GraphScope::delta_path`), reported over the whole scope
-(`coverage_of` in `crates/graph/src/account/inventory.rs`, whose comment
-records why that is right when the walk installs its window as the scope's
-view, as fusion's change cursor does). A backfill walk through the default
-`Account::inventory_partition_stream` persists only a positional backfill
-checkpoint, so the installed change cursor keeps following an older window:
-the backfill's clean completion can discharge debt for an event that has left
-the backfill's window but is still in the installed view, and nothing rereads
-it. Fix direction: report a backfill walk of an events scope over the window
-it queried, or have it reseed the change cursor to the same window.
-
 ## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 
 **Reported by:** the Graph thread-search fix (latent; traced from source, not

@@ -135,10 +135,9 @@ impl GraphScope {
         &self,
         account: &GraphAccount,
         now: jiff::Timestamp,
-    ) -> Result<(String, Option<i64>), CursorError> {
+    ) -> Result<(String, Option<bifrost_types::TimeWindow>), CursorError> {
         use super::inventory::{
-            MESSAGE_SYNC_SELECT, calendar_view_bound, calendar_view_timestamp,
-            format_calendar_timestamp,
+            MESSAGE_SYNC_SELECT, calendar_view_timestamp, format_calendar_timestamp,
         };
         use crate::types::CONTACT_SYNC_SELECT;
         let prefix = self
@@ -154,14 +153,18 @@ impl GraphScope {
                 None,
             )),
             GraphScope::Events { .. } => {
-                let start = calendar_view_bound(now, -90);
+                let start_at = calendar_view_timestamp(now, -90);
                 let end_at = calendar_view_timestamp(now, 365);
+                let start = format_calendar_timestamp(start_at);
                 let end = format_calendar_timestamp(end_at);
                 Ok((
                     format!(
                         "{prefix}/calendars/{encoded}/calendarView/delta?startDateTime={start}&endDateTime={end}"
                     ),
-                    Some(end_at.as_second()),
+                    bifrost_types::TimeWindow::new(
+                        Some(start_at.as_second()),
+                        Some(end_at.as_second()),
+                    ),
                 ))
             }
             GraphScope::Contacts { .. } if self.is_default_contacts() => Ok((

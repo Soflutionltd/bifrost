@@ -1492,6 +1492,18 @@ Supported scopes:
   `Prefer: odata.maxpagesize=50, outlook.timezone="UTC"` on every page; the
   [event GET documentation](https://learn.microsoft.com/en-us/graph/api/event-get?view=graph-rest-1.0)
   defines the UTC timezone preference.
+  Coverage depends on the door. `inventory_stream` (the fusion walk, whose
+  terminal cursor becomes the change cursor and so installs its window as
+  the scope's view) proves the whole scope, so a debt in a day that has aged
+  out of the window is discharged rather than left open for ever.
+  `inventory_partition_stream(Full)` (the backfill door, which installs no
+  cursor) proves only the `TimeRange` window it queried, because the
+  installed change cursor may still follow an older window the backfill never
+  read. On either door a page carrying an id-less value raises its barrier
+  over the whole scope: Graph returns `@removed` records outside the queried
+  window, so the value cannot be placed inside it. Such a barrier from a
+  backfill is settled by the next fusion walk (the horizon reseed at the
+  latest) or a waiver, not by a later, forward-shifted backfill.
 - `FolderType { folder, Contact }` -> initial URL
   `/{prefix}/contactFolders/{folder}/contacts/delta?$select=...&$top=250`,
   or `/{prefix}/contacts/delta?...` for the default book's synthetic

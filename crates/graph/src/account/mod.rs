@@ -146,6 +146,44 @@ pub(crate) struct GraphAccount {
 }
 
 impl GraphAccount {
+    /// One inventory walk of `scope`, shared by the fusion door
+    /// (`inventory_stream`) and the backfill door
+    /// (`inventory_partition_stream`); `extent` is what a clean walk proves.
+    fn inventory_walk(
+        &self,
+        scope: CursorScope,
+        extent: inventory::ProofExtent,
+    ) -> AccountStream<InventoryEvent> {
+        let parsed = scope::GraphScope::parse(&scope);
+        if let Ok(scope::GraphScope::PublicFolder { native: folder, .. }) = &parsed {
+            let account = self.clone();
+            let folder = folder.clone();
+            return Box::pin(
+                stream::once(async move {
+                    if account
+                        .public_folders
+                        .public_folder_routing(&folder)
+                        .await
+                        .is_some()
+                    {
+                        public_folder::public_folder_inventory_stream_admitted(
+                            account, scope, folder,
+                        )
+                    } else {
+                        inventory::inventory_stream_admitted(
+                            account,
+                            scope,
+                            Err(cursor::CursorError::Unsupported),
+                            extent,
+                        )
+                    }
+                })
+                .flatten(),
+            );
+        }
+        inventory::inventory_stream_admitted(self.clone(), scope, parsed, extent)
+    }
+
     /// An account view whose every request reports its inbound payload
     /// bytes into a fresh batch accumulator.
     ///
@@ -666,33 +704,26 @@ impl Account for GraphAccount {
     }
 
     fn inventory_stream(&self, scope: CursorScope) -> AccountStream<InventoryEvent> {
-        let parsed = scope::GraphScope::parse(&scope);
-        if let Ok(scope::GraphScope::PublicFolder { native: folder, .. }) = &parsed {
-            let account = self.clone();
-            let folder = folder.clone();
-            return Box::pin(
-                stream::once(async move {
-                    if account
-                        .public_folders
-                        .public_folder_routing(&folder)
-                        .await
-                        .is_some()
-                    {
-                        public_folder::public_folder_inventory_stream_admitted(
-                            account, scope, folder,
-                        )
-                    } else {
-                        inventory::inventory_stream_admitted(
-                            account,
-                            scope,
-                            Err(cursor::CursorError::Unsupported),
-                        )
-                    }
-                })
-                .flatten(),
-            );
+        self.inventory_walk(scope, inventory::ProofExtent::Scope)
+    }
+
+    // The backfill door. Same walk as `inventory_stream`, but the engine's
+    // backfill runner installs no change cursor from it, so its proof must
+    // not outrun the calendar window it read (see `ProofExtent`).
+    fn inventory_partition_stream(
+        &self,
+        scope: CursorScope,
+        partition: bifrost_types::InventoryPartition,
+    ) -> AccountStream<InventoryEvent> {
+        match partition {
+            bifrost_types::InventoryPartition::Full => {
+                self.inventory_walk(scope, inventory::ProofExtent::QueriedWindow)
+            }
+            _ => bifrost_types::unsupported_inventory_stream(
+                bifrost_types::AccountOperation::SyncInventory,
+                self.protocol(),
+            ),
         }
-        inventory::inventory_stream_admitted(self.clone(), scope, parsed)
     }
 
     // Keep the default is_inventory_cursor: it asks this hook, whose stream

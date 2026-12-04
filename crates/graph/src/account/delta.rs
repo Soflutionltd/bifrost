@@ -19,7 +19,11 @@ use crate::types::ODataCollection;
 use serde_json::Value;
 
 pub(super) enum DeltaLane {
-    Inventory { calendar_window_end: Option<i64> },
+    Inventory {
+        calendar_window_end: Option<i64>,
+        /// What a clean page or `Done` of this walk proves; see `ProofExtent`.
+        proof: bifrost_types::CoverageDomain,
+    },
     Changes(Box<GraphCursorPayload>),
 }
 
@@ -178,7 +182,15 @@ pub(super) fn walk(
                 // Preserve wire order: a re-added message must retain its new validator.
                 for (id, observation) in etag_observations { cache.observe(&id, observation); }
             }
-            let coverage = coverage_of(&scope, &obligations);
+            // Debt is raised over the whole scope (an unplaceable value may lie
+            // outside a queried window); only a clean page narrows to the
+            // walk's proof domain.
+            let coverage = match &lane {
+                DeltaLane::Inventory { proof, .. } if obligations.is_empty() => {
+                    bifrost_types::InventoryCoverageReport::complete(proof.clone())
+                }
+                _ => coverage_of(&scope, &obligations),
+            };
             let failure = if !obligations.is_empty() {
                 Some("Graph delta page carried a value with no usable id")
             } else if next_link.is_none() && delta_link.is_none() {
@@ -201,7 +213,7 @@ pub(super) fn walk(
             }
             let final_page = next_link.is_none();
             let payload = match &mut lane {
-                DeltaLane::Inventory { calendar_window_end } => {
+                DeltaLane::Inventory { calendar_window_end, .. } => {
                     if let Some(next) = &next_link {
                         GraphCursorPayload::inventory_page(
                             kind.clone(), page_marker(next, last_seen_id), *calendar_window_end,
