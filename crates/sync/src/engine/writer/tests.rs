@@ -15,6 +15,10 @@ struct FlakyLedgerStore {
     ledger_incompatible: std::sync::atomic::AtomicBool,
     /// A cursor delete that lands turns on `fail_writes`.
     refuse_writes_after_cursor_delete: std::sync::atomic::AtomicBool,
+    /// A cursor delete never answers, as one a detach aborts mid-flight;
+    /// `cursor_delete_entered` is notified when one starts.
+    stall_cursor_deletes: std::sync::atomic::AtomicBool,
+    cursor_delete_entered: tokio::sync::Notify,
 }
 
 impl CheckpointStore for FlakyLedgerStore {
@@ -142,6 +146,13 @@ impl CheckpointStore for FlakyLedgerStore {
         account: &'a bifrost_types::AccountId,
         scope: &'a CursorScope,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
+        if self
+            .stall_cursor_deletes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.cursor_delete_entered.notify_one();
+            return Box::pin(std::future::pending());
+        }
         if self
             .fail_cursor_deletes
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -324,6 +335,8 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
         fail_lineage_reads: std::sync::atomic::AtomicBool::new(false),
         ledger_incompatible: std::sync::atomic::AtomicBool::new(false),
         refuse_writes_after_cursor_delete: std::sync::atomic::AtomicBool::new(false),
+        stall_cursor_deletes: std::sync::atomic::AtomicBool::new(false),
+        cursor_delete_entered: tokio::sync::Notify::new(),
     });
     let report = bifrost_types::InventoryCoverageReport::degraded(
         bifrost_types::CoverageDomain::full(email_scope()),
@@ -845,7 +858,9 @@ async fn a_posted_drop_verdict_is_applied_at_writer_exit() {
 }
 
 /// A refused row whose delete failed is not promoted by a later commit, and no
-/// read - a live one or a later reattach's claim - is handed it.
+/// read - a live one or a later reattach's claim - is handed it: the commit
+/// owed the lane's purge mark, so while the store keeps refusing the delete
+/// every read of the lane fails on the purge rather than answering the row.
 #[tokio::test]
 async fn a_refused_row_survives_its_commit_unpromoted_and_unread() {
     let store = seeded_store().await;
@@ -882,15 +897,141 @@ async fn a_refused_row_survives_its_commit_unpromoted_and_unread() {
         .await
         .expect("writer alive");
         assert!(
-            wait.await
-                .expect("read answered")
-                .expect("read landed")
-                .is_none(),
+            wait.await.expect("read answered").is_err(),
             "a refused row is handed to no read ({claim_for:?})"
         );
     }
     drop(tx);
     task.await.expect("writer finished");
+}
+
+async fn insert_reattach_row(tx: &mpsc::Sender<WriterRequest>, attempt: u64) {
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::ReattachInsert {
+        epoch: crate::cursor::LifecycleEpoch::for_test(0),
+        attempt: crate::engine::ReattachAttempt::for_test(attempt),
+        cursor: change_cursor(b"condemned"),
+        lineage: None,
+        done,
+    })
+    .await
+    .expect("writer alive");
+    wait.await.expect("insert answered").expect("insert landed");
+}
+
+async fn change_mark_durable(store: &FlakyLedgerStore) -> bool {
+    store
+        .inner
+        .get_ledger(&AccountId("acct".into()))
+        .await
+        .expect("ledger")
+        .purge_owed(&email_scope(), crate::cursor::PurgeLane::Change)
+}
+
+/// The next attachment, with a store that deletes again: neither a live read
+/// nor a reattach's claim resumes the condemned row, and the purge releases
+/// the mark.
+async fn next_attachment_purges_the_condemned_row(store: &Arc<FlakyLedgerStore>) {
+    use std::sync::atomic::Ordering;
+    store.fail_cursor_deletes.store(false, Ordering::SeqCst);
+    store.stall_cursor_deletes.store(false, Ordering::SeqCst);
+    let (tx, task) = start_flaky_writer(Arc::clone(store));
+    let writer = WriterHandle::new(tx);
+    assert!(
+        writer
+            .get_change_cursor(email_scope(), Some(ReattachClaim::for_test(93)))
+            .await
+            .expect("the purge lands")
+            .is_none(),
+        "the next attachment never resumes the condemned row"
+    );
+    assert!(
+        store
+            .inner
+            .get_change_cursor(&AccountId("acct".into()), &email_scope())
+            .await
+            .expect("row read")
+            .is_none(),
+        "the purge deleted the row"
+    );
+    assert!(!change_mark_durable(store).await, "the mark is released");
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+/// A reattach verdict's refused delete is recorded durably, not only in the
+/// writer's memory: an abort's rollback and a commit's delete of a row its
+/// cutover did not install both owe the change-lane purge mark, so a detach
+/// does not hand the next attachment the row to resume.
+#[tokio::test]
+async fn a_refused_reattach_delete_keeps_the_row_unresumable_across_a_detach() {
+    use std::sync::atomic::Ordering;
+    for commit in [false, true] {
+        let store = seeded_store().await;
+        let (tx, task) = start_flaky_writer(Arc::clone(&store));
+        insert_reattach_row(&tx, 91).await;
+        store.fail_cursor_deletes.store(true, Ordering::SeqCst);
+        if commit {
+            tx.send(WriterRequest::ReattachCommit {
+                attempt: crate::engine::ReattachAttempt::for_test(91),
+                admitted: HashSet::new(),
+            })
+            .await
+            .expect("writer alive");
+        } else {
+            let (done, wait) = oneshot::channel();
+            tx.send(WriterRequest::ReattachAbort {
+                attempt: crate::engine::ReattachAttempt::for_test(91),
+                done,
+            })
+            .await
+            .expect("writer alive");
+            wait.await.expect("abort answered");
+        }
+        drop(tx);
+        task.await.expect("writer drained");
+        assert!(
+            store
+                .inner
+                .get_change_cursor(&AccountId("acct".into()), &email_scope())
+                .await
+                .expect("row read")
+                .is_some(),
+            "the refused delete left the row (commit: {commit})"
+        );
+        assert!(
+            change_mark_durable(&store).await,
+            "the condemnation is durable (commit: {commit})"
+        );
+        next_attachment_purges_the_condemned_row(&store).await;
+    }
+}
+
+/// A verdict whose delete is still pending when detach aborts the writer
+/// never answers `Err`, so the mark must be durable before the delete starts.
+#[tokio::test]
+async fn a_reattach_delete_aborted_mid_flight_keeps_the_row_unresumable() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    insert_reattach_row(&tx, 91).await;
+    store.stall_cursor_deletes.store(true, Ordering::SeqCst);
+    let entered = store.cursor_delete_entered.notified();
+    let (done, _wait) = oneshot::channel();
+    tx.send(WriterRequest::ReattachAbort {
+        attempt: crate::engine::ReattachAttempt::for_test(91),
+        done,
+    })
+    .await
+    .expect("writer alive");
+    entered.await;
+    task.abort();
+    let _ = task.await;
+    assert!(
+        change_mark_durable(&store).await,
+        "the mark was written before the delete began"
+    );
+    next_attachment_purges_the_condemned_row(&store).await;
 }
 
 fn spawn_flaky_writer_task(

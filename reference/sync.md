@@ -470,10 +470,26 @@ deletion retires every scope it names locally (cursor, fence, epoch, poll
 token) before its first `ScopeDeleted` send, so a send waiting on a saturated
 channel does not leave a later scope of the same deletion with its original
 cursor (pinned by `a_deletion_retires_every_scope_before_a_send_can_wait`).
-Work already queued ahead of the deletion is not stopped by this: a queued
-`ScopeCreated` reads the epoch when the listener handles it, after the bump,
-and can establish the scope again until its own `ScopeDeleted` is handled and
-retires it.
+Work already queued ahead of the deletion cannot tell from the epoch whether
+it is handled, so the reader also marks each deletion pending before it bumps
+any epoch (`PendingDeletions` in `multiplexer/deletions.rs`). The mark travels
+inside the engine-private `SupervisorRequest::Deletion` envelope and is
+released by the listener under the reopen lock once the deletion is purged, or
+dropped with the request when the send is refused or cancelled. While a scope's
+mark holds, every fresh establishment of it declines: `establish_if_absent`
+(a queued `ScopeCreated`, a parked or recorded restart), `establish_without_reset`,
+the schema reset's owed scopes, and a scope restart, which rechecks it, with
+the epoch it was admitted at, under the scope's owner before deleting anything
+(and announces a capability downgrade only after that recheck). A count, not a
+flag: with `Deleted`, `Created`, `Deleted` queued, the create between them
+still sees the second deletion. A consumer-built `ReopenSender` carries no
+witness, since nothing in its handshake consumes marks. Reattach discovery
+does not consult the mark; it samples the live epoch, and the listener's
+deletion retires what it established. Pinned by
+`a_create_queued_between_two_deletions_establishes_nothing`,
+`a_restart_of_a_folder_whose_deletion_is_pending_does_nothing`,
+`an_unattributed_restart_does_not_adopt_an_epoch_moved_since_admission` and
+`a_deletion_stays_pending_until_its_request_is_handled_or_refused`.
 
 In every case cancellation stops the loop at a poll boundary. It never
 interrupts the processing or publication of an event the stream has already
@@ -805,8 +821,24 @@ ownership on it would keep a pending cutover verdict or an abort from deleting
 a row the cutover never installed. Nothing is lost: the write that moved the
 watermark already promoted the row, a later reattach insert keeps an unowned
 row, and every writer delete of an unowned row sits behind a fence raise that
-answers such a replay `Unknown`. Rollback removes ownership only after its cursor delete succeeds; a failed
-delete leaves the row owned for a later abort, claim, commit or acknowledgement.
+answers such a replay `Unknown`. A verdict that condemns rows (an abort's
+rollback, or a commit's delete of the rows its cutover did not install) marks
+each one refused and owes its change-lane purge mark, all in one ledger write
+BEFORE the first delete, and releases a row's mark only once its delete is
+confirmed. Rollback removes ownership only after its cursor delete succeeds; a
+failed delete leaves the row refused, owned and marked, so nothing promotes it
+and the next read or write of the lane, in this attachment or a later one,
+settles the purge before touching it. The mark is written first because a
+delete that detach aborts mid-flight never answers `Err`: recording the
+refusal only in the writer's memory handed the next attachment the row to
+resume, a cursor no installed topology stood behind and no acknowledgement
+confirmed. The cost is that a persistently refused delete parks the scope (a
+read answers `PurgeBlocked`, an insert or establishment fails on the settle)
+rather than letting a later write overwrite the row, as a restart's mark does.
+Pinned by `a_refused_reattach_delete_keeps_the_row_unresumable_across_a_detach`
+and `a_reattach_delete_aborted_mid_flight_keeps_the_row_unresumable`. Not
+covered: a verdict the writer never receives, because detach stopped the
+writer first (the abort request is lost and nothing marks the row).
 A scope reset likewise releases ownership only after its change-cursor delete
 succeeds. A failed debt-ledger write, backfill delete or change-cursor delete
 preserves the mark, so a later abort can still remove the surviving row. An
@@ -824,8 +856,12 @@ Each provisional row keeps the epoch it was established under, and a claim
 made under another epoch sees the row as absent and leaves it with its owner:
 a provider deletion or a quarantine retired that lifecycle since, and a
 quarantine's refused delete owes no purge mark, so nothing else would stop the
-row being resumed. Within one lifecycle, taking over an aborted attempt's row
-whose delete failed is intended. A committed row has no
+row being resumed. Within one lifecycle, an aborted attempt's row whose delete
+failed is no longer taken over: the abort owed its purge mark, so the claim
+settles the purge first and reads the scope as absent (or answers
+`PurgeBlocked` while the store refuses), and the reattach establishes fresh.
+An enterprise user pays one re-inventory rather than resuming a cursor no
+acknowledgement confirmed. A committed row has no
 provisional entry and is untouched. Reads outside a reattach never claim:
 attach reads the store directly, and a scope restart's read sees a
 still-provisional row as absent (see "Resume ownership" below). The
@@ -852,8 +888,9 @@ later verdict can be posted behind its check); and the writer serves an entry
 whenever its channel has nothing ready (checked under the mailbox lock, so a
 flushed older entry is never overtaken by a younger one) and drains the rest
 before it exits, so a verdict whose flusher never ran is still applied before
-detach completes. A later attempt therefore takes over an aborted attempt's
-row only when the abort's delete failed.
+detach completes. A later attempt therefore never takes over an aborted
+attempt's row: a delete that landed left none, and a failed one left a purge
+mark its claim settles first.
 Pinned by `a_posted_drop_verdict_is_applied_before_the_next_claim` and
 `a_posted_drop_verdict_is_applied_at_writer_exit`.
 Then it spawns one
@@ -976,9 +1013,9 @@ commit's `admitted` set: an established scope it keeps whose staged cursor is
 not displaced by a live one. The insert loop skips a scope whose epoch already
 moved, and the commit deletes every row the attempt owns outside `admitted`,
 on a drop as on the ordinary path; the writer marks such a row refused before
-deleting, so a failed delete leaves a row nothing promotes and no read (a
-claiming one included) is handed, until a later insert overwrites it or the
-retirement's purge deletes it. Both establishment reads sample the fence
+deleting and owes its change-lane purge mark, so a failed delete leaves a row
+nothing promotes and no read (a claiming one included) is handed, until the
+settle of the next read or write of the lane deletes it. Both establishment reads sample the fence
 before checking the epoch (the first one rechecks the epoch after reading its
 fence), so neither walks under a deletion's fence. Pinned by
 `a_scope_retired_during_a_reattach_is_not_installed_or_persisted`,
@@ -1842,7 +1879,9 @@ and the accompanying warning is what tells the consumer to reconcile.
   established it on the replacement, and a restart would delete that healthy
   cursor. Deletion is ordered by the channel, and an epoch read by the
   multiplexer would predate the listener's own bump for a deletion queued
-  ahead, revoking a folder deleted and created again. A `Renamed` whose
+  ahead, revoking a folder deleted and created again; a deletion queued
+  behind the create is marked pending before the reader retires the scope,
+  and the listener declines the create while that mark holds. A `Renamed` whose
   old and new membership are the same stable id (every in-tree producer
   emits that shape) is the create half alone: cursor scopes are keyed by
   id, so a display-name change invalidates no cursor, durable row or
@@ -3423,15 +3462,19 @@ cannot be told apart (the cutover's own establishment or a later one), and the
 tail restarts it. The sample cannot see a provider deletion that bumped the
 epoch before it was taken (local retirement runs outside the reopen lock,
 ahead of its `ScopeDeleted`), so it is taken at the new epoch, the limit drive
-stamps have; the tail can then re-establish the deleted scope until the
-deletion's queued `ScopeDeleted` retires it again. The strategy downgrade
+stamps have; the deletion is still marked pending, though, and the tail's
+repair declines it. The account the restart targets is pinned under the same
+guard as the sample: the stamp's generation, or for an unstamped request the
+one installed then, so a reattach landing before `restart_account` starts
+supersedes the request instead of being restarted with a sample from the
+account it replaced. The strategy downgrade
 is announced once the restart has installed the replacement, before the tail,
 and never for a request the restart declined as stale or abandoned after its
 budget. A request already stale is declined under the reopen lock before the
 restart, which pays pacing holds before its own check; a stale request waiting
 out a hold there could exhaust the allowance and pause the account that
 replaced the one it was raised against. A capability downgrade is announced when its
-repair is admitted, or when a cursorless scope's obligation is parked, since
+restart passes its recheck under the scope's owner, or when a cursorless scope's obligation is parked, since
 the parked restart that runs after resume announces nothing; a registered
 scope declined or deferred is announced by the repair its poll's re-raise
 runs. Pinned by `an_unattributed_downgrade_tail_declines_after_a_later_replacement`,

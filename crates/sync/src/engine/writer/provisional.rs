@@ -22,12 +22,12 @@ pub(super) struct ProvisionalRow {
     /// The scope's lifecycle epoch the row was established under. A claiming
     /// read made under another epoch never adopts the row (`ReattachClaim`).
     pub(super) epoch: crate::cursor::LifecycleEpoch,
-    /// The attempt's commit did not admit this scope (its cutover refused or
-    /// never staged it) and the commit's delete has not removed the row yet.
-    /// Such a row is never promoted and never handed to a read, claiming one
-    /// included, kept only until a delete succeeds - a later attempt's
-    /// abort-owned overwrite and its settlement, or the purge a retirement
-    /// owes.
+    /// A reattach verdict condemned this row (an abort, or a commit that did
+    /// not admit the scope) and its delete has not removed it yet. Such a row
+    /// is never promoted and never handed to a read, claiming one included.
+    /// The verdict also owed the scope's change-lane purge mark, so the next
+    /// read or write of the lane, in this attachment or a later one, settles
+    /// the purge before anything else touches the row.
     pub(super) refused: bool,
 }
 
@@ -119,32 +119,99 @@ impl Writer {
         attempt: crate::engine::ReattachAttempt,
         done: oneshot::Sender<()>,
     ) {
+        // Every row the attempt still owns, a refused one included: a repeated
+        // abort retries what an earlier delete could not remove.
+        let mut owned = Vec::new();
+        for (scope, row) in &mut self.provisional.rows {
+            if row.attempt == attempt {
+                row.refused = true;
+                owned.push(scope.clone());
+            }
+        }
+        self.condemn_rows(
+            owned,
+            "failed to roll back replacement cursor after aborted reattach",
+        )
+        .await;
+        let _ = done.send(());
+    }
+
+    /// Delete rows a reattach verdict condemned (an abort's, or the rows a
+    /// commit's cutover did not install), making the condemnation durable
+    /// first.
+    ///
+    /// Every condemned row owes a change-lane purge mark, written in one
+    /// ledger write BEFORE the first delete, then released per row once its
+    /// delete is confirmed. Recording the refusal only in the provisional map
+    /// let a detach hand the next attachment the row to resume - a cursor no
+    /// installed topology stood behind and no acknowledgement confirmed - both
+    /// when the store refused the delete and when detach aborted the writer
+    /// with the delete still pending, which never answers `Err` at all. A
+    /// durable mark makes the next attachment's first read of the lane purge
+    /// the row (or park the folder while the store keeps refusing), and the
+    /// drain's flush is one more chance for a mark the first write could not
+    /// land. The cost is that a persistently refused delete parks the scope
+    /// rather than letting a later insert or establishment overwrite the row,
+    /// as a restart's mark does: an enterprise user waits for that folder
+    /// rather than silently missing mail the resumed cursor would skip.
+    ///
+    /// The deletes are attempted even when the mark write is refused, as a
+    /// provider deletion's are: a row actually gone is the surest thing that
+    /// survives a detach. The release write runs whatever the deletes
+    /// answered, so it is also the second attempt at the marks.
+    async fn condemn_rows(&mut self, condemned: Vec<CursorScope>, failure: &'static str) {
+        if condemned.is_empty() {
+            return;
+        }
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
-        let provisional = &mut self.provisional.rows;
-
-        let owned: Vec<CursorScope> = provisional
-            .iter()
-            .filter(|(_, row)| row.attempt == attempt)
-            .map(|(scope, _)| scope.clone())
-            .collect();
-        for scope in owned {
-            if let Err(error) = store.delete_change_cursor(&account_id, &scope).await {
-                tracing::error!(
+        // Provisional rows exist only once the ledger loaded (an insert needs
+        // it) and the writer never unloads it.
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        for scope in &condemned {
+            ledger.owe_purge(scope, PurgeLane::Change);
+        }
+        if let Err(error) = persist_ledger_only(&account_id, &store, ledger).await {
+            tracing::warn!(
+                target: "bifrost.sync.reopen",
+                account = ?account_id,
+                error = %error,
+                "could not make the purge marks of condemned reattach cursors durable"
+            );
+        }
+        let mut deleted = Vec::new();
+        for scope in condemned {
+            match store.delete_change_cursor(&account_id, &scope).await {
+                Ok(()) => {
+                    self.provisional.rows.remove(&scope);
+                    deleted.push(scope);
+                }
+                // Left provisional and refused, its mark owed: nothing
+                // promotes it, no read is handed it, and the next read or
+                // write of the lane settles the purge first.
+                Err(error) => tracing::error!(
                     target: "bifrost.sync.reopen",
                     account = ?account_id,
                     scope = ?scope,
                     error = %error,
-                    "failed to roll back replacement cursor after aborted reattach"
-                );
-            } else {
-                // A failed delete leaves the row abort-owned for a retry.
-                // Later queued claims, commits and durable acks may still
-                // transfer or promote it before that retry arrives.
-                provisional.remove(&scope);
+                    "{}",
+                    failure
+                ),
             }
         }
-        let _ = done.send(());
+        let mut settled = ledger.stage();
+        for scope in &deleted {
+            settled.settle_purge(scope, PurgeLane::Change);
+        }
+        match persist_ledger_only(&account_id, &store, &settled).await {
+            Ok(()) => settled.commit(ledger),
+            Err(error) => tracing::warn!(
+                target: "bifrost.sync.reopen",
+                account = ?account_id,
+                error = %error,
+                "could not record the purge state of condemned reattach cursors"
+            ),
+        }
     }
     pub(super) async fn reattach_commit(
         &mut self,
@@ -165,27 +232,11 @@ impl Writer {
             rejected.push(scope.clone());
             true
         });
-        for scope in rejected {
-            match self
-                .store
-                .delete_change_cursor(&self.account_id, &scope)
-                .await
-            {
-                Ok(()) => {
-                    self.provisional.rows.remove(&scope);
-                }
-                // Left provisional and refused: nothing promotes it, no read
-                // is handed it, and a later attempt's insert or a
-                // retirement's purge replaces or deletes it.
-                Err(error) => tracing::warn!(
-                    target: "bifrost.sync.reopen",
-                    account = ?self.account_id,
-                    scope = ?scope,
-                    error = %error,
-                    "failed to delete a reattach cursor its cutover did not install"
-                ),
-            }
-        }
+        self.condemn_rows(
+            rejected,
+            "failed to delete a reattach cursor its cutover did not install",
+        )
+        .await;
     }
     pub(super) async fn get_change_cursor(
         &mut self,

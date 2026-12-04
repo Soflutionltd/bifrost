@@ -4077,9 +4077,9 @@ fn acknowledgement_scope_validation_rejects_a_mismatch() {
     ));
 }
 
-// A refused rollback must retain ownership, but that retained mark must still
-// obey later ownership transfers. The old remove-before-delete code leaves the
-// row unowned, so neither the original nor a resuming attempt can clean it up.
+// A refused rollback must leave the row condemned: either its own retried
+// abort deletes it, or a later attempt's claim purges it and starts fresh.
+// A later claim never takes the condemned row over and resumes it.
 async fn failed_rollback_ownership_case(transfer: bool) {
     let inner = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
     let store = Arc::new(GatedDeleteStore::new(Arc::clone(&inner)));
@@ -4116,16 +4116,10 @@ async fn failed_rollback_ownership_case(transfer: bool) {
         })
         .await
         .expect("writer alive");
-        assert!(wait.await.expect("answered").expect("read").is_some());
-    }
-    store
-        .fail_delete
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    store.release.add_permits(2);
-    handle
-        .reattach_abort(crate::engine::ReattachAttempt::for_test(7))
-        .await;
-    if transfer {
+        // The failed abort condemned the row: a later attempt's claim never
+        // takes it over. While the store keeps refusing the delete, the
+        // claim's purge fails the read rather than resuming the row.
+        assert!(wait.await.expect("answered").is_err());
         assert!(
             inner
                 .get_change_cursor(&account, &email_scope())
@@ -4133,8 +4127,26 @@ async fn failed_rollback_ownership_case(transfer: bool) {
                 .expect("read")
                 .is_some()
         );
+    }
+    store
+        .fail_delete
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    store.release.add_permits(2);
+    if transfer {
+        // Once deletes land, the claim purges the condemned row first and
+        // the later attempt starts fresh.
+        let (done, wait) = oneshot::channel();
+        tx.send(WriterRequest::GetChangeCursor {
+            scope: email_scope(),
+            claim_for: Some(crate::engine::writer::ReattachClaim::for_test(8)),
+            done,
+        })
+        .await
+        .expect("writer alive");
+        assert!(wait.await.expect("answered").expect("read").is_none());
+    } else {
         handle
-            .reattach_abort(crate::engine::ReattachAttempt::for_test(8))
+            .reattach_abort(crate::engine::ReattachAttempt::for_test(7))
             .await;
     }
     assert!(
@@ -4155,7 +4167,7 @@ async fn a_failed_rollback_can_be_retried() {
 }
 
 #[tokio::test]
-async fn a_failed_rollback_can_transfer_ownership_before_its_retry() {
+async fn a_failed_rollback_is_purged_not_taken_over_by_a_later_claim() {
     failed_rollback_ownership_case(true).await;
 }
 
