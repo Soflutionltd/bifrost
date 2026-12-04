@@ -620,7 +620,10 @@ learns blind recipients:
   Replacement removes all existing Date fields and their continuations,
   including obsolete spellings with whitespace before the colon, so
   recipients see only the requested origination date.
-  A DKIM-signed draft retains its header bytes. With no explicit instant,
+  A DKIM-signed draft retains its header bytes. An unsigned draft needs a
+  real header/body separator (`bifrost_mime::split_header_block`): without
+  one the bytes are ambiguous between a header-only draft and a body run into
+  its header, so the send is refused as malformed. With no explicit instant,
   `draft_send` hands Gmail the stored draft as-is. Gmail's Sent view uses
   the server's `internalDate` on hydration.
 - `send_message` calls `users.messages.send`. Inline attachments are

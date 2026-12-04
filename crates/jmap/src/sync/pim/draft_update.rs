@@ -75,6 +75,10 @@ pub(crate) fn draft_update(
                     mail.public_id(source.as_str()),
                 )));
             }
+            // Minted once and kept across retries: `Write::Moved` proves no
+            // replacement Email was created, and every retry re-reads the
+            // same Email id, whose From is immutable (RFC 8621 section 4.1),
+            // so the author the id was minted under cannot have changed.
             let message_id = message_id
                 .get_or_insert_with(|| mint_message_id(&patch, &stored.email))
                 .clone();

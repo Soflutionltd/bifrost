@@ -212,20 +212,18 @@ fn restamp_draft_date(raw: &[u8], date: &str) -> Result<Vec<u8>, AccountError> {
             error::GmailErrorContext::draft(operation),
         )
     };
-    let mut header_len = 0;
-    for line in raw.split_inclusive(|byte| *byte == b'\n') {
-        if line == b"\r\n" || line == b"\n" {
-            break;
-        }
-        header_len += line.len();
-    }
-    let (header, tail) = raw.split_at(header_len);
+    let split = bifrost_mime::split_header_block(raw);
+    let header = split.header;
+    let tail = &raw[header.len()..];
     let headers = bifrost_mime::HeaderMap::parse(header);
     validate_header_recipients(&headers, operation)?;
     if headers.get("DKIM-Signature").is_some() {
         return Ok(raw.to_vec());
     }
-    if tail.is_empty() || matches!(header.first(), Some(b' ' | b'\t')) {
+    // The Date rewrite edits an unsigned stored draft only behind a real
+    // boundary. Without one the bytes are ambiguous between a header-only
+    // draft and a body run into its header, and a send does not guess.
+    if split.separator.is_empty() || matches!(header.first(), Some(b' ' | b'\t')) {
         return Err(malformed());
     }
     let newline = if tail.starts_with(b"\r\n") {
@@ -717,6 +715,21 @@ mod tests {
                          X-Date: keep\r\n\r\nDate : body";
 
         assert_eq!(restamp_draft_date(raw, date).unwrap(), expected);
+    }
+
+    #[test]
+    fn restamp_draft_date_needs_a_terminated_separator() {
+        let date = "Thu, 01 Jan 1970 00:00:00 +0000";
+        for raw in [
+            &b"To: recipient@example.test\r\nbody"[..],
+            b"To: recipient@example.test\r\n\r",
+        ] {
+            assert!(restamp_draft_date(raw, date).is_err(), "{raw:?}");
+        }
+        assert_eq!(
+            restamp_draft_date(b"To: recipient@example.test\n\nbody", date).unwrap(),
+            b"Date: Thu, 01 Jan 1970 00:00:00 +0000\nTo: recipient@example.test\n\nbody"
+        );
     }
 
     #[tokio::test]

@@ -616,8 +616,7 @@ pub fn generate_message_id(candidates: &[&Address]) -> String {
         .iter()
         .find_map(|candidate| {
             crate::parse_addr_spec(&candidate.address)
-                .map(|spec| spec.domain)
-                .filter(|domain| is_dot_atom_text(domain))
+                .and_then(|spec| message_id_domain(spec.domain))
         })
         .unwrap_or("localhost");
     let mut random = [0_u8; 16];
@@ -631,6 +630,19 @@ pub fn generate_message_id(candidates: &[&Address]) -> String {
     id.push('@');
     id.push_str(domain);
     id
+}
+
+/// The one rule for whether a domain can stand on the right of a minted
+/// `Message-ID`, applied to its final wire spelling: `dot-atom-text` of
+/// ASCII `atext` exactly as given, borrowed back unchanged, else `None`.
+/// Nothing is filtered or repaired, so an address literal, a stray space or
+/// a U-label is unusable. What a caller falls back to differs by caller:
+/// [`generate_message_id`] walks its candidates to `localhost`, and
+/// bifrost-smtp's builder A-labels an inferred author first and falls back
+/// to `localhost`, but refuses an unusable explicit override.
+#[must_use]
+pub fn message_id_domain(domain: &str) -> Option<&str> {
+    is_dot_atom_text(domain).then_some(domain)
 }
 
 /// RFC 5322 `dot-atom-text`: non-empty `atext` runs joined by single dots.

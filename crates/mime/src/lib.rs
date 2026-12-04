@@ -41,7 +41,7 @@ pub use params::{
 pub use parse::{MimePart, ParsedMessage, PartBody, parse_message, parse_message_with_limits};
 pub use render::{
     ComposedMessage, RenderedMessage, SubmissionEnvelope, format_rfc5322_date, generate_message_id,
-    render_rfc5322, send_request_to_rfc5322,
+    message_id_domain, render_rfc5322, send_request_to_rfc5322,
 };
 pub use select::{DecodedAttachment, DecodedBody, SelectOptions, select_body, select_body_with};
 pub use transfer::TransferEncoding;

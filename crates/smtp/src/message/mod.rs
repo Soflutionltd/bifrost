@@ -518,26 +518,29 @@ impl MessageBuilder {
             // A shared mailbox owns its identity even with a delegate Sender.
             // Multiple authors instead need Sender to select one domain. Never
             // substitute an envelope override or a machine hostname.
-            let domain = res
-                .message_id_domain
-                .as_deref()
-                .unwrap_or(author.email.domain());
-            // An internationalized author domain is spelled in its A-label
-            // form, so the id stays a plain dot-atom for every relay.
-            let domain = idna::domain_to_ascii(domain).unwrap_or_default();
-            if domain.is_empty()
-                || domain.split('.').any(|atom| {
-                    atom.is_empty()
-                        || !atom.bytes().all(|b| {
-                            b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b)
-                        })
-                })
-            {
-                return Err(EmailError::InvalidInput(
-                    "Message-ID requires a usable dot-atom domain or an explicit domain override"
-                        .into(),
-                ));
-            }
+            // An internationalized domain is spelled in its A-label form, so
+            // the id stays a plain dot-atom for every relay; the A-label is
+            // then judged by the shared Message-ID domain rule.
+            let usable = |domain: &str| {
+                idna::domain_to_ascii(domain)
+                    .ok()
+                    .filter(|ascii| bifrost_mime::message_id_domain(ascii).is_some())
+            };
+            let domain = match res.message_id_domain.as_deref() {
+                // An explicit override is a caller instruction: an unusable
+                // one is the caller's error, not something to paper over.
+                Some(domain) => usable(domain).ok_or_else(|| {
+                    EmailError::InvalidInput(
+                        "the Message-ID domain override is not a usable dot-atom domain".into(),
+                    )
+                })?,
+                // An inferred author domain the id cannot carry as written
+                // (an address literal) falls back to `localhost`, as the
+                // shared generator does once its candidates run out: the
+                // builder has no account default, and a send should not
+                // fail over a correlation header.
+                None => usable(author.email.domain()).unwrap_or_else(|| "localhost".to_owned()),
+            };
             // The shared writer refuses an id too long for one line.
             res.headers.set(header::MessageId::from(format!(
                 "<{}@{domain}>",
@@ -1470,6 +1473,28 @@ mod test {
             String::from_utf8(message.formatted())
                 .unwrap()
                 .contains("Message-ID: <explicit@elsewhere.example>\r\n")
+        );
+    }
+
+    #[test]
+    fn generated_id_literal_author_falls_back_but_a_literal_override_is_refused() {
+        let builder = || {
+            Message::builder()
+                .from("author@[127.0.0.1]".parse().unwrap())
+                .to("recipient@example.com".parse().unwrap())
+                .message_id(None)
+        };
+        let message = builder().body(String::new()).unwrap();
+        assert!(
+            String::from_utf8(message.formatted())
+                .unwrap()
+                .contains("@localhost>\r\n")
+        );
+        assert!(
+            builder()
+                .message_id_domain("[127.0.0.1]".into())
+                .body(String::new())
+                .is_err()
         );
     }
 

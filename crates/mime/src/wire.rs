@@ -277,24 +277,14 @@ impl Framing {
     }
 }
 
-/// Split an entity at the first empty line. Without one, the entity is all
-/// header section; an entity starting with an empty line has none.
+/// Split an entity through the submission split
+/// ([`crate::split_header_block`]): these are outbound bytes. Without a
+/// separator the entity is all header section; one starting with an empty
+/// line has none. A terminal lone CR stays in the header, where it changes
+/// no verdict: it is ASCII and `HeaderMap::parse` stops at it.
 fn split_entity(raw: &[u8]) -> (&[u8], &[u8]) {
-    let mut index = 0;
-    while index < raw.len() {
-        let end = raw[index..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(raw.len(), |offset| index + offset);
-        let line = &raw[index..end];
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let next = if end < raw.len() { end + 1 } else { end };
-        if line.is_empty() {
-            return (&raw[..index], &raw[next..]);
-        }
-        index = next;
-    }
-    (raw, &[])
+    let split = crate::split_header_block(raw);
+    (split.header, split.body)
 }
 
 /// The body parts of a multipart body, between its delimiter lines (RFC 2046
@@ -414,6 +404,16 @@ mod tests {
         let found = scan("Content-Transfer-Encoding: Binary\r\n\r\na\0b");
         assert!(found.binary);
         assert!(!found.utf8_headers);
+    }
+
+    #[test]
+    fn a_terminal_lone_cr_keeps_the_header_verdict() {
+        // The submission split leaves a final lone CR in the header block;
+        // the declaration before it is still read, at the root and nested.
+        assert!(scan("Content-Transfer-Encoding: binary\r\n\r").binary);
+        let nested = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+                      Content-Transfer-Encoding: binary\r\n\r\n--b--\r\n";
+        assert!(scan(nested).binary);
     }
 
     #[test]

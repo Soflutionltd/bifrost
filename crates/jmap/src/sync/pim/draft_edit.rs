@@ -127,18 +127,25 @@ pub(super) fn splice_headers(
     drop: &[&str],
     add: &[String],
 ) -> Result<Vec<u8>, &'static str> {
+    // The spliced bytes are written back as a new Email, so the boundary is
+    // the submission split: no separator means a header-only draft, and a
+    // lone CR ending the input is not a separator (it is refused below as a
+    // line that is not a field, rather than guessed at).
+    let split = bifrost_mime::split_header_block(raw);
+    let header = split.header;
+    let body = split.body;
     let mut fields: Vec<Vec<&[u8]>> = Vec::new();
-    let mut body: &[u8] = &[];
     let mut pos = 0;
-    while pos < raw.len() {
-        let (end, next) = match raw[pos..].iter().position(|&b| b == b'\n') {
+    while pos < header.len() {
+        let (end, next) = match header[pos..].iter().position(|&b| b == b'\n') {
             Some(offset) => (pos + offset, pos + offset + 1),
-            None => (raw.len(), raw.len()),
+            None => (header.len(), header.len()),
         };
-        let line = raw[pos..end].strip_suffix(b"\r").unwrap_or(&raw[pos..end]);
+        let line = header[pos..end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&header[pos..end]);
         if line.is_empty() {
-            body = &raw[next..];
-            break;
+            return Err("the stored draft's header block holds a line that is not a header field");
         }
         if matches!(line[0], b' ' | b'\t') {
             fields

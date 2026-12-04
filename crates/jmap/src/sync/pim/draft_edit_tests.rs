@@ -270,6 +270,8 @@ fn the_splice_accepts_a_header_only_message_and_refuses_an_ambiguous_block() {
         &b" folded first\r\nX: b\r\n\r\n"[..],
         b"X: b\r\nthis is body text\r\n",
         b"\r\nbody only",
+        // A lone CR ending the input is not a separator on a write path.
+        b"Subject: a\r\n\r",
     ] {
         assert!(splice_headers(raw, &[], &[]).is_err(), "{raw:?}");
     }

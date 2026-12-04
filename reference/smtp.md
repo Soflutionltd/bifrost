@@ -1827,7 +1827,13 @@ the required Sender. An explicit envelope does not select the identity. This
 keeps shared-mailbox messages associated with the mailbox an enterprise user
 selected. `message_id_domain` overrides the generated domain without requesting
 generation itself. An internationalized domain is written as its A-label,
-so an IDN mailbox keeps its identity. Empty and non-dot-atom domains fail as
-local `InvalidInput`, as does an id the shared writer cannot fit on one line;
-callers can provide an explicit usable domain for domain-literal authors. No machine-hostname fallback is used. Explicit Message-ID headers win,
-and omitting `message_id(None)` still leaves generation to the relay.
+so an IDN mailbox keeps its identity. The A-label is then judged by
+`bifrost_mime::message_id_domain`, the rule the shared generator uses. An
+override it refuses fails as local `InvalidInput`: an explicit domain is a
+caller instruction. An inferred author domain it refuses (an address literal)
+falls back to `localhost`, as the shared generator does once its candidates
+run out; the builder has no account default, and a send should not fail over a
+correlation header. An id the shared writer cannot fit on one line fails as
+`InvalidInput`. No machine-hostname fallback is used. Explicit Message-ID
+headers win, and omitting `message_id(None)` still leaves generation to the
+relay.

@@ -1392,7 +1392,9 @@ The flow:
    patch stops here and returns the same handle: it proves the handle is a
    live, editable draft and writes nothing.
 2. Write the replacement with the stored keywords and mailboxes, a fresh
-   Message-ID (one per call, kept across re-reads) and `receivedAt` set to
+   Message-ID (one per call, kept across re-reads: a rejected write created
+   nothing and every re-read reads the same Email id, whose From is
+   immutable) and `receivedAt` set to
    the save time, guarded by `ifInState` of the read state. A header-only
    patch splices the stored raw message's top-level header block and
    `Email/import`s it, keeping every body octet. A body or attachment patch
