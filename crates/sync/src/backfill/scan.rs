@@ -348,6 +348,23 @@ impl BackfillScan {
         self.mark_operator_blocked(&key);
     }
 
+    /// Drop a walk that never started because a reset replaced the decision
+    /// it was made under. Not an attempt: no backoff, no failure; the loss
+    /// evidence and baseline stay, so the next selection plans it again under
+    /// the current fence.
+    pub(crate) fn abandon(&mut self, key: &ScanKey) {
+        if let Some(entry) = self
+            .state
+            .lock()
+            .expect("backfill scan poisoned")
+            .incarnations
+            .get_mut(key)
+            && matches!(entry.phase, ScanPhase::Running)
+        {
+            entry.phase = ScanPhase::Fresh;
+        }
+    }
+
     pub(crate) fn record_attempt(&mut self, key: ScanKey, completed: bool) {
         if completed {
             self.settled(key);

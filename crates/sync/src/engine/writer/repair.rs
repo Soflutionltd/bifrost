@@ -238,7 +238,8 @@ pub(super) async fn apply_repair_resolutions(
         let (crate::repair::RepairResolution::Recovered { key, binding, .. }
         | crate::repair::RepairResolution::Irrelevant { key, binding, .. }
         | crate::repair::RepairResolution::Replaced { key, binding, .. }
-        | crate::repair::RepairResolution::Deferred { key, binding }) = &resolution;
+        | crate::repair::RepairResolution::Deferred { key, binding }
+        | crate::repair::RepairResolution::Refused { key, binding }) = &resolution;
         if !candidate.binds(key, *binding) {
             tracing::debug!(
                 target: "bifrost.sync.repair",
@@ -304,6 +305,9 @@ pub(super) async fn apply_repair_resolutions(
             crate::repair::RepairResolution::Deferred { key, .. } => {
                 candidate.record_attempt(&key, crate::repair::DEFAULT_REPAIR_BUDGET);
             }
+            crate::repair::RepairResolution::Refused { key, binding } => {
+                candidate.charge_refused(&key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
+            }
         }
     }
 
@@ -338,25 +342,42 @@ fn apply_replacement(
         // taking the account's word. Against the observation the request
         // named, and it closes only that one: another sighting of the key in
         // a domain this proof does not reach stays owed.
+        //
+        // A proof that does not cover the bound sighting is a refusal, charged
+        // as a refused split is: left uncharged, an account answering every
+        // pass with the same non-covering domain keeps the sighting planned
+        // for ever without its lineage ever running out.
         bifrost_types::RegionRepairProof::CoveredBy { domain } => {
-            let covers = ledger
-                .bound_observation(key, binding)
-                .is_some_and(|observation| domain.covers(&observation.domain));
-            covers
-                && ledger.discharge_repaired(
+            let verdict = ledger.bound_observation(key, binding).map(|observation| {
+                crate::cursor::check_region_proof(proof, &observation.domain, generation)
+            });
+            match verdict {
+                Some(Ok(())) => ledger.discharge_repaired(
                     key,
                     binding,
                     crate::cursor::DischargeEvidence::CoveringWalk {
                         domain: domain.clone(),
                     },
-                )
+                ),
+                Some(Err(refusal)) => {
+                    tracing::warn!(
+                        target: "bifrost.sync.repair",
+                        refusal = ?refusal,
+                        "refusing a covering proof that does not cover its sighting"
+                    );
+                    ledger.charge_refused(key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
+                    false
+                }
+                None => false,
+            }
         }
         bifrost_types::RegionRepairProof::Partitioned {
             proved, residual, ..
         } => {
-            // Resolved BEFORE the swap: an accepted replacement discharges
-            // `key`, and a discharged key is never charged, so resolving after
-            // would silently drop the one charge that caps a key-rotating loop.
+            // Resolved BEFORE the swap: an accepted replacement closes the
+            // answered sighting, which closes `key` when it was its last open
+            // one, and a closed key is never charged, so resolving after would
+            // silently drop the one charge that caps a key-rotating loop.
             let lineage = ledger.open_lineage(key);
             // The residue is stamped with a generation issued NOW, above every
             // walk already running, so neither this split's own proofs nor a
@@ -397,13 +418,20 @@ fn apply_replacement(
                     );
                     // A refusal changes nothing, so `key` is exactly as open as
                     // it was: a malformed or colliding split against an open
-                    // obligation charges its lineage (repeating it is a loop),
-                    // and one against a closed or unknown key charges nothing.
-                    ledger.record_attempt(key, crate::repair::DEFAULT_REPAIR_BUDGET);
+                    // automatic obligation charges its lineage (repeating it is
+                    // a loop), and one against a closed or unknown key, or an
+                    // entry an operator has taken over, charges nothing.
+                    ledger.charge_refused(key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
                     false
                 }
             }
         }
-        _ => false,
+        // A proof shape this engine cannot check proves nothing. The repair
+        // pass refuses it before publishing; a resolution built by another
+        // door is refused here the same way, and charged so it cannot loop.
+        _ => {
+            ledger.charge_refused(key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
+            false
+        }
     }
 }

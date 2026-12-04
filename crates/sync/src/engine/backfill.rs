@@ -253,15 +253,37 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     //
                     // The retry's backfill floor comes from the discard's own
                     // writer turn, so its own discard does not fence it and any
-                    // later one does. A discard that did not complete gives no
-                    // such reading; sampling here is then the best available.
-                    backfill_floor = discard_backfill_progress(
+                    // later one does.
+                    //
+                    // Stale, a reset replaced the walk this decision was made
+                    // for, and every page it published would be fenced: nothing
+                    // is recorded against it, and the next rescan plans again
+                    // from the registry under the current fence.
+                    //
+                    // Failed, the retry walks from scratch anyway, sampling the
+                    // floor itself. Holding the walk until the delete succeeds
+                    // was weighed and refused: a store that keeps refusing
+                    // deletes would withhold the scope's inventory for the
+                    // whole attachment, and an enterprise user expects the mail
+                    // delivered, not held for bookkeeping. The cost is that the
+                    // request can stay outstanding after the whole retry
+                    // settles, and consumer permits on the scope answer
+                    // `Superseded`, until something settles it - detach's drain
+                    // retries the delete, which can fail too.
+                    match discard_backfill_progress(
                         &writer_tx,
                         &account_id,
                         coverage.backfill_discard_for_walk(&scope, fence_at_walk_start),
                     )
                     .await
-                    .unwrap_or_else(|| coverage.backfill_floor());
+                    {
+                        DiscardOutcome::Deleted(floor) => backfill_floor = floor,
+                        DiscardOutcome::Stale => {
+                            scan.abandon(&incarnation_key);
+                            continue;
+                        }
+                        DiscardOutcome::Failed => backfill_floor = coverage.backfill_floor(),
+                    }
                 }
                 // The stored checkpoint is read only when it can decide anything. A
                 // restart-from-scratch has already ruled it out as a resume position,
@@ -519,8 +541,11 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
 ///
 /// Best effort by design: if the writer is gone the attachment is tearing down,
 /// and if the delete fails the in-memory note still forces the restart for the
-/// life of this attachment. Either way the failure direction is a resume that is
-/// too EARLY, never one that is too late.
+/// life of this attachment, so within it the failure direction is a resume that
+/// is too EARLY. Not across attachments: if the consumer leaves before
+/// committing the replay and the teardown delete fails too, the stored row past
+/// the hole survives while the in-memory note does not, and the next attachment
+/// can resume past it.
 /// The writer alone settles a current request after a successful delete. A stale
 /// no-op reply must never remove a replacement walk's outstanding loss request.
 ///
@@ -536,10 +561,13 @@ pub(super) async fn discard_backfill_progress(
     writer: &WriterHandle,
     account_id: &AccountId,
     request: crate::cursor::coverage::BackfillDiscard,
-) -> Option<crate::cursor::ScopeFence> {
+) -> DiscardOutcome {
     let scope = request.scope.clone();
     match writer.discard_backfill_progress(request).await {
-        Ok(Ok(floor)) => Some(floor),
+        Ok(Ok(crate::engine::writer::DiscardReply::Deleted(floor))) => {
+            DiscardOutcome::Deleted(floor)
+        }
+        Ok(Ok(crate::engine::writer::DiscardReply::Stale(_))) => DiscardOutcome::Stale,
         Ok(Err(error)) => {
             tracing::warn!(
                 target: "bifrost.sync.backfill",
@@ -547,15 +575,27 @@ pub(super) async fn discard_backfill_progress(
                 scope = ?scope,
                 error = %error,
                 "could not drop the backfill rows of a walk that lost pages; the request \
-                 stays outstanding so teardown retries it"
+                 stays outstanding"
             );
-            None
+            DiscardOutcome::Failed
         }
         // The writer went away before answering. The request stays outstanding;
         // there is nothing left in this attachment to act on it, and the next one
         // starts from rows that are still there.
-        Err(_) => None,
+        Err(_) => DiscardOutcome::Failed,
     }
+}
+
+/// What an orchestrator discard achieved, as far as its walk is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DiscardOutcome {
+    /// The rows are gone and the request settled; the floor is the writer's
+    /// reading at the end of that turn.
+    Deleted(crate::cursor::ScopeFence),
+    /// A reset replaced the walk the request spoke for. Nothing changed.
+    Stale,
+    /// The delete did not happen. The request stays outstanding.
+    Failed,
 }
 
 async fn scope_barrier_blocked(writer: &WriterHandle, scope: CursorScope) -> Result<bool, Error> {

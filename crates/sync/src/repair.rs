@@ -118,6 +118,16 @@ pub enum RepairResolution {
         key: ObligationKey,
         binding: RepairBinding,
     },
+    /// The account answered with something the engine refused before
+    /// publishing anything: an outcome of the wrong kind for the request's
+    /// target, or a region proof provably invalid against the planned domain.
+    /// Charged like a deferral while the entry is still `Automatic`
+    /// ([`DebtLedger::charge_refused`]), so a repeating account exhausts its
+    /// lineage, and never charged to an entry an operator has taken over.
+    Refused {
+        key: ObligationKey,
+        binding: RepairBinding,
+    },
 }
 
 /// Drive one repair pass for `account`.
@@ -233,6 +243,22 @@ pub(crate) async fn run_repair_pass_observed(
         {
             observe(error);
         }
+        // Judged BEFORE any recovered id is collected: an answer the engine can
+        // already prove invalid must publish nothing, or its ids reach the
+        // consumer under this scope while the writer later refuses the proof
+        // that was meant to account for them.
+        let root = ledger.lineage_root(&planned.request.key);
+        if let Err(reason) = validate_outcome_shape(&planned, &outcome, &root) {
+            tracing::warn!(
+                target: "bifrost.sync.repair",
+                account = ?account_id,
+                attempt = attempt.0,
+                reason,
+                "refusing a repair outcome that cannot answer its request"
+            );
+            resolutions.push((planned.scope.clone(), planned.refused()));
+            continue;
+        }
         match outcome {
             InventoryRepairOutcome::ObjectRecovered { entry, .. } => {
                 match validate_object_recovery(&planned, &entry) {
@@ -260,24 +286,14 @@ pub(crate) async fn run_repair_pass_observed(
                 }
             }
             InventoryRepairOutcome::RegionRecovered { entries, proof, .. } => {
-                if !matches!(planned.request.target, InventoryRepairTarget::Region { .. }) {
-                    tracing::warn!(
-                        target: "bifrost.sync.repair",
-                        account = ?account_id,
-                        attempt = attempt.0,
-                        "region recovery returned for an object request"
-                    );
-                    resolutions.push((planned.scope.clone(), planned.deferred()));
-                    continue;
-                }
                 for entry in &entries {
                     recovered_ids.push((planned.scope.clone(), entry.id.clone()));
                 }
                 // Some entries never discharge a region; the completeness proof
-                // is what does, and the writer checks it against the answered
-                // sighting's domain wherever the lattice can (a `CoveredBy`
-                // domain, or an empty-residual split's proofs); `ExactReplay`
-                // is checked by identity alone.
+                // is what does. Its shape was checked above against the planned
+                // domain, and the writer checks it again against the sighting
+                // as bound when it applies; `ExactReplay` is checked by
+                // identity alone.
                 resolutions.push((
                     planned.scope.clone(),
                     RepairResolution::Replaced {
@@ -394,6 +410,72 @@ impl PlannedRequest {
             binding: self.binding,
         }
     }
+
+    fn refused(&self) -> RepairResolution {
+        RepairResolution::Refused {
+            key: self.request.key.clone(),
+            binding: self.binding,
+        }
+    }
+}
+
+/// Whether `outcome` is a kind of answer `planned` can take, and, for a region
+/// proof, whether its shape holds against the planned domain.
+///
+/// Every outcome is paired with its target here, in one place: a region is
+/// answered only by a region recovery or a split, an object only by an object
+/// recovery or by irrelevance (whose evidence speaks for one object). A
+/// deferral answers either. An unknown outcome kind is left to the dispatch,
+/// which defers it.
+///
+/// `root` is the lineage the request's key belongs to: a split child reusing
+/// the key or its root is refused by the ledger at apply time
+/// (`ChildReusesLineageKey`), and is knowable here, before publishing.
+fn validate_outcome_shape(
+    planned: &PlannedRequest,
+    outcome: &InventoryRepairOutcome,
+    root: &ObligationKey,
+) -> Result<(), &'static str> {
+    let region = matches!(planned.request.target, InventoryRepairTarget::Region { .. });
+    let proof = match outcome {
+        InventoryRepairOutcome::RegionRecovered { proof, .. }
+        | InventoryRepairOutcome::Replaced { proof, .. } => {
+            if !region {
+                return Err("a region outcome answered an object request");
+            }
+            proof
+        }
+        InventoryRepairOutcome::ObjectRecovered { .. }
+        | InventoryRepairOutcome::DefinitivelyIrrelevant { .. } => {
+            return if region {
+                Err("an object outcome answered a region request")
+            } else {
+                Ok(())
+            };
+        }
+        _ => return Ok(()),
+    };
+    if let RegionRepairProof::Partitioned { residual, .. } = proof
+        && residual
+            .iter()
+            .any(|child| child.key() == &planned.request.key || child.key() == root)
+    {
+        return Err("a split child reuses its parent's key or lineage");
+    }
+    crate::cursor::check_region_proof(proof, &planned.request.domain, planned.binding.generation())
+        .map_err(|refusal| match refusal {
+            crate::cursor::ReplacementRefusal::ProofOutsideScope => {
+                "the region proof names another scope"
+            }
+            crate::cursor::ReplacementRefusal::ProofDoesNotCover => {
+                "the covering domain does not cover the planned region"
+            }
+            crate::cursor::ReplacementRefusal::BarrierResidual => "a split left a barrier",
+            crate::cursor::ReplacementRefusal::ResidueUnaccounted => {
+                "an empty split whose proofs do not cover the planned region"
+            }
+            _ => "an unknown region proof",
+        })
 }
 
 // Repair correlation is independent of proof order. A repair can issue many
@@ -519,7 +601,9 @@ pub(crate) fn publish_recovered(
 
 #[cfg(test)]
 mod tests {
-    use super::{PlannedRequest, RepairResolution, validate_object_recovery};
+    use super::{
+        PlannedRequest, RepairResolution, validate_object_recovery, validate_outcome_shape,
+    };
     use bifrost_types::{
         CoverageDomain, CursorScope, Fingerprint, InventoryEntry, InventoryRepairRequest,
         InventoryRepairTarget, ObjectId, ObjectType, ObligationKey, RepairAttemptId, ServerVersion,
@@ -582,6 +666,109 @@ mod tests {
             replay: b"tok".to_vec(),
         });
         assert!(validate_object_recovery(&planned, &entry("anything")).is_err());
+    }
+
+    /// Every outcome is paired with its target before any id is collected:
+    /// a bare split or a region recovery cannot answer an object, irrelevance
+    /// (evidence about one object) cannot answer a region, and a region proof
+    /// provably invalid against the planned domain is refused rather than
+    /// published and then declined by the writer.
+    #[test]
+    fn an_outcome_is_paired_with_its_target_and_domain_before_publishing() {
+        use bifrost_types::{InventoryRepairOutcome, RegionRepairProof};
+        let object = planned(InventoryRepairTarget::Object {
+            id: ObjectId("wanted".into()),
+            repair: Vec::new(),
+        });
+        let region = planned(InventoryRepairTarget::Region {
+            replay: b"tok".to_vec(),
+        });
+        let replaced = |proof| InventoryRepairOutcome::Replaced {
+            attempt: RepairAttemptId(1),
+            proof,
+        };
+        let recovered = |proof| InventoryRepairOutcome::RegionRecovered {
+            attempt: RepairAttemptId(1),
+            entries: vec![entry("found")],
+            proof,
+        };
+        let irrelevant = InventoryRepairOutcome::DefinitivelyIrrelevant {
+            attempt: RepairAttemptId(1),
+            evidence: bifrost_types::DefinitiveIrrelevance::OutOfScope {
+                detail: "not a member".into(),
+            },
+        };
+        let elsewhere = CoverageDomain::full(CursorScope::Folder(bifrost_types::FolderId(
+            "elsewhere".into(),
+        )));
+        let root = ObligationKey(b"root".to_vec());
+        let check = |planned: &PlannedRequest, outcome: &InventoryRepairOutcome| {
+            validate_outcome_shape(planned, outcome, &root)
+        };
+        let child = |key: &[u8]| bifrost_types::InventoryObligation::Region {
+            key: ObligationKey(key.to_vec()),
+            failure_label: "truncated".into(),
+            error: bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Request(
+                bifrost_types::RequestCause::Malformed {
+                    detail: bifrost_types::DiagnosticText::support_only("unrepresentable"),
+                },
+            ))
+            .try_build()
+            .expect("valid account error classification"),
+            recovery: bifrost_types::RegionRecovery::DurableReplay {
+                token: b"tok".to_vec(),
+            },
+        };
+        let split = |residual| {
+            recovered(RegionRepairProof::Partitioned {
+                proved: Vec::new(),
+                residual,
+                authority: "test".into(),
+            })
+        };
+
+        assert!(
+            check(&object, &replaced(RegionRepairProof::ExactReplay)).is_err(),
+            "a bare split cannot discharge an object through an exact replay"
+        );
+        assert!(check(&region, &irrelevant).is_err());
+        assert!(check(&object, &irrelevant).is_ok());
+        assert!(check(&region, &replaced(RegionRepairProof::ExactReplay)).is_ok());
+        assert!(
+            check(
+                &region,
+                &recovered(RegionRepairProof::CoveredBy {
+                    domain: elsewhere.clone()
+                })
+            )
+            .is_err(),
+            "ids recovered for one scope cannot ride a proof about another"
+        );
+        assert!(
+            check(
+                &region,
+                &recovered(RegionRepairProof::Partitioned {
+                    proved: vec![CoverageDomain::full(scope()), elsewhere],
+                    residual: Vec::new(),
+                    authority: "test".into(),
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &region,
+                &recovered(RegionRepairProof::CoveredBy {
+                    domain: CoverageDomain::full(scope())
+                })
+            )
+            .is_ok()
+        );
+        // A child reusing the request's key or its lineage root is refused by
+        // the ledger later, so it is refused here before its ids publish.
+        assert!(check(&region, &split(vec![child(b"k")])).is_err());
+        assert!(check(&region, &split(vec![child(b"root")])).is_err());
+        assert!(check(&region, &split(vec![child(b"fresh")])).is_ok());
     }
 
     #[test]

@@ -24,8 +24,8 @@ pub use handle::WriterHandle;
 pub(crate) use handle::WriterInbox;
 use ledger_ops::persist_ledger_only;
 pub(crate) use protocol::{
-    AckRequest, BeginFailure, ChangeRead, EstablishedStamp, OperatorDecision, ReattachClaim,
-    ScopeReset, WriterRequest,
+    AckRequest, BeginFailure, ChangeRead, DiscardReply, EstablishedStamp, OperatorDecision,
+    ReattachClaim, ScopeReset, WriterRequest,
 };
 use provisional::{ProvisionalMap, ProvisionalRows};
 use repair::RepairPairing;

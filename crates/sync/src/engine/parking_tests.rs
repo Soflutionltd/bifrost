@@ -15,6 +15,10 @@ struct Harness {
     walked: Arc<Mutex<Vec<(CursorScope, InventoryPartition)>>>,
     task: tokio::task::JoinHandle<()>,
     receiver: Option<crate::delivery::ChangesReceiver>,
+    /// The writer double answers every discard stale while set.
+    discard_stale: Arc<std::sync::atomic::AtomicBool>,
+    /// How many discards the writer double was asked for.
+    discards: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn scope() -> CursorScope {
@@ -105,6 +109,9 @@ impl Harness {
         gate.register(account_id.clone());
         let scheduler = Scheduler::new(crate::SchedulerConfig::default(), gate);
         let (writer_tx, mut writer_rx) = mpsc::channel(16);
+        let discard_stale = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let discards = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (stale_handle, discards_handle) = (Arc::clone(&discard_stale), Arc::clone(&discards));
         tokio::spawn(async move {
             while let Some(request) = writer_rx.recv().await {
                 match request {
@@ -115,7 +122,15 @@ impl Harness {
                         let _ = done.send(Ok(false));
                     }
                     WriterRequest::DiscardBackfillProgress { done, .. } => {
-                        let _ = done.send(Ok(crate::cursor::ScopeFence::for_test(0)));
+                        discards.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let floor = crate::cursor::ScopeFence::for_test(0);
+                        let _ = done.send(Ok(
+                            if discard_stale.load(std::sync::atomic::Ordering::SeqCst) {
+                                crate::engine::writer::DiscardReply::Stale(floor)
+                            } else {
+                                crate::engine::writer::DiscardReply::Deleted(floor)
+                            },
+                        ));
                     }
                     _ => panic!("unexpected writer request"),
                 }
@@ -190,6 +205,8 @@ impl Harness {
             walked,
             task,
             receiver,
+            discard_stale: stale_handle,
+            discards: discards_handle,
         }
     }
 
@@ -269,6 +286,52 @@ async fn parking_page_loss_restarts_without_completion() {
     assert_eq!(
         h.partitions()[1],
         InventoryPartition::Page(bifrost_types::PageWindow::new(0, 1).expect("ordered window"))
+    );
+    h.stop().await;
+}
+
+/// A retry whose pre-retry discard comes back stale does not walk: a reset
+/// replaced the walk the request was stamped for, so every page it published
+/// would be fenced. Nor is it an attempt - no backoff - and the next rescan
+/// plans it again under the current fence and walks.
+#[tokio::test(start_paused = true)]
+async fn a_retry_whose_discard_was_stale_replans_without_walking() {
+    let mut h = Harness::new().await;
+    drop(h.receiver.take());
+    h.receiver = Some(h.ctx.delivery.subscribe(
+        Some(h.ctx.control.clone()),
+        Arc::<PendingCoverage>::clone(&h.ctx.coverage),
+    ));
+    h.discard_stale
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    h.advance(60).await;
+    assert_eq!(h.partitions().len(), 1, "the holed walk is abandoned");
+    let asked = h.discards.load(std::sync::atomic::Ordering::SeqCst);
+    h.advance(5).await;
+    assert!(
+        h.discards.load(std::sync::atomic::Ordering::SeqCst) > asked,
+        "the retry asked for its pre-retry discard"
+    );
+    assert_eq!(
+        h.partitions().len(),
+        1,
+        "a retry whose discard was stale must not walk under the replaced fence"
+    );
+    assert_ne!(
+        h.state(),
+        Some(BackfillState::Retrying),
+        "a stale discard is not a failed attempt"
+    );
+
+    h.discard_stale
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    h.advance(2).await;
+    assert_eq!(
+        h.partitions().get(1),
+        Some(&InventoryPartition::Page(
+            bifrost_types::PageWindow::new(0, 1).expect("ordered window")
+        )),
+        "the next rescan replans it at once, with no backoff, and walks from the beginning"
     );
     h.stop().await;
 }

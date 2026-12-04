@@ -15,9 +15,12 @@
 //! `BackfillCheckpoint` but does NOT write to `CheckpointStore`. The
 //! consumer atomically persists the page items in their own store, then
 //! calls `SyncEngine::ack` with the page's acknowledgement token;
-//! the per-account ack writer routes that to
-//! `CheckpointStore::put_backfill` and fires `record_checkpoint` to wake
-//! pause / checkpoint waiters on a durable boundary.
+//! the per-account ack writer, for an acknowledgement that advances the
+//! durable checkpoint, writes it through `CheckpointStore::apply_transition`
+//! and wakes pause / checkpoint waiters on that durable boundary with
+//! `SyncControl::record_publication` (the publication-identified door; the
+//! value-identified `record_checkpoint` is the public one engine paths do not
+//! use).
 //!
 //! This closes the at-least-once gap an eager engine-side write would
 //! open: a crash between broadcast and the consumer's write re-walks the

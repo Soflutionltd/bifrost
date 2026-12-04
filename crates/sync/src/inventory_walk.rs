@@ -832,7 +832,8 @@ mod tests {
             .discard_backfill_progress(coverage.backfill_discard_for_walk(&scope, fence))
             .await
             .expect("writer alive")
-            .expect("discard");
+            .expect("discard")
+            .floor();
         assert!(matches!(
             record_barriers(Some(&writer), &report, generation, None, &walk(floor)).await,
             Err(Error::Superseded)

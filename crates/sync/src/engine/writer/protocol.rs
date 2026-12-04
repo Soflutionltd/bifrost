@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// What a backfill discard turn that ran did. Both carry the backfill floor
+/// sampled at the end of the turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiscardReply {
+    /// The request was current: the rows are gone and the request settled.
+    Deleted(crate::cursor::ScopeFence),
+    /// The request was stamped before a reset (or a reattach) replaced the
+    /// walk it spoke for. Nothing was deleted and nothing settled; the
+    /// replacement's progress and any loss it recorded stand. A later discard
+    /// under the same reset fence does not make a request stale.
+    Stale(crate::cursor::ScopeFence),
+}
+
+impl DiscardReply {
+    #[cfg(test)]
+    pub(crate) fn floor(self) -> crate::cursor::ScopeFence {
+        match self {
+            Self::Deleted(floor) | Self::Stale(floor) => floor,
+        }
+    }
+}
+
 /// Ack request: scope + checkpoint the engine should durably persist.
 /// Consumers send these through `SyncEngine::ack` after
 /// their own item store commits the matching batch.
@@ -324,14 +346,15 @@ pub(crate) enum WriterRequest {
     /// the stamp checked against it can never disagree.
     ///
     /// A turn that ran answers `Ok` with the backfill floor sampled at its end
-    /// (`PendingCoverage::backfill_floor`), stale requests included, so the
-    /// retry that follows its own discard is not fenced by it while any later
-    /// discard still fences that retry. `Err` covers both a turn that never
+    /// (`PendingCoverage::backfill_floor`), so the retry that follows its own
+    /// discard is not fenced by it while any later discard still fences that
+    /// retry, and says whether it deleted ([`DiscardReply`]): a stale request
+    /// deletes nothing and settles nothing. `Err` covers both a turn that never
     /// ran its delete and a delete the store refused; a caller then samples
     /// the floor itself.
     DiscardBackfillProgress {
         request: crate::cursor::coverage::BackfillDiscard,
-        done: oneshot::Sender<Result<crate::cursor::ScopeFence, Error>>,
+        done: oneshot::Sender<Result<DiscardReply, Error>>,
     },
     /// Clear every durable row of the account, completion markers included,
     /// retiring and fencing every scoped publication around the clear. The

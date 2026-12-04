@@ -3153,7 +3153,16 @@ both can land afterwards, so `BackfillScan::settled` records the walk's
 baseline and `select` compares it on every rescan: a moved reading unsettles
 the incarnation as `lost_pages`. A retry that restarts from scratch discards
 BEFORE it walks, since a loss landing after the marker's acknowledgement
-leaves a durable marker that nothing else removes. `select` prunes the entire state record, including settled state, of any
+leaves a durable marker that nothing else removes. The writer says whether it
+deleted (`DiscardReply`). A stale reply (a reset replaced the walk the
+request was stamped for, so every page it published would be fenced) abandons
+the attempt without recording it, and the next rescan plans again under the
+current fence. A delete that failed still lets the retry walk from scratch:
+holding the walk until a delete succeeds would withhold the scope's inventory
+for as long as the store keeps refusing, and an enterprise user expects the
+mail delivered. The cost is that the request can stay outstanding after that
+retry settles, with consumer permits answering `Superseded` until something
+else settles it. `select` prunes the entire state record, including settled state, of any
 incarnation the cursor registry no longer carries.
 
 The comparison covers a FAILED attempt too, and the baseline survives the
@@ -5254,7 +5263,10 @@ scope that owed it. `CoveredBy` is checked against the bound sighting's
 domain; a split consumes the bound sighting, its children take that sighting's
 domain, and the parent stays open on any other. A split's proved domains still
 enter the global proof sweep at the binding generation, as any coverage proof
-does. The walk generation cannot decide binding: a prior attachment's receipt
+does, but only inside the answered sighting's scope: a split proving a domain
+in another scope is refused whole (`ProofOutsideScope`), since its proofs
+would discharge debt the request never named while its recovered ids were
+published under the scope that did. The walk generation cannot decide binding: a prior attachment's receipt
 can carry a generation this attachment's walks have not reached so a fresh
 observation lands under it unseen, and a replay is indistinguishable from a
 new observation. Revisions are process-unique and never encoded, so a decoded
@@ -5274,8 +5286,19 @@ key identifies durable debt, not one execution: an attempt may be retried after
 a stream terminates, a stale event may arrive from an abandoned stream, and the
 same key may be reopened at a newer generation - so key-only correlation risks
 applying an old result to a newly reopened instance. Exactly one terminal
-outcome per accepted request; a duplicate, an unknown attempt, or an outcome
-whose kind does not match its request is dropped. `Terminated` explains why a
+outcome per accepted request; a duplicate or an unknown attempt is dropped. An
+outcome is paired with its request's target, and a region proof with the
+planned domain, BEFORE any recovered id is collected, by the same rules the
+writer applies again at apply time (`check_region_proof` in
+`cursor/ledger.rs`): a region is answered only by `RegionRecovered` or
+`Replaced`, an object only by `ObjectRecovered` or `DefinitivelyIrrelevant`
+(whose evidence speaks for one object), and a proof naming another scope, a
+`CoveredBy` that does not cover, a split with a barrier child, a child reusing
+the request's key or lineage root, or an uncovered empty residual, or an
+unknown proof shape is provably invalid. Such
+an answer publishes nothing and becomes `RepairResolution::Refused`, charged
+like a deferral while the entry is still `Automatic`
+(`DebtLedger::charge_refused`). `Terminated` explains why a
 stream stopped and does NOT answer for outstanding requests: those become LOCAL
 deferrals, because recording a conclusion nobody reached is the same invented
 certainty the coverage model exists to prevent.
@@ -5345,7 +5368,10 @@ model the same `NotFound` would not be dischargeable.
 
 Region discharge needs proof, never just entries. `RegionRepairProof` is
 `ExactReplay` (identity-checked: the account consumed the exact region its own
-token named), `CoveredBy` (checked with `CoverageDomain::covers`), or
+token named), `CoveredBy` (checked with `CoverageDomain::covers` against the
+bound sighting; one that does not cover is a refusal charged to an
+`Automatic` entry, or an account answering every pass with it would keep the
+sighting planned for ever), or
 `Partitioned` (the account asserts the split where the extent is opaque and the
 lattice cannot do set algebra over it). A split's residual children each take
 the answered sighting's whole domain, so a non-empty residual conserves the
@@ -5410,11 +5436,18 @@ Charging: `record_attempt(key)` charges `key`'s lineage only while `key` has an
 OPEN entry. A result for an obligation discharged while its attempt was in
 flight charges nothing, folded or not; that cannot let a loop escape the cap,
 because a key with no open entry is never planned again. A result for a key
-re-raised as a fresh occurrence meanwhile charges the new occurrence - an
-over-charge bounded by the results in flight, which is the conservative
-direction. A `Stalled` replacement is charged through `charge_lineage` with a
-lineage the writer's repair handler (`engine/writer/repair.rs`) resolved via `open_lineage` BEFORE the swap, since the swap
-discharges the key it came from.
+re-raised as a fresh occurrence meanwhile charges nothing: the writer checks
+the binding before it charges, and the re-raised sighting carries a fresh
+revision. A refused result - a malformed or colliding split, a non-covering
+`CoveredBy`, an unknown proof, an outcome refused before publishing - is
+charged through `charge_refused`, which charges only an entry still
+`Automatic`: one an operator waived or blocked while the result was in
+flight is no longer retried, and charging it would spend the budget its
+automatic siblings share. A `Stalled` replacement is charged through
+`charge_lineage` with a lineage the writer's repair handler
+(`engine/writer/repair.rs`) resolved via `open_lineage` BEFORE the swap, since
+the swap closes the answered sighting, and with it the key when that was its
+last open one.
 Progress is judged across closure, granularity and repair authority, not
 extent equality: turning one opaque region into three addressable objects is
 progress at identical extent, while repartitioning into equally opaque children

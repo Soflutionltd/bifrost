@@ -1586,6 +1586,8 @@ struct GatedDeleteStore {
     gate_ledger: std::sync::atomic::AtomicBool,
     fail_delete: std::sync::atomic::AtomicBool,
     fail_ledger: std::sync::atomic::AtomicBool,
+    /// The gated account clear is refused once released, deleting nothing.
+    fail_clear: std::sync::atomic::AtomicBool,
     inner: Arc<crate::cursor::InMemoryCheckpointStore>,
     entered: tokio::sync::Semaphore,
     release: tokio::sync::Semaphore,
@@ -1598,6 +1600,7 @@ impl GatedDeleteStore {
             gate_ledger: std::sync::atomic::AtomicBool::new(false),
             fail_delete: std::sync::atomic::AtomicBool::new(false),
             fail_ledger: std::sync::atomic::AtomicBool::new(false),
+            fail_clear: std::sync::atomic::AtomicBool::new(false),
             inner,
             entered: tokio::sync::Semaphore::new(0),
             release: tokio::sync::Semaphore::new(0),
@@ -1616,6 +1619,9 @@ impl CheckpointStore for GatedDeleteStore {
         Box::pin(async move {
             self.entered.add_permits(1);
             self.release.acquire().await.expect("gate").forget();
+            if self.fail_clear.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::CheckpointStore("clear refused".into()));
+            }
             self.inner.clear_account_checkpoints(account, ledger).await
         })
     }
@@ -3571,6 +3577,93 @@ async fn a_failed_second_pass_ledger_write_fails_the_account_reset() {
     account_reset_during_clear(true).await;
 }
 
+/// An account clear turns every outstanding backfill discard request into a
+/// purge mark: one recorded before the clear (pass 1) and one recorded while
+/// the clear's await is open (pass 2). A committed clear forgets the marks
+/// with the rows; a failed one deleted nothing, so the rows past each lost
+/// page are still there and both marks must be durable, or the next
+/// attachment resumes past the holes.
+///
+/// Ablation: dropping either pass's `owe_purge` loop leaves that scope's mark
+/// unowed after a failed clear, and a fresh writer hands back its row.
+async fn account_clear_carries_backfill_loss(fail_clear: bool) {
+    let inner = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let gate = Arc::new(GatedDeleteStore::new(Arc::clone(&inner)));
+    gate.fail_clear
+        .store(fail_clear, std::sync::atomic::Ordering::SeqCst);
+    let (account, coverage, tx, writer) =
+        writer_harness_over(Arc::clone(&gate) as Arc<DynCheckpointStore>);
+    let before = CursorScope::Folder(FolderId("lost-before-the-clear".into()));
+    let during = CursorScope::Folder(FolderId("lost-during-the-clear".into()));
+    for scope in [&before, &during] {
+        let bifrost_types::Checkpoint::Backfill(row) = lane_page(scope, "past-the-hole", 3) else {
+            unreachable!("backfill fixture");
+        };
+        inner.put_backfill(&account, row).await.expect("row seeded");
+    }
+    coverage.note_undelivered(&before, 1);
+
+    let handle = WriterHandle::new(tx.clone());
+    let reset = tokio::spawn(async move { handle.reset_account_for_schema_recovery().await });
+    gate.entered.acquire().await.expect("entered").forget();
+    coverage.note_undelivered(&during, 1);
+    gate.release.add_permits(1);
+    assert_eq!(
+        reset.await.expect("task").is_err(),
+        fail_clear,
+        "the reset reports the clear's own answer"
+    );
+
+    let durable = inner.get_ledger(&account).await.expect("ledger");
+    for scope in [&before, &during] {
+        assert_eq!(
+            durable.purge_owed(scope, crate::cursor::PurgeLane::Backfill),
+            fail_clear,
+            "{scope:?}: a failed clear keeps the mark durable, a committed one forgets it"
+        );
+        assert_eq!(
+            inner
+                .get_backfill(&account, scope)
+                .await
+                .expect("read")
+                .is_some(),
+            fail_clear,
+            "{scope:?}: only a committed clear deleted the row"
+        );
+    }
+    drop(tx);
+    writer.await.expect("writer");
+
+    if fail_clear {
+        // The next attachment's writer settles the marks before it reads.
+        let (fresh, _coverage, fresh_tx, fresh_writer) =
+            writer_harness_over(Arc::clone(&inner) as Arc<DynCheckpointStore>);
+        assert_eq!(fresh, account);
+        let handle = WriterHandle::new(fresh_tx.clone());
+        for scope in [&before, &during] {
+            let (_, resume) = handle
+                .issue_backfill_permit(scope.clone())
+                .await
+                .expect("permit issued");
+            assert_eq!(
+                resume, None,
+                "{scope:?}: a walk after a failed clear must not resume past the lost page"
+            );
+        }
+        drop(handle);
+        drop(fresh_tx);
+        fresh_writer.await.expect("writer");
+    }
+}
+#[tokio::test]
+async fn a_committed_account_clear_forgets_the_backfill_loss_with_its_rows() {
+    account_clear_carries_backfill_loss(false).await;
+}
+#[tokio::test]
+async fn a_failed_account_clear_keeps_every_backfill_loss_as_a_durable_purge() {
+    account_clear_carries_backfill_loss(true).await;
+}
+
 /// Pass 1's debt rides the clear's own atomic ledger write, so a failed clear
 /// must write the ledger separately or that debt lives only in writer memory.
 /// Ablation: write the ledger only when pass 2 carried debt.
@@ -4659,9 +4752,11 @@ async fn orchestrator_discard_keeps_its_walk_fence_across_queue_admission() {
             tx.send(queued_rx.recv().await.expect("orchestrator request"))
                 .await
                 .expect("forward to writer");
-            assert!(
-                discard.await.is_some(),
-                "stale request is a harmless success"
+            assert_eq!(
+                discard.await,
+                super::backfill::DiscardOutcome::Stale,
+                "a stale request deletes nothing and says so, so the walk it was made for \
+                 does not start as if it had"
             );
             let bifrost_types::Checkpoint::Backfill(expected) = checkpoint else {
                 unreachable!("backfill fixture");
@@ -4703,11 +4798,10 @@ async fn current_orchestrator_discard_survives_a_sibling_reset_and_settles_its_l
         .reset_scope_for_restart(CursorScope::Account)
         .await
         .expect("sibling reset");
-    assert!(
-        super::backfill::discard_backfill_progress(&writer, &account, request)
-            .await
-            .is_some()
-    );
+    assert!(matches!(
+        super::backfill::discard_backfill_progress(&writer, &account, request).await,
+        super::backfill::DiscardOutcome::Deleted(_)
+    ));
     assert!(
         store
             .get_backfill(&account, &scope)

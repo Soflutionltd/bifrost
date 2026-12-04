@@ -186,13 +186,16 @@ impl Writer {
     pub(super) async fn discard_backfill_progress(
         &mut self,
         request: crate::cursor::coverage::BackfillDiscard,
-        done: oneshot::Sender<Result<crate::cursor::ScopeFence, Error>>,
+        done: oneshot::Sender<Result<super::DiscardReply, Error>>,
     ) {
         // A producer can wait for queue admission while a reset replaces the walk.
         // A user expects that replacement's earned progress to survive an old
-        // loss. Refuse stale requests before touching completion state or debt.
+        // loss. Refuse stale requests before touching completion state or debt,
+        // and say so: the orchestrator must not walk as if it had deleted.
         if !self.coverage.backfill_discard_is_current(&request) {
-            let _ = done.send(Ok(self.coverage.backfill_floor()));
+            let _ = done.send(Ok(super::DiscardReply::Stale(
+                self.coverage.backfill_floor(),
+            )));
             return;
         }
         let scope = request.scope;
@@ -243,7 +246,8 @@ impl Writer {
         .await;
         // Sampled after every fence this turn raised, in this writer turn, so
         // the retry it precedes is not fenced by its own discard.
-        let _ = done.send(discarded.map(|()| coverage.backfill_floor()));
+        let _ =
+            done.send(discarded.map(|()| super::DiscardReply::Deleted(coverage.backfill_floor())));
     }
     pub(super) async fn reset_account_for_schema_recovery(
         &mut self,

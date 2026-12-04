@@ -1542,6 +1542,44 @@ async fn an_apply_turn_counts_only_what_the_ledger_closed() {
     .await;
     assert_eq!(refused, 0, "a refused split closed nothing");
 
+    // A covering proof that does not cover the bound sighting closes nothing,
+    // and is charged as the refused split was: uncharged, an account answering
+    // every pass with it would keep the sighting planned for ever.
+    let attempts = || {
+        let tx = tx.clone();
+        let key = key.clone();
+        async move {
+            let (done, wait) = oneshot::channel();
+            tx.send(WriterRequest::GetLedger { done })
+                .await
+                .expect("writer alive");
+            wait.await
+                .expect("writer answered")
+                .expect("ledger read")
+                .lineage_budget(&key)
+                .expect("lineage row")
+                .attempts
+        }
+    };
+    let before = attempts().await;
+    let not_covering = apply(crate::repair::RepairResolution::Replaced {
+        key: key.clone(),
+        proof: Box::new(bifrost_types::RegionRepairProof::CoveredBy {
+            domain: bifrost_types::CoverageDomain::full(CursorScope::Folder(
+                bifrost_types::FolderId("elsewhere".into()),
+            )),
+        }),
+        binding,
+        needs_delivery: false,
+    })
+    .await;
+    assert_eq!(not_covering, 0, "a non-covering proof closed nothing");
+    assert_eq!(
+        attempts().await,
+        before + 1,
+        "and its lineage was charged for it"
+    );
+
     let irrelevant = || crate::repair::RepairResolution::Irrelevant {
         key: key.clone(),
         detail: "the object is no longer owed".into(),

@@ -278,8 +278,9 @@ pub enum ReplacementProgress {
     /// answered domain). Repeated stalls exhaust the lineage budget rather
     /// than looping forever - which the caller has to charge through
     /// [`DebtLedger::charge_lineage`] with a lineage it resolved BEFORE the
-    /// swap, since the swap discharges the parent and a discharged key is
-    /// never charged.
+    /// swap: the swap closes the answered sighting, which closes the entry
+    /// when no other sighting of the key is open, and a closed key is never
+    /// charged.
     Stalled,
 }
 
@@ -314,6 +315,74 @@ pub enum ReplacementRefusal {
     /// answered sighting's domain: accepting it would let the uncovered part
     /// vanish with nothing naming it.
     ResidueUnaccounted,
+    /// A proved domain lies in another scope than the answered sighting. A
+    /// result answers one sighting in one scope, so letting its proofs enter
+    /// the global sweep would discharge debt in a scope the request never
+    /// named, while any ids it recovered are published under the planned one.
+    ProofOutsideScope,
+    /// A `CoveredBy` proof whose domain does not cover the answered
+    /// sighting's domain: it proves nothing about what is owed.
+    ProofDoesNotCover,
+    /// A proof shape this engine does not know how to check.
+    UnknownProof,
+}
+
+/// Check a region proof's shape against the domain of the sighting it
+/// answers, before anything is published or applied.
+///
+/// The one rule set both checkpoints share: the repair pass runs it before a
+/// recovered id is collected, so an answer that is provably invalid publishes
+/// nothing, and [`DebtLedger::replace_obligation`] and the writer's
+/// `CoveredBy` arm run it again against the CURRENT bound sighting. What it
+/// cannot see - a lineage collision, a policy that changed in flight - is the
+/// ledger's to refuse at apply time.
+///
+/// `generation` only stamps the proofs for the lattice check; an empty
+/// residual is judged on this result's own proofs alone.
+pub(crate) fn check_region_proof(
+    proof: &bifrost_types::RegionRepairProof,
+    answered: &CoverageDomain,
+    generation: crate::cursor::WalkGeneration,
+) -> Result<(), ReplacementRefusal> {
+    match proof {
+        // Identity, not inclusion: see the writer's `ExactReplay` arm.
+        bifrost_types::RegionRepairProof::ExactReplay => Ok(()),
+        bifrost_types::RegionRepairProof::CoveredBy { domain } => {
+            if domain.covers(answered) {
+                Ok(())
+            } else if domain.scope != answered.scope {
+                Err(ReplacementRefusal::ProofOutsideScope)
+            } else {
+                Err(ReplacementRefusal::ProofDoesNotCover)
+            }
+        }
+        bifrost_types::RegionRepairProof::Partitioned {
+            proved, residual, ..
+        } => check_split(proved, residual, answered, generation),
+        _ => Err(ReplacementRefusal::UnknownProof),
+    }
+}
+
+/// The `Partitioned` half of [`check_region_proof`].
+fn check_split(
+    proved: &[CoverageDomain],
+    residual: &[InventoryObligation],
+    answered: &CoverageDomain,
+    generation: crate::cursor::WalkGeneration,
+) -> Result<(), ReplacementRefusal> {
+    if proved.iter().any(|domain| domain.scope != answered.scope) {
+        return Err(ReplacementRefusal::ProofOutsideScope);
+    }
+    if residual.iter().any(InventoryObligation::is_barrier) {
+        return Err(ReplacementRefusal::BarrierResidual);
+    }
+    if residual.is_empty() {
+        let own: Vec<_> = proved.iter().map(|d| (generation, d.clone())).collect();
+        if !ProofIndex::new(&own).covers(generation, answered) {
+            return Err(ReplacementRefusal::ResidueUnaccounted);
+        }
+    }
+    Ok(())
 }
 
 /// Why an obligation is considered discharged.
@@ -1968,8 +2037,9 @@ impl DebtLedger {
     /// The lineage a charge against `key` would land on: `Some` only while
     /// `key` has an OPEN entry.
     ///
-    /// A caller about to mutate `key` out of the open set - a replacement
-    /// discharges its parent - resolves this first and charges the result
+    /// A caller about to mutate `key` that may take it out of the open set - a
+    /// replacement closes the answered sighting, and the entry with it when
+    /// that was its last open one - resolves this first and charges the result
     /// through [`Self::charge_lineage`] afterwards.
     #[must_use]
     pub fn open_lineage(&self, key: &ObligationKey) -> Option<ObligationKey> {
@@ -2061,6 +2131,30 @@ impl DebtLedger {
         }
     }
 
+    /// Charge a repair result the engine refused as malformed or unverifiable,
+    /// only while it still answers the sighting `binding` names and that
+    /// sighting's entry is still `Automatic`.
+    ///
+    /// Refusing changes nothing, so an account repeating the answer is a loop
+    /// the budget must cap. But an entry an operator waived or blocked while
+    /// the result was in flight is no longer being retried, and charging it
+    /// would spend its lineage's budget on work nobody asked to continue -
+    /// enough, near the cap, to block an automatic sibling that was still
+    /// making progress.
+    pub fn charge_refused(
+        &mut self,
+        key: &ObligationKey,
+        binding: RepairBinding,
+        budget: u32,
+    ) -> bool {
+        let automatic = self.binds(key, binding)
+            && self
+                .entries
+                .get(key)
+                .is_some_and(|entry| matches!(entry.policy, EntryPolicy::Automatic));
+        automatic && self.record_attempt(key, budget)
+    }
+
     /// Charge one completed attempt to `lineage` directly.
     ///
     /// For a caller that resolved the lineage with [`Self::open_lineage`]
@@ -2149,8 +2243,9 @@ impl DebtLedger {
     ///
     /// Children inherit the lineage root, so the retry budget follows the
     /// unresolved lineage rather than resetting per generated key. The swap
-    /// discharges the parent, so a caller that wants to charge a `Stalled`
-    /// result resolves [`Self::open_lineage`] BEFORE calling this.
+    /// closes the answered sighting, and the parent with it when that was its
+    /// last open one, so a caller that wants to charge a `Stalled` result
+    /// resolves [`Self::open_lineage`] BEFORE calling this.
     ///
     /// Two generations, because the split makes two kinds of statement.
     /// `generation` is the binding's: the parent is checked against it and
@@ -2193,8 +2288,8 @@ impl DebtLedger {
         let Some(answered) = parent.bound(binding).cloned() else {
             return Err(ReplacementRefusal::StaleGeneration);
         };
-        // A split moves the debt onto fresh children and discharges the parent,
-        // so accepting one against a parent an operator blocked or waived - or
+        // A split moves the answered sighting's debt onto fresh children, so
+        // accepting one against a parent an operator blocked or waived - or
         // whose lineage ran out - while this result was in flight would erase
         // that decision from the live debt.
         if !matches!(parent.policy, EntryPolicy::Automatic) {
@@ -2227,15 +2322,10 @@ impl DebtLedger {
             }
         }
 
-        if children.iter().any(InventoryObligation::is_barrier) {
-            return Err(ReplacementRefusal::BarrierResidual);
-        }
-        if children.is_empty() {
-            let own: Vec<_> = proved.iter().map(|d| (generation, d.clone())).collect();
-            if !ProofIndex::new(&own).covers(generation, &answered.domain) {
-                return Err(ReplacementRefusal::ResidueUnaccounted);
-            }
-        }
+        // The shape rules the repair pass already ran before publishing, again
+        // against the sighting as it is bound now: a proof in another scope, a
+        // barrier child, an empty residual its own proofs do not cover.
+        check_split(proved, children, &answered.domain, generation)?;
 
         let progress = self.classify_progress(&answered, children);
 
@@ -3921,6 +4011,109 @@ mod tests {
             split(&[time_domain(0, 5), time_domain(5, 10)]),
             (Ok(ReplacementProgress::Progressed), false)
         );
+    }
+
+    /// A split answers one sighting in one scope. A proof naming another scope
+    /// would enter the global sweep and discharge debt there that the request
+    /// never named, so the whole split is refused and nothing is swept: the
+    /// other scope's debt stays owed and the parent stays open.
+    #[test]
+    fn a_split_proving_another_scope_is_refused_whole() {
+        let parent = ObligationKey(b"parent".to_vec());
+        let other_scope = CursorScope::Folder(bifrost_types::FolderId("elsewhere".into()));
+        let elsewhere = CoverageDomain::full(other_scope.clone());
+        let mut ledger = DebtLedger::new();
+        ledger.ingest(
+            &InventoryCoverageReport::degraded(time_domain(0, 10), vec![replayable("parent")]),
+            g(1),
+            100,
+        );
+        ledger.ingest(
+            &InventoryCoverageReport::degraded(elsewhere.clone(), vec![replayable("foreign")]),
+            g(1),
+            100,
+        );
+        let outcome = ledger.replace_obligation(
+            &parent,
+            &[time_domain(0, 10), elsewhere],
+            &[],
+            ledger.binding_at(&parent, g(1)),
+            g(2),
+            200,
+        );
+        assert_eq!(outcome, Err(ReplacementRefusal::ProofOutsideScope));
+        assert!(ledger.entry(&parent).expect("parent").is_open());
+        assert!(
+            ledger
+                .entry(&ObligationKey(b"foreign".to_vec()))
+                .expect("foreign")
+                .is_open(),
+            "debt in a scope the request never named stays owed"
+        );
+    }
+
+    /// The shared shape rules, as the repair pass runs them before publishing.
+    #[test]
+    fn region_proof_shapes_are_checked_against_the_answered_domain() {
+        let answered = time_domain(0, 10);
+        let elsewhere = CoverageDomain::full(CursorScope::Folder(bifrost_types::FolderId(
+            "elsewhere".into(),
+        )));
+        let check = |proof| super::check_region_proof(&proof, &answered, g(1));
+        assert_eq!(check(bifrost_types::RegionRepairProof::ExactReplay), Ok(()));
+        assert_eq!(
+            check(bifrost_types::RegionRepairProof::CoveredBy {
+                domain: time_domain(0, 20)
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            check(bifrost_types::RegionRepairProof::CoveredBy {
+                domain: time_domain(0, 5)
+            }),
+            Err(ReplacementRefusal::ProofDoesNotCover)
+        );
+        assert_eq!(
+            check(bifrost_types::RegionRepairProof::CoveredBy {
+                domain: elsewhere.clone()
+            }),
+            Err(ReplacementRefusal::ProofOutsideScope)
+        );
+        assert_eq!(
+            check(bifrost_types::RegionRepairProof::Partitioned {
+                proved: vec![elsewhere],
+                residual: vec![replayable("child")],
+                authority: "test".into(),
+            }),
+            Err(ReplacementRefusal::ProofOutsideScope)
+        );
+        assert_eq!(
+            check(bifrost_types::RegionRepairProof::Partitioned {
+                proved: vec![time_domain(0, 4)],
+                residual: Vec::new(),
+                authority: "test".into(),
+            }),
+            Err(ReplacementRefusal::ResidueUnaccounted)
+        );
+    }
+
+    /// A refused result is charged only while its entry is still automatic: an
+    /// entry an operator waived in flight must not spend the lineage budget its
+    /// automatic siblings are still using.
+    #[test]
+    fn a_refused_result_charges_only_an_automatic_entry() {
+        let mut ledger = DebtLedger::new();
+        ingest_one(&mut ledger, replayable("owed"), g(1));
+        let key = ObligationKey(b"owed".to_vec());
+        let binding = ledger.binding_at(&key, g(1));
+        let attempts = |ledger: &DebtLedger| ledger.lineage_budget(&key).expect("row").attempts;
+
+        ledger.charge_refused(&key, binding, 10);
+        assert_eq!(attempts(&ledger), 1, "an automatic entry is charged");
+
+        assert!(ledger.waive(&key, "operator".into(), 0));
+        ledger.charge_refused(&key, binding, 10);
+        assert_eq!(attempts(&ledger), 1, "a waived entry is not");
     }
 
     /// Turning one opaque region into addressable objects is real progress even
