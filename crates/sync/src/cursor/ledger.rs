@@ -273,8 +273,9 @@ fn evidence_tag(evidence: &DischargeEvidence) -> u8 {
 #[non_exhaustive]
 pub enum ReplacementProgress {
     Progressed,
-    /// Same unresolved extent, same granularity, no proof gained, no better
-    /// repair authority. Repeated stalls exhaust the lineage budget rather
+    /// Residue left at the same granularity with no better repair authority,
+    /// whatever partial proof came with it (the residue still owes the whole
+    /// answered domain). Repeated stalls exhaust the lineage budget rather
     /// than looping forever - which the caller has to charge through
     /// [`DebtLedger::charge_lineage`] with a lineage it resolved BEFORE the
     /// swap, since the swap discharges the parent and a discharged key is
@@ -2236,7 +2237,7 @@ impl DebtLedger {
             }
         }
 
-        let progress = self.classify_progress(&answered, proved, children);
+        let progress = self.classify_progress(&answered, children);
 
         // The answered sighting is closed FIRST, so the record says what
         // closed it: run after the proofs, a proof joining a retained one
@@ -2282,13 +2283,26 @@ impl DebtLedger {
     ///
     /// So progress is judged across several dimensions, and token rotation or
     /// error reclassification alone is not one of them.
+    ///
+    /// A proof alone is not one either, while residue remains. Every residual
+    /// child takes the answered sighting's whole domain, so the ledger cannot
+    /// see a partial proof shrink what is owed, and the proof a split carries
+    /// can never discharge its children (they are stamped above it).
+    /// Crediting any non-empty `proved` let an account answer every pass with
+    /// the same partial proof and a fresh replayable child, and never be
+    /// charged. Remembering what each lineage proved was weighed and refused:
+    /// it measures novelty but bounds nothing, since an account can prove a
+    /// new sliver of an unbounded window forever. A split that leaves NO
+    /// residue has been checked to cover its sighting with its own proofs
+    /// (`replace_obligation`), so it is the one proof-bearing split that
+    /// progressed; charging it would bill the lineage's open siblings for a
+    /// sighting that closed.
     fn classify_progress(
         &self,
         parent: &Observation,
-        proved: &[CoverageDomain],
         children: &[InventoryObligation],
     ) -> ReplacementProgress {
-        if !proved.is_empty() {
+        if children.is_empty() {
             return ReplacementProgress::Progressed;
         }
         // An opaque region becoming addressable objects is progress even at
@@ -2387,11 +2401,7 @@ fn domains_may_join(proof: &CoverageDomain, target: &CoverageDomain) -> bool {
     }
 }
 
-type ProofInterval<'a> = (
-    crate::cursor::WalkGeneration,
-    &'a CoverageDomain,
-    (u64, u64),
-);
+type ProofInterval<'a, K = u64> = (crate::cursor::WalkGeneration, &'a CoverageDomain, (K, K));
 
 /// The retained proofs of one call to `record_proof`, grouped so that a target
 /// reads only the proofs that can bear on it.
@@ -2417,7 +2427,7 @@ struct ProofIndex<'a> {
 #[derive(Default)]
 struct ScopeProofs<'a> {
     newest_full: Option<crate::cursor::WalkGeneration>,
-    time: Vec<ProofInterval<'a>>,
+    time: Vec<ProofInterval<'a, i128>>,
     uid: std::collections::HashMap<u32, Vec<ProofInterval<'a>>>,
     page: Vec<ProofInterval<'a>>,
     /// `ProviderRegion` proofs, and any coordinate kind added upstream later.
@@ -2486,7 +2496,12 @@ impl<'a> ProofIndex<'a> {
         {
             return true;
         }
-        let bucket_covers = |bucket: &[ProofInterval<'_>], target_key: (u64, u64)| {
+        fn bucket_covers<K: Ord + Copy>(
+            bucket: &[ProofInterval<'_, K>],
+            minimum_generation: crate::cursor::WalkGeneration,
+            target: &CoverageDomain,
+            target_key: (K, K),
+        ) -> bool {
             let eligible = || {
                 bucket.iter().filter(|(generation, proof, _)| {
                     *generation >= minimum_generation && domains_may_join(proof, target)
@@ -2494,20 +2509,27 @@ impl<'a> ProofIndex<'a> {
             };
             eligible().any(|(_, proof, _)| proof.covers(target))
                 || sorted_union_covers(eligible().map(|(_, _, key)| *key), target_key)
-        };
+        }
+        let generation = minimum_generation;
         match &target.coordinate {
             // Only a `Full` proof covers a `Full` target, and the newest one
             // was checked above.
             CoverageCoordinate::Full => false,
-            CoverageCoordinate::TimeRange(window) => {
-                bucket_covers(&slot.time, time_key(window.from(), window.to()))
+            CoverageCoordinate::TimeRange(window) => bucket_covers(
+                &slot.time,
+                generation,
+                target,
+                time_key(window.from(), window.to()),
+            ),
+            CoverageCoordinate::UidRange(window) => {
+                slot.uid.get(&window.uid_validity()).is_some_and(|bucket| {
+                    bucket_covers(bucket, generation, target, (window.from(), window.to()))
+                })
             }
-            CoverageCoordinate::UidRange(window) => slot
-                .uid
-                .get(&window.uid_validity())
-                .is_some_and(|bucket| bucket_covers(bucket, (window.from(), window.to()))),
             CoverageCoordinate::PageRange(window) => bucket_covers(
                 &slot.page,
+                generation,
+                target,
                 (u64::from(window.from()), u64::from(window.to())),
             ),
             _ => slot.other.iter().any(|(generation, proof)| {
@@ -2517,20 +2539,25 @@ impl<'a> ProofIndex<'a> {
     }
 }
 
-/// A time window as the ordered `u64` pair the frontier scan reads: an
-/// unbounded end maps to the extreme `i64`, and the sign bit is flipped so
-/// unsigned order matches signed order.
-fn time_key(from: Option<i64>, to: Option<i64>) -> (u64, u64) {
-    let encode = |value: i64| u64::from_be_bytes(value.to_be_bytes()) ^ (1_u64 << 63);
+/// A time window as the ordered pair the frontier scan reads, widened to
+/// `i128` so an unbounded end sorts strictly past every finite one: an
+/// unbounded lower end is one below `i64::MIN`, an unbounded upper end one
+/// above `i64::MAX`. Mapping them onto the extreme `i64` instead let a union
+/// of two finite windows reaching `i64::MIN` and `i64::MAX` cover a window
+/// unbounded on both ends, which [`CoverageDomain::covers`] never does.
+fn time_key(from: Option<i64>, to: Option<i64>) -> (i128, i128) {
     (
-        encode(from.unwrap_or(i64::MIN)),
-        encode(to.unwrap_or(i64::MAX)),
+        from.map_or(i128::from(i64::MIN) - 1, i128::from),
+        to.map_or(i128::from(i64::MAX) + 1, i128::from),
     )
 }
 
 /// Whether intervals, already sorted ascending, reach from `target.0` to
 /// `target.1` without a gap.
-fn sorted_union_covers(intervals: impl Iterator<Item = (u64, u64)>, target: (u64, u64)) -> bool {
+fn sorted_union_covers<K: Ord + Copy>(
+    intervals: impl Iterator<Item = (K, K)>,
+    target: (K, K),
+) -> bool {
     let (target_from, target_to) = target;
     let mut reached = target_from;
     for (from, to) in intervals {
@@ -3950,6 +3977,39 @@ mod tests {
         assert_eq!(progress, ReplacementProgress::Stalled);
     }
 
+    /// A partial proof beside a replayable residue is a stall, every time it
+    /// is repeated. The residue takes the parent's whole domain, so nothing
+    /// the ledger can see shrank; crediting the proof let an account answer
+    /// every pass the same way, with a fresh child key, and never be charged.
+    #[test]
+    fn a_repeated_partial_proof_with_a_residue_is_a_stall() {
+        let mut ledger = DebtLedger::new();
+        ledger.ingest(
+            &InventoryCoverageReport::degraded(time_domain(0, 10), vec![replayable("k0")]),
+            g(1),
+            100,
+        );
+        for pass in 0..3_u64 {
+            let key = ObligationKey(format!("k{pass}").into_bytes());
+            let child = format!("k{}", pass + 1);
+            // The first parent was observed by the walk; every later one is
+            // the previous split's residue, stamped at that split's residue
+            // generation.
+            let generation = if pass == 0 { g(1) } else { g(2 * pass) };
+            let progress = ledger
+                .replace_obligation(
+                    &key,
+                    &[time_domain(0, 2)],
+                    &[replayable(&child)],
+                    ledger.binding_at(&key, generation),
+                    g(2 * pass + 2),
+                    200,
+                )
+                .expect("replacement accepted");
+            assert_eq!(progress, ReplacementProgress::Stalled, "pass {pass}");
+        }
+    }
+
     /// A result computed against an older view of an obligation must not close
     /// a version of it that has since been re-raised. Serializing through one
     /// writer orders the messages; it does not reject stale intent.
@@ -4977,17 +5037,26 @@ mod tests {
         minimum_generation: crate::cursor::WalkGeneration,
         target: &CoverageDomain,
     ) -> bool {
-        fn union(intervals: impl Iterator<Item = (u64, u64)>, target: (u64, u64)) -> bool {
+        fn union<K: Ord + Copy>(intervals: impl Iterator<Item = (K, K)>, target: (K, K)) -> bool {
             let mut intervals: Vec<_> = intervals.collect();
             intervals.sort_unstable();
             super::sorted_union_covers(intervals.into_iter(), target)
         }
-        // The original encoding, kept here rather than calling `time_key`, so
-        // a regression in the production normalization cannot pass both sides.
-        fn time_key(from: Option<i64>, to: Option<i64>) -> (u64, u64) {
-            let from = u64::from_be_bytes(from.unwrap_or(i64::MIN).to_be_bytes()) ^ (1_u64 << 63);
-            let to = u64::from_be_bytes(to.unwrap_or(i64::MAX).to_be_bytes()) ^ (1_u64 << 63);
-            (from, to)
+        /// One time endpoint, ordered so an unbounded lower end sorts before
+        /// every finite value and an unbounded upper end after every one. An
+        /// encoding of its own rather than a call to `time_key`, so a
+        /// regression in the production normalization cannot pass both sides.
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum End {
+            Below,
+            At(i64),
+            Above,
+        }
+        fn time_key(from: Option<i64>, to: Option<i64>) -> (End, End) {
+            (
+                from.map_or(End::Below, End::At),
+                to.map_or(End::Above, End::At),
+            )
         }
         if proofs
             .iter()
@@ -5144,5 +5213,37 @@ mod tests {
             outcomes.iter().all(|count| *count > 0),
             "the workload must exercise both outcomes: {outcomes:?}"
         );
+    }
+
+    /// A union of finite windows reaching the `i64` extremes is still finite:
+    /// it covers neither an unbounded end nor a window unbounded on both, as
+    /// the single-proof [`CoverageDomain::covers`] never does. Genuinely
+    /// unbounded proofs joined at a finite seam do cover the whole line.
+    #[test]
+    fn a_union_reaching_the_i64_extremes_does_not_cover_an_unbounded_window() {
+        use bifrost_types::TimeWindow;
+
+        let generation = crate::cursor::WalkGeneration::for_test;
+        let time = |from, to| CoverageDomain {
+            scope: scope(),
+            coordinate: CoverageCoordinate::TimeRange(TimeWindow::new(from, to).expect("window")),
+            snapshot: SnapshotIdentity::unstable(),
+        };
+        let finite = vec![
+            (generation(1), time(Some(i64::MIN), Some(0))),
+            (generation(1), time(Some(0), Some(i64::MAX))),
+        ];
+        let index = super::ProofIndex::new(&finite);
+        assert!(index.covers(generation(1), &time(Some(i64::MIN), Some(i64::MAX))));
+        assert!(!index.covers(generation(1), &time(None, None)));
+        assert!(!index.covers(generation(1), &time(None, Some(5))));
+        assert!(!index.covers(generation(1), &time(Some(-5), None)));
+
+        let unbounded = vec![
+            (generation(1), time(None, Some(0))),
+            (generation(1), time(Some(0), None)),
+        ];
+        let index = super::ProofIndex::new(&unbounded);
+        assert!(index.covers(generation(1), &time(None, None)));
     }
 }

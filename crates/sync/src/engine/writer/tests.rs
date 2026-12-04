@@ -1502,6 +1502,62 @@ async fn failed_repair_resolutions_do_not_leak_into_later_writes() {
     task.await.expect("writer exits");
 }
 
+/// A writer turn answers how many sightings it closed, from its own verdicts:
+/// a split the ledger refuses and a result whose binding went stale count
+/// nothing, though the account answered both.
+#[tokio::test]
+async fn an_apply_turn_counts_only_what_the_ledger_closed() {
+    let store = seeded_store().await;
+    let key = bifrost_types::ObligationKey(b"owed".to_vec());
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let binding = binding_of(&tx, &key).await;
+    let apply = |resolution: crate::repair::RepairResolution| {
+        let tx = tx.clone();
+        async move {
+            let (done, wait) = oneshot::channel();
+            tx.send(WriterRequest::ApplyRepair {
+                resolutions: vec![resolution],
+                publication: None,
+                done,
+            })
+            .await
+            .expect("writer alive");
+            wait.await
+                .expect("repair answered")
+                .expect("repair persisted")
+        }
+    };
+
+    // An empty residual with no proof accounts for nothing: refused.
+    let refused = apply(crate::repair::RepairResolution::Replaced {
+        key: key.clone(),
+        proof: Box::new(bifrost_types::RegionRepairProof::Partitioned {
+            proved: Vec::new(),
+            residual: Vec::new(),
+            authority: "test".into(),
+        }),
+        binding,
+        needs_delivery: false,
+    })
+    .await;
+    assert_eq!(refused, 0, "a refused split closed nothing");
+
+    let irrelevant = || crate::repair::RepairResolution::Irrelevant {
+        key: key.clone(),
+        detail: "the object is no longer owed".into(),
+        binding,
+    };
+    assert_eq!(apply(irrelevant()).await, 1);
+    assert_eq!(
+        apply(irrelevant()).await,
+        0,
+        "the binding is stale once its sighting closed"
+    );
+
+    drop(tx);
+    task.await.expect("writer exits");
+}
+
 /// A repair acknowledgement whose ledger write fails keeps its parked
 /// resolutions, so retrying the same acknowledgement applies them - even after
 /// another repair pass has settled and raised the shared repair watermark over
@@ -1601,7 +1657,11 @@ async fn stage_repair(
     })
     .await
     .expect("writer alive");
-    wait.await.expect("repair answered").expect("parked");
+    assert_eq!(
+        wait.await.expect("repair answered").expect("parked"),
+        0,
+        "a parked turn closes nothing until the acknowledgement"
+    );
     consumer
         .try_recv()
         .expect("the batch reached the numbered receiver")

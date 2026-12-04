@@ -122,9 +122,13 @@ pub enum RepairResolution {
 
 /// Drive one repair pass for `account`.
 ///
-/// Returns the number of non-deferred outcomes submitted to the writer.
-/// Recovered publications still await consumer acknowledgement; stale proofs
-/// can be refused by the writer. Deferred and unanswered attempts do not count.
+/// Returns how many requested sightings the pass's writer turns closed or
+/// replaced, counted from the writer's verdicts after each turn is durable:
+/// a refused split, a stale binding, a non-covering proof and a deferred or
+/// unanswered attempt count nothing. A scope whose recovered ids were
+/// published parks its resolutions until the consumer acknowledges that
+/// batch; they close then, if the ledger still accepts them, and this count
+/// does not include them.
 ///
 /// Errors from the account are per-request wherever the account correlates
 /// them. A stream that ends with requests outstanding does NOT mean the account
@@ -328,12 +332,11 @@ pub(crate) async fn run_repair_pass_observed(
         resolutions.push((planned.scope.clone(), planned.deferred()));
     }
 
-    // A deferred attempt leaves the obligation owed. Reporting it as progress
+    // Counted from the writer's verdicts, never from the account's answers: a
+    // deferred attempt, a split the ledger refused or a result whose binding
+    // went stale leaves the obligation owed, and reporting it as progress
     // would tell an operator that incomplete mail had been repaired.
-    let resolved = resolutions
-        .iter()
-        .filter(|(_, resolution)| !matches!(resolution, RepairResolution::Deferred { .. }))
-        .count();
+    let mut resolved = 0;
 
     // A pass plans across every repairable obligation, which can span scopes,
     // so the recovered ids are grouped by the scope they came from and each
@@ -372,7 +375,7 @@ pub(crate) async fn run_repair_pass_observed(
             scope,
             ids,
         });
-        writer_tx.apply_repair(resolutions, publication).await?;
+        resolved += writer_tx.apply_repair(resolutions, publication).await?;
     }
     Ok(resolved)
 }

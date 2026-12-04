@@ -720,15 +720,17 @@ async fn a_ceilinged_discard_leaves_the_request_outstanding() {
     let marker_publication =
         publish_a_marker(&coverage, &marker, coverage.undelivered_watermark(&scope));
 
-    // W2 loses a page: the watermark moves and W2's request is outstanding.
-    coverage.note_undelivered(&scope, 1);
-
-    // A consumer backfill attempt that read the rows before the discard.
+    // A consumer backfill attempt that read the rows before the discard. Issued
+    // BEFORE W2's loss: a permit asked for after it is refused while the loss
+    // is outstanding.
     let handle = WriterHandle::new(tx.clone());
     let (permit, _) = handle
         .issue_backfill_permit(scope.clone())
         .await
         .expect("permit");
+
+    // W2 loses a page: the watermark moves and W2's request is outstanding.
+    coverage.note_undelivered(&scope, 1);
 
     // The delayed W1 acknowledgement is refused and discards - ceilinged at W1's
     // marker.
@@ -748,7 +750,9 @@ async fn a_ceilinged_discard_leaves_the_request_outstanding() {
 
     // The ceilinged discard still DELETED the rows (no newer attempt had
     // published), so the attempt that read them is revoked. Its backfill fence
-    // reading would not show it: both discard passes use the same ceiling.
+    // reading would not show it: both discard passes use the same ceiling. (W2's
+    // loss after the permit refuses the persist on its own too, through the
+    // permit's watermark.)
     let bifrost_types::Checkpoint::Backfill(stale_position) = lane_page(&scope, "page:0:10", 5)
     else {
         unreachable!("backfill fixture");

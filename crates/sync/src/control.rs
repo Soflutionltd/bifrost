@@ -617,9 +617,10 @@ impl SyncControl {
     /// produce an ack; the whole set goes.
     ///
     /// Retiring an entry whose batch is still in the ring is safe: the
-    /// consumer will still receive it and still ack it, and
-    /// `record_checkpoint` advances the durable snapshot for a
-    /// checkpoint it no longer tracks as pending. The cost is that a
+    /// consumer will still receive it and may still ack it, and an ack the
+    /// writer commits (`record_publication`) advances the durable snapshot
+    /// for a checkpoint it no longer tracks as pending, releasing nothing.
+    /// The cost is that a
     /// `pause` between the lag and that ack reports the previous
     /// durable checkpoint instead of the newer one - which is exactly
     /// what the accompanying `WarningKind::ChangeStreamLagged` warning tells

@@ -378,7 +378,7 @@ impl WriterHandle {
         &self,
         resolutions: Vec<crate::repair::RepairResolution>,
         publication: Option<crate::repair::RepairPublication>,
-    ) -> Result<(), Error> {
+    ) -> Result<usize, Error> {
         self.request(|done| WriterRequest::ApplyRepair {
             resolutions,
             publication,

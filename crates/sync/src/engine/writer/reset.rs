@@ -52,26 +52,58 @@ impl Writer {
     /// Issue the permit before the read, in the same writer turn: nothing can
     /// be ordered between them, so the permit is never newer than the position
     /// handed out with it.
+    ///
+    /// The resume position is validated the way a walk's is
+    /// (`BackfillScan::begin_walk`): stored rows are not a valid resume
+    /// position while a loss recorded against the scope is unrepaired. A user
+    /// whose backfill lost a page expects the missing mail replayed, not
+    /// resumed past, so while the scope holds a current discard request the
+    /// issue answers `Superseded`: retry once the loss is settled.
+    ///
+    /// Refused rather than repaired here. Running the orchestrator's unbounded
+    /// discard in this turn was weighed and refused: an engine walk publishes
+    /// concurrently with the writer, and a page it registers before either of
+    /// the discard's fences is retired without being counted lost, so a page a
+    /// departing receiver never read leaves no trace and a walk settled on an
+    /// unchanged watermark never reruns. Repairing here safely needs a claim
+    /// on the scope against engine publication for the whole discard.
+    ///
+    /// The watermark is sampled FIRST: a loss recorded after it moves the
+    /// watermark, so the resume read is refused (`Superseded`, retry) and a
+    /// persist under the permit is too.
+    ///
+    /// Not covered: a request `detach` drained before this turn (its discard
+    /// reaches the writer after the read, and revokes the permit when it
+    /// deletes, but the attempt has been handed the position), and a loss
+    /// recorded while a persist's store write is in flight.
     pub(super) async fn issue_backfill_permit(
         &mut self,
         scope: CursorScope,
         done: oneshot::Sender<Result<(BackfillPermit, Option<BackfillCheckpoint>), Error>>,
     ) {
+        let baseline = self.coverage.undelivered_watermark(&scope);
+        if self.coverage.backfill_loss_outstanding(&scope) {
+            let _ = done.send(Err(Error::Superseded));
+            return;
+        }
         let permit = self
             .backfill_permits
-            .issue(self.account_id.clone(), scope.clone());
-        let result = self
-            .read_backfill(scope)
-            .await
-            .map(|resume| (permit, resume));
+            .issue(self.account_id.clone(), scope.clone(), baseline);
+        let result = match self.read_backfill(scope.clone()).await {
+            Ok(_) if self.coverage.undelivered_watermark(&scope) != baseline => {
+                Err(Error::Superseded)
+            }
+            read => read.map(|resume| (permit, resume)),
+        };
         let _ = done.send(result);
     }
 
     /// A consumer's own backfill progress. Carries no publication, so it is
-    /// judged by the permit (freshness) and by the ledger (completion), the two
+    /// judged by the permit (freshness, and the loss watermark its resume
+    /// position was validated against) and by the ledger (completion), the
     /// checks an acknowledgement gets from its claim and from
-    /// `completion_refusal`. The walk-watermark half of that refusal has no
-    /// counterpart here: the engine published none of this attempt's pages.
+    /// `completion_refusal`. The watermark here guards the rows the attempt
+    /// read, not pages it published: the engine published none of them.
     pub(super) async fn persist_backfill(
         &mut self,
         permit: BackfillPermit,
@@ -88,7 +120,12 @@ impl Writer {
         // Rows this attempt read were deleted after it started: a provider
         // deletion, a lost-page discard or an account reset. Writing now would
         // put a resume position past ground the replacement walk must re-read.
-        if !self.backfill_permits.is_current(&permit) {
+        // And a loss recorded against the scope since the permit's resume
+        // position was validated condemns the rows that position extends,
+        // before any discard has deleted them.
+        if !self.backfill_permits.is_current(&permit)
+            || self.coverage.undelivered_watermark(&permit.scope) != permit.loss_baseline
+        {
             let _ = done.send(Err(Error::Superseded));
             return;
         }

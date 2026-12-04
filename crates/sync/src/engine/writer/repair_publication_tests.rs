@@ -111,8 +111,11 @@ async fn recovered_ids_are_published_under_their_own_scope() {
                     .expect("one ledger")
                     .is_some()
                 });
-                applied.push((resolutions.len(), published));
-                let _ = done.send(Ok(()));
+                let count = resolutions.len();
+                applied.push((count, published));
+                // A published turn parks and closes nothing yet, as the
+                // real writer answers.
+                let _ = done.send(Ok(if published { 0 } else { count }));
             }
         }
         applied
@@ -132,7 +135,10 @@ async fn recovered_ids_are_published_under_their_own_scope() {
     )
     .await
     .expect("repair pass runs");
-    assert_eq!(resolved, 2, "both obligations reached a resolution");
+    assert_eq!(
+        resolved, 0,
+        "both scopes parked for acknowledgement, so nothing closed during the pass"
+    );
 
     drop(writer_tx);
     let applied = writer.await.expect("writer task");

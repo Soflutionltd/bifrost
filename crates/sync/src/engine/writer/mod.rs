@@ -228,6 +228,11 @@ pub(crate) struct BackfillPermit {
     pub(crate) account: AccountId,
     scope: CursorScope,
     issued: u64,
+    /// The scope's undelivered-page watermark the resume position was
+    /// validated against. A loss recorded after it condemns the rows the
+    /// attempt read, so a persist under a permit whose watermark moved is
+    /// refused, as a walk whose baseline moved is poisoned.
+    loss_baseline: crate::cursor::UndeliveredMark,
 }
 
 /// Which consumer backfill permits are still current.
@@ -236,9 +241,10 @@ pub(crate) struct BackfillPermit {
 /// after it was issued: a provider-deletion reset, a lost-page discard that
 /// actually deletes, or an account clear. Fence readings cannot answer this.
 /// They are publication cutoffs, and a bounded discard's two passes can leave
-/// `fenced_backfill` where it was across a real delete. A scope restart deletes
-/// no backfill rows, so it revokes nothing: the rows the attempt extends
-/// still exist.
+/// `fenced_backfill` where it was across a real delete. A scope restart or
+/// disable deletes no backfill rows, so it revokes nothing unless it carries a
+/// recorded loss into a purge mark (`carry_backfill_loss`). A loss recorded
+/// with no deletion yet is answered by the permit's watermark, not here.
 ///
 /// Revocation is recorded when the destructive operation is ADMITTED, before
 /// its first await, whatever the store then answers: a delete that failed
@@ -251,11 +257,17 @@ struct BackfillPermits {
 }
 
 impl BackfillPermits {
-    fn issue(&mut self, account: AccountId, scope: CursorScope) -> BackfillPermit {
+    fn issue(
+        &mut self,
+        account: AccountId,
+        scope: CursorScope,
+        loss_baseline: crate::cursor::UndeliveredMark,
+    ) -> BackfillPermit {
         BackfillPermit {
             account,
             scope,
             issued: self.issued,
+            loss_baseline,
         }
     }
 
@@ -576,6 +588,9 @@ mod tests;
 
 #[cfg(test)]
 mod repair_publication_tests;
+
+#[cfg(test)]
+mod permit_loss_tests;
 
 #[cfg(test)]
 mod lineage_snapshot_tests;

@@ -402,7 +402,9 @@ pub(crate) enum WriterRequest {
     ApplyRepair {
         resolutions: Vec<crate::repair::RepairResolution>,
         publication: Option<crate::repair::RepairPublication>,
-        done: oneshot::Sender<Result<(), Error>>,
+        /// How many requested sightings this turn closed or replaced; a
+        /// parked turn closes none (see `apply_repair_resolutions`).
+        done: oneshot::Sender<Result<usize, Error>>,
     },
     /// Confirm that the consumer durably accepted a publication with no
     /// checkpoint, such as a repair notification batch.
@@ -611,8 +613,10 @@ impl WriterRequest {
             | WriterRequest::PersistEstablished { done, .. }
             | WriterRequest::ResetScope { done, .. }
             | WriterRequest::RecordBarrier { done, .. }
-            | WriterRequest::ResetAccountForSchemaRecovery { done }
-            | WriterRequest::ApplyRepair { done, .. } => {
+            | WriterRequest::ResetAccountForSchemaRecovery { done } => {
+                let _ = done.send(Err(error));
+            }
+            WriterRequest::ApplyRepair { done, .. } => {
                 let _ = done.send(Err(error));
             }
             WriterRequest::DiscardBackfillProgress { done, .. } => {

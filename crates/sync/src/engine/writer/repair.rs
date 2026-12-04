@@ -20,7 +20,7 @@ impl Writer {
         &mut self,
         resolutions: Vec<crate::repair::RepairResolution>,
         publication: Option<crate::repair::RepairPublication>,
-        done: oneshot::Sender<Result<(), Error>>,
+        done: oneshot::Sender<Result<usize, Error>>,
     ) {
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
@@ -58,7 +58,9 @@ impl Writer {
                 token,
                 resolutions,
             );
-            let _ = done.send(Ok(()));
+            // Nothing closed in this turn: the parked resolutions close at
+            // the acknowledgement, if the ledger accepts them then.
+            let _ = done.send(Ok(0));
             return;
         }
         // Never published to a numbered receiver: nothing recovered may
@@ -116,7 +118,7 @@ impl Writer {
                 )
                 .await;
                 match outcome {
-                    Ok(()) => {
+                    Ok(_) => {
                         coverage.settle_repair(publication);
                         Ok(())
                     }
@@ -202,6 +204,13 @@ pub(super) fn park_pending_repair(
 /// obligation simply stays open and a later pass tries again; a crash between
 /// publish and acknowledgement costs a duplicate recovery, which is the same
 /// at-least-once asymmetry ordinary checkpoint delivery already has.
+///
+/// Answers, once the ledger is durable, how many of the requested sightings
+/// the ledger closed or replaced: a repair that closed its bound sighting, or
+/// a split the ledger accepted (a `Stalled` one included - the sighting was
+/// still answered, the charge is the lineage's). A refused split, a stale
+/// binding, a non-covering `CoveredBy` and every path that only records an
+/// attempt count nothing.
 pub(super) async fn apply_repair_resolutions(
     account_id: &AccountId,
     store: &Arc<DynCheckpointStore>,
@@ -209,12 +218,13 @@ pub(super) async fn apply_repair_resolutions(
     ledger: &mut crate::cursor::DebtLedger,
     resolutions: Vec<crate::repair::RepairResolution>,
     published_and_acknowledged: bool,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     let now = jiff::Timestamp::now().as_second();
     // Keep the authoritative in-memory ledger aligned with durable state. A
     // failed write must not leave a discharge or attempt available to a later
     // unrelated writer request.
     let mut candidate = ledger.stage();
+    let mut resolved = 0;
 
     for resolution in resolutions {
         // Every result, whatever it says, answers only the exact entry it was
@@ -249,11 +259,11 @@ pub(super) async fn apply_repair_resolutions(
                     candidate.record_attempt(&key, crate::repair::DEFAULT_REPAIR_BUDGET);
                     continue;
                 }
-                candidate.discharge_repaired(
+                resolved += usize::from(candidate.discharge_repaired(
                     &key,
                     binding,
                     crate::cursor::DischargeEvidence::RepairedAndPublished { attempt },
-                );
+                ));
             }
             crate::repair::RepairResolution::Irrelevant {
                 key,
@@ -263,11 +273,11 @@ pub(super) async fn apply_repair_resolutions(
                 // Nothing was published and nothing needs to be: absence from
                 // an old inventory snapshot is not a deletion to apply against
                 // current consumer state.
-                candidate.discharge_repaired(
+                resolved += usize::from(candidate.discharge_repaired(
                     &key,
                     binding,
                     crate::cursor::DischargeEvidence::ProvedIrrelevant { detail },
-                );
+                ));
             }
             crate::repair::RepairResolution::Replaced {
                 key,
@@ -282,7 +292,14 @@ pub(super) async fn apply_repair_resolutions(
                     candidate.record_attempt(&key, crate::repair::DEFAULT_REPAIR_BUDGET);
                     continue;
                 }
-                apply_replacement(&mut candidate, coverage, &key, &proof, binding, now);
+                resolved += usize::from(apply_replacement(
+                    &mut candidate,
+                    coverage,
+                    &key,
+                    &proof,
+                    binding,
+                    now,
+                ));
             }
             crate::repair::RepairResolution::Deferred { key, .. } => {
                 candidate.record_attempt(&key, crate::repair::DEFAULT_REPAIR_BUDGET);
@@ -292,10 +309,11 @@ pub(super) async fn apply_repair_resolutions(
 
     persist_ledger_only(account_id, store, &candidate).await?;
     candidate.commit(ledger);
-    Ok(())
+    Ok(resolved)
 }
 
 /// Apply a region proof, which either discharges the region or splits it.
+/// Answers whether the ledger closed or replaced the bound sighting.
 fn apply_replacement(
     ledger: &mut crate::cursor::DebtLedger,
     coverage: &crate::cursor::PendingCoverage,
@@ -303,21 +321,19 @@ fn apply_replacement(
     proof: &bifrost_types::RegionRepairProof,
     binding: crate::cursor::RepairBinding,
     now: i64,
-) {
+) -> bool {
     let generation = binding.generation();
     match proof {
         // The account consumed the exact region its own durable token named and
         // accounted for every result. Identity is what is checked here, not set
         // inclusion - the lattice cannot do algebra over an opaque token.
-        bifrost_types::RegionRepairProof::ExactReplay => {
-            ledger.discharge_repaired(
-                key,
-                binding,
-                crate::cursor::DischargeEvidence::ProvedIrrelevant {
-                    detail: "exact replay of the named region accounted for every result".into(),
-                },
-            );
-        }
+        bifrost_types::RegionRepairProof::ExactReplay => ledger.discharge_repaired(
+            key,
+            binding,
+            crate::cursor::DischargeEvidence::ProvedIrrelevant {
+                detail: "exact replay of the named region accounted for every result".into(),
+            },
+        ),
         // Expressible in the lattice, so the engine checks it rather than
         // taking the account's word. Against the observation the request
         // named, and it closes only that one: another sighting of the key in
@@ -326,15 +342,14 @@ fn apply_replacement(
             let covers = ledger
                 .bound_observation(key, binding)
                 .is_some_and(|observation| domain.covers(&observation.domain));
-            if covers {
-                ledger.discharge_repaired(
+            covers
+                && ledger.discharge_repaired(
                     key,
                     binding,
                     crate::cursor::DischargeEvidence::CoveringWalk {
                         domain: domain.clone(),
                     },
-                );
-            }
+                )
         }
         bifrost_types::RegionRepairProof::Partitioned {
             proved, residual, ..
@@ -361,8 +376,9 @@ fn apply_replacement(
                     if let Some(lineage) = lineage {
                         ledger.charge_lineage(&lineage, crate::repair::DEFAULT_REPAIR_BUDGET);
                     }
+                    true
                 }
-                Ok(crate::cursor::ReplacementProgress::Progressed) => {}
+                Ok(crate::cursor::ReplacementProgress::Progressed) => true,
                 // An operator decision (or a spent budget) landed while this
                 // result was in flight. The refusal preserved it, and charging
                 // would bill the lineage for work nobody asked to continue.
@@ -371,6 +387,7 @@ fn apply_replacement(
                         target: "bifrost.sync.repair",
                         "region replacement refused: the obligation is no longer retrying"
                     );
+                    false
                 }
                 Err(refusal) => {
                     tracing::warn!(
@@ -383,9 +400,10 @@ fn apply_replacement(
                     // obligation charges its lineage (repeating it is a loop),
                     // and one against a closed or unknown key charges nothing.
                     ledger.record_attempt(key, crate::repair::DEFAULT_REPAIR_BUDGET);
+                    false
                 }
             }
         }
-        _ => {}
+        _ => false,
     }
 }

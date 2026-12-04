@@ -1216,9 +1216,13 @@ impl SyncEngine {
     /// Run one repair pass over this account's open coverage debt.
     ///
     /// Asks the account to re-read what an enumeration could not represent,
-    /// publishes recovered ids as ordinary `Created` signals, and discharges
-    /// only what the consumer durably acknowledges. Returns how many
-    /// obligations reached a terminal resolution.
+    /// publishes recovered ids as ordinary `Created` signals, and discharges a
+    /// recovery only once the consumer durably acknowledges the batch that
+    /// carried it. Returns how many requested sightings the pass closed or
+    /// replaced, from the writer's verdicts: refused and stale results count
+    /// nothing, and resolutions waiting for the consumer's acknowledgement
+    /// apply then, if still bound, and are not counted (see
+    /// [`crate::run_repair_pass`]).
     ///
     /// Skips anything waived, operator-blocked, or lacking a repair
     /// descriptor. That last case is every barrier, by construction: no

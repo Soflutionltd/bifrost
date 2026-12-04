@@ -2427,9 +2427,13 @@ impl PendingCoverage {
     /// fence at recording time. It is settled in exactly one place: the
     /// writer's successful unbounded discard of a CURRENT request
     /// (`take_backfill_discard`). Whatever is left at teardown is drained by
-    /// `detach` (`take_backfill_discards`) and sent before the writer goes. A
-    /// request a reset or account clear has outdated is never settled; its
-    /// stamp makes the writer refuse it wherever it is delivered.
+    /// `detach` (`take_backfill_discards`) and sent before the writer goes.
+    /// A reset or account clear that outdates a request does not leave it
+    /// behind: a row-preserving reset takes it after each fence raise and owes
+    /// a durable backfill purge mark in its place (`carry_backfill_loss`), and
+    /// the account clear takes every request and owes the mark only while its
+    /// clear failed. A stale request that still reaches the writer (one the
+    /// detach drain took before such a reset's turn) is refused by its stamp.
     pub(crate) fn note_undelivered_publication(&self, id: &AckToken) {
         let Some(Checkpoint::Backfill(checkpoint)) = id.1.checkpoint.as_ref() else {
             return;
@@ -2499,8 +2503,10 @@ impl PendingCoverage {
     /// across both of its steps but bumps the watermark before inserting the
     /// request: a walk whose baseline already counts a loss must not miss that
     /// loss's request. A request a reset outdated is not current (the writer
-    /// would refuse it); what a row-preserving reset owes for it is its own
-    /// question, not this one.
+    /// would refuse it), and needs no answer here: the reset that outdated it
+    /// took it and owes a backfill purge mark instead, which every read of the
+    /// lane settles before anything resumes. Asked by a consumer backfill
+    /// permit's issue too, which is refused while a current request stands.
     pub(crate) fn backfill_loss_outstanding(&self, scope: &CursorScope) -> bool {
         let ledger = self.guard();
         let fence = ledger.fences.scope_fence(scope);
