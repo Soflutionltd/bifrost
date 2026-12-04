@@ -956,12 +956,24 @@ impl CurrentSeries<'_> {
     fn start_anchor(&self) -> Option<RecurrenceAnchor> {
         let range = self.recurrence?.range.as_ref()?;
         let start = parse_start_date(range.start_date.as_deref()?)?;
-        let zone = range
-            .recurrence_time_zone
-            .as_deref()
-            .or(self.time_zone)
-            .and_then(resolve_time_zone);
-        Some(RecurrenceAnchor { start, zone })
+        // The event's start is not moving, so Graph's own reading of the range
+        // stands: only a range zone it already holds is sent back, never one
+        // inferred from `originalStartTimeZone`.
+        Some(RecurrenceAnchor {
+            start,
+            zone: self.zone().zone,
+            zone_name: range.recurrence_time_zone.clone(),
+        })
+    }
+
+    /// The zone the series recurs in: the range's `recurrenceTimeZone`, else
+    /// the event's `originalStartTimeZone`.
+    fn zone(&self) -> SeriesZone {
+        let range_zone = self
+            .recurrence
+            .and_then(|recurrence| recurrence.range.as_ref())
+            .and_then(|range| range.recurrence_time_zone.as_deref());
+        SeriesZone::new(range_zone, self.time_zone)
     }
 }
 
@@ -978,14 +990,21 @@ impl CurrentSeries<'_> {
 /// A patch that moves `start` on a recurring event without restating the
 /// recurrence re-sends the event's own recurrence with the range start moved
 /// along, so the range never disagrees with the event it belongs to.
+///
+/// `start` is the patch's start as it is emitted, in the patch's effective
+/// all-day mode. On an event that already recurs its date is taken in the
+/// series zone and that zone is written on the range (see
+/// `RecurrenceAnchor::in_series_zone`); only an event that does not recur yet
+/// is anchored on the start's own date.
 fn patch_recurrence(
     patch: &EventPatch,
+    start: Option<&EventTime>,
     series: CurrentSeries<'_>,
 ) -> Result<Option<Option<GraphRecurrence>>, AccountError> {
     let operation = AccountOperation::EventUpdate;
     let refuse = |refusal: RecurrenceRefusal| refusal.into_account_error(operation);
     let Some(requested) = &patch.recurrence else {
-        return Ok(restarted_series(patch, series).map_err(refuse)?.map(Some));
+        return Ok(restarted_series(start, series).map_err(refuse)?.map(Some));
     };
     validate_recurrence(requested).map_err(refuse)?;
     let Some(rrule) = requested.rrule.as_deref() else {
@@ -994,7 +1013,10 @@ fn patch_recurrence(
         return Ok(Some(None));
     };
     let rule = graph_recurrence_rule(rrule).map_err(refuse)?;
-    let anchor = match (&patch.start, series.start_anchor()) {
+    let anchor = match (start, series.start_anchor()) {
+        (Some(start), _) if series.recurrence.is_some() => {
+            RecurrenceAnchor::in_series_zone(start, &series.zone()).map_err(refuse)?
+        }
         (Some(start), _) => RecurrenceAnchor::from_event_time(start).map_err(refuse)?,
         (None, Some(anchor)) => anchor,
         (None, None) => {
@@ -1012,20 +1034,24 @@ fn patch_recurrence(
 /// The event's own recurrence with its range start moved to the patch's new
 /// `start`, or `None` when the patch moves no start or the event does not
 /// recur. The moved start is read by the same rule as an explicit
-/// recurrence's anchor, so a value that is not a date is refused here too.
+/// recurrence's anchor, so a value that is not a date is refused here too,
+/// and its date is taken in the series zone, which is written on the range so
+/// it survives the start being sent in another zone. The pattern is kept as
+/// Graph holds it.
 fn restarted_series(
-    patch: &EventPatch,
+    start: Option<&EventTime>,
     series: CurrentSeries<'_>,
 ) -> Result<Option<GraphRecurrence>, RecurrenceRefusal> {
-    let (Some(start), Some(current)) = (&patch.start, series.recurrence) else {
+    let (Some(start), Some(current)) = (start, series.recurrence) else {
         return Ok(None);
     };
-    let anchor = RecurrenceAnchor::from_event_time(start)?;
+    let anchor = RecurrenceAnchor::in_series_zone(start, &series.zone())?;
     let mut recurrence = current.clone();
     let Some(range) = recurrence.range.as_mut() else {
         return Ok(None);
     };
     range.start_date = Some(anchor.start.to_string());
+    range.recurrence_time_zone = anchor.zone_name;
     Ok(Some(recurrence))
 }
 
@@ -1033,7 +1059,6 @@ fn graph_event_from_patch(
     patch: &EventPatch,
     series: CurrentSeries<'_>,
 ) -> Result<GraphEventPatch, AccountError> {
-    let recurrence = patch_recurrence(patch, series)?;
     // Effective all-day flag for the time emission. With no explicit
     // `is_all_day`, a date-only start/end value infers all-day. The same
     // value must then drive both the `start`/`end` dateTime shape AND the
@@ -1053,6 +1078,14 @@ fn graph_event_from_patch(
             .or_else(|| end.map(EventTime::is_all_day))
             .unwrap_or(false)
     });
+    // The recurrence is anchored on the start as it is sent, after the
+    // all-day conversion: a date sent as a timed midnight, or a timed value
+    // sent as a date, sits on the date it is emitted with.
+    let emitted_start = patch
+        .start
+        .as_ref()
+        .map(|time| time.converted(effective_all_day));
+    let recurrence = patch_recurrence(patch, emitted_start.as_ref(), series)?;
     // Only emit `isAllDay` when the patch actually touches a time field
     // (or set it explicitly): a metadata-only patch must not flip the
     // event's all-day state as a side effect.
@@ -2408,6 +2441,172 @@ mod tests {
         let one_off =
             graph_event_from_patch(&moved, CurrentSeries::default()).expect("patch payload");
         assert!(one_off.recurrence.is_none());
+    }
+
+    fn range_zone(patch: &GraphEventPatch) -> Option<&str> {
+        patch
+            .recurrence
+            .as_ref()
+            .and_then(Option::as_ref)
+            .and_then(|recurrence| recurrence.range.as_ref())
+            .and_then(|range| range.recurrence_time_zone.as_deref())
+    }
+
+    fn utc_start(value: &str) -> EventPatch {
+        EventPatch {
+            start: Some(EventTime::from_observed(
+                value.to_string(),
+                Some("UTC".to_string()),
+            )),
+            ..EventPatch::default()
+        }
+    }
+
+    /// A series start read back under the UTC `Prefer` is spelled in UTC,
+    /// and the range start was its UTC date: Monday 00:30 in Oslo went out as
+    /// `startDate` Sunday under an Oslo range zone. The date is the series'
+    /// local one, in the range zone or, without one, the event's
+    /// `originalStartTimeZone`, which is then written on the range.
+    #[test]
+    fn graph_event_patch_start_move_dates_the_range_in_the_series_zone() {
+        let mut oslo = existing_series("2026-03-02");
+        if let Some(range) = oslo.range.as_mut() {
+            range.recurrence_time_zone = Some("W. Europe Standard Time".to_string());
+        }
+        let unzoned = existing_series("2026-03-02");
+        let moved = utc_start("2026-03-08T23:30:00");
+        for series in [
+            CurrentSeries {
+                recurrence: Some(&oslo),
+                time_zone: Some("UTC"),
+            },
+            CurrentSeries {
+                recurrence: Some(&unzoned),
+                time_zone: Some("W. Europe Standard Time"),
+            },
+        ] {
+            let patch = graph_event_from_patch(&moved, series).expect("patch payload");
+            assert_eq!(range_start(&patch), Some("2026-03-09"));
+            assert_eq!(range_zone(&patch), Some("W. Europe Standard Time"));
+        }
+
+        // A restated weekly rule without BYDAY takes Monday, not Sunday.
+        let restated = EventPatch {
+            recurrence: Some(EventRecurrence {
+                rrule: Some("FREQ=WEEKLY".to_string()),
+                ..EventRecurrence::default()
+            }),
+            ..moved
+        };
+        let patch = graph_event_from_patch(
+            &restated,
+            CurrentSeries {
+                recurrence: Some(&oslo),
+                time_zone: None,
+            },
+        )
+        .expect("patch payload");
+        let recurrence = patch.recurrence.flatten().expect("series written");
+        let days = recurrence.pattern.and_then(|pattern| pattern.days_of_week);
+        assert_eq!(days, Some(vec!["monday".to_string()]));
+        let range = recurrence.range.expect("range written");
+        assert_eq!(range.start_date.as_deref(), Some("2026-03-09"));
+        assert_eq!(
+            range.recurrence_time_zone.as_deref(),
+            Some("W. Europe Standard Time")
+        );
+    }
+
+    /// An all-day start is a civil date: it keeps its own date whatever the
+    /// series zone. A date sent as a timed midnight is anchored on the
+    /// instant it is sent as.
+    #[test]
+    fn graph_event_patch_anchors_on_the_start_in_its_emitted_mode() {
+        let existing = existing_series("2026-03-02");
+        let series = CurrentSeries {
+            recurrence: Some(&existing),
+            time_zone: Some("Pacific Standard Time"),
+        };
+        let all_day = utc_start("2026-03-09");
+        let patch = graph_event_from_patch(&all_day, series).expect("patch payload");
+        assert_eq!(range_start(&patch), Some("2026-03-09"));
+
+        let timed = EventPatch {
+            is_all_day: Some(false),
+            ..all_day
+        };
+        let patch = graph_event_from_patch(&timed, series).expect("patch payload");
+        assert_eq!(range_start(&patch), Some("2026-03-08"));
+    }
+
+    /// Where the moved start's local date in the series zone cannot be
+    /// determined, the patch is refused rather than written on a guess.
+    #[test]
+    fn graph_event_patch_refuses_an_undeterminable_series_date() {
+        let custom = existing_series("2026-03-02");
+        let unresolved = CurrentSeries {
+            recurrence: Some(&custom),
+            time_zone: Some("tzone://Microsoft/Custom"),
+        };
+        let error = graph_event_from_patch(&utc_start("2026-03-08T23:30:00"), unresolved)
+            .expect_err("an unresolvable series zone cannot place a UTC start");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+
+        // Oslo's 2026-10-25 02:30 happens twice, at 00:30Z and 01:30Z, which
+        // in Cape Verde (UTC-1, no DST) are the 24th and the 25th.
+        let mut cape_verde = existing_series("2026-10-01");
+        if let Some(range) = cape_verde.range.as_mut() {
+            range.recurrence_time_zone = Some("Atlantic/Cape_Verde".to_string());
+        }
+        let series = CurrentSeries {
+            recurrence: Some(&cape_verde),
+            time_zone: None,
+        };
+        let oslo_start = |value: &str| EventPatch {
+            start: Some(EventTime::from_observed(
+                value.to_string(),
+                Some("Europe/Oslo".to_string()),
+            )),
+            ..EventPatch::default()
+        };
+        let error = graph_event_from_patch(&oslo_start("2026-10-25T02:30:00"), series)
+            .expect_err("a fold straddling the series midnight has no single date");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        let anchored = graph_event_from_patch(&oslo_start("2026-10-25T00:30:00"), series)
+            .expect("an unambiguous start anchors");
+        assert_eq!(range_start(&anchored), Some("2026-10-24"));
+        assert_eq!(range_zone(&anchored), Some("Atlantic/Cape_Verde"));
+
+        // The same fold in a UTC series puts both instants on the 25th.
+        let mut utc = existing_series("2026-10-01");
+        if let Some(range) = utc.range.as_mut() {
+            range.recurrence_time_zone = Some("UTC".to_string());
+        }
+        let series = CurrentSeries {
+            recurrence: Some(&utc),
+            time_zone: None,
+        };
+        let anchored = graph_event_from_patch(&oslo_start("2026-10-25T02:30:00"), series)
+            .expect("a fold on one series date anchors");
+        assert_eq!(range_start(&anchored), Some("2026-10-25"));
+
+        // A series with no zone at all recurs in the event's own zone, the
+        // one the start is sent in.
+        let unzoned = existing_series("2026-10-01");
+        let series = CurrentSeries {
+            recurrence: Some(&unzoned),
+            time_zone: None,
+        };
+        let anchored = graph_event_from_patch(&oslo_start("2026-10-26T00:30:00"), series)
+            .expect("an unzoned series anchors on the start's own date");
+        assert_eq!(range_start(&anchored), Some("2026-10-26"));
+        assert_eq!(range_zone(&anchored), None);
     }
 
     /// The carried range start was cut from the moved `start` by byte

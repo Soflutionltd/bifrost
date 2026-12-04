@@ -534,7 +534,29 @@ different day than the local one Graph wants and an empty `startDate` is never
 sent. A patch that moves `start` on a recurring event without restating the
 recurrence re-sends the event's own recurrence with the range start moved along;
 the moved start is read by the same rule as an anchor, so one that does not
-begin with a date is `Request(Malformed)` naming `start`.
+begin with a date is `Request(Malformed)` naming `start`. On an event that
+already recurs, a patch `start` (with or without a restated rule) is dated in
+the series zone - the range's `recurrenceTimeZone`, else the event's
+`originalStartTimeZone` - not in its own: a start read back under the UTC
+`Prefer` is spelled in UTC, and Monday 00:30 in Oslo is a Sunday in UTC, which
+would move both `startDate` and a weekday or month day the rule takes from it.
+The start is read as emitted, after the all-day conversion: an all-day start
+keeps its own civil date, a timed one is turned into its instant and dated in
+the series zone, which also reads a UTC `UNTIL`. That zone is written on the
+range as `recurrenceTimeZone` (an explicit one sent back as Graph spelled it;
+one inferred from `originalStartTimeZone` only when it resolves, so a
+`tzone://Microsoft/Custom` marker there is never turned into a range zone), so
+the range is not re-read in the zone the start is sent in; a rule restated
+without a `start` sends back only a range zone Graph already holds. A series
+reporting neither zone is anchored on the start's own date with no range zone,
+whatever the start's zone, as Graph then reads the range in the event's zone.
+Otherwise, where the date cannot be determined
+the patch is `Unsupported` rather than written on a guessed weekday: a series
+zone that cannot be resolved (unless the start is a wall clock in that same
+zone), a start zone that cannot be resolved, or a wall clock a DST fold or gap
+places on two different dates in the series zone. A create, and a patch on an
+event that does not recur yet, anchor on the start's own date and send no range
+zone, so Graph takes the event's.
 A patch recurrence carrying no rule and no dates clears the series
 (`"recurrence": null`). An empty attendee list in a patch is sent as `[]` and
 clears the attendees, where omitting it had left them in place. Outbound times map a conservative IANA
@@ -2602,6 +2624,21 @@ Graph identity ids are email addresses. Draft create and update use the selected
 identity's address as From when the patch omits From. An explicit From or
 explicit clear takes precedence. An Outlook user expects a sender selection to
 persist when saving a draft.
+Reply threading rides the same JSON doors: draft create, draft update and
+`send_message` write In-Reply-To and References as the MAPI properties Exchange
+renders into those headers (`String 0x1042` PidTagInReplyToId, `String 0x1039`
+PidTagInternetReferences, per MS-OXCMAIL), because Graph refuses standard
+headers in `internetMessageHeaders` and `createReply` needs a parent Graph id
+the request does not carry. Values go out verbatim, References joined by one
+space; a blank id or one holding a control character is refused before any
+write. A send's create carries them in the same POST as its lookup token, so a
+resumed draft is already threaded. A `draft_update` clear PATCHes first, then
+DELETEs the property; a 404 there is already clear only once a GET shows the
+draft still exists. A DELETE failing after the PATCH carries a partial-commit
+record listing each committed leg. An Outlook user replying
+expects the answer to join the conversation for its recipients. The sender's
+own Exchange `conversationId` for the reply is not joined to the parent by this
+route.
 Scheduled send PATCHes `PidTagDeferredSendTime` (`SystemTime 0x3FEF`, ISO-8601
 UTC) onto the draft between create and send; the draft id is the
 cancel/reschedule handle. Direct draft update, discard and send evict the

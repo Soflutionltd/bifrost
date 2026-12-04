@@ -1,6 +1,6 @@
 //! Graph patternedRecurrence projection over shared RFC 5545 validity.
 
-use super::time_zone::resolve_time_zone;
+use super::time_zone::{graph_time_zone_name, resolve_time_zone};
 use super::wire::{GraphRecurrence, GraphRecurrencePattern, GraphRecurrenceRange};
 use bifrost_types::EventTime;
 use jiff::civil;
@@ -170,29 +170,163 @@ pub(crate) struct GraphRecurrenceRule {
     pub(crate) until: Option<RRuleUntil>,
 }
 
-/// What a rule is anchored on: the event's local start date, and the zone a
-/// UTC `UNTIL` is read in. `zone` is `None` when the event's zone cannot be
-/// resolved, which leaves such an `UNTIL` on its UTC date.
+/// What a rule is anchored on: the series' local start date, the zone a UTC
+/// `UNTIL` is read in, and the `recurrenceTimeZone` written on the range.
+/// `zone` is `None` when the zone cannot be resolved, which leaves such an
+/// `UNTIL` on its UTC date. `zone_name` is `None` for a series being created,
+/// whose range zone Graph takes from the event start.
 #[derive(Debug, Clone)]
 pub(crate) struct RecurrenceAnchor {
     pub(crate) start: civil::Date,
     pub(crate) zone: Option<TimeZone>,
+    pub(crate) zone_name: Option<String>,
+}
+
+/// The zone an existing series recurs in, as the event fetched for an update
+/// reports it: the range's `recurrenceTimeZone`, else the event's
+/// `originalStartTimeZone`.
+#[derive(Debug, Clone)]
+pub(crate) struct SeriesZone {
+    /// The name as Graph spelled it, `None` when there is none to send back:
+    /// an explicit range zone is always kept, even one this crate cannot
+    /// resolve, since Graph already holds it; one inferred from
+    /// `originalStartTimeZone` is kept only when it resolves, so a
+    /// `tzone://Microsoft/Custom` marker there never becomes a range zone.
+    ///
+    /// `originalStartTimeZone` is the zone the event was created in, and the
+    /// event's current zone is unreadable under the UTC `Prefer`, so it is
+    /// the best evidence there is. It is written explicitly because leaving
+    /// the range zone out lets Graph read the range in the zone the start is
+    /// sent in, which for a start read back in UTC is UTC: the very drift
+    /// this anchoring exists to prevent.
+    pub(crate) name: Option<String>,
+    /// The name Graph reported, for comparing against a start's own zone.
+    pub(crate) reported: Option<String>,
+    pub(crate) zone: Option<TimeZone>,
+}
+
+impl SeriesZone {
+    pub(crate) fn new(range_zone: Option<&str>, original_start_zone: Option<&str>) -> Self {
+        let reported = range_zone.or(original_start_zone);
+        let zone = reported.and_then(resolve_time_zone);
+        let name = match range_zone {
+            Some(name) => Some(name.to_string()),
+            None => original_start_zone
+                .filter(|_| zone.is_some())
+                .map(str::to_string),
+        };
+        Self {
+            name,
+            reported: reported.map(str::to_string),
+            zone,
+        }
+    }
+}
+
+fn start_refusal(message: impl Into<String>) -> RecurrenceRefusal {
+    RecurrenceRefusal::Malformed {
+        field: "start",
+        message: message.into(),
+    }
 }
 
 impl RecurrenceAnchor {
+    /// The anchor of a series the write creates: the start's own date, read
+    /// in the start's own zone.
     pub(crate) fn from_event_time(time: &EventTime) -> Result<Self, RecurrenceRefusal> {
         let start = time
             .local_datetime()
             .map(civil::DateTime::date)
-            .ok_or_else(|| RecurrenceRefusal::Malformed {
-                field: "start",
-                message: "Graph recurrence needs the event start to begin with a YYYY-MM-DD date"
-                    .to_string(),
+            .ok_or_else(|| {
+                start_refusal(
+                    "Graph recurrence needs the event start to begin with a YYYY-MM-DD date",
+                )
             })?;
         Ok(Self {
             start,
             zone: resolve_time_zone(time.timezone().unwrap_or("UTC")),
+            zone_name: None,
         })
+    }
+
+    /// The anchor of an existing series whose start a patch moves. `time` is
+    /// the start exactly as the patch emits it (already converted to the
+    /// patch's effective all-day mode).
+    ///
+    /// The range `startDate` and the pattern defaults derived from it are the
+    /// series' local date, in the series zone, not in the start's own zone:
+    /// a start read back under the UTC `Prefer` is spelled in UTC, and its
+    /// UTC date can be a different weekday than the series' local one
+    /// (Monday 00:30 in Oslo is Sunday 23:30 UTC). So a timed start is turned
+    /// into its instant and that instant's date in the series zone is taken.
+    ///
+    /// An all-day start keeps its own date: Graph holds an all-day event as a
+    /// civil date at midnight in the start zone, and that date is what the
+    /// user picked. Where no date can be determined, the patch is refused
+    /// rather than written on a guessed weekday: a series zone that cannot be
+    /// resolved unless the start is a wall clock in that same zone, a start
+    /// zone that cannot be resolved, and a wall clock a DST transition makes
+    /// ambiguous across midnight in the series zone.
+    pub(crate) fn in_series_zone(
+        time: &EventTime,
+        series: &SeriesZone,
+    ) -> Result<Self, RecurrenceRefusal> {
+        // A series Graph reports no zone for at all recurs in the event's own
+        // zone, which is the zone this start is sent in.
+        if series.reported.is_none() {
+            return Self::from_event_time(time);
+        }
+        let local = time.local_datetime().ok_or_else(|| {
+            start_refusal("Graph recurrence needs the event start to begin with a YYYY-MM-DD date")
+        })?;
+        let anchor = |start| Self {
+            start,
+            zone: series.zone.clone(),
+            zone_name: series.name.clone(),
+        };
+        if time.is_all_day() {
+            return Ok(anchor(local.date()));
+        }
+        // The zone Graph will read the start's wall clock in: the name it is
+        // sent as, resolved back.
+        let wire_name = graph_time_zone_name(time.timezone());
+        let undeterminable = || {
+            unexpressible(
+                "Graph recurrence range start cannot be placed in the series' time zone: the \
+                 moved start's date there is not determinable",
+            )
+        };
+        let Some(series_zone) = series.zone.as_ref() else {
+            let same_zone = time.instant().is_none()
+                && wire_name.is_some()
+                && wire_name == graph_time_zone_name(series.reported.as_deref());
+            return if same_zone {
+                Ok(anchor(local.date()))
+            } else {
+                Err(undeterminable())
+            };
+        };
+        let (earlier, later) = match time.instant() {
+            Some(at) => (at, at),
+            None => {
+                let own = wire_name
+                    .and_then(resolve_time_zone)
+                    .ok_or_else(undeterminable)?;
+                let candidates = own.to_ambiguous_timestamp(local);
+                match (candidates.earlier(), candidates.later()) {
+                    (Ok(earlier), Ok(later)) => (earlier, later),
+                    _ => return Err(undeterminable()),
+                }
+            }
+        };
+        let date = series_zone.to_datetime(earlier).date();
+        if series_zone.to_datetime(later).date() != date {
+            return Err(unexpressible(
+                "Graph recurrence range start cannot be placed in the series' time zone: a DST \
+                 transition makes the moved start's local date ambiguous there",
+            ));
+        }
+        Ok(anchor(date))
     }
 }
 
@@ -388,7 +522,7 @@ impl GraphRecurrenceRule {
                 kind: Some(range_kind.to_string()),
                 start_date: Some(start.to_string()),
                 end_date: until.as_ref().map(ToString::to_string),
-                recurrence_time_zone: None,
+                recurrence_time_zone: anchor.zone_name.clone(),
                 number_of_occurrences: self.count,
             }),
         })
@@ -404,6 +538,7 @@ pub(crate) fn graph_recurrence_from_rrule(
         start: parse_start_date(start_date)
             .ok_or_else(|| malformed_rrule("test start is not a date"))?,
         zone: None,
+        zone_name: None,
     };
     graph_recurrence_rule(rrule)?.anchored(&anchor)
 }
