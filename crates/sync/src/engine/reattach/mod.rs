@@ -11,6 +11,9 @@ mod guard;
 mod transaction;
 
 #[cfg(test)]
+mod deletion_tests;
+
+#[cfg(test)]
 pub(super) use transaction::{
     ReattachScopeStep, RecreateFault, reattach_account_paced, reattach_scope_step,
     reattach_watching,

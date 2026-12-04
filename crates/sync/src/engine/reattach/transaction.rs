@@ -289,6 +289,14 @@ pub(in crate::engine) async fn reattach_phased(
     ctx.control.apply_to(next.as_ref(), None);
 
     let result = async {
+        // Every scope's deletion state, read BEFORE the provider lists the
+        // scopes. A scope whose deletion was pending then, or raised at any
+        // point after (pending at discovery, raised mid-attempt, or raised
+        // and dropped unhandled before this attempt reached the scope), is
+        // owed a revalidation at the cutover: this discovery cannot tell a
+        // stale listing from a folder recreated since. See
+        // `PendingDeletions::owe_revalidation`.
+        let deletion_seen = ctx.pending_deletions.snapshot();
         // A detach ends the wait: discovery only reads the replacement, which
         // the abort path closes, and nothing it produced has been staged yet.
         // No time bound: how long a healthy discovery takes is the provider's,
@@ -349,6 +357,16 @@ pub(in crate::engine) async fn reattach_phased(
                 continue;
             }
             let epoch = ctx.cursors.lifecycle_epoch(scope);
+            // After the epoch sample, as every fresh establishment reads the
+            // mark: a mark taken after this read is followed by its epoch
+            // bump, which the rechecks below see. A scope whose deletion is
+            // pending is not established, staged or waited on: the folder
+            // is known deleted, and what a walk published for it now could
+            // not be taken back from a consumer that already dropped it.
+            // The cutover owes it a revalidation however its deletion ends.
+            if ctx.pending_deletions.pending(scope) {
+                continue;
+            }
             if next.defer_establishment(scope) {
                 // Stabilize the cursorless decision against the old deferred
                 // inventory worker until the topology is installed. If it
@@ -802,6 +820,15 @@ pub(in crate::engine) async fn reattach_phased(
             guard.rollback_owed = true;
         }
         let attempt = guard.attempt;
+        // Bounded: the inserts share ONE deadline of the close budget, like
+        // the old-handle teardown, because this attempt holds the reopen lock
+        // and a stalled checkpoint store would otherwise hold the reopen
+        // listener, detach's lock wait and `restart_account`'s retries. An
+        // insert abandoned mid-wait is either not yet in the writer's queue
+        // (never applied) or queued ahead of this abort's rollback (applied,
+        // then deleted by it); either way its row is born with its purge
+        // mark, so the worst a late one costs is a re-establishment.
+        let insert_deadline = tokio::time::Instant::now() + ctx.close_wait;
         let durable_result = async {
             // Each insert is refused if the scope's lineage moved on since the
             // cursor was staged. Within this attachment nothing can move it
@@ -820,9 +847,19 @@ pub(in crate::engine) async fn reattach_phased(
                 if ctx.cursors.lifecycle_epoch(&cursor.scope) != *epoch {
                     continue;
                 }
-                ctx.writer
-                    .reattach_insert_at(attempt, *epoch, cursor.clone(), *lineage)
-                    .await?;
+                tokio::time::timeout_at(
+                    insert_deadline,
+                    ctx.writer
+                        .reattach_insert_at(attempt, *epoch, cursor.clone(), *lineage),
+                )
+                .await
+                .map_err(|_| {
+                    Error::CheckpointStore(
+                        "the account writer did not answer a reopen's provisional insert \
+                         within the close budget"
+                            .to_owned(),
+                    )
+                })??;
             }
             Ok::<(), Error>(())
         }
@@ -1267,6 +1304,17 @@ pub(in crate::engine) async fn reattach_phased(
                     crate::engine::recovery::ScopeRepair::Restart,
                     ctx.slot,
                 ),
+            }
+        }
+        // Discovery revalidations, owed to the incarnation just installed and
+        // runnable once the scope's deletions have cleared. Still under the
+        // reopen lock, so no deletion handler has run since the swap. A scope
+        // discovery skipped for a pending mark is among them: its mark was
+        // pending at the snapshot or taken after it.
+        for scope in visited {
+            if deletion_seen.touched_since(&scope, &ctx.pending_deletions) {
+                ctx.pending_deletions
+                    .owe_revalidation(scope, installed_generation);
             }
         }
 

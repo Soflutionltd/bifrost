@@ -1,5 +1,5 @@
 //! Provider deletions raised by the lifecycle reader and not yet handled by
-//! the reopen listener.
+//! the reopen listener, and the discovery revalidations they hold back.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -34,30 +34,237 @@ use bifrost_types::CursorScope;
 /// retirement, so an establishment that passed every check just before the
 /// mark can still install in that gap; the listener's handling of the
 /// deletion retires it.
+///
+/// It also holds the reattach discovery revalidations the marks hold back
+/// ([`Self::owe_revalidation`]): a replacement's discovery that found a scope
+/// whose deletion is pending cannot tell a stale listing from a folder
+/// recreated since, so it establishes nothing and owes a second look once the
+/// deletions have cleared. They live here, not with the parked scope repairs,
+/// because the deletion handler revokes every parked repair of the scope, and
+/// this obligation exists precisely to outlive that deletion.
 #[derive(Debug, Default)]
-pub(crate) struct PendingDeletions(Mutex<HashMap<CursorScope, usize>>);
+pub(crate) struct PendingDeletions {
+    state: Mutex<State>,
+    /// Wake hint for the reopen listener: an owed revalidation may have become
+    /// runnable. A notification with no waiter leaves a permit. The map under
+    /// `state` is the source of truth.
+    runnable: tokio::sync::Notify,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    counts: HashMap<CursorScope, usize>,
+    /// Deletions ever marked per scope. Unlike the count it never returns to
+    /// zero, so a sample taken before a provider read tells whether any
+    /// deletion was raised during it, even one whose request was then dropped
+    /// unhandled. One entry per scope ever deleted, like the registry's
+    /// lifecycle epochs.
+    revisions: HashMap<CursorScope, DeletionRevision>,
+    owed: HashMap<CursorScope, Owed>,
+}
+
+/// How many deletions of a scope have ever been marked. See
+/// [`PendingDeletions::revision`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DeletionRevision(u64);
+
+#[derive(Debug, Clone, Copy)]
+struct Owed {
+    generation: crate::types::AccountGeneration,
+    /// A failed or timed-out rediscovery's retry time; `None` runs as soon as
+    /// the scope has no pending deletion.
+    not_before: Option<tokio::time::Instant>,
+    /// For a retry: the lifecycle epoch the failed attempt sampled and the
+    /// deletion revision it was owed again at. The retry must judge its read
+    /// against that epoch, or a retirement landing during the retry delay (a
+    /// quarantine) would be read as the scope's current lifecycle and undone.
+    /// Forgotten at the claim if a deletion was raised since, whose own
+    /// handling legitimately moved the epoch.
+    since: Option<(crate::cursor::LifecycleEpoch, DeletionRevision)>,
+}
+
+/// [`PendingDeletions::snapshot`]: per marked scope, its revision and whether
+/// a deletion of it was pending.
+#[derive(Debug, Default)]
+pub(crate) struct DeletionSnapshot {
+    scopes: HashMap<CursorScope, (DeletionRevision, bool)>,
+}
+
+impl DeletionSnapshot {
+    /// Whether a deletion of `scope` was pending at the snapshot, or has been
+    /// raised since according to `now`, whether or not it is still pending.
+    pub(crate) fn touched_since(&self, scope: &CursorScope, now: &PendingDeletions) -> bool {
+        let (seen, was_pending) = self.scopes.get(scope).copied().unwrap_or_default();
+        was_pending || now.pending(scope) || now.revision(scope) != seen
+    }
+}
+
+/// A revalidation the listener claimed: the scope, the incarnation whose
+/// discovery owed it, and the scope's deletion revision read in the same
+/// critical section that found the count at zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Revalidation {
+    pub(crate) scope: CursorScope,
+    pub(crate) generation: crate::types::AccountGeneration,
+    pub(crate) revision: DeletionRevision,
+    /// The lifecycle epoch a failed earlier attempt sampled, when no deletion
+    /// was raised since: the scope's epoch must still be this one.
+    pub(crate) epoch: Option<crate::cursor::LifecycleEpoch>,
+}
 
 impl PendingDeletions {
-    /// Whether a deletion of `scope` is raised and not yet handled.
-    pub(crate) fn pending(&self, scope: &CursorScope) -> bool {
-        self.0
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(scope)
+    }
+
+    /// Whether a deletion of `scope` is raised and not yet handled.
+    pub(crate) fn pending(&self, scope: &CursorScope) -> bool {
+        self.lock().counts.contains_key(scope)
+    }
+
+    /// The number of deletions of `scope` ever marked. Compare two reads to
+    /// learn whether a deletion was raised between them, whether or not it
+    /// has been handled or dropped since.
+    pub(crate) fn revision(&self, scope: &CursorScope) -> DeletionRevision {
+        self.lock()
+            .revisions
+            .get(scope)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Every scope's deletion state at once, for a caller that learns which
+    /// scopes it needs only after a provider read: each marked scope's
+    /// revision, and whether a deletion of it is pending now. A scope absent
+    /// here has never been marked.
+    pub(crate) fn snapshot(&self) -> DeletionSnapshot {
+        let state = self.lock();
+        DeletionSnapshot {
+            scopes: state
+                .revisions
+                .iter()
+                .map(|(scope, revision)| {
+                    (scope.clone(), (*revision, state.counts.contains_key(scope)))
+                })
+                .collect(),
+        }
     }
 
     /// Record one deletion of `scope`, released when the mark drops.
     pub(crate) fn mark(self: &Arc<Self>, scope: CursorScope) -> DeletionMark {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(scope.clone())
-            .or_insert(0) += 1;
+        let mut state = self.lock();
+        *state.counts.entry(scope.clone()).or_insert(0) += 1;
+        state.revisions.entry(scope.clone()).or_default().0 += 1;
+        drop(state);
         DeletionMark {
             deletions: Arc::clone(self),
             scope,
         }
+    }
+
+    /// Owe a rediscovery of `scope` to the incarnation `generation`, runnable
+    /// once no deletion of the scope is pending. A newer owing replaces an
+    /// older one: only the installed incarnation's discovery counts.
+    pub(crate) fn owe_revalidation(
+        &self,
+        scope: CursorScope,
+        generation: crate::types::AccountGeneration,
+    ) {
+        self.owe(scope, generation, None, None);
+    }
+
+    /// Owe `revalidation` again because a deletion was raised during it:
+    /// runnable once no deletion of its scope is pending, judged afresh.
+    pub(crate) fn reowe(&self, revalidation: Revalidation) {
+        self.owe(revalidation.scope, revalidation.generation, None, None);
+    }
+
+    /// Owe `revalidation` again after its provider read failed, runnable at
+    /// `not_before` and judged against the lifecycle `epoch` this attempt
+    /// sampled, unless a deletion is raised meanwhile.
+    pub(crate) fn retry(
+        &self,
+        revalidation: Revalidation,
+        not_before: tokio::time::Instant,
+        epoch: crate::cursor::LifecycleEpoch,
+    ) {
+        let since = Some((epoch, revalidation.revision));
+        self.owe(
+            revalidation.scope,
+            revalidation.generation,
+            Some(not_before),
+            since,
+        );
+    }
+
+    fn owe(
+        &self,
+        scope: CursorScope,
+        generation: crate::types::AccountGeneration,
+        not_before: Option<tokio::time::Instant>,
+        since: Option<(crate::cursor::LifecycleEpoch, DeletionRevision)>,
+    ) {
+        let mut state = self.lock();
+        let runnable = !state.counts.contains_key(&scope);
+        state.owed.insert(
+            scope,
+            Owed {
+                generation,
+                not_before,
+                since,
+            },
+        );
+        drop(state);
+        if runnable {
+            self.runnable.notify_one();
+        }
+    }
+
+    /// Take every owed revalidation that is runnable now: its scope has no
+    /// pending deletion and its retry time, if any, has passed. Each carries
+    /// the scope's deletion revision read in this same critical section, so a
+    /// deletion marked after the claim is always visible as a moved revision.
+    pub(crate) fn take_runnable(&self) -> Vec<Revalidation> {
+        let now = tokio::time::Instant::now();
+        let mut state = self.lock();
+        let ready: Vec<CursorScope> = state
+            .owed
+            .iter()
+            .filter(|(scope, owed)| {
+                !state.counts.contains_key(*scope)
+                    && owed.not_before.is_none_or(|until| until <= now)
+            })
+            .map(|(scope, _)| scope.clone())
+            .collect();
+        ready
+            .into_iter()
+            .filter_map(|scope| {
+                let owed = state.owed.remove(&scope)?;
+                let revision = state.revisions.get(&scope).copied().unwrap_or_default();
+                let epoch = owed
+                    .since
+                    .filter(|(_, owed_at)| *owed_at == revision)
+                    .map(|(epoch, _)| epoch);
+                Some(Revalidation {
+                    scope,
+                    generation: owed.generation,
+                    revision,
+                    epoch,
+                })
+            })
+            .collect()
+    }
+
+    /// Wait for a hint that an owed revalidation may have become runnable.
+    pub(crate) async fn runnable(&self) {
+        self.runnable.notified().await;
+    }
+
+    /// Hint the listener to look again, for a retry whose time has come.
+    pub(crate) fn wake(&self) {
+        self.runnable.notify_one();
     }
 }
 
@@ -65,7 +272,8 @@ impl PendingDeletions {
 /// deletion's reopen request, so whichever way the request ends - handled by
 /// the listener, refused by a closed queue, dropped with a cancelled send or a
 /// torn-down queue - the claim ends with it and no plain `ScopeDeleted` can
-/// consume another deletion's claim.
+/// consume another deletion's claim. The last claim of a scope to end makes
+/// any revalidation owed for it runnable, however its request ended.
 #[derive(Debug)]
 pub(crate) struct DeletionMark {
     deletions: Arc<PendingDeletions>,
@@ -74,16 +282,19 @@ pub(crate) struct DeletionMark {
 
 impl Drop for DeletionMark {
     fn drop(&mut self) {
-        let mut pending = self
-            .deletions
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = pending.get_mut(&self.scope) {
+        let mut state = self.deletions.lock();
+        let mut cleared = false;
+        if let Some(count) = state.counts.get_mut(&self.scope) {
             *count -= 1;
             if *count == 0 {
-                pending.remove(&self.scope);
+                state.counts.remove(&self.scope);
+                cleared = true;
             }
+        }
+        let wake = cleared && state.owed.contains_key(&self.scope);
+        drop(state);
+        if wake {
+            self.deletions.runnable.notify_one();
         }
     }
 }
@@ -106,8 +317,50 @@ mod tests {
         drop(second);
         assert!(!deletions.pending(&scope));
         assert!(
-            deletions.0.lock().unwrap().is_empty(),
-            "no entry outlives its marks"
+            deletions.lock().counts.is_empty(),
+            "no count outlives its marks"
         );
+        assert_eq!(deletions.revision(&scope), DeletionRevision(2));
+    }
+
+    /// An owed revalidation is held back until the LAST pending deletion of
+    /// its scope clears: the first of two must not release it.
+    #[tokio::test]
+    async fn a_revalidation_runs_only_once_the_last_mark_clears() {
+        let deletions = Arc::new(PendingDeletions::default());
+        let scope = CursorScope::Account;
+        let generation = crate::types::AccountGeneration::for_test(1);
+        let first = deletions.mark(scope.clone());
+        let second = deletions.mark(scope.clone());
+        deletions.owe_revalidation(scope.clone(), generation);
+        assert!(deletions.take_runnable().is_empty());
+        drop(first);
+        assert!(deletions.take_runnable().is_empty());
+        drop(second);
+        let taken = deletions.take_runnable();
+        assert_eq!(
+            taken,
+            [Revalidation {
+                scope: scope.clone(),
+                generation,
+                revision: DeletionRevision(2),
+                epoch: None,
+            }]
+        );
+        assert!(deletions.take_runnable().is_empty(), "claimed once");
+    }
+
+    /// An obligation owed with no deletion pending (the mark dropped before
+    /// the cutover published it) is runnable at once, and wakes the listener.
+    #[tokio::test]
+    async fn an_obligation_owed_after_its_mark_dropped_is_runnable_and_wakes() {
+        let deletions = Arc::new(PendingDeletions::default());
+        let scope = CursorScope::Account;
+        drop(deletions.mark(scope.clone()));
+        deletions.owe_revalidation(scope.clone(), crate::types::AccountGeneration::for_test(1));
+        tokio::time::timeout(std::time::Duration::from_secs(1), deletions.runnable())
+            .await
+            .expect("owing a runnable obligation leaves a wake");
+        assert_eq!(deletions.take_runnable().len(), 1);
     }
 }

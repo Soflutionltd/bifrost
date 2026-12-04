@@ -354,17 +354,41 @@ impl ReopenSender {
 /// Drive requests in channel order, observing the reset epoch at receipt.
 pub(super) async fn run(reopen_ctx: SlotContext, mut reopen_rx: mpsc::Receiver<SupervisorRequest>) {
     let mut queued = std::collections::VecDeque::new();
+    // Discovery revalidations whose deletions have cleared take turns with
+    // requests: at most one batch between two requests, so neither starves
+    // the other, and a request waiting behind a batch waits for one only.
+    let mut revalidated_last = false;
     loop {
+        if !revalidated_last {
+            let runnable = reopen_ctx.pending_deletions.take_runnable();
+            if !runnable.is_empty() {
+                revalidated_last = true;
+                receive_during_dispatch(
+                    &mut reopen_rx,
+                    &mut queued,
+                    || reopen_ctx.deferred_schema_reset.completed(),
+                    revalidate_discovery(&reopen_ctx, runnable),
+                )
+                .await;
+                continue;
+            }
+        }
         let (req, observed) = match queued.pop_front() {
             Some(stamped) => stamped,
             None => tokio::select! {
+                biased;
                 () = reopen_ctx.shutdown.cancelled() => return,
                 req = reopen_rx.recv() => match req {
                     Some(req) => (req, reopen_ctx.deferred_schema_reset.completed()),
                     None => return,
                 },
+                () = reopen_ctx.pending_deletions.runnable() => {
+                    revalidated_last = false;
+                    continue;
+                }
             },
         };
+        revalidated_last = false;
         if reopen_ctx.shutdown.is_cancelled() {
             return;
         }
@@ -560,8 +584,8 @@ async fn handle_deletion(
     reopen_ctx.deferred_schema_reset.unpark_scope(&scope);
     // A cursor here was established after the deletion was raised:
     // by a consumer-assembled reader's unmarked deletion, or by an
-    // establishment the pending mark does not cover (reattach
-    // discovery). Retire it
+    // establishment that passed its last mark check just before the
+    // mark was taken. Retire it
     // exactly as the multiplexer retires a
     // registered scope - epoch, fence, then
     // registry, then the poll token - before
@@ -605,6 +629,126 @@ async fn handle_deletion(
     }
     drop(mark);
     drop(guard);
+}
+
+/// Act on reattach discovery revalidations whose scopes' deletions have all
+/// cleared (see [`crate::multiplexer::PendingDeletions::owe_revalidation`]).
+///
+/// A replacement's discovery listed these scopes while a provider deletion of
+/// each was pending, so it established nothing for them: the listing may be
+/// stale, and establishing a deleted folder publishes inventory the queued
+/// deletion's purge cannot take back from a consumer that already dropped the
+/// folder. But the listing may also show a folder recreated since, which no
+/// lifecycle event will report again to the replacement's reader. An
+/// enterprise user who recreated a folder expects it to fill in, and one who
+/// deleted it expects it to stay gone, so the provider is asked again once
+/// the deletions are handled.
+///
+/// Under the reopen lock, so no cutover moves the account between the
+/// generation check, the provider read and the establishment. Each obligation
+/// is bound to the incarnation whose discovery owed it: a later replacement's
+/// own discovery owns the scope. The scope's deletion revision, claimed with
+/// the obligation, says whether a deletion was raised at any point since,
+/// even one whose request was dropped unhandled; such an observation is
+/// invalid and the obligation is owed again, runnable once that deletion
+/// clears. An epoch moved with no deletion raised is another retirement (a
+/// quarantine) that owns the scope's lifecycle, and ends the obligation.
+///
+/// The provider read is bounded by the close budget, since it holds the
+/// listener and every deletion queued behind it; a read that fails or does
+/// not answer is retried on the capacity recheck, judged against the epoch
+/// this attempt sampled unless a deletion is raised meanwhile, so a
+/// quarantine during the delay is not undone. What the establishment
+/// itself awaits is the scoped repair path's, unbounded as everywhere else
+/// that path runs.
+async fn revalidate_discovery(
+    reopen_ctx: &SlotContext,
+    batch: Vec<crate::multiplexer::Revalidation>,
+) {
+    let deletions = &reopen_ctx.pending_deletions;
+    let _guard = tokio::select! {
+        biased;
+        () = reopen_ctx.shutdown.cancelled() => return,
+        guard = reopen_ctx.reopen_lock.lock() => guard,
+    };
+    let incarnation = reopen_ctx.current.load_full();
+    let mut live = Vec::new();
+    for owed in batch {
+        if owed.generation != incarnation.generation() {
+            continue;
+        }
+        let epoch = reopen_ctx.cursors.lifecycle_epoch(&owed.scope);
+        if deletions.pending(&owed.scope) || deletions.revision(&owed.scope) != owed.revision {
+            deletions.reowe(owed);
+            continue;
+        }
+        // A retry whose scope was retired since its failed read with no
+        // deletion raised: a quarantine owns the lifecycle now.
+        if owed.epoch.is_some_and(|before| before != epoch) {
+            continue;
+        }
+        if reopen_ctx.cursors.snapshot(&owed.scope).is_some() {
+            continue;
+        }
+        live.push((owed, epoch));
+    }
+    if live.is_empty() {
+        return;
+    }
+    let read = tokio::select! {
+        biased;
+        () = reopen_ctx.shutdown.cancelled() => return,
+        read = tokio::time::timeout(
+            reopen_ctx.close_wait,
+            super::attach::discover_scopes_from(incarnation.as_ref().as_ref()),
+        ) => read,
+    };
+    let discovered: HashSet<CursorScope> = match read {
+        Ok(Ok(scopes)) => scopes.into_iter().collect(),
+        failed => {
+            tracing::warn!(
+                target: "bifrost.sync.changes",
+                account = ?reopen_ctx.account_id,
+                failure = ?failed.map(Result::err),
+                "could not rediscover folders whose deletion raced a reopen; retrying on \
+                 the capacity recheck"
+            );
+            let retry_at = tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK;
+            for (owed, epoch) in live {
+                deletions.retry(owed, retry_at, epoch);
+            }
+            let deletions = Arc::clone(deletions);
+            let shutdown = reopen_ctx.shutdown.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = shutdown.cancelled() => {}
+                    () = tokio::time::sleep_until(retry_at) => deletions.wake(),
+                }
+            });
+            return;
+        }
+    };
+    let writer = reopen_ctx.writer();
+    let recovery = reopen_ctx.recovery(&writer);
+    for (owed, epoch) in live {
+        if deletions.revision(&owed.scope) != owed.revision {
+            deletions.reowe(owed);
+            continue;
+        }
+        if reopen_ctx.cursors.lifecycle_epoch(&owed.scope) != epoch
+            || !discovered.contains(&owed.scope)
+        {
+            continue;
+        }
+        let followup =
+            super::recovery::establish_if_absent(&recovery, owed.scope.clone(), epoch).await;
+        reopen_ctx.park_followup(followup);
+        // A deletion raised during the establishment declined it, or will
+        // retire what it installed: look again once that one clears.
+        if deletions.revision(&owed.scope) != owed.revision {
+            deletions.reowe(owed);
+        }
+    }
 }
 
 #[cfg(test)]

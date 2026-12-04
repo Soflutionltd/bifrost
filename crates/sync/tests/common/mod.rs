@@ -569,6 +569,10 @@ pub struct StubAccount {
     pub inventory_resume_calls: Arc<std::sync::atomic::AtomicUsize>,
     /// Number of inventory walks whose stream has begun, including resumed walks.
     pub inventory_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many times `discover_cursor_scopes` was called.
+    pub discover_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// While set, `discover_cursor_scopes` terminates with an error.
+    pub discover_fail: Arc<std::sync::atomic::AtomicBool>,
     /// When set, `changes_stream` yields `changes_hook`'s events and then
     /// parks forever instead of ending.
     ///
@@ -790,6 +794,8 @@ impl StubAccount {
             memberships_stall: Mutex::new(None),
             inventory_resume_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             inventory_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            discover_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            discover_fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             changes_stall: None,
             partition_stall: None,
             push_label: "stub".to_owned(),
@@ -909,6 +915,11 @@ impl Account for StubAccount {
     }
 
     fn discover_cursor_scopes(&self) -> AccountStream<SyncEvent<CursorScope>> {
+        self.discover_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.discover_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(stream::iter(vec![SyncEvent::Terminated(close_refused())]));
+        }
         let items: Vec<SyncEvent<CursorScope>> = vec![
             SyncEvent::Batch(Batch {
                 items: self.scopes.clone(),

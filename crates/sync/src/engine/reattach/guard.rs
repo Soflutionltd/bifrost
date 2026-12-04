@@ -123,11 +123,12 @@ pub(super) async fn unwind_replacement_subscriptions(
 ///   task in one synchronous step, so the debt is always owned by either the
 ///   guard or that task.
 /// - `rollback_owed`, the compensation for rows `reattach_insert` may have
-///   written. Armed synchronously before the first insert, cleared once
-///   `reattach_abort` answered.
+///   written. Armed synchronously before the first insert, cleared in the
+///   step that posts the abort to the writer (`rollback_reattach_inserts`).
 /// - `commit_owed`, which `swapped` converts the rollback into. Past the swap an
 ///   abort would delete cursors belonging to a reattach that succeeded, so a drop
-///   there must promote the rows instead. Cleared once the commit is enqueued.
+///   there must promote the rows instead. Cleared in the step that posts the
+///   commit.
 ///
 /// On drop, the writer request is enqueued SYNCHRONOUSLY with `try_send`: it
 /// lands in the writer's queue ahead of anything a later reattach could insert,
@@ -766,13 +767,22 @@ async fn delete_within(
 /// then faithfully destroy it. The provisional set is what makes this a
 /// conditional delete.
 ///
-/// The guard's `rollback_owed` is cleared only once the writer answered, so a
-/// drop parked inside this await still compensates (a second abort is
-/// idempotent: the first left nothing provisional).
+/// Bounded by the close budget: the abort runs under the reopen lock, and a
+/// stalled checkpoint store would otherwise hold the reopen listener,
+/// detach's lock wait and `restart_account` behind it. A healthy writer
+/// answers in time and the rows are gone when the reattach returns. One that
+/// does not is handed the abort again synchronously, by the route a dropped
+/// guard uses (enqueued when the channel has room, else posted to the
+/// writer's verdicts), still under the reopen lock, which is what orders it
+/// ahead of the next attempt: every later claiming read flushes posted
+/// verdicts before it enqueues itself. If the first abort was already queued
+/// the second deletes only what the attempt still owns (a refused delete,
+/// retried), never a row a live write or a later attempt took over. Either
+/// way `rollback_owed` is cleared in this step, and until the writer applies
+/// the abort each row still carries its purge mark.
 ///
-/// A writer detach already stopped never receives the abort, and the
-/// obligation is cleared anyway: nothing here could still settle it. That
-/// loses nothing, because every provisional row was written with its scope's
+/// A writer detach already stopped never receives the abort. That loses
+/// nothing, because every provisional row was written with its scope's
 /// change-lane purge mark and only a commit releases it, so the next
 /// attachment's first read of the lane purges the row instead of resuming it
 /// (see the writer's `ProvisionalRows`).
@@ -780,7 +790,20 @@ pub(super) async fn rollback_reattach_inserts(
     ctx: &RecoveryContext<'_>,
     guard: &mut ReattachGuard,
 ) {
-    ctx.writer.reattach_abort(guard.attempt).await;
+    let answered = tokio::time::timeout(ctx.close_wait, ctx.writer.reattach_abort(guard.attempt))
+        .await
+        .is_ok();
+    if !answered {
+        tracing::warn!(
+            target: "bifrost.sync.reopen",
+            account = ?&ctx.account_id,
+            timeout = ?ctx.close_wait,
+            "the account writer did not answer a reopen's rollback in time; posting it"
+        );
+        guard
+            .writer
+            .abort_reattach_on_drop(guard.attempt, &guard.runtime);
+    }
     guard.rollback_owed = false;
 }
 
@@ -791,27 +814,47 @@ pub(super) async fn rollback_reattach_inserts(
 /// Without it the scopes stay marked provisional and the NEXT reattach's abort
 /// would delete cursors belonging to a reattach that succeeded.
 ///
-/// The guard's `commit_owed` is cleared once the request is enqueued (a
-/// `reattach_commit` is only a channel send), so a drop parked while the
-/// channel is full still settles the rows, through the writer's posted
-/// verdicts, ahead of any later attempt's claiming read.
+/// A `reattach_commit` is only a channel send, but a full channel (a stalled
+/// checkpoint store) would hold the reopen lock past the cutover, so the send
+/// is bounded by the close budget. A send that times out was never enqueued
+/// (a bounded send enqueues in the same poll it gets capacity), so the commit
+/// is then handed over synchronously by the route a dropped guard uses,
+/// posted to the writer's verdicts, which no later attempt's claiming read
+/// can overtake: exactly one commit either way. `commit_owed` is cleared in
+/// this step.
 ///
 /// A commit lost to a closed writer leaves every row's purge mark durable, so
 /// the next attachment re-establishes those scopes rather than resuming rows no
 /// verdict confirmed.
 pub(super) async fn commit_reattach_inserts(ctx: &RecoveryContext<'_>, guard: &mut ReattachGuard) {
     let admitted = guard.admitted.clone();
-    if ctx
-        .writer
-        .reattach_commit(guard.attempt, admitted)
-        .await
-        .is_err()
+    match tokio::time::timeout(
+        ctx.close_wait,
+        ctx.writer.reattach_commit(guard.attempt, admitted),
+    )
+    .await
     {
-        tracing::error!(
-            target: "bifrost.sync.reopen",
-            account = ?&ctx.account_id,
-            "writer channel closed before the reattach could be committed"
-        );
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            tracing::error!(
+                target: "bifrost.sync.reopen",
+                account = ?&ctx.account_id,
+                "writer channel closed before the reattach could be committed"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "bifrost.sync.reopen",
+                account = ?&ctx.account_id,
+                timeout = ?ctx.close_wait,
+                "the account writer had no room for a reopen's commit in time; posting it"
+            );
+            guard.writer.commit_reattach_on_drop(
+                guard.attempt,
+                guard.admitted.clone(),
+                &guard.runtime,
+            );
+        }
     }
     guard.commit_owed = false;
 }
