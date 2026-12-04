@@ -50,6 +50,32 @@ impl ChangeRead {
     }
 }
 
+/// A reattach's resume read: the attempt that claims a still-provisional row,
+/// and the scope's lifecycle epoch the attempt read before its establishment.
+///
+/// A provisional row whose own epoch differs is never handed to the claim, and
+/// stays with the attempt that owns it: it belongs to a lifecycle a provider
+/// deletion or a quarantine retired since it was written. That covers an
+/// aborted predecessor's row whose delete failed (within one lifecycle the
+/// takeover is intended), and a row a failed quarantine delete left behind
+/// with no purge mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReattachClaim {
+    pub(crate) attempt: crate::engine::ReattachAttempt,
+    pub(crate) epoch: crate::cursor::LifecycleEpoch,
+}
+
+#[cfg(test)]
+impl ReattachClaim {
+    /// A claim on a scope never retired: the registry's initial epoch.
+    pub(crate) const fn for_test(attempt: u64) -> Self {
+        Self {
+            attempt: crate::engine::ReattachAttempt::for_test(attempt),
+            epoch: crate::cursor::LifecycleEpoch::for_test(0),
+        }
+    }
+}
+
 /// Why a scope's durable rows are being reset, which decides what the reset
 /// deletes and what it owes if a delete is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,8 +143,13 @@ pub(crate) enum WriterRequest {
     /// to a spawned send with no ordering against the next reattach) cannot
     /// touch this one's rows. A later attempt inserting the same scope takes
     /// ownership of it.
+    ///
+    /// `epoch` is the scope's lifecycle epoch the cursor was established
+    /// under. The row keeps it, and a later attempt's claiming read made under
+    /// another epoch never adopts the row (see `ReattachClaim`).
     ReattachInsert {
         attempt: crate::engine::ReattachAttempt,
+        epoch: crate::cursor::LifecycleEpoch,
         cursor: ChangeCursor,
         /// The scope lineage the cursor was established under. Refused
         /// `Superseded` when the scope's lineage has moved on since: a staged
@@ -154,19 +185,18 @@ pub(crate) enum WriterRequest {
         attempt: crate::engine::ReattachAttempt,
         done: oneshot::Sender<()>,
     },
-    /// `ReattachAbort` for one scope: the attempt cut over, but its cutover
-    /// refused this scope's staged cursor (the scope was retired by a provider
-    /// deletion or a quarantine after the insert). Deletes the row only while
-    /// that attempt still owns it provisionally, exactly as an abort would.
-    ReattachDiscard {
-        attempt: crate::engine::ReattachAttempt,
-        scope: CursorScope,
-        done: oneshot::Sender<()>,
-    },
-    /// The named reattach attempt cut over: the rows it owns are now ordinary
-    /// durable state. Rows owned by other attempts stay provisional.
+    /// The named reattach attempt cut over, and `admitted` names the scopes
+    /// whose staged cursor its cutover actually installed. The rows it owns in
+    /// `admitted` are now ordinary durable state. Every other row it owns -
+    /// one whose scope the cutover refused (retired by a provider deletion or
+    /// a quarantine after the insert), or one it claimed and then installed
+    /// nothing for (a superseded, skipped or cursorless establishment) - is
+    /// refused and deleted, exactly as an abort would delete it: the installed
+    /// topology does not stand behind it, and nothing acknowledged it. Rows
+    /// owned by other attempts stay provisional.
     ReattachCommit {
         attempt: crate::engine::ReattachAttempt,
+        admitted: HashSet<CursorScope>,
     },
     /// Read one cursor through the same account-owned boundary used for writes.
     ///
@@ -179,14 +209,16 @@ pub(crate) enum WriterRequest {
     /// scope restart, anything outside a reattach) never claims.
     GetChangeCursor {
         scope: CursorScope,
-        claim_for: Option<crate::engine::ReattachAttempt>,
+        claim_for: Option<ReattachClaim>,
         done: oneshot::Sender<Result<Option<ChangeCursor>, Error>>,
     },
-    /// [`Self::GetChangeCursor`] with no claim, answering WHY a read failed:
-    /// attach's preflight must tell one folder whose owed purge the store
-    /// refuses from a store or ledger that is down for the whole account.
+    /// [`Self::GetChangeCursor`], answering WHY a read failed: attach's
+    /// preflight and a reattach's resume read must tell one folder whose owed
+    /// purge the store refuses from a store or ledger that is down for the
+    /// whole account.
     GetChangeCursorClassified {
         scope: CursorScope,
+        claim_for: Option<ReattachClaim>,
         done: oneshot::Sender<Result<Option<ChangeCursor>, ChangeRead>>,
     },
     /// Read the authoritative ledger, including debt retained after a failed write.
@@ -409,14 +441,10 @@ impl std::fmt::Debug for WriterRequest {
                 .debug_struct("ReattachAbort")
                 .field("attempt", attempt)
                 .finish(),
-            Self::ReattachDiscard { attempt, scope, .. } => f
-                .debug_struct("ReattachDiscard")
-                .field("attempt", attempt)
-                .field("scope", scope)
-                .finish(),
-            Self::ReattachCommit { attempt } => f
+            Self::ReattachCommit { attempt, admitted } => f
                 .debug_struct("ReattachCommit")
                 .field("attempt", attempt)
+                .field("admitted", admitted)
                 .finish(),
             Self::GetLedger { .. } => f.debug_struct("GetLedger").finish(),
             Self::GetBackfill { scope, .. } => {
@@ -429,9 +457,12 @@ impl std::fmt::Debug for WriterRequest {
                 .field("scope", scope)
                 .field("claim_for", claim_for)
                 .finish(),
-            Self::GetChangeCursorClassified { scope, .. } => f
+            Self::GetChangeCursorClassified {
+                scope, claim_for, ..
+            } => f
                 .debug_struct("GetChangeCursorClassified")
                 .field("scope", scope)
+                .field("claim_for", claim_for)
                 .finish(),
             Self::PersistEstablished { cursor, .. } => f
                 .debug_struct("PersistEstablished")
@@ -585,8 +616,7 @@ impl WriterRequest {
             WriterRequest::GetChangeCursorClassified { done, .. } => {
                 let _ = done.send(Err(ChangeRead::Failed(super::purge_read_error(error))));
             }
-            WriterRequest::ReattachAbort { done, .. }
-            | WriterRequest::ReattachDiscard { done, .. } => {
+            WriterRequest::ReattachAbort { done, .. } => {
                 let _ = done.send(());
             }
             WriterRequest::ReattachCommit { .. } => {}

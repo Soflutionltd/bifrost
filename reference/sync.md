@@ -772,10 +772,16 @@ step's await has answered:
   channel send.
 
 Provisional state is attempt-scoped. Each guard mints a unique attempt id from a
-process-wide monotonic counter; `ReattachInsert`, `ReattachAbort` and
-`ReattachCommit` all carry it, and the writer keeps a scope-to-attempt map. An
-abort deletes, and a commit promotes, only rows the named attempt owns; a later
-attempt inserting the same scope takes ownership. An acknowledged checkpoint
+process-wide monotonic counter; every reattach writer request (`ReattachInsert`,
+`ReattachAbort`, `ReattachCommit`, and a claiming read's `ReattachClaim`)
+carries it, and the writer keeps a scope-to-attempt map. An abort deletes only
+rows the named attempt owns. A commit carries the scopes whose staged cursor
+its cutover installed (`admitted`): it promotes the attempt's rows among them
+and refuses and deletes every other row the attempt owns - a scope the cutover
+refused, or one the attempt claimed and then installed nothing for (a
+superseded, skipped or cursorless establishment) - since the installed
+topology does not stand behind it. A later attempt inserting the same scope
+takes ownership. An acknowledged checkpoint
 discharges a scope's provisional state whichever attempt owns it only after a
 change-cursor acknowledgement is validated and durable. Rejected, withheld or
 failed acknowledgements preserve abort ownership. A durable backfill checkpoint
@@ -794,10 +800,17 @@ Once the row has been deleted, later debt persistence does not restore ownership
 a subsequently established cursor must survive the old attempt's abort.
 
 A reattach that RESUMES a stored row (`run_establish` reading it through the
-writer's `GetChangeCursor`) passes its attempt as `claim_for`; if the row is
-still provisional the writer moves ownership to the resuming attempt, in queue
-order with inserts, aborts and commits. Without that, a dropped attempt's late
-abort deleted a row the installed topology depends on. A committed row has no
+writer's `GetChangeCursorClassified`) passes a `ReattachClaim` as `claim_for`:
+its attempt and the scope's lifecycle epoch read before the establishment. If
+the row is still provisional the writer moves ownership to the resuming
+attempt, in queue order with inserts, aborts and commits. Without that, a
+dropped attempt's late abort deleted a row the installed topology depends on.
+Each provisional row keeps the epoch it was established under, and a claim
+made under another epoch sees the row as absent and leaves it with its owner:
+a provider deletion or a quarantine retired that lifecycle since, and a
+quarantine's refused delete owes no purge mark, so nothing else would stop the
+row being resumed. Within one lifecycle, taking over an aborted attempt's row
+whose delete failed is intended. A committed row has no
 provisional entry and is untouched. Reads outside a reattach never claim:
 attach reads the store directly, and a scope restart's read sees a
 still-provisional row as absent (see "Resume ownership" below). The
@@ -809,9 +822,25 @@ abort with nothing owned is a no-op.
 On a drop the guard enqueues the writer's `ReattachAbort` or `ReattachCommit`
 synchronously with `try_send`. That is deliberate: the request lands in the
 writer's queue ahead of anything a later reattach could insert, and the writer's
-abort handles only rows still provisional. A full channel falls back to a
-spawned send, which has no ordering against the next reattach; that is safe
-because the attempt id stops the late request touching a newer attempt's rows.
+abort handles only rows still provisional. On a full channel the request is
+posted to the writer handle's shared `Verdicts` mailbox synchronously inside
+`Drop`, because the next reattach must not overtake it: its claim would adopt
+a row the cutover did not install and promote it at its own commit, or take
+over a row the abort was about to delete. A spawned send gave no such order,
+and lost the request outright when the runtime that dropped the reattach shut
+down while the writer ran on another. A posted
+request is at every instant in the mailbox or in the channel, never only in a
+task's future: a flush reserves channel capacity, then moves the entry under
+the mailbox lock. A task spawned with the post flushes it; every claiming read
+flushes it before enqueueing itself (the claimer holds the reopen lock, so no
+later verdict can be posted behind its check); and the writer serves an entry
+whenever its channel has nothing ready (checked under the mailbox lock, so a
+flushed older entry is never overtaken by a younger one) and drains the rest
+before it exits, so a verdict whose flusher never ran is still applied before
+detach completes. A later attempt therefore takes over an aborted attempt's
+row only when the abort's delete failed.
+Pinned by `a_posted_drop_verdict_is_applied_before_the_next_claim` and
+`a_posted_drop_verdict_is_applied_at_writer_exit`.
 Then it spawns one
 task that deletes any remaining handles on the replacement, registers refusals
 as orphans, and closes whatever account is owed (a second close after a
@@ -927,20 +956,24 @@ deleted the live cursor after the copy is not undone), and a scope it
 ESTABLISHED keeps its staged cursor only while its lifecycle epoch is the one
 read before its establishment. `retire_deleted_scope` bumps the epoch before
 its delete takes that lock, so the check either sees the retirement or the
-delete runs after the install and removes it. The insert loop skips a scope
-whose epoch already moved, and an inserted row the cutover refused is sent
-`ReattachDiscard` ahead of the commit, on a drop as on the ordinary path; the
-writer marks it refused before deleting, so a failed delete leaves a row the
-commit does not promote and no read (a claiming one included) is handed, until
-the retirement's purge deletes it. A `Superseded` establishment retry samples
-the fence before checking the epoch, so it never walks under a deletion's
-fence. Pinned by `a_scope_retired_during_a_reattach_is_not_installed_or_persisted`
-and `a_refused_row_survives_its_commit_unpromoted_and_unread`. Not closed: a
+delete runs after the install and removes it. The same closure collects the
+commit's `admitted` set: an established scope it keeps whose staged cursor is
+not displaced by a live one. The insert loop skips a scope whose epoch already
+moved, and the commit deletes every row the attempt owns outside `admitted`,
+on a drop as on the ordinary path; the writer marks such a row refused before
+deleting, so a failed delete leaves a row nothing promotes and no read (a
+claiming one included) is handed, until a later insert overwrites it or the
+retirement's purge deletes it. Both establishment reads sample the fence
+before checking the epoch (the first one rechecks the epoch after reading its
+fence), so neither walks under a deletion's fence. Pinned by
+`a_scope_retired_during_a_reattach_is_not_installed_or_persisted`,
+`a_reattach_commit_deletes_only_its_own_unadmitted_rows` and
+`a_refused_row_survives_its_commit_unpromoted_and_unread`. Not closed: a
 retirement landing while the insert is queued or in the store write leaves a
-durable row that only the retirement's queued purge removes, so a process exit
-first keeps it; and a cancelled cutover whose discard falls back to a spawned
-send (full writer channel) can be overtaken by the next reattach's claiming
-read, which adopts the refused row before the writer learns the verdict.
+durable row until the retirement's queued purge removes it, so a process exit
+first keeps it. That is not the reattach's: a retirement is in memory until
+the writer records its purge mark, and a live `PersistEstablished` or an
+acknowledgement queued ahead of the same deletion leaves the same row.
 
 An aborted swap (store failure or old-handle teardown
 failure) compensates by deleting exactly those freshly created rows, so a
@@ -1845,8 +1878,13 @@ and the accompanying warning is what tells the consumer to reconcile.
   enterprise user expects the mailbox to sync with one folder late, not no
   mail because one folder's stale row cannot be deleted. Pinned by
   `a_refused_purge_blocks_only_its_own_folder_at_attach_and_is_retried`.
-  Only initial attach classifies: a reattach resume read that hits a refused
-  settle still fails the replacement.
+  A reattach's resume read classifies the same way, and so does every
+  `run_establish` read: a `PurgeBlocked` answer is reported as
+  `PurgeEvidence::Failed`, so a reattach records the condemnation on the slot
+  and stages the scope's restart (`StagedWait::Purge`) instead of failing the
+  replacement and spending the account's restart budget, and a scoped recovery
+  owes the purge as a parked restart. Pinned by
+  `a_refused_purge_at_a_reattach_stages_only_its_own_folder`.
   The deletion attempts both deletes whatever the ledger write and the other
   delete answer, then writes the ledger once more, releasing the lanes whose
   delete landed and keeping the rest owed; that write is also the second
@@ -6521,7 +6559,8 @@ issues one) is answered as absent while the row is still provisional, and the
 live scope establishes fresh. Its successful `PersistEstablished` releases the
 provisional mark, so the late abort cannot delete the live row. If no persist
 lands first, the abort deletes the unconfirmed row as intended. A reattach read
-(`claim_for`) still transfers ownership to its own attempt. Failed reads and
+(`claim_for`) still transfers ownership to its own attempt when the row's
+lifecycle epoch is the claim's. Failed reads and
 absent rows change no ownership. The cost is one re-inventory in that window,
 which an enterprise user prefers to silently missing mail.
 

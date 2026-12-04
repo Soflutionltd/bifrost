@@ -287,7 +287,7 @@ impl SyncEngine {
             Arc::clone(&self.checkpoints),
             control.clone(),
             Arc::clone(&pending_coverage),
-            ack_rx,
+            writer.inbox(ack_rx),
         )));
 
         // Drive cursor establishment per scope. We do this before
@@ -332,7 +332,10 @@ impl SyncEngine {
         let mut unreadable = false;
         let mut blocked: HashMap<CursorScope, crate::cursor::LifecycleEpoch> = HashMap::new();
         for scope in &scopes {
-            match writer.get_change_cursor_classified(scope.clone()).await {
+            match writer
+                .get_change_cursor_classified(scope.clone(), None)
+                .await
+            {
                 Ok(Some(cursor))
                     if crate::engine_errors::classify_envelope(
                         &cursor,

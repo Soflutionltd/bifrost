@@ -6,7 +6,121 @@ use super::*;
 /// reads and mutations, but cannot reach the consumer's store implementation.
 #[derive(Debug, Clone)]
 pub struct WriterHandle {
-    tx: mpsc::Sender<WriterRequest>,
+    pub(super) tx: mpsc::Sender<WriterRequest>,
+    /// Shared by every clone, and by the writer task that `inbox` pairs it
+    /// with.
+    verdicts: Arc<Verdicts>,
+}
+
+/// A dropped reattach's settlement (its `ReattachAbort`, or its
+/// `ReattachCommit` past the cutover) that did not fit the writer queue when
+/// the drop ran.
+///
+/// The settlement must reach the writer ahead of the next reattach's claiming
+/// read. Otherwise that read adopts a row the cutover did not install - a
+/// retired scope's cursor, or one the attempt claimed and then skipped - and
+/// promotes it at its own commit, or takes over a row whose abort was about to
+/// delete it. A spawned send cannot promise that: the next reattach can enqueue
+/// first, and a send task that is cancelled or never runs (its runtime shut
+/// down while the writer runs on another) loses the request while a gate would
+/// report it delivered.
+///
+/// So the request itself is posted here synchronously, inside `Drop`, and is
+/// at every instant either here or in the channel, never only inside a task:
+/// a flush reserves channel capacity first and moves an entry under the lock
+/// with the reserved permit. Three parties flush - a task spawned with the
+/// post, every claiming read before it enqueues itself (it runs under the
+/// reopen lock, so no later verdict can be posted behind its check), and the
+/// writer, which serves an entry whenever its channel has nothing ready and
+/// drains the rest before it exits. A verdict whose flusher never ran is
+/// therefore still applied before the attachment ends. A later attempt takes
+/// over an aborted attempt's row only when the abort's delete failed, and
+/// only within the row's lifecycle (`ReattachClaim`).
+#[derive(Debug, Default)]
+pub(crate) struct Verdicts {
+    queue: std::sync::Mutex<std::collections::VecDeque<WriterRequest>>,
+    posted: tokio::sync::Notify,
+}
+
+impl Verdicts {
+    fn post(&self, request: WriterRequest) {
+        self.lock().push_back(request);
+        self.posted.notify_one();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<WriterRequest>> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wait for a post. A post with no waiter leaves a permit, so one made
+    /// while the writer was busy is not missed.
+    pub(crate) async fn posted(&self) {
+        self.posted.notified().await;
+    }
+
+    /// The writer's own take, oldest first, once its channel has closed.
+    pub(crate) fn take(&self) -> Option<WriterRequest> {
+        self.lock().pop_front()
+    }
+
+    /// The writer's next request after a post woke it: a request already in
+    /// the channel first, else the oldest posted verdict.
+    ///
+    /// The channel is checked under the mailbox lock, the same lock a flusher
+    /// holds across its pop and send, so a verdict a flusher moves into the
+    /// channel is never overtaken by a younger one popped here. A woken
+    /// `recv` can also have answered `Pending` on its cooperative budget with
+    /// requests still buffered, which this check catches too. Re-arms the
+    /// wake while entries remain.
+    pub(crate) fn next(&self, rx: &mut mpsc::Receiver<WriterRequest>) -> Option<WriterRequest> {
+        let mut queue = self.lock();
+        let request = match rx.try_recv() {
+            Ok(request) => Some(request),
+            Err(_) => queue.pop_front(),
+        };
+        if !queue.is_empty() {
+            self.posted.notify_one();
+        }
+        request
+    }
+
+    /// Move every posted entry into the channel, in order. Stops when the
+    /// channel closes: no later request can be enqueued either, and the
+    /// writer drains what is left.
+    async fn flush(&self, tx: &mpsc::Sender<WriterRequest>) {
+        loop {
+            if self.lock().is_empty() {
+                return;
+            }
+            let Ok(permit) = tx.reserve().await else {
+                return;
+            };
+            let mut queue = self.lock();
+            let Some(request) = queue.pop_front() else {
+                return;
+            };
+            permit.send(request);
+        }
+    }
+}
+
+/// The writer task's end of a [`WriterHandle`]: its receiver and the verdicts
+/// its handles post. A bare receiver comes with an empty mailbox no handle
+/// can post to.
+pub(crate) struct WriterInbox {
+    pub(super) rx: mpsc::Receiver<WriterRequest>,
+    pub(super) verdicts: Arc<Verdicts>,
+}
+
+impl From<mpsc::Receiver<WriterRequest>> for WriterInbox {
+    fn from(rx: mpsc::Receiver<WriterRequest>) -> Self {
+        Self {
+            rx,
+            verdicts: Arc::default(),
+        }
+    }
 }
 
 // Channel loss means the attachment writer is unavailable, never a store error.
@@ -57,8 +171,15 @@ impl WriterHandle {
     ) -> (Self, tokio::task::JoinHandle<()>) {
         let coverage = control.publication_ledger();
         let (tx, rx) = mpsc::channel(capacity.max(1));
-        let task = tokio::spawn(ack_writer(account_id, store, control, coverage, rx));
-        (Self::new(tx), task)
+        let handle = Self::new(tx);
+        let task = tokio::spawn(ack_writer(
+            account_id,
+            store,
+            control,
+            coverage,
+            handle.inbox(rx),
+        ));
+        (handle, task)
     }
 
     async fn request<T>(
@@ -256,7 +377,19 @@ impl WriterHandle {
     }
 
     pub(crate) fn new(tx: mpsc::Sender<WriterRequest>) -> Self {
-        Self { tx }
+        Self {
+            tx,
+            verdicts: Arc::default(),
+        }
+    }
+
+    /// Pair `rx`, this handle's receiver, with the verdicts its clones post,
+    /// for the writer task that serves both.
+    pub(crate) fn inbox(&self, rx: mpsc::Receiver<WriterRequest>) -> WriterInbox {
+        WriterInbox {
+            rx,
+            verdicts: Arc::clone(&self.verdicts),
+        }
     }
 
     /// Read authoritative debt, including reports retained after a store refusal.
@@ -284,8 +417,11 @@ impl WriterHandle {
     pub(crate) async fn get_change_cursor(
         &self,
         scope: CursorScope,
-        claim_for: Option<crate::engine::ReattachAttempt>,
+        claim_for: Option<super::ReattachClaim>,
     ) -> Result<Option<ChangeCursor>, Error> {
+        if claim_for.is_some() {
+            self.verdicts.flush(&self.tx).await;
+        }
         let (done, recv) = oneshot::channel();
         self.tx
             .send(WriterRequest::GetChangeCursor {
@@ -298,16 +434,25 @@ impl WriterHandle {
         recv.await.map_err(|_| Error::ShuttingDown)?
     }
 
-    /// [`Self::get_change_cursor`] with no claim, answering whether a failure
-    /// is a refused purge of this scope's rows (see `ChangeRead`). A closed
-    /// writer answers `Failed(ShuttingDown)`.
+    /// [`Self::get_change_cursor`], answering whether a failure is a refused
+    /// purge of this scope's rows (see `ChangeRead`). A closed writer answers
+    /// `Failed(ShuttingDown)`. A claiming read first moves every posted
+    /// verdict into the queue ahead of itself (see `Verdicts`).
     pub(crate) async fn get_change_cursor_classified(
         &self,
         scope: CursorScope,
+        claim_for: Option<super::ReattachClaim>,
     ) -> Result<Option<ChangeCursor>, super::ChangeRead> {
+        if claim_for.is_some() {
+            self.verdicts.flush(&self.tx).await;
+        }
         let (done, recv) = oneshot::channel();
         self.tx
-            .send(WriterRequest::GetChangeCursorClassified { scope, done })
+            .send(WriterRequest::GetChangeCursorClassified {
+                scope,
+                claim_for,
+                done,
+            })
             .await
             .map_err(|_| super::ChangeRead::Failed(Error::ShuttingDown))?;
         recv.await
@@ -387,77 +532,68 @@ impl WriterHandle {
         recv.await.map_err(|_| Error::ShuttingDown)?
     }
 
-    /// Compensation from a dropped reattach must enter the queue synchronously
-    /// before a later attempt can enqueue inserts. A full queue retains the
-    /// same fallback ownership in a spawned send.
-    pub(crate) fn settle_reattach_on_drop(
+    /// A dropped reattach's abort. See [`Self::settle_on_drop`].
+    pub(crate) fn abort_reattach_on_drop(
         &self,
         attempt: crate::engine::ReattachAttempt,
-        committed: bool,
         runtime: &tokio::runtime::Handle,
     ) {
-        let request = if committed {
-            WriterRequest::ReattachCommit { attempt }
-        } else {
-            let (done, _ignored) = oneshot::channel();
-            WriterRequest::ReattachAbort { attempt, done }
-        };
-        self.enqueue_on_drop(vec![request], runtime);
+        let (done, _ignored) = oneshot::channel();
+        self.settle_on_drop(WriterRequest::ReattachAbort { attempt, done }, runtime);
     }
 
-    /// A dropped committed reattach's settlement: a discard of every scope its
-    /// cutover refused, then the commit, in that order, so the commit finds
-    /// those rows already refused and does not promote them.
+    /// A dropped committed reattach's commit. See [`Self::settle_on_drop`].
     pub(crate) fn commit_reattach_on_drop(
         &self,
         attempt: crate::engine::ReattachAttempt,
-        refused: Vec<CursorScope>,
+        admitted: HashSet<CursorScope>,
         runtime: &tokio::runtime::Handle,
     ) {
-        let mut requests: Vec<WriterRequest> = refused
-            .into_iter()
-            .map(|scope| {
-                let (done, _ignored) = oneshot::channel();
-                WriterRequest::ReattachDiscard {
-                    attempt,
-                    scope,
-                    done,
-                }
-            })
-            .collect();
-        requests.push(WriterRequest::ReattachCommit { attempt });
-        self.enqueue_on_drop(requests, runtime);
+        self.settle_on_drop(WriterRequest::ReattachCommit { attempt, admitted }, runtime);
     }
 
-    /// Enqueue `requests` in order, synchronously while the channel has room.
-    /// The first that does not fit, and everything after it, go to ONE spawned
-    /// task that sends them in the same order.
-    fn enqueue_on_drop(&self, requests: Vec<WriterRequest>, runtime: &tokio::runtime::Handle) {
-        let mut requests = requests.into_iter();
-        while let Some(request) = requests.next() {
-            match self.tx.try_send(request) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => return,
-                Err(mpsc::error::TrySendError::Full(request)) => {
-                    let writer = self.clone();
-                    let rest: Vec<WriterRequest> =
-                        std::iter::once(request).chain(requests).collect();
-                    runtime.spawn(async move {
-                        for request in rest {
-                            if writer.tx.send(request).await.is_err() {
-                                return;
-                            }
-                        }
-                    });
-                    return;
-                }
+    /// Enqueue a dropped reattach's settlement synchronously while the
+    /// channel has room, so it lands ahead of anything a later attempt could
+    /// enqueue. Otherwise it is posted to [`Verdicts`], which no later claiming
+    /// read can overtake and the writer serves even if the spawned flush never
+    /// runs.
+    fn settle_on_drop(&self, request: WriterRequest, runtime: &tokio::runtime::Handle) {
+        match self.tx.try_send(request) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(request)) => {
+                self.verdicts.post(request);
+                let writer = self.clone();
+                runtime.spawn(async move {
+                    writer.verdicts.flush(&writer.tx).await;
+                });
             }
         }
     }
 
+    /// [`Self::reattach_insert_at`] for a scope never retired: its lifecycle
+    /// epoch is still the registry's initial one.
+    #[cfg(test)]
     pub(crate) async fn reattach_insert(
         &self,
         attempt: crate::engine::ReattachAttempt,
+        cursor: ChangeCursor,
+        lineage: Option<crate::cursor::LineageId>,
+    ) -> Result<(), Error> {
+        self.reattach_insert_at(
+            attempt,
+            crate::cursor::LifecycleEpoch::for_test(0),
+            cursor,
+            lineage,
+        )
+        .await
+    }
+
+    /// Make `cursor` durable as `attempt`'s provisional row, established
+    /// under the scope's lifecycle `epoch`.
+    pub(crate) async fn reattach_insert_at(
+        &self,
+        attempt: crate::engine::ReattachAttempt,
+        epoch: crate::cursor::LifecycleEpoch,
         cursor: ChangeCursor,
         lineage: Option<crate::cursor::LineageId>,
     ) -> Result<(), Error> {
@@ -465,6 +601,7 @@ impl WriterHandle {
         self.tx
             .send(WriterRequest::ReattachInsert {
                 attempt,
+                epoch,
                 cursor,
                 lineage,
                 done,
@@ -523,33 +660,13 @@ impl WriterHandle {
         }
     }
 
-    /// Delete `scope`'s row if `attempt` still owns it provisionally.
-    pub(crate) async fn reattach_discard(
-        &self,
-        attempt: crate::engine::ReattachAttempt,
-        scope: CursorScope,
-    ) {
-        let (done, recv) = oneshot::channel();
-        if self
-            .tx
-            .send(WriterRequest::ReattachDiscard {
-                attempt,
-                scope,
-                done,
-            })
-            .await
-            .is_ok()
-        {
-            let _ = recv.await;
-        }
-    }
-
     pub(crate) async fn reattach_commit(
         &self,
         attempt: crate::engine::ReattachAttempt,
+        admitted: HashSet<CursorScope>,
     ) -> Result<(), Error> {
         self.tx
-            .send(WriterRequest::ReattachCommit { attempt })
+            .send(WriterRequest::ReattachCommit { attempt, admitted })
             .await
             .map_err(|_| Error::ShuttingDown)
     }

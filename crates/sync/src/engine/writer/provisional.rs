@@ -21,12 +21,15 @@ pub(super) type ProvisionalMap = HashMap<CursorScope, ProvisionalRow>;
 pub(super) struct ProvisionalRow {
     pub(super) attempt: crate::engine::ReattachAttempt,
     pub(super) cursor: ChangeCursor,
-    /// The attempt's cutover refused this scope (it was retired after the
-    /// insert) and its discard has not deleted the row yet. Such a row is
-    /// never promoted by the attempt's commit and never handed to a read,
-    /// claiming one included: it is a cursor of a deleted or quarantined
-    /// scope, kept only until a delete succeeds - a retried discard, or the
-    /// purge the retirement owes.
+    /// The scope's lifecycle epoch the row was established under. A claiming
+    /// read made under another epoch never adopts the row (`ReattachClaim`).
+    pub(super) epoch: crate::cursor::LifecycleEpoch,
+    /// The attempt's commit did not admit this scope (its cutover refused or
+    /// never staged it) and the commit's delete has not removed the row yet.
+    /// Such a row is never promoted and never handed to a read, claiming one
+    /// included, kept only until a delete succeeds - a later attempt's
+    /// abort-owned overwrite and its settlement, or the purge a retirement
+    /// owes.
     pub(super) refused: bool,
 }
 
@@ -49,6 +52,7 @@ impl Writer {
     pub(super) async fn reattach_insert(
         &mut self,
         attempt: crate::engine::ReattachAttempt,
+        epoch: crate::cursor::LifecycleEpoch,
         cursor: ChangeCursor,
         done: oneshot::Sender<Result<(), Error>>,
     ) {
@@ -121,6 +125,7 @@ impl Writer {
                 ProvisionalRow {
                     attempt,
                     cursor,
+                    epoch,
                     refused: false,
                 },
             );
@@ -159,21 +164,26 @@ impl Writer {
         }
         let _ = done.send(());
     }
-    pub(super) async fn reattach_discard(
+    pub(super) async fn reattach_commit(
         &mut self,
         attempt: crate::engine::ReattachAttempt,
-        scope: CursorScope,
-        done: oneshot::Sender<()>,
+        admitted: &HashSet<CursorScope>,
     ) {
-        if let Some(row) = self
-            .provisional
-            .rows
-            .get_mut(&scope)
-            .filter(|row| row.attempt == attempt)
-        {
+        let mut rejected = Vec::new();
+        self.provisional.rows.retain(|scope, row| {
+            if row.attempt != attempt || row.refused {
+                return true;
+            }
+            if admitted.contains(scope) {
+                return false;
+            }
             // Marked before the delete, so a failed delete still leaves the
-            // row outside the commit's promotion and every read.
+            // row outside every promotion and every read.
             row.refused = true;
+            rejected.push(scope.clone());
+            true
+        });
+        for scope in rejected {
             match self
                 .store
                 .delete_change_cursor(&self.account_id, &scope)
@@ -182,29 +192,23 @@ impl Writer {
                 Ok(()) => {
                     self.provisional.rows.remove(&scope);
                 }
-                // Left provisional and refused: the commit does not promote
-                // it, no read is handed it, and the purge the retirement owes
-                // deletes it.
+                // Left provisional and refused: nothing promotes it, no read
+                // is handed it, and a later attempt's insert or a
+                // retirement's purge replaces or deletes it.
                 Err(error) => tracing::warn!(
                     target: "bifrost.sync.reopen",
                     account = ?self.account_id,
                     scope = ?scope,
                     error = %error,
-                    "failed to discard a reattach cursor its cutover refused"
+                    "failed to delete a reattach cursor its cutover did not install"
                 ),
             }
         }
-        let _ = done.send(());
-    }
-    pub(super) async fn reattach_commit(&mut self, attempt: crate::engine::ReattachAttempt) {
-        let provisional = &mut self.provisional.rows;
-
-        provisional.retain(|_, row| row.attempt != attempt || row.refused);
     }
     pub(super) async fn get_change_cursor(
         &mut self,
         scope: CursorScope,
-        claim_for: Option<crate::engine::ReattachAttempt>,
+        claim_for: Option<super::ReattachClaim>,
     ) -> Result<Option<ChangeCursor>, super::ChangeRead> {
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
@@ -259,10 +263,15 @@ impl Writer {
             && let Some(row) = provisional.get_mut(&scope)
         {
             match claim_for {
-                // A refused row is a retired scope's cursor: never resumed.
+                // A refused row is one no installed topology stands behind:
+                // never resumed.
                 _ if row.refused => result = Ok(None),
+                // A row of a lifecycle retired since it was written: seen as
+                // absent and left with its owner, whose settlement (or the
+                // retirement's purge, or this attempt's own insert) removes it.
+                Some(claim) if claim.epoch != row.epoch => result = Ok(None),
                 // The row is unchanged; only its owner moves.
-                Some(attempt) => row.attempt = attempt,
+                Some(claim) => row.attempt = claim.attempt,
                 None => result = Ok(None),
             }
         }

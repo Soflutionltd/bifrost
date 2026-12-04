@@ -313,6 +313,14 @@ pub(in crate::engine) async fn reattach_account_paced(
             // settles it. An abort with nothing owned is a no-op.
             guard.rollback_owed = true;
             let mut walk_fence = ctx.coverage.scope_fence(scope);
+            // The fence first, then the epoch, as the retry below reads them:
+            // a retirement bumps the epoch before it raises the fence, so a
+            // deletion landing between the epoch read above and this fence
+            // read is caught here, rather than walking under its fence with
+            // the epoch it retired.
+            if ctx.cursors.lifecycle_epoch(scope) != epoch {
+                continue;
+            }
             let mut result = Err(Error::Superseded);
             let mut purge = PurgeEvidence::None;
             // Twice at most. This attempt holds the reopen lock, so no reset
@@ -335,7 +343,10 @@ pub(in crate::engine) async fn reattach_account_paced(
                     Arc::clone(&ctx.coverage),
                     false,
                     &ctx.shutdown,
-                    Some(guard.attempt),
+                    Some(crate::engine::writer::ReattachClaim {
+                        attempt: guard.attempt,
+                        epoch,
+                    }),
                     ctx,
                     pacing,
                     &mut walk_fence,
@@ -631,12 +642,18 @@ pub(in crate::engine) async fn reattach_account_paced(
                 // A scope retired since its establishment is refused at the
                 // cutover; do not make its cursor durable first. A retirement
                 // landing after this check is the cutover's to refuse, and its
-                // row is discarded there (or purged by the retirement).
+                // row is deleted by the commit (or purged by the retirement).
+                // A process exit before either keeps the row. That window is
+                // not this insert's to close: a retirement is in memory until
+                // the writer records its purge mark, and a live
+                // `PersistEstablished` or an acknowledgement queued ahead of
+                // the same deletion leaves the same durable row. Closing it
+                // needs the retirement made durable ahead of every queued write.
                 if ctx.cursors.lifecycle_epoch(&cursor.scope) != *epoch {
                     continue;
                 }
                 ctx.writer
-                    .reattach_insert(attempt, cursor.clone(), *lineage)
+                    .reattach_insert_at(attempt, *epoch, cursor.clone(), *lineage)
                     .await?;
             }
             Ok::<(), Error>(())
@@ -767,22 +784,40 @@ pub(in crate::engine) async fn reattach_account_paced(
             // OLD account (the replacement is live) and promote the provisional
             // rows instead of rolling them back.
             guard.swapped(Arc::clone(previous.account()));
+            // The established scopes whose staged cursor wins the swap: kept,
+            // and not displaced by a live cursor the swap overlays. Only their
+            // rows are promoted by the commit; every other row this attempt
+            // owns (a refused scope's, or one it claimed and then installed
+            // nothing for) is deleted there.
+            let admitted = std::cell::RefCell::new(HashSet::new());
             let refused =
                 ctx.cursors
                     .replace_topology_admitting(&staged, |scope, live_has_cursor| {
                         if carried.contains(scope) {
                             live_has_cursor
                         } else if let Some(epoch) = established_at.get(scope) {
-                            ctx.cursors.lifecycle_epoch(scope) == *epoch
+                            let keep = ctx.cursors.lifecycle_epoch(scope) == *epoch;
+                            if keep && !live_has_cursor {
+                                admitted.borrow_mut().insert(scope.clone());
+                            }
+                            keep
                         } else {
                             true
                         }
                     });
+            // In the swap's own synchronous step: a drop from here on commits
+            // with this set.
+            guard.admitted = admitted.into_inner();
+            for scope in &refused {
+                tracing::info!(
+                    target: "bifrost.sync.reopen",
+                    account = ?&ctx.account_id,
+                    scope = ?scope,
+                    "scope retired during reopen; its staged cursor was not installed"
+                );
+            }
             // A reopened mailbox name can name a different folder. Let the
             // consumer assert interest after seeing the replacement topology.
-            // In the swap's own synchronous step: a drop from here on commits,
-            // and must discard these rows ahead of that commit.
-            guard.refused = refused;
             viewed.clear();
             (installed_generation, previous)
         };
@@ -924,9 +959,9 @@ pub(in crate::engine) async fn reattach_account_paced(
         // to the replacement handle - no await belongs between the topology swap
         // and the bump that publishes it.
         //
-        // A scope the cutover refused (`guard.refused`) has the row this
-        // attempt inserted for it discarded first, so the commit does not
-        // promote a cursor of a deleted or quarantined scope.
+        // Only the scopes the cutover installed (`guard.admitted`) are
+        // promoted; the commit deletes every other row this attempt owns, so
+        // it never promotes a cursor of a deleted or quarantined scope.
         commit_reattach_inserts(ctx, &mut guard).await;
 
         // Delete vanished-scope rows only now that the cutover is committed.

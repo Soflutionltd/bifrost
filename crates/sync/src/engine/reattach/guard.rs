@@ -78,7 +78,9 @@ pub(super) async fn unwind_replacement_subscriptions(
 /// On drop, the writer request is enqueued SYNCHRONOUSLY with `try_send`: it
 /// lands in the writer's queue ahead of anything a later reattach could insert,
 /// which a spawned task would not guarantee, and the abort only ever deletes rows
-/// still provisional. A full channel falls back to a spawned send. Then a task is
+/// still provisional. On a full channel the request is posted to the writer's
+/// verdicts, which no later claiming read can overtake and which the writer
+/// serves even if no task ever delivers it (see `writer::Verdicts`). Then a task is
 /// spawned to delete the remaining `live` handles on the replacement (the only
 /// account that can be trusted to know them), record every refusal as an orphan,
 /// and close what is owed. The runtime captured at construction owns this
@@ -113,11 +115,12 @@ pub(in crate::engine) struct ReattachGuard {
     close_owed: Option<Arc<dyn Account>>,
     pub(super) rollback_owed: bool,
     pub(super) commit_owed: bool,
-    /// Scopes the cutover refused (retired after their establishment), set in
-    /// the same synchronous step as the swap. Their rows are discarded ahead of
-    /// the commit, on a drop as on the ordinary path, so the commit never
-    /// promotes a cursor of a deleted or quarantined scope.
-    pub(super) refused: Vec<CursorScope>,
+    /// The established scopes whose staged cursor the cutover installed, set
+    /// in the same synchronous step as the swap. The commit promotes only
+    /// these of the attempt's rows and deletes the rest, on a drop as on the
+    /// ordinary path, so it never promotes a cursor of a deleted or
+    /// quarantined scope, or a row the attempt claimed and then skipped.
+    pub(super) admitted: HashSet<CursorScope>,
     /// Bound on each subscription delete a dropped reattach's cleanup runs,
     /// so a wedged delete cannot keep the owed close from ever starting.
     delete_wait: Duration,
@@ -157,7 +160,7 @@ impl ReattachGuard {
             live: Vec::new(),
             rollback_owed: false,
             commit_owed: false,
-            refused: Vec::new(),
+            admitted: HashSet::new(),
             delete_wait: ctx.close_wait,
         }
     }
@@ -266,12 +269,12 @@ impl Drop for ReattachGuard {
     fn drop(&mut self) {
         if self.rollback_owed {
             self.writer
-                .settle_reattach_on_drop(self.attempt, false, &self.runtime);
+                .abort_reattach_on_drop(self.attempt, &self.runtime);
         }
         if self.commit_owed {
             self.writer.commit_reattach_on_drop(
                 self.attempt,
-                std::mem::take(&mut self.refused),
+                std::mem::take(&mut self.admitted),
                 &self.runtime,
             );
         }
@@ -474,7 +477,8 @@ pub(super) async fn rollback_reattach_inserts(
     guard.rollback_owed = false;
 }
 
-/// Promote this reattach's provisional rows to ordinary durable state.
+/// Promote this reattach's provisional rows that its cutover installed to
+/// ordinary durable state, and delete the rest it owns.
 ///
 /// Called after the cutover commits, past the last point an abort can occur.
 /// Without it the scopes stay marked provisional and the NEXT reattach's abort
@@ -482,22 +486,16 @@ pub(super) async fn rollback_reattach_inserts(
 ///
 /// The guard's `commit_owed` is cleared once the request is enqueued (a
 /// `reattach_commit` is only a channel send), so a drop parked while the
-/// channel is full still promotes the rows.
+/// channel is full still settles the rows, through the writer's posted
+/// verdicts, ahead of any later attempt's claiming read.
 pub(super) async fn commit_reattach_inserts(ctx: &RecoveryContext<'_>, guard: &mut ReattachGuard) {
-    // Discards first, each awaited. A drop parked in one leaves `refused`
-    // and `commit_owed` set, and the guard re-sends every discard ahead of
-    // the commit (a repeated discard is harmless).
-    for scope in guard.refused.clone() {
-        tracing::info!(
-            target: "bifrost.sync.reopen",
-            account = ?&ctx.account_id,
-            scope = ?scope,
-            "scope retired during reopen; its staged cursor was not installed"
-        );
-        ctx.writer.reattach_discard(guard.attempt, scope).await;
-    }
-    guard.refused.clear();
-    if ctx.writer.reattach_commit(guard.attempt).await.is_err() {
+    let admitted = guard.admitted.clone();
+    if ctx
+        .writer
+        .reattach_commit(guard.attempt, admitted)
+        .await
+        .is_err()
+    {
         tracing::error!(
             target: "bifrost.sync.reopen",
             account = ?&ctx.account_id,

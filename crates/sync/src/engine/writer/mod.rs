@@ -21,9 +21,11 @@ use crate::{AckOutcome, AckRejection, CompletionRefusal};
 
 pub(crate) use handle::WeakWriter;
 pub use handle::WriterHandle;
+pub(crate) use handle::WriterInbox;
 use ledger_ops::persist_ledger_only;
 pub(crate) use protocol::{
-    AckRequest, BeginFailure, ChangeRead, OperatorDecision, ScopeReset, WriterRequest,
+    AckRequest, BeginFailure, ChangeRead, OperatorDecision, ReattachClaim, ScopeReset,
+    WriterRequest,
 };
 use provisional::{ProvisionalMap, ProvisionalRows};
 use repair::RepairPairing;
@@ -70,8 +72,9 @@ pub(crate) async fn ack_writer(
     store: Arc<DynCheckpointStore>,
     control: SyncControl,
     coverage: Arc<PendingCoverage>,
-    mut rx: mpsc::Receiver<WriterRequest>,
+    inbox: impl Into<WriterInbox>,
 ) {
+    let WriterInbox { mut rx, verdicts } = inbox.into();
     let mut writer = Writer {
         account_id,
         store,
@@ -86,7 +89,29 @@ pub(crate) async fn ack_writer(
         latched_purges: HashSet::new(),
         lineages: HashMap::new(),
     };
-    while let Some(request) = rx.recv().await {
+    // A posted verdict (see `Verdicts`) is served when the channel has
+    // nothing ready, and whatever is left once it closes, so a verdict whose
+    // flusher never ran is still applied before this attachment ends.
+    loop {
+        let request = tokio::select! {
+            biased;
+            request = rx.recv() => match request {
+                Some(request) => request,
+                None => break,
+            },
+            () = verdicts.posted() => {
+                // A woken post never starves the runtime: the synchronous
+                // take below would otherwise keep serving ready work.
+                tokio::task::consume_budget().await;
+                match verdicts.next(&mut rx) {
+                    Some(request) => request,
+                    None => continue,
+                }
+            }
+        };
+        writer.dispatch(request).await;
+    }
+    while let Some(request) = verdicts.take() {
         writer.dispatch(request).await;
     }
     writer.flush_owed_purges().await;
@@ -399,6 +424,7 @@ impl Writer {
             WriterRequest::Ack(req) => self.ack(req).await,
             WriterRequest::ReattachInsert {
                 attempt,
+                epoch,
                 cursor,
                 lineage,
                 done,
@@ -406,7 +432,7 @@ impl Writer {
                 if let Some(refusal) = self.lineage_mismatch(&cursor.scope, lineage).await {
                     let _ = done.send(Err(refusal));
                 } else {
-                    self.reattach_insert(attempt, cursor, done).await;
+                    self.reattach_insert(attempt, epoch, cursor, done).await;
                 }
             }
             WriterRequest::LoadLineage { scope, done } => {
@@ -468,12 +494,9 @@ impl Writer {
             WriterRequest::ReattachAbort { attempt, done } => {
                 self.reattach_abort(attempt, done).await;
             }
-            WriterRequest::ReattachDiscard {
-                attempt,
-                scope,
-                done,
-            } => self.reattach_discard(attempt, scope, done).await,
-            WriterRequest::ReattachCommit { attempt } => self.reattach_commit(attempt).await,
+            WriterRequest::ReattachCommit { attempt, admitted } => {
+                self.reattach_commit(attempt, &admitted).await;
+            }
             WriterRequest::GetLedger { done } => self.get_ledger(done).await,
             WriterRequest::GetBackfill { scope, done } => self.get_backfill(scope, done).await,
             WriterRequest::GetChangeCursor {
@@ -484,8 +507,12 @@ impl Writer {
                 let read = self.get_change_cursor(scope, claim_for).await;
                 let _ = done.send(read.map_err(ChangeRead::into_error));
             }
-            WriterRequest::GetChangeCursorClassified { scope, done } => {
-                let _ = done.send(self.get_change_cursor(scope, None).await);
+            WriterRequest::GetChangeCursorClassified {
+                scope,
+                claim_for,
+                done,
+            } => {
+                let _ = done.send(self.get_change_cursor(scope, claim_for).await);
             }
             WriterRequest::PersistEstablished { cursor, done } => {
                 self.persist_established(cursor, done).await;

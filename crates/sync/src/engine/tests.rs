@@ -2766,6 +2766,7 @@ async fn an_aborted_reattach_spares_a_cursor_an_ack_has_claimed() {
         let (done, wait) = oneshot::channel();
         tx.send(WriterRequest::ReattachInsert {
             attempt: crate::engine::ReattachAttempt::for_test(1),
+            epoch: crate::cursor::LifecycleEpoch::for_test(0),
             cursor: cursor(name),
             lineage: None,
             done,
@@ -2833,6 +2834,9 @@ struct ProvisionalWriter {
     store: Arc<DynCheckpointStore>,
     tx: mpsc::Sender<WriterRequest>,
     task: tokio::task::JoinHandle<()>,
+    /// Every scope inserted, which a commit admits: these tests model a
+    /// cutover that installed every row its attempt owns.
+    inserted: std::sync::Mutex<std::collections::HashSet<CursorScope>>,
 }
 
 impl ProvisionalWriter {
@@ -2859,6 +2863,7 @@ impl ProvisionalWriter {
             store,
             tx,
             task,
+            inserted: std::sync::Mutex::default(),
         }
     }
 
@@ -2868,10 +2873,15 @@ impl ProvisionalWriter {
 
     async fn insert(&self, attempt: crate::engine::ReattachAttempt, name: &str) {
         use bifrost_types::{ChangeCursor, OpaqueChangeState, ProtocolKind};
+        self.inserted
+            .lock()
+            .expect("poisoned")
+            .insert(Self::scope(name));
         let (done, wait) = oneshot::channel();
         self.tx
             .send(WriterRequest::ReattachInsert {
                 attempt,
+                epoch: crate::cursor::LifecycleEpoch::for_test(0),
                 cursor: ChangeCursor {
                     scope: Self::scope(name),
                     server_state: OpaqueChangeState {
@@ -2900,8 +2910,9 @@ impl ProvisionalWriter {
     }
 
     async fn commit(&self, attempt: crate::engine::ReattachAttempt) {
+        let admitted = self.inserted.lock().expect("poisoned").clone();
         self.tx
-            .send(WriterRequest::ReattachCommit { attempt })
+            .send(WriterRequest::ReattachCommit { attempt, admitted })
             .await
             .expect("writer alive");
     }
@@ -2911,7 +2922,10 @@ impl ProvisionalWriter {
         self.tx
             .send(WriterRequest::GetChangeCursor {
                 scope: Self::scope(name),
-                claim_for,
+                claim_for: claim_for.map(|attempt| crate::engine::writer::ReattachClaim {
+                    attempt,
+                    epoch: crate::cursor::LifecycleEpoch::for_test(0),
+                }),
                 done,
             })
             .await
@@ -3639,7 +3653,7 @@ async fn failed_scope_reset_ownership_case(fail_ledger: bool, transfer: bool) {
         let (done, wait) = oneshot::channel();
         tx.send(WriterRequest::GetChangeCursor {
             scope: email_scope(),
-            claim_for: Some(crate::engine::ReattachAttempt::for_test(8)),
+            claim_for: Some(crate::engine::writer::ReattachClaim::for_test(8)),
             done,
         })
         .await
@@ -3967,6 +3981,7 @@ async fn mismatched_ack_scopes_preserve_provisional_ownership_and_checkpoint_row
         let (done, wait) = oneshot::channel();
         tx.send(WriterRequest::ReattachInsert {
             attempt: crate::engine::ReattachAttempt::for_test(1),
+            epoch: crate::cursor::LifecycleEpoch::for_test(0),
             cursor: provisional_cursor.clone(),
             lineage: None,
             done,
@@ -4086,7 +4101,7 @@ async fn failed_rollback_ownership_case(transfer: bool) {
         let (done, wait) = oneshot::channel();
         tx.send(WriterRequest::GetChangeCursor {
             scope: email_scope(),
-            claim_for: Some(crate::engine::ReattachAttempt::for_test(8)),
+            claim_for: Some(crate::engine::writer::ReattachClaim::for_test(8)),
             done,
         })
         .await
@@ -4337,7 +4352,10 @@ async fn departed_writer_is_shutdown_for_reads_and_writes() {
     ));
     assert!(matches!(
         writer
-            .reattach_commit(crate::engine::ReattachAttempt::for_test(0))
+            .reattach_commit(
+                crate::engine::ReattachAttempt::for_test(0),
+                std::collections::HashSet::new(),
+            )
             .await,
         Err(Error::ShuttingDown)
     ));

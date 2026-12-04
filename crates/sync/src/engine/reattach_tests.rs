@@ -612,7 +612,7 @@ async fn writer_boundary_case(stored_inventory: bool, exhaust: bool) {
         _ = &mut establish => panic!("establishment must await writer response"),
         request = writer_rx.recv() => request.expect("cursor read"),
     };
-    let WriterRequest::GetChangeCursor { done, .. } = request else {
+    let WriterRequest::GetChangeCursorClassified { done, .. } = request else {
         panic!("cursor read")
     };
     // Admission now follows the stored-cursor read, so a hold that elapsed
@@ -672,7 +672,7 @@ async fn unreadable_stored_envelope_returns_error_without_reset_request() {
         Arc::clone(&ctx.coverage),
         false,
         &ctx.shutdown,
-        Some(crate::engine::ReattachAttempt::for_test(44)),
+        Some(crate::engine::writer::ReattachClaim::for_test(44)),
         &ctx,
         &mut pacing,
         &mut walk_fence,
@@ -684,7 +684,7 @@ async fn unreadable_stored_envelope_returns_error_without_reset_request() {
         request = writer_rx.recv() => request.expect("stored cursor read"),
         _result = &mut establish => panic!("establishment finished before reading the cursor"),
     };
-    let WriterRequest::GetChangeCursor {
+    let WriterRequest::GetChangeCursorClassified {
         scope,
         claim_for,
         done,
@@ -695,7 +695,7 @@ async fn unreadable_stored_envelope_returns_error_without_reset_request() {
     assert_eq!(scope, SCOPE);
     assert_eq!(
         claim_for,
-        Some(crate::engine::ReattachAttempt::for_test(44))
+        Some(crate::engine::writer::ReattachClaim::for_test(44))
     );
     done.send(Ok(Some(invalid))).expect("answer cursor read");
 
@@ -2034,7 +2034,10 @@ async fn an_establishment_waits_for_the_scope_owner_before_it_reads_or_walks() {
         _ = &mut establish => panic!("establishment must read the stored cursor first"),
         request = writer_rx.recv() => request.expect("cursor read"),
     };
-    assert!(matches!(request, WriterRequest::GetChangeCursor { .. }));
+    assert!(matches!(
+        request,
+        WriterRequest::GetChangeCursorClassified { .. }
+    ));
 }
 
 #[tokio::test(start_paused = true)]
@@ -2988,4 +2991,149 @@ async fn a_persistent_recreate_fault_degrades_the_final_restart_attempt() {
         .collect();
     assert_eq!(rows, vec![vec![SCOPE], vec![NEVER_COVERED]]);
     fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
+type StoreFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// An in-memory store whose change-cursor delete fails while `fail` is set.
+struct RefusingDeleteStore {
+    inner: Arc<crate::cursor::InMemoryCheckpointStore>,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::cursor::CheckpointStore for RefusingDeleteStore {
+    crate::delegate_scope_lineage!(inner);
+
+    fn clear_account_checkpoints<'a>(
+        &'a self,
+        account: &'a AccountId,
+        ledger: crate::cursor::DebtLedger,
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        self.inner.clear_account_checkpoints(account, ledger)
+    }
+
+    fn apply_transition<'a>(
+        &'a self,
+        account: &'a AccountId,
+        transition: crate::cursor::store::CheckpointTransition,
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        self.inner.apply_transition(account, transition)
+    }
+
+    fn get_change_cursor<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> StoreFuture<'a, Result<Option<ChangeCursor>, Error>> {
+        self.inner.get_change_cursor(account, scope)
+    }
+
+    fn get_backfill<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> StoreFuture<'a, Result<Option<bifrost_types::BackfillCheckpoint>, Error>> {
+        self.inner.get_backfill(account, scope)
+    }
+
+    fn put_ledger<'a>(
+        &'a self,
+        account: &'a AccountId,
+        ledger: crate::cursor::DebtLedger,
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        self.inner.put_ledger(account, ledger)
+    }
+
+    fn get_ledger<'a>(
+        &'a self,
+        account: &'a AccountId,
+    ) -> StoreFuture<'a, Result<crate::cursor::DebtLedger, Error>> {
+        self.inner.get_ledger(account)
+    }
+
+    fn delete_change_cursor<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(Error::CheckpointStore("delete refused".into())) });
+        }
+        self.inner.delete_change_cursor(account, scope)
+    }
+
+    fn delete_backfill<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        self.inner.delete_backfill(account, scope)
+    }
+}
+
+/// A folder the first account never discovered, whose durable change-lane
+/// purge mark the store refuses to settle, does not fail a reattach that
+/// discovers it: the replacement cuts over with its sibling, the folder is
+/// neither resumed nor walked, and the restart staged for it establishes it
+/// fresh once the store lets the purge land. Bites: answering the refused
+/// settle as an ordinary read failure fails the reattach.
+#[tokio::test(start_paused = true)]
+async fn a_refused_purge_at_a_reattach_stages_only_its_own_folder() {
+    use crate::cursor::CheckpointStore;
+    let folder = |name: &str| CursorScope::Folder(bifrost_types::FolderId(name.into()));
+    let (blocked, sibling) = (folder("blocked"), folder("sibling"));
+    let inner = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let id = AccountId("repair".into());
+    inner
+        .put_change_cursor(&id, common::cursor_for(&blocked, b"condemned"))
+        .await
+        .expect("seed row");
+    let mut ledger = inner.get_ledger(&id).await.expect("ledger");
+    ledger.owe_purge(&blocked, crate::cursor::PurgeLane::Change);
+    inner.put_ledger(&id, ledger).await.expect("seed mark");
+
+    let walking = |scopes: Vec<CursorScope>| {
+        let mut account = common::StubAccount::new(scopes);
+        account.establishment = |_| CursorEstablishment::EstablishViaInventory;
+        account.inventory_hook = Some(common::establishing_inventory());
+        account.resume_inventory = true;
+        Arc::new(account)
+    };
+    let next = walking(vec![blocked.clone(), sibling.clone()]);
+    let engine = SyncEngine::builder()
+        .checkpoints(Arc::new(RefusingDeleteStore {
+            inner: Arc::clone(&inner),
+            fail: Arc::clone(&fail),
+        }))
+        .build()
+        .expect("engine");
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![
+                walking(vec![sibling.clone()]),
+                Arc::clone(&next),
+            ])),
+        )
+        .await
+        .expect("attach");
+    let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+    let _consumer = engine.account_changes_stream(&id).expect("subscribe");
+    step(1).await;
+
+    engine.reattach(&id).await.expect("cutover");
+    step(1).await;
+    assert!(slot.cursors.snapshot(&blocked).is_none());
+    assert_eq!(next.inventory_resume_calls.load(Ordering::SeqCst), 0);
+    let walks = next.inventory_calls.load(Ordering::SeqCst);
+
+    fail.store(false, Ordering::SeqCst);
+    step(31).await;
+    assert!(slot.cursors.snapshot(&blocked).is_some());
+    assert_eq!(next.inventory_resume_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(next.inventory_calls.load(Ordering::SeqCst), walks + 1);
+    let durable = inner.get_ledger(&id).await.expect("ledger");
+    assert!(!durable.purge_owed(&blocked, crate::cursor::PurgeLane::Change));
+    engine.detach(&id).await.expect("detach");
 }

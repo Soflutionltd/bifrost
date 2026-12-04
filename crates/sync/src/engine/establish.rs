@@ -251,7 +251,7 @@ pub(in crate::engine) async fn run_establish(
     coverage: Arc<PendingCoverage>,
     persist_ready: bool,
     shutdown: &CancellationToken,
-    reattach_attempt: Option<crate::engine::ReattachAttempt>,
+    reattach_attempt: Option<crate::engine::writer::ReattachClaim>,
     ctx: &RecoveryContext<'_>,
     pacing: &mut RepairPacing,
     walk_fence: &mut crate::cursor::ScopeFence,
@@ -285,19 +285,30 @@ pub(in crate::engine) async fn run_establish(
         // scope's recovery) is shown a still-provisional row as absent and
         // establishes fresh; its PersistEstablished then owns the row.
         let stored = match writer
-            .get_change_cursor(scope.clone(), reattach_attempt)
+            .get_change_cursor_classified(scope.clone(), reattach_attempt)
             .await
         {
             Ok(stored) => stored,
+            // The scope owes a change-lane purge the store refused: the row
+            // behind it may still be there and is never read. A fault of this
+            // one folder, not the account, so it is reported as purge
+            // evidence: the caller stages or parks the scope's restart, which
+            // retries the purge, instead of failing every other folder (a
+            // reattach would otherwise fail the replacement and spend the
+            // account's restart budget). The standing rule for initial attach.
+            Err(crate::engine::writer::ChangeRead::PurgeBlocked(error)) => {
+                *purge = PurgeEvidence::Failed;
+                return Err(error);
+            }
             // A replacement can still abort. Never clear an unreadable stored
             // row here: consumer acknowledgements may have advanced the live
             // account, and provisional-row rollback cannot restore that state.
-            Err(Error::SchemaIncompatible) => {
+            Err(crate::engine::writer::ChangeRead::Failed(Error::SchemaIncompatible)) => {
                 return Err(Error::Account(crate::engine_errors::cursor_decode_failure(
                     bifrost_types::AccountOperation::EstablishCursor,
                 )));
             }
-            Err(other) => return Err(other),
+            Err(crate::engine::writer::ChangeRead::Failed(other)) => return Err(other),
         };
         // Durable row classification is local work, not a provider attempt.
         // Diagnose an unreadable row before spending the provider wait budget.
@@ -458,15 +469,19 @@ pub(in crate::engine) async fn run_establish(
     result
 }
 
-/// What an establishment's own restart resets did to the scope's durable row.
+/// What an establishment's own restart resets, and its resume read's settle of
+/// an owed purge, did to the scope's durable row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::engine) enum PurgeEvidence {
-    /// No reset ran.
+    /// No reset ran, and the read found no purge it could not settle.
     None,
     /// The latest reset committed: the condemned row is gone.
     Committed,
-    /// The latest reset failed: the condemned row may still be there, and
-    /// nothing may read it before a purge commits.
+    /// The scope's change row may still be there behind a condemnation or an
+    /// owed purge mark this establishment could not settle (its latest reset
+    /// failed, or the store refused the purge its read owed first), and
+    /// nothing may read it before a purge commits. The restart the caller
+    /// owes for it settles the mark at its own read, then resets.
     Failed,
 }
 
