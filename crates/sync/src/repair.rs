@@ -406,18 +406,15 @@ fn plan_requests(ledger: &DebtLedger, max_requests: usize) -> Vec<PlannedRequest
     ledger
         .repairable()
         .take(max_requests)
-        .filter_map(|entry| {
-            let target = entry.target.clone()?;
-            Some(PlannedRequest {
-                request: InventoryRepairRequest {
-                    attempt: next_repair_attempt(),
-                    key: entry.key.clone(),
-                    domain: entry.domain.clone(),
-                    target,
-                },
-                scope: entry.domain.scope.clone(),
-                binding: entry.repair_binding(),
-            })
+        .map(|candidate| PlannedRequest {
+            request: InventoryRepairRequest {
+                attempt: next_repair_attempt(),
+                key: candidate.key.clone(),
+                domain: candidate.domain.clone(),
+                target: candidate.target.clone(),
+            },
+            scope: candidate.domain.scope.clone(),
+            binding: candidate.binding,
         })
         .collect()
 }

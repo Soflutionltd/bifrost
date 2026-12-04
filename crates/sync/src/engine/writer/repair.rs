@@ -251,7 +251,7 @@ pub(super) async fn apply_repair_resolutions(
                 }
                 candidate.discharge_repaired(
                     &key,
-                    binding.generation(),
+                    binding,
                     crate::cursor::DischargeEvidence::RepairedAndPublished { attempt },
                 );
             }
@@ -265,7 +265,7 @@ pub(super) async fn apply_repair_resolutions(
                 // current consumer state.
                 candidate.discharge_repaired(
                     &key,
-                    binding.generation(),
+                    binding,
                     crate::cursor::DischargeEvidence::ProvedIrrelevant { detail },
                 );
             }
@@ -282,14 +282,7 @@ pub(super) async fn apply_repair_resolutions(
                     candidate.record_attempt(&key, crate::repair::DEFAULT_REPAIR_BUDGET);
                     continue;
                 }
-                apply_replacement(
-                    &mut candidate,
-                    coverage,
-                    &key,
-                    &proof,
-                    binding.generation(),
-                    now,
-                );
+                apply_replacement(&mut candidate, coverage, &key, &proof, binding, now);
             }
             crate::repair::RepairResolution::Deferred { key, .. } => {
                 candidate.record_attempt(&key, crate::repair::DEFAULT_REPAIR_BUDGET);
@@ -308,9 +301,10 @@ fn apply_replacement(
     coverage: &crate::cursor::PendingCoverage,
     key: &bifrost_types::ObligationKey,
     proof: &bifrost_types::RegionRepairProof,
-    generation: crate::cursor::WalkGeneration,
+    binding: crate::cursor::RepairBinding,
     now: i64,
 ) {
+    let generation = binding.generation();
     match proof {
         // The account consumed the exact region its own durable token named and
         // accounted for every result. Identity is what is checked here, not set
@@ -318,22 +312,24 @@ fn apply_replacement(
         bifrost_types::RegionRepairProof::ExactReplay => {
             ledger.discharge_repaired(
                 key,
-                generation,
+                binding,
                 crate::cursor::DischargeEvidence::ProvedIrrelevant {
                     detail: "exact replay of the named region accounted for every result".into(),
                 },
             );
         }
         // Expressible in the lattice, so the engine checks it rather than
-        // taking the account's word.
+        // taking the account's word. Against the observation the request
+        // named, and it closes only that one: another sighting of the key in
+        // a domain this proof does not reach stays owed.
         bifrost_types::RegionRepairProof::CoveredBy { domain } => {
             let covers = ledger
-                .entry(key)
-                .is_some_and(|entry| domain.covers(&entry.domain));
+                .bound_observation(key, binding)
+                .is_some_and(|observation| domain.covers(&observation.domain));
             if covers {
                 ledger.discharge_repaired(
                     key,
-                    generation,
+                    binding,
                     crate::cursor::DischargeEvidence::CoveringWalk {
                         domain: domain.clone(),
                     },
@@ -357,7 +353,7 @@ fn apply_replacement(
             // than the proofs it must outlive.
             coverage.raise_generation_floor(ledger.latest_generation().max(generation));
             let residue = coverage.next_generation();
-            match ledger.replace_obligation(key, proved, residual, generation, residue, now) {
+            match ledger.replace_obligation(key, proved, residual, binding, residue, now) {
                 Ok(crate::cursor::ReplacementProgress::Stalled) => {
                     // Reshaped without improving anything. Charged against the
                     // lineage so an account cannot loop forever by rotating

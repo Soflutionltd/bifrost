@@ -110,7 +110,7 @@ use super::envelope::{
 };
 use super::ledger::{
     BarrierIncident, BarrierPolicy, DebtLedger, DischargeAudit, DischargeEvidence, EntryPolicy,
-    ErrorDigest, LedgerEntry, LineageBudget, OperatorId, ProofStatus, UnixSeconds,
+    ErrorDigest, LedgerEntry, LineageBudget, Observation, OperatorId, ProofStatus, UnixSeconds,
 };
 use crate::error::Error;
 use bifrost_types::wire::ledger::{
@@ -134,7 +134,12 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // Version 21 adds the table of scopes owed a change-cursor purge, after the
 // backfill one. A version-20 row reads it as a copy of the backfill table: a
 // version-20 mark was written by a deletion that owed both rows.
-pub const LEDGER_ENVELOPE_VERSION: u32 = 21;
+// Version 22 gives every entry a list of observations (domain, generation,
+// repair target, error) and a separate generation high-water, so two
+// sightings of a key in disjoint domains are both owed. An older row decodes
+// as one observation at its stored stamp. Unsupported reasons for entries
+// move to record 2, keyed by entry and observation position.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 22;
 const _: () = assert!(LEDGER_ENVELOPE_VERSION >= bifrost_types::wire::ledger::VOCABULARY_VERSION);
 
 /// Lowest ledger envelope version still readable by this engine.
@@ -162,18 +167,33 @@ pub fn encode_ledger(ledger: &DebtLedger) -> Vec<u8> {
     encode_ledger_with_reasons(ledger, encode_unsupported_reason)
 }
 
-/// The pre-v20 layout (no purge table), for tests that build historical rows
-/// by re-labelling a current encoding.
+/// The pre-v20 layout (no purge table, one domain per entry), for tests that
+/// build historical rows by re-labelling it.
 #[cfg(test)]
 fn encode_ledger_before_purges(ledger: &DebtLedger) -> Vec<u8> {
-    encode_ledger_layout(ledger, encode_unsupported_reason, PurgeTables::None)
+    encode_ledger_layout(ledger, encode_unsupported_reason, PurgeTables::None, true)
 }
 
 /// The v20 layout (backfill purge table only), labelled version 20.
 #[cfg(test)]
 fn encode_ledger_v20(ledger: &DebtLedger) -> Vec<u8> {
-    let mut bytes = encode_ledger_layout(ledger, encode_unsupported_reason, PurgeTables::Backfill);
+    let mut bytes = encode_ledger_layout(
+        ledger,
+        encode_unsupported_reason,
+        PurgeTables::Backfill,
+        true,
+    );
     bytes[4..8].copy_from_slice(&20u32.to_le_bytes());
+    bytes
+}
+
+/// The v21 layout (both purge tables, one domain per entry), labelled
+/// version 21.
+#[cfg(test)]
+fn encode_ledger_v21(ledger: &DebtLedger) -> Vec<u8> {
+    let mut bytes =
+        encode_ledger_layout(ledger, encode_unsupported_reason, PurgeTables::Both, true);
+    bytes[4..8].copy_from_slice(&21u32.to_le_bytes());
     bytes
 }
 
@@ -191,13 +211,16 @@ fn encode_ledger_with_reasons(
     ledger: &DebtLedger,
     encode_reason: impl Fn(bifrost_types::UnsupportedReason) -> Option<u8>,
 ) -> Vec<u8> {
-    encode_ledger_layout(ledger, encode_reason, PurgeTables::Both)
+    encode_ledger_layout(ledger, encode_reason, PurgeTables::Both, false)
 }
 
+/// `single_domain` writes the pre-v22 entry layout (and its record-0 reason
+/// keys) from each entry's first observation, for historical-row tests only.
 fn encode_ledger_layout(
     ledger: &DebtLedger,
     encode_reason: impl Fn(bifrost_types::UnsupportedReason) -> Option<u8>,
     purge_tables: PurgeTables,
+    single_domain: bool,
 ) -> Vec<u8> {
     let entries: Vec<&LedgerEntry> = ledger.entries().collect();
     let barriers: Vec<&BarrierIncident> = ledger.barriers().collect();
@@ -213,7 +236,11 @@ fn encode_ledger_layout(
     debug_assert_eq!(out.len(), HEADER_LEN);
 
     for entry in entries {
-        encode_entry(&mut out, entry);
+        if single_domain {
+            encode_single_domain_entry(&mut out, entry);
+        } else {
+            encode_entry(&mut out, entry);
+        }
     }
     for barrier in barriers {
         encode_barrier(&mut out, barrier);
@@ -261,28 +288,46 @@ fn encode_ledger_layout(
     }
     // Optional v15 extension, keyed by record identity so historical digest
     // layouts remain readable. No extension is needed when no reason is known.
+    // Record 0 (an entry's one error) is pre-v22; v22 writes record 2, an
+    // observation named by its entry key and position.
     let reasons: Vec<_> = ledger
         .entries()
-        .filter_map(|entry| {
+        .flat_map(|entry| {
             entry
-                .last_error
-                .unsupported_reason
-                .and_then(&encode_reason)
-                .map(|tag| (0u8, &entry.key, tag))
+                .observations()
+                .iter()
+                .enumerate()
+                .take(if single_domain { 1 } else { usize::MAX })
+                .filter_map(|(index, observation)| {
+                    observation
+                        .last_error
+                        .unsupported_reason
+                        .and_then(&encode_reason)
+                        .map(|tag| {
+                            if single_domain {
+                                (0u8, &entry.key, None, tag)
+                            } else {
+                                (2u8, &entry.key, Some(index), tag)
+                            }
+                        })
+                })
         })
         .chain(ledger.barriers().filter_map(|barrier| {
             barrier
                 .evidence
                 .unsupported_reason
                 .and_then(&encode_reason)
-                .map(|tag| (1u8, &barrier.key, tag))
+                .map(|tag| (1u8, &barrier.key, None, tag))
         }))
         .collect();
     if !reasons.is_empty() {
         write_count(&mut out, reasons.len(), "unsupported reasons");
-        for (record, key, reason) in reasons {
+        for (record, key, index, reason) in reasons {
             out.push(record);
             write_bytes(&mut out, &key.0);
+            if let Some(index) = index {
+                write_count(&mut out, index, "observation index");
+            }
             out.push(reason);
         }
     }
@@ -332,7 +377,7 @@ pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
     let mut entries = BTreeMap::new();
     let mut legacy_attempts = BTreeMap::new();
     for _ in 0..entry_count {
-        let (entry, attempts) = decode_entry(&mut reader)?;
+        let (entry, attempts) = decode_entry(&mut reader, version)?;
         if let Some(attempts) = attempts {
             legacy_attempts.insert(entry.key.clone(), attempts);
         }
@@ -421,12 +466,25 @@ pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
         for _ in 0..count {
             let record = reader.u8()?;
             let key = ObligationKey(reader.bytes()?);
-            if !seen.insert((record, key.clone())) {
+            let index = match record {
+                0 if version < OBSERVATIONS_VERSION => 0,
+                2 if version >= OBSERVATIONS_VERSION => reader.u32()? as usize,
+                0 | 1 => 0,
+                other => return Err(unknown_tag("reason record", other)),
+            };
+            if !seen.insert((record, key.clone(), index)) {
                 return Err(duplicate("unsupported reason"));
             }
             let reason = decode_unsupported_reason(reader.u8()?)?;
             let digest = match record {
-                0 => entries.get_mut(&key).map(|entry| &mut entry.last_error),
+                0 if version < OBSERVATIONS_VERSION => entries
+                    .get_mut(&key)
+                    .and_then(|entry| entry.observations.get_mut(0))
+                    .map(|observation| &mut observation.last_error),
+                2 => entries
+                    .get_mut(&key)
+                    .and_then(|entry| entry.observations.get_mut(index))
+                    .map(|observation| &mut observation.last_error),
                 1 => barriers.get_mut(&key).map(|barrier| &mut barrier.evidence),
                 other => return Err(unknown_tag("reason record", other)),
             }
@@ -497,56 +555,153 @@ fn duplicate(what: &str) -> Error {
 
 // ---------- entries and barriers ----------
 
+/// The first version whose entries carry an observation list.
+const OBSERVATIONS_VERSION: u32 = 22;
+
+// v22: key, observation count, each observation (domain, generation, repair
+// target, error), the entry's generation high-water, proof, policy, parent,
+// first sighting.
 fn encode_entry(out: &mut Vec<u8>, entry: &LedgerEntry) {
     write_bytes(out, &entry.key.0);
-    encode_domain(out, &entry.domain);
+    write_count(out, entry.observations().len(), "observations");
+    for observation in entry.observations() {
+        encode_domain(out, &observation.domain);
+        out.extend_from_slice(&observation.generation.to_le_bytes());
+        encode_repair_target(out, observation.target.as_ref());
+        encode_error(out, &observation.last_error);
+    }
     out.extend_from_slice(&entry.generation.to_le_bytes());
     encode_proof(out, &entry.proof);
     encode_policy(out, &entry.policy);
-    encode_repair_target(out, entry.target.as_ref());
-    match &entry.parent {
+    encode_parent(out, entry.parent.as_ref());
+    out.extend_from_slice(&entry.first_seen_unix_seconds.to_le_bytes());
+}
+
+/// The pre-v22 entry layout, written from the entry's first observation.
+/// Reached only from the historical-row test encoders.
+fn encode_single_domain_entry(out: &mut Vec<u8>, entry: &LedgerEntry) {
+    let observation = &entry.observations()[0];
+    write_bytes(out, &entry.key.0);
+    encode_domain(out, &observation.domain);
+    out.extend_from_slice(&observation.generation.to_le_bytes());
+    encode_proof(out, &entry.proof);
+    encode_policy(out, &entry.policy);
+    encode_repair_target(out, observation.target.as_ref());
+    encode_parent(out, entry.parent.as_ref());
+    out.extend_from_slice(&entry.first_seen_unix_seconds.to_le_bytes());
+    encode_error(out, &observation.last_error);
+}
+
+fn encode_parent(out: &mut Vec<u8>, parent: Option<&ObligationKey>) {
+    match parent {
         None => out.push(0),
         Some(parent) => {
             out.push(1);
             write_bytes(out, &parent.0);
         }
     }
-    out.extend_from_slice(&entry.first_seen_unix_seconds.to_le_bytes());
-    encode_error(out, &entry.last_error);
 }
 
-fn decode_entry(reader: &mut Reader<'_>) -> Result<(LedgerEntry, Option<u32>), Error> {
+fn decode_parent(reader: &mut Reader<'_>) -> Result<Option<ObligationKey>, Error> {
+    match reader.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(ObligationKey(reader.bytes()?))),
+        other => Err(Error::Other(format!(
+            "ledger envelope: unknown parent tag {other}"
+        ))),
+    }
+}
+
+fn decode_entry(
+    reader: &mut Reader<'_>,
+    version: u32,
+) -> Result<(LedgerEntry, Option<u32>), Error> {
+    // Never encoded: a decoded observation is a new incarnation to any repair
+    // result, which binds within one loaded ledger only.
+    let fresh = super::EntryRevision::fresh;
     let key = ObligationKey(reader.bytes()?);
-    let domain = decode_domain(reader)?;
+    if version < OBSERVATIONS_VERSION {
+        // One domain per entry: it decodes as the entry's only observation,
+        // and its stamp is the high-water. Sightings an older binary rebound
+        // over are not in the row and cannot be recovered.
+        let domain = decode_domain(reader)?;
+        let generation = crate::cursor::WalkGeneration::restore(reader.u64()?);
+        let proof = decode_proof(reader)?;
+        let (policy, legacy_attempts) = decode_policy(reader)?;
+        let target = decode_repair_target(reader)?;
+        let parent = decode_parent(reader)?;
+        let first_seen_unix_seconds = reader.i64()?;
+        let last_error = decode_error(reader)?;
+        return Ok((
+            LedgerEntry {
+                key,
+                generation,
+                proof,
+                policy,
+                parent,
+                first_seen_unix_seconds,
+                observations: vec![Observation {
+                    domain,
+                    generation,
+                    target,
+                    last_error,
+                    revision: fresh(),
+                }],
+            },
+            legacy_attempts,
+        ));
+    }
+    let count = reader.u32()? as usize;
+    if count == 0 {
+        return Err(Error::Other(
+            "ledger envelope: an entry with no observation".into(),
+        ));
+    }
+    let mut observations = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        observations.push(Observation {
+            domain: decode_domain(reader)?,
+            generation: crate::cursor::WalkGeneration::restore(reader.u64()?),
+            target: decode_repair_target(reader)?,
+            last_error: decode_error(reader)?,
+            revision: fresh(),
+        });
+    }
+    // Admission coalesces the same evidence, so a row holding it twice was
+    // not written by this engine. Accepting it would plan two repairs for one
+    // sighting and leave a binding to the second copy valid after a
+    // re-sighting refreshed the first.
+    if observations.iter().enumerate().any(|(index, observation)| {
+        observations[..index]
+            .iter()
+            .any(|earlier| earlier.same_evidence(observation))
+    }) {
+        return Err(Error::Other(
+            "ledger envelope: an entry holds the same sighting twice".into(),
+        ));
+    }
     let generation = crate::cursor::WalkGeneration::restore(reader.u64()?);
+    if observations
+        .iter()
+        .any(|observation| observation.generation > generation)
+    {
+        return Err(Error::Other(
+            "ledger envelope: an observation above its entry's high-water".into(),
+        ));
+    }
     let proof = decode_proof(reader)?;
     let (policy, legacy_attempts) = decode_policy(reader)?;
-    let target = decode_repair_target(reader)?;
-    let parent = match reader.u8()? {
-        0 => None,
-        1 => Some(ObligationKey(reader.bytes()?)),
-        other => {
-            return Err(Error::Other(format!(
-                "ledger envelope: unknown parent tag {other}"
-            )));
-        }
-    };
+    let parent = decode_parent(reader)?;
     let first_seen_unix_seconds = reader.i64()?;
-    let last_error = decode_error(reader)?;
     Ok((
         LedgerEntry {
             key,
-            domain,
             generation,
             proof,
             policy,
-            target,
             parent,
             first_seen_unix_seconds,
-            last_error,
-            // Never encoded: a decoded entry is a new incarnation to any repair
-            // result, which binds within one loaded ledger only.
-            revision: super::EntryRevision::fresh(),
+            observations,
         },
         legacy_attempts,
     ))
@@ -1016,6 +1171,61 @@ mod tests {
         assert!(super::decode_unsupported_reason(19).is_err());
     }
 
+    /// A version-21 row holds one domain per entry. It decodes as one
+    /// observation at the stored stamp, which is also the high-water, with
+    /// its record-0 refusal reason on that observation, and re-encodes as the
+    /// current layout.
+    #[test]
+    fn a_v21_entry_migrates_to_one_observation() {
+        let reason = bifrost_types::UnsupportedReason::ForeignScheduledSend;
+        let ledger = refusal_ledger(Some(reason));
+        let restored =
+            decode_ledger(&super::encode_ledger_v21(&ledger)).expect("a v21 row decodes");
+        let entry = restored.entries().next().expect("entry");
+        let original = ledger.entries().next().expect("entry");
+        assert_eq!(entry.observations().len(), 1);
+        let observation = &entry.observations()[0];
+        assert_eq!(observation.domain, original.observations()[0].domain);
+        assert_eq!(observation.generation, entry.generation);
+        assert_eq!(observation.last_error.unsupported_reason, Some(reason));
+        assert_eq!(encode_ledger(&restored), encode_ledger(&ledger));
+    }
+
+    /// A v22 row whose entry carries no observation, or one above its
+    /// high-water, is corrupt rather than migrated.
+    #[test]
+    fn a_v22_entry_must_hold_a_sighting_within_its_high_water() {
+        let ledger = refusal_ledger(None);
+        let bytes = encode_ledger(&ledger);
+        let entry = ledger.entries().next().expect("entry");
+        let count_at = super::HEADER_LEN + 4 + entry.key.0.len();
+        let mut empty = bytes.clone();
+        empty[count_at..count_at + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(decode_ledger(&empty), Err(Error::Other(_))));
+
+        let mut raised = entry.clone();
+        raised.generation = crate::cursor::WalkGeneration::for_test(0);
+        let mut low = Vec::new();
+        super::encode_entry(&mut low, &raised);
+        let mut good = Vec::new();
+        super::encode_entry(&mut good, entry);
+        let at = super::HEADER_LEN;
+        let mut lowered = bytes.clone();
+        lowered.splice(at..at + good.len(), low);
+        assert!(matches!(decode_ledger(&lowered), Err(Error::Other(_))));
+
+        let mut doubled = entry.clone();
+        doubled.observations.push(entry.observations()[0].clone());
+        let mut twice = Vec::new();
+        super::encode_entry(&mut twice, &doubled);
+        let mut duplicated = bytes;
+        duplicated.splice(at..at + good.len(), twice);
+        assert!(
+            matches!(decode_ledger(&duplicated), Err(Error::Other(message)) if message.contains("twice")),
+            "admission coalesces the same sighting, so a row holding it twice is corrupt"
+        );
+    }
+
     #[test]
     fn retired_label_reason_preserves_ledger_records() {
         let ledger = refusal_ledger(Some(bifrost_types::UnsupportedReason::OperationUnavailable));
@@ -1038,10 +1248,7 @@ mod tests {
         assert_eq!(restored.entries().count(), 1);
         assert_eq!(restored.barriers().count(), 1);
         assert_eq!(
-            restored
-                .entries()
-                .next()
-                .expect("entry")
+            restored.entries().next().expect("entry").observations()[0]
                 .last_error
                 .unsupported_reason,
             None
@@ -1064,10 +1271,7 @@ mod tests {
         let encoded = encode_ledger(&current);
         let restored = decode_ledger(&encoded).expect("v15 reasons");
         assert_eq!(
-            restored
-                .entries()
-                .next()
-                .expect("entry")
+            restored.entries().next().expect("entry").observations()[0]
                 .last_error
                 .unsupported_reason,
             Some(reason)
@@ -1086,10 +1290,7 @@ mod tests {
         legacy[4..8].copy_from_slice(&14u32.to_le_bytes());
         let restored = decode_ledger(&legacy).expect("stored v14 ledger");
         assert_eq!(
-            restored
-                .entries()
-                .next()
-                .expect("entry")
+            restored.entries().next().expect("entry").observations()[0]
                 .last_error
                 .unsupported_reason,
             None
@@ -1221,7 +1422,7 @@ mod tests {
                 &root,
                 &[],
                 &[replayable("a"), replayable("b")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&root, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -1246,8 +1447,8 @@ mod tests {
         let entry = ledger.entries().next().expect("one entry");
         let mut prefix = Vec::new();
         super::write_bytes(&mut prefix, &entry.key.0);
-        super::encode_domain(&mut prefix, &entry.domain);
-        prefix.extend_from_slice(&entry.generation.to_le_bytes());
+        super::encode_domain(&mut prefix, &entry.observations()[0].domain);
+        prefix.extend_from_slice(&entry.observations()[0].generation.to_le_bytes());
         super::encode_proof(&mut prefix, &entry.proof);
         let mut bytes = super::encode_ledger_before_purges(ledger);
         let counter_at = super::HEADER_LEN + prefix.len() + 1;
@@ -1333,7 +1534,7 @@ mod tests {
                 &root,
                 &[],
                 &[replayable("a"), replayable("b")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&root, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )

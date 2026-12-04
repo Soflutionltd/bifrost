@@ -1429,6 +1429,7 @@ async fn binding_of(
         .expect("ledger read")
         .entry(key)
         .expect("entry")
+        .observations()[0]
         .repair_binding()
 }
 
@@ -2804,7 +2805,7 @@ async fn a_repair_result_never_closes_evidence_it_was_not_planned_against() {
     let key = bifrost_types::ObligationKey(b"owed".to_vec());
     let erased: Arc<DynCheckpointStore> = Arc::clone(&store) as Arc<DynCheckpointStore>;
     let mut ledger = store.inner.get_ledger(&account).await.expect("seeded");
-    let planned = ledger.entry(&key).expect("owed").repair_binding();
+    let planned = ledger.entry(&key).expect("owed").observations()[0].repair_binding();
     let generation = ledger.entry(&key).expect("owed").generation;
 
     let report = bifrost_types::InventoryCoverageReport::degraded(
@@ -2851,7 +2852,7 @@ async fn a_repair_result_never_closes_evidence_it_was_not_planned_against() {
         "nor charge it"
     );
 
-    let current = ledger.entry(&key).expect("owed").repair_binding();
+    let current = ledger.entry(&key).expect("owed").observations()[0].repair_binding();
     super::repair::apply_repair_resolutions(
         &account,
         &erased,

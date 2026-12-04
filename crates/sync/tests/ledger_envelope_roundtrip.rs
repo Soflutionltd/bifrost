@@ -35,6 +35,13 @@ fn key(name: &str) -> ObligationKey {
     ObligationKey(name.as_bytes().to_vec())
 }
 
+/// The repair binding of an entry holding one sighting.
+fn only_binding(ledger: &DebtLedger, name: &str) -> bifrost_sync::RepairBinding {
+    let entry = ledger.entry(&key(name)).expect("entry");
+    assert_eq!(entry.observations().len(), 1, "one sighting");
+    entry.observations()[0].repair_binding()
+}
+
 /// A richly-decorated error, so the digest is exercised on more than a bare
 /// kind: scope, operation, provider, protocol, telemetry tokens and both
 /// diagnostic visibility tiers all have to come back.
@@ -196,17 +203,28 @@ fn assert_proof_matches(left: &ProofStatus, right: &ProofStatus, what: &str) {
 fn assert_entries_match(left: &LedgerEntry, right: &LedgerEntry) {
     let what = format!("entry {:?}", String::from_utf8_lossy(&left.key.0));
     assert_eq!(left.key, right.key, "{what}: key");
-    assert_eq!(left.domain, right.domain, "{what}: domain");
     assert_eq!(left.generation, right.generation, "{what}: generation");
     assert_eq!(left.policy, right.policy, "{what}: policy");
-    assert_eq!(left.target, right.target, "{what}: repair target");
     assert_eq!(left.parent, right.parent, "{what}: lineage parent");
     assert_eq!(
         left.first_seen_unix_seconds, right.first_seen_unix_seconds,
         "{what}: first seen"
     );
     assert_proof_matches(&left.proof, &right.proof, &what);
-    assert_errors_match(&left.last_error, &right.last_error, &what);
+    assert_eq!(
+        left.observations().len(),
+        right.observations().len(),
+        "{what}: observation count"
+    );
+    for (left, right) in left.observations().iter().zip(right.observations()) {
+        assert_eq!(left.domain, right.domain, "{what}: domain");
+        assert_eq!(
+            left.generation, right.generation,
+            "{what}: sighting generation"
+        );
+        assert_eq!(left.target, right.target, "{what}: repair target");
+        assert_errors_match(&left.last_error, &right.last_error, &what);
+    }
 }
 
 fn assert_barriers_match(left: &BarrierIncident, right: &BarrierIncident) {
@@ -312,7 +330,7 @@ fn exhaustive_ledger() -> DebtLedger {
     );
     assert!(ledger.discharge_repaired(
         &key("repaired-region"),
-        walk_generation(7),
+        only_binding(&ledger, "repaired-region"),
         DischargeEvidence::RepairedAndPublished {
             attempt: RepairAttemptId(42),
         },
@@ -329,7 +347,7 @@ fn exhaustive_ledger() -> DebtLedger {
     );
     assert!(ledger.discharge_repaired(
         &key("irrelevant-object"),
-        walk_generation(7),
+        only_binding(&ledger, "irrelevant-object"),
         DischargeEvidence::ProvedIrrelevant {
             detail: "absent under cursor bridge".into(),
         },
@@ -349,11 +367,38 @@ fn exhaustive_ledger() -> DebtLedger {
             &key("replaced-parent"),
             &[],
             &[object("child-one"), object("child-two")],
-            walk_generation(7),
+            only_binding(&ledger, "replaced-parent"),
             walk_generation(8),
             1_700,
         )
         .expect("replacement accepted");
+
+    // One key seen missing in two disjoint domains: both sightings are owed,
+    // and both must survive the round trip.
+    for (window, at) in [((0, 10), 7), ((30, 90), 8)] {
+        ledger.ingest(
+            &InventoryCoverageReport::degraded(
+                domain(
+                    CoverageCoordinate::TimeRange(
+                        bifrost_types::TimeWindow::new(Some(window.0), Some(window.1))
+                            .expect("ordered window"),
+                    ),
+                    SnapshotIdentity::unstable(),
+                ),
+                vec![object("two-sightings")],
+            ),
+            walk_generation(at),
+            1_750,
+        );
+    }
+    assert_eq!(
+        ledger
+            .entry(&key("two-sightings"))
+            .expect("owed")
+            .observations()
+            .len(),
+        2
+    );
 
     // A barrier crossed by an operator waiver, which is the only path to an
     // entry with NO repair target.
@@ -580,6 +625,7 @@ fn repair_targets_survive_in_both_shapes() {
         restored
             .entry(&key("retrying-object"))
             .expect("object entry")
+            .observations()[0]
             .target,
         Some(InventoryRepairTarget::Object {
             id: ObjectId("retrying-object".into()),
@@ -590,6 +636,7 @@ fn repair_targets_survive_in_both_shapes() {
         restored
             .entry(&key("repaired-region"))
             .expect("region entry")
+            .observations()[0]
             .target,
         Some(InventoryRepairTarget::Region {
             replay: b"replay-token".to_vec(),
@@ -599,6 +646,7 @@ fn repair_targets_survive_in_both_shapes() {
         restored
             .entry(&key("crossed-barrier"))
             .expect("crossed barrier entry")
+            .observations()[0]
             .target,
         None,
         "a crossed barrier has no repair path; inventing one would be worse than none"

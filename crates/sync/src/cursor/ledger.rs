@@ -467,26 +467,29 @@ impl ErrorDigest {
 }
 
 /// One obligation as the engine tracks it over time.
+///
+/// The KEY owns identity, policy and lineage; what is owed is the list of
+/// [`Observation`]s, each one sighting of the gap in one domain. An entry is
+/// open while any observation is open, and each observation is settled on its
+/// own: a walk proof closes the observations it covers at their own
+/// generations, and a repair result closes only the observation it was bound
+/// to. One domain per entry could not hold two sightings of a key in disjoint
+/// domains: whichever arrived last replaced the other, so a proof of one
+/// closed the debt with the other never covered. Every single-domain rule
+/// loses one of them somewhere (keeping the old domain, widening to the whole
+/// scope, which lets a repair of one region close the rest, or raising only
+/// the generation).
 #[derive(Debug, Clone)]
 pub struct LedgerEntry {
     pub key: ObligationKey,
-    /// The region whose enumeration raised this. Discharge compares against
-    /// THIS, not against the scope: a later walk must actually cover the
-    /// ground the gap was on.
-    pub domain: CoverageDomain,
-    /// Engine-issued walk generation that raised it. Orders proof events; does
-    /// not itself prove coverage.
+    /// The highest walk generation any observation merged into this entry has
+    /// carried, kept across partial closes and reopens. Gates nothing: every
+    /// proof and repair test reads the observation's own generation. It exists
+    /// so `latest_generation`, which seeds proof ordering after a restart, and
+    /// the compaction audit never lose a stamp the ledger once held.
     pub generation: crate::cursor::WalkGeneration,
     pub proof: ProofStatus,
     pub policy: EntryPolicy,
-    /// The account-minted material a repair pass needs to address this.
-    ///
-    /// Retained because the executor cannot reconstruct a request without it:
-    /// key, domain and error are engine- or diagnostic-level facts, and the
-    /// error in particular must never be used as a repair descriptor because
-    /// classifications and messages change between revisions. `None` for an
-    /// obligation with no repair path.
-    pub target: Option<InventoryRepairTarget>,
     /// The ROOT of the lineage this obligation was split out of, when a repair
     /// pass narrowed a region into smaller pieces - always the root itself,
     /// never an intermediate. Retry budgeting follows the lineage, so an
@@ -495,14 +498,68 @@ pub struct LedgerEntry {
     /// anything dereferences.
     pub parent: Option<ObligationKey>,
     pub first_seen_unix_seconds: i64,
+    /// Never empty. While the entry is open, exactly its open observations;
+    /// once it is discharged, the observations that were open when it closed,
+    /// kept for audit and read for nothing else.
+    pub(crate) observations: Vec<Observation>,
+}
+
+/// One sighting of an obligation's gap: where a walk saw it, at which
+/// generation, and how to repair it.
+#[derive(Debug, Clone)]
+pub struct Observation {
+    /// The region whose enumeration raised this. Discharge compares against
+    /// THIS, not against the scope: a later walk must actually cover the
+    /// ground the gap was on.
+    pub domain: CoverageDomain,
+    /// Engine-issued walk generation that raised it. Orders proof events; does
+    /// not itself prove coverage.
+    pub generation: crate::cursor::WalkGeneration,
+    /// The account-minted material a repair pass needs to address this.
+    ///
+    /// Retained because the executor cannot reconstruct a request without it:
+    /// key, domain and error are engine- or diagnostic-level facts, and the
+    /// error in particular must never be used as a repair descriptor because
+    /// classifications and messages change between revisions. `None` for an
+    /// obligation with no repair path.
+    pub target: Option<InventoryRepairTarget>,
     pub last_error: ErrorDigest,
-    /// Which evidence write this entry currently reflects. See
+    /// Which evidence write this observation currently reflects. See
     /// [`EntryRevision`].
     pub(crate) revision: EntryRevision,
 }
 
-/// Identity of one evidence write to one ledger entry: what a repair result is
-/// bound to.
+impl Observation {
+    /// The binding a repair planned against this observation carries.
+    #[must_use]
+    pub fn repair_binding(&self) -> RepairBinding {
+        RepairBinding {
+            revision: self.revision,
+            generation: self.generation,
+        }
+    }
+
+    /// Whether `other` is the same evidence: same ground and the same repair
+    /// descriptor, so one repair answers both and one proof covers both.
+    /// Value-equal domains with different targets stay apart (two unnamed
+    /// snapshots compare equal as values while denoting different pages).
+    pub(crate) fn same_evidence(&self, other: &Self) -> bool {
+        self.domain == other.domain && self.target == other.target
+    }
+}
+
+/// One repair a pass may plan: an open observation with a target, on an
+/// entry whose policy still retries.
+#[derive(Debug, Clone, Copy)]
+pub struct RepairCandidate<'a> {
+    pub key: &'a ObligationKey,
+    pub domain: &'a CoverageDomain,
+    pub target: &'a InventoryRepairTarget,
+    pub binding: RepairBinding,
+}
+
+/// Identity of one evidence write to one ledger observation: what a repair
+/// result is bound to.
 ///
 /// A repair pass plans against an entry and its result arrives later. The
 /// walk generation cannot tell whether the entry it lands on is still the one
@@ -514,7 +571,11 @@ pub struct LedgerEntry {
 /// observation. So every write that can change what an entry owes - insert,
 /// rediscovery, replayed or imported receipt evidence, a split's children, a
 /// crossed barrier - stamps a fresh revision, and a repair result applies only
-/// to the exact revision it read. A refused result leaves the entry open, and
+/// to the exact revision it read. That holds even when an admission coalesces
+/// into an identical observation (same domain, target and generation): the
+/// generation stamps a walk and the target a repair route, so neither names a
+/// sighting, and a negative result read before a re-sighting must not close
+/// it. A refused result leaves the entry open, and
 /// the next pass plans against what the entry now holds: a redundant repair at
 /// worst, never a discharge of debt the repair did not address.
 ///
@@ -556,13 +617,116 @@ impl RepairBinding {
 }
 
 impl LedgerEntry {
-    /// The binding a repair planned against this entry carries.
-    #[must_use]
-    pub fn repair_binding(&self) -> RepairBinding {
-        RepairBinding {
-            revision: self.revision,
-            generation: self.generation,
+    /// A fresh open entry holding one observation.
+    fn open(
+        key: ObligationKey,
+        observation: Observation,
+        policy: EntryPolicy,
+        parent: Option<ObligationKey>,
+        now: i64,
+    ) -> Self {
+        Self {
+            key,
+            generation: observation.generation,
+            proof: ProofStatus::Unresolved,
+            policy,
+            parent,
+            first_seen_unix_seconds: now,
+            observations: vec![observation],
         }
+    }
+
+    /// See the field. Never empty.
+    #[must_use]
+    pub fn observations(&self) -> &[Observation] {
+        &self.observations
+    }
+
+    /// The scope this entry is filed under: its first observation's. Every
+    /// built-in producer mints a key inside one scope, so this is the key's
+    /// scope. `completion_permitted` still tests every observation. The
+    /// compaction audit does not: a key with sightings in two scopes is
+    /// folded under the scope of whichever sighting was still open when it
+    /// closed, so its attribution follows the order the sightings closed in.
+    /// Accepted while no producer mints such a key; one that does needs the
+    /// audit to fold per closed sighting.
+    #[must_use]
+    pub fn scope(&self) -> &CursorScope {
+        &self.observations[0].domain.scope
+    }
+
+    /// Add one observation to an OPEN entry (or to one whose observations
+    /// were just cleared for a reopen).
+    ///
+    /// The same evidence (`Observation::same_evidence`) coalesces: the kept
+    /// observation takes the newer generation, so an older proof cannot close
+    /// the newer sighting. Anything else is held beside what is there, so a
+    /// provider that rotates its repair token per walk grows the list until
+    /// a covering proof or the repairs drain it; that is the price of never
+    /// letting one sighting stand in for another. Either way the revision is
+    /// fresh: see [`EntryRevision`].
+    fn merge(&mut self, mut incoming: Observation) {
+        incoming.revision = EntryRevision::fresh();
+        self.generation = self.generation.max(incoming.generation);
+        match self
+            .observations
+            .iter_mut()
+            .find(|held| held.same_evidence(&incoming))
+        {
+            Some(held) => {
+                held.generation = held.generation.max(incoming.generation);
+                held.last_error = incoming.last_error;
+                held.revision = incoming.revision;
+            }
+            None => self.observations.push(incoming),
+        }
+    }
+
+    /// Admit observations into an existing entry: merged into an open one,
+    /// or replacing a discharged one's closed list as it reopens. Policy,
+    /// lineage and first sighting are kept, and so is the generation
+    /// high-water.
+    fn reopen_or_merge(&mut self, incoming: Vec<Observation>) {
+        if incoming.is_empty() {
+            return;
+        }
+        if !self.is_open() {
+            self.observations.clear();
+            self.proof = ProofStatus::Unresolved;
+        }
+        for observation in incoming {
+            self.merge(observation);
+        }
+    }
+
+    fn bound(&self, binding: RepairBinding) -> Option<&Observation> {
+        if !self.is_open() {
+            return None;
+        }
+        self.observations
+            .iter()
+            .find(|observation| observation.revision == binding.revision)
+    }
+
+    /// Close the open observation `binding` names; the entry discharges with
+    /// `evidence` when none is left. The caller has checked the binding.
+    fn close_bound(&mut self, binding: RepairBinding, evidence: DischargeEvidence) {
+        if self.bound(binding).is_none() {
+            return;
+        }
+        if self.observations.len() == 1 {
+            self.proof = ProofStatus::Discharged { evidence };
+        } else {
+            self.observations
+                .retain(|observation| observation.revision != binding.revision);
+        }
+    }
+
+    /// Whether `scope` holds any of this entry's observations.
+    fn touches(&self, scope: &CursorScope) -> bool {
+        self.observations
+            .iter()
+            .any(|observation| observation.domain.scope == *scope)
     }
 
     /// Whether this entry still blocks a backfill completion sentinel.
@@ -768,11 +932,13 @@ impl DebtLedger {
             {
                 detail.clear();
             }
-            entry
-                .last_error
-                .diagnostics
-                .text
-                .retain(bifrost_types::DiagnosticText::is_user_safe);
+            for observation in &mut entry.observations {
+                observation
+                    .last_error
+                    .diagnostics
+                    .text
+                    .retain(bifrost_types::DiagnosticText::is_user_safe);
+            }
         }
         for barrier in self.barriers.values_mut() {
             barrier
@@ -1057,7 +1223,7 @@ impl DebtLedger {
         let blocked_entry = self
             .entries
             .values()
-            .any(|entry| entry.domain.scope == *scope && entry.blocks_completion());
+            .any(|entry| entry.touches(scope) && entry.blocks_completion());
         let blocked_barrier = self
             .barriers
             .values()
@@ -1115,50 +1281,55 @@ impl DebtLedger {
 
         for obligation in barriers {
             let key = obligation.key().clone();
+            let crossing = Observation {
+                domain: report.domain.clone(),
+                generation,
+                target: None,
+                last_error: ErrorDigest::from(obligation.error()),
+                revision: EntryRevision::fresh(),
+            };
             if let Some(incident) = self.barriers.remove(&key) {
                 // Also protect decisions in snapshots written before incidents
                 // inherited the retained entry's policy at record time.
                 let retained_policy = self.entries.get(&key).and_then(|entry| {
                     (!matches!(entry.policy, EntryPolicy::Automatic)).then(|| entry.policy.clone())
                 });
-                self.entries.insert(
-                    key.clone(),
-                    LedgerEntry {
-                        key,
-                        domain: report.domain.clone(),
-                        generation,
-                        proof: ProofStatus::Unresolved,
-                        policy: retained_policy.unwrap_or(match incident.policy {
-                            BarrierPolicy::Waived {
-                                by,
-                                at_unix_seconds,
-                            } => EntryPolicy::Waived {
-                                by,
-                                at_unix_seconds,
-                            },
-                            // record_barrier carries any retained operator decision
-                            // into this incident before it can replace an entry.
-                            BarrierPolicy::Undecided => EntryPolicy::Automatic,
-                            BarrierPolicy::OperatorBlocked => EntryPolicy::OperatorBlocked,
-                        }),
-                        target: None,
-                        parent: None,
-                        first_seen_unix_seconds: now,
-                        last_error: ErrorDigest::from(obligation.error()),
-                        revision: EntryRevision::fresh(),
+                let policy = retained_policy.unwrap_or(match incident.policy {
+                    BarrierPolicy::Waived {
+                        by,
+                        at_unix_seconds,
+                    } => EntryPolicy::Waived {
+                        by,
+                        at_unix_seconds,
                     },
+                    // record_barrier carries any retained operator decision
+                    // into this incident before it can replace an entry.
+                    BarrierPolicy::Undecided => EntryPolicy::Automatic,
+                    BarrierPolicy::OperatorBlocked => EntryPolicy::OperatorBlocked,
+                });
+                // The incident is evidence too: a delayed crossing can carry an
+                // older stamp than the wall it removes, and admitting only the
+                // crossing would let a proof the incident could never have
+                // cleared close the debt.
+                let walled = Observation {
+                    domain: incident.domain,
+                    generation: incident.generation,
+                    target: None,
+                    last_error: incident.evidence,
+                    revision: EntryRevision::fresh(),
+                };
+                let entry = self.admit(
+                    LedgerEntry::open(key, walled, EntryPolicy::Automatic, None, now),
+                    now,
                 );
+                entry.merge(crossing);
+                entry.policy = policy;
             } else if let Some(entry) = self.entries.get_mut(&key) {
                 // Terminal reports are commonly cumulative with the final
                 // page. Repeating an already-crossed barrier must remain
                 // authorized by the same waiver rather than recreating a wall
                 // one event later.
-                entry.domain = report.domain.clone();
-                entry.generation = generation;
-                entry.proof = ProofStatus::Unresolved;
-                entry.target = None;
-                entry.last_error = ErrorDigest::from(obligation.error());
-                entry.revision = EntryRevision::fresh();
+                entry.reopen_or_merge(vec![crossing]);
             }
         }
         self.settle_lineages();
@@ -1379,7 +1550,7 @@ impl DebtLedger {
                 self.entries.insert(key.clone(), entry);
                 continue;
             };
-            self.audit_for(&entry.domain.scope)
+            self.audit_for(entry.scope())
                 .fold(&entry.key, entry.generation, evidence);
             removed += 1;
         }
@@ -1427,18 +1598,19 @@ impl DebtLedger {
         now: i64,
     ) {
         self.upsert_evidence(
-            LedgerEntry {
-                key: obligation.key().clone(),
-                domain: domain.clone(),
-                generation,
-                proof: ProofStatus::Unresolved,
-                policy: EntryPolicy::Automatic,
-                target: InventoryRepairTarget::from_obligation(obligation),
-                parent: None,
-                first_seen_unix_seconds: now,
-                last_error: ErrorDigest::from(obligation.error()),
-                revision: EntryRevision::fresh(),
-            },
+            LedgerEntry::open(
+                obligation.key().clone(),
+                Observation {
+                    domain: domain.clone(),
+                    generation,
+                    target: InventoryRepairTarget::from_obligation(obligation),
+                    last_error: ErrorDigest::from(obligation.error()),
+                    revision: EntryRevision::fresh(),
+                },
+                EntryPolicy::Automatic,
+                None,
+                now,
+            ),
             now,
         );
     }
@@ -1447,54 +1619,29 @@ impl DebtLedger {
     /// acknowledgement persists a position while its evidence rides in a
     /// successor that may never be acknowledged. Entries only, never proof.
     ///
-    /// The receipt is admitted as ONE observation set. Its reports are first
-    /// merged in order with ordinary rediscovery semantics, so per key the
-    /// merge holds the last report's domain and target and the newest
-    /// report's generation: what acknowledging the receipt's debt unfolded
-    /// would have produced for that key. Admitting report by report instead
-    /// lets an older report insert a key that a newer report in the same
-    /// receipt is then refused to update, and an older proof closes it.
+    /// The receipt's reports are merged into the live ledger like any other
+    /// admission (`upsert_evidence`): every observation they carry is added
+    /// to its key's entry, reopening a discharged one, with no generation
+    /// test. A generation is not an observation order (walks overlap, and a
+    /// prior attachment's imported receipt can stamp an entry above walks
+    /// this attachment had already issued), so an older-looking observation
+    /// folded into a successor that is never acknowledged may be the only
+    /// record of a gap this acknowledgement commits the position past.
+    /// Because an entry holds every observation, admitting an older one
+    /// never displaces a newer one: both stay owed until each is covered or
+    /// repaired. Re-admitting one already closed costs a redundant repair (or
+    /// a block, if its lineage budget is spent); ignoring a new one loses a
+    /// message an enterprise user never sees.
     ///
-    /// Each merged entry is then admitted against the live ledger:
-    ///
-    /// - absent: inserted;
-    /// - discharged: reopened, with no generation test. A generation is not
-    ///   an observation order (walks overlap, and a prior attachment's
-    ///   imported receipt can stamp an entry above walks this attachment had
-    ///   already issued), so "only on strictly newer evidence" ignored a real
-    ///   re-observation folded into a successor that is never acknowledged,
-    ///   while this acknowledgement commits the position past it. Reopening
-    ///   a gap that was already closed costs a redundant repair (or a block,
-    ///   if its lineage budget is spent); ignoring a reopened one loses a
-    ///   message an enterprise user never sees;
-    /// - open, and the merge is at least as new: rebound exactly as the
-    ///   unfolded acknowledgement would rebind it (domain, target, newest
-    ///   generation, fresh revision). Leaving it alone kept its older
-    ///   generation, so an older proof could close the newer observation,
-    ///   and kept its revision, so a repair planned before the re-observation
-    ///   could close it with a result read before it. A bare generation raise
-    ///   without the rebind is worse: a repair proof is stamped with the
-    ///   entry's generation (`replace_obligation`), so it would carry the
-    ///   new stamp over the OLD domain;
-    /// - open, and the merge is older: left alone. Rebinding would trade the
-    ///   newer observation's domain for an older one, and a proof of the
-    ///   older domain would then close the newer debt.
-    ///
-    /// Every key therefore ends either as it would after an unfolded debt
-    /// acknowledgement or as it was. What remains is that one entry holds one
-    /// domain and one target, so two observations of a key in disjoint
-    /// domains cannot both be owed; that is the single-domain model every
-    /// ingestion path shares.
+    /// The whole receipt is merged before the ledger compacts or settles
+    /// lineages, once. Compacting between its reports could fold a
+    /// discharged, waived key that a later report of the same receipt
+    /// reopens, which would then come back as a fresh `Automatic` entry with
+    /// its operator decision and lineage gone.
     pub(crate) fn admit_folded_debt(&mut self, receipt: &[Self], now: i64) {
-        let mut merged = Self::default();
         for report in receipt {
-            merged.replay_ack_report(report, now, false);
-        }
-        for restored in merged.entries.into_values() {
-            match self.entries.get(&restored.key) {
-                Some(existing)
-                    if existing.is_open() && existing.generation > restored.generation => {}
-                _ => self.upsert_evidence(restored, now),
+            for restored in report.entries.values() {
+                self.upsert_evidence(restored.clone(), now);
             }
         }
         self.compact_if_large();
@@ -1504,33 +1651,44 @@ impl DebtLedger {
     // Ordinary reports and decoded acknowledgement reports share rediscovery's
     // policy and history preservation. Only fresh keys start a new lineage.
     //
-    // The generation is not an order here, and nothing is gated on it: it keeps
-    // the maximum, and the evidence always wins. That is deliberate. A prior
-    // attachment's receipt has no order against this ledger (its generation can
-    // be one this attachment's walks have not reached, or reissue one they
-    // have), so a replay cannot be told from a new observation of the same gap,
-    // and refusing it can drop a gap the receipt alone records - an obligation
-    // discharged before the old attachment saw it missing again. A split's
-    // residual child may also legitimately reuse a discharged sibling's key at
-    // the very same generation. Reopening costs a redundant repair; refusing
-    // loses mail. Rebinding the target is safe because a key names one gap
-    // whatever token describes it (`ObligationKey`), and because the fresh
-    // revision stamped here stops any repair result planned against the old
-    // target from discharging the new one (see `EntryRevision`).
-    fn upsert_evidence(&mut self, mut restored: LedgerEntry, now: i64) {
-        match self.entries.get_mut(&restored.key) {
-            Some(existing) => {
-                existing.generation = existing.generation.max(restored.generation);
-                existing.domain = restored.domain;
-                existing.last_error = restored.last_error;
-                existing.target = restored.target;
-                existing.proof = ProofStatus::Unresolved;
-                existing.revision = EntryRevision::fresh();
+    // The generation is not an order here, and nothing is gated on it. That is
+    // deliberate. A prior attachment's receipt has no order against this
+    // ledger (its generation can be one this attachment's walks have not
+    // reached, or reissue one they have), so a replay cannot be told from a
+    // new observation of the same gap, and refusing it can drop a gap the
+    // receipt alone records - an obligation discharged before the old
+    // attachment saw it missing again. Reopening costs a redundant repair;
+    // refusing loses mail. Nothing is rebound either: each incoming
+    // observation joins the entry beside the ones it holds (see
+    // `LedgerEntry::merge`), so a sighting in one domain never replaces a
+    // sighting in another.
+    fn upsert_evidence(&mut self, restored: LedgerEntry, now: i64) {
+        self.admit(restored, now);
+    }
+
+    /// Admit `incoming`'s observations under its key: inserted (with
+    /// `incoming`'s policy and lineage) when the key is absent, otherwise
+    /// merged into the existing entry with its policy and lineage kept.
+    fn admit(&mut self, mut incoming: LedgerEntry, now: i64) -> &mut LedgerEntry {
+        match self.entries.entry(incoming.key.clone()) {
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                let entry = slot.into_mut();
+                entry.reopen_or_merge(incoming.observations);
+                entry.generation = entry.generation.max(incoming.generation);
+                entry
             }
-            None => {
-                restored.first_seen_unix_seconds = now;
-                restored.revision = EntryRevision::fresh();
-                self.entries.insert(restored.key.clone(), restored);
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                incoming.first_seen_unix_seconds = now;
+                incoming.proof = ProofStatus::Unresolved;
+                let observations = std::mem::take(&mut incoming.observations);
+                incoming.generation = observations
+                    .iter()
+                    .map(|observation| observation.generation)
+                    .fold(incoming.generation, std::cmp::Ord::max);
+                for observation in observations {
+                    incoming.merge(observation);
+                }
+                slot.insert(incoming)
             }
         }
     }
@@ -1591,12 +1749,29 @@ impl DebtLedger {
             // function as proof (`PagePublisher::publish_inventory`).
             // Split residue, which is NOT the planning walk's observation, is
             // stamped above it instead (`replace_obligation`).
-            if index.covers(entry.generation, &entry.domain) {
+            //
+            // Each observation is tested at its own generation, and the entry
+            // closes only when none is left owed.
+            let covered: Vec<bool> = entry
+                .observations
+                .iter()
+                .map(|observation| index.covers(observation.generation, &observation.domain))
+                .collect();
+            if covered.iter().all(|covered| *covered) {
+                let domain = entry
+                    .observations
+                    .last()
+                    .expect("an entry holds an observation")
+                    .domain
+                    .clone();
                 entry.proof = ProofStatus::Discharged {
-                    evidence: DischargeEvidence::CoveringWalk {
-                        domain: entry.domain.clone(),
-                    },
+                    evidence: DischargeEvidence::CoveringWalk { domain },
                 };
+            } else {
+                let mut covered = covered.into_iter();
+                entry
+                    .observations
+                    .retain(|_| !covered.next().expect("one verdict per observation"));
             }
         }
         self.barriers
@@ -1644,7 +1819,8 @@ impl DebtLedger {
             .entries
             .values()
             .filter(|entry| entry.is_open())
-            .map(|entry| (entry.generation, &entry.domain))
+            .flat_map(|entry| &entry.observations)
+            .map(|observation| (observation.generation, &observation.domain))
             .chain(
                 self.barriers
                     .values()
@@ -1747,12 +1923,24 @@ impl DebtLedger {
     /// descriptor. A barrier has no descriptor and is correctly excluded: no
     /// checkpoint advanced past it, so it is blocked progress rather than debt,
     /// and its only terminal state is an operator waiver.
-    pub fn repairable(&self) -> impl Iterator<Item = &LedgerEntry> {
-        self.entries.values().filter(|entry| {
-            entry.is_open()
-                && entry.target.is_some()
-                && matches!(entry.policy, EntryPolicy::Automatic)
-        })
+    ///
+    /// One candidate per open observation with a target, each bound to its
+    /// own observation, so a key seen missing in two domains is repaired
+    /// once per sighting.
+    pub fn repairable(&self) -> impl Iterator<Item = RepairCandidate<'_>> {
+        self.entries
+            .values()
+            .filter(|entry| entry.is_open() && matches!(entry.policy, EntryPolicy::Automatic))
+            .flat_map(|entry| {
+                entry.observations.iter().filter_map(move |observation| {
+                    Some(RepairCandidate {
+                        key: &entry.key,
+                        domain: &observation.domain,
+                        target: observation.target.as_ref()?,
+                        binding: observation.repair_binding(),
+                    })
+                })
+            })
     }
 
     /// The lineage root `key` belongs to: its entry's `parent`, or `key` itself
@@ -1783,7 +1971,8 @@ impl DebtLedger {
     }
 
     /// Whether a repair result planned with `binding` still answers `key`: the
-    /// entry is open and holds exactly the revision the pass read.
+    /// entry is open and holds an open observation at exactly the revision the
+    /// pass read.
     ///
     /// The writer checks this before applying ANY repair result - discharge,
     /// split or attempt charge - so a result computed against evidence that
@@ -1793,7 +1982,51 @@ impl DebtLedger {
     pub fn binds(&self, key: &ObligationKey, binding: RepairBinding) -> bool {
         self.entries
             .get(key)
-            .is_some_and(|entry| entry.is_open() && entry.revision == binding.revision)
+            .and_then(|entry| entry.bound(binding))
+            .is_some()
+    }
+
+    /// The binding a repair planned at walk `generation` against `key` would
+    /// carry: the newest open observation no newer than `generation`, with
+    /// `generation` as the stamp its proofs take. A binding nothing holds when
+    /// every open observation is newer, as a generation-gated mutator
+    /// refused that case.
+    #[cfg(test)]
+    pub(crate) fn binding_at(
+        &self,
+        key: &ObligationKey,
+        generation: crate::cursor::WalkGeneration,
+    ) -> RepairBinding {
+        self.entries
+            .get(key)
+            .filter(|entry| entry.is_open())
+            .and_then(|entry| {
+                entry
+                    .observations
+                    .iter()
+                    .filter(|observation| observation.generation <= generation)
+                    .max_by_key(|observation| observation.generation)
+            })
+            .map_or_else(
+                || RepairBinding {
+                    revision: EntryRevision::fresh(),
+                    generation,
+                },
+                |observation| RepairBinding {
+                    revision: observation.revision,
+                    generation,
+                },
+            )
+    }
+
+    /// The open observation of `key` a repair planned with `binding` answers.
+    #[must_use]
+    pub fn bound_observation(
+        &self,
+        key: &ObligationKey,
+        binding: RepairBinding,
+    ) -> Option<&Observation> {
+        self.entries.get(key).and_then(|entry| entry.bound(binding))
     }
 
     /// Record one COMPLETED repair attempt against `key`'s lineage.
@@ -1843,29 +2076,35 @@ impl DebtLedger {
         exhausted_now
     }
 
-    /// Discharge `key` on proof that a repair recovered it and the consumer
-    /// durably accepted the resulting notification.
+    /// Close the observation of `key` that `binding` names, on proof that a
+    /// repair answered it (and, for a recovery, that the consumer durably
+    /// accepted the resulting notification). The entry discharges with
+    /// `evidence` when that was its last open observation.
     ///
-    /// Conditional on generation: a result computed against an older view of
-    /// the obligation must not close a version of it that has since been
-    /// re-raised. Serialization through the single writer orders the messages;
-    /// it does not by itself reject stale intent, which is what this check is
-    /// for.
+    /// Conditional on the binding ([`Self::binds`]): a result computed
+    /// against an older view of the observation must not close a version of
+    /// it that has since been re-raised. Serialization through the single
+    /// writer orders the messages; it does not by itself reject stale intent,
+    /// which is what this check is for.
+    ///
+    /// Never reaches past the binding, for an object target too. A result is
+    /// scoped to the sighting it answered: an `OutOfScope` answer for scope A
+    /// says nothing about the same object seen missing in scope B, and a
+    /// recovery was published to the scope that owed it. Another observation
+    /// of the key is closed by its own repair or a covering walk.
     ///
     /// Returns whether anything changed.
     pub fn discharge_repaired(
         &mut self,
         key: &ObligationKey,
-        generation: crate::cursor::WalkGeneration,
+        binding: RepairBinding,
         evidence: DischargeEvidence,
     ) -> bool {
-        let Some(entry) = self.entries.get_mut(key) else {
-            return false;
-        };
-        if entry.generation > generation || !entry.is_open() {
+        if !self.binds(key, binding) {
             return false;
         }
-        entry.proof = ProofStatus::Discharged { evidence };
+        let entry = self.entries.get_mut(key).expect("binds found the entry");
+        entry.close_bound(binding, evidence);
         // No proof prune here, by ruling: a proof this close leaves without a
         // target is reconsidered by the next `record_proof`. See there for
         // why that is the only prune point.
@@ -1912,10 +2151,11 @@ impl DebtLedger {
         key: &ObligationKey,
         proved: &[CoverageDomain],
         children: &[InventoryObligation],
-        generation: crate::cursor::WalkGeneration,
+        binding: RepairBinding,
         residue: crate::cursor::WalkGeneration,
         now: i64,
     ) -> Result<ReplacementProgress, ReplacementRefusal> {
+        let generation = binding.generation;
         debug_assert!(
             residue > generation,
             "a split's residue must be stamped above the binding generation its proofs carry"
@@ -1923,9 +2163,13 @@ impl DebtLedger {
         let Some(parent) = self.entries.get(key).cloned() else {
             return Err(ReplacementRefusal::UnknownObligation);
         };
-        if parent.generation > generation || !parent.is_open() {
+        // The split answers ONE observation: it consumes that one, and the
+        // parent stays open on any other. Its proved domains still enter the
+        // global proof sweep below, as any coverage proof does, and close
+        // whatever they cover at the binding generation.
+        let Some(answered) = parent.bound(binding).cloned() else {
             return Err(ReplacementRefusal::StaleGeneration);
-        }
+        };
         // A split moves the debt onto fresh children and discharges the parent,
         // so accepting one against a parent an operator blocked or waived - or
         // whose lineage ran out - while this result was in flight would erase
@@ -1960,16 +2204,28 @@ impl DebtLedger {
             }
         }
 
-        let progress = self.classify_progress(&parent, proved, children);
+        let progress = self.classify_progress(&answered, proved, children);
 
+        // The answered sighting is closed FIRST, so the record says what
+        // closed it: run after the proofs, a proof joining a retained one
+        // could close the entry as a covering walk and erase the replacement
+        // and its child keys from the durable record and the audit.
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.close_bound(
+                binding,
+                DischargeEvidence::ReplacedByChildren {
+                    children: children.iter().map(|c| c.key().clone()).collect(),
+                },
+            );
+        }
         // The proofs are recorded, and pruned, BEFORE the children exist. The
-        // children take the parent's domain, so a prune moved after the swap
-        // would count them as targets and could keep this split's own proofs
-        // alive to discharge the residue the split just reported as owed. The
-        // parent discharge below is therefore not followed by a prune either.
-        // Another open target in the scope can still keep these proofs
-        // alive; the children's `residue` stamp is what stops them, or any
-        // other retained proof, from discharging the residue (see above).
+        // children take the answered sighting's domain, so a prune moved after
+        // the swap would count them as targets and could keep this split's own
+        // proofs alive to discharge the residue the split just reported as
+        // owed. Another open target in the scope (another sighting of this
+        // key included) can still keep these proofs alive; the children's
+        // `residue` stamp is what stops them, or any other retained proof,
+        // from discharging the residue (see above).
         for domain in proved {
             self.record_proof(domain.clone(), generation);
         }
@@ -1977,17 +2233,10 @@ impl DebtLedger {
             if child.is_barrier() {
                 continue;
             }
-            self.upsert(child, &parent.domain, residue, now);
+            self.upsert(child, &answered.domain, residue, now);
             if let Some(entry) = self.entries.get_mut(child.key()) {
                 entry.parent = Some(root.clone());
             }
-        }
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.proof = ProofStatus::Discharged {
-                evidence: DischargeEvidence::ReplacedByChildren {
-                    children: children.iter().map(|c| c.key().clone()).collect(),
-                },
-            };
         }
         self.settle_lineages();
         Ok(progress)
@@ -2006,7 +2255,7 @@ impl DebtLedger {
     /// error reclassification alone is not one of them.
     fn classify_progress(
         &self,
-        parent: &LedgerEntry,
+        parent: &Observation,
         proved: &[CoverageDomain],
         children: &[InventoryObligation],
     ) -> ReplacementProgress {
@@ -2320,12 +2569,31 @@ mod tests {
         report
     }
 
-    /// A folded predecessor's acknowledgement admits an absent key, leaves an
-    /// open entry observed more recently than the receipt alone (its domain
-    /// is the newer observation, and a proof of the receipt's older domain
-    /// must not close it), and reopens a discharged one whatever the stamps.
+    fn g(value: u64) -> crate::cursor::WalkGeneration {
+        crate::cursor::WalkGeneration::for_test(value)
+    }
+
+    /// Each open sighting of `key`: its domain and generation.
+    fn domains(
+        ledger: &DebtLedger,
+        key: &ObligationKey,
+    ) -> Vec<(CoverageDomain, crate::cursor::WalkGeneration)> {
+        ledger
+            .entry(key)
+            .expect("entry")
+            .observations()
+            .iter()
+            .map(|observation| (observation.domain.clone(), observation.generation))
+            .collect()
+    }
+
+    /// A folded predecessor's acknowledgement admits an absent key, adds an
+    /// older sighting in another domain BESIDE an open entry's newer one
+    /// (neither displaces the other, so a proof of either domain alone
+    /// cannot close the key), and reopens a discharged one whatever the
+    /// stamps.
     #[test]
-    fn folded_debt_admission_keeps_a_newer_open_entry_and_reopens_a_discharge() {
+    fn folded_debt_admission_keeps_both_sightings_and_reopens_a_discharge() {
         let a = ObligationKey(b"a".to_vec());
         let b = ObligationKey(b"b".to_vec());
         let folded = |generation: u64| [folded_report(time_domain(0, 10), &["a", "b"], generation)];
@@ -2337,27 +2605,40 @@ mod tests {
         );
 
         ledger.admit_folded_debt(&folded(1), 200);
-        let entry = ledger.entry(&a).expect("still owed");
-        assert!(entry.is_open());
         assert_eq!(
-            entry.domain,
-            time_domain(30, 90),
-            "an older observation does not rebind a newer open entry"
+            domains(&ledger, &a),
+            vec![(time_domain(30, 90), g(2)), (time_domain(0, 10), g(1))],
+            "an older sighting elsewhere joins a newer open entry"
         );
         assert!(ledger.entry(&b).expect("absent debt admitted").is_open());
 
-        assert!(ledger.discharge_repaired(
-            &a,
-            crate::cursor::WalkGeneration::for_test(2),
-            DischargeEvidence::ProvedIrrelevant {
-                detail: "repaired".into(),
-            },
-        ));
+        ledger.ingest(
+            &InventoryCoverageReport::complete(time_domain(30, 90)),
+            crate::cursor::WalkGeneration::for_test(3),
+            250,
+        );
+        assert_eq!(
+            domains(&ledger, &a),
+            vec![(time_domain(0, 10), g(1))],
+            "a proof closes only the sighting it covers"
+        );
+        ledger.ingest(
+            &InventoryCoverageReport::complete(time_domain(0, 10)),
+            crate::cursor::WalkGeneration::for_test(3),
+            260,
+        );
+        assert!(!ledger.entry(&a).expect("retained").is_open());
+
         ledger.admit_folded_debt(&folded(1), 300);
         assert!(
             ledger.entry(&a).expect("retained").is_open(),
             "a discharged gap re-observed by a folded page is owed again, even \
              at an older stamp"
+        );
+        assert_eq!(
+            ledger.entry(&a).expect("retained").generation,
+            g(2),
+            "a reopen keeps the entry's generation high-water"
         );
     }
 
@@ -2373,7 +2654,7 @@ mod tests {
         ledger.replay_ack_report(&folded_report(time_domain(0, 10), &["k"], 90), 100, false);
         assert!(ledger.discharge_repaired(
             &k,
-            crate::cursor::WalkGeneration::for_test(90),
+            ledger.binding_at(&k, crate::cursor::WalkGeneration::for_test(90)),
             DischargeEvidence::ProvedIrrelevant {
                 detail: "repaired".into(),
             },
@@ -2382,20 +2663,62 @@ mod tests {
         assert!(ledger.entry(&k).expect("retained").is_open());
     }
 
-    /// The receipt is one observation set, merged in receipt order before it
-    /// meets the live ledger: the newest stamp and the LAST report's domain,
-    /// as an unfolded acknowledgement of the receipt leaves the key. Walks
-    /// overlap, so a later page can carry an older stamp. Admitted report by
-    /// report, the generation-12 report takes the key into its domain and the
-    /// generation-11 report after it is then ignored as older, so a proof of
-    /// the generation-12 domain alone closes a key last seen elsewhere.
+    /// A folded receipt is merged whole before the ledger compacts. Compacted
+    /// between its reports, a discharged, waived key that a later report of
+    /// the same receipt reopens would be folded away first and come back a
+    /// fresh `Automatic` entry, its operator decision gone.
     #[test]
-    fn a_folded_receipt_is_admitted_as_one_observation_set() {
+    fn a_folded_receipt_does_not_compact_between_its_reports() {
+        let k = ObligationKey(b"k".to_vec());
+        let mut ledger = DebtLedger::new();
+        let fillers: Vec<_> = (0..super::COMPACTION_THRESHOLD - 2)
+            .map(|index| object(&format!("filler-{index}")))
+            .collect();
+        ledger.ingest(
+            &InventoryCoverageReport::degraded(time_domain(30, 90), fillers),
+            g(1),
+            100,
+        );
+        ledger.ingest(
+            &InventoryCoverageReport::degraded(time_domain(0, 10), vec![object("k")]),
+            g(1),
+            100,
+        );
+        ledger.ingest(
+            &InventoryCoverageReport::complete(time_domain(0, 10)),
+            g(2),
+            150,
+        );
+        assert!(ledger.waive(&k, "operator".into(), 160));
+        assert!(!ledger.entry(&k).expect("retained").is_open());
+        assert_eq!(ledger.entries().count(), super::COMPACTION_THRESHOLD - 1);
+
+        ledger.admit_folded_debt(
+            &[
+                folded_report(time_domain(30, 90), &["unrelated"], 3),
+                folded_report(time_domain(0, 10), &["k"], 3),
+            ],
+            200,
+        );
+        let entry = ledger.entry(&k).expect("reopened");
+        assert!(entry.is_open());
+        assert!(
+            entry.policy.is_waived(),
+            "the operator's waiver survives a receipt that crosses the threshold"
+        );
+    }
+
+    /// A key seen missing in disjoint domains is owed in each until each is
+    /// covered at its own stamp, whatever order the sightings arrive in. The
+    /// same sighting again coalesces, keeping the newer stamp, so an older
+    /// proof cannot close it.
+    #[test]
+    fn a_key_seen_in_two_domains_is_owed_in_both() {
         let k = ObligationKey(b"k".to_vec());
         let mut ledger = DebtLedger::new();
         ledger.ingest(
             &InventoryCoverageReport::degraded(time_domain(0, 10), vec![object("k")]),
-            crate::cursor::WalkGeneration::for_test(8),
+            g(8),
             100,
         );
         ledger.admit_folded_debt(
@@ -2405,46 +2728,74 @@ mod tests {
             ],
             200,
         );
-        let entry = ledger.entry(&k).expect("owed");
-        assert_eq!(entry.domain, time_domain(0, 10));
         assert_eq!(
-            entry.generation,
-            crate::cursor::WalkGeneration::for_test(12)
+            domains(&ledger, &k),
+            vec![(time_domain(0, 10), g(11)), (time_domain(30, 90), g(12))]
+        );
+        assert_eq!(ledger.entry(&k).expect("owed").generation, g(12));
+
+        ledger.ingest(
+            &InventoryCoverageReport::complete(time_domain(0, 10)),
+            g(10),
+            250,
+        );
+        assert_eq!(
+            domains(&ledger, &k).len(),
+            2,
+            "a proof older than the coalesced sighting closes nothing"
         );
         ledger.ingest(
             &InventoryCoverageReport::complete(time_domain(30, 90)),
-            crate::cursor::WalkGeneration::for_test(13),
+            g(13),
             300,
         );
         assert!(
             ledger.entry(&k).expect("retained").is_open(),
-            "a proof of a domain the key was not last seen in cannot close it"
+            "a proof of one domain leaves the other sighting owed"
         );
+        ledger.ingest(
+            &InventoryCoverageReport::complete(time_domain(0, 10)),
+            g(13),
+            400,
+        );
+        assert!(!ledger.entry(&k).expect("retained").is_open());
     }
 
-    /// An open entry re-observed at least as recently is rebound exactly as
-    /// an unfolded acknowledgement would rebind it: the newer domain and
-    /// stamp, and a fresh revision, so a repair planned before the
-    /// re-observation no longer binds.
+    /// A sighting in another domain is added beside a planned one and does
+    /// not move it, so the repair planned against the first still answers
+    /// it, and closes only it. The same sighting again does refresh the
+    /// revision: a result read before a re-sighting must not close it.
     #[test]
-    fn a_newer_folded_observation_rebinds_an_open_entry() {
+    fn a_repair_answers_only_the_sighting_it_was_planned_against() {
         let k = ObligationKey(b"k".to_vec());
         let mut ledger = DebtLedger::new();
         ledger.ingest(
             &InventoryCoverageReport::degraded(time_domain(0, 10), vec![object("k")]),
-            crate::cursor::WalkGeneration::for_test(8),
+            g(8),
             100,
         );
-        let planned = ledger.entry(&k).expect("owed").repair_binding();
+        let planned = ledger.entry(&k).expect("owed").observations()[0].repair_binding();
         ledger.admit_folded_debt(&[folded_report(time_domain(30, 90), &["k"], 12)], 200);
-        let entry = ledger.entry(&k).expect("owed");
-        assert!(entry.is_open());
-        assert_eq!(entry.domain, time_domain(30, 90));
-        assert_eq!(
-            entry.generation,
-            crate::cursor::WalkGeneration::for_test(12)
+        assert!(ledger.binds(&k, planned));
+        assert_eq!(ledger.repairable().count(), 2, "one repair per sighting");
+
+        assert!(ledger.discharge_repaired(
+            &k,
+            planned,
+            DischargeEvidence::ProvedIrrelevant {
+                detail: "out of scope".into(),
+            },
+        ));
+        assert_eq!(domains(&ledger, &k), vec![(time_domain(30, 90), g(12))]);
+        assert!(ledger.entry(&k).expect("owed").is_open());
+
+        let second = ledger.entry(&k).expect("owed").observations()[0].repair_binding();
+        ledger.admit_folded_debt(&[folded_report(time_domain(30, 90), &["k"], 12)], 300);
+        assert_eq!(domains(&ledger, &k).len(), 1, "the same sighting coalesces");
+        assert!(
+            !ledger.binds(&k, second),
+            "a re-sighting refreshes the revision even at the same stamp"
         );
-        assert!(!ledger.binds(&k, planned), "a stale repair must not bind");
     }
 
     #[test]
@@ -2579,12 +2930,22 @@ mod tests {
                 &ObligationKey(b"parent".to_vec()),
                 &[time_domain(5, 10)],
                 &[object("child")],
-                binding,
+                ledger.binding_at(&ObligationKey(b"parent".to_vec()), binding),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
         assert!(ledger.entry(&child).expect("child").is_open());
+        assert!(
+            matches!(
+                &ledger.entry(&ObligationKey(b"parent".to_vec())).expect("parent").proof,
+                ProofStatus::Discharged {
+                    evidence: DischargeEvidence::ReplacedByChildren { children },
+                } if *children == [child.clone()]
+            ),
+            "the split's proofs joining a retained one must not rewrite what \
+             closed the parent"
+        );
 
         ledger.ingest(
             &InventoryCoverageReport::complete(time_domain(500, 600)),
@@ -2616,7 +2977,7 @@ mod tests {
                 &ObligationKey(b"parent".to_vec()),
                 &[],
                 &[object("child")],
-                binding,
+                ledger.binding_at(&ObligationKey(b"parent".to_vec()), binding),
                 crate::cursor::WalkGeneration::for_test(3),
                 200,
             )
@@ -2747,6 +3108,46 @@ mod tests {
         assert!(
             ledger.completion_permitted(&scope()),
             "a waived barrier releases the scope; that is the only escape hatch it has"
+        );
+    }
+
+    /// A delayed crossing can carry an older stamp than the wall it removes.
+    /// The incident's own sighting joins the entry, so a proof the incident
+    /// could never have cleared does not close the accepted-loss debt.
+    #[test]
+    fn a_crossing_keeps_the_stamp_of_the_wall_it_removes() {
+        let mut ledger = DebtLedger::new();
+        let key = ObligationKey(b"wall".to_vec());
+        let report = InventoryCoverageReport::degraded(
+            CoverageDomain::full(scope()),
+            vec![InventoryObligation::Region {
+                key: key.clone(),
+                failure_label: "unidentifiable-value".into(),
+                error: error(),
+                recovery: RegionRecovery::barrier(),
+            }],
+        );
+        ledger.record_barrier(BarrierIncident {
+            key: key.clone(),
+            domain: report.domain.clone(),
+            generation: g(20),
+            failure_label: "unidentifiable-value".into(),
+            evidence: error().into(),
+            policy: BarrierPolicy::Undecided,
+            resume_from: None,
+        });
+        assert!(ledger.waive(&key, "operator".into(), 500));
+        assert!(ledger.cross_waived_barriers(&report, g(10), 600));
+        assert_eq!(domains(&ledger, &key), vec![(report.domain.clone(), g(20))]);
+
+        ledger.ingest(
+            &InventoryCoverageReport::complete(report.domain.clone()),
+            g(15),
+            700,
+        );
+        assert!(
+            ledger.entry(&key).expect("accepted loss").is_open(),
+            "a proof older than the wall leaves its debt owed"
         );
     }
 
@@ -2992,7 +3393,7 @@ mod tests {
                 &parent,
                 &[],
                 &[replayable("child")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&parent, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -3033,7 +3434,7 @@ mod tests {
                 &parent,
                 &[],
                 &[replayable("a"), replayable("b")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&parent, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -3073,7 +3474,7 @@ mod tests {
                 &parent,
                 &[],
                 &[replayable("a"), replayable("b")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&parent, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -3082,7 +3483,7 @@ mod tests {
         let b = ObligationKey(b"b".to_vec());
         assert!(ledger.discharge_repaired(
             &b,
-            crate::cursor::WalkGeneration::for_test(2),
+            ledger.binding_at(&b, crate::cursor::WalkGeneration::for_test(2)),
             DischargeEvidence::ProvedIrrelevant {
                 detail: "covered".into(),
             },
@@ -3120,7 +3521,7 @@ mod tests {
                 &parent,
                 &[],
                 &[replayable("a"), replayable("b")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&parent, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -3156,7 +3557,7 @@ mod tests {
                 &parent,
                 &[],
                 &[replayable("child")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&parent, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200
             ),
@@ -3184,7 +3585,7 @@ mod tests {
                 &root,
                 &[],
                 &[replayable("root")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&root, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200
             ),
@@ -3196,7 +3597,7 @@ mod tests {
                 &root,
                 &[],
                 &[replayable("a")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&root, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -3207,7 +3608,7 @@ mod tests {
                 &a,
                 &[],
                 &[replayable("a")],
-                crate::cursor::WalkGeneration::for_test(2),
+                ledger.binding_at(&a, crate::cursor::WalkGeneration::for_test(2)),
                 crate::cursor::WalkGeneration::for_test(3),
                 200
             ),
@@ -3218,7 +3619,7 @@ mod tests {
                 &a,
                 &[],
                 &[replayable("root")],
-                crate::cursor::WalkGeneration::for_test(2),
+                ledger.binding_at(&a, crate::cursor::WalkGeneration::for_test(2)),
                 crate::cursor::WalkGeneration::for_test(3),
                 200
             ),
@@ -3248,7 +3649,10 @@ mod tests {
                 &ObligationKey(b"x".to_vec()),
                 &[],
                 &[replayable("y")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(
+                    &ObligationKey(b"x".to_vec()),
+                    crate::cursor::WalkGeneration::for_test(1),
+                ),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -3259,7 +3663,10 @@ mod tests {
                 &ObligationKey(b"r".to_vec()),
                 &[],
                 &[replayable("x")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(
+                    &ObligationKey(b"r".to_vec()),
+                    crate::cursor::WalkGeneration::for_test(1)
+                ),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             ),
@@ -3285,7 +3692,7 @@ mod tests {
                 &root,
                 &[],
                 &[replayable("child")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&root, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -3326,7 +3733,10 @@ mod tests {
                 &ObligationKey(b"x".to_vec()),
                 &[],
                 &[replayable("w")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(
+                    &ObligationKey(b"x".to_vec()),
+                    crate::cursor::WalkGeneration::for_test(1),
+                ),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -3335,7 +3745,7 @@ mod tests {
         assert!(ledger.waive(&w, "op".into(), 500));
         assert!(ledger.discharge_repaired(
             &w,
-            crate::cursor::WalkGeneration::for_test(2),
+            ledger.binding_at(&w, crate::cursor::WalkGeneration::for_test(2)),
             DischargeEvidence::ProvedIrrelevant {
                 detail: "covered".into(),
             },
@@ -3346,7 +3756,10 @@ mod tests {
                 &ObligationKey(b"r".to_vec()),
                 &[],
                 &[replayable("w")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(
+                    &ObligationKey(b"r".to_vec()),
+                    crate::cursor::WalkGeneration::for_test(1)
+                ),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             ),
@@ -3372,7 +3785,7 @@ mod tests {
                 &parent,
                 &[],
                 &[object("child")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&parent, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -3404,7 +3817,10 @@ mod tests {
                 &ObligationKey(b"parent".to_vec()),
                 &[],
                 &[object("c1"), object("c2")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(
+                    &ObligationKey(b"parent".to_vec()),
+                    crate::cursor::WalkGeneration::for_test(1),
+                ),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -3428,7 +3844,10 @@ mod tests {
                 &ObligationKey(b"parent".to_vec()),
                 &[],
                 &[replayable("r1"), replayable("r2")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(
+                    &ObligationKey(b"parent".to_vec()),
+                    crate::cursor::WalkGeneration::for_test(1),
+                ),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -3456,7 +3875,10 @@ mod tests {
 
         let discharged = ledger.discharge_repaired(
             &ObligationKey(b"a".to_vec()),
-            crate::cursor::WalkGeneration::for_test(1),
+            ledger.binding_at(
+                &ObligationKey(b"a".to_vec()),
+                crate::cursor::WalkGeneration::for_test(1),
+            ),
             DischargeEvidence::RepairedAndPublished {
                 attempt: bifrost_types::RepairAttemptId(1),
             },
@@ -3494,7 +3916,10 @@ mod tests {
             &ObligationKey(b"parent-a".to_vec()),
             &[],
             &[replayable("parent-b")],
-            crate::cursor::WalkGeneration::for_test(1),
+            ledger.binding_at(
+                &ObligationKey(b"parent-a".to_vec()),
+                crate::cursor::WalkGeneration::for_test(1),
+            ),
             crate::cursor::WalkGeneration::for_test(2),
             200,
         );
@@ -3529,7 +3954,10 @@ mod tests {
         assert!(ledger.waive(&ObligationKey(b"waived".to_vec()), "op".into(), 500));
         assert!(ledger.discharge_repaired(
             &ObligationKey(b"proved".to_vec()),
-            crate::cursor::WalkGeneration::for_test(1),
+            ledger.binding_at(
+                &ObligationKey(b"proved".to_vec()),
+                crate::cursor::WalkGeneration::for_test(1)
+            ),
             DischargeEvidence::RepairedAndPublished {
                 attempt: bifrost_types::RepairAttemptId(7),
             },
@@ -3618,7 +4046,7 @@ mod tests {
                 &parent,
                 &[],
                 &[replayable("child")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&parent, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -3652,14 +4080,20 @@ mod tests {
                 &ObligationKey(b"parent".to_vec()),
                 &[],
                 &[replayable("child")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(
+                    &ObligationKey(b"parent".to_vec()),
+                    crate::cursor::WalkGeneration::for_test(1),
+                ),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
         assert!(ledger.discharge_repaired(
             &ObligationKey(b"child".to_vec()),
-            crate::cursor::WalkGeneration::for_test(2),
+            ledger.binding_at(
+                &ObligationKey(b"child".to_vec()),
+                crate::cursor::WalkGeneration::for_test(2)
+            ),
             DischargeEvidence::ProvedIrrelevant {
                 detail: "not owed".into(),
             },
@@ -3693,12 +4127,18 @@ mod tests {
         };
         assert!(ledger.discharge_repaired(
             &ObligationKey(b"a".to_vec()),
-            crate::cursor::WalkGeneration::for_test(3),
+            ledger.binding_at(
+                &ObligationKey(b"a".to_vec()),
+                crate::cursor::WalkGeneration::for_test(3)
+            ),
             evidence()
         ));
         assert!(ledger.discharge_repaired(
             &ObligationKey(b"b".to_vec()),
-            crate::cursor::WalkGeneration::for_test(3),
+            ledger.binding_at(
+                &ObligationKey(b"b".to_vec()),
+                crate::cursor::WalkGeneration::for_test(3)
+            ),
             evidence()
         ));
         assert_eq!(ledger.compact_discharged(), 2);
@@ -3799,8 +4239,14 @@ mod tests {
     fn lineage_entry(key: &str, parent: Option<&str>, discharged: bool) -> super::LedgerEntry {
         super::LedgerEntry {
             key: ObligationKey(key.as_bytes().to_vec()),
-            domain: CoverageDomain::full(scope()),
             generation: crate::cursor::WalkGeneration::for_test(1),
+            observations: vec![super::Observation {
+                domain: CoverageDomain::full(scope()),
+                generation: crate::cursor::WalkGeneration::for_test(1),
+                target: None,
+                last_error: error().into(),
+                revision: super::EntryRevision::fresh(),
+            }],
             proof: if discharged {
                 ProofStatus::Discharged {
                     evidence: DischargeEvidence::ReplacedByChildren {
@@ -3811,11 +4257,8 @@ mod tests {
                 ProofStatus::Unresolved
             },
             policy: EntryPolicy::Automatic,
-            target: None,
             parent: parent.map(|key| ObligationKey(key.as_bytes().to_vec())),
             first_seen_unix_seconds: 100,
-            last_error: error().into(),
-            revision: super::EntryRevision::fresh(),
         }
     }
 
@@ -3939,7 +4382,7 @@ mod tests {
                 &root,
                 &[],
                 &[replayable("a"), replayable("b")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&root, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -3947,7 +4390,7 @@ mod tests {
         let a = ObligationKey(b"a".to_vec());
         assert!(ledger.discharge_repaired(
             &a,
-            crate::cursor::WalkGeneration::for_test(2),
+            ledger.binding_at(&a, crate::cursor::WalkGeneration::for_test(2)),
             DischargeEvidence::ProvedIrrelevant {
                 detail: "covered".into(),
             },
@@ -3991,7 +4434,7 @@ mod tests {
                 &root,
                 &[],
                 &[replayable("a"), replayable("b")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&root, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
@@ -4002,7 +4445,10 @@ mod tests {
         };
         assert!(ledger.discharge_repaired(
             &ObligationKey(b"a".to_vec()),
-            crate::cursor::WalkGeneration::for_test(2),
+            ledger.binding_at(
+                &ObligationKey(b"a".to_vec()),
+                crate::cursor::WalkGeneration::for_test(2)
+            ),
             irrelevant()
         ));
         assert!(
@@ -4012,7 +4458,10 @@ mod tests {
 
         assert!(ledger.discharge_repaired(
             &ObligationKey(b"b".to_vec()),
-            crate::cursor::WalkGeneration::for_test(2),
+            ledger.binding_at(
+                &ObligationKey(b"b".to_vec()),
+                crate::cursor::WalkGeneration::for_test(2)
+            ),
             irrelevant()
         ));
         assert!(
@@ -4084,14 +4533,17 @@ mod tests {
                 &root,
                 &[],
                 &[replayable("a"), replayable("b")],
-                crate::cursor::WalkGeneration::for_test(1),
+                ledger.binding_at(&root, crate::cursor::WalkGeneration::for_test(1)),
                 crate::cursor::WalkGeneration::for_test(2),
                 200,
             )
             .expect("replacement accepted");
         assert!(ledger.discharge_repaired(
             &ObligationKey(b"a".to_vec()),
-            crate::cursor::WalkGeneration::for_test(2),
+            ledger.binding_at(
+                &ObligationKey(b"a".to_vec()),
+                crate::cursor::WalkGeneration::for_test(2)
+            ),
             DischargeEvidence::ProvedIrrelevant {
                 detail: "covered".into(),
             },
@@ -4167,7 +4619,7 @@ mod tests {
             0,
         );
         let entry = ledger.entries.values_mut().next().expect("entry");
-        entry.last_error.diagnostics.text = vec![
+        entry.observations[0].last_error.diagnostics.text = vec![
             DiagnosticText::user_safe("user visible"),
             DiagnosticText::support_only("private support detail"),
         ];
@@ -4177,10 +4629,7 @@ mod tests {
             },
         };
         let inspected = ledger.clone().without_support_text();
-        let text = &inspected
-            .entries()
-            .next()
-            .expect("entry")
+        let text = &inspected.entries().next().expect("entry").observations()[0]
             .last_error
             .diagnostics
             .text;
@@ -4198,10 +4647,7 @@ mod tests {
             } if detail == "private repair detail"
         ));
         assert_eq!(
-            ledger
-                .entries()
-                .next()
-                .expect("entry")
+            ledger.entries().next().expect("entry").observations()[0]
                 .last_error
                 .diagnostics
                 .text
@@ -4308,8 +4754,10 @@ mod tests {
         ledger.proved.retain(|(proof_generation, proof)| {
             entries.values().any(|entry| {
                 entry.is_open()
-                    && *proof_generation >= entry.generation
-                    && super::domains_may_join(proof, &entry.domain)
+                    && entry.observations().iter().any(|observation| {
+                        *proof_generation >= observation.generation
+                            && super::domains_may_join(proof, &observation.domain)
+                    })
             }) || barriers.values().any(|barrier| {
                 *proof_generation >= barrier.generation
                     && super::domains_may_join(proof, &barrier.domain)
@@ -4372,8 +4820,8 @@ mod tests {
             // A discharged entry is not a target: its domain must not keep a
             // proof alive.
             assert!(ledger.discharge_repaired(
-                &ObligationKey(closed.into_bytes()),
-                generation(at),
+                &ObligationKey(closed.clone().into_bytes()),
+                ledger.binding_at(&ObligationKey(closed.into_bytes()), generation(at)),
                 DischargeEvidence::ProvedIrrelevant {
                     detail: String::new(),
                 },
@@ -4383,8 +4831,8 @@ mod tests {
             }
             if index % 2 == 0 {
                 ledger.discharge_repaired(
-                    &ObligationKey(open.into_bytes()),
-                    generation(at),
+                    &ObligationKey(open.clone().into_bytes()),
+                    ledger.binding_at(&ObligationKey(open.into_bytes()), generation(at)),
                     DischargeEvidence::ProvedIrrelevant {
                         detail: String::new(),
                     },

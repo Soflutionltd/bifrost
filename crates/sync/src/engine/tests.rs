@@ -2374,6 +2374,7 @@ async fn binding_of(
         .expect("ledger read")
         .entry(key)
         .expect("entry")
+        .observations()[0]
         .repair_binding()
 }
 
