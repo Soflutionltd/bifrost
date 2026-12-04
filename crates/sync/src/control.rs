@@ -398,17 +398,43 @@ impl SyncControl {
     /// next committed acknowledgement: an under-report makes a consumer
     /// resynchronise more, never trust progress that is gone.
     pub(crate) fn forget_scope_durable(&self, scope: &CursorScope, change_lane: bool) {
+        self.forget_durable(|stream| match stream {
+            DurableStream::Change(lane) => change_lane && lane == scope,
+            DurableStream::Backfill(lane, _) => lane == scope,
+            DurableStream::Unkeyed => false,
+        });
+    }
+
+    /// Drop the lanes of `scope` the writer is about to delete or overwrite
+    /// outside the acknowledgement path: its change lane when `change`, its
+    /// backfill lanes when `backfill`.
+    ///
+    /// `pause` promises only rows the store still holds. A row-deleting or
+    /// row-replacing writer path calls this before its store await, for the
+    /// reason `forget_scope_durable` gives: an under-report costs a consumer a
+    /// resynchronisation, an over-report hands it progress that is gone.
+    pub(crate) fn forget_lanes_durable(&self, scope: &CursorScope, change: bool, backfill: bool) {
+        self.forget_durable(|stream| match stream {
+            DurableStream::Change(lane) => change && lane == scope,
+            DurableStream::Backfill(lane, _) => backfill && lane == scope,
+            DurableStream::Unkeyed => false,
+        });
+    }
+
+    /// Drop every lane: an account schema clear deletes, or may have deleted,
+    /// every row the snapshot names.
+    pub(crate) fn forget_all_durable(&self) {
+        self.forget_durable(|_| true);
+    }
+
+    fn forget_durable(&self, forget: impl Fn(&DurableStream) -> bool) {
         let mut durable = self
             .inner
             .durable
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = durable.len();
-        durable.retain(|stream, _| match stream {
-            DurableStream::Change(lane) => !(change_lane && lane == scope),
-            DurableStream::Backfill(lane, _) => lane != scope,
-            DurableStream::Unkeyed => true,
-        });
+        durable.retain(|stream, _| !forget(stream));
         if durable.len() == before {
             return;
         }

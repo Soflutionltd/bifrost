@@ -6,6 +6,10 @@ use crate::backfill::marker::{MarkerOutcome, emit_backfill_complete};
 use crate::backfill::plan::{ScopeResume, backfill_plan_for};
 use crate::backfill::scan::{BackfillScan, ParkedWalk};
 
+#[cfg(test)]
+#[path = "reset_loss_tests.rs"]
+mod reset_loss_tests;
+
 /// The backfill-specific half of the orchestrator's wiring; everything
 /// slot-wide rides in the [`SlotContext`]. Publication always uses the slot
 /// delivery endpoint, so this wiring needs no broadcast sender or enable flag.

@@ -515,8 +515,12 @@ mod scan_projection_tests {
     }
 
     /// A request a scope reset outdated is not an unrepaired loss of the
-    /// current incarnation: the writer refuses it, and the reset already made
-    /// the old loss harmless to the replacement walk.
+    /// current incarnation: the writer refuses it. The walk need not restart
+    /// for it, because the writer's row-preserving reset takes the request
+    /// after its fence raise and owes a backfill purge in its place, so the
+    /// replacement's resume read finds the suspect rows already gone. This
+    /// test drives the coverage alone; the writer half is pinned by
+    /// `a_row_preserving_reset_carries_a_recorded_loss_as_a_purge`.
     #[test]
     fn a_loss_a_reset_outdated_does_not_restart_the_replacement() {
         let mut scan = BackfillScan::default();

@@ -490,13 +490,49 @@ the epoch it was admitted at, under the scope's owner before deleting anything
 (and announces a capability downgrade only after that recheck). A count, not a
 flag: with `Deleted`, `Created`, `Deleted` queued, the create between them
 still sees the second deletion. A consumer-built `ReopenSender` carries no
-witness, since nothing in its handshake consumes marks. Reattach discovery
-does not consult the mark; it samples the live epoch, and the listener's
-deletion retires what it established. Pinned by
+witness, since nothing in its handshake consumes marks. Pinned by
 `a_create_queued_between_two_deletions_establishes_nothing`,
 `a_restart_of_a_folder_whose_deletion_is_pending_does_nothing`,
 `an_unattributed_restart_does_not_adopt_an_epoch_moved_since_admission` and
 `a_deletion_stays_pending_until_its_request_is_handled_or_refused`.
+
+Reattach discovery reads the mark too, after sampling the scope's epoch, and
+establishes, stages and waits on nothing for a scope whose deletion is pending:
+inventory it walked for a deleted folder would reach a consumer that already
+dropped the folder, and the later purge cannot take it back. It cannot simply
+skip the scope either: the replacement's listing may show a folder recreated
+since, which no lifecycle event will report to the replacement's reader. So the
+cutover owes the scope a discovery revalidation, bound to the installed
+generation and held in `PendingDeletions` rather than with the parked scope
+repairs, because the deletion handler revokes every parked repair of the scope
+and this obligation exists to outlive that deletion. Before the provider lists
+the scopes, the reattach snapshots every scope's deletion state: whether a
+deletion is pending, and its deletion revision (a per-scope count of marks ever
+taken, which survives the count returning to zero). The cutover owes one for
+every discovered scope whose deletion was pending at the snapshot, is pending
+at the cutover, or whose revision moved since the snapshot, so a deletion that
+predates the listing, or is raised mid-attempt, or is raised and dropped
+unhandled before the attempt reached the scope, still leaves the second look
+owed. The obligation runs once no deletion of the scope is pending (the first
+of two does not release it), whichever way the last request ended: the
+listener gives a batch of runnable revalidations one turn between two
+requests, under the reopen lock, drops each whose generation has moved on (the
+newer replacement's discovery owns the scope), asks the installed account to
+list its scopes again within the close budget, and establishes a scope still
+listed through `establish_if_absent` at the epoch it sampled before the read.
+A deletion raised at any point since the obligation was claimed (a moved
+revision) owes it again; an epoch moved with no deletion raised is another
+retirement, a quarantine, which ends it. A failed or unanswered read is
+retried on the capacity recheck against the epoch the failed attempt sampled,
+unless a deletion was raised meanwhile, so a quarantine during the delay is
+not undone. Pinned by
+`a_folder_deleted_during_a_reopen_is_established_only_after_its_deletion_clears`,
+`a_deletion_dropped_before_the_cutover_still_owes_the_skipped_folder_its_revalidation`,
+`a_deletion_raised_after_the_listing_owes_its_folder_a_second_look`,
+`a_deletion_pending_at_the_listing_owes_its_folder_a_second_look`,
+`one_rediscovery_establishes_only_listed_folders_of_the_installed_incarnation`,
+`a_failed_rediscovery_retries_without_undoing_a_quarantine_since` and
+`a_revalidation_runs_only_once_the_last_mark_clears`.
 
 In every case cancellation stops the loop at a poll boundary. It never
 interrupts the processing or publication of an event the stream has already
@@ -811,16 +847,34 @@ step's await has answered:
   cleared only once it returns, so a drop parked inside a close owes it again.
 - The rollback of provisional cursor rows (`rollback_owed`), armed
   synchronously before the first fresh-scope establishment (whose resume read
-  may claim a row) and cleared once
-  `reattach_abort` answered.
+  may claim a row) and cleared once `reattach_abort` answered, or once the
+  close budget ran out on it and the abort was handed to the writer again
+  synchronously, by the route a dropped guard uses.
 - The commit of those rows (`commit_owed`), which the swap converts the
   rollback into: past the swap an abort would delete cursors belonging to a
   reattach that succeeded, so a drop there must promote them, not roll them back.
-  Cleared once the commit is enqueued. That conversion is not observable from a
-  test: once a commit has landed the writer's abort finds nothing provisional
-  and is a no-op, so only a drop between the swap and the commit reaching the
-  queue depends on it, and the only await in that span is the commit's own
-  channel send.
+  Cleared once the commit is enqueued, or, when the channel had no room within
+  the close budget, once it is posted the same way. That conversion is not
+  observable from a test: once a commit has landed the writer's abort finds
+  nothing provisional and is a no-op, so only a drop between the swap and the
+  commit reaching the queue depends on it, and the only await in that span is
+  the commit's own channel send.
+
+Every writer wait a reattach makes for its provisional rows is bounded by the
+close budget, because it holds the reopen lock and a stalled checkpoint store
+would otherwise hold the reopen listener, detach's lock wait and
+`restart_account` behind it. The inserts share one deadline and an insert that
+does not answer fails the attempt with `Error::CheckpointStore`; an abandoned
+insert either never reached the writer's queue or sits ahead of the abort,
+which deletes it. A rollback or commit that does not answer is posted
+synchronously while the lock is still held, which is what orders it ahead of
+the next attempt's claiming read (that read flushes posted verdicts first). A
+timed-out abort may therefore reach the writer twice; the second deletes only
+what the attempt still owns. Under a stalled store a failed reattach can
+return before its rows are deleted, each still carrying its purge mark. Pinned
+by `a_stalled_store_bounds_a_reattach_insert_and_its_rollback`. The writer
+waits inside `run_establish` and the post-cutover vanished-scope cleanup are
+not bounded this way.
 
 Provisional state is attempt-scoped. Each guard mints a unique attempt id from a
 process-wide monotonic counter; every reattach writer request (`ReattachInsert`,
@@ -1334,9 +1388,13 @@ would delete a row whose classification may be the evidence an account
 schema reset needs. The mark's settle deletes without classifying the
 envelope. That is the same unprobed delete a successful restart performs, so a
 deferred delete across an envelope-moving upgrade destroys no evidence a timely
-one would have kept. `reset_scope_for_disable` owes no mark: it is also the
-cleanup of scopes that vanished from a reattach's discovery, and a surviving
-row of such a scope is valid to resume. Pinned by
+one would have kept. `reset_scope_for_disable` owes no change-lane mark: it is
+also the cleanup of scopes that vanished from a reattach's discovery, and a
+surviving row of such a scope is valid to resume. The one exception on either
+row-preserving reset is a recorded backfill loss: its discard request would go
+stale under the reset's fence, so the reset takes it after each invalidation
+pass and owes a BACKFILL purge mark instead (see the discard request below).
+Pinned by
 `a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed`,
 `a_purge_record_is_owed_only_at_its_epoch_and_until_discharged`,
 `a_reattach_honours_a_restart_parked_before_any_reset_ran`,
@@ -3025,7 +3083,18 @@ restarts from scratch while a current request is unsettled, whichever
 incarnation's walk lost the page. A loss recorded after the baseline poisons the
 walk through the watermark: no row, no proof, a withheld marker and a fresh
 retry. Either way the delete costs re-work, never a resume past the hole. A
-request a reset outdated does not count.
+request a reset outdated does not count, because a reset does not leave one
+behind: a restart or disable, which keeps the backfill rows, takes the scope's
+request right after each of its fence raises and turns it into a durable
+backfill purge mark (`carry_backfill_loss` in the writer's reset), revoking the
+scope's consumer permits; every read, persist and acknowledgement of the lane
+settles that mark first, so the rows past the hole and a `Fixed` plan's
+completion marker are gone before anything resumes. A user whose folder
+restarted after a page was lost expects the missing mail replayed. A request
+taken in the reset's second pass whose mark cannot be written makes the reset
+answer `Err`. The gap: detach drains the request map outside writer order, so
+a request it drained before a queued reset's turn reaches the writer after it,
+stale, and is refused; nothing carries that loss.
 
 **The discard is requested when the loss is recorded, and settled only by a
 delete that succeeded.** `note_undelivered` records the scope in a request
@@ -4442,14 +4511,27 @@ An acknowledgement answered `AlreadyPersisted` wrote nothing and releases its
 broadcast without touching the snapshot. The snapshot moves before the
 broadcast is released, and quiescence publication writes only the generation
 and flag (never moving the generation back), so a waiter never reads an older
-copy of the checkpoints. The snapshot tracks acknowledgement writes, plus one
-removal: a lineage begin drops the scope's backfill lanes, and its change lane
-when it deletes the change cursor (`SyncControl::forget_scope_durable`). It
-does so before its store write, since a pause can find the account quiescent
-while that write is in flight; a begin whose write fails leaves a surviving row
-omitted until the lane's next committed acknowledgement, the under-reporting
-direction. Rows removed or written by other paths (compaction, discards,
-resets, establishment) are not reflected. `DurableCheckpointSet::new`
+copy of the checkpoints. What `pause` promises is a subset of the rows the
+store still holds: never a row that is gone, possibly not every row that
+survives. A consumer handed progress that no longer exists trusts mail it never
+got; one handed less resynchronises more. So only acknowledgement writes ADD
+to the snapshot, and the writer paths that delete or replace rows outside the
+acknowledgement path REMOVE the lanes they touch, before their store await,
+since a pause can find the account quiescent while that write is in flight: a
+lineage begin (the scope's backfill lanes, and its change lane when it deletes
+the change cursor, `SyncControl::forget_scope_durable`); a scope reset (the
+change lane, plus the backfill lanes on a deletion or when it carries a loss);
+an account clear (everything, `forget_all_durable`); the orchestrator's
+discard (backfill lanes, after its stamp check so a stale one leaves the
+replacement alone); a backfill read that settles an owed purge; and a
+consumer's own `persist_backfill`, which replaces a partition and may compact
+its siblings and was never broadcast, so its lanes are dropped rather than
+announced (`forget_lanes_durable`). A removal whose write then fails leaves a
+surviving row omitted until the lane's next committed acknowledgement. Not yet
+instrumented, so the snapshot can still name a row they removed: the
+acknowledgement path's own discard and purge settles, sibling compaction by an
+acknowledged write, establishment, reattach provisional writes and rollbacks,
+and the deletes made when the ledger cannot load. `DurableCheckpointSet::new`
 normalizes to one entry per lane, keeping the last, so a repeated lane is not
 representable; equality is order-insensitive and symmetric, which a one-way
 containment check over a duplicate-bearing vector is not. `SyncControl` tracks active stream
@@ -5216,7 +5298,16 @@ Region discharge needs proof, never just entries. `RegionRepairProof` is
 `ExactReplay` (identity-checked: the account consumed the exact region its own
 token named), `CoveredBy` (checked with `CoverageDomain::covers`), or
 `Partitioned` (the account asserts the split where the extent is opaque and the
-lattice cannot do set algebra over it). A `RegionRecovered` with entries has a
+lattice cannot do set algebra over it). A split's residual children each take
+the answered sighting's whole domain, so a non-empty residual conserves the
+extent by construction. An empty residual claims its proofs accounted for
+everything, and is refused (`ResidueUnaccounted`) unless the union of the
+split's own proofs, retained proofs excluded, covers the answered domain; an
+account that consumed an opaque region whole answers `ExactReplay`. A residual
+holding a barrier is refused whole (`BarrierResidual`): a repair has no walk
+position to record an incident against, and a target-less entry would be debt
+nothing retries, so the parent stays owed and the charged refusals bound the
+loop into an operator-visible block. A `RegionRecovered` with entries has a
 proof that counts those entries as accounted for, so its
 `RepairResolution::Replaced` carries `needs_delivery` and waits for the
 acknowledged publication exactly as an object recovery does: without it, the
@@ -5655,11 +5746,17 @@ Per-scope reset fences also refuse change receipts minted by other attachments,
 including foreign ids above this process's numeric watermark. Other scopes and
 fresh publications remain eligible.
 
-An account clear does not settle outstanding backfill discard requests. It
-moves every scope's fence, so each earlier request is stale and the writer
-refuses it by its stamp; teardown cannot use an old request to delete the new
-walk's rows, whether the clear committed or failed. Settling here would also
-take a current request recorded after the clear's second pass.
+An account clear moves every scope's fence, so each earlier backfill discard
+request would be stale and refused by its stamp; teardown cannot use an old
+request to delete the new walk's rows, whether the clear committed or failed.
+It takes the requests outstanding after each pass instead. Those taken after
+pass 1 become backfill purge marks on the live ledger before the clear's
+staged ledger: a committed clear forgets them with the rows, a failed one
+keeps them and its failure-path write makes them durable, so the rows past
+each lost page that a failed clear left are never resumed. Those taken after
+pass 2 are dropped after a committed clear (their rows are gone and nothing
+could have recreated them in that writer turn) and owe a mark after a failed
+one. A request recorded after the takes is current and stays outstanding.
 
 Replacement attach still rejects an unreadable row and leaves it untouched:
 the candidate can abort while the installed account remains live, and rollback
