@@ -29,6 +29,27 @@ pub(crate) struct AckRequest {
     pub complete: Option<oneshot::Sender<Result<crate::AckOutcome, Error>>>,
 }
 
+/// Why a change-cursor read failed, as [`WriterRequest::GetChangeCursorClassified`]
+/// answers it.
+#[derive(Debug)]
+pub(crate) enum ChangeRead {
+    /// The scope's change lane owes a purge (a provider deletion's or a
+    /// restart's) and the store refused to complete it; the mark still stands,
+    /// so the row is never handed out. A fault of this one scope's rows: the
+    /// ledger loaded, and it says nothing about the account's other scopes.
+    PurgeBlocked(Error),
+    /// Anything else: an unloadable ledger, or the row read itself failing.
+    Failed(Error),
+}
+
+impl ChangeRead {
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::PurgeBlocked(error) | Self::Failed(error) => error,
+        }
+    }
+}
+
 /// Why a scope's durable rows are being reset, which decides what the reset
 /// deletes and what it owes if a delete is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +181,13 @@ pub(crate) enum WriterRequest {
         scope: CursorScope,
         claim_for: Option<crate::engine::ReattachAttempt>,
         done: oneshot::Sender<Result<Option<ChangeCursor>, Error>>,
+    },
+    /// [`Self::GetChangeCursor`] with no claim, answering WHY a read failed:
+    /// attach's preflight must tell one folder whose owed purge the store
+    /// refuses from a store or ledger that is down for the whole account.
+    GetChangeCursorClassified {
+        scope: CursorScope,
+        done: oneshot::Sender<Result<Option<ChangeCursor>, ChangeRead>>,
     },
     /// Read the authoritative ledger, including debt retained after a failed write.
     GetLedger {
@@ -401,6 +429,10 @@ impl std::fmt::Debug for WriterRequest {
                 .field("scope", scope)
                 .field("claim_for", claim_for)
                 .finish(),
+            Self::GetChangeCursorClassified { scope, .. } => f
+                .debug_struct("GetChangeCursorClassified")
+                .field("scope", scope)
+                .finish(),
             Self::PersistEstablished { cursor, .. } => f
                 .debug_struct("PersistEstablished")
                 .field("scope", &cursor.scope)
@@ -548,6 +580,10 @@ impl WriterRequest {
             // as a verdict about the cursor row.
             WriterRequest::GetChangeCursor { done, .. } => {
                 let _ = done.send(Err(super::purge_read_error(error)));
+            }
+            // Never `PurgeBlocked`: an unreadable ledger is the whole account's.
+            WriterRequest::GetChangeCursorClassified { done, .. } => {
+                let _ = done.send(Err(ChangeRead::Failed(super::purge_read_error(error))));
             }
             WriterRequest::ReattachAbort { done, .. }
             | WriterRequest::ReattachDiscard { done, .. } => {

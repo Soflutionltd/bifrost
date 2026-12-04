@@ -1135,13 +1135,18 @@ reading. A refused first ledger write fails the restart before the delete; the
 mark then stays in the writer's ledger, so every change read of the attachment
 settles it first and any later ledger write makes it durable. A restart
 dequeued while the ledger cannot be loaded is refused but latches the mark,
-which the first successful load adopts. A store that
-keeps refusing that delete fails attach's preflight read, as a refused
-deletion purge does, rather than letting the account resume the condemned
-position. What stays open:
-a restart whose ledger never became durable before a detach, and a parked
-`Restart` that never ran before a detach, are forgotten, and the next
-attachment resumes the row. The mark's settle deletes without classifying the
+which the first successful load adopts. A store that keeps refusing that
+delete blocks only that scope at the next attach, as a refused deletion purge
+does: the scope is parked for a restart instead of resumed, and its siblings
+attach (see the provider-deletion paragraph below). The writer's drain makes
+one last write of any mark still owed. What stays open: a restart whose
+ledger never became durable before a detach (the drain's write included), and
+a parked `Restart` that never ran before a detach, are forgotten, and the next
+attachment resumes the row. The parked case cannot simply send the writer a
+mark today: `ScopeCreated` reaches the same parked `Restart` through
+`establish_if_absent` without condemning anything, so a durable mark there
+would delete a row whose classification may be the evidence an account
+schema reset needs. The mark's settle deletes without classifying the
 envelope. That is the same unprobed delete a successful restart performs, so a
 deferred delete across an envelope-moving upgrade destroys no evidence a timely
 one would have kept. `reset_scope_for_disable` owes no mark: it is also the
@@ -1817,8 +1822,23 @@ and the accompanying warning is what tells the consumer to reconcile.
   later attachment is bound by them too. The lanes are owed apart because the
   change read gates attach: a folder whose backfill rows the store keeps
   refusing to delete must not keep the account from attaching. A refused
-  change-cursor delete still can, and so can a store refusing the ledger
-  write that releases a lane.
+  change-lane settle does not either: attach's preflight reads through
+  `WriterRequest::GetChangeCursorClassified`, which answers a settle the
+  store refused (delete or either ledger write) as `ChangeRead::PurgeBlocked`,
+  apart from an unloadable ledger or a failed row read, which still fail the
+  attach. A blocked scope stays discovered but is left out of initial
+  establishment and the deferred inventory (as is a scope whose retired-lineage
+  reset is refused in `establish_one`), and once the slot exists it gets a
+  restart parked on the capacity recheck at the epoch preflight read
+  (`DeferredScopeRepairs::owe_purge`). Its wake runs `establish_if_absent`,
+  whose read retries the settle and re-parks on another refusal, so the
+  folder is established fresh once the store lets the purge land. A
+  committed account schema clear at preflight unblocks every scope. An
+  enterprise user expects the mailbox to sync with one folder late, not no
+  mail because one folder's stale row cannot be deleted. Pinned by
+  `a_refused_purge_blocks_only_its_own_folder_at_attach_and_is_retried`.
+  Only initial attach classifies: a reattach resume read that hits a refused
+  settle still fails the replacement.
   The deletion attempts both deletes whatever the ledger write and the other
   delete answer, then writes the ledger once more, releasing the lanes whose
   delete landed and keeping the rest owed; that write is also the second
@@ -1829,13 +1849,19 @@ and the accompanying warning is what tells the consumer to reconcile.
   fail closed, and the change read never answers `SchemaIncompatible` for an
   unreadable ledger, since attach and scoped recovery read that as a verdict
   on the cursor row.
+  When the writer's queue drains at detach, it writes its current ledger once
+  more if any purge mark is still owed (loading it first and adopting the
+  latch if it never loaded), inside the writer task the exit witness covers,
+  so a store that recovered before the detach still receives a mark the
+  reset's own writes could not land. Pinned by
+  `a_writer_drain_makes_a_refused_deletion_mark_durable`.
   What stays open. A mark that no ledger write makes durable is lost with the
-  attachment: a store refusing both ledger writes and a delete, then a detach
-  before any later ledger write lands, hands the next attachment the
-  surviving row. Settling is driven only by a request for the lane, so a
-  recreated folder whose establishment exhausts its bounded retries while the
-  store refuses the settle stays unestablished until the next scope recovery
-  or reattach. A change receipt the deleted folder's consumer retained cannot
+  attachment: a store refusing both ledger writes, a delete and the drain's
+  write hands the next attachment the surviving row. Closing it needs a
+  durable record outside the ledger write path. A recreated folder whose
+  establishment exhausts its bounded reads while the store refuses the settle
+  is not stranded: `establish_if_absent` parks a capacity-recheck restart
+  that retries it. A change receipt the deleted folder's consumer retained cannot
   write that folder's position back after the settle: a receipt replayed
   into a later attachment writes no position at all (see the writer's
   prior-attachment rule below).
@@ -4110,6 +4136,9 @@ one of them:
   reach, and a numbered receiver that lags past the ring abandons every
   outstanding registration (`abandon_pending_checkpoints`), so a
   delivered page whose acknowledger went away stops gating waiters too.
+  Both also disturb every open establishment window (see the ESTABLISHMENT
+  WINDOW rules below), voiding its change publications. Neither judges an
+  ordinary live change batch.
 - Supersession: a newer broadcast on the same LANE replaces the older
   one, folding its coverage claim in. A lane is one scope's changes
   stream, or one backfill partition of one scope. The shared per-scope
@@ -5038,11 +5067,21 @@ one-acknowledger contract. Then:
   walk answers `FusionOutcome::Undelivered` (the owner retries), and an
   installed live drive's next publication is refused, which terminates it with
   the scope-restart error, so the scope is walked again;
+- a controlled live drive does not wait for that publication: it asks the
+  window at its start and again on every disturbance while it waits on the
+  provider (`PendingCoverage::disturbances`, an account-wide wake the drive
+  answers by re-asking for its own scope), and a disturbed scope gets the same
+  fenced scope-restart termination. A closed delivery ends it quietly instead,
+  and a pause or stop already in force wins. The start check is also what
+  catches a voided cursor a reattach staged and cut over: its first drive
+  restarts the scope before publishing;
 - the cursor install checks the window too (best effort at that instant: a
-  later disturbance is caught by the two rules around it);
-- the ack writer answers a void publication `Withheld(WalkNotWhole)` BEFORE the
-  claim lookup, so a later row's watermark cannot answer it durable: no row, no
-  proof, the receipt's debt re-imported;
+  later disturbance is caught by the rules around it);
+- the ack writer answers a void publication `Withheld(WalkNotWhole)` BEFORE any
+  claim, fence or watermark is consulted, in the same ledger transition as the
+  claim lookup (`claim_checkpoint_unless_void`), so neither a later row's
+  watermark nor a disturbance landing mid-lookup can answer it durable: no row,
+  no proof, the receipt's debt re-imported;
 - the window closes only when a change row numbered at or above the walk's
   terminal `Done` is durably written undisturbed. An intermediate page's row
   certifies only its own prefix. A void publication whose write landed anyway
@@ -5051,18 +5090,34 @@ one-acknowledger contract. Then:
   before;
 - a reset, lineage begin or account reset clears the scope's state.
 
-Residuals: a scope that publishes nothing after a disturbance keeps its
-installed in-memory cursor until its next drive publication restarts it, so a
-replacement consumer sees the missing inventory only then (nothing durable
-advances meanwhile); a reattach's staged install and cutover do not consult
-the window. Pinned by `a_receiver_departing_mid_walk_voids_the_establishment`,
+Residuals: the restart rides a live drive, so a scope with none running (its
+poll task terminally parked, or every turn deferred by `defer_changes`) keeps
+its voided in-memory cursor until one runs (nothing durable advances
+meanwhile); and a reattach's cutover admission does not consult the window, so
+a voided staged cursor is installed and only its first drive restarts it.
+Refusing it at admission instead would leave the scope cursorless with nothing
+owed to re-establish it. Pinned by
+`a_quiet_drive_restarts_its_scope_when_the_window_is_voided`,
+`a_drive_starting_on_a_voided_window_restarts_without_polling`,
+`another_scopes_disturbance_leaves_the_drive_running`,
+`a_receiver_departing_mid_walk_voids_the_establishment`,
 `a_lag_after_done_voids_its_acknowledgement`,
 `a_departure_before_the_terminal_row_voids_it`,
 `an_undisturbed_walk_commits_and_is_then_confirmed`,
 `a_void_write_that_landed_is_not_void_on_retry` and the
 `cursor::establishment` tests. An ordinary live change batch has the same
 replacement hole (A departs with a batch unacknowledged, B acknowledges a
-successor) outside any establishment; it is not covered here.
+successor) outside any establishment, and so does a live batch sent while no
+numbered receiver is live (its registration is retired, its cursor still
+installed); it is not covered here. The window's scope restart is NOT a
+recovery for it: a provider whose fresh establishment is `Ready` samples a
+server head past the lost batch and past anything that arrived since, and a
+same-lineage re-walk keeps rows the lost batch deleted, so applying this
+window to the live lane would lose mail the engine delivers today. Replaying
+from the last durable row is not one either (a snapshot-diff cursor cannot
+replay a deletion, and provisional reattach rows are not a certified floor).
+Closing it needs a recorded per-scope delivery gap that blocks durable
+advance, plus a reconciliation walk that removes absent entries.
 
 Restart seeds the allocator from durable rows only, so a receipt the previous
 attachment minted can carry a generation this attachment issues again. No

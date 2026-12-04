@@ -205,8 +205,7 @@ impl Writer {
         &mut self,
         scope: CursorScope,
         claim_for: Option<crate::engine::ReattachAttempt>,
-        done: oneshot::Sender<Result<Option<ChangeCursor>, Error>>,
-    ) {
+    ) -> Result<Option<ChangeCursor>, super::ChangeRead> {
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
@@ -218,7 +217,9 @@ impl Writer {
         // settled first (that lane only: a refused backfill delete must not
         // make this read, and with it attach, fail), and
         // a failure fails the read, as a store error, never as a verdict
-        // about the row.
+        // about the row. It is answered as `PurgeBlocked`: the ledger loaded
+        // and the refusal concerns this scope's rows, so attach can leave the
+        // folder to a parked retry instead of failing every other folder.
         if let Err(error) = super::reset::settle_purge(
             &account_id,
             &store,
@@ -230,8 +231,7 @@ impl Writer {
         )
         .await
         {
-            let _ = done.send(Err(purge_read_error(error)));
-            return;
+            return Err(super::ChangeRead::PurgeBlocked(purge_read_error(error)));
         }
         let mut result = store.get_change_cursor(&account_id, &scope).await;
         // A reattach's own resume read (`claim_for`) takes over a row an
@@ -266,7 +266,7 @@ impl Writer {
                 None => result = Ok(None),
             }
         }
-        let _ = done.send(result);
+        result.map_err(super::ChangeRead::Failed)
     }
     pub(super) async fn persist_established(
         &mut self,

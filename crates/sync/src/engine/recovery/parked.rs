@@ -342,9 +342,14 @@ impl DeferredScopeRepairs {
     /// Across a detach, the writer's change-lane purge mark carries it (see
     /// `WriterHandle::reset_scope_for_restart`): it is owed in the writer's
     /// ledger by the failed reset and made durable by that reset's ledger
-    /// write, or by any later ledger write of the attachment, and the next
-    /// attachment's first read of the lane purges the row. Only a restart
-    /// whose ledger never became durable before the detach is forgotten.
+    /// write, or by any later ledger write of the attachment (the writer's
+    /// drain makes one more), and the next attachment's first read of the
+    /// lane purges the row. Only a restart whose ledger never became durable
+    /// before the detach is forgotten.
+    ///
+    /// Attach also seeds this for a scope whose owed purge the store refused
+    /// at preflight: the wake is that folder's retry owner, while the account
+    /// attaches without it.
     pub(in crate::engine) fn owe_purge(
         &self,
         scope: CursorScope,

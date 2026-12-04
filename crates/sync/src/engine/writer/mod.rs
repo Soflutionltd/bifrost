@@ -22,7 +22,9 @@ use crate::{AckOutcome, AckRejection, CompletionRefusal};
 pub(crate) use handle::WeakWriter;
 pub use handle::WriterHandle;
 use ledger_ops::persist_ledger_only;
-pub(crate) use protocol::{AckRequest, BeginFailure, OperatorDecision, ScopeReset, WriterRequest};
+pub(crate) use protocol::{
+    AckRequest, BeginFailure, ChangeRead, OperatorDecision, ScopeReset, WriterRequest,
+};
 use provisional::{ProvisionalMap, ProvisionalRows};
 use repair::RepairPairing;
 use reset::discard_backfill;
@@ -86,6 +88,62 @@ pub(crate) async fn ack_writer(
     };
     while let Some(request) = rx.recv().await {
         writer.dispatch(request).await;
+    }
+    writer.flush_owed_purges().await;
+}
+
+impl Writer {
+    /// One last attempt, after the queue drained, to make every purge mark
+    /// this writer knows of durable before the attachment ends.
+    ///
+    /// A mark lives in this writer's ledger (or, before the ledger loaded, in
+    /// `latched_purges`) until a ledger write lands. A store that refused
+    /// every write of the reset that owed it, and no ledger write since, would
+    /// otherwise hand the next attachment the condemned row with no mark: a
+    /// provider-deleted folder's rows, or a restarted folder's rejected
+    /// position. A store that recovered meanwhile is caught here. It runs
+    /// inside the writer task, so teardown's exit witness (and its abort at
+    /// the drain deadline) cover it, and it writes the CURRENT ledger, so a
+    /// mark a committed clear or settle released is never written back.
+    /// Rewriting an already-durable mark is harmless, and costs a write only
+    /// at a detach while some purge is still owed.
+    async fn flush_owed_purges(&mut self) {
+        if self.ledger.is_none() {
+            if self.latched_purges.is_empty() {
+                return;
+            }
+            match self.store.get_ledger(&self.account_id).await {
+                Ok(mut ledger) => {
+                    // The same union `dispatch` makes at the first load.
+                    for (scope, lane) in self.latched_purges.drain() {
+                        ledger.owe_purge(&scope, lane);
+                    }
+                    let now = jiff::Timestamp::now().as_second();
+                    for (report, generation) in self.pending_debt.drain(..) {
+                        ledger.accrue().ingest_debt_only(&report, generation, now);
+                    }
+                    self.ledger = Some(ledger);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "bifrost.sync.changes", account = ?self.account_id,
+                        error = %error, "detach: the debt ledger still cannot load; owed purges are lost");
+                    return;
+                }
+            }
+        }
+        let Some(ledger) = self.ledger.as_ref() else {
+            return;
+        };
+        if PurgeLane::ALL
+            .iter()
+            .all(|lane| ledger.purges_owed(*lane).is_empty())
+        {
+            return;
+        }
+        if let Err(error) = persist_ledger_only(&self.account_id, &self.store, ledger).await {
+            tracing::warn!(target: "bifrost.sync.changes", account = ?self.account_id,
+                error = %error, "detach: owed purge marks could not be made durable");
+        }
     }
 }
 
@@ -422,7 +480,13 @@ impl Writer {
                 scope,
                 claim_for,
                 done,
-            } => self.get_change_cursor(scope, claim_for, done).await,
+            } => {
+                let read = self.get_change_cursor(scope, claim_for).await;
+                let _ = done.send(read.map_err(ChangeRead::into_error));
+            }
+            WriterRequest::GetChangeCursorClassified { scope, done } => {
+                let _ = done.send(self.get_change_cursor(scope, None).await);
+            }
             WriterRequest::PersistEstablished { cursor, done } => {
                 self.persist_established(cursor, done).await;
             }

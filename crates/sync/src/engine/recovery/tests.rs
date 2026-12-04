@@ -245,6 +245,57 @@ async fn a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed() {
     harness.engine.detach(&harness.id).await.expect("detach");
 }
 
+/// A folder whose owed change-lane purge the store refuses does not stop the
+/// account attaching: its sibling syncs, the folder is neither resumed nor
+/// established, and the parked restart that owns it establishes it fresh once
+/// the store lets the purge land. Bites: answering the refused settle as an
+/// ordinary read failure fails `Harness::new`'s attach.
+#[tokio::test(start_paused = true)]
+async fn a_refused_purge_blocks_only_its_own_folder_at_attach_and_is_retried() {
+    let inner = Arc::new(InMemoryCheckpointStore::new());
+    let fail = Arc::new(AtomicBool::new(true));
+    let store: Arc<DynCheckpointStore> = Arc::new(RefusingPurgeStore {
+        inner: Arc::clone(&inner),
+        fail: Arc::clone(&fail),
+    });
+    let blocked = folder("blocked");
+    let sibling = folder("sibling");
+    let id = AccountId("obligations".into());
+    inner
+        .put_change_cursor(&id, common::cursor_for(&blocked, b"condemned"))
+        .await
+        .expect("seed row");
+    let mut ledger = inner.get_ledger(&id).await.expect("ledger");
+    ledger.owe_purge(&blocked, crate::cursor::PurgeLane::Change);
+    inner.put_ledger(&id, ledger).await.expect("seed mark");
+
+    let account = Arc::new(inventory_account(vec![blocked.clone(), sibling.clone()]));
+    let harness = Harness::new(Some(store), vec![Arc::clone(&account)]).await;
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    step(1).await;
+    assert!(harness.slot.cursors.snapshot(&sibling).is_some());
+    assert!(harness.slot.cursors.snapshot(&blocked).is_none());
+    assert_eq!(account.inventory_resume_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 1);
+
+    // Still refused: the wake re-parks and walks nothing.
+    step(31).await;
+    assert!(harness.slot.cursors.snapshot(&blocked).is_none());
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 1);
+
+    fail.store(false, Ordering::SeqCst);
+    step(31).await;
+    assert!(harness.slot.cursors.snapshot(&blocked).is_some());
+    assert_eq!(account.inventory_resume_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 2);
+    let durable = inner.get_ledger(&id).await.expect("ledger");
+    assert!(!durable.purge_owed(&blocked, crate::cursor::PurgeLane::Change));
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
 /// A schema clear takes the parked cursorless obligations of its incarnation:
 /// a `Restart` parked before the clear does not wake after it and reset the
 /// scope the clear re-established.

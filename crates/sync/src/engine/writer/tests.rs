@@ -1942,6 +1942,65 @@ async fn a_deletion_whose_ledger_write_fails_still_deletes_both_rows() {
     );
 }
 
+/// A deletion whose ledger writes and change-cursor delete were all refused
+/// still reaches the next attachment marked when the store accepts writes
+/// again before the writer drains: the drain makes one last attempt at the
+/// owed marks. Bites: without that final write the durable ledger owes
+/// nothing and the surviving row would be resumed.
+#[tokio::test]
+async fn a_writer_drain_makes_a_refused_deletion_mark_durable() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    writer
+        .persist_established(change_cursor(b"deleted-folder"))
+        .await
+        .expect("seed the folder's change cursor");
+
+    store.fail_writes.store(true, Ordering::SeqCst);
+    store.fail_cursor_deletes.store(true, Ordering::SeqCst);
+    assert!(
+        writer
+            .reset_scope_for_deletion(scope.clone())
+            .await
+            .is_err()
+    );
+    store.fail_writes.store(false, Ordering::SeqCst);
+    assert!(
+        !store
+            .inner
+            .get_ledger(&account)
+            .await
+            .expect("ledger")
+            .purge_owed(&scope, PurgeLane::Change),
+        "precondition: no ledger write of the reset landed"
+    );
+    drop(writer);
+    task.await.expect("writer drained");
+
+    assert!(
+        store
+            .inner
+            .get_change_cursor(&account, &scope)
+            .await
+            .expect("read")
+            .is_some(),
+        "precondition: the refused delete left the row"
+    );
+    assert!(
+        store
+            .inner
+            .get_ledger(&account)
+            .await
+            .expect("ledger")
+            .purge_owed(&scope, PurgeLane::Change),
+        "the next attachment must purge the surviving row before reading it"
+    );
+}
+
 /// A deletion dequeued while the ledger cannot be loaded deletes the rows it
 /// can: the latch that owes the purge is memory only. And while the ledger is
 /// unreadable the change-cursor read fails closed, as the backfill read does,

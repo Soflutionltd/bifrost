@@ -507,8 +507,13 @@ pub(super) async fn dispatch(
             // A failure is only logged: what the deletion owes is recorded in
             // the ledger's deletion-purge table, and the writer settles it
             // before any later read or write of either lane of the scope. No
-            // retry is driven from here; a recreated folder's own establishment
-            // settles the purge when the store recovers.
+            // retry is driven from here, and none is needed: a folder never
+            // recreated leaves inert rows behind a mark (storage only), and a
+            // recreated folder's own establishment settles the purge, its
+            // refused read parking a capacity-recheck restart that retries it.
+            // A retry here would also have to avoid re-running this
+            // unconditional deletion over a newer establishment's rows; the
+            // mark-gated settle cannot do that.
             let writer = reopen_ctx.writer();
             if let Err(error) = writer.reset_scope_for_deletion(scope.clone()).await {
                 tracing::warn!(

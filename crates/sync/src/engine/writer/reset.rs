@@ -369,9 +369,10 @@ impl Writer {
             }
             // A deletion. The marks (and the retired debt) are written before
             // any delete, but a refused write does not stop the deletes: the
-            // marks are then held only in this writer's memory and are lost
-            // with the attachment, so a row actually deleted now is the only
-            // thing that survives a detach. Both deletes are attempted whatever
+            // marks are then held only in this writer's memory, and if every
+            // later write (the writer's drain flush included) is refused too
+            // they are lost with the attachment, so a row actually deleted now
+            // is the surest thing that survives a detach. Both deletes are attempted whatever
             // the others answer, for the same reason.
             // Its answer is not needed: the write after the deletes carries
             // everything it would have, and is the one whose failure counts.

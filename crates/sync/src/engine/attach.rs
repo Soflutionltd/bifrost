@@ -2,6 +2,16 @@
 //! per-slot worker spawn block.
 
 use super::*;
+use crate::engine::writer::ChangeRead;
+
+/// What attach's establishment of one discovered scope came to.
+enum Established {
+    Scope(InitialScope),
+    /// The scope's condemned change row could not be purged (the reset of a
+    /// retired lineage's cursor was refused). Carries the lifecycle epoch the
+    /// decision was made at, for the parked restart that retries it.
+    PurgeBlocked(crate::cursor::LifecycleEpoch),
+}
 
 /// Owns pre-installation cleanup even when the caller drops attach. Keep the
 /// lifecycle reservation through bounded writer drain and account close. A retained
@@ -306,10 +316,23 @@ impl SyncEngine {
         // downgrade take the same path, conservatively: those signals cannot be
         // told apart from an encoding change. A failed clear fails the attach -
         // establishing fresh over surviving markers would recreate the defect.
+        //
+        // A scope whose change lane owes a purge the store refuses to complete
+        // (a provider deletion's or a restart's mark) is the one exception to
+        // "a failed read fails the attach". Its row must not be resumed, and
+        // failing the attach over it kept every other folder of the account
+        // from syncing for as long as the store refused that one delete; an
+        // enterprise user expects the mailbox to sync with that one folder
+        // late, not no mail at all. Such a scope stays discovered, is left out
+        // of initial establishment and of the deferred inventory, and is
+        // handed to a parked restart once the slot exists (see `blocked`
+        // below). Any other read failure, an unloadable ledger included, is
+        // the account's and still fails the attach.
         let mut stored = HashMap::new();
         let mut unreadable = false;
+        let mut blocked: HashMap<CursorScope, crate::cursor::LifecycleEpoch> = HashMap::new();
         for scope in &scopes {
-            match writer.get_change_cursor(scope.clone(), None).await {
+            match writer.get_change_cursor_classified(scope.clone()).await {
                 Ok(Some(cursor))
                     if crate::engine_errors::classify_envelope(
                         &cursor,
@@ -322,8 +345,23 @@ impl SyncEngine {
                     stored.insert(scope.clone(), cursor);
                 }
                 Ok(None) => {}
-                Ok(Some(_)) | Err(Error::SchemaIncompatible) => unreadable = true,
-                Err(error) => return Err(error),
+                Ok(Some(_)) => unreadable = true,
+                Err(ChangeRead::PurgeBlocked(error)) => {
+                    tracing::warn!(
+                        target: "bifrost.sync.attach",
+                        account = ?account_id,
+                        scope = ?scope,
+                        error = %error,
+                        "the store refuses an owed purge of this scope's change row; \
+                         the scope is retried later, the account attaches"
+                    );
+                    blocked.insert(scope.clone(), cursors.lifecycle_epoch(scope));
+                }
+                // The classified read never answers a ledger fault as
+                // `SchemaIncompatible` (see `purge_read_error`), so this is a
+                // verdict about the row.
+                Err(ChangeRead::Failed(Error::SchemaIncompatible)) => unreadable = true,
+                Err(ChangeRead::Failed(error)) => return Err(error),
             }
         }
         if unreadable {
@@ -335,9 +373,15 @@ impl SyncEngine {
             );
             writer.reset_account_for_schema_recovery().await?;
             stored.clear();
+            // The committed clear deleted every row and forgot every owed
+            // purge, so nothing is blocked any more.
+            blocked.clear();
         }
         let mut deferred_inventory_scopes = Vec::new();
         for scope in scopes.clone() {
+            if blocked.contains_key(&scope) {
+                continue;
+            }
             let established = self
                 .establish_one(
                     &writer,
@@ -349,8 +393,11 @@ impl SyncEngine {
                 )
                 .await;
             match established {
-                Ok(InitialScope::Ready) => {}
-                Ok(InitialScope::DeferredInventory(mut inventory)) => {
+                Ok(Established::Scope(InitialScope::Ready)) => {}
+                Ok(Established::PurgeBlocked(epoch)) => {
+                    blocked.insert(scope, epoch);
+                }
+                Ok(Established::Scope(InitialScope::DeferredInventory(mut inventory))) => {
                     // The writer's account schema reset advances the coverage
                     // fence even before producers exist. Carry that new fence,
                     // or the deferred worker would discard every fresh walk.
@@ -637,6 +684,17 @@ impl SyncEngine {
             })),
         });
 
+        // The retry owner of every scope whose purge the store refused above:
+        // a restart parked on the capacity recheck, at the epoch preflight
+        // decided under (a deletion since makes it inert, and the supervisor
+        // unparks it). Its wake runs `establish_if_absent`, whose read retries
+        // the settle and re-parks on another refusal, and which establishes
+        // the folder fresh once the purge lands. Seeded before the supervisor
+        // exists, so nothing it dispatches can see the scope unowned.
+        for (scope, epoch) in blocked {
+            ctx.deferred_repairs.owe_purge(scope, epoch, &ctx);
+        }
+
         let backfill_wiring = BackfillWiring {
             live: Arc::clone(&live_supersedes),
             registry: Arc::clone(&self.backfill_registry),
@@ -742,7 +800,7 @@ impl SyncEngine {
         stored: Option<ChangeCursor>,
         cursors: Arc<CursorRegistry>,
         fence: crate::cursor::ScopeFence,
-    ) -> Result<InitialScope, Error> {
+    ) -> Result<Established, Error> {
         let fresh = stored.is_none();
         match super::establish::establishment(account, &scope, stored).await? {
             super::establish::Establishment::Ready(cursor) => {
@@ -767,12 +825,33 @@ impl SyncEngine {
                         // A stored cursor of a retired lineage: drop it and
                         // establish the scope by a fresh walk, as a restart
                         // would. The caller re-reads the moved fence.
-                        writer.reset_scope_for_restart(scope.clone()).await?;
-                        return Ok(InitialScope::DeferredInventory(DeferredInventory {
-                            epoch: cursors.lifecycle_epoch(&scope),
-                            fence: crate::cursor::PendingCoverage::initial_fence(),
-                            kind: DeferredKind::Start(scope),
-                        }));
+                        //
+                        // A refused reset leaves the row condemned by the
+                        // change-lane mark it owed, so like a refused purge at
+                        // preflight it blocks this scope only: the scope goes
+                        // to a parked restart and the account attaches.
+                        let epoch = cursors.lifecycle_epoch(&scope);
+                        match writer.reset_scope_for_restart(scope.clone()).await {
+                            Ok(()) => {}
+                            Err(Error::ShuttingDown) => return Err(Error::ShuttingDown),
+                            Err(error) => {
+                                tracing::warn!(
+                                    target: "bifrost.sync.attach",
+                                    scope = ?scope,
+                                    error = %error,
+                                    "a retired lineage's cursor could not be purged; \
+                                     the scope is retried later, the account attaches"
+                                );
+                                return Ok(Established::PurgeBlocked(epoch));
+                            }
+                        }
+                        return Ok(Established::Scope(InitialScope::DeferredInventory(
+                            DeferredInventory {
+                                epoch,
+                                fence: crate::cursor::PendingCoverage::initial_fence(),
+                                kind: DeferredKind::Start(scope),
+                            },
+                        )));
                     }
                 }
                 if fresh {
@@ -780,22 +859,22 @@ impl SyncEngine {
                     writer.persist_established(cursor.clone()).await?;
                 }
                 cursors.put(cursor);
-                Ok(InitialScope::Ready)
+                Ok(Established::Scope(InitialScope::Ready))
             }
-            super::establish::Establishment::Resume { cursor, .. } => {
-                Ok(InitialScope::DeferredInventory(DeferredInventory {
+            super::establish::Establishment::Resume { cursor, .. } => Ok(Established::Scope(
+                InitialScope::DeferredInventory(DeferredInventory {
                     epoch: cursors.lifecycle_epoch(&scope),
                     fence: crate::cursor::PendingCoverage::initial_fence(),
                     kind: DeferredKind::Resume(cursor),
-                }))
-            }
-            super::establish::Establishment::Inventory => {
-                Ok(InitialScope::DeferredInventory(DeferredInventory {
+                }),
+            )),
+            super::establish::Establishment::Inventory => Ok(Established::Scope(
+                InitialScope::DeferredInventory(DeferredInventory {
                     epoch: cursors.lifecycle_epoch(&scope),
                     fence: crate::cursor::PendingCoverage::initial_fence(),
                     kind: DeferredKind::Start(scope),
-                }))
-            }
+                }),
+            )),
         }
     }
 
@@ -1446,10 +1525,10 @@ mod tests {
             .await
             .expect("stored cursor is deferred for the resume guard");
 
-        let InitialScope::DeferredInventory(DeferredInventory {
+        let Established::Scope(InitialScope::DeferredInventory(DeferredInventory {
             kind: DeferredKind::Resume(resumed),
             ..
-        }) = established
+        })) = established
         else {
             panic!("a supplied resume stream must stay out of the changes registry")
         };

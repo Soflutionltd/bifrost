@@ -298,6 +298,22 @@ impl WriterHandle {
         recv.await.map_err(|_| Error::ShuttingDown)?
     }
 
+    /// [`Self::get_change_cursor`] with no claim, answering whether a failure
+    /// is a refused purge of this scope's rows (see `ChangeRead`). A closed
+    /// writer answers `Failed(ShuttingDown)`.
+    pub(crate) async fn get_change_cursor_classified(
+        &self,
+        scope: CursorScope,
+    ) -> Result<Option<ChangeCursor>, super::ChangeRead> {
+        let (done, recv) = oneshot::channel();
+        self.tx
+            .send(WriterRequest::GetChangeCursorClassified { scope, done })
+            .await
+            .map_err(|_| super::ChangeRead::Failed(Error::ShuttingDown))?;
+        recv.await
+            .map_err(|_| super::ChangeRead::Failed(Error::ShuttingDown))?
+    }
+
     pub(crate) async fn persist_established(&self, cursor: ChangeCursor) -> Result<(), Error> {
         let (done, recv) = oneshot::channel();
         self.tx

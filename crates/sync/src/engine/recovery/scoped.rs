@@ -48,7 +48,10 @@ pub(crate) async fn establish_if_absent(
     let Some(owner) = scope_owner(ctx, &scope).await else {
         return RecoveryFollowUp::None;
     };
-    if ctx.cursors.snapshot(&scope).is_some() {
+    // The multiplexer retires a deleted folder (moving its epoch) before the
+    // supervisor's deletion gets the reopen lock, so the epoch is rechecked
+    // under the owner, and again after the read's retries below.
+    if ctx.cursors.snapshot(&scope).is_some() || ctx.cursors.lifecycle_epoch(&scope) != epoch {
         return RecoveryFollowUp::None;
     }
     // A returning folder can still own a row absent from attach discovery.
@@ -71,6 +74,9 @@ pub(crate) async fn establish_if_absent(
         }
         break stored;
     };
+    if ctx.cursors.lifecycle_epoch(&scope) != epoch {
+        return RecoveryFollowUp::None;
+    }
     let incompatible = match stored {
         Err(Error::SchemaIncompatible) => true,
         Ok(Some(cursor)) => crate::engine_errors::classify_envelope(
