@@ -457,17 +457,42 @@ impl GraphRecurrenceRule {
             first_day_of_week: None,
             index: None,
         };
-        let until = self.until.map(|until| match until {
-            RRuleUntil::Local(date) => date,
+        // The end date, and whether it was read in the series' own frame: a
+        // UTC `UNTIL` with no resolvable zone falls back to its UTC date,
+        // which can be a day off the local one.
+        let projected = self.until.map(|until| match until {
+            RRuleUntil::Local(date) => (date, true),
             RRuleUntil::Utc(at) => anchor
                 .zone
                 .as_ref()
                 .and_then(|zone| {
                     let instant = Offset::UTC.to_timestamp(at).ok()?;
-                    Some(zone.to_datetime(instant).date())
+                    Some((zone.to_datetime(instant).date(), true))
                 })
-                .unwrap_or_else(|| at.date()),
+                .unwrap_or_else(|| (at.date(), false)),
         });
+        // A range ending before it starts holds no occurrence, and Graph
+        // takes no such range. It is refused rather than repaired: moving
+        // either bound would write a series the caller did not ask for, and
+        // an Outlook user is told an end before the start is not accepted.
+        // Equal dates are a valid range. Only the date order is checked here;
+        // a time-of-day cutoff inside the end date is not.
+        if let Some((end, reliable)) = projected
+            && end < start
+        {
+            let message = format!(
+                "Graph recurrence UNTIL ends on {end}, before the series starts on {start}"
+            );
+            return Err(if reliable {
+                malformed_rrule(message)
+            } else {
+                unexpressible(format!(
+                    "{message}, read on its UTC date because the series' time zone cannot be \
+                     resolved"
+                ))
+            });
+        }
+        let until = projected.map(|(date, _)| date);
         let kind = match self.shape {
             PatternShape::Daily => "daily",
             PatternShape::Weekly(days) => {

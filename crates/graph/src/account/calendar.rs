@@ -1050,6 +1050,29 @@ fn restarted_series(
     let Some(range) = recurrence.range.as_mut() else {
         return Ok(None);
     };
+    // A start moved past a series' end date would leave a range ending
+    // before it begins. It is refused on `start`, not repaired by moving the
+    // end along: the end is a date the user chose, and moving it could add
+    // meetings past it, while an Outlook user moving a series start past its
+    // "end by" date is asked to change the end. The caller can restate the
+    // recurrence with a later end in the same patch. A stored end this crate
+    // cannot read is sent back as Graph holds it, since it is no evidence of
+    // an inversion.
+    let stored_end = (range.kind.as_deref() == Some("endDate"))
+        .then(|| range.end_date.as_deref().and_then(parse_start_date))
+        .flatten();
+    if let Some(end) = stored_end
+        && end < anchor.start
+    {
+        return Err(RecurrenceRefusal::Malformed {
+            field: "start",
+            message: format!(
+                "the moved start falls on {}, past the series end date {end}: restate the \
+                 recurrence with a later end",
+                anchor.start
+            ),
+        });
+    }
     range.start_date = Some(anchor.start.to_string());
     range.recurrence_time_zone = anchor.zone_name;
     Ok(Some(recurrence))
@@ -2638,6 +2661,111 @@ mod tests {
                 "{value:?}"
             );
         }
+    }
+
+    /// A start moved past a bounded series' end date would write a range
+    /// ending before it begins; it is refused on `start`. The comparison is
+    /// on the series-local date: 23:30Z on the 8th is the 9th in Oslo, past
+    /// an end on the 8th. An end equal to the new start, a numbered range and
+    /// a stored end this crate cannot read are written as before.
+    #[test]
+    fn graph_event_patch_start_move_past_the_series_end_is_refused() {
+        let bounded = |end: Option<&str>| {
+            let mut series = existing_series("2026-03-02");
+            if let Some(range) = series.range.as_mut() {
+                range.kind = Some("endDate".to_string());
+                range.end_date = end.map(str::to_string);
+                range.recurrence_time_zone = Some("W. Europe Standard Time".to_string());
+            }
+            series
+        };
+        let ends_8th = bounded(Some("2026-03-08"));
+        let series = |recurrence| CurrentSeries {
+            recurrence: Some(recurrence),
+            time_zone: None,
+        };
+        let error = graph_event_from_patch(&utc_start("2026-03-08T23:30:00"), series(&ends_8th))
+            .expect_err("a start past the series end is refused");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+        );
+
+        let patch = graph_event_from_patch(&utc_start("2026-03-08T12:00:00"), series(&ends_8th))
+            .expect("a start on the end date is a valid range");
+        assert_eq!(range_start(&patch), Some("2026-03-08"));
+
+        let unreadable = bounded(Some("soon"));
+        let patch = graph_event_from_patch(&utc_start("2026-03-20T12:00:00"), series(&unreadable))
+            .expect("an unreadable stored end is no evidence of an inversion");
+        assert_eq!(range_start(&patch), Some("2026-03-20"));
+
+        let mut numbered = bounded(Some("2026-03-08"));
+        if let Some(range) = numbered.range.as_mut() {
+            range.kind = Some("numbered".to_string());
+            range.number_of_occurrences = Some(3);
+        }
+        let patch = graph_event_from_patch(&utc_start("2026-03-20T12:00:00"), series(&numbered))
+            .expect("a numbered range has no end date to cross");
+        assert_eq!(range_start(&patch), Some("2026-03-20"));
+    }
+
+    /// A restated rule whose UNTIL falls before the series start is the
+    /// caller's contradiction, `Request(Malformed)`; one that only looks
+    /// inverted because a UTC UNTIL cannot be read in an unresolvable series
+    /// zone is `Unsupported`. An UNTIL on the start date itself is written.
+    #[test]
+    fn a_restated_until_before_the_start_is_refused() {
+        let restated = |rrule: &str, start: &str| EventPatch {
+            recurrence: Some(EventRecurrence {
+                rrule: Some(rrule.to_string()),
+                ..EventRecurrence::default()
+            }),
+            ..utc_start(start)
+        };
+        let oslo = existing_series("2026-03-02");
+        let series = CurrentSeries {
+            recurrence: Some(&oslo),
+            time_zone: Some("W. Europe Standard Time"),
+        };
+        let error = graph_event_from_patch(
+            &restated("FREQ=DAILY;UNTIL=20260308T120000Z", "2026-03-08T23:30:00"),
+            series,
+        )
+        .expect_err("UNTIL on the 8th ends before a series starting on the 9th");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+        );
+        graph_event_from_patch(
+            &restated("FREQ=DAILY;UNTIL=20260309T120000Z", "2026-03-08T23:30:00"),
+            series,
+        )
+        .expect("UNTIL on the start date is a valid range");
+
+        let mut custom_zone = existing_series("2026-03-02");
+        if let Some(range) = custom_zone.range.as_mut() {
+            range.recurrence_time_zone = Some("tzone://Microsoft/Custom".to_string());
+        }
+        let unresolved_zone = CurrentSeries {
+            recurrence: Some(&custom_zone),
+            time_zone: None,
+        };
+        // An all-day start keeps its own date even in an unresolvable zone,
+        // so the UNTIL is the only thing read on a guessed date.
+        let all_day = EventPatch {
+            recurrence: Some(EventRecurrence {
+                rrule: Some("FREQ=DAILY;UNTIL=20260308T230000Z".to_string()),
+                ..EventRecurrence::default()
+            }),
+            ..utc_start("2026-03-09")
+        };
+        let error = graph_event_from_patch(&all_day, unresolved_zone)
+            .expect_err("a UTC UNTIL read on its UTC date cannot prove the range valid");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
     }
 
     /// RFC 5545 skips a date the month lacks; Graph's absolute patterns move
