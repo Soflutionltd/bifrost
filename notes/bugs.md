@@ -337,37 +337,6 @@ answer `Ready`, which is a `bifrost-types` surface). Product question for the
 owner: is a scope blocked on a recorded gap (no new mail shown in that folder
 until reconciliation exists) acceptable, against today's silent skip?
 
-## BUG-550 - A voided fusion establishment with no running drive is not restarted
-
-**Reported by:** the fusion establishment-window fix (codex spar 01a23e9e).
-Narrowed by T-live: a controlled live drive now restarts a disturbed scope at
-its start and on a disturbance wake while it waits on the provider.
-
-What remains is a scope with no drive to run that check: its poll task
-terminally parked, or every turn deferred by `defer_changes`. It keeps the
-voided in-memory cursor until a drive runs (liveness only; acknowledgements
-and successors stay void). The reattach cutover still installs a voided
-staged cursor and relies on the first drive; refusing it at admission would
-strand the scope cursorless unless the refusal also owes a re-establishment.
-Both need a restart obligation owned by engine recovery, tied to the scope
-incarnation, rather than the drive.
-
-## BUG-570 - A departure during detach voids a fusion walk's final acknowledgement
-
-**Reported by:** T-live (codex spar 01a23ed0, lateral; traced from source,
-not reproduced).
-
-`PendingCoverage::receiver_departed` disturbs every open establishment window
-before its teardown-inert check, on purpose. During a detach the sole
-consumer may persist a walk's `Done`, submit its acknowledgement and drop its
-receiver before the writer drains the request; the drop voids the window and
-the drained acknowledgement answers `Withheld(WalkNotWhole)`, so the next
-attachment re-walks a folder the consumer had fully persisted. Costs a
-re-walk, not data. A fix must tell an acknowledgement admitted before the
-departure from a successor that could cross a lost prefix; making the
-disturbance inert in teardown outright would let a replacement acknowledge
-past a prefix only the departed receiver held.
-
 ## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 
 **Reported by:** the Graph thread-search fix (latent; traced from source, not
