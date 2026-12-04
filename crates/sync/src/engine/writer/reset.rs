@@ -560,9 +560,13 @@ pub(super) async fn discard_backfill(
     // this check. Sparing rows read after the ceiling's mint (a floor stamped
     // at `get_backfill`) was considered and refused: a read carries no
     // ownership, and a walk that read this old walk's row past the hole would
-    // be protected and continue past it. The open question is resume validity
-    // (a walk must not adopt, or must replay, a prefix with a known loss), not
-    // a wider ceiling here.
+    // be protected and continue past it. Resume validity is answered at the
+    // walk instead, so a delete here never removes rows a walk depends on: a
+    // walk whose baseline already counts this loss finds its request still
+    // outstanding (`backfill_loss_outstanding`) and restarts from scratch
+    // without reading the rows, and a walk whose baseline predates the loss
+    // is poisoned by the per-scope watermark, so it writes no row or proof and
+    // replays. Deleting under either costs re-work, never a hole.
     let rows_belong_to_a_newer_attempt =
         through.is_some_and(|ceiling| coverage.backfill_minted_after(scope, ceiling));
     // `through` is proven minted by `coverage` (an `OwnPublication`), so the

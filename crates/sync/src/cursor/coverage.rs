@@ -2482,6 +2482,39 @@ impl PendingCoverage {
             .is_some()
     }
 
+    /// Does this scope hold a CURRENT outstanding discard request - a recorded
+    /// loss whose rows no successful unbounded discard has yet removed?
+    ///
+    /// Asked by a backfill walk after it takes its loss baseline and before it
+    /// adopts a stored row as its resume position. The per-scope watermark
+    /// poisons a walk for every loss recorded after its baseline, but a loss
+    /// recorded BEFORE it is invisible to the walk: the scan's lost-page note
+    /// is per incarnation, so a scope omitted by one topology replacement and
+    /// rediscovered by the next starts with no history, reads the old walk's
+    /// row past the hole and resumes there, and a `Fixed` plan reads the old
+    /// durable marker and skips. The old marker's late ceilinged discard can
+    /// not repair that: it may delete the row after the read, or never run.
+    ///
+    /// Read under the primary ledger lock, because loss recording holds it
+    /// across both of its steps but bumps the watermark before inserting the
+    /// request: a walk whose baseline already counts a loss must not miss that
+    /// loss's request. A request a reset outdated is not current (the writer
+    /// would refuse it); what a row-preserving reset owes for it is its own
+    /// question, not this one.
+    pub(crate) fn backfill_loss_outstanding(&self, scope: &CursorScope) -> bool {
+        let ledger = self.guard();
+        let fence = ledger.fences.scope_fence(scope);
+        let outstanding = self
+            .loss
+            .discard_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(scope)
+            .is_some_and(|request| request.segment == self.segment && request.fence == fence);
+        drop(ledger);
+        outstanding
+    }
+
     /// Take every outstanding request. For teardown only: `detach` drains these
     /// while no walk is left to answer for its own scope. Stale entries among
     /// them are refused by the writer's stamp check, so nothing else needs to

@@ -230,6 +230,8 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // is exactly that answer, already defined as the no-checkpoint case.
                 // Re-emitting acknowledged pages is idempotent, so the cost is
                 // re-work, not correctness.
+                // `begin_walk` also marks it for a loss an earlier incarnation's
+                // walk left unrepaired.
                 let restart_whole = scan.restarts_from_scratch(&incarnation_key);
                 let mut backfill_floor = floor_at_entry;
                 if restart_whole {

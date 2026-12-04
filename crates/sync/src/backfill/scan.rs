@@ -272,6 +272,9 @@ impl BackfillScan {
         coverage: &PendingCoverage,
     ) -> crate::cursor::UndeliveredMark {
         let watermark = coverage.undelivered_watermark(&key.0);
+        // After the watermark, never before: see the check below. Read before
+        // the scan lock so no coverage lock is taken under it.
+        let unrepaired_loss = coverage.backfill_loss_outstanding(&key.0);
         let mut state = self.state.lock().expect("backfill scan poisoned");
         let entry = state.incarnations.entry(key.clone()).or_default();
         // The previous attempt's baseline is checked once more before it is
@@ -284,6 +287,22 @@ impl BackfillScan {
             entry.lost_pages = true;
             tracing::warn!(target: "bifrost.sync.backfill", scope = ?key.0,
                 "a previous backfill attempt lost pages before this one began; restarting \
+                 from the beginning");
+        }
+        // The same answer for a loss recorded before this walk began that no
+        // unbounded discard has repaired yet, whichever incarnation's walk lost
+        // it. The note above is per incarnation, so a scope omitted by one
+        // topology replacement and rediscovered by the next starts with no
+        // history: it would adopt the old walk's row past the hole (or its
+        // durable marker, and skip) while the old marker's ceilinged ack-path
+        // discard, which cannot see a walk that has read but not minted, is
+        // still on its way. Asked after the watermark read, so every loss this
+        // baseline counts is either repaired or visible here; a loss after it
+        // poisons this walk through the baseline instead.
+        if !entry.lost_pages && unrepaired_loss {
+            entry.lost_pages = true;
+            tracing::warn!(target: "bifrost.sync.backfill", scope = ?key.0,
+                "an earlier backfill attempt's lost pages are not yet repaired; restarting \
                  from the beginning");
         }
         entry.baseline = Some(watermark);
@@ -457,6 +476,57 @@ mod scan_projection_tests {
             scan.restarts_from_scratch(&key),
             "the previous attempt lost a page before this one began"
         );
+    }
+
+    /// A rediscovered scope's new incarnation has no lost-page history, so an
+    /// earlier incarnation's unrepaired loss must still stop it resuming from
+    /// the rows past the hole: the old marker's late ceilinged discard cannot
+    /// see a walk that has read the rows but minted nothing.
+    ///
+    /// Ablation: dropping the outstanding-request check from `begin_walk`
+    /// leaves the replacement's `restarts_from_scratch` false.
+    #[test]
+    fn an_earlier_incarnations_unrepaired_loss_restarts_the_replacement() {
+        let mut scan = BackfillScan::default();
+        let coverage = PendingCoverage::new();
+        let scope = CursorScope::Account;
+        let old = (scope.clone(), crate::cursor::ScopeIncarnation::for_test(1));
+        scan.begin_walk(&old, &coverage);
+        coverage.note_undelivered(&scope, 1);
+        scan.record_attempt(old, true);
+
+        let replacement = (scope.clone(), crate::cursor::ScopeIncarnation::for_test(2));
+        scan.begin_walk(&replacement, &coverage);
+        assert!(
+            scan.restarts_from_scratch(&replacement),
+            "the old walk's loss is unrepaired, so its rows are not a resume position"
+        );
+
+        // Only an unbounded successful discard repairs it (a ceilinged one
+        // leaves the request, pinned in the engine's discard tests), after
+        // which a further incarnation may resume.
+        let _ = coverage.finish_backfill_discard(&scope, None, true);
+        let third = (scope, crate::cursor::ScopeIncarnation::for_test(3));
+        scan.begin_walk(&third, &coverage);
+        assert!(
+            !scan.restarts_from_scratch(&third),
+            "an unbounded discard deleted the rows and settled the loss"
+        );
+    }
+
+    /// A request a scope reset outdated is not an unrepaired loss of the
+    /// current incarnation: the writer refuses it, and the reset already made
+    /// the old loss harmless to the replacement walk.
+    #[test]
+    fn a_loss_a_reset_outdated_does_not_restart_the_replacement() {
+        let mut scan = BackfillScan::default();
+        let coverage = PendingCoverage::new();
+        let scope = CursorScope::Account;
+        coverage.note_undelivered(&scope, 1);
+        let _ = coverage.invalidate_scope(&scope);
+        let key = (scope, crate::cursor::ScopeIncarnation::for_test(1));
+        scan.begin_walk(&key, &coverage);
+        assert!(!scan.restarts_from_scratch(&key));
     }
 
     #[test]
