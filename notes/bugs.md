@@ -302,62 +302,43 @@ generation). Needs a multi-observation entry (each observation's domain and
 target, a repair binding to one, discharge only when all are accounted for),
 which touches the ledger codec.
 
-## BUG-516 - A fusion walk's Done can be acknowledged by a receiver that missed its earlier pages
+## BUG-549 - A live change batch lost to a departing receiver is skipped by its replacement's acknowledgement
 
-**Reported by:** the page-proof fix (traced from source, not reproduced). The
-backfill half is closed (walk-watermark guard on every runner page, see
-`reference/sync.md` "Only a walk's completion proves"); this is the fusion
-residue.
+**Reported by:** the fusion establishment-window fix (codex spar 01a23e9e,
+traced from source, not reproduced).
 
-Fusion's data pages (`InventoryFusion::run_stream_with`, forwarded through
-`publish_inventory` with no checkpoint) are never registered, so a page lost to
-a departing receiver or to a lag is recorded nowhere. Receiver A gets an early
-page and leaves without persisting it; B, subscribed behind it, receives and
-acknowledges the terminal `Done`, whose claim carries the walk's proof and
-whose checkpoint is the change cursor. The proof discharges debt over the lost
-page, and the cursor becomes durable past it; a clean lost page owes no debt,
-so nothing drives a re-walk. Demoting the proof alone does not fix it: fusion
-installs the cursor in memory right after sending `Done`, and live changes can
-publish on the scope before `Done` is acknowledged, fold its claim into a
-successor, and write a later cursor. Also a same-receiver case with no
-membership change: the receiver lags, loses a checkpoint-free page, gets the
-lag warning, then reads a retained `Done` (lag can be observed after `Done` was
-sent). And fusion can publish checkpoint-bearing inventory batches before
-`Done`, which a replacement can acknowledge over the missing prefix. Fix
-direction (sparred, not built): a delivery-disturbance verdict over the whole
-walk (numbered receiver joins and departures read under the delivery lock from
-the walk's first send to `Done`'s send, and controlled-receiver lag, firing
-even when abandonment finds no registration) that governs cursor installation
-and every cursor advance depending on the walk's prefix, not only the proof;
-a disturbed walk answers `Undelivered` so attach retries.
+Outside an inventory-fusion establishment the live change lane has the hole the
+establishment window closes for fusion. Receiver A takes live batch 1 (cursor
+c1) and departs without persisting or acknowledging it; B subscribes at the
+ring tail, receives batch 2 and acknowledges c2. The departure sweep
+(`PendingCoverage::sweep_undelivered`) judges only the backfill lane, so c2's
+registration, which folded c1's claim, commits a durable cursor past a batch B
+never saw. A and B can be strictly sequential, so this is not the two-live-
+acknowledger window ruled out by contract. Same-receiver lag is the other half:
+`on_lag` abandons registrations and warns the consumer to reconcile, but a
+successor minted after the lag still commits past the lost batch. Fix
+direction: a per-scope change-lane analogue of the establishment window (any
+numbered departure or controlled lag voids the scope's undurable change
+publications and restarts the scope), or a ruling that live-lane loss stays the
+consumer's to reconcile from the lag and retirement warnings.
 
-## BUG-534 - Backfill resume selection can keep a dense older window over a sparse later one
+## BUG-550 - A voided fusion establishment recovers only when its scope next publishes, and a reattach's staged install ignores the window
 
-**Reported by:** the multi-batch window fix (codex spar, traced from source).
+**Reported by:** the fusion establishment-window fix (codex spar 01a23e9e,
+residual of the fix; traced from source, not reproduced).
 
-`cursor/store.rs` `backfill_checkpoint_is_later` orders rows by `items_done`,
-then the page window's end. `items_done` is the runner's per-partition count,
-so a closed `page:0:10` with 10 entries outranks a closed `page:10:20` with 3,
-and an open-ended walk interrupted after the second resumes at 10 and walks a
-window again. Rework only, never a skip, now that a row moves past its window
-only when its batch closed it. Fix direction: order two page rows by their
-resume coordinate (closed: `T`, open: `F`) before the count. The ordering is a
-contract every `CheckpointStore` implements, so the change reaches
-downstream stores.
-
-## BUG-535 - A backfill partition's terminal proof is not checked against the partition it walked
-
-**Reported by:** the multi-batch window fix (codex spar, traced from source,
-not reproduced; predates it).
-
-`BackfillRunner::run_partition` publishes the last data page with the
-completion's report as its proof (`PageClaim::Terminal`), and
-`InventoryCompletion::validate` checks only that the checkpoint and coverage
-agree. A provider that answers a page or UID window with a `Complete` report
-over the whole scope passes, and the acknowledged proof discharges debt
-outside the window the partition enumerated. Fix direction: the engine checks
-the completion's domain against the partition (or treats a domain wider than
-the partition as debt only).
+`cursor::establishment` makes a disturbed fusion walk durable nowhere and
+refuses its scope's next change registration, which restarts the scope. Two
+gaps remain. A scope whose installed live drive publishes nothing after the
+disturbance keeps its in-memory cursor until it does, so a replacement
+consumer sees the inventory the departed one lost only at that next drive
+publication; nothing durable advances meanwhile. Fix direction: have the
+disturbance request a scope restart directly rather than wait for a refused
+publication. And a reattach installs the fusion cursor into a staged registry
+and cuts over later (`engine/reattach/transaction.rs`) without consulting the
+window, so a cursor voided during staging can still go live (its
+acknowledgements and successors stay void, so this is again a liveness gap,
+not a durability one).
 
 ## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 
@@ -393,38 +374,6 @@ section 3.1). The typed builders never produce these. Fix would refuse such
 bytes as `invalid_input` before MAIL FROM; that is a new refusal on the raw
 path and wants its own ruling.
 
-## BUG-543 - Inbound Content-Type readers disagree with the outbound media-type grammar
-
-**Reported by:** the owned outbound Content-Type grammar (cold reviews of
-T-mime4, lateral; traced from source, the wire case reproduced in a test that
-was then reverted).
-
-Two readers in `bifrost-mime` read a Content-Type differently from what the
-outbound grammar (`crates/mime/src/media_type.rs`) checked and wrote:
-
-- The SMTP wire scan (`scan_wire_requirements`, `crates/mime/src/wire.rs`)
-  reads type and boundary through the tolerant `parse_content_type`, which
-  RFC 2047-decodes a parameter value. A legal boundary shaped like an encoded
-  word (`boundary="=?UTF-8?B?Yg==?="`, which the builders accepted before the
-  grammar too) is walked as `b`, so a child declaring `binary` under the
-  literal delimiter is missed and the message goes over DATA without
-  `BODY=BINARYMIME`. It also falls back to text/plain on a commented type
-  (`multipart/mixed (x); boundary=b`), which builders now canonicalize away
-  but `send_raw` bytes can still carry. A first fix (walk under both
-  readings) was reverted from T-mime4: it needs the type taken from both
-  readings and de-duplication against the entity budget, which is its own
-  change.
-- The RFC 2231 decoder (`decode_rfc2231_params`, `crates/mime/src/params.rs`)
-  treats the first encoded section it sees as the `charset'lang'` initial one
-  and keys "have I seen the charset" on a non-empty charset. So
-  `charset*0*=''%75tf; charset*1*=%2D8` keeps `%2D8` literally, and
-  `charset*0=utf; charset*1*=%2D8` decodes to `utf%2D8`. Both are legal
-  RFC 2231 the outbound grammar accepts.
-
-The fix for both is to read the identity the way the writer wrote it: framing
-through the outbound grammar where it parses, and section 0 alone as the
-initial section in the decoder.
-
 ## BUG-544 - Opaque composite attachments and signed entities are not checked against their container
 
 **Reported by:** the owned outbound Content-Type grammar (cold reviews and
@@ -451,18 +400,51 @@ codex spar of T-mime4, lateral). Needs a product ruling, not only a fix.
   re-encode it and break the signature. Whether the Message gate should
   refuse 8bit content below a PGP/MIME signature is unruled.
 
-## BUG-545 - The renderer writes a raw UTF-8 Content-ID under an implicitly 7bit multipart
+## BUG-552 - The inbound multipart splitter accepts malformed delimiter lines
 
-**Reported by:** the owned outbound Content-Type grammar (cold review of
-T-mime4, lateral; traced from source).
+**Reported by:** codex spar of T-mime5, lateral (source-traced; pre-existing,
+unchanged by T-mime5).
 
-`attachment_entity` (`crates/mime/src/render.rs`) writes an attachment's
-Content-ID through `HeaderValue::MessageIds`, which keeps UTF-8 identifiers
-raw (RFC 6532). The enclosing `multipart/mixed` the renderer builds declares
-no Content-Transfer-Encoding, so it is implicitly 7bit while its body holds
-8bit header octets, and the renderer documents itself as 7bit-clean (a draft
-may later go through a relay without 8BITMIME). bifrost-smtp's Message gate
-now counts such header octets toward the parent's domain; the renderer has
-no equivalent. Either refuse a non-ASCII Content-ID at render as
-`Request(Malformed)` (keeping the 7bit promise), or declare 8bit on the
-wrapper and accept that the draft needs 8BITMIME.
+`split_multipart` (`crates/mime/src/parse.rs`) accepts any run of whitespace
+and `-` after `--boundary` as a delimiter, so a preamble line `--b-` opens a
+part and `--b---` closes the multipart before its real first part, which then
+never appears in the parsed tree. The wire scan (`crates/mime/src/wire.rs`
+`delimiter`) uses the RFC 2046 predicate (optional `--`, then only space or
+tab), so bifrost's own display tree and its send classification can disagree
+on the same bytes. Fix would share the strict predicate and keep any lenient
+recovery for when the strict split finds no opener.
+
+## BUG-561 - IMAP cursors and cached messages are not tied to the UTF8=ACCEPT view
+
+**Reported by:** codex spar of T-imapcid (RFC-traced; opened by that change).
+
+The account now enables `UTF8=ACCEPT` at open and pins every pool member to
+the primed session's view (`pool::Utf8View` in `crates/imap/src/account/pool.rs`),
+so one open account never mixes views. Across opens nothing records the view.
+RFC 6855 Section 7 lets a server show a legacy session a different message set
+(hidden messages, surrogates, or a legacy-only notification with its own UID)
+and asks an upgraded client to discard its downloaded message cache even
+when UIDVALIDITY is unchanged.
+
+- Upgrade (legacy cursors, account now UTF-8): cached surrogate
+  representations are kept; a legacy-only notification UID would read as
+  removed.
+- Reopen into the other view (server granted ENABLE once, refuses it now):
+  messages hidden from legacy sessions read as removed by `changes.rs`.
+
+A fix records the view in the cursor envelope (`account/envelope.rs`) and
+treats a mismatch as a baseline reset plus a cache invalidation signal the
+engine can act on. That is a cursor format change and wants its own ruling.
+Failing the open when advertised `UTF8=ACCEPT` is refused was considered and
+rejected: it would make every server that advertises but refuses unusable.
+
+## BUG-554 - The renderer does not check Content-ID syntax
+
+**Reported by:** codex spar of T-mime5, lateral (source-traced; pre-existing).
+
+`attachment_entity` (`crates/mime/src/render.rs`) writes any sanitized
+Content-ID as `<id>` through `HeaderValue::MessageIds`, which refuses only
+controls and overlong lines, not the `id-left@id-right` shape (RFC 2045
+section 7, RFC 5322 msg-id). `content_id = "logo"` goes out as `<logo>`.
+Refusing it would break forwarding real mail whose inline parts carry such
+ids, so the right answer (refuse, repair, or keep as received) wants a ruling.

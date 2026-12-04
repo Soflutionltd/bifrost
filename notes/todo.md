@@ -265,31 +265,28 @@ face.
   asks), because withdrawing it would lose push for good on establishment
   paths that never call `push_restore_scope`. Under IMAP's IDLE budget that
   scope can take the slot a later healthy scope needed, which then polls.
-  Separately, a refused or vanished intent scope is asked again only by a
-  reopen: a scope that returns, or a provider that stops refusing, during a
+  Separately, a refused or vanished intent scope, and coverage a degraded
+  restart attempt left owed, is asked again only by a reopen: a scope that returns, or a provider that stops refusing, during a
   steady attachment gets no new admission. Both need an engine-side
   admission trigger (a fresh definitive refusal as an eligibility rule, and a
   route back into admission when access returns), distinct from the deferral
   evidence of a reader, purge or capacity wait.
-- **A persistent operational EWS push fault can pause the account.** Any
-  operational translation fault (an omitted, malformed or contradictory
-  per-id answer, a per-id transient code, a failed chunk POST) fails the
-  whole EWS subscribe with `Err`, so a reopen's recreate ask aborts every
-  time Graph repeats it, and `restart_account` spends a reopen attempt each
-  time (`crates/sync/src/engine/reattach/transaction.rs`) until it pauses
-  the account `RetryBudgetExhausted` rather than leaving it polling. No
-  Graph-side closure exists under the standing rulings (`Err` must carry
-  the outage, and a counter on the provider instance resets with each
-  reopen). The open question is engine-owned: what a reopen should do when
-  the SAME operational push failure persists through RECREATE, for example
-  commit with that coverage polling once the restart budget is spent.
-- **A relative `Retry-After` restarts when observed late.** The engine
-  anchors `RetryHint::After` on its own clock when it observes the error,
-  so time spent between the 429 and the observation (later translation
-  chunks of the same EWS subscribe, a slow batch) is added to the wait
-  rather than subtracted. Resolving relative hints to a deadline at the
-  response boundary would fix it for promoted and displaced holds alike.
-  Reported by the spar on the EWS hold-carrier change.
+- **A long push hold can still pause the account before the degraded
+  restart attempt runs.** `restart_account`'s final attempt commits with push
+  polled when only the recreate ask fails (`RecreateFault::Degrade` in
+  `crates/sync/src/engine/reattach/transaction.rs`), but a recreate `Err`
+  carrying a throttle hold longer than `RepairPacing`'s remaining wait
+  allowance (or several shorter ones) ends the restart with
+  `WaitBudgetExhausted` and pauses `RetryBudgetExhausted` before that attempt
+  is reached. Whether a push-only hold should count against the account
+  repair allowance at all is a pacing ruling. Reported by the spar on the
+  degraded-restart change.
+- **`Error::RateLimited` carries its hint twice.** `retry_after` on the
+  variant and `final_response.retry_after` are equal by construction (both
+  set at the 429's receipt in `crates/net/src/request.rs`), and readers pick
+  one or the other (JMAP and Graph read the response's, net's translation and
+  auth read the variant's). Dropping the variant field would leave one source;
+  it is a public-shape change across every crate that builds or matches it.
 - **Two copies of the EWS id usability rule.** `usable_ews_id` exists in both
   `crates/graph/src/account/push/ews.rs` and
   `crates/graph/src/account/public_write.rs`, which read the same
