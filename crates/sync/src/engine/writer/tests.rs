@@ -315,6 +315,7 @@ async fn persist_test_cursor(tx: &mpsc::Sender<WriterRequest>) -> Result<(), Err
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::PersistEstablished {
         cursor: change_cursor(b"next"),
+        stamp: None,
         done,
     })
     .await
@@ -1089,6 +1090,7 @@ async fn a_live_read_neither_sees_nor_adopts_an_unsettled_reattach_row() {
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::PersistEstablished {
         cursor: change_cursor(b"live"),
+        stamp: None,
         done,
     })
     .await
@@ -2940,4 +2942,206 @@ async fn a_fenced_prior_attachment_receipt_still_imports_its_debt() {
             .is_none(),
         "the position stays withheld"
     );
+}
+
+async fn commit_reattach(tx: &mpsc::Sender<WriterRequest>, attempt: u64, admit: bool) {
+    let admitted = if admit {
+        HashSet::from([email_scope()])
+    } else {
+        HashSet::new()
+    };
+    tx.send(WriterRequest::ReattachCommit {
+        attempt: crate::engine::ReattachAttempt::for_test(attempt),
+        admitted,
+    })
+    .await
+    .expect("writer alive");
+}
+
+/// A reattach row is born condemned: the insert's own transition carries the
+/// change-lane purge mark. A verdict that never reaches the writer (detach
+/// stopped it before the abort or the commit was sent) therefore leaves the
+/// mark durable, and the next attachment purges the row instead of resuming
+/// it.
+#[tokio::test]
+async fn a_reattach_row_whose_verdict_never_arrives_is_not_resumed() {
+    let store = seeded_store().await;
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    insert_reattach_row(&tx, 91).await;
+    assert!(
+        change_mark_durable(&store).await,
+        "the insert wrote its row and its mark together"
+    );
+    // Detach: the writer stops with no verdict sent.
+    drop(tx);
+    task.await.expect("writer drained");
+    next_attachment_purges_the_condemned_row(&store).await;
+}
+
+/// Only a commit whose cutover installed the scope pardons the row: the mark
+/// is released durably, so the next attachment resumes the installed cursor.
+#[tokio::test]
+async fn a_committed_reattach_row_is_pardoned_and_resumable() {
+    let store = seeded_store().await;
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    insert_reattach_row(&tx, 91).await;
+    commit_reattach(&tx, 91, true).await;
+    drop(tx);
+    task.await.expect("writer drained");
+    assert!(!change_mark_durable(&store).await, "the pardon is durable");
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let saved = WriterHandle::new(tx)
+        .get_change_cursor(email_scope(), None)
+        .await
+        .expect("read")
+        .expect("the installed row is resumed");
+    assert_eq!(saved.server_state.bytes, b"condemned");
+    task.await.expect("writer drained");
+}
+
+/// A cutover can admit a scope that a provider deletion or quarantine retires
+/// before the commit reaches the writer (its purge is queued behind the
+/// verdict). The commit must not pardon that row: it is condemned like one the
+/// cutover refused, so a process exit before the purge cannot hand the next
+/// attachment a retired folder's cursor.
+#[tokio::test]
+async fn a_commit_does_not_pardon_a_row_retired_after_its_cutover() {
+    let store = seeded_store().await;
+    let registry = Arc::new(crate::cursor::CursorRegistry::new());
+    let (tx, rx) = mpsc::channel(16);
+    let handle = WriterHandle::new(tx.clone()).with_registry(Arc::clone(&registry));
+    let task = spawn_flaky_writer_task(Arc::clone(&store), handle.inbox(rx));
+    insert_reattach_row(&tx, 91).await;
+    registry.bump_lifecycle_epoch(&email_scope());
+    commit_reattach(&tx, 91, true).await;
+    drop(handle);
+    drop(tx);
+    task.await.expect("writer drained");
+    assert!(
+        store
+            .inner
+            .get_change_cursor(&AccountId("acct".into()), &email_scope())
+            .await
+            .expect("read")
+            .is_none(),
+        "the retired scope's row is deleted, not promoted"
+    );
+    assert!(
+        !change_mark_durable(&store).await,
+        "its confirmed delete released the mark"
+    );
+}
+
+/// The pardon is one ledger write. Refused, the row stays condemned: its mark
+/// is still owed and the drain makes it durable, so the next attachment
+/// re-establishes rather than resuming a row whose confirmation never landed.
+#[tokio::test]
+async fn a_refused_pardon_leaves_the_row_condemned() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    insert_reattach_row(&tx, 91).await;
+    store.fail_writes.store(true, Ordering::SeqCst);
+    commit_reattach(&tx, 91, true).await;
+    // Served after the commit, so the refused pardon has run.
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::GetLedger { done })
+        .await
+        .expect("writer alive");
+    assert!(
+        wait.await
+            .expect("answered")
+            .expect("ledger")
+            .purge_owed(&email_scope(), crate::cursor::PurgeLane::Change),
+        "the refused pardon released nothing"
+    );
+    store.fail_writes.store(false, Ordering::SeqCst);
+    drop(tx);
+    task.await.expect("writer drained");
+    assert!(change_mark_durable(&store).await);
+    next_attachment_purges_the_condemned_row(&store).await;
+}
+
+/// A live establishment's write replaces a provisional row and releases its
+/// birth mark in the same transition, so the live row is never purged later.
+#[tokio::test]
+async fn a_live_establishment_releases_a_replaced_rows_birth_mark() {
+    let store = seeded_store().await;
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    insert_reattach_row(&tx, 91).await;
+    let writer = WriterHandle::new(tx);
+    writer
+        .persist_established(change_cursor(b"live"))
+        .await
+        .expect("persist landed");
+    drop(writer);
+    task.await.expect("writer drained");
+    assert!(!change_mark_durable(&store).await, "the mark was released");
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let saved = WriterHandle::new(tx)
+        .get_change_cursor(email_scope(), None)
+        .await
+        .expect("read")
+        .expect("the live row is resumed");
+    assert_eq!(saved.server_state.bytes, b"live");
+    task.await.expect("writer drained");
+}
+
+/// A `PersistEstablished` queued behind a scope retirement (fence raised, or
+/// lifecycle epoch moved) is refused at the writer and writes nothing.
+#[tokio::test]
+async fn a_persist_queued_behind_a_retirement_is_refused() {
+    for moved_epoch in [false, true] {
+        let store = seeded_store().await;
+        let registry = Arc::new(crate::cursor::CursorRegistry::new());
+        let coverage = Arc::new(PendingCoverage::new());
+        let stamp = super::EstablishedStamp {
+            fence: coverage.scope_fence(&email_scope()),
+            epoch: registry.lifecycle_epoch(&email_scope()),
+        };
+        let (tx, rx) = mpsc::channel(16);
+        let handle = WriterHandle::new(tx).with_registry(Arc::clone(&registry));
+        let account = AccountId("acct".into());
+        let (boundary, _view) = crate::cancel::Boundary::new();
+        let (priority, _priority_view) =
+            tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+        let (bandwidth, _bandwidth_view) = tokio::sync::watch::channel(None);
+        let control = SyncControl::new_with_publications(
+            account.clone(),
+            boundary,
+            priority,
+            bandwidth,
+            Arc::clone(&coverage),
+        );
+        let task = tokio::spawn(ack_writer(
+            account.clone(),
+            Arc::clone(&store) as Arc<DynCheckpointStore>,
+            control,
+            Arc::clone(&coverage),
+            handle.inbox(rx),
+        ));
+        if moved_epoch {
+            registry.bump_lifecycle_epoch(&email_scope());
+        } else {
+            coverage.raise_scope_fence(&email_scope());
+        }
+        let answer = handle
+            .persist_established_at(change_cursor(b"retired"), Some(stamp))
+            .await;
+        assert!(
+            matches!(answer, Err(Error::Superseded)),
+            "refused (epoch moved: {moved_epoch}): {answer:?}"
+        );
+        drop(handle);
+        task.await.expect("writer drained");
+        assert!(
+            store
+                .inner
+                .get_change_cursor(&account, &email_scope())
+                .await
+                .expect("read")
+                .is_none(),
+            "nothing written (epoch moved: {moved_epoch})"
+        );
+    }
 }

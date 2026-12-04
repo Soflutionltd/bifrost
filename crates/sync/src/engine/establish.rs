@@ -280,6 +280,12 @@ pub(in crate::engine) async fn run_establish(
         if coverage.scope_fence(&scope) != *walk_fence {
             return Err(Error::Superseded);
         }
+        // Read AFTER the fence was confirmed: a retirement bumps the epoch
+        // before it raises the fence, so one this sample misses raises the
+        // fence after the check above, and the persist's fence check sees it.
+        // The live registry's, which the writer checks against: a reattach
+        // passes its staged registry as `cursors`.
+        let lifecycle = ctx.cursors.lifecycle_epoch(&scope);
         // Only a reattach passes an attempt. Its resume read claims a still
         // provisional row through the writer. An ordinary read (the live
         // scope's recovery) is shown a still-provisional row as absent and
@@ -369,7 +375,16 @@ pub(in crate::engine) async fn run_establish(
                 }
                 if persist_ready && origin == EstablishOrigin::CreatedFresh {
                     // Establishment proves no coverage; preserve the ledger.
-                    writer.persist_established(cursor.clone()).await?;
+                    // Stamped, so a provider deletion or quarantine queued
+                    // ahead of it in the writer refuses the write instead of
+                    // leaving a row only the retirement's purge would remove.
+                    let stamp = crate::engine::writer::EstablishedStamp {
+                        fence: *walk_fence,
+                        epoch: lifecycle,
+                    };
+                    writer
+                        .persist_established_at(cursor.clone(), Some(stamp))
+                        .await?;
                 }
                 let fence = *walk_fence;
                 if !cursors.put_if(cursor, || coverage.scope_fence(&scope) == fence) {

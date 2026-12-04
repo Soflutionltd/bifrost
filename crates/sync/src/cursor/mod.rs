@@ -134,6 +134,11 @@ impl ScopeIncarnation {
 pub struct LifecycleEpoch(u64);
 
 impl LifecycleEpoch {
+    /// The epoch of a scope never retired.
+    pub(crate) const fn initial() -> Self {
+        Self(0)
+    }
+
     fn deleted(&mut self) {
         self.0 += 1;
     }

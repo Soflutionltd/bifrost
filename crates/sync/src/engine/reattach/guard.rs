@@ -509,6 +509,13 @@ async fn retire_stranded(stranded: Stranded) {
 /// The guard's `rollback_owed` is cleared only once the writer answered, so a
 /// drop parked inside this await still compensates (a second abort is
 /// idempotent: the first left nothing provisional).
+///
+/// A writer detach already stopped never receives the abort, and the
+/// obligation is cleared anyway: nothing here could still settle it. That
+/// loses nothing, because every provisional row was written with its scope's
+/// change-lane purge mark and only a commit releases it, so the next
+/// attachment's first read of the lane purges the row instead of resuming it
+/// (see the writer's `ProvisionalRows`).
 pub(super) async fn rollback_reattach_inserts(
     ctx: &RecoveryContext<'_>,
     guard: &mut ReattachGuard,
@@ -528,6 +535,10 @@ pub(super) async fn rollback_reattach_inserts(
 /// `reattach_commit` is only a channel send), so a drop parked while the
 /// channel is full still settles the rows, through the writer's posted
 /// verdicts, ahead of any later attempt's claiming read.
+///
+/// A commit lost to a closed writer leaves every row's purge mark durable, so
+/// the next attachment re-establishes those scopes rather than resuming rows no
+/// verdict confirmed.
 pub(super) async fn commit_reattach_inserts(ctx: &RecoveryContext<'_>, guard: &mut ReattachGuard) {
     let admitted = guard.admitted.clone();
     if ctx

@@ -14,6 +14,9 @@ pub struct WriterHandle {
     /// acknowledgement against the establishment window at submission (see
     /// `AckRequest::admitted_whole`). `None` leaves that judgment to dispatch.
     coverage: Option<Arc<crate::cursor::PendingCoverage>>,
+    /// The attachment's live cursor registry, handed to the paired writer
+    /// task as its lifecycle-epoch source (see `Self::with_registry`).
+    registry: Option<Arc<crate::cursor::CursorRegistry>>,
 }
 
 /// A dropped reattach's settlement (its `ReattachAbort`, or its
@@ -116,6 +119,7 @@ impl Verdicts {
 pub(crate) struct WriterInbox {
     pub(super) rx: mpsc::Receiver<WriterRequest>,
     pub(super) verdicts: Arc<Verdicts>,
+    pub(super) registry: Option<Arc<crate::cursor::CursorRegistry>>,
 }
 
 impl From<mpsc::Receiver<WriterRequest>> for WriterInbox {
@@ -123,6 +127,7 @@ impl From<mpsc::Receiver<WriterRequest>> for WriterInbox {
         Self {
             rx,
             verdicts: Arc::default(),
+            registry: None,
         }
     }
 }
@@ -393,7 +398,18 @@ impl WriterHandle {
             tx,
             verdicts: Arc::default(),
             coverage: None,
+            registry: None,
         }
+    }
+
+    /// Give the paired writer task `registry`, the attachment's live cursor
+    /// registry, as the source of each scope's current lifecycle epoch. A
+    /// reattach commit pardons a provisional row only while its scope is still
+    /// in the lifecycle the row was established under.
+    #[must_use]
+    pub(crate) fn with_registry(mut self, registry: Arc<crate::cursor::CursorRegistry>) -> Self {
+        self.registry = Some(registry);
+        self
     }
 
     /// Judge acknowledgements against `coverage`'s establishment windows when
@@ -411,6 +427,7 @@ impl WriterHandle {
         WriterInbox {
             rx,
             verdicts: Arc::clone(&self.verdicts),
+            registry: self.registry.clone(),
         }
     }
 
@@ -481,10 +498,27 @@ impl WriterHandle {
             .map_err(|_| super::ChangeRead::Failed(Error::ShuttingDown))?
     }
 
+    /// [`Self::persist_established_at`], unstamped.
+    #[cfg(test)]
     pub(crate) async fn persist_established(&self, cursor: ChangeCursor) -> Result<(), Error> {
+        self.persist_established_at(cursor, None).await
+    }
+
+    /// Persist a live establishment's cursor. `stamp` is the walk it was
+    /// established under (see `EstablishedStamp`); `None` only at initial
+    /// attach.
+    pub(crate) async fn persist_established_at(
+        &self,
+        cursor: ChangeCursor,
+        stamp: Option<super::EstablishedStamp>,
+    ) -> Result<(), Error> {
         let (done, recv) = oneshot::channel();
         self.tx
-            .send(WriterRequest::PersistEstablished { cursor, done })
+            .send(WriterRequest::PersistEstablished {
+                cursor,
+                stamp,
+                done,
+            })
             .await
             .map_err(|_| Error::ShuttingDown)?;
         recv.await.map_err(|_| Error::ShuttingDown)?

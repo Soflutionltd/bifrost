@@ -88,6 +88,25 @@ impl ReattachClaim {
     }
 }
 
+/// What a live establishment's `PersistEstablished` was produced under: the
+/// walk fence it owned the scope with and the scope's lifecycle epoch, sampled
+/// after that fence was confirmed.
+///
+/// A provider deletion or quarantine retires the scope in memory (epoch bump,
+/// then fence raise) before its purge reaches the writer, so a persist queued
+/// behind it would otherwise write a row the purge must delete, and a process
+/// exit in between would hand the next attachment a deleted folder's cursor.
+/// The writer refuses the write `Superseded` when either moved, checking
+/// before its purge settle and again at the store write, the epoch read after
+/// the fence. Not closed: a retirement landing while the write is in the store
+/// (no durable ordering point exists for it), and one whose epoch bump preceded
+/// this sample but whose fence raise is delayed past the write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EstablishedStamp {
+    pub(crate) fence: crate::cursor::ScopeFence,
+    pub(crate) epoch: crate::cursor::LifecycleEpoch,
+}
+
 /// Why a scope's durable rows are being reset, which decides what the reset
 /// deletes and what it owes if a delete is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,6 +265,10 @@ pub(crate) enum WriterRequest {
     /// Persist an established live cursor without making a coverage claim.
     PersistEstablished {
         cursor: ChangeCursor,
+        /// The walk the cursor was established under, checked at the write
+        /// boundary. `None` only for initial attach, which persists before
+        /// any producer that could retire a scope runs.
+        stamp: Option<EstablishedStamp>,
         done: oneshot::Sender<Result<(), Error>>,
     },
     /// Issue a permit for one consumer backfill attempt on `scope`, together

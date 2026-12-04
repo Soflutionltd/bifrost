@@ -764,6 +764,20 @@ impl Claims {
     ///
     /// See [`CoverageClaim::debt_only`] for why only the debt travels: what a
     /// batch nobody received proved CLEAN must not discharge anything.
+    ///
+    /// Every caller (a disturbance of an establishment window, a departure's
+    /// `release_undelivered`, a lag's `abandon_checkpoints`) retires an id the
+    /// consumer may still acknowledge: `claim_locked` answers a retired id
+    /// from its receipt, so that acknowledgement can land and discharge the
+    /// entry while this carried copy is later ingested by a same-scope
+    /// publication or reset and reopens it (or refreshes its revision,
+    /// invalidating an in-flight repair result). Deliberately not undone
+    /// here: `carried` is one merged claim with no observation identity, so
+    /// subtracting one retired id's share would drop other observations' debt.
+    /// The cost is a redundant repair (or an entry held `OperatorBlocked`),
+    /// never invented proof, which is the trade every carry path makes; closing
+    /// it needs an observation identity carried through absorb, carry-forward
+    /// and the token codec.
     fn carry_and_forget(&mut self, ids: impl IntoIterator<Item = AckToken>) {
         for id in ids {
             if let Some(publication) = self.pending.remove(&id) {

@@ -24,8 +24,8 @@ pub use handle::WriterHandle;
 pub(crate) use handle::WriterInbox;
 use ledger_ops::persist_ledger_only;
 pub(crate) use protocol::{
-    AckRequest, BeginFailure, ChangeRead, OperatorDecision, ReattachClaim, ScopeReset,
-    WriterRequest,
+    AckRequest, BeginFailure, ChangeRead, EstablishedStamp, OperatorDecision, ReattachClaim,
+    ScopeReset, WriterRequest,
 };
 use provisional::{ProvisionalMap, ProvisionalRows};
 use repair::RepairPairing;
@@ -74,12 +74,17 @@ pub(crate) async fn ack_writer(
     coverage: Arc<PendingCoverage>,
     inbox: impl Into<WriterInbox>,
 ) {
-    let WriterInbox { mut rx, verdicts } = inbox.into();
+    let WriterInbox {
+        mut rx,
+        verdicts,
+        registry,
+    } = inbox.into();
     let mut writer = Writer {
         account_id,
         store,
         control,
         coverage,
+        registry,
         provisional: ProvisionalRows::default(),
         repairs: RepairPairing::default(),
         ledger: None,
@@ -284,6 +289,11 @@ struct Writer {
     store: Arc<DynCheckpointStore>,
     control: SyncControl,
     coverage: Arc<PendingCoverage>,
+    /// The attachment's live cursor registry, the source of each scope's
+    /// current lifecycle epoch. `None` only for a writer built without one (a
+    /// bare receiver in tests), which then sees every scope at the initial
+    /// epoch.
+    registry: Option<Arc<crate::cursor::CursorRegistry>>,
     provisional: ProvisionalRows,
     repairs: RepairPairing,
     ledger: Option<crate::cursor::DebtLedger>,
@@ -307,6 +317,15 @@ struct Writer {
 }
 
 impl Writer {
+    /// The scope's current lifecycle epoch (see `Writer::registry`).
+    fn lifecycle_epoch(&self, scope: &CursorScope) -> crate::cursor::LifecycleEpoch {
+        self.registry
+            .as_ref()
+            .map_or_else(crate::cursor::LifecycleEpoch::initial, |registry| {
+                registry.lifecycle_epoch(scope)
+            })
+    }
+
     async fn dispatch(&mut self, request: WriterRequest) {
         if self.ledger.is_none() {
             // A provider deletion dequeued while the ledger cannot be read is
@@ -514,8 +533,12 @@ impl Writer {
             } => {
                 let _ = done.send(self.get_change_cursor(scope, claim_for).await);
             }
-            WriterRequest::PersistEstablished { cursor, done } => {
-                self.persist_established(cursor, done).await;
+            WriterRequest::PersistEstablished {
+                cursor,
+                stamp,
+                done,
+            } => {
+                self.persist_established(cursor, stamp, done).await;
             }
             WriterRequest::IssueBackfillPermit { scope, done } => {
                 self.issue_backfill_permit(scope, done).await;

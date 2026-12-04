@@ -629,7 +629,10 @@ pub(super) async fn persist_ack_request(
     // store failure, which retires the publication) loses no obligation. The
     // candidate was staged with the mark; it drops exactly that lane's mark to
     // match what settling made durable, or its write would put the mark back
-    // over a fresh row. The other lane's mark is kept: it is still owed.
+    // over a fresh row. The other lane's mark is kept: it is still owed. A
+    // provisional row's birth mark is not settled (see `ProvisionalRows`):
+    // dropping it from the candidate makes this write replace the row and
+    // release the mark atomically, with no delete in between.
     //
     // Only this attachment's own publications reach here: a receipt the
     // deleted folder's consumer retained from an earlier attachment was

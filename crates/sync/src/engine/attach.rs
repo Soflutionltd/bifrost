@@ -281,7 +281,9 @@ impl SyncEngine {
         control.bind_control_events(account_control_tx);
 
         let (ack_tx, ack_rx) = mpsc::channel::<WriterRequest>(256);
-        let writer = WriterHandle::new(ack_tx).with_coverage(Arc::clone(&pending_coverage));
+        let writer = WriterHandle::new(ack_tx)
+            .with_coverage(Arc::clone(&pending_coverage))
+            .with_registry(Arc::clone(&cursors));
         cleanup.writer = Some(tokio::spawn(ack_writer(
             account_id.clone(),
             Arc::clone(&self.checkpoints),
@@ -865,7 +867,9 @@ impl SyncEngine {
                 }
                 if fresh {
                     // No coverage claim: the single writer preserves debt.
-                    writer.persist_established(cursor.clone()).await?;
+                    // Unstamped: initial attach runs before any producer that
+                    // could retire a scope, so nothing can be queued ahead.
+                    writer.persist_established_at(cursor.clone(), None).await?;
                 }
                 cursors.put(cursor);
                 Ok(Established::Scope(InitialScope::Ready))

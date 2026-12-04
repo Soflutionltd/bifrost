@@ -91,6 +91,15 @@ impl Writer {
             id: crate::cursor::LineageId::mint(),
             generation,
         };
+        // A begin that deletes the change row releases the lane's mark in the
+        // same atomic write: the mark asks for exactly that delete, and a
+        // provisional row's birth mark (see `ProvisionalRows`) would otherwise
+        // outlive its row and gate the new lineage's first write. A begin that
+        // keeps the row keeps its mark and its ownership.
+        let mut staged = ledger.stage();
+        if delete_change_cursor {
+            staged.settle_purge(&scope, PurgeLane::Change);
+        }
         let written = store
             .begin_scope_lineage(
                 &account_id,
@@ -99,11 +108,12 @@ impl Writer {
                     lineage: lineage.clone(),
                     delete_change_cursor,
                 },
-                ledger.clone(),
+                (*staged).clone(),
             )
             .await;
         match written {
             Ok(()) => {
+                staged.commit(ledger);
                 self.lineages.insert(scope.clone(), Some(lineage.clone()));
                 self.completed_backfills.remove(&scope);
                 if delete_change_cursor {

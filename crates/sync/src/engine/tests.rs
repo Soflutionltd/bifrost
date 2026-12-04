@@ -3789,6 +3789,7 @@ async fn a_successful_scope_reset_releases_ownership_before_reestablishment() {
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::PersistEstablished {
         cursor: change_cursor(b"reestablished"),
+        stamp: None,
         done,
     })
     .await

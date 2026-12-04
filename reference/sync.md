@@ -286,7 +286,9 @@ shutdown check of its own, so such a reattach asks the replacement for no push
 and deletes none of the old subscriptions. What the lock still orders is push
 teardown, which a timed-out wait skips and reports unconfirmed; and an aborted
 reattach's provisional-row rollback is a writer request, so once detach has
-stopped the writer it is best-effort.
+stopped the writer it is lost. Losing it costs nothing durable: every
+provisional row is written with its change-lane purge mark, so the next
+attachment purges it rather than resuming it (see "Provisional state" below).
 
 The per-phase budget is not a nicety. A shared deadline silently zeroes whichever
 phase runs last, so a provider stream that neither yields nor ends - on any
@@ -700,6 +702,20 @@ refusal; it tries every old handle and flags every refusing one
 (`teardown_unconfirmed`), so the retry meets no first-time failure and a
 reopen costs at most one aborted attempt however many subscriptions the
 consumer holds (the account-wide budget is three attempts).
+The pass is bounded by ONE close-budget deadline (`detach_timeout`), as the
+replacement unwind is, since it runs under the reopen lock. Only a `Live`
+row blocks the swap: one whose delete is refused, times out or panics becomes
+`LiveTeardownFailed`, one the deadline leaves untried becomes
+`LiveTeardownDeferred`, both stay `desired`, and the attempt aborts with the
+provider's refusal, or `PushTeardownUnconfirmed` when no refusal explains
+it. Every other row that fails or goes untried is carried as an orphan, so a
+stall costs one aborted attempt too. Deferred rows are tried first on the
+retry, then `Live`, then rows whose delete already failed: a priority for
+the handle that never got an attempt on the account that minted it, not a
+guarantee, since the deletes ahead of it can spend the retry's budget as
+well and it then crosses the swap as an orphan. The RECREATE ask is not
+bounded: an ask in flight is never cancelled, because a dropped call may
+have created a subscription it never returned.
 A handle whose teardown SUCCEEDED before the pass aborted is recorded at
 once as `torn_down` (a wanted record) or removed (a pure orphan). A
 `torn_down` record is still `desired`, so the retry recreates it, but it is
@@ -725,9 +741,10 @@ under Pause, CheckpointNow or Stop; failed teardown records every throttle
 observation before the next attempt. The next timer pass retries after resume.
 Enterprise users expect a pause to include background cleanup and repair.
 
-`SubscriptionState` represents four states: `Live`, `LiveTeardownFailed`,
-`TornDownAwaitingRecreate`, and `Orphan`. The `desired()`,
-`teardown_unconfirmed()` and `torn_down()` predicates below derive from that
+`SubscriptionState` represents five states: `Live`, `LiveTeardownDeferred`,
+`LiveTeardownFailed`, `TornDownAwaitingRecreate`, and `Orphan`. The
+`desired()`, `teardown_deferred()`, `teardown_unconfirmed()` and
+`torn_down()` predicates below derive from that
 state; there are no independently writable flags. A failed teardown notification
 cannot resurrect a handle already known torn down. The predicates answer
 different questions. `teardown_unconfirmed` says a server-side teardown
@@ -809,7 +826,41 @@ and refuses and deletes every other row the attempt owns - a scope the cutover
 refused, or one the attempt claimed and then installed nothing for (a
 superseded, skipped or cursorless establishment) - since the installed
 topology does not stand behind it. A later attempt inserting the same scope
-takes ownership. An acknowledged checkpoint
+takes ownership.
+
+Every provisional row is born condemned. `ReattachInsert` writes the row and
+the scope's change-lane purge mark in one atomic transition, and only a commit
+releases the mark ("pardons" the row): one that admitted the scope, for an
+unrefused row of the committing attempt, while the scope's live lifecycle epoch
+(the writer holds the attachment's cursor registry) still equals the row's. An
+admitted row whose scope a provider deletion or quarantine retired between the
+cutover and the commit's dispatch is condemned like a refused one. The pardons
+are one ledger write made before the rejected rows' deletes, so no retirement
+can land between the epoch check and the pardon's start; a refused pardon
+leaves the rows provisional and marked. Whatever else happens - an abort, a
+rejection, a retirement, or a verdict that never reaches the writer because
+detach stopped it first - leaves the mark durable, and the next read of the
+lane purges the row. The accepted cost: a cutover whose commit is lost to a
+detach, or whose pardon the store refused, leaves a mark the next attachment
+honours, and that scope is established afresh. The durable state is
+indistinguishable from a refused cutover's, and an enterprise user is better
+served by a re-establishment than by resuming a cursor no verdict confirmed.
+While a row is still provisional and unrefused its mark is "born-only": the
+purge settle that guards every read and write of the lane leaves it alone (so
+an ordinary read still sees the row as absent and a same-lifecycle claim can
+still adopt it), and every writer of the row - an acknowledgement's change
+write, `PersistEstablished`, a lineage begin that deletes the row - releases
+the mark inside its own atomic write instead of deleting first. A restart or
+deletion reset owes the lane's mark itself, so it flags the row refused before
+its first await: no commit can then pardon the reset's mark. A disable owes no
+mark and leaves the birth mark to the verdict. Pinned by
+`a_reattach_row_whose_verdict_never_arrives_is_not_resumed`,
+`a_committed_reattach_row_is_pardoned_and_resumable`,
+`a_commit_does_not_pardon_a_row_retired_after_its_cutover`,
+`a_refused_pardon_leaves_the_row_condemned` and
+`a_live_establishment_releases_a_replaced_rows_birth_mark`.
+
+An acknowledged checkpoint
 discharges a scope's provisional state whichever attempt owns it only after a
 change-cursor acknowledgement is validated and durable. Rejected, withheld or
 failed acknowledgements preserve abort ownership. A durable backfill checkpoint
@@ -823,9 +874,9 @@ watermark already promoted the row, a later reattach insert keeps an unowned
 row, and every writer delete of an unowned row sits behind a fence raise that
 answers such a replay `Unknown`. A verdict that condemns rows (an abort's
 rollback, or a commit's delete of the rows its cutover did not install) marks
-each one refused and owes its change-lane purge mark, all in one ledger write
-BEFORE the first delete, and releases a row's mark only once its delete is
-confirmed. Rollback removes ownership only after its cursor delete succeeds; a
+each one refused and writes its change-lane purge mark (already owed since the
+insert) in one ledger write BEFORE the first delete, and releases a row's mark
+only once its delete is confirmed. Rollback removes ownership only after its cursor delete succeeds; a
 failed delete leaves the row refused, owned and marked, so nothing promotes it
 and the next read or write of the lane, in this attachment or a later one,
 settles the purge before touching it. The mark is written first because a
@@ -836,9 +887,7 @@ confirmed. The cost is that a persistently refused delete parks the scope (a
 read answers `PurgeBlocked`, an insert or establishment fails on the settle)
 rather than letting a later write overwrite the row, as a restart's mark does.
 Pinned by `a_refused_reattach_delete_keeps_the_row_unresumable_across_a_detach`
-and `a_reattach_delete_aborted_mid_flight_keeps_the_row_unresumable`. Not
-covered: a verdict the writer never receives, because detach stopped the
-writer first (the abort request is lost and nothing marks the row).
+and `a_reattach_delete_aborted_mid_flight_keeps_the_row_unresumable`.
 A scope reset likewise releases ownership only after its change-cursor delete
 succeeds. A failed debt-ledger write, backfill delete or change-cursor delete
 preserves the mark, so a later abort can still remove the surviving row. An
@@ -1020,19 +1069,23 @@ before checking the epoch (the first one rechecks the epoch after reading its
 fence), so neither walks under a deletion's fence. Pinned by
 `a_scope_retired_during_a_reattach_is_not_installed_or_persisted`,
 `a_reattach_commit_deletes_only_its_own_unadmitted_rows` and
-`a_refused_row_survives_its_commit_unpromoted_and_unread`. Not closed: a
-retirement landing while the insert is queued or in the store write leaves a
-durable row until the retirement's queued purge removes it, so a process exit
-first keeps it. That is not the reattach's: a retirement is in memory until
-the writer records its purge mark, and a live `PersistEstablished` queued ahead
-of the same deletion leaves the same row. An acknowledgement whose claim lookup
-runs after the retirement does not: the lookup checks the scope fence the
-retirement raised; one whose lookup passed before it and whose write is in the
-store when it lands leaves the same row as any in-flight write. Neither
-`ReattachInsert` nor `PersistEstablished` checks the lifecycle it was produced
-under at dispatch, so the queued half of the window is open; a write already in
-the store when the retirement lands has no durable ordering point against it
-under the current retirement ordering.
+`a_refused_row_survives_its_commit_unpromoted_and_unread`. A retirement
+landing while the insert is queued or in the store write leaves no resumable
+row: the row is born with its purge mark, and the commit's epoch check refuses
+to pardon it. A live `PersistEstablished` carries an `EstablishedStamp` (its
+walk fence and the lifecycle epoch `run_establish` sampled after confirming
+that fence), which the writer checks before its purge settle and again at the
+store write, reading the epoch after the fence, so one queued behind a
+retirement is refused `Superseded` and writes nothing (pinned by
+`a_persist_queued_behind_a_retirement_is_refused`). An acknowledgement whose
+claim lookup runs after the retirement is fenced there too. Not closed: a
+retirement landing while a live write (a persist, an acknowledgement's, a
+commit's pardon) is in the store leaves a durable unmarked row until the
+retirement's queued purge removes it, so a process exit first keeps it; no
+durable ordering point exists against it under the current retirement
+ordering. Nor is a retirement whose epoch bump precedes `run_establish`'s
+sample but whose fence raise is delayed past the write: the stamp's epoch is
+`run_establish`'s own, not the walk's baseline its caller holds.
 
 An aborted swap (store failure or old-handle teardown
 failure) compensates by deleting exactly those freshly created rows, so a
@@ -3277,8 +3330,9 @@ which runs outside the lock, bounds each delete instead. Neither bound abandons
 anything: a handle whose delete timed out or panicked, and on the unwind every
 handle the deadline left untried, is retained as an orphan for the timer (or,
 once detach has sealed the registry, counted as stranded for the departure to
-report unconfirmed). What the unwind does not shorten is the old-handle delete
-loop before the cutover, which still waits on the provider.
+report unconfirmed). The old-handle delete pass before the cutover shares one
+close-budget deadline the same way, but it keeps every live row's desire
+rather than orphaning it; see the reopen teardown contract above.
 
 The consumer can later call
 `SyncEngine::unsubscribe_push(account)` to walk the handles back
@@ -3458,8 +3512,13 @@ scope cursorless when the tail retakes the lock is repaired only while it stays
 cursorless: a deferred walk that installs a cursor before the repair takes the
 scope's establishment owner wins, and the repair neither resets it nor records
 a purge against it. A scope cursorless at the sample and registered at the tail
-cannot be told apart (the cutover's own establishment or a later one), and the
-tail restarts it. The sample cannot see a provider deletion that bumped the
+is told apart by the restart's cutover, which reports the scope's incarnation
+when it carried a live cursor the swap kept or established the cursor the swap
+admitted: the tail then expects that incarnation and brings it forward, and
+otherwise (a cursor some establishment installed after the cutover, already
+under the downgraded account) it declines. The report is read after the swap
+under the reopen lock; it is safe evidence for the tail's epoch-fenced repair,
+not an exact record of the registry at the swap. The sample cannot see a provider deletion that bumped the
 epoch before it was taken (local retirement runs outside the reopen lock,
 ahead of its `ScopeDeleted`), so it is taken at the new epoch, the limit drive
 stamps have; the deletion is still marked pending, though, and the tail's
@@ -3471,9 +3530,11 @@ account it replaced. The strategy downgrade
 is announced once the restart has installed the replacement, before the tail,
 and never for a request the restart declined as stale or abandoned after its
 budget. A request already stale is declined under the reopen lock before the
-restart, which pays pacing holds before its own check; a stale request waiting
-out a hold there could exhaust the allowance and pause the account that
-replaced the one it was raised against. A capability downgrade is announced when its
+restart. The restart itself declines, without the lock, when the installed
+generation has moved off its target before its pause gate or its pacing wait
+(the generation never returns once moved, so a stale read is final); a
+supersession landing while one of those waits is running is still waited out,
+and the locked check after it declines then. A capability downgrade is announced when its
 restart passes its recheck under the scope's owner, or when a cursorless scope's obligation is parked, since
 the parked restart that runs after resume announces nothing; a registered
 scope declined or deferred is announced by the repair its poll's re-raise

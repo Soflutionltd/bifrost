@@ -317,6 +317,16 @@ impl Writer {
         if kind == ScopeReset::Restart {
             ledger.owe_purge(&scope, PurgeLane::Change);
         }
+        // A restart or deletion owes the scope's change-lane mark on its own
+        // account, so a provisional row there is no longer born-only: flagged
+        // refused, no commit can pardon the reset's mark and every read
+        // purges the row first. A disable owes no mark and leaves the row's
+        // birth mark to its verdict.
+        if kind != ScopeReset::Disable
+            && let Some(row) = provisional.get_mut(&scope)
+        {
+            row.refused = true;
+        }
         let mut cursor_gone = false;
 
         // Nothing here touches backfill capacity explicitly, and that is
@@ -482,6 +492,13 @@ pub(super) async fn settle_purge(
     lane: PurgeLane,
 ) -> Result<(), Error> {
     if !ledger.purge_owed(scope, lane) {
+        return Ok(());
+    }
+    // A provisional row's birth mark waits for its reattach verdict (see
+    // `ProvisionalRows`): purging here would delete a row a cutover may still
+    // install and that a same-lifecycle claim may adopt. The mark stays owed;
+    // a writer of the row releases it in its own atomic write.
+    if lane == PurgeLane::Change && super::provisional::born_only(provisional, scope) {
         return Ok(());
     }
     persist_ledger_only(account_id, store, ledger).await?;

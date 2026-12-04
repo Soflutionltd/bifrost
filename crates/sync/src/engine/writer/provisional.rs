@@ -6,12 +6,60 @@ use super::*;
 /// deletes exactly these rows, never a checkpoint the consumer acknowledged.
 /// Attempt ownership also fences a dropped attempt's delayed abort from a
 /// newer replacement that inserted or adopted the same scope.
+///
+/// Every such row is born condemned: `ReattachInsert` writes it together with
+/// the scope's change-lane purge mark, in one atomic transition, and only a
+/// commit whose cutover installed the scope, in the lifecycle the row was
+/// established under, pardons it. Anything else - an abort, a commit that did
+/// not admit the scope, a retirement, or a verdict that never reaches this
+/// writer because detach stopped it first - leaves the durable mark, and the
+/// next read of the lane (in this attachment or the next) purges the row
+/// instead of resuming it. A verdict the writer never receives therefore needs
+/// no in-memory record to survive: the store already says the row is
+/// unconfirmed. The cost: a successful cutover whose commit is lost to a
+/// detach leaves a mark the next attachment honours, and pays a fresh
+/// establishment for a row nothing acknowledged. Its durable state is
+/// indistinguishable from a refused cutover's, and an enterprise user is
+/// better served re-establishing than resuming a cursor no verdict confirmed.
+///
+/// While the row is still provisional and not refused, the mark is the row's
+/// own ("born-only"), and the purge it asks for is deferred to the verdict:
+/// `settle_purge` leaves it alone, so an ordinary read still sees the row as
+/// absent and a same-lifecycle claim can still adopt it, and every writer of
+/// the change row (an acknowledgement, `PersistEstablished`, a lineage begin
+/// that deletes the row) releases the mark inside its own atomic write rather
+/// than deleting first. A reset that owes its own change-lane mark (restart,
+/// deletion) flags the row refused, so no commit can pardon that mark.
 #[derive(Default)]
 pub(super) struct ProvisionalRows {
     pub(super) rows: ProvisionalMap,
 }
 
 pub(super) type ProvisionalMap = HashMap<CursorScope, ProvisionalRow>;
+
+/// The stamp still names the scope's current walk and lifecycle. The epoch is
+/// read after the fence: a retirement writes them in the other order, so a
+/// retirement this check misses has not begun (see `EstablishedStamp`).
+fn stamp_current(
+    coverage: &PendingCoverage,
+    registry: Option<&crate::cursor::CursorRegistry>,
+    scope: &CursorScope,
+    stamp: Option<super::EstablishedStamp>,
+) -> bool {
+    stamp.is_none_or(|stamp| {
+        coverage.scope_fence(scope) == stamp.fence
+            && registry.map_or_else(crate::cursor::LifecycleEpoch::initial, |registry| {
+                registry.lifecycle_epoch(scope)
+            }) == stamp.epoch
+    })
+}
+
+/// The scope's change-lane mark, if owed, is only its provisional row's birth
+/// mark (see `ProvisionalRows`): the row is still provisional and nothing
+/// refused it.
+pub(super) fn born_only(provisional: &ProvisionalMap, scope: &CursorScope) -> bool {
+    provisional.get(scope).is_some_and(|row| !row.refused)
+}
 
 /// One abort-owned row: the attempt that owns it. Only a write promotes it
 /// out of abort ownership (an acknowledgement's committed change write, a live
@@ -46,7 +94,9 @@ impl Writer {
 
         let scope = cursor.scope.clone();
         // An owed change-lane purge first: the ledger written below carries
-        // the mark, and a later settle would delete this cursor.
+        // the mark, and a later settle would delete this cursor. An earlier
+        // attempt's unrefused row keeps its birth mark here (`born_only`): the
+        // insert below takes the row over and writes the same mark.
         if let Err(error) = super::reset::settle_purge(
             &account_id,
             &store,
@@ -93,16 +143,25 @@ impl Writer {
         // proves nothing about what any enumeration covered, and
         // manufacturing a completeness claim here would discharge debt
         // that nothing re-read.
+        //
+        // The row is born condemned: its change-lane purge mark rides the
+        // same atomic write, so no schedule leaves the row durable without
+        // it, and only a commit's pardon releases it (see
+        // `ProvisionalRows`). Staged, so a refused write publishes no mark
+        // for a row it never wrote.
+        let mut written = ledger.stage();
+        written.owe_purge(&scope, PurgeLane::Change);
         let result = store
             .apply_transition(
                 &account_id,
                 CheckpointTransition {
                     checkpoint: Checkpoint::Change(cursor),
-                    ledger: ledger.clone(),
+                    ledger: (*written).clone(),
                 },
             )
             .await;
         if result.is_ok() {
+            written.commit(ledger);
             provisional.insert(
                 scope,
                 ProvisionalRow {
@@ -218,25 +277,85 @@ impl Writer {
         attempt: crate::engine::ReattachAttempt,
         admitted: &HashSet<CursorScope>,
     ) {
+        let owned: Vec<_> = self
+            .provisional
+            .rows
+            .iter()
+            .filter(|(_, row)| row.attempt == attempt && !row.refused)
+            .map(|(scope, row)| (scope.clone(), row.epoch))
+            .collect();
+        let mut pardoned = Vec::new();
         let mut rejected = Vec::new();
-        self.provisional.rows.retain(|scope, row| {
-            if row.attempt != attempt || row.refused {
-                return true;
+        for (scope, epoch) in owned {
+            // The cutover admitted the scope, but a provider deletion or
+            // quarantine can retire it between that admission and this
+            // dispatch (its purge reaches the writer behind this verdict).
+            // Pardoning then would clear the mark of a retired folder's row,
+            // and a process exit before the purge would hand the next
+            // attachment its cursor. Judged against the live epoch at
+            // dispatch; such a row is condemned like one the cutover refused.
+            if admitted.contains(&scope) && epoch == self.lifecycle_epoch(&scope) {
+                pardoned.push(scope);
+            } else {
+                rejected.push(scope);
             }
-            if admitted.contains(scope) {
-                return false;
-            }
+        }
+        for scope in &rejected {
             // Marked before the delete, so a failed delete still leaves the
             // row outside every promotion and every read.
-            row.refused = true;
-            rejected.push(scope.clone());
-            true
-        });
+            if let Some(row) = self.provisional.rows.get_mut(scope) {
+                row.refused = true;
+            }
+        }
+        // The pardon first: the rejected rows' deletes await the store, and a
+        // retirement landing meanwhile would otherwise be pardoned past the
+        // epoch check above. The rejected rows' birth marks protect them
+        // while they wait.
+        self.pardon_rows(pardoned).await;
         self.condemn_rows(
             rejected,
             "failed to delete a reattach cursor its cutover did not install",
         )
         .await;
+    }
+
+    /// Release the birth marks of rows a commit's cutover installed, in one
+    /// ledger write, and promote the rows out of provisional ownership once it
+    /// lands.
+    ///
+    /// A refused write leaves each row provisional, owned by the committed
+    /// attempt and still marked: an ordinary read sees it as absent, the
+    /// scope's next acknowledgement or establishment replaces it and releases
+    /// the mark atomically, and a detach first leaves the mark durable (the
+    /// drain flushes it), so the next attachment re-establishes the scope. The
+    /// cost of a store that refuses writes is a re-establishment, never a
+    /// resumed cursor whose confirmation never became durable.
+    async fn pardon_rows(&mut self, pardoned: Vec<CursorScope>) {
+        if pardoned.is_empty() {
+            return;
+        }
+        let account_id = self.account_id.clone();
+        let store = Arc::clone(&self.store);
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        let mut released = ledger.stage();
+        for scope in &pardoned {
+            released.settle_purge(scope, PurgeLane::Change);
+        }
+        match persist_ledger_only(&account_id, &store, &released).await {
+            Ok(()) => {
+                released.commit(ledger);
+                for scope in &pardoned {
+                    self.provisional.rows.remove(scope);
+                }
+            }
+            Err(error) => tracing::warn!(
+                target: "bifrost.sync.reopen",
+                account = ?account_id,
+                error = %error,
+                "could not release the purge marks of installed reattach cursors; \
+                 they stay condemned until a later write of their scope"
+            ),
+        }
     }
     pub(super) async fn get_change_cursor(
         &mut self,
@@ -313,8 +432,16 @@ impl Writer {
     pub(super) async fn persist_established(
         &mut self,
         cursor: ChangeCursor,
+        stamp: Option<super::EstablishedStamp>,
         done: oneshot::Sender<Result<(), Error>>,
     ) {
+        let scope = cursor.scope.clone();
+        // Before the settle below too: a stale persist must not delete a row
+        // and then answer `Superseded`.
+        if !stamp_current(&self.coverage, self.registry.as_deref(), &scope, stamp) {
+            let _ = done.send(Err(Error::Superseded));
+            return;
+        }
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
@@ -325,7 +452,6 @@ impl Writer {
         // write replaces any provisional row the live read was shown
         // as absent, so the row now belongs to the live scope and an
         // aborting attempt must not delete it.
-        let scope = cursor.scope.clone();
         // As for `ReattachInsert`: the mark the written ledger carries would
         // otherwise outlive this fresh cursor and delete it at its settle.
         if let Err(error) = super::reset::settle_purge(
@@ -342,16 +468,28 @@ impl Writer {
             let _ = done.send(Err(error));
             return;
         }
+        // Again at the write boundary, after the settle's awaits; nothing
+        // awaits between this check and the write.
+        if !stamp_current(&self.coverage, self.registry.as_deref(), &scope, stamp) {
+            let _ = done.send(Err(Error::Superseded));
+            return;
+        }
+        // A mark still owed after the settle is a provisional row's birth mark
+        // (`born_only`); this write replaces that row, so it releases the mark
+        // in the same atomic transition.
+        let mut written = ledger.stage();
+        written.settle_purge(&scope, PurgeLane::Change);
         let result = store
             .apply_transition(
                 &account_id,
                 CheckpointTransition {
                     checkpoint: Checkpoint::Change(cursor),
-                    ledger: ledger.clone(),
+                    ledger: (*written).clone(),
                 },
             )
             .await;
         if result.is_ok() {
+            written.commit(ledger);
             provisional.remove(&scope);
         }
         let _ = done.send(result);
