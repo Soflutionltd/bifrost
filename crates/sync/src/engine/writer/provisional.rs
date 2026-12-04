@@ -13,14 +13,12 @@ pub(super) struct ProvisionalRows {
 
 pub(super) type ProvisionalMap = HashMap<CursorScope, ProvisionalRow>;
 
-/// One abort-owned row: the attempt that owns it and the cursor the writer
-/// wrote for it. The writer is the scope's only writer, so `cursor` is exactly
-/// what the store holds while the entry exists - which is what lets an
-/// acknowledgement that wrote nothing prove it names this row (see
-/// `ProvisionalRow::holds`).
+/// One abort-owned row: the attempt that owns it. Only a write promotes it
+/// out of abort ownership (an acknowledgement's committed change write, a live
+/// establishment, a delete); an acknowledgement answered `AlreadyPersisted`
+/// wrote nothing and promotes nothing (see `Writer::ack`).
 pub(super) struct ProvisionalRow {
     pub(super) attempt: crate::engine::ReattachAttempt,
-    pub(super) cursor: ChangeCursor,
     /// The scope's lifecycle epoch the row was established under. A claiming
     /// read made under another epoch never adopts the row (`ReattachClaim`).
     pub(super) epoch: crate::cursor::LifecycleEpoch,
@@ -31,21 +29,6 @@ pub(super) struct ProvisionalRow {
     /// abort-owned overwrite and its settlement, or the purge a retirement
     /// owes.
     pub(super) refused: bool,
-}
-
-impl ProvisionalRow {
-    /// Whether the row in place IS `checkpoint`'s change cursor. An
-    /// acknowledgement answered `AlreadyPersisted` wrote nothing now; its
-    /// earlier write may since have been overwritten by a reattach's
-    /// replacement, and promoting that replacement on the replay's word
-    /// would shield an unacknowledged position from the abort that exists
-    /// to delete it. Byte equality is the evidence: an equal row is the
-    /// acknowledged position, whoever wrote it.
-    /// A refused row holds nothing: a replay that wrote nothing must not
-    /// promote a retired scope's cursor on byte equality.
-    pub(super) fn holds(&self, checkpoint: &Checkpoint) -> bool {
-        !self.refused && matches!(checkpoint, Checkpoint::Change(cursor) if *cursor == self.cursor)
-    }
 }
 
 impl Writer {
@@ -114,7 +97,7 @@ impl Writer {
             .apply_transition(
                 &account_id,
                 CheckpointTransition {
-                    checkpoint: Checkpoint::Change(cursor.clone()),
+                    checkpoint: Checkpoint::Change(cursor),
                     ledger: ledger.clone(),
                 },
             )
@@ -124,7 +107,6 @@ impl Writer {
                 scope,
                 ProvisionalRow {
                     attempt,
-                    cursor,
                     epoch,
                     refused: false,
                 },

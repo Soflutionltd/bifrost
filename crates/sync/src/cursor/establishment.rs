@@ -42,9 +42,9 @@ struct ScopeState {
     /// `Withheld` rather than the `AlreadyPersisted` a later row's watermark
     /// would give it.
     void: Vec<(PublicationNumber, PublicationNumber)>,
-    /// Void publications whose row write landed anyway: the acknowledgement
-    /// passed the void check, and the disturbance closed while its store write
-    /// was pending (the ruled one-acknowledger window). A retry of that exact
+    /// Void publications answered durable anyway: the disturbance closed
+    /// while the store write was pending (the ruled one-acknowledger window),
+    /// or after the acknowledgement was submitted whole. A retry of that exact
     /// acknowledgement is answered durable, as its first answer was.
     committed: HashSet<PublicationNumber>,
 }
@@ -157,9 +157,13 @@ impl Establishments {
 
     /// A change row of `scope` from publication `number` was durably written.
     ///
-    /// A void publication's write can land only when the disturbance closed
-    /// while the write was pending; it is remembered so a retry of the same
-    /// acknowledgement is answered as the first one was. Otherwise the write
+    /// A void publication's write lands when the disturbance closed while the
+    /// write was pending, or after the acknowledgement was submitted whole and
+    /// before the writer reached it (`AckRequest::admitted_whole`); the same
+    /// call records an admitted acknowledgement answered `AlreadyPersisted`,
+    /// whose own cursor a later row superseded. Either is remembered so a
+    /// retry of the same acknowledgement is answered as the first one was.
+    /// Otherwise the write
     /// confirms the window when it is at or past the terminal publication and
     /// the window is undisturbed: the consumer persisted the whole prefix.
     pub(super) fn committed(&mut self, scope: &CursorScope, number: PublicationNumber) {

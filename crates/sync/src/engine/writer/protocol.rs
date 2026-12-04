@@ -23,6 +23,18 @@ pub(crate) struct AckRequest {
     /// walk never re-mints. No producer ever built one: the only production
     /// constructor is `WriterHandle::ack`, which always carries the token.
     pub publication: crate::cursor::AckToken,
+    /// The consumer submitted this acknowledgement while its publication was
+    /// not void in the establishment window (`cursor::establishment`), judged
+    /// under the coverage guard at `WriterHandle::ack`. A delivery disturbance
+    /// landing after that - the sole consumer persisting a walk's `Done`,
+    /// acknowledging it and then dropping its receiver during a detach - does
+    /// not void what the acknowledger already vouched for: it received the
+    /// whole prefix before the departure, and only a successor submitting
+    /// after the departure can stand past pages the departed receiver held.
+    /// The judgment is per request, so a retry submitted after the departure
+    /// is judged again and refused. `false` (a handle with no coverage, every
+    /// test double) leaves the judgment at dispatch.
+    pub admitted_whole: bool,
     /// Completion channel for consumer-driven acks. `ack`
     /// waits on this so it returns only after the checkpoint store
     /// has accepted or rejected the write.
@@ -99,6 +111,7 @@ impl std::fmt::Debug for AckRequest {
             .field("scope", &self.scope)
             .field("checkpoint", &self.checkpoint)
             .field("publication", &self.publication)
+            .field("admitted_whole", &self.admitted_whole)
             .field("complete", &self.complete.is_some())
             .finish()
     }

@@ -223,6 +223,7 @@ async fn a_discarded_backfill_attempt_cannot_be_rebuilt_by_a_late_ack() {
         scope: scope.clone(),
         checkpoint,
         publication,
+        admitted_whole: false,
         complete: Some(done),
     }))
     .await
@@ -347,6 +348,7 @@ async fn a_discard_fences_the_backfill_lane_and_leaves_live_acks_alone() {
         scope: scope.clone(),
         checkpoint: live_checkpoint,
         publication: live_publication,
+        admitted_whole: false,
         complete: Some(done),
     }))
     .await
@@ -371,6 +373,7 @@ async fn a_discard_fences_the_backfill_lane_and_leaves_live_acks_alone() {
         scope: scope.clone(),
         checkpoint: page,
         publication: page_publication,
+        admitted_whole: false,
         complete: Some(done),
     }))
     .await
@@ -906,6 +909,7 @@ async fn a_stale_marker_ack_leaves_the_retrys_pages_alone() {
         scope: scope.clone(),
         checkpoint: marker,
         publication: marker_publication,
+        admitted_whole: false,
         complete: Some(done),
     }))
     .await
@@ -934,6 +938,7 @@ async fn a_stale_marker_ack_leaves_the_retrys_pages_alone() {
         scope,
         checkpoint: retry_page,
         publication: retry_publication,
+        admitted_whole: false,
         complete: Some(done),
     }))
     .await
@@ -1174,6 +1179,7 @@ async fn a_rejected_acknowledgement_frees_no_capacity() {
         scope: CursorScope::Account,
         checkpoint: x,
         publication: y_id,
+        admitted_whole: false,
         complete: Some(done),
     }))
     .await
@@ -1242,6 +1248,7 @@ async fn a_failed_store_write_still_frees_the_bound() {
         scope: CursorScope::Account,
         checkpoint: first,
         publication: first_id,
+        admitted_whole: false,
         complete: Some(done),
     }))
     .await
@@ -1778,6 +1785,7 @@ async fn ack(
         scope: email_scope(),
         checkpoint,
         publication,
+        admitted_whole: false,
         complete: Some(done),
     }))
     .await
@@ -2791,6 +2799,7 @@ async fn an_aborted_reattach_spares_a_cursor_an_ack_has_claimed() {
         scope: cursor("acked").scope,
         checkpoint: Checkpoint::Change(cursor("acked")),
         publication,
+        admitted_whole: false,
         complete: Some(done),
     }))
     .await
@@ -4003,6 +4012,7 @@ async fn mismatched_ack_scopes_preserve_provisional_ownership_and_checkpoint_row
             scope: provisional_cursor.scope.clone(),
             checkpoint: checkpoint.clone(),
             publication,
+            admitted_whole: false,
             complete: Some(done),
         }))
         .await
@@ -4150,9 +4160,12 @@ async fn a_failed_rollback_can_transfer_ownership_before_its_retry() {
 }
 
 // An idempotent acknowledgement takes the already-persisted branch, which
-// must still promote a row subsequently marked provisional by a reattach.
+// wrote nothing and promotes nothing: even a byte-equal row stays abort-owned,
+// so the attempt's abort (or a cutover verdict) still deletes it. Production
+// cannot reach a provisional row under such a replay (see `Writer::ack`); the
+// row here is deleted behind the writer to force one.
 #[tokio::test]
-async fn an_already_persisted_change_ack_promotes_a_provisional_row() {
+async fn an_already_persisted_change_ack_promotes_no_provisional_row() {
     let (account, store, coverage, tx, writer) = writer_harness();
     let checkpoint = bifrost_types::Checkpoint::Change(change_cursor(b"acked"));
     let publication = register(
@@ -4193,15 +4206,13 @@ async fn an_already_persisted_change_ack_promotes_a_provisional_row() {
     handle
         .reattach_abort(crate::engine::ReattachAttempt::for_test(7))
         .await;
-    assert_eq!(
+    assert!(
         store
             .get_change_cursor(&account, &email_scope())
             .await
             .expect("read")
-            .expect("committed cursor")
-            .server_state
-            .bytes,
-        b"acked"
+            .is_none(),
+        "the replay promoted the attempt's row past its abort"
     );
     drop(handle);
     drop(tx);

@@ -281,7 +281,7 @@ impl SyncEngine {
         control.bind_control_events(account_control_tx);
 
         let (ack_tx, ack_rx) = mpsc::channel::<WriterRequest>(256);
-        let writer = WriterHandle::new(ack_tx);
+        let writer = WriterHandle::new(ack_tx).with_coverage(Arc::clone(&pending_coverage));
         cleanup.writer = Some(tokio::spawn(ack_writer(
             account_id.clone(),
             Arc::clone(&self.checkpoints),

@@ -69,6 +69,7 @@ async fn acknowledge(
             scope: scope(),
             checkpoint: done(),
             publication,
+            admitted_whole: false,
             complete: None,
         },
         &mut HashSet::new(),
@@ -170,6 +171,156 @@ async fn an_undisturbed_walk_commits_and_is_then_confirmed() {
     coverage.abandon_checkpoints();
     assert!(!coverage.establishment_void(&publication));
     assert!(!coverage.establishment_disturbed(&scope()));
+}
+
+/// Submit `publication` through a coverage-bearing handle and return the
+/// request the writer would dispatch, as the handle built it.
+async fn submitted(
+    coverage: &Arc<PendingCoverage>,
+    publication: crate::cursor::AckToken,
+) -> AckRequest {
+    let (tx, mut rx) = mpsc::channel(1);
+    let handle = WriterHandle::new(tx).with_coverage(Arc::clone(coverage));
+    // The reply is never sent: only the queued request matters here.
+    let pending = tokio::spawn(async move { handle.ack(publication).await });
+    let Some(WriterRequest::Ack(request)) = rx.recv().await else {
+        panic!("the handle queues an acknowledgement");
+    };
+    pending.abort();
+    request
+}
+
+fn departing_receivers() -> Arc<PendingCoverage> {
+    let coverage = Arc::new(PendingCoverage::new());
+    coverage.receiver_joined(crate::delivery::ReceiverSequence::for_test(0));
+    coverage.receiver_joined(crate::delivery::ReceiverSequence::for_test(1));
+    coverage
+}
+
+async fn dispatch(
+    store: &Arc<DynCheckpointStore>,
+    coverage: &PendingCoverage,
+    ledger: &mut DebtLedger,
+    request: &AckRequest,
+) -> AckPersistOutcome {
+    persist_ack_request(
+        &AccountId("acct".into()),
+        store,
+        coverage,
+        ledger,
+        request,
+        &mut HashSet::new(),
+        &mut BackfillPermits::default(),
+        &mut HashMap::new(),
+    )
+    .await
+    .expect("the acknowledgement is honoured")
+}
+
+/// The detach case: the sole consumer persists the walk's `Done`, submits its
+/// acknowledgement and drops its receiver before the writer reaches the
+/// request. The departure voids the window, but the acknowledgement was
+/// submitted whole, so it commits and proves; the next attachment resumes
+/// instead of re-walking the folder.
+///
+/// Ablation: judging only at dispatch (`admitted_whole` ignored in
+/// `claim_checkpoint_unless_void`) answers `Withheld(WalkNotWhole)`.
+#[tokio::test]
+async fn an_acknowledgement_submitted_before_a_departure_commits() {
+    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let coverage = departing_receivers();
+    let mut ledger = owed_ledger();
+    let publication = terminal(&coverage);
+
+    let request = submitted(&coverage, publication.clone()).await;
+    assert!(request.admitted_whole);
+    coverage.receiver_departed(crate::delivery::ReceiverSequence::for_test(0));
+    assert!(coverage.establishment_void(&publication));
+
+    let outcome = dispatch(&store, &coverage, &mut ledger, &request).await;
+    assert_eq!(outcome, AckPersistOutcome::Committed);
+    let account = AccountId("acct".into());
+    assert!(
+        store
+            .get_change_cursor(&account, &scope())
+            .await
+            .expect("read")
+            .is_some(),
+        "the acknowledged cursor is durable"
+    );
+    assert!(
+        !store
+            .get_ledger(&account)
+            .await
+            .expect("read ledger")
+            .entry(&ObligationKey(b"owed".to_vec()))
+            .is_some_and(crate::cursor::LedgerEntry::is_open),
+        "the whole walk's proof, recovered from the receipt, discharges the debt"
+    );
+    // A retry submitted after the departure finds the landed write.
+    coverage.settle_checkpoint(publication.clone(), &done());
+    let retry = submitted(&coverage, publication).await;
+    assert!(retry.admitted_whole);
+}
+
+/// A successor submitting after the departure may stand past pages only the
+/// departed receiver held: still refused.
+#[tokio::test]
+async fn an_acknowledgement_submitted_after_a_departure_is_still_void() {
+    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let coverage = departing_receivers();
+    let mut ledger = owed_ledger();
+    let publication = terminal(&coverage);
+    coverage.receiver_departed(crate::delivery::ReceiverSequence::for_test(0));
+
+    let request = submitted(&coverage, publication).await;
+    assert!(!request.admitted_whole);
+    assert_eq!(
+        dispatch(&store, &coverage, &mut ledger, &request).await,
+        AckPersistOutcome::Withheld(CompletionRefusal::WalkNotWhole)
+    );
+}
+
+/// `Done` and a successor both submitted before the departure, the successor
+/// written first: `Done` is answered `AlreadyPersisted` (durable) with no
+/// write of its own, so its number is remembered as landed and an exact retry
+/// submitted after the departure gets the same answer, not `WalkNotWhole`.
+///
+/// Ablation: dropping the `committed` call on the admitted `AlreadyPersisted`
+/// arm of `claim_resolved` answers the retry `Withheld(WalkNotWhole)`.
+#[tokio::test]
+async fn an_admitted_replay_answered_durable_stays_durable_on_retry() {
+    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let coverage = departing_receivers();
+    let mut ledger = owed_ledger();
+    let first = terminal(&coverage);
+    let next = Checkpoint::Change(crate::test_common::cursor_for(&scope(), b"next"));
+    let successor = coverage.register(
+        next.clone(),
+        CoverageClaim {
+            reports: Vec::new(),
+            generation: WalkGeneration::for_test(3),
+        },
+    );
+
+    let successor_request = submitted(&coverage, successor.clone()).await;
+    let first_request = submitted(&coverage, first.clone()).await;
+    coverage.receiver_departed(crate::delivery::ReceiverSequence::for_test(0));
+
+    assert_eq!(
+        dispatch(&store, &coverage, &mut ledger, &successor_request).await,
+        AckPersistOutcome::Committed
+    );
+    coverage.settle_checkpoint(successor, &next);
+    assert_eq!(
+        dispatch(&store, &coverage, &mut ledger, &first_request).await,
+        AckPersistOutcome::AlreadyPersisted
+    );
+    let retry = submitted(&coverage, first).await;
+    assert_eq!(
+        dispatch(&store, &coverage, &mut ledger, &retry).await,
+        AckPersistOutcome::AlreadyPersisted
+    );
 }
 
 /// A void acknowledgement whose write landed (the disturbance closed while the

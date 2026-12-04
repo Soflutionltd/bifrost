@@ -10,6 +10,10 @@ pub struct WriterHandle {
     /// Shared by every clone, and by the writer task that `inbox` pairs it
     /// with.
     verdicts: Arc<Verdicts>,
+    /// The attachment's publication ledger, where `ack` judges an
+    /// acknowledgement against the establishment window at submission (see
+    /// `AckRequest::admitted_whole`). `None` leaves that judgment to dispatch.
+    coverage: Option<Arc<crate::cursor::PendingCoverage>>,
 }
 
 /// A dropped reattach's settlement (its `ReattachAbort`, or its
@@ -146,11 +150,19 @@ impl WriterHandle {
             Checkpoint::Backfill(checkpoint) => checkpoint.scope.clone(),
             _ => return Err(Error::AckRejected(AckRejection::UnsupportedCheckpoint)),
         };
+        // Judged here, before the request queues behind other writer work:
+        // the guarded check is the point the acknowledgement is ordered
+        // against a delivery disturbance.
+        let admitted_whole = self
+            .coverage
+            .as_ref()
+            .is_some_and(|coverage| !coverage.establishment_void(&token));
         self.request(|done| {
             WriterRequest::Ack(AckRequest {
                 scope,
                 checkpoint,
                 publication: token,
+                admitted_whole,
                 complete: Some(done),
             })
         })
@@ -171,7 +183,7 @@ impl WriterHandle {
     ) -> (Self, tokio::task::JoinHandle<()>) {
         let coverage = control.publication_ledger();
         let (tx, rx) = mpsc::channel(capacity.max(1));
-        let handle = Self::new(tx);
+        let handle = Self::new(tx).with_coverage(Arc::clone(&coverage));
         let task = tokio::spawn(ack_writer(
             account_id,
             store,
@@ -380,7 +392,17 @@ impl WriterHandle {
         Self {
             tx,
             verdicts: Arc::default(),
+            coverage: None,
         }
+    }
+
+    /// Judge acknowledgements against `coverage`'s establishment windows when
+    /// they are submitted. `coverage` must be the ledger the paired writer
+    /// task serves.
+    #[must_use]
+    pub(crate) fn with_coverage(mut self, coverage: Arc<crate::cursor::PendingCoverage>) -> Self {
+        self.coverage = Some(coverage);
+        self
     }
 
     /// Pair `rx`, this handle's receiver, with the verdicts its clones post,

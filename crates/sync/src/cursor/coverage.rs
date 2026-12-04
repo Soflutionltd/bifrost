@@ -1136,6 +1136,17 @@ impl Default for PendingCoverage {
     }
 }
 
+/// How a claim lookup treats a publication a delivery disturbance voided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoidCheck {
+    /// Not asked (the kind-agnostic and repair lookups).
+    Ignore,
+    /// A void publication is refused.
+    Refuse,
+    /// The acknowledgement was submitted before the publication went void.
+    Admitted,
+}
+
 /// What the writer should do with an acknowledgement.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -1814,8 +1825,8 @@ impl PendingCoverage {
 
     /// Whether `id` is a change publication of this ledger that a delivery
     /// disturbance voided: its acknowledgement writes no row and proves nothing.
-    /// The writer asks this inside [`Self::claim_checkpoint_unless_void`].
-    #[cfg(test)]
+    /// `WriterHandle::ack` asks this when the consumer submits, and the writer
+    /// asks it again inside [`Self::claim_checkpoint_unless_void`].
     #[must_use]
     pub(crate) fn establishment_void(&self, id: &AckToken) -> bool {
         if !self.minted_here(id) {
@@ -3040,19 +3051,35 @@ impl PendingCoverage {
     /// an ordinary one. The void verdict is asked before the fence and the
     /// claims, as the separate check was, so no persisted watermark can answer
     /// it `AlreadyPersisted`.
+    ///
+    /// `admitted_whole` is the verdict taken when the consumer submitted the
+    /// acknowledgement (`AckRequest::admitted_whole`): a publication that was
+    /// not void then is not refused for a disturbance since. The disturbance
+    /// still retired its claim, so the lookup answers it from the receipt or
+    /// the folded watermark. When the lookup answers `AlreadyPersisted` (a
+    /// later row of the scope already landed past it), the number is
+    /// remembered as landed, under the same guard, so an exact retry - judged
+    /// at its own submission, after the disturbance - is answered durable as
+    /// this one is.
     pub(crate) fn claim_checkpoint_unless_void(
         &self,
         id: AckToken,
         checkpoint: &Checkpoint,
+        admitted_whole: bool,
     ) -> Option<ClaimLookup> {
         if !self.receipt_binds(&id, checkpoint) {
             return Some(ClaimLookup::Unknown);
         }
-        self.claim_resolved(id, &PublicationStream::of(checkpoint), true)
+        let void = if admitted_whole {
+            VoidCheck::Admitted
+        } else {
+            VoidCheck::Refuse
+        };
+        self.claim_resolved(id, &PublicationStream::of(checkpoint), void)
     }
 
     fn claim_in(&self, id: AckToken, stream: &PublicationStream) -> ClaimLookup {
-        self.claim_resolved(id, stream, false)
+        self.claim_resolved(id, stream, VoidCheck::Ignore)
             .unwrap_or(ClaimLookup::Unknown)
     }
 
@@ -3060,7 +3087,7 @@ impl PendingCoverage {
         &self,
         id: AckToken,
         stream: &PublicationStream,
-        refuse_void: bool,
+        void_check: VoidCheck,
     ) -> Option<ClaimLookup> {
         // Check before numeric identity, live claims, or replay fallback. Process
         // restarts can reuse numeric segments; account identity is durable.
@@ -3068,14 +3095,27 @@ impl PendingCoverage {
             return Some(ClaimLookup::Unknown);
         }
         let mut ledger = self.guard();
-        if refuse_void
-            && self.minted_here(&id)
-            && let Some(Checkpoint::Change(cursor)) = id.1.checkpoint.as_ref()
-            && ledger.fences.establishments.void(&cursor.scope, id.0)
-        {
+        let void_scope = match (void_check, id.1.checkpoint.as_ref()) {
+            (VoidCheck::Refuse | VoidCheck::Admitted, Some(Checkpoint::Change(cursor)))
+                if self.minted_here(&id)
+                    && ledger.fences.establishments.void(&cursor.scope, id.0) =>
+            {
+                Some(cursor.scope.clone())
+            }
+            _ => None,
+        };
+        let Some(scope) = void_scope else {
+            return Some(self.claim_locked(&mut ledger, id, stream));
+        };
+        if void_check == VoidCheck::Refuse {
             return None;
         }
-        Some(self.claim_locked(&mut ledger, id, stream))
+        let number = id.0;
+        let lookup = self.claim_locked(&mut ledger, id, stream);
+        if matches!(lookup, ClaimLookup::AlreadyPersisted) {
+            ledger.fences.establishments.committed(&scope, number);
+        }
+        Some(lookup)
     }
 
     fn claim_locked(

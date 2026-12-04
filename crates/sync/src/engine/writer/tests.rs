@@ -477,6 +477,7 @@ async fn provisional_ack_abort_case(case: &str) {
         scope: email_scope(),
         checkpoint,
         publication,
+        admitted_whole: false,
         complete: Some(done),
     }))
     .await
@@ -535,6 +536,7 @@ async fn a_reattach_insert_keeps_a_row_acknowledged_during_its_setup() {
         scope: email_scope(),
         checkpoint,
         publication,
+        admitted_whole: false,
         complete: Some(done),
     }))
     .await
@@ -1068,6 +1070,7 @@ async fn unread_ledger_refuses_writes_then_recovers_without_erasing_debt() {
         // Refused before any lookup: the ledger is unread.
         publication: crate::cursor::PendingCoverage::new()
             .publish_without_report(crate::cursor::WalkGeneration::for_test(0)),
+        admitted_whole: false,
         complete: Some(done),
     }))
     .await
@@ -1212,6 +1215,7 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
         scope: email_scope(),
         checkpoint,
         publication,
+        admitted_whole: false,
         complete: None,
     };
     let shared = Arc::clone(&store);
@@ -1562,6 +1566,7 @@ async fn refused_marker_ack_preserves_completion_selection_guard() {
             scope: scope.clone(),
             checkpoint: Checkpoint::Backfill(checkpoint),
             publication,
+            admitted_whole: false,
             complete: Some(done),
         }))
         .await
@@ -2347,6 +2352,7 @@ async fn a_mismatched_receipt_retires_nothing_when_the_lineage_read_fails() {
         scope: folder,
         checkpoint: x,
         publication: y_id,
+        admitted_whole: false,
         complete: Some(done),
     }))
     .await
@@ -2411,6 +2417,7 @@ async fn an_ack_refused_by_an_unloaded_ledger_retires_only_its_own_publication()
             scope: folder.clone(),
             checkpoint: x.clone(),
             publication,
+            admitted_whole: false,
             complete: Some(done),
         }))
         .await
@@ -2586,6 +2593,7 @@ async fn acknowledging_a_survivor_keeps_debt_newer_than_its_folded_proof() {
             scope,
             checkpoint,
             publication,
+            admitted_whole: false,
             complete: None,
         },
         &mut HashSet::new(),
@@ -2757,6 +2765,7 @@ async fn a_fenced_prior_attachment_receipt_still_imports_its_debt() {
             scope: email_scope(),
             checkpoint,
             publication,
+            admitted_whole: false,
             complete: None,
         },
         &mut HashSet::new(),

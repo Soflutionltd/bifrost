@@ -114,19 +114,28 @@ impl Writer {
                 {
                     self.completed_backfills.insert(req.scope.clone());
                 }
-                // Only a durable change cursor promotes the provisional row.
-                // Rejected, withheld and failed writes leave it abort-owned;
-                // a backfill write does not commit the change cursor at all.
-                // A committed write just made the row this cursor. A replay
-                // answered `AlreadyPersisted` wrote nothing, so it promotes
-                // only a row that still IS its cursor: a reattach may have
-                // overwritten the acknowledged row with a replacement since,
-                // and the abort must still be able to delete that.
+                // Only a change cursor this acknowledgement WROTE promotes the
+                // provisional row. Rejected, withheld and failed writes leave
+                // it abort-owned; a backfill write does not commit the change
+                // cursor at all.
+                //
+                // A replay answered `AlreadyPersisted` wrote nothing and
+                // promotes nothing. Its watermark only says a write at or past
+                // this publication landed (a later one may have folded it), so
+                // even byte equality with the row would not show the row is
+                // that write, and stripping ownership on its word would keep a
+                // pending cutover verdict or an abort from deleting a row its
+                // cutover never installed. Nothing is lost by refusing: the
+                // watermark moved because a committed change write of this
+                // scope landed, which already promoted the row; a later
+                // reattach insert keeps an unowned row; and every writer delete
+                // of an unowned row is a reset, purge or lineage begin behind a
+                // fence raise, which answers this replay `Unknown` before it
+                // reaches `AlreadyPersisted`. A provisional row under an
+                // `AlreadyPersisted` replay therefore arises only from a store
+                // mutated behind the writer.
                 if matches!(&req.checkpoint, Checkpoint::Change(_))
-                    && (outcome == AckPersistOutcome::Committed
-                        || provisional
-                            .get(&req.scope)
-                            .is_some_and(|row| row.holds(&req.checkpoint)))
+                    && outcome == AckPersistOutcome::Committed
                 {
                     provisional.remove(&req.scope);
                 }
@@ -429,9 +438,20 @@ pub(super) async fn persist_ack_request(
     // (`claim_checkpoint_unless_void`): checked apart, a disturbance landing
     // between them retires the live claim and the lookup answers the void
     // publication from its receipt as an ordinary one.
-    let Some(lookup) =
-        coverage.claim_checkpoint_unless_void(req.publication.clone(), &req.checkpoint)
-    else {
+    //
+    // An acknowledgement the consumer SUBMITTED while the window was still
+    // whole (`AckRequest::admitted_whole`) is not refused for a disturbance
+    // that landed while it waited in this queue. That is the detach case: the
+    // sole consumer persists the walk's `Done`, acknowledges it and drops its
+    // receiver, and the drop's disturbance must not cost the next attachment
+    // a re-walk of a folder the consumer fully persisted. Only an
+    // acknowledgement submitted after the departure can be a successor's that
+    // stands past a prefix the departed receiver held.
+    let Some(lookup) = coverage.claim_checkpoint_unless_void(
+        req.publication.clone(),
+        &req.checkpoint,
+        req.admitted_whole,
+    ) else {
         tracing::warn!(
             target: "bifrost.sync.changes",
             account = ?account_id,
@@ -485,10 +505,8 @@ pub(super) async fn persist_ack_request(
         // Already persisted by an earlier acknowledgement of this exact
         // publication. Re-applying would double-ingest; reporting failure would
         // make a successful ack non-idempotent. Answered durable to the
-        // consumer, and the caller promotes a provisional change row on this
-        // path too when that row is byte-equal to this cursor, so a delayed
-        // reattach abort cannot delete an acknowledged cursor; but nothing
-        // was written NOW, so a row that differs is not this acknowledgement's.
+        // consumer; nothing was written NOW, so the caller promotes no
+        // provisional row on this path.
         ClaimLookup::AlreadyPersisted => return Ok(AckPersistOutcome::AlreadyPersisted),
         // A receipt bound to this checkpoint of this account that another
         // attachment minted resolves `Unknown` only behind a reset or discard
