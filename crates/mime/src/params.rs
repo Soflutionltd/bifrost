@@ -29,8 +29,20 @@ impl ContentType {
     pub fn charset(&self) -> Option<&str> {
         self.param("charset")
     }
+    /// The literal boundary, never RFC 2047-decoded.
     pub fn boundary(&self) -> Option<&str> {
         self.param("boundary")
+    }
+
+    /// The nonempty spellings a reader might frame this entity's parts on:
+    /// the literal boundary first, then, when it is shaped like encoded words
+    /// and decodes to something else, the decoded spelling a broken sender
+    /// may have delimited with.
+    pub fn boundary_spellings(&self) -> Vec<String> {
+        let Some(literal) = self.boundary().filter(|value| !value.is_empty()) else {
+            return Vec::new();
+        };
+        boundary_spellings(literal)
     }
 
     pub fn text_plain_us_ascii() -> Self {
@@ -48,6 +60,19 @@ impl ContentType {
             params: Vec::new(),
         }
     }
+}
+
+/// `literal`, then its RFC 2047-decoded spelling when that differs and is
+/// nonempty.
+pub(crate) fn boundary_spellings(literal: &str) -> Vec<String> {
+    let mut spellings = vec![literal.to_owned()];
+    if literal.contains("=?") && literal.contains("?=") {
+        let decoded = decode_encoded_words(literal.as_bytes());
+        if !decoded.is_empty() && decoded != literal {
+            spellings.push(decoded);
+        }
+    }
+    spellings
 }
 
 pub fn parse_content_type(value: &str) -> ContentType {
@@ -89,33 +114,114 @@ fn is_token(value: &str) -> bool {
             .all(|b| b > 32 && b < 127 && !b"()<>@,;:\\\"/[]?=".contains(&b))
 }
 
-fn tokenize(value: &str) -> (String, Vec<(String, String)>) {
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i] != b';' {
+/// Skip the RFC 822 comment opening at `bytes[i]` (nested, with
+/// quoted-pairs). An unterminated comment runs to the end of the field.
+fn skip_comment(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
         i += 1;
     }
-    let head = value[..i].trim().to_owned();
+    bytes.len()
+}
+
+/// Read from `*i` to the next `;` (or `=`, when `stop_at_eq`). A
+/// parenthesized run never ends the segment, so a `;` inside it starts no
+/// parameter whichever way it is read. With `comments` it is an RFC 822
+/// comment, a separator replaced by a space; without, it is kept verbatim.
+fn read_segment(value: &str, i: &mut usize, stop_at_eq: bool, comments: bool) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::new();
+    let mut start = *i;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b';' => break,
+            b'=' if stop_at_eq => break,
+            b'(' => {
+                let end = skip_comment(bytes, *i);
+                if comments {
+                    out.push_str(&value[start..*i]);
+                    out.push(' ');
+                    start = end;
+                }
+                *i = end;
+                continue;
+            }
+            _ => {}
+        }
+        *i += 1;
+    }
+    out.push_str(&value[start..*i]);
+    out
+}
+
+/// Whether a parameter's value is human text that broken senders leave
+/// unquoted with parentheses in it (`filename=report (1).pdf`). Those
+/// unquoted values keep a parenthesized run verbatim; every other value,
+/// anything after a closing quote, and the
+/// type, subtype and names, read a parenthesized run as the RFC 822 comment
+/// it is (RFC 2045 section 5.1), so `boundary=b (note)` frames on `b`, the
+/// way the outbound grammar and a conforming receiver read it.
+fn is_text_param(name: &str) -> bool {
+    let base = name.split('*').next().unwrap_or(name);
+    base.eq_ignore_ascii_case("name") || base.eq_ignore_ascii_case("filename")
+}
+
+/// Whether the parenthesized run at `bytes[i]` is followed, past white space
+/// and further runs, by a quoted string. A text parameter keeps a leading run
+/// verbatim (`filename=(1).pdf`), but before a quote the run is a comment,
+/// and the value must be read as the quoted string so a `;` inside it starts
+/// no parameter.
+/// Returns the quote's offset, so the caller advances there in one step.
+fn comment_leads_a_quote(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => i = skip_comment(bytes, i),
+            byte if byte.is_ascii_whitespace() => i += 1,
+            b'"' => return Some(i),
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub(crate) fn tokenize(value: &str) -> (String, Vec<(String, String)>) {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    let head = read_segment(value, &mut i, false, true).trim().to_owned();
     let mut params = Vec::new();
     while i < bytes.len() {
         i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let name_start = i;
-        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b';' {
-            i += 1;
-        }
-        let name = value[name_start..i].trim();
+        let name = read_segment(value, &mut i, true, true);
+        let name = name.trim();
         if i == bytes.len() || bytes[i] != b'=' {
-            while i < bytes.len() && bytes[i] != b';' {
-                i += 1;
-            }
+            read_segment(value, &mut i, false, true);
             continue;
         }
+        let comments = !is_text_param(name);
         i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_whitespace() {
+                i += 1;
+            } else if bytes[i] == b'(' && comments {
+                i = skip_comment(bytes, i);
+            } else if bytes[i] == b'('
+                && let Some(quote) = comment_leads_a_quote(bytes, i)
+            {
+                i = quote;
+            } else {
+                break;
+            }
         }
         let mut decoded = String::new();
         if i < bytes.len() && bytes[i] == b'\"' {
@@ -140,15 +246,12 @@ fn tokenize(value: &str) -> (String, Vec<(String, String)>) {
                 }
             }
             decoded.push_str(&String::from_utf8_lossy(&unquoted));
-            while i < bytes.len() && bytes[i] != b';' {
-                i += 1;
-            }
+            // Past the closing quote the value is over, text parameter or
+            // not, so a parenthesized run is a comment: a `;` in it must not
+            // start a parameter.
+            read_segment(value, &mut i, false, true);
         } else {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b';' {
-                i += 1;
-            }
-            decoded.push_str(value[start..i].trim());
+            decoded.push_str(read_segment(value, &mut i, false, comments).trim());
         }
         if !name.is_empty() {
             params.push((name.to_owned(), decoded));
@@ -244,14 +347,21 @@ pub fn decode_rfc2231_params(params: &[(String, String)]) -> Vec<(String, String
         let Some(_) = group.segments.get(&0) else {
             continue;
         };
+        // Section 0 alone is the RFC 2231 initial section, the only one that
+        // carries `charset'language'`; any later encoded section is
+        // `extended-other-values`, percent-decoded only. Whether the result
+        // counts as decoded (superseding a plain fallback, skipping RFC 2047)
+        // is a separate fact from whether the charset label was empty:
+        // `name*0*=''...` is decoded with no label.
         let mut charset = None;
+        let mut any_encoded = false;
         let mut bytes = Vec::new();
         for (expected, (index, (value, encoded_segment))) in group.segments.into_iter().enumerate()
         {
             if usize::try_from(index).ok() != Some(expected) {
                 break;
             }
-            let addition = if encoded_segment && charset.is_none() {
+            let addition = if encoded_segment && index == 0 {
                 let (label, data) = split_charset_value(&value);
                 charset = label;
                 data
@@ -267,13 +377,14 @@ pub fn decode_rfc2231_params(params: &[(String, String)]) -> Vec<(String, String
                 );
                 break;
             }
+            any_encoded |= encoded_segment;
             bytes.extend_from_slice(&addition);
         }
         let value = charset.as_deref().map_or_else(
             || String::from_utf8_lossy(&bytes).into_owned(),
             |label| super::charset::decode_charset_lossy(label, &bytes),
         );
-        if charset.is_some() {
+        if any_encoded {
             decoded.insert(group.result_index);
         }
         result[group.result_index] = Some((group.original, value));
@@ -291,7 +402,15 @@ pub fn decode_rfc2231_params(params: &[(String, String)]) -> Vec<(String, String
         if !decoded.contains(&index) && encoded_names.contains(&key.to_ascii_lowercase()) {
             continue;
         }
-        if !decoded.contains(&index) && value.contains("=?") && value.contains("?=") {
+        // A boundary is framing, never text: its delimiter is the literal
+        // value (RFC 2046 section 5.1.1), and RFC 2047 forbids encoded words
+        // in a parameter anyway. A reader that wants the legacy decoded
+        // spelling asks for it (`ContentType::boundary_spellings`).
+        if !decoded.contains(&index)
+            && !key.eq_ignore_ascii_case("boundary")
+            && value.contains("=?")
+            && value.contains("?=")
+        {
             value = decode_encoded_words(value.as_bytes());
         }
         output.push((key, value));

@@ -328,6 +328,17 @@ pub fn format_rfc5322_date(date: jiff::Timestamp) -> Result<String, AccountError
 struct RenderEntity {
     header_fields: String,
     body: RenderBody,
+    /// A multipart declared `8bit` because a descendant's header section is
+    /// not ASCII. Leaf payloads are never 8bit here.
+    widened: bool,
+}
+
+impl RenderEntity {
+    /// Whether this entity's serialized octets, header section included,
+    /// hold anything outside 7bit, so its parent's body is 8bit.
+    fn is_8bit(&self) -> bool {
+        self.widened || !self.header_fields.is_ascii()
+    }
 }
 
 enum RenderBody {
@@ -392,9 +403,28 @@ fn multipart_entity(subtype: &str, children: Vec<RenderEntity>) -> RenderEntity 
     {
         boundary = mint_boundary();
     }
+    // A child's header section is octets of this body. The header writer
+    // keeps an internationalized identifier (a UTF-8 Content-ID, RFC 6532)
+    // raw, so such a child makes this body 8bit, and it is labeled so rather
+    // than left implicitly 7bit (RFC 2045 section 6.4). The child's own
+    // Content-Transfer-Encoding is unchanged: it describes its payload. The
+    // alternative, refusing the identifier, would fail a forward of an
+    // inline image whose sender gave it an internationalized cid, which a
+    // user expects to go through; the raw header already makes the send
+    // need SMTPUTF8, and RFC 6531 requires 8BITMIME of any server that
+    // offers it, so the label costs the transport nothing more.
+    let widened = children.iter().any(RenderEntity::is_8bit);
+    let encoding = if widened {
+        "Content-Transfer-Encoding: 8bit\r\n"
+    } else {
+        ""
+    };
     RenderEntity {
-        header_fields: format!("Content-Type: multipart/{subtype}; boundary=\"{boundary}\"\r\n"),
+        header_fields: format!(
+            "Content-Type: multipart/{subtype}; boundary=\"{boundary}\"\r\n{encoding}"
+        ),
         body: RenderBody::Multipart { boundary, children },
+        widened,
     }
 }
 
@@ -419,6 +449,7 @@ fn text_entity(mime: &str, body: &str) -> RenderEntity {
             encoding.as_str()
         ),
         body: RenderBody::Leaf(encode_payload(canonical.as_bytes(), encoding)),
+        widened: false,
     }
 }
 
@@ -433,7 +464,8 @@ fn text_entity(mime: &str, body: &str) -> RenderEntity {
 ///   as `message/delivery-status` permits only 7bit. Their original bytes
 ///   are emitted as 7bit when they are already legal 7bit on the wire.
 ///   8bit is never chosen: a draft rendered here may later be submitted
-///   through a relay without 8BITMIME, so the renderer stays 7bit-clean.
+///   through a relay without 8BITMIME, so payloads stay 7bit-clean (a raw
+///   UTF-8 Content-ID widens the wrapper instead; see `multipart_entity`).
 /// - Otherwise, and whenever the declared media type is refused by the
 ///   outbound grammar, lacks multipart framing metadata, or cannot be
 ///   written beside its `name`, the part is sent as
@@ -493,6 +525,7 @@ fn attachment_entity(attachment: &AttachmentInline) -> Result<RenderEntity, Acco
             encoding.as_str()
         ),
         body: RenderBody::Leaf(encode_payload(&attachment.data, encoding)),
+        widened: false,
     })
 }
 
@@ -913,6 +946,38 @@ mod tests {
         // The Content-ID is wrapped in angle brackets so the cid: URI in
         // the HTML body resolves to this part.
         assert!(raw.contains("Content-ID: <logo@x>"));
+        // An ASCII part section leaves the wrapper implicitly 7bit.
+        assert!(!raw.contains("Content-Transfer-Encoding: 8bit"));
+    }
+
+    #[test]
+    fn utf8_content_id_widens_the_wrapper_not_the_part() {
+        let request = send_request(|r| {
+            r.to = vec![addr(None, "a@example.com")];
+            r.body_text = Some("see".to_owned());
+            r.body_html = Some("<img src=\"cid:caf\u{e9}@x\">".to_owned());
+            r.attachments_inline = vec![AttachmentInline {
+                filename: "logo.png".to_owned(),
+                mime: "image/png".to_owned(),
+                data: Bytes::from_static(b"img"),
+                inline: true,
+                content_id: Some("caf\u{e9}@x".to_owned()),
+            }];
+        });
+        let rendered =
+            send_request_to_rfc5322(&request, &addr(None, "me@sender.test")).expect("renders");
+        let raw = String::from_utf8(rendered.raw).expect("utf8");
+        assert!(raw.contains("Content-ID: <caf\u{e9}@x>"));
+        // The mixed wrapper is labeled 8bit; the alternative sibling and the
+        // image keep their own labels.
+        assert_eq!(raw.matches("Content-Transfer-Encoding: 8bit").count(), 1);
+        let mixed = raw.find("Content-Type: multipart/mixed").expect("mixed");
+        let alternative = raw
+            .find("Content-Type: multipart/alternative")
+            .expect("alt");
+        let eight = raw.find("Content-Transfer-Encoding: 8bit").expect("8bit");
+        assert!(mixed < eight && eight < alternative);
+        assert!(raw.contains("Content-ID: <caf\u{e9}@x>\r\nContent-Transfer-Encoding: base64"));
     }
 
     /// Each attachment is encoded as its media type permits. A forwarded

@@ -42,6 +42,56 @@ fn parse_discards_preamble_and_epilogue() {
 }
 
 #[test]
+fn encoded_word_shaped_boundary_frames_on_its_literal_first() {
+    let header = "Content-Type: multipart/mixed; boundary=\"=?UTF-8?B?Yg==?=\"\r\n\r\n";
+    // A decoy delimiter for the decoded spelling never wins over the literal.
+    let literal = format!(
+        "{header}--b\r\n\r\ndecoy\r\n--=?UTF-8?B?Yg==?=\r\n\r\nreal\r\n--=?UTF-8?B?Yg==?=--\r\n"
+    );
+    let parsed = parse_message(literal.as_bytes());
+    let PartBody::Multipart(parts) = &parsed.root.body else {
+        panic!("multipart");
+    };
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].text().as_deref(), Some("real"));
+    // A broken sender that delimited with the decoded spelling is recovered.
+    let decoded = format!("{header}--b\r\n\r\nrecovered\r\n--b--\r\n");
+    let parsed = parse_message(decoded.as_bytes());
+    let PartBody::Multipart(parts) = &parsed.root.body else {
+        panic!("multipart");
+    };
+    assert_eq!(parts[0].text().as_deref(), Some("recovered"));
+    // A literal opener after the literal close delimiter frames nothing.
+    let late = format!(
+        "{header}--=?UTF-8?B?Yg==?=--\r\n--b\r\n\r\nrecovered\r\n--b--\r\n--=?UTF-8?B?Yg==?=\r\n"
+    );
+    let parsed = parse_message(late.as_bytes());
+    let PartBody::Multipart(parts) = &parsed.root.body else {
+        panic!("multipart");
+    };
+    assert_eq!(parts[0].text().as_deref(), Some("recovered"));
+    // A malformed literal opener the lenient splitter would accept does not
+    // block that recovery.
+    let malformed =
+        format!("{header}--=?UTF-8?B?Yg==?=-\r\npreamble\r\n--b\r\n\r\nrecovered\r\n--b--\r\n");
+    let parsed = parse_message(malformed.as_bytes());
+    let PartBody::Multipart(parts) = &parsed.root.body else {
+        panic!("multipart");
+    };
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].text().as_deref(), Some("recovered"));
+}
+
+#[test]
+fn rfc2231_filename_that_spells_an_encoded_word_stays_literal() {
+    let parsed = parse_message(
+        b"Content-Type: application/octet-stream\r\n\
+          Content-Disposition: attachment; filename*0*=''%3D%3FUTF-8%3FB%3F; filename*1*=Yg%3D%3D%3F%3D\r\n\r\nx",
+    );
+    assert_eq!(parsed.root.filename.as_deref(), Some("=?UTF-8?B?Yg==?="));
+}
+
+#[test]
 fn parse_multipart_without_boundary_is_a_leaf() {
     let missing = parse_message(b"Content-Type: multipart/mixed\r\n\r\nbody");
     assert!(matches!(missing.root.body, PartBody::Leaf(_)));

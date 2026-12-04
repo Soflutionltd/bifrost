@@ -22,7 +22,8 @@ imap -> smtp -> mime -> types.
 
 Inbound parsing is deliberately tolerant (`parse_content_type` substitutes
 text/plain on malformed input). It is never an outbound validator; outbound
-declarations are not fed back through it. The address grammar is the one
+declarations are not checked through it. (The wire scan reads serialized
+bytes through it as one reading among several, below.) The address grammar is the one
 exception: its strict entry point is how bifrost-smtp constructs mailboxes.
 
 ## Address parsing
@@ -153,7 +154,14 @@ Otherwise, and whenever the declared type does not parse, lacks that framing,
 or cannot be written beside its `name` within 998 octets, the part goes as
 `application/octet-stream`, base64, filename kept: a user forwarding a
 saved message expects the recipient to get the same file, which neither a
-refused send nor base64 `message/rfc822` delivers. Root termination (shared `terminate_root`): one CRLF is
+refused send nor base64 `message/rfc822` delivers. Payloads stay 7bit-clean;
+header sections need not: the header writer keeps an internationalized
+Content-ID raw (RFC 6532), and a child's header section is octets of its
+parent's body, so a multipart wrapper with such a descendant declares
+`Content-Transfer-Encoding: 8bit` while the child keeps its own label. Refusing
+the identifier would fail a forward of an inline image the sender gave an
+internationalized cid; the raw header already makes the send need SMTPUTF8,
+whose servers must offer 8BITMIME, so the label costs nothing more. Root termination (shared `terminate_root`): one CRLF is
 appended only when the serialized entity does not already end in one (after
 a multipart close delimiter or a base64 payload), where it is wire framing
 and never decoded content. The send path strips `Bcc:` from the wire body
@@ -305,6 +313,45 @@ and returns `Unclassifiable` past the bound rather than a partial answer, since
 an unread part could hide an all-ASCII binary declaration. bifrost-smtp runs it
 on every send path; reference/smtp.md "Requirements read off the message
 bytes" states the transport rule.
+
+The scan classifies the union of every structure a receiver could read an
+entity as, since a reading it skipped could hide a `binary` declaration and
+walking an extra one only reaches the entity bound sooner (a refusal, never a
+false clearance). For each Content-Type field (duplicates included) it takes
+the outbound grammar's reading where that parses, the tolerant reader's, every
+literal `boundary` parameter (a plain value beside a conflicting `boundary*`),
+and, for a boundary shaped like encoded words, its RFC 2047-decoded spelling
+too, which a non-conforming receiver may delimit on. Every
+Content-Transfer-Encoding field counts: any `binary` needs BINARYMIME, any
+identity reading exposes the body. Comments are read as comments throughout
+(`multipart/mixed (x); boundary=b (y)`, `8bit (z)`). Each reading rescans the
+body unseen by the entity count, so a multipart with more than eight subtype or
+boundary readings, or a sectioned boundary repeating an index (no reading
+every receiver shares), is `Unclassifiable`.
+
+## Parameter reading
+
+`parse_content_type` and `parse_disposition` tokenize comment-aware: outside a
+quoted string, a parenthesized run is an RFC 822 comment and a separator (a
+`;` inside it ends nothing), in the type, the names and every parameter value
+except the unquoted human-text `name` and `filename` families, which keep a
+parenthesized run verbatim because broken senders leave `report (1).pdf`
+unquoted. Either way a `;` inside a parenthesized run starts no parameter, so
+text in a file name cannot forge or swallow a `boundary`. A comment never
+joins fragments (`bi(x)nary` is not `binary`).
+
+`decode_rfc2231_params` treats section 0 alone as the RFC 2231 initial
+section, the only one whose `charset'language'` prefix is split off; a later
+encoded section is percent-decoded only, and an illegal prefix there stays
+literal. A family counts as decoded (it supersedes a plain fallback and skips
+RFC 2047) when any incorporated section was encoded, whether or not the
+charset label was empty. The `boundary` parameter is never RFC 2047-decoded:
+a delimiter is its literal value. `ContentType::boundary_spellings` gives the
+literal and, for an encoded-word-shaped boundary, the decoded spelling; the
+inbound tree parser frames on the literal and tries the decoded spelling only
+when the literal opens no part, recovering a broken sender without letting a
+decoy delimiter override a conforming one. The parser takes a part's file name
+from these readers as is, with no second RFC 2047 pass.
 
 ## File map
 

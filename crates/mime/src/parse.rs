@@ -5,7 +5,7 @@ use super::header::{HeaderMap, split_headers};
 use super::limits::{Defect, MimeLimits};
 use super::params::{ContentType, parse_content_type, parse_disposition};
 use super::transfer::{TransferEncoding, decode_transfer};
-use super::words::decode_encoded_words;
+use super::wire::opens_part;
 
 /// Transfer-decoded contents of a MIME entity.
 #[derive(Debug, Clone)]
@@ -134,7 +134,10 @@ fn parse_entity(
         .find(|(key, _)| key == "filename")
         .map(|(_, value)| value.as_str())
         .or_else(|| content_type.param("name"))
-        .map(|value| sanitize_filename(&decode_encoded_words(value.as_bytes())))
+        // Both parameter readers already RFC 2047-decode a plain value; a
+        // second pass here would decode an RFC 2231 value whose literal text
+        // merely looks like an encoded word.
+        .map(sanitize_filename)
         .filter(|value| !value.is_empty());
     let content_id = headers
         .get("Content-ID")
@@ -151,7 +154,8 @@ fn parse_entity(
     }
     let is_multipart = content_type.ty == "multipart";
     let body = if is_multipart {
-        if let Some(boundary) = content_type.boundary().filter(|value| !value.is_empty()) {
+        let spellings = content_type.boundary_spellings();
+        if let Some(literal) = spellings.first() {
             if depth >= limits.max_depth {
                 defects.push(Defect::DepthExceeded);
                 PartBody::Leaf(decoded)
@@ -159,7 +163,21 @@ fn parse_entity(
                 defects.push(Defect::PartCountExceeded);
                 PartBody::Leaf(decoded)
             } else {
-                let (segments, closed) = split_multipart(&decoded, boundary);
+                // The literal boundary is the delimiter. Only when no
+                // conforming opener for it exists does a decoded encoded-word
+                // spelling get a try, to recover a broken sender that
+                // delimited with it; the lenient splitter's own opener
+                // matching (`--literal-`) is not evidence enough to skip it.
+                let mut split = split_multipart(&decoded, literal);
+                if let Some(legacy) = spellings.get(1)
+                    && !opens_part(&decoded, literal.as_bytes())
+                {
+                    let retry = split_multipart(&decoded, legacy);
+                    if !retry.0.is_empty() {
+                        split = retry;
+                    }
+                }
+                let (segments, closed) = split;
                 if !closed {
                     defects.push(Defect::Truncated);
                 }

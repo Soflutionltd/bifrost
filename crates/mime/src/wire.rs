@@ -23,13 +23,19 @@
 //! the scan did not reach could hide an all-ASCII `binary` declaration, and a
 //! partial answer would clear it for DATA.
 
+use std::collections::HashSet;
+
 use crate::header::HeaderMap;
-use crate::params::parse_content_type;
+use crate::media_type::MediaType;
+use crate::params::{boundary_spellings, decode_rfc2231_params, parse_content_type, tokenize};
 
 /// Nesting depth past which a message is unclassifiable.
 const MAX_DEPTH: usize = 64;
 /// Entity count past which a message is unclassifiable.
 const MAX_ENTITIES: usize = 10_000;
+/// Framing readings (multipart subtype times boundary spelling) of one
+/// entity past which a message is unclassifiable.
+const MAX_READINGS: usize = 8;
 
 /// The transaction requirements a serialized message carries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -49,7 +55,9 @@ pub struct Unclassifiable;
 
 impl std::fmt::Display for Unclassifiable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("message MIME structure is too deep or has too many parts to classify")
+        f.write_str(
+            "message MIME structure is too deep, has too many parts or too many framing readings to classify",
+        )
     }
 }
 
@@ -96,51 +104,176 @@ impl Scan {
             self.requirements.utf8_headers = true;
         }
         let headers = HeaderMap::parse(header);
-        let encoding = headers
-            .get("content-transfer-encoding")
-            .map(|value| value.trim().to_ascii_lowercase());
-        if encoding.as_deref() == Some("binary") {
-            self.requirements.binary = true;
+        // Every Content-Transfer-Encoding field, comments read as comments.
+        // A duplicate field is resolved by no rule a receiver shares, so the
+        // scan honours each: any `binary` needs BINARYMIME, and any identity
+        // reading exposes the body.
+        let mut encodings = headers
+            .get_all("content-transfer-encoding")
+            .map(|value| tokenize(value).0.to_ascii_lowercase())
+            .peekable();
+        let mut identity = encodings.peek().is_none();
+        for encoding in encodings {
+            if encoding == "binary" {
+                self.requirements.binary = true;
+            }
+            identity |= matches!(encoding.as_str(), "7bit" | "8bit" | "binary");
         }
-        let identity = matches!(encoding.as_deref(), None | Some("7bit" | "8bit" | "binary"));
         if !identity {
             return Ok(());
         }
-        let (ty, subtype, boundary) = match headers.get("content-type") {
-            Some(value) => {
-                let parsed = parse_content_type(value);
-                let boundary = parsed.boundary().map(str::to_owned);
-                (parsed.ty, parsed.subtype, boundary)
-            }
-            None => match default {
-                Implicit::Text => return Ok(()),
-                Implicit::Rfc822 => ("message".to_owned(), "rfc822".to_owned(), None),
-            },
-        };
-        match (ty.as_str(), subtype.as_str()) {
-            ("multipart", subtype) => {
-                let Some(boundary) = boundary.filter(|b| !b.is_empty()) else {
-                    return Ok(());
-                };
-                let child_default = if subtype == "digest" {
-                    Implicit::Rfc822
-                } else {
-                    Implicit::Text
-                };
+        let framing = Framing::read(&headers, default);
+        // Each reading rescans the body, which the entity count does not
+        // see; a field with more readings than any real sender produces is
+        // refused rather than let multiply the scan.
+        if !framing.multipart.is_empty()
+            && (framing.ambiguous
+                || framing.multipart.len() * framing.boundaries.len() > MAX_READINGS)
+        {
+            return Err(Unclassifiable);
+        }
+        for subtype in &framing.multipart {
+            let child_default = if subtype == "digest" {
+                Implicit::Rfc822
+            } else {
+                Implicit::Text
+            };
+            for boundary in &framing.boundaries {
                 for part in multipart_parts(body, boundary.as_bytes()) {
                     self.entity(part, child_default, depth + 1)?;
                 }
             }
-            ("message", "rfc822" | "global") => self.entity(body, Implicit::Text, depth + 1)?,
-            ("message", "global-headers") => {
-                // The whole body is a header section (RFC 6533 section 4.3).
-                if !body.is_ascii() {
-                    self.requirements.utf8_headers = true;
-                }
-            }
-            _ => {}
+        }
+        if framing.encapsulated {
+            self.entity(body, Implicit::Text, depth + 1)?;
+        }
+        // The whole body is a header section (RFC 6533 section 4.3).
+        if framing.global_headers && !body.is_ascii() {
+            self.requirements.utf8_headers = true;
         }
         Ok(())
+    }
+}
+
+/// Every structure a receiver could read an entity as. The scan classifies
+/// the union: a reading it skipped could hide an all-ASCII `binary`
+/// declaration, and the cost of walking an extra reading is only an earlier
+/// hit on the entity bound, which refuses rather than clears.
+///
+/// The outbound grammar ([`MediaType`]) is the conforming reading; it is
+/// joined by the tolerant reader (which recovers a value the grammar refuses,
+/// such as a UTF-8 comment or an ambiguous unrelated parameter), every
+/// literal `boundary` parameter (a plain value beside a conflicting
+/// `boundary*` family), and the RFC 2047-decoded spelling of each boundary
+/// shaped like encoded words, which a non-conforming receiver may delimit
+/// on. Duplicate Content-Type fields each contribute.
+struct Framing {
+    /// Distinct multipart subtypes.
+    multipart: Vec<String>,
+    /// Distinct nonempty boundary spellings.
+    boundaries: Vec<String>,
+    /// Read as `message/rfc822` or `message/global`.
+    encapsulated: bool,
+    /// Read as `message/global-headers`.
+    global_headers: bool,
+    /// The readings exceed the cap or a boundary family has no single
+    /// reading; a multipart so declared is unclassifiable.
+    ambiguous: bool,
+}
+
+impl Framing {
+    fn read(headers: &HeaderMap, default: Implicit) -> Self {
+        let mut framing = Self {
+            multipart: Vec::new(),
+            boundaries: Vec::new(),
+            encapsulated: false,
+            global_headers: false,
+            ambiguous: false,
+        };
+        let mut any = false;
+        for value in headers.get_all("content-type") {
+            any = true;
+            if let Ok(strict) = MediaType::parse(value) {
+                framing.essence(strict.type_(), strict.subtype());
+                if let Some(boundary) = strict.param("boundary") {
+                    framing.boundary(boundary);
+                }
+            }
+            let tolerant = parse_content_type(value);
+            framing.essence(&tolerant.ty, &tolerant.subtype);
+            if let Some(boundary) = tolerant.boundary() {
+                framing.boundary(boundary);
+            }
+            // Each RFC 2231 representation read on its own, since the
+            // tolerant reader keeps one where they conflict: every plain
+            // `boundary`, every unsectioned `boundary*`, and the sectioned
+            // family (`boundary*0=b; boundary*1=c` beside `boundary*=z`).
+            // A repeated section index has no reading every receiver
+            // shares (the decoder keeps the first, another reader the last),
+            // so it makes the framing ambiguous rather than one guess.
+            let mut sections = Vec::new();
+            let mut indices = HashSet::new();
+            for (name, boundary) in tokenize(value).1 {
+                let lower = name.to_ascii_lowercase();
+                match lower.strip_prefix("boundary") {
+                    Some("") => framing.boundary(&boundary),
+                    Some("*") => {
+                        for (_, decoded) in decode_rfc2231_params(&[(lower, boundary)]) {
+                            framing.boundary(&decoded);
+                        }
+                    }
+                    Some(rest) if rest.starts_with('*') => {
+                        let index = rest.trim_matches('*').to_owned();
+                        if !indices.insert(index) {
+                            framing.ambiguous = true;
+                        }
+                        sections.push((lower, boundary));
+                    }
+                    _ => {}
+                }
+            }
+            for (_, decoded) in decode_rfc2231_params(&sections) {
+                framing.boundary(&decoded);
+            }
+        }
+        if !any && matches!(default, Implicit::Rfc822) {
+            framing.encapsulated = true;
+        }
+        framing
+    }
+
+    fn essence(&mut self, ty: &str, subtype: &str) {
+        match (ty, subtype) {
+            ("multipart", subtype) => {
+                if !self.multipart.iter().any(|known| known == subtype) {
+                    if self.multipart.len() >= MAX_READINGS {
+                        self.ambiguous = true;
+                        return;
+                    }
+                    self.multipart.push(subtype.to_owned());
+                }
+            }
+            ("message", "rfc822" | "global") => self.encapsulated = true,
+            ("message", "global-headers") => self.global_headers = true,
+            _ => {}
+        }
+    }
+
+    fn boundary(&mut self, literal: &str) {
+        if literal.is_empty() {
+            return;
+        }
+        for spelling in boundary_spellings(literal) {
+            if !self.boundaries.contains(&spelling) {
+                // Collection stops at the cap, so a header holding thousands
+                // of assignments costs no quadratic de-duplication.
+                if self.boundaries.len() >= MAX_READINGS {
+                    self.ambiguous = true;
+                    return;
+                }
+                self.boundaries.push(spelling);
+            }
+        }
     }
 }
 
@@ -202,6 +335,20 @@ fn multipart_parts<'a>(body: &'a [u8], boundary: &[u8]) -> Vec<&'a [u8]> {
         parts.push(&body[start..]);
     }
     parts
+}
+
+/// Whether `body` holds an RFC 2046 opening delimiter line for `boundary`.
+pub(crate) fn opens_part(body: &[u8], boundary: &[u8]) -> bool {
+    for line in body.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        match delimiter(line, boundary) {
+            Some(false) => return true,
+            // Nothing after the close delimiter is framing.
+            Some(true) => return false,
+            None => {}
+        }
+    }
+    false
 }
 
 /// `Some(is_close)` when `line` is a delimiter line for `boundary`.
@@ -295,6 +442,103 @@ mod tests {
         let raw = "Content-Type: message/global-headers\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\
                    From: jos\u{e9}@example.org\r\n";
         assert!(scan(raw).utf8_headers);
+    }
+
+    /// A `binary` child delimited by `--b`, under the given Content-Type.
+    fn binary_child_under(content_type: &str) -> bool {
+        let raw = format!(
+            "Content-Type: {content_type}\r\n\r\n--b\r\n\
+             Content-Transfer-Encoding: binary\r\n\r\nx\r\n--b--\r\n"
+        );
+        scan(&raw).binary
+    }
+
+    #[test]
+    fn framing_is_read_the_way_a_conforming_receiver_reads_it() {
+        // Encoded-word-shaped boundary: the literal is the delimiter.
+        let raw = "Content-Type: multipart/mixed; boundary=\"=?UTF-8?B?Yg==?=\"\r\n\r\n\
+                   --=?UTF-8?B?Yg==?=\r\nContent-Transfer-Encoding: binary\r\n\r\nx\r\n\
+                   --=?UTF-8?B?Yg==?=--\r\n";
+        assert!(scan(raw).binary);
+        // Comments in the type and after the boundary, ASCII or not.
+        assert!(binary_child_under("multipart/mixed (x); boundary=b"));
+        assert!(binary_child_under(
+            "multipart/mixed (caf\u{e9}); boundary=b"
+        ));
+        assert!(binary_child_under("multipart/mixed (a;b); boundary=b"));
+        assert!(binary_child_under(
+            "multipart/mixed; boundary=b (caf\u{e9})"
+        ));
+        // An RFC 2231 continuation the outbound grammar will not frame on.
+        let raw = "Content-Type: multipart/mixed; boundary*0=b; boundary*1=c\r\n\r\n\
+                   --bc\r\nContent-Transfer-Encoding: binary\r\n\r\nx\r\n--bc--\r\n";
+        assert!(scan(raw).binary);
+    }
+
+    #[test]
+    fn every_reading_of_ambiguous_framing_is_walked() {
+        // A plain boundary beside a conflicting extended one.
+        assert!(binary_child_under(
+            "multipart/mixed; boundary=b; boundary*=us-ascii''z"
+        ));
+        assert!(binary_child_under(
+            "multipart/mixed; boundary=z; boundary*=us-ascii''b"
+        ));
+        // A broken sender delimiting with the decoded encoded-word spelling.
+        assert!(binary_child_under(
+            "multipart/mixed; boundary=\"=?UTF-8?B?Yg==?=\""
+        ));
+        // Two resolved extended families.
+        let raw = "Content-Type: multipart/mixed; boundary*=us-ascii''z; boundary*0=b; boundary*1=c\r\n\r\n\
+                   --bc\r\nContent-Transfer-Encoding: binary\r\n\r\nx\r\n--bc--\r\n";
+        assert!(scan(raw).binary);
+        // A comment after a quoted text parameter neither swallows the
+        // real boundary nor contributes a fake one.
+        assert!(binary_child_under(
+            "multipart/mixed; name=\"a\" (caf\u{e9}; junk=\"); boundary=b"
+        ));
+        let raw = "Content-Type: multipart/mixed; name=\"a\" (n; boundary=z; n); boundary=b\r\n\r\n\
+                   --z\r\nContent-Transfer-Encoding: binary\r\n\r\nx\r\n--z--\r\n";
+        assert!(!scan(raw).binary);
+        // Same for an unquoted text parameter and a leading comment.
+        let raw = "Content-Type: multipart/mixed; name=x (n; boundary=z; n); boundary=b\r\n\r\n\
+                   --z\r\nContent-Transfer-Encoding: binary\r\n\r\nx\r\n--z--\r\n";
+        assert!(!scan(raw).binary);
+        assert!(binary_child_under(
+            "multipart/mixed; name=(caf\u{e9}; junk=\") \"a\"; boundary=b"
+        ));
+        assert!(binary_child_under(
+            "multipart/mixed; name=(caf\u{e9}) \"a; junk=\"; boundary=b"
+        ));
+        // A repeated section index has no one reading.
+        let raw =
+            "Content-Type: multipart/mixed; boundary*0=z; boundary*0=b; boundary*1=c\r\n\r\nx\r\n";
+        assert_eq!(scan_wire_requirements(raw.as_bytes()), Err(Unclassifiable));
+        // Duplicate Content-Type fields.
+        let raw = "Content-Type: text/plain\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+                   --b\r\nContent-Transfer-Encoding: binary\r\n\r\nx\r\n--b--\r\n";
+        assert!(scan(raw).binary);
+    }
+
+    #[test]
+    fn too_many_framing_readings_are_unclassifiable() {
+        let mut content_type = "multipart/mixed".to_owned();
+        for index in 0..=MAX_READINGS {
+            content_type.push_str(&format!("; boundary=b{index}"));
+        }
+        let raw = format!("Content-Type: {content_type}\r\n\r\nbody\r\n");
+        assert_eq!(scan_wire_requirements(raw.as_bytes()), Err(Unclassifiable));
+    }
+
+    #[test]
+    fn transfer_encoding_comments_are_comments() {
+        let found = scan("Content-Transfer-Encoding: binary (raw)\r\n\r\nx");
+        assert!(found.binary);
+        let raw = "Content-Type: message/rfc822\r\nContent-Transfer-Encoding: 8bit (x)\r\n\r\n\
+                   Subject: caf\u{e9}\r\n\r\nbody\r\n";
+        assert!(scan(raw).utf8_headers);
+        // A comment separates; it never joins fragments into a keyword.
+        assert!(!scan("Content-Transfer-Encoding: bi(x)nary\r\n\r\nx").binary);
     }
 
     #[test]

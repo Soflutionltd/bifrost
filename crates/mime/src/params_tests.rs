@@ -114,25 +114,67 @@ fn mixed_plain_and_encoded_ordering() {
     assert_eq!(result[2].1, "inline");
 }
 
-// --- Charset from non-first encoded section ---
+// --- The initial section ---
 
-/// RFC 2231 Section 3: when section 0 is plain (non-encoded) and a later
-/// section is the first charset-encoded one, the charset must be extracted
-/// from that later section.  Previously, charset extraction only triggered
-/// for section 0 (via `first_encoded`), so a plain section 0 caused the
-/// charset prefix to be included verbatim in the decoded value.
 #[test]
-fn charset_from_non_first_encoded_section() {
-    // Section *0 is plain, section *1* is the first encoded section.
+fn only_section_zero_carries_a_charset() {
+    // RFC 2231 section 4.1: only the initial section (index 0) is
+    // `extended-initial-value`; a later encoded section is
+    // `extended-other-values`, percent-decoded and nothing more. A
+    // `charset'lang'` prefix there is not legal and stays literal.
     let params = p(&[("name*0", "hello "), ("name*1*", "UTF-8''w%C3%B6rld.txt")]);
     let result = decode_rfc2231_params(&params);
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0].0, "name");
+    assert_eq!(result, p(&[("name", "hello UTF-8''wörld.txt")]));
+    // An empty-charset initial section still opens the family, so a later
+    // section is percent-decoded, not split.
+    let params = p(&[("charset*0*", "''%75tf"), ("charset*1*", "%2D8")]);
+    assert_eq!(decode_rfc2231_params(&params), p(&[("charset", "utf-8")]));
+    // A plain section 0 does not make the first encoded section initial.
+    let params = p(&[("charset*0", "utf"), ("charset*1*", "%2D8")]);
+    assert_eq!(decode_rfc2231_params(&params), p(&[("charset", "utf-8")]));
+}
+
+#[test]
+fn a_decoded_family_is_never_rfc2047_decoded_again() {
+    // Empty charset label, yet decoded: the literal encoded-word text the
+    // percent-encoding spells is the value.
+    let params = p(&[
+        ("name*0*", "''%3D%3FUTF-8%3FB%3F"),
+        ("name*1*", "Yg%3D%3D%3F%3D"),
+    ]);
     assert_eq!(
-        result[0].1, "hello wörld.txt",
-        "RFC 2231 Section 3: charset from the first encoded section (not section 0) \
-             must be used to decode percent-encoded bytes"
+        decode_rfc2231_params(&params),
+        p(&[("name", "=?UTF-8?B?Yg==?=")])
     );
+}
+
+#[test]
+fn boundary_is_never_rfc2047_decoded() {
+    let parsed = crate::parse_content_type("multipart/mixed; boundary=\"=?UTF-8?B?Yg==?=\"");
+    assert_eq!(parsed.boundary(), Some("=?UTF-8?B?Yg==?="));
+    assert_eq!(
+        parsed.boundary_spellings(),
+        vec!["=?UTF-8?B?Yg==?=".to_owned(), "b".to_owned()]
+    );
+}
+
+#[test]
+fn comments_are_separators_outside_text_parameters() {
+    let parsed =
+        crate::parse_content_type("multipart/mixed (a;b); boundary=b (caf\u{e9}); x=(c) y");
+    assert_eq!(parsed.essence(), "multipart/mixed");
+    assert_eq!(parsed.boundary(), Some("b"));
+    assert_eq!(parsed.param("x"), Some("y"));
+    // A quoted value keeps its parentheses.
+    let parsed = crate::parse_content_type("multipart/mixed; boundary=\"a(b)\"");
+    assert_eq!(parsed.boundary(), Some("a(b)"));
+    // An unquoted file name a broken sender wrote keeps them too.
+    let (_, params) = crate::parse_disposition("attachment; filename=report (1).pdf");
+    assert_eq!(params, p(&[("filename", "report (1).pdf")]));
+    let (_, params) = crate::parse_disposition("attachment; filename=(1).pdf");
+    assert_eq!(params, p(&[("filename", "(1).pdf")]));
+    let (_, params) = crate::parse_disposition("attachment; filename=(c) \"a;b\"; size=1");
+    assert_eq!(params, p(&[("filename", "a;b"), ("size", "1")]));
 }
 
 // --- Empty params ---
