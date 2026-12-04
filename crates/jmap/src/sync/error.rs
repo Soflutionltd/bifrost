@@ -711,26 +711,13 @@ pub(crate) fn send_as_unknown_account(mailbox: &bifrost_types::PrincipalId) -> A
     )
 }
 
-/// A push subscribe whose every requested scope maps to no JMAP push data
-/// type.
-///
-/// Classified `Request(Malformed)` rather than `Unsupported(PushSubscribe)`
-/// for the same reason as `cross_account_destination`: the account has
-/// already advertised `PushCapability::InProcess`, so `Unsupported` claims
-/// the account has no push at all and invites a consumer keying off the
-/// kind to downgrade push wholesale. What is actually wrong is the
-/// argument - these scopes, which the mixed case already reports
-/// per-scope on the accepted lane.
-///
-/// Only the push layer's own guard: the `Account` door files every
-/// unmappable scope on its failed lane before routing, and answers a request
-/// of nothing else with the handle-less `Ok`, so a consumer never sees this.
+/// The public subscribe request carried no scopes to account for.
 #[must_use]
-pub(crate) fn no_mappable_push_scopes() -> AccountError {
+pub(crate) fn empty_push_scopes() -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::InvalidArgument {
         field: Some("push_subscribe.scopes"),
         message: Some(DiagnosticText::support_only(
-            "no requested cursor scope maps to a JMAP push data type",
+            "push subscribe requires at least one cursor scope",
         )),
     }))
     .context(ERROR_CONTEXT)

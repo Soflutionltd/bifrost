@@ -91,14 +91,14 @@ pub fn push_scope_refused(scope: &CursorScope) -> AccountError {
 pub type PushAsks = Arc<Mutex<Vec<(String, Vec<CursorScope>)>>>;
 
 /// A `push_subscribe` hook that refuses every scope in `refused` per scope and
-/// accepts the rest under the handle `label` (then `label-2`, ...). An ask it
-/// refuses entirely is answered with `Err` when `all_refused_is_err` (as
-/// Graph does) or with a handle-less `Ok` otherwise. Every ask is logged in
-/// `asks`.
+/// accepts the rest under the handle `label` (then `label-2`, ...). When
+/// nothing is accepted, `fail_without_coverage` injects a whole-request network
+/// failure before anything is committed. Otherwise, an all-refused ask returns
+/// a handle-less `Ok`. Every ask is logged in `asks`.
 pub fn scripted_push_subscribe(
     label: &str,
     refused: Vec<CursorScope>,
-    all_refused_is_err: bool,
+    fail_without_coverage: bool,
     asks: &PushAsks,
 ) -> PushSubscribeHook {
     let asks = Arc::clone(asks);
@@ -124,8 +124,16 @@ pub fn scripted_push_subscribe(
         }
         let outcomes = builder.finalize(&expected).expect("complete accounting");
         let result = if accepted == 0 {
-            if all_refused_is_err {
-                Err(push_scope_refused(&scopes[0]))
+            if fail_without_coverage {
+                Err(AccountErrorBuilder::new(PrimaryCause::Transport(
+                    bifrost_types::TransportCause::new(
+                        bifrost_types::TransportErrorKind::Network,
+                        None,
+                    ),
+                ))
+                .operation(bifrost_types::AccountOperation::PushSubscribe)
+                .try_build()
+                .expect("valid push subscribe transport error"))
             } else {
                 Ok(bifrost_types::PushSubscription::new(None, outcomes).expect("no handle"))
             }

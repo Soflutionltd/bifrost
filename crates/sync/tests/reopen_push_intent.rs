@@ -5,8 +5,8 @@
 //! `unsubscribe_push`: a scope the provider refused, or one missing from one
 //! reopen's discovery, is asked for again by a later reopen. Coverage the user
 //! had is recreated first and a fault there aborts the reopen as before; the
-//! rest is asked after it, best effort, so a provider that answers an
-//! all-refused ask with `Err` cannot cost the account its reopen.
+//! rest is asked after it, best effort, so an operational failure while
+//! asking for never-covered scopes cannot cost the account its reopen.
 
 mod common;
 
@@ -27,7 +27,7 @@ fn pushing(
     label: &str,
     discovered: Vec<CursorScope>,
     refused: Vec<CursorScope>,
-    all_refused_is_err: bool,
+    fail_without_coverage: bool,
     asks: &Asks,
 ) -> Arc<StubAccount> {
     let mut caps = common::caps();
@@ -41,7 +41,7 @@ fn pushing(
     account.lanes.push.push_subscribe = Some(common::scripted_push_subscribe(
         label,
         refused,
-        all_refused_is_err,
+        fail_without_coverage,
         asks,
     ));
     Arc::new(account)
@@ -184,11 +184,11 @@ async fn a_stalled_ask_for_never_covered_scopes_does_not_hold_the_reopen() {
 }
 
 /// A subscribe the provider refused entirely still records the intent, and a
-/// replacement that answers the renewed ask with `Err` does not abort the
+/// network failure on the replacement's renewed ask does not abort the
 /// reopen: that scope never had push, so the account keeps polling it and the
 /// next reopen asks again.
 #[tokio::test]
-async fn an_all_refused_ask_keeps_intent_and_its_error_does_not_abort_the_reopen() {
+async fn an_all_refused_ask_keeps_intent_through_a_later_network_failure() {
     let id = AccountId("intent-all-refused".into());
     let asks = Asks::default();
     let archive = vec![folder("archive")];
@@ -196,7 +196,7 @@ async fn an_all_refused_ask_keeps_intent_and_its_error_does_not_abort_the_reopen
         &id,
         vec![
             pushing("old", archive.clone(), archive.clone(), false, &asks),
-            pushing("strict", archive.clone(), archive.clone(), true, &asks),
+            pushing("offline", archive.clone(), archive.clone(), true, &asks),
             pushing("accepting", archive.clone(), vec![], false, &asks),
         ],
     )
@@ -211,7 +211,7 @@ async fn an_all_refused_ask_keeps_intent_and_its_error_does_not_abort_the_reopen
         .reattach(&id)
         .await
         .expect("a failed ask for never-covered scopes does not abort");
-    assert_eq!(asked(&asks, "strict"), vec![archive.clone()]);
+    assert_eq!(asked(&asks, "offline"), vec![archive.clone()]);
 
     engine.reattach(&id).await.expect("third reopen commits");
     assert_eq!(

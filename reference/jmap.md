@@ -1780,16 +1780,16 @@ without a schema bump. Thread and Query tags remain readable but unsupported.
 Collapsing this vocabulary to only the three discovery shapes would remove the
 legacy per-mailbox capability; it is deliberately retained.
 
-Folder ids without a foreign-account separator cannot subscribe to Email push. The account subscription
-door also rejects departed shares, retaining reachable scopes in a mixed request.
-Cursor descriptions advertise no strategy for a departed share.
-When every requested scope is a departed share, `push_subscribe` returns a
-subscription with no handle and one refusal per scope, never a call-level
-error: a user whose share was removed expects that share shown as unwatched,
-the same answer a mixed request gives it.
-An enterprise mailbox user expects an unreachable share to be reported rather
-than falsely advertised as watched. Existing seeded-state storage and deterministic
-discovery ordering remain unchanged.
+Folder ids without a foreign-account separator cannot subscribe to Email push.
+The account subscription door checks push availability and account closure before
+judging scopes. An empty request is malformed on an open, push-capable account.
+The account filters departed shares, and the inner subscription layer maps the
+remaining scopes to push data types. Mixed requests retain their reachable scopes.
+If every scope is refused, including unmappable shapes or departed shares,
+`push_subscribe` returns one refusal per requested position with no handle and
+sends no push update. An enterprise mailbox user expects those scopes shown as
+unwatched while the account remains usable. Cursor descriptions advertise no
+strategy for a departed share.
 
 ### Error translation
 

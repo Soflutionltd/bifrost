@@ -504,75 +504,30 @@ impl Account for JmapAccount {
         &self,
         scopes: &[CursorScope],
     ) -> AccountFuture<Result<bifrost_types::PushSubscription, AccountError>> {
-        let scopes = scopes.to_vec();
-        // Push being unavailable is the whole request's answer, given before
-        // any scope is judged, so it never depends on the shapes asked for.
-        if !scopes.is_empty() && self.caps.push != bifrost_types::PushCapability::InProcess {
-            return refused(super::error::unsupported_error(
-                AccountOperation::PushSubscribe,
-                None,
-                bifrost_types::UnsupportedReason::CapabilityUnavailable,
-                "JMAP push requires WebSocket subprotocol support",
-            ));
+        if let Err(error) = push::check_subscribe_available(self.caps.push, &self.closed) {
+            return refused(error);
         }
-        // A departed share cannot produce hints in this session, and a scope
-        // with no JMAP push data type (a query, say) has nothing to enable.
-        // Outlook users expect a refusal for that scope, while other requested
-        // scopes still subscribe successfully; never claim either is watched.
+        if scopes.is_empty() {
+            return refused(super::error::empty_push_scopes());
+        }
+        let scopes = scopes.to_vec();
+        // A departed share cannot produce hints in this session. Keep its
+        // original position so the user sees it refused alongside any
+        // reachable scopes that are subscribed.
         let registered: Vec<bool> = scopes
             .iter()
-            .map(|scope| !self.is_unregistered_foreign_scope(scope) && push::is_pushable(scope))
+            .map(|scope| !self.is_unregistered_foreign_scope(scope))
             .collect();
         let routed_scopes = scopes
             .iter()
             .zip(&registered)
             .filter(|(_, registered)| **registered)
             .map(|(scope, _)| scope.clone())
-            .collect::<Vec<_>>();
-        // Ruling: when EVERY requested scope is refused (a departed share, an
-        // unmappable shape), report each scope as refused rather than failing
-        // the whole call. An Outlook user whose share was removed expects that
-        // share shown as unwatched, the same per-scope answer a mixed request
-        // gives it, not a generic push failure. Nothing is registered on the
-        // wire, so no handle is minted.
-        if !scopes.is_empty() && routed_scopes.is_empty() {
-            let expected = (0..scopes.len())
-                .map(bifrost_types::SubmissionIndex)
-                .collect::<Vec<_>>();
-            let mut outcomes = bifrost_types::BatchOutcomeBuilder::new();
-            for (id, scope) in expected.iter().copied().zip(scopes) {
-                outcomes.push_failed(
-                    id,
-                    super::error::unsupported_error(
-                        AccountOperation::PushSubscribe,
-                        Some(bifrost_types::ErrorScope::Cursor(scope)),
-                        bifrost_types::UnsupportedReason::CursorScope,
-                        "JMAP push requires a supported scope in a registered account",
-                    ),
-                );
-            }
-            let result = bifrost_types::PushSubscription::new(
-                None,
-                outcomes
-                    .finalize(&expected)
-                    .expect("every requested push scope is accounted for once"),
-            )
-            .map_err(|failure| {
-                super::error::internal_invariant(
-                    AccountOperation::PushSubscribe,
-                    format!("JMAP push subscription invariant failed: {failure}"),
-                )
-            });
-            return Box::pin(async move { result });
-        }
-        let handle = match Self::new_subscription_handle() {
-            Ok(handle) => handle,
-            Err(error) => return refused(error),
-        };
+            .collect();
         let future = push::subscribe(
             self.client.clone(),
             self.caps.push,
-            handle,
+            Self::new_subscription_handle,
             routed_scopes,
             push::SubscribeState {
                 subscriptions: Arc::clone(&self.subscriptions),
@@ -608,7 +563,7 @@ impl Account for JmapAccount {
                 }
             }
             bifrost_types::PushSubscription::new(
-                Some(handle),
+                handle,
                 outcomes
                     .finalize(&expected)
                     .expect("every requested push scope is accounted for once"),

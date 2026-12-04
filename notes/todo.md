@@ -297,18 +297,6 @@ face.
   (`crates/sync/src/engine/reattach/transaction.rs`) rather than leaving the
   account polling. Accepted as the cost of not hiding outages; an engine-side
   bound for a provider-attributed contract violation would close it.
-- **Sync push test stubs still model Graph all-refused as `Err`.**
-  `crates/sync/tests/common/mod.rs` (`scripted_push_subscribe`,
-  `all_refused_is_err`) and `crates/sync/tests/reopen_push_intent.rs` say
-  "as Graph does"; no provider answers a pure refusal with `Err` now (Gmail
-  was the last). The flag still models an operational `Err`, so reword, not
-  delete. Same family as the sync push-handle comments entry.
-- **JMAP inner push `subscribe` still answers unmappable scopes with `Err`.**
-  `crates/jmap/src/sync/push.rs` returns `no_mappable_push_scopes()` while the
-  outer `push_subscribe` (`crates/jmap/src/sync/account.rs`) answers
-  all-unroutable as a handle-less `Ok`; an empty scope list reaches the inner
-  `Err` past both outer guards (the right answer, by an untested route).
-  Untraced whether the outer filter and `data_type_for_scope` can disagree.
 - **A queued push or deferred-walk `DisableScope` can still quarantine a
   cursor restored since.** Poll and push-reconciler drives now stamp
   `Stamp::Scope` (scope incarnation and epoch, `reference/sync.md`), so their

@@ -252,22 +252,38 @@ impl WsState {
     }
 }
 
+pub(crate) fn check_subscribe_available(
+    push: PushCapability,
+    closed: &AtomicBool,
+) -> Result<(), AccountError> {
+    if push != PushCapability::InProcess {
+        return Err(super::error::unsupported_error(
+            AccountOperation::PushSubscribe,
+            None,
+            bifrost_types::UnsupportedReason::CapabilityUnavailable,
+            "JMAP push requires WebSocket subprotocol support",
+        ));
+    }
+    if closed.load(Ordering::Acquire) {
+        return Err(super::error::account_closed(
+            AccountOperation::PushSubscribe,
+        ));
+    }
+    Ok(())
+}
+
+// A handle is present exactly when at least one routed position was accepted.
+type SubscribeOutcome = (Option<SubscriptionHandle>, Vec<bool>);
+
 pub(crate) fn subscribe<T: PushTransport>(
     client: T,
     push: PushCapability,
-    handle: SubscriptionHandle,
+    make_handle: impl FnOnce() -> Result<SubscriptionHandle, AccountError> + Send + 'static,
     scopes: Vec<CursorScope>,
     state: SubscribeState,
-) -> AccountFuture<Result<(SubscriptionHandle, Vec<bool>), AccountError>> {
+) -> AccountFuture<Result<SubscribeOutcome, AccountError>> {
     Box::pin(async move {
-        if push != PushCapability::InProcess {
-            return Err(super::error::unsupported_error(
-                AccountOperation::PushSubscribe,
-                None,
-                bifrost_types::UnsupportedReason::CapabilityUnavailable,
-                "JMAP push requires WebSocket subprotocol support",
-            ));
-        }
+        check_subscribe_available(push, &state.closed)?;
 
         let accepted = scopes
             .iter()
@@ -280,8 +296,12 @@ pub(crate) fn subscribe<T: PushTransport>(
             .collect::<HashSet<_>>();
 
         if accepted_scopes.is_empty() {
-            return Err(super::error::no_mappable_push_scopes());
+            // The account may have filtered every scope as a departed share.
+            // Users expect per-scope refusals for unwatched scopes, with no
+            // handle or wire update when nothing can be watched.
+            return Ok((None, accepted));
         }
+        let handle = make_handle()?;
 
         // Lock order is subscriptions -> enabled -> push_state everywhere that
         // takes more than one, and every commit happens after the frame send
@@ -334,7 +354,7 @@ pub(crate) fn subscribe<T: PushTransport>(
         }
         subscriptions_guard.insert(handle.clone(), accepted_scopes);
         commit_push_set(&mut enabled_guard, &mut push_state_guard, union);
-        Ok((handle, accepted))
+        Ok((Some(handle), accepted))
     })
 }
 
@@ -454,13 +474,6 @@ fn commit_push_set(
         *push_state = None;
     }
     *enabled = union;
-}
-
-/// Whether `scope` names a JMAP push data type at all. The `Account` door
-/// files a scope that does not on its failed lane before routing, using this
-/// same mapping `subscribe` admits by.
-pub(crate) fn is_pushable(scope: &CursorScope) -> bool {
-    data_type_for_scope(scope).is_some()
 }
 
 fn data_type_for_scope(scope: &CursorScope) -> Option<DataType> {
@@ -868,11 +881,11 @@ mod tests {
         subscriptions: Arc<PushSubscriptions>,
         enabled: Arc<Mutex<DataTypeSet>>,
         push_state: Arc<Mutex<Option<PushState>>>,
-    ) -> Result<(SubscriptionHandle, Vec<bool>), AccountError> {
+    ) -> Result<SubscribeOutcome, AccountError> {
         super::subscribe(
             client,
             push,
-            handle,
+            || Ok(handle),
             scopes,
             SubscribeState {
                 subscriptions,
@@ -1567,7 +1580,7 @@ mod tests {
             super::subscribe(
                 subscribe_transport,
                 PushCapability::InProcess,
-                SubscriptionHandle("in-flight".to_string()),
+                || Ok(SubscriptionHandle("in-flight".to_string())),
                 vec![CursorScope::Type(ObjectType::Email)],
                 SubscribeState {
                     subscriptions: subscribe_subscriptions,
@@ -1612,7 +1625,7 @@ mod tests {
         let refused = super::subscribe(
             transport,
             PushCapability::InProcess,
-            SubscriptionHandle("after-close".to_string()),
+            || Ok(SubscriptionHandle("after-close".to_string())),
             vec![CursorScope::Type(ObjectType::Email)],
             SubscribeState {
                 subscriptions,
@@ -1777,7 +1790,7 @@ mod tests {
         )
         .await
         .expect("no connection yet is a deferred success, not a refusal");
-        assert_eq!(returned, handle);
+        assert_eq!(returned, Some(handle.clone()));
         assert_eq!(accepted, vec![true]);
         assert!(subscriptions.scopes.lock().await.contains_key(&handle));
 
@@ -1841,33 +1854,31 @@ mod tests {
         assert_eq!(result.1, vec![true, false, true]);
     }
 
-    /// An all-rejected subscribe is a fact about the SCOPES, not about the
-    /// account: push was advertised as `InProcess`, and the mixed case
-    /// already reports the same rejection per-scope on the accepted lane.
-    /// `Unsupported(PushSubscribe)` would tell a consumer keying off the
-    /// kind that this account has no push at all, inviting a wholesale
-    /// downgrade.
     #[tokio::test]
-    async fn zero_mappable_scopes_is_a_malformed_request_not_absent_push() {
-        let error = subscribe(
+    async fn unmappable_push_scopes_are_refused_without_committing() {
+        let applied = Arc::new(StdMutex::new(Vec::new()));
+        let subscriptions = Arc::new(PushSubscriptions::new());
+        let enabled = Arc::new(Mutex::new(HashSet::new()));
+        let result = subscribe(
             RecordingPushTransport {
                 fail: false,
-                applied: Arc::new(StdMutex::new(Vec::new())),
+                applied: Arc::clone(&applied),
             },
             PushCapability::InProcess,
             SubscriptionHandle("none".to_string()),
             vec![CursorScope::Query(bifrost_types::QueryId("q1".to_string()))],
-            Arc::new(PushSubscriptions::new()),
-            Arc::new(Mutex::new(HashSet::new())),
+            Arc::clone(&subscriptions),
+            Arc::clone(&enabled),
             Arc::new(Mutex::new(None)),
         )
         .await
-        .expect_err("no scope maps");
+        .expect("scope refusals are reported as outcomes");
 
-        assert_eq!(
-            error.kind(),
-            &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
-        );
+        assert!(result.0.is_none());
+        assert_eq!(result.1, vec![false]);
+        assert!(subscriptions.scopes.lock().await.is_empty());
+        assert!(enabled.lock().await.is_empty());
+        assert!(applied.lock().expect("apply log").is_empty());
     }
 
     /// Reconfiguring the live data-type set must carry the last acknowledged
