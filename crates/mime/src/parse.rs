@@ -5,7 +5,7 @@ use super::header::{HeaderMap, split_headers};
 use super::limits::{Defect, MimeLimits};
 use super::params::{ContentType, parse_content_type, parse_disposition};
 use super::transfer::{TransferEncoding, decode_transfer};
-use super::wire::opens_part;
+use super::wire::{Delimiters, split_body};
 
 /// Transfer-decoded contents of a MIME entity.
 #[derive(Debug, Clone)]
@@ -155,7 +155,7 @@ fn parse_entity(
     let is_multipart = content_type.ty == "multipart";
     let body = if is_multipart {
         let spellings = content_type.boundary_spellings();
-        if let Some(literal) = spellings.first() {
+        if !spellings.is_empty() {
             if depth >= limits.max_depth {
                 defects.push(Defect::DepthExceeded);
                 PartBody::Leaf(decoded)
@@ -163,21 +163,7 @@ fn parse_entity(
                 defects.push(Defect::PartCountExceeded);
                 PartBody::Leaf(decoded)
             } else {
-                // The literal boundary is the delimiter. Only when no
-                // conforming opener for it exists does a decoded encoded-word
-                // spelling get a try, to recover a broken sender that
-                // delimited with it; the lenient splitter's own opener
-                // matching (`--literal-`) is not evidence enough to skip it.
-                let mut split = split_multipart(&decoded, literal);
-                if let Some(legacy) = spellings.get(1)
-                    && !opens_part(&decoded, literal.as_bytes())
-                {
-                    let retry = split_multipart(&decoded, legacy);
-                    if !retry.0.is_empty() {
-                        split = retry;
-                    }
-                }
-                let (segments, closed) = split;
+                let (segments, closed) = split_multipart(&decoded, &spellings);
                 if !closed {
                     defects.push(Defect::Truncated);
                 }
@@ -263,42 +249,48 @@ fn sanitize_filename(value: &str) -> String {
         .to_owned()
 }
 
-fn split_multipart(body: &[u8], boundary: &str) -> (Vec<Vec<u8>>, bool) {
-    let marker = format!("--{boundary}").into_bytes();
-    let mut parts = Vec::new();
-    let mut current = None::<Vec<u8>>;
-    let mut offset = 0;
-    let mut closed = false;
-    while offset < body.len() {
-        let end = body[offset..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(body.len(), |position| offset + position + 1);
-        let line = &body[offset..end];
-        let unterminated = line.strip_suffix(b"\n").unwrap_or(line);
-        let clean = unterminated.strip_suffix(b"\r").unwrap_or(unterminated);
-        if clean.starts_with(&marker)
-            && clean[marker.len()..]
-                .iter()
-                .all(|byte| byte.is_ascii_whitespace() || *byte == b'-')
-        {
-            let rest = &clean[marker.len()..];
-            if let Some(part) = current.take() {
-                parts.push(trim_final_newline(part));
-            }
-            if rest.starts_with(b"--") {
-                closed = true;
-                break;
-            }
-            current = Some(Vec::new());
-        } else if let Some(part) = &mut current {
-            part.extend_from_slice(line);
+/// Frames a multipart body on the first reading that opens a part: the
+/// literal boundary under RFC 2046 delimiters (the reading the wire scan and
+/// every conforming receiver use), then the decoded encoded-word spelling
+/// under RFC 2046 delimiters, then each spelling under lenient delimiters
+/// (`--b-`, trailing junk whitespace). The lenient readings run only when no
+/// spelling opens a part conformingly, so a malformed preamble line such as
+/// `--b-` or `--b---` can never open or close the multipart ahead of real
+/// framing; they exist because a mail user shown a broken sender's message
+/// expects its content, not an empty body. When nothing opens a part, the
+/// lenient literal reading stands, keeping its close flag (`--b--` alone is
+/// an empty, closed multipart, not a truncated one).
+fn split_multipart(body: &[u8], spellings: &[String]) -> (Vec<Vec<u8>>, bool) {
+    let readings = [Delimiters::Strict, Delimiters::Lenient]
+        .into_iter()
+        .flat_map(|delimiters| spellings.iter().map(move |spelling| (spelling, delimiters)));
+    let mut fallback = None;
+    let mut chosen = None;
+    for (spelling, delimiters) in readings {
+        let split = split_body(body, spelling.as_bytes(), delimiters);
+        if !split.0.is_empty() {
+            chosen = Some(split);
+            break;
         }
-        offset = end;
+        if fallback.is_none() && matches!(delimiters, Delimiters::Lenient) {
+            fallback = Some(split);
+        }
     }
-    if let Some(part) = current {
-        parts.push(trim_final_newline(part));
-    }
+    let (parts, closed) = chosen.or(fallback).unwrap_or_default();
+    let last = parts.len().saturating_sub(1);
+    let parts = parts
+        .into_iter()
+        .enumerate()
+        .map(|(index, part)| {
+            // With no close delimiter, nothing owns the final line break, so
+            // the last part drops it as a truncated part always has.
+            if !closed && index == last {
+                trim_final_newline(part.to_vec())
+            } else {
+                part.to_vec()
+            }
+        })
+        .collect();
     (parts, closed)
 }
 

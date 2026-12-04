@@ -347,10 +347,17 @@ literal. A family counts as decoded (it supersedes a plain fallback and skips
 RFC 2047) when any incorporated section was encoded, whether or not the
 charset label was empty. The `boundary` parameter is never RFC 2047-decoded:
 a delimiter is its literal value. `ContentType::boundary_spellings` gives the
-literal and, for an encoded-word-shaped boundary, the decoded spelling; the
-inbound tree parser frames on the literal and tries the decoded spelling only
-when the literal opens no part, recovering a broken sender without letting a
-decoy delimiter override a conforming one. The parser takes a part's file name
+literal and, for an encoded-word-shaped boundary, the decoded spelling. The
+inbound tree parser and the wire scan split through one walker
+(`wire::split_body`). The parser takes the first reading that opens a part:
+literal under RFC 2046 delimiters (optional `--`, then only space or tab),
+decoded spelling under them, then each spelling under lenient delimiters
+(`--b` plus any run of whitespace or `-`). A malformed line such as `--b-`
+or `--b---` therefore never opens or closes a multipart that has conforming
+framing, and a decoy never overrides a conforming delimiter; the lenient
+readings only recover a broken sender's content when nothing conforms, since
+a user expects that content shown rather than an empty message. Only in that
+recovery case does the tree see parts the wire scan does not. The parser takes a part's file name
 from these readers as is, with no second RFC 2047 pass.
 
 ## File map

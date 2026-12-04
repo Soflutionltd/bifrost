@@ -83,6 +83,43 @@ fn encoded_word_shaped_boundary_frames_on_its_literal_first() {
 }
 
 #[test]
+fn malformed_delimiter_lines_never_override_conforming_framing() {
+    let header = "Content-Type: multipart/mixed; boundary=b\r\n\r\n";
+    // A preamble `--b-` does not open a part, and `--b---` does not close the
+    // multipart ahead of its real first part.
+    let raw =
+        format!("{header}--b-\r\n--b---\r\n--b\r\n\r\nreal\r\n--b \t\r\n\r\nsecond\r\n--b--\r\n");
+    let parsed = parse_message(raw.as_bytes());
+    let PartBody::Multipart(parts) = &parsed.root.body else {
+        panic!("multipart");
+    };
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].text().as_deref(), Some("real"));
+    assert_eq!(parts[1].text().as_deref(), Some("second"));
+    assert!(!parsed.defects.contains(&Defect::Truncated));
+    // The tree and the wire scan read the same framing from the same bytes.
+    assert_eq!(
+        crate::wire::split_body(raw.as_bytes(), b"b", crate::wire::Delimiters::Strict)
+            .0
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn malformed_delimiters_recover_content_when_nothing_conforms() {
+    let header = "Content-Type: multipart/mixed; boundary=b\r\n\r\n";
+    let raw = format!("{header}--b-\r\n\r\nshown\r\n--b---\r\n");
+    let parsed = parse_message(raw.as_bytes());
+    let PartBody::Multipart(parts) = &parsed.root.body else {
+        panic!("multipart");
+    };
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].text().as_deref(), Some("shown"));
+    assert!(!parsed.defects.contains(&Defect::Truncated));
+}
+
+#[test]
 fn rfc2231_filename_that_spells_an_encoded_word_stays_literal() {
     let parsed = parse_message(
         b"Content-Type: application/octet-stream\r\n\

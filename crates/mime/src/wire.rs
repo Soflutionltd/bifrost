@@ -302,6 +302,31 @@ fn split_entity(raw: &[u8]) -> (&[u8], &[u8]) {
 /// delimiter. A missing close delimiter ends the last part at the end of the
 /// body, as receivers read it.
 fn multipart_parts<'a>(body: &'a [u8], boundary: &[u8]) -> Vec<&'a [u8]> {
+    split_body(body, boundary, Delimiters::Strict).0
+}
+
+/// Which delimiter lines a multipart split accepts.
+#[derive(Clone, Copy)]
+pub(crate) enum Delimiters {
+    /// RFC 2046: `--boundary`, an optional `--`, then only space or tab.
+    Strict,
+    /// `--boundary` followed by any run of ASCII whitespace or `-`, closing
+    /// when the run starts with `--`. Recovery only: the tree parser uses it
+    /// when no spelling of the boundary opens a part under `Strict`, so a
+    /// malformed line never overrides conforming framing.
+    Lenient,
+}
+
+/// One walk over a multipart body's lines: the body parts between delimiter
+/// lines and whether a close delimiter was seen. Every opener yields a part,
+/// empty included, and the walk stops at the first close, so a close before
+/// any opener yields no parts. The wire scan and the inbound tree parser both
+/// split here, so they read the same framing from the same bytes.
+pub(crate) fn split_body<'a>(
+    body: &'a [u8],
+    boundary: &[u8],
+    delimiters: Delimiters,
+) -> (Vec<&'a [u8]>, bool) {
     let mut parts = Vec::new();
     let mut part_start: Option<usize> = None;
     let mut index = 0;
@@ -313,7 +338,11 @@ fn multipart_parts<'a>(body: &'a [u8], boundary: &[u8]) -> Vec<&'a [u8]> {
         let line = &body[index..end];
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let next = if end < body.len() { end + 1 } else { end };
-        if let Some(close) = delimiter(line, boundary) {
+        let found = match delimiters {
+            Delimiters::Strict => delimiter(line, boundary),
+            Delimiters::Lenient => lenient_delimiter(line, boundary),
+        };
+        if let Some(close) = found {
             if let Some(start) = part_start.take() {
                 let mut stop = index;
                 if stop > start && body[stop - 1] == b'\n' {
@@ -325,7 +354,7 @@ fn multipart_parts<'a>(body: &'a [u8], boundary: &[u8]) -> Vec<&'a [u8]> {
                 parts.push(&body[start..stop.max(start)]);
             }
             if close {
-                return parts;
+                return (parts, true);
             }
             part_start = Some(next);
         }
@@ -334,21 +363,15 @@ fn multipart_parts<'a>(body: &'a [u8], boundary: &[u8]) -> Vec<&'a [u8]> {
     if let Some(start) = part_start {
         parts.push(&body[start..]);
     }
-    parts
+    (parts, false)
 }
 
-/// Whether `body` holds an RFC 2046 opening delimiter line for `boundary`.
-pub(crate) fn opens_part(body: &[u8], boundary: &[u8]) -> bool {
-    for line in body.split(|byte| *byte == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        match delimiter(line, boundary) {
-            Some(false) => return true,
-            // Nothing after the close delimiter is framing.
-            Some(true) => return false,
-            None => {}
-        }
-    }
-    false
+/// `Some(is_close)` when `line` is a delimiter line under [`Delimiters::Lenient`].
+fn lenient_delimiter(line: &[u8], boundary: &[u8]) -> Option<bool> {
+    let rest = line.strip_prefix(b"--")?.strip_prefix(boundary)?;
+    rest.iter()
+        .all(|byte| byte.is_ascii_whitespace() || *byte == b'-')
+        .then(|| rest.starts_with(b"--"))
 }
 
 /// `Some(is_close)` when `line` is a delimiter line for `boundary`.
