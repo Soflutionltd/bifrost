@@ -117,6 +117,8 @@ impl SendingIdentity {
 /// The sending identities of the submission account in one `Identity/get`:
 /// only the `selected` row when the caller named one (a listing could exceed
 /// `maxObjectsInGet` on an account with many identities), else every row.
+/// A listing the server refuses as over that limit cannot be paged (JMAP
+/// has no `Identity/query`) and refuses `Unsupported(IdentitySelection)`.
 /// Rows without an id or an addr-spec email cannot be submitted with and
 /// mark the listing unreadable; an id the server answered twice, or listed
 /// and declared notFound, fails the read: contradictory rows are no evidence
@@ -149,11 +151,41 @@ pub(super) async fn sending_identities<C: crate::core::capability::Capability>(
             .try_build()
             .expect("valid send preflight error")
     };
-    let response = submission
-        .call(get)
-        .await
-        .map_err(to_acct_err(op))
-        .map_err(preflight)?;
+    let response = match submission.call(get).await {
+        Ok(response) => response,
+        // An `ids: null` read over `maxObjectsInGet` is refused with
+        // `requestTooLarge` (RFC 8620 section 5.1), and no other door can
+        // enumerate an account's identities: RFC 8621 defines no
+        // `Identity/query`, and `Identity/changes` cannot bootstrap from
+        // nothing. The server's limit, not anything in the message, is why
+        // no identity could be chosen, so this is the identity-selection
+        // refusal every other unprovable choice gets rather than a
+        // too-large error an Outlook user would read as "message too big".
+        Err(crate::Error::Method(error))
+            if selected.is_none()
+                && matches!(
+                    error.error_type(),
+                    crate::core::error::MethodErrorType::RequestTooLarge
+                ) =>
+        {
+            // The server's refusal stays on as evidence (its cause chain,
+            // carrying the wire `requestTooLarge`) so support can tell this
+            // from an ambiguous choice; only the classification is ours.
+            let server = to_acct_err(op)(crate::Error::Method(error));
+            let mut builder = crate::sync::error::unsupported_error(
+                op,
+                None,
+                bifrost_types::UnsupportedReason::IdentitySelection,
+                "the server's object limit prevented loading this account's sending identities",
+            )
+            .into_builder();
+            for cause in server.chain().iter() {
+                builder = builder.push_cause(cause.clone());
+            }
+            return Err(builder.try_build().expect("valid identity listing refusal"));
+        }
+        Err(error) => return Err(preflight(to_acct_err(op)(error))),
+    };
     if let Some(selected) = selected {
         // A declared miss is an identity not on this account, which the
         // resolver refuses by name; silence, a duplicate, or a row also

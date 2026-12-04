@@ -3048,6 +3048,10 @@ struct SendTransport {
     uploads: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     /// Replace the `Identity/get` rows (every account, every read).
     identity_rows: Option<serde_json::Value>,
+    /// The `maxObjectsInGet` an `ids: null` Identity/get is held to.
+    identity_limit: Option<usize>,
+    /// Replace the `Identity/get` rows of one account, over `identity_rows`.
+    identity_rows_for: HashMap<&'static str, serde_json::Value>,
 }
 
 /// The server-side submission the race double serves: its `undoStatus`
@@ -3086,6 +3090,8 @@ impl SendTransport {
             race: None,
             uploads: Arc::new(std::sync::Mutex::new(Vec::new())),
             identity_rows: None,
+            identity_limit: None,
+            identity_rows_for: HashMap::new(),
         }
     }
 
@@ -3187,6 +3193,25 @@ impl crate::test_wire::ServerDouble for SendTransport {
                 }
                 race.status = "canceled";
                 race.state = "submission-state-canceled";
+            }
+            // RFC 8620 section 5.1: an `ids: null` get returns every record
+            // only while their count is within `maxObjectsInGet`; a by-id
+            // read is held to the same limit by the ids it names.
+            if method == "Identity/get"
+                && let Some(limit) = self.identity_limit
+            {
+                let count = match args["ids"].as_array() {
+                    Some(ids) => ids.len(),
+                    None => self
+                        .identity_rows
+                        .as_ref()
+                        .map_or(2, |rows| rows.as_array().expect("identity rows").len()),
+                };
+                if count > limit {
+                    responses
+                        .push(serde_json::json!(["error", {"type": "requestTooLarge"}, call_id]));
+                    continue;
+                }
             }
             let result = match method {
                 "EmailSubmission/get" if self.race.is_some() => {
@@ -3369,7 +3394,11 @@ impl crate::test_wire::ServerDouble for SendTransport {
                         ("identity-selected", "selected@example.test"),
                     ];
                     let wanted = args["ids"][0].as_str();
-                    let list = match &self.identity_rows {
+                    let rows_here = account_id
+                        .as_str()
+                        .and_then(|id| self.identity_rows_for.get(id))
+                        .or(self.identity_rows.as_ref());
+                    let list = match rows_here {
                         Some(rows) => rows
                             .as_array()
                             .expect("identity rows")
@@ -3883,6 +3912,72 @@ Subject: trailing  \r\n\r\nbody \xff\xfe line  \n\r\nend";
     // The quoted local part is the selected identity's own mailbox.
     assert_eq!(submit["identityId"], "identity-selected");
     assert!(submit.get("envelope").is_none());
+}
+
+#[tokio::test]
+async fn raw_send_with_an_uncovered_from_submits_the_identity_covering_its_sender() {
+    // The From is a mailbox no identity covers; the single Sender is the
+    // selected identity's own, so it picks, and the bytes stay the caller's.
+    let raw: &[u8] = b"From: Boss <boss@elsewhere.test>\r\nSender: selected@example.test\r\n\
+To: to@example.test\r\n\r\nbody";
+    let transport = SendTransport::new(false, false, false, false);
+    send_raw_message(raw_send_slot(&transport), Bytes::from(raw.to_vec()), None)
+        .await
+        .expect("submission succeeds");
+    assert_eq!(transport.uploads(), vec![raw.to_vec()]);
+    let submit = &transport.calls("EmailSubmission/set")[0]["create"]["submit0"];
+    assert_eq!(submit["identityId"], "identity-selected");
+    assert!(submit.get("envelope").is_none());
+}
+
+#[tokio::test]
+async fn an_identity_listing_over_the_server_limit_refuses_selection_before_any_write() {
+    // JMAP cannot page an `ids: null` Identity/get, so a server holding more
+    // identities than it will list proves no identity: the send is an
+    // identity-selection refusal, not a too-large payload.
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.identity_limit = Some(1);
+    let error = send_raw_message(
+        raw_send_slot(&transport),
+        Bytes::from_static(b"From: selected@example.test\r\nTo: to@example.test\r\n\r\nbody"),
+        None,
+    )
+    .await
+    .expect_err("the listing is refused");
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(bifrost_types::UnsupportedReason::IdentitySelection)
+    );
+    assert_eq!(transport.method_sequence(), ["Identity/get"]);
+    // The server's refusal is kept as evidence.
+    assert!(
+        error.chain().iter().any(|cause| cause.wire().is_some()),
+        "{error:?}"
+    );
+    // A by-id read the server refuses is no listing: it stays the server's
+    // too-large refusal, not an identity-selection one.
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.identity_limit = Some(0);
+    let mut request = basic_send_request();
+    request.identity = Some(bifrost_types::IdentityId("identity-selected".into()));
+    let error = send_message(raw_send_slot(&transport), 0, None, request)
+        .await
+        .expect_err("the by-id read is refused");
+    assert_eq!(error.unsupported_reason(), None);
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::PayloadTooLarge)
+    );
+    // A send naming its identity reads it by id, which the limit allows.
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.identity_limit = Some(1);
+    let mut request = basic_send_request();
+    request.identity = Some(bifrost_types::IdentityId("identity-selected".into()));
+    send_message(raw_send_slot(&transport), 0, None, request)
+        .await
+        .expect("a named identity needs no listing");
+    let submit = &transport.calls("EmailSubmission/set")[0]["create"]["submit0"];
+    assert_eq!(submit["identityId"], "identity-selected");
 }
 
 #[tokio::test]
@@ -6528,5 +6623,280 @@ async fn literal_primary_route_preserves_partial_commit_identity() {
                 ErrorScope::Message { id: ObjectId(id) }
             );
         }
+    }
+}
+
+/// The account-level send-as route: a `JmapAccount` built the way the
+/// factory builds one, over the send double, so the delegate inputs come
+/// from the session (which Submission account is personal, the username)
+/// rather than from a hand-built `ForeignSubmission`.
+mod delegate_route {
+    use super::{SendTransport, foreign_send_request};
+    use crate::sync::capabilities::{self, PimSupport};
+    use crate::sync::push::{PushRouting, ReconnectPolicy, WsState};
+    use crate::sync::registry::{Registry, Slot};
+    use bifrost_types::Account as _;
+    use std::sync::Arc;
+
+    /// `accounts` beside `primary` (personal, mail only unless listed) and
+    /// `shared` (not personal, Submission): `(id, personal, submission)`.
+    /// The `primary` entry may be overridden by listing it.
+    fn session(
+        username: &str,
+        default_submission: &str,
+        accounts: &[(&str, bool, bool)],
+    ) -> crate::core::session::Session {
+        let mut doc = serde_json::to_value(super::search_session()).expect("session serializes");
+        doc["username"] = serde_json::json!(username);
+        doc["capabilities"]["urn:ietf:params:jmap:submission"] = serde_json::json!({});
+        doc["accounts"]["shared"]["accountCapabilities"]["urn:ietf:params:jmap:submission"] =
+            serde_json::json!({"maxDelayedSend": 0});
+        for (id, personal, submission) in accounts {
+            let mut caps = serde_json::json!({"urn:ietf:params:jmap:mail": {}});
+            if *submission {
+                caps["urn:ietf:params:jmap:submission"] = serde_json::json!({"maxDelayedSend": 0});
+            }
+            doc["accounts"][*id] = serde_json::json!({
+                "name": id, "isPersonal": personal, "isReadOnly": false,
+                "accountCapabilities": caps
+            });
+        }
+        doc["primaryAccounts"]["urn:ietf:params:jmap:submission"] =
+            serde_json::json!(default_submission);
+        serde_json::from_value(doc).expect("delegate session parses")
+    }
+
+    fn jmap_account(
+        transport: &SendTransport,
+        session: crate::core::session::Session,
+        default_submission: &str,
+        self_emails: Vec<String>,
+    ) -> crate::sync::account::JmapAccount {
+        let client = crate::client::Client::with_transport(
+            transport.clone(),
+            session.clone(),
+            "https://example.test/.well-known/jmap",
+        )
+        .expect("client builds");
+        let support = PimSupport {
+            attachment_upload: true,
+            submission: true,
+            max_delayed_send: 0,
+            foreign_submission: true,
+            vacation: false,
+            quota: false,
+            sieve: false,
+            contacts: false,
+            calendar: false,
+            shared_contacts: false,
+            shared_calendar: false,
+        };
+        let (caps, limits) = capabilities::build(&session, support).expect("capabilities");
+        let mut registry = Registry::new(Slot::from_mail(
+            crate::account::Account::new(client.clone(), "primary"),
+            limits,
+        ));
+        let mut shared = Slot::from_mail(
+            crate::account::Account::new(client.clone(), "shared"),
+            limits,
+        );
+        shared.submission = true;
+        registry.insert_shared(shared);
+        registry.install_submission(
+            crate::account::Account::<crate::core::capability::Submission>::new(
+                client.clone(),
+                default_submission,
+            ),
+        );
+        let registry = Arc::new(registry);
+        let ws = WsState::new(
+            false,
+            ReconnectPolicy::default(),
+            Arc::new(PushRouting::from_registry(Arc::clone(&registry))),
+        );
+        crate::sync::account::JmapAccount::new(
+            client,
+            registry,
+            self_emails,
+            caps,
+            ws,
+            tokio_util::sync::CancellationToken::new(),
+            crate::sync::discover::LifecycleTopology {
+                position: None,
+                names: std::collections::HashMap::new(),
+            },
+        )
+    }
+
+    fn on_behalf_of_shared() -> bifrost_types::SendRequest {
+        let mut request = foreign_send_request();
+        request.send_as = Some(bifrost_types::SendAs::OnBehalfOf(
+            bifrost_types::PrincipalId("shared".into()),
+        ));
+        request
+    }
+
+    fn sent_email(transport: &SendTransport) -> serde_json::Value {
+        let create = &transport.calls("Email/set")[0]["create"];
+        create.as_object().unwrap().values().next().unwrap().clone()
+    }
+
+    fn identity_reads(transport: &SendTransport) -> Vec<serde_json::Value> {
+        transport
+            .calls("Identity/get")
+            .iter()
+            .map(|call| call["accountId"].clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_shared_default_submission_account_defers_to_the_one_personal_one() {
+        // The session's default Submission account is the shared mailbox; the
+        // user's own is the one personal account advertising Submission, and
+        // its single identity is the delegate. The opaque username names no
+        // mailbox and goes nowhere near the wire.
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.identity_rows_for.insert(
+            "me",
+            serde_json::json!([{"id": "me-1", "name": "Me", "email": "Me@example.test"}]),
+        );
+        let account = jmap_account(
+            &transport,
+            session("opaque-login", "shared", &[("me", true, true)]),
+            "shared",
+            Vec::new(),
+        );
+        account
+            .send_message(on_behalf_of_shared())
+            .await
+            .expect("on-behalf-of send succeeds");
+        let email = sent_email(&transport);
+        assert_eq!(email["from"][0]["email"], "identity@example.test");
+        assert_eq!(email["sender"][0]["email"], "Me@example.test");
+        assert_eq!(identity_reads(&transport), ["me", "shared"]);
+    }
+
+    #[tokio::test]
+    async fn the_session_username_corroborates_the_personal_delegate() {
+        // A personal default Submission account with two identities: only the
+        // session username, which differs from every discovered address
+        // (there are none), tells them apart. A lost hint refuses the send.
+        let rows = serde_json::json!([
+            {"id": "p-1", "name": "Dee", "email": "dee@example.test"},
+            {"id": "p-2", "name": "Other", "email": "other@example.test"}
+        ]);
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.identity_rows_for.insert("primary", rows.clone());
+        let account = jmap_account(
+            &transport,
+            session("Dee@Example.test", "primary", &[("primary", true, true)]),
+            "primary",
+            Vec::new(),
+        );
+        account
+            .send_message(on_behalf_of_shared())
+            .await
+            .expect("the username names one personal identity");
+        let email = sent_email(&transport);
+        // Spelled as the server lists it, never as the username is typed.
+        assert_eq!(email["sender"][0]["email"], "dee@example.test");
+        assert_eq!(identity_reads(&transport), ["primary", "shared"]);
+
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.identity_rows_for.insert("primary", rows);
+        let account = jmap_account(
+            &transport,
+            session("opaque-login", "primary", &[("primary", true, true)]),
+            "primary",
+            Vec::new(),
+        );
+        let error = account
+            .send_message(on_behalf_of_shared())
+            .await
+            .expect_err("two personal identities and no corroboration");
+        assert_eq!(
+            error.unsupported_reason(),
+            Some(bifrost_types::UnsupportedReason::IdentitySelection)
+        );
+        assert!(transport.calls("Email/set").is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_personal_submission_accounts_prove_no_delegate() {
+        let transport = SendTransport::new(false, false, false, false);
+        let account = jmap_account(
+            &transport,
+            session(
+                "user@example.test",
+                "shared",
+                &[("me", true, true), ("me-too", true, true)],
+            ),
+            "shared",
+            Vec::new(),
+        );
+        let error = account
+            .send_message(on_behalf_of_shared())
+            .await
+            .expect_err("neither personal account is provably the user's");
+        assert_eq!(
+            error.unsupported_reason(),
+            Some(bifrost_types::UnsupportedReason::IdentitySelection)
+        );
+        // No personal account is read, and nothing is written.
+        assert!(transport.method_sequence().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_discovered_own_address_is_the_delegate_without_a_personal_read() {
+        let transport = SendTransport::new(false, false, false, false);
+        let account = jmap_account(
+            &transport,
+            session("opaque-login", "shared", &[("me", true, true)]),
+            "shared",
+            vec!["Found@example.test".to_string()],
+        );
+        account
+            .send_message(on_behalf_of_shared())
+            .await
+            .expect("on-behalf-of send succeeds");
+        assert_eq!(
+            sent_email(&transport)["sender"][0]["email"],
+            "Found@example.test"
+        );
+        assert_eq!(identity_reads(&transport), ["shared"]);
+    }
+
+    #[tokio::test]
+    async fn send_as_one_shared_identity_replaces_an_uncovered_caller_from() {
+        // As makes the mailbox the author: the caller's own From is not
+        // covered by the mailbox's one identity, so that identity's address
+        // is written as From and is the envelope sender.
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.identity_rows_for.insert(
+            "shared",
+            serde_json::json!([{"id": "team-1", "name": "Team", "email": "team@example.test"}]),
+        );
+        let account = jmap_account(
+            &transport,
+            session("user@example.test", "primary", &[("primary", true, true)]),
+            "primary",
+            vec!["user@example.test".to_string()],
+        );
+        let mut request = foreign_send_request();
+        request.from = Some(bifrost_types::Address::bare("user@example.test"));
+        request.send_as = Some(bifrost_types::SendAs::As(bifrost_types::PrincipalId(
+            "shared".into(),
+        )));
+        account
+            .send_message(request)
+            .await
+            .expect("send-as succeeds");
+        let email = sent_email(&transport);
+        assert_eq!(email["from"][0]["email"], "team@example.test");
+        assert!(email.get("sender").is_none_or(serde_json::Value::is_null));
+        let submit = &transport.calls("EmailSubmission/set")[0]["create"]["submit0"];
+        assert_eq!(submit["identityId"], "team-1");
+        assert_eq!(submit["envelope"]["mailFrom"]["email"], "team@example.test");
+        assert_eq!(identity_reads(&transport), ["shared"]);
     }
 }
