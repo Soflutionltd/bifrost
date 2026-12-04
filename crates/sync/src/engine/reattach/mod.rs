@@ -12,6 +12,7 @@ mod transaction;
 #[cfg(test)]
 pub(super) use transaction::{
     ReattachScopeStep, RecreateFault, reattach_account_paced, reattach_scope_step,
+    reattach_watching,
 };
 
 pub use guard::ReattachAttempt;
@@ -20,5 +21,6 @@ use guard::{
     unwind_replacement_subscriptions,
 };
 pub(super) use transaction::{
-    ReplacementOpen, accepted_push_scopes, open_replacement, reattach_account, restart_account,
+    ReplacementOpen, Restarted, accepted_push_scopes, open_replacement, reattach_account,
+    restart_account, restart_account_watching,
 };

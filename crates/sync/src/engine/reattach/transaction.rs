@@ -197,6 +197,36 @@ pub(in crate::engine) async fn reattach_account_paced(
     pacing: &mut RepairPacing,
     on_recreate_fault: RecreateFault,
 ) -> Result<(), Error> {
+    reattach_watching(ctx, activity, replacement, pacing, on_recreate_fault, None)
+        .await
+        .map(|_| ())
+}
+
+/// [`reattach_account_paced`], reporting what the cutover did with `watch`:
+/// the incarnation of the cursor the swap left registered for it, when this
+/// attempt either carried a live cursor the swap kept or established the
+/// cursor the swap admitted, and `None` for any other disposition (absent
+/// from discovery, skipped, left cursorless, refused, or overlaid by a live
+/// cursor this attempt did not stage).
+///
+/// Read in the swap's own synchronous step, under the reopen lock, after the
+/// registry's write lock is released. An admitted scope's establishment owner
+/// is still held by this attempt, so no other establishment can install it in
+/// between. A carried scope has no owner held: what fences a later
+/// replacement of its cursor is that every one needs the cursor gone first,
+/// and every path that removes it outside the reopen lock (a provider
+/// retirement) bumps the lifecycle epoch before it does, which declines a
+/// caller attributed to the epoch it sampled. The value is therefore safe
+/// evidence for such a fenced caller, not an exact record of the registry at
+/// the swap.
+pub(in crate::engine) async fn reattach_watching(
+    ctx: &RecoveryContext<'_>,
+    activity: SyncActivityGuard,
+    replacement: Replacement,
+    pacing: &mut RepairPacing,
+    on_recreate_fault: RecreateFault,
+    watch: Option<&CursorScope>,
+) -> Result<Option<crate::cursor::ScopeIncarnation>, Error> {
     pacing.local_deadline = None;
     pacing.failed_keys.clear();
     pacing.observed = false;
@@ -717,16 +747,69 @@ pub(in crate::engine) async fn reattach_account_paced(
         // refused. A delete already in flight when detach begins is the one
         // this cannot take back.
         let mut detached = false;
-        for record in &previous_subscriptions {
+        // Bounded: the whole pass shares ONE deadline of `ctx.close_wait`, as
+        // the replacement unwind does, because it runs under the reopen lock
+        // and a provider whose `push_unsubscribe` never answers would
+        // otherwise hold the reattach, detach's wait for that lock and
+        // `restart_account`'s retries. Computed here, so the first delete
+        // always gets the whole budget.
+        //
+        // Only a `Live` row blocks the swap. One whose delete is refused,
+        // times out or panics is marked `LiveTeardownFailed`, and one the
+        // deadline leaves untried is marked `LiveTeardownDeferred`; both keep
+        // the consumer's desire, and the pass aborts (with the provider's
+        // refusal when there was one, else `PushTeardownUnconfirmed`). A stall
+        // therefore costs one aborted attempt however many handles it holds
+        // up, as N refusals do. Every other row is carried as an orphan when
+        // it fails or goes untried, so the retry commits.
+        //
+        // Deferred rows go first, then `Live`, then the rows whose delete
+        // already failed, registry order within each class: a row that never
+        // got an attempt on the account that minted it gets the retry's first
+        // claim on the budget. That is a priority, not a guarantee: deletes
+        // ahead of a deferred row can spend the retry's budget too, and the
+        // row then crosses the swap as an orphan never tried on its own
+        // account (the orphan retry contract in `reference/sync.md` covers
+        // what a later instance can do with it). Guaranteeing every handle an
+        // original-account attempt would need a cleanup lifetime outside the
+        // reopen lock or a commit policy that waits on the provider.
+        let deadline = tokio::time::Instant::now() + ctx.close_wait;
+        let service = ctx.subscriptions.teardown(&ctx.account_id, &ctx.throttles);
+        // Live rows whose delete timed out, panicked or never started.
+        let mut unanswered = 0usize;
+        let mut ordered: Vec<&RegisteredSubscription> = previous_subscriptions
+            .iter()
+            // A torn-down row was deleted server-side by an earlier attempt
+            // that then aborted; the record is only the consumer's desire,
+            // which the recreation above has honoured. Deleting it again is an
+            // unknown-handle error on a strict provider.
+            .filter(|record| !record.torn_down())
+            .collect();
+        ordered.sort_by_key(|record| {
+            if record.teardown_deferred() {
+                0
+            } else if record.teardown_unconfirmed() {
+                2
+            } else {
+                1
+            }
+        });
+        for record in ordered {
             if ctx.shutdown.is_cancelled() {
                 detached = true;
                 break;
             }
-            if record.torn_down() {
-                // An earlier attempt already deleted it server-side and then
-                // aborted; the record is only the consumer's desire, which the
-                // recreation loop above has honoured. Deleting it again is
-                // an unknown-handle error on a strict provider.
+            let blocking = record.state == crate::push::subscription::SubscriptionState::Live;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                if blocking {
+                    ctx.subscriptions.mark_deferred(&record.handle);
+                    unanswered += 1;
+                } else {
+                    // A deferred row keeps its state in the installed
+                    // registry should this pass abort for another row.
+                    carried_unconfirmed.push(record.clone().into_orphan());
+                }
                 continue;
             }
             // A carried orphan is retried on the current account instance,
@@ -734,10 +817,30 @@ pub(in crate::engine) async fn reattach_account_paced(
             // ignore unknown random handles. Graph webhook handles can still
             // reach server rows, and an unknown EWS handle is a no-op. See
             // the orphan retry contract in `reference/sync.md`.
-            let service = ctx.subscriptions.teardown(&ctx.account_id, &ctx.throttles);
-            let teardown = service
-                .delete(previous.as_ref().as_ref(), &record.handle)
-                .await;
+            let caught = crate::engine::within_caught(deadline - now, || {
+                service.delete(previous.as_ref().as_ref(), &record.handle)
+            })
+            .await;
+            let teardown = match caught {
+                crate::engine::Caught::Answered(teardown) => teardown,
+                crate::engine::Caught::TimedOut | crate::engine::Caught::Panicked => {
+                    tracing::warn!(
+                        target: "bifrost.sync.reopen",
+                        account = ?&ctx.account_id,
+                        timeout = ?ctx.close_wait,
+                        "old push subscription teardown did not answer in time"
+                    );
+                    // The delete may have landed or may still serve the
+                    // installed account: keep the desire, record the failure.
+                    ctx.subscriptions.mark_unconfirmed(&record.handle);
+                    if blocking {
+                        unanswered += 1;
+                    } else {
+                        carried_unconfirmed.push(record.clone().into_orphan());
+                    }
+                    continue;
+                }
+            };
             if let Err(refusal) = &teardown {
                 pacing.observed = true;
                 pacing.local_deadline = pacing.local_deadline.max(refusal.local_deadline);
@@ -745,11 +848,12 @@ pub(in crate::engine) async fn reattach_account_paced(
             service.settle_registered(record, &teardown);
             match teardown {
                 Ok(()) => {}
-                Err(refusal) if record.teardown_unconfirmed() => {
-                    // Its teardown already failed once. The handle may belong
-                    // to a connection that is long gone, so a repeated failure
-                    // must not block the swap; keep carrying it so the next
-                    // reopen or an `unsubscribe_push` call can try again.
+                Err(refusal) if !blocking => {
+                    // Its teardown already failed once, or the bound already
+                    // aborted one pass for it. The handle may belong to a
+                    // connection that is long gone, so this failure must not
+                    // block the swap; keep carrying it so the next reopen or
+                    // an `unsubscribe_push` call can try again.
                     //
                     // Carried as an ORPHAN even when it was `desired`: the loop
                     // above has already recreated a desired record on the
@@ -794,6 +898,18 @@ pub(in crate::engine) async fn reattach_account_paced(
             rollback_reattach_inserts(ctx, &mut guard).await;
             return Err(Error::Account(error));
         }
+        if unanswered > 0 {
+            // No provider answer explains this abort: the bound above ran out
+            // on a live row. The old account stays installed and syncing, the
+            // rows keep their desire, and the retry carries them.
+            unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
+            rollback_reattach_inserts(ctx, &mut guard).await;
+            return Err(Error::PushTeardownUnconfirmed {
+                account: ctx.account_id.clone(),
+                known: unanswered,
+            });
+        }
+        let mut watched = None;
         // Take the final old-handle snapshot immediately before cutover.
         // replace_from advances the registry generation atomically with the
         // topology swap, so an old stream that finishes later cannot write a
@@ -851,6 +967,15 @@ pub(in crate::engine) async fn reattach_account_paced(
                 // In the swap's own synchronous step: a drop from here on commits
                 // with this set.
                 guard.admitted = admitted.into_inner();
+                // See `reattach_watching`.
+                watched = watch.and_then(|scope| {
+                    let kept_carry = carried.contains(scope) && !refused.contains(scope);
+                    if kept_carry || guard.admitted.contains(scope) {
+                        crate::engine::supervisor::current_scope_incarnation(&ctx.cursors, scope)
+                    } else {
+                        None
+                    }
+                });
                 for scope in &refused {
                     tracing::info!(
                         target: "bifrost.sync.reopen",
@@ -1083,7 +1208,7 @@ pub(in crate::engine) async fn reattach_account_paced(
             .close_owed(ctx.close_wait, "old account close failed during reopen")
             .await;
         pacing.local_deadline = pacing.local_deadline.max(deadline);
-        Ok(())
+        Ok(watched)
     }
     .await;
 
@@ -1189,6 +1314,24 @@ fn guard_replacement_handle(guard: &mut ReattachGuard, result: &bifrost_types::P
 pub(in crate::engine) async fn restart_account(
     ctx: &RecoveryContext<'_>,
 ) -> Option<crate::types::AccountGeneration> {
+    restart_account_watching(ctx, None)
+        .await
+        .map(|restarted| restarted.generation)
+}
+
+/// An account restart that installed its replacement.
+pub(in crate::engine) struct Restarted {
+    /// The generation the restart installed, read under its cutover's guard.
+    pub(in crate::engine) generation: crate::types::AccountGeneration,
+    /// What the cutover did with the watched scope; see [`reattach_watching`].
+    pub(in crate::engine) watched: Option<crate::cursor::ScopeIncarnation>,
+}
+
+/// [`restart_account`], reporting the cutover's disposition of `watch`.
+pub(in crate::engine) async fn restart_account_watching(
+    ctx: &RecoveryContext<'_>,
+    watch: Option<&CursorScope>,
+) -> Option<Restarted> {
     let mut backoff = crate::backoff::ReconnectBackoff::new(REOPEN_BACKOFF);
     let mut last_error: Option<AccountError> = None;
     let mut attempt = 0;
@@ -1202,7 +1345,20 @@ pub(in crate::engine) async fn restart_account(
     let baseline = ctx
         .expected_generation
         .unwrap_or_else(|| ctx.current.load().generation());
+    // A replacement already installed since the baseline declines the request
+    // before it waits on anything: a stale request must not wait out a pause,
+    // a backoff or a throttle hold on the serial listener. Read without the
+    // reopen lock, which is sound for a decline only: the generation never
+    // returns to the baseline once it moves, so a stale read stays stale.
+    // Only the generation is read here; the attribution and presence checks
+    // are not monotone (`ScopePresence::Absent` can become satisfied again)
+    // and stay under the lock below. A supersession landing while a wait is
+    // already running is still waited out; nothing here wakes it.
+    let replaced = || ctx.current.load().generation() != baseline;
     'restart: while attempt < REOPEN_RETRY_BUDGET.0 {
+        if replaced() {
+            return None;
+        }
         // A consumer pause is a quiescence boundary. Keep this recovery
         // request queued until resume instead of opening a replacement while
         // the account has promised to be idle.
@@ -1214,6 +1370,9 @@ pub(in crate::engine) async fn restart_account(
             if !sleep_unless_shutdown(sleep_for, &ctx.shutdown).await {
                 return None;
             }
+        }
+        if replaced() {
+            return None;
         }
         if let Err(error) = pacing.wait(ctx, None, None).await {
             if matches!(error, Error::WaitBudgetExhausted) {
@@ -1296,12 +1455,35 @@ pub(in crate::engine) async fn restart_account(
                 } else {
                     RecreateFault::Abort
                 };
-                match reattach_account_paced(ctx, activity, next, &mut pacing, on_recreate_fault)
+                match reattach_watching(ctx, activity, next, &mut pacing, on_recreate_fault, watch)
                     .await
                 {
                     // Read while the cutover's reopen guard is still held, so
                     // no later replacement can have been installed yet.
-                    Ok(()) => return Some(ctx.current.load().generation()),
+                    Ok(watched) => {
+                        return Some(Restarted {
+                            generation: ctx.current.load().generation(),
+                            watched,
+                        });
+                    }
+                    // The old-handle teardown's bound ran out on a live row:
+                    // the attempt is spent, but any hold an answered refusal
+                    // recorded on the way is kept, and an exhaustion names
+                    // the teardown rather than an establishment.
+                    Err(error @ Error::PushTeardownUnconfirmed { .. }) => {
+                        tracing::warn!(
+                            target: "bifrost.sync.changes",
+                            account = ?&ctx.account_id,
+                            attempt,
+                            error = %error,
+                            "RestartAccount: old push teardown did not answer in time"
+                        );
+                        last_error = Some(crate::engine_errors::establish_failure_error(
+                            CursorScope::Account,
+                            bifrost_types::AccountOperation::PushUnsubscribe,
+                        ));
+                        attempt = attempt.saturating_add(1);
+                    }
                     Err(Error::Account(error) | Error::EstablishCursorTerminated(error)) => {
                         tracing::warn!(
                             target: "bifrost.sync.changes",

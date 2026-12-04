@@ -129,6 +129,14 @@ pub enum Error {
     ///   subscription was being created, so it could not be registered, and
     ///   the engine's compensating delete did not confirm (whether refused,
     ///   timed out or panicked). The caller never received the handle.
+    /// - `SyncEngine::reattach`: the old account's push teardown ran out of
+    ///   its close budget on a live subscription (a delete timed out, panicked
+    ///   or was never started), with no provider refusal. Nothing was
+    ///   swapped: the old account stays installed and syncing, every wanted
+    ///   subscription keeps its desire, every handle whose delete is not
+    ///   confirmed stays registered, and the next reopen retries them.
+    ///   A handle whose delete did not answer may already be gone at the
+    ///   provider.
     ///
     /// `known` counts the handles known to be affected and is a lower bound:
     /// when a reattach or subscribe held the reopen lock past the budget, a

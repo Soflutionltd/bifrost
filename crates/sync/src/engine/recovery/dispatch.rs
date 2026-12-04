@@ -1,7 +1,7 @@
 //! Project recovery plans into engine actions.
 
 use super::{schema::handle_schema_incompatible, scoped::*, *};
-use crate::engine::reattach::restart_account;
+use crate::engine::reattach::{Restarted, restart_account, restart_account_watching};
 
 /// Dispatch an `AccountError` to the engine's recovery machinery.
 ///
@@ -267,7 +267,15 @@ async fn handle_engine_directive(
             // The tail below keeps the request's own context: its authority is
             // the generation this restart installed, not the pinned one the
             // restart itself replaced.
-            let Some(installed) = restart_account(&pinned).await else {
+            let watch = match error.scope() {
+                Some(ErrorScope::Cursor(scoped)) => Some(scoped),
+                _ => None,
+            };
+            let Some(Restarted {
+                generation: installed,
+                watched: cutover,
+            }) = restart_account_watching(&pinned, watch).await
+            else {
                 return RecoveryFollowUp::None;
             };
             // Route the warning to the scope the downgrade is actually
@@ -307,22 +315,24 @@ async fn handle_engine_directive(
             // as every directive dispatched under the lock parks its own.
             if let Some(ErrorScope::Cursor(scoped)) = error.scope() {
                 let _reopen_guard = ctx.reopen_lock.lock().await;
-                let tail = tail_context(ctx, scoped, sampled);
+                let tail = tail_context(ctx, scoped, sampled, cutover);
                 // Anything but the replacement this request installed means a
                 // later restart owns the account now (another directive's, or
                 // a deferred walk's inline recovery). Compared with what the
                 // restart reported, not with a successor of the stamp, so an
                 // unattributed consumer injection is fenced the same way.
-                if ctx.current.load().generation() != installed
-                    || stale_attribution(&tail, &EngineDirective::RestartScope(scoped.clone()))
-                {
+                let tail = tail.filter(|tail| {
+                    ctx.current.load().generation() == installed
+                        && !stale_attribution(tail, &EngineDirective::RestartScope(scoped.clone()))
+                });
+                let Some(tail) = tail else {
                     tracing::debug!(
                         target: "bifrost.sync.recovery",
                         account = ?&ctx.account_id,
                         "declining stale scope repair after strategy downgrade"
                     );
                     return RecoveryFollowUp::None;
-                }
+                };
                 let followup = repair_or_park(&tail, scoped.clone(), None).await;
                 ctx.park_followup(followup);
             }
@@ -400,11 +410,16 @@ async fn handle_engine_directive(
 ///   after this check; the owner-side recheck then declines rather than reset
 ///   or condemn it.
 ///
-/// Limits. A scope cursorless at the sample and registered now cannot be told
-/// apart: the cutover's own establishment, which the tail should bring
-/// forward, and a later one, which it should leave alone, look the same. That
-/// needs the cutover's disposition of the scope, which only the restart
-/// transaction knows; the tail restarts it as before. The sample cannot see a
+/// - The scope was cursorless at the sample and is registered now: `cutover`
+///   tells the two establishments apart. When the restart's own cutover kept
+///   or established the cursor, `cutover` is its incarnation, and the tail
+///   brings that cursor forward while it is still the one registered. When it
+///   is `None`, the cursor was installed after the cutover by another
+///   establishment (a deferred walk, another directive), already under the
+///   downgraded account, and the tail declines rather than reset it: `None`
+///   is returned.
+///
+/// Limits. The sample cannot see a
 /// provider deletion that bumped the epoch before it was taken (local
 /// retirement runs outside the reopen lock), but such a deletion is still
 /// pending until the listener handles its queued `ScopeDeleted`, and
@@ -416,7 +431,8 @@ pub(super) fn tail_context<'a>(
         crate::cursor::LifecycleEpoch,
         Option<crate::cursor::ScopeIncarnation>,
     )>,
-) -> RecoveryContext<'a> {
+    cutover: Option<crate::cursor::ScopeIncarnation>,
+) -> Option<RecoveryContext<'a>> {
     let mut attributed = ctx.attributed.clone();
     let mut scope_presence = ctx.scope_presence;
     if let Some((epoch, incarnation)) = sampled {
@@ -430,18 +446,18 @@ pub(super) fn tail_context<'a>(
             scope_presence = match (incarnation, now) {
                 (_, None) => Some(super::ScopePresence::Absent),
                 (Some(sampled), Some(_)) => Some(super::ScopePresence::Registered(sampled)),
-                (None, Some(_)) => None,
+                (None, Some(_)) => Some(super::ScopePresence::Registered(cutover?)),
             };
         }
     }
-    RecoveryContext {
+    Some(RecoveryContext {
         slot: ctx.slot,
         writer: ctx.writer,
         expected_generation: ctx.expected_generation,
         attributed,
         scope_presence,
         observed_schema_reset: ctx.observed_schema_reset,
-    }
+    })
 }
 
 /// The scope restart a `RestartScope` directive, a

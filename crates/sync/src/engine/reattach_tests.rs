@@ -1,7 +1,8 @@
 //! Recovery pacing tests use the engine's own writer and in-process accounts.
 use super::establish::{EstablishOrigin, run_establish};
 use super::reattach::{
-    ReattachScopeStep, RecreateFault, reattach_account_paced, reattach_scope_step, restart_account,
+    ReattachScopeStep, RecreateFault, reattach_account_paced, reattach_scope_step,
+    reattach_watching, restart_account,
 };
 use super::recovery::{
     engine_pause, establish_if_absent, handle_schema_incompatible, pacing::RepairPacing,
@@ -3344,4 +3345,174 @@ async fn a_restart_superseded_before_its_budget_runs_out_gives_up_without_pausin
         ctx.control.begin_activity().is_some(),
         "a superseded restart paused the account that replaced it"
     );
+}
+
+/// A restart whose account was already replaced when it started declines at
+/// once, rather than waiting out an account hold before its first locked
+/// check notices.
+///
+/// Ablation: removing the generation check ahead of the pacing wait makes the
+/// restart wait the full hold.
+#[tokio::test(start_paused = true)]
+async fn a_restart_superseded_before_it_starts_pays_no_hold() {
+    let factory = Arc::new(CountingQueue {
+        inner: common::StubFactory::queue(vec![Arc::new(account()), Arc::new(account())]),
+        opens: AtomicUsize::new(0),
+    });
+    let fixture = Fixture::new(Arc::<CountingQueue>::clone(&factory)).await;
+    let writer = fixture.writer();
+    let mut ctx = fixture.ctx(&writer);
+    ctx.expected_generation = Some(ctx.current.load().generation());
+    {
+        let _reopen = ctx.reopen_lock.lock().await;
+        install_successor(&ctx);
+    }
+    ctx.throttles.record(
+        ThrottleKey::Account(fixture.id.clone()),
+        tokio::time::Instant::now() + Duration::from_secs(600),
+    );
+    let started = tokio::time::Instant::now();
+    assert!(restart_account(&ctx).await.is_none());
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "a stale restart paid the hold"
+    );
+    assert_eq!(factory.opens.load(Ordering::SeqCst), 1);
+    assert!(ctx.control.begin_activity().is_some());
+}
+
+/// The old-handle teardown shares one close budget. A delete that never
+/// answers marks its row failed, the row the budget left untried is marked
+/// deferred, both keep the consumer's desire, and the pass aborts with
+/// `PushTeardownUnconfirmed` instead of holding the reopen lock. The retry
+/// gives the deferred row the first attempt on the old account.
+///
+/// Ablation: without the bound the first pass never returns; without the
+/// deferred-first order the retry calls `stalled` first.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_old_handle_delete_bounds_the_pass_and_keeps_desire() {
+    let initial = Arc::new(account());
+    *initial.push_unsubscribe_park.lock().expect("park lock") =
+        Some(Arc::new(tokio::sync::Notify::new()));
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::<common::StubAccount>::clone(&initial),
+        Arc::new(account()),
+        Arc::new(account()),
+    ])))
+    .await;
+    fixture
+        .slot
+        .subscriptions
+        .replace(
+            vec![
+                subscription("stalled", false),
+                subscription("waiting", false),
+            ],
+            &[],
+            &[],
+        )
+        .expect("install subscriptions");
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    let state_of = |name: &str| {
+        ctx.subscriptions
+            .snapshot()
+            .into_iter()
+            .find(|record| record.handle.0 == name)
+            .map(|record| record.state)
+    };
+
+    let (lock, activity, next) = open_replacement(&ctx)
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    let started = tokio::time::Instant::now();
+    let mut pacing = RepairPacing::default();
+    let result =
+        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
+    drop(lock);
+    assert!(
+        matches!(result, Err(Error::PushTeardownUnconfirmed { known: 2, .. })),
+        "{result:?}"
+    );
+    assert!(started.elapsed() >= ctx.close_wait);
+    assert_eq!(
+        state_of("stalled"),
+        Some(crate::push::subscription::SubscriptionState::LiveTeardownFailed)
+    );
+    assert_eq!(
+        state_of("waiting"),
+        Some(crate::push::subscription::SubscriptionState::LiveTeardownDeferred)
+    );
+    assert!(
+        ctx.subscriptions
+            .snapshot()
+            .iter()
+            .all(RegisteredSubscription::desired)
+    );
+
+    let (_lock, activity, next) = open_replacement(&ctx)
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    let result =
+        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
+    assert!(result.is_ok(), "{result:?}");
+    let order: Vec<String> = initial
+        .push_log
+        .unsubscribed()
+        .into_iter()
+        .map(|(_, handle)| handle.0)
+        .collect();
+    assert_eq!(order, ["stalled", "waiting", "stalled"]);
+}
+
+/// The cutover reports the watched scope's incarnation when it established the
+/// scope's cursor or carried a live one through the swap, and nothing for a
+/// scope it left without a cursor, so the strategy-downgrade tail can tell its
+/// own restart's establishment from a later one.
+///
+/// Ablation: reporting `None` for every disposition fails the first two.
+#[tokio::test(start_paused = true)]
+async fn the_cutover_reports_only_a_cursor_it_established_or_carried() {
+    let kept = CursorScope::Folder(bifrost_types::FolderId("kept".into()));
+    let fresh = CursorScope::Folder(bifrost_types::FolderId("fresh".into()));
+    let ghost = CursorScope::Folder(bifrost_types::FolderId("ghost".into()));
+    let replacement = || Arc::new(common::StubAccount::new(vec![kept.clone(), fresh.clone()]));
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(common::StubAccount::new(vec![kept.clone()])),
+        replacement(),
+        replacement(),
+        replacement(),
+    ])))
+    .await;
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    let incarnation = |scope: &CursorScope| {
+        crate::engine::supervisor::current_scope_incarnation(&ctx.cursors, scope)
+    };
+    let before = incarnation(&kept).expect("kept registered at attach");
+    assert!(incarnation(&fresh).is_none());
+
+    for (watch, expected) in [(&fresh, None), (&kept, Some(before)), (&ghost, None)] {
+        let (_lock, activity, next) = open_replacement(&ctx)
+            .await
+            .unwrap_or_else(|_| panic!("open"));
+        let reported = reattach_watching(
+            &ctx,
+            activity,
+            next,
+            &mut RepairPacing::default(),
+            RecreateFault::Abort,
+            Some(watch),
+        )
+        .await
+        .expect("cutover");
+        if watch == &fresh {
+            let established = incarnation(&fresh).expect("fresh established by the cutover");
+            assert_eq!(reported, Some(established));
+        } else {
+            assert_eq!(reported, expected, "{watch:?}");
+        }
+    }
+    fixture.engine.detach(&fixture.id).await.expect("detach");
 }

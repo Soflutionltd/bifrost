@@ -63,6 +63,8 @@ enum Action {
     },
     /// Move `scope`'s lifecycle epoch, as a quarantine does.
     Quarantine { scope: CursorScope },
+    /// Nothing: the open only serves the next account.
+    Nothing,
 }
 
 impl Action {
@@ -78,6 +80,7 @@ impl Action {
                 assert!(restored.set(minted).is_ok(), "one restore");
             }
             Self::Quarantine { scope } => slot.cursors.bump_lifecycle_epoch(scope),
+            Self::Nothing => {}
         }
     }
 }
@@ -338,9 +341,10 @@ async fn a_stale_downgrade_pays_no_hold_and_pauses_nothing() {
 
 /// The presence expectation the tail builds from its sample and the registry
 /// it finds under the lock: absent now expects absence, registered at both
-/// expects the sampled incarnation, and registered only now (the cutover's
-/// establishment or a later one, indistinguishable) checks the epoch alone. A
-/// request's own presence is never replaced.
+/// expects the sampled incarnation, and registered only now expects the
+/// incarnation the restart's cutover reported, or declines when the cutover
+/// reported none (a later establishment installed it). A request's own
+/// presence is never replaced.
 #[tokio::test(start_paused = true)]
 async fn the_tail_context_expects_what_the_registry_shows_under_the_lock() {
     let registered = folder("registered");
@@ -354,28 +358,85 @@ async fn the_tail_context_expects_what_the_registry_shows_under_the_lock() {
         .expect("registered");
     let stale = crate::cursor::ScopeIncarnation::for_test(u64::MAX);
 
-    let tail = dispatch::tail_context(&ctx, &cursorless, Some((epoch, Some(stale))));
+    let tail = dispatch::tail_context(&ctx, &cursorless, Some((epoch, Some(stale))), None)
+        .expect("absent scope");
     assert_eq!(tail.attributed, Some((cursorless.clone(), epoch)));
     assert_eq!(tail.scope_presence, Some(ScopePresence::Absent));
 
     let at = slot.cursors.lifecycle_epoch(&registered);
-    let tail = dispatch::tail_context(&ctx, &registered, Some((at, Some(sampled))));
+    let tail = dispatch::tail_context(&ctx, &registered, Some((at, Some(sampled))), None)
+        .expect("registered at both");
     assert_eq!(tail.attributed, Some((registered.clone(), at)));
     assert_eq!(
         tail.scope_presence,
         Some(ScopePresence::Registered(sampled))
     );
 
-    let tail = dispatch::tail_context(&ctx, &registered, Some((at, None)));
+    // Registered only now, by the restart's own cutover.
+    let tail = dispatch::tail_context(&ctx, &registered, Some((at, None)), Some(sampled))
+        .expect("the cutover's cursor");
     assert_eq!(tail.attributed, Some((registered.clone(), at)));
-    assert_eq!(tail.scope_presence, None);
+    assert_eq!(
+        tail.scope_presence,
+        Some(ScopePresence::Registered(sampled))
+    );
+    // Registered only now, by an establishment after the cutover.
+    assert!(dispatch::tail_context(&ctx, &registered, Some((at, None)), None).is_none());
 
     let mut stamped = slot.recovery(&writer);
     stamped.attributed = Some((registered.clone(), at));
     stamped.scope_presence = Some(ScopePresence::Registered(stale));
-    let tail = dispatch::tail_context(&stamped, &registered, Some((at, Some(sampled))));
+    let tail = dispatch::tail_context(&stamped, &registered, Some((at, Some(sampled))), None)
+        .expect("stamped");
     assert_eq!(tail.scope_presence, Some(ScopePresence::Registered(stale)));
     drop((ctx, stamped));
+    engine.detach(&id).await.expect("detach");
+}
+
+/// A scope cursorless when the downgrade was sampled and established by the
+/// restart's own cutover is brought forward by the tail: the dispatch hands
+/// the cutover's report to `tail_context`, which expects that cursor.
+///
+/// Ablation: dispatch passing `None` for the cutover's report declines the
+/// tail, and the replacement establishes the scope only once.
+#[tokio::test(start_paused = true)]
+async fn a_downgrade_tail_brings_forward_a_scope_its_cutover_established() {
+    let anchor = folder("anchor");
+    let target = folder("target");
+    let replacement = Arc::new(common::StubAccount::new(vec![
+        anchor.clone(),
+        target.clone(),
+    ]));
+    let (engine, slot, id, _rx) = attach(
+        "downgrade-tail-cutover",
+        &anchor,
+        Later::DuringOpen {
+            accounts: std::sync::Mutex::new(std::collections::VecDeque::from([Arc::clone(
+                &replacement,
+            )])),
+            action: Action::Nothing,
+        },
+    )
+    .await;
+    assert!(slot.cursors.snapshot(&target).is_none());
+    {
+        let writer = slot.writer();
+        let ctx = slot.recovery(&writer);
+        let followup = handle_account_error(&ctx, None, downgrade(&target)).await;
+        assert!(matches!(followup, RecoveryFollowUp::None));
+    }
+    let established = replacement
+        .established
+        .lock()
+        .expect("established")
+        .iter()
+        .filter(|scope| **scope == target)
+        .count();
+    assert_eq!(
+        established, 2,
+        "the cutover's cursor was not brought forward"
+    );
+    assert!(slot.cursors.snapshot(&target).is_some());
     engine.detach(&id).await.expect("detach");
 }
 

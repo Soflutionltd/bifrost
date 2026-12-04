@@ -15,6 +15,12 @@ pub(crate) struct RegisteredSubscription {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SubscriptionState {
     Live,
+    /// Live and wanted; a reopen's old-handle teardown never started its
+    /// delete, because the pass's shared close budget ran out first and the
+    /// pass aborted. Owed a first attempt on the account that minted it, which
+    /// the next pass gives it ahead of every other row.
+    LiveTeardownDeferred,
+    /// Live and wanted; a delete was refused, timed out or panicked.
     LiveTeardownFailed,
     TornDownAwaitingRecreate,
     Orphan,
@@ -27,6 +33,10 @@ impl RegisteredSubscription {
 
     pub(crate) fn torn_down(&self) -> bool {
         self.state == SubscriptionState::TornDownAwaitingRecreate
+    }
+
+    pub(crate) fn teardown_deferred(&self) -> bool {
+        self.state == SubscriptionState::LiveTeardownDeferred
     }
 
     pub(crate) fn teardown_unconfirmed(&self) -> bool {
@@ -272,8 +282,22 @@ impl SubscriptionRegistry {
 
     pub(crate) fn mark_unconfirmed(&self, handle: &SubscriptionHandle) {
         for record in &mut self.lock().rows {
-            if &record.handle == handle && record.state == SubscriptionState::Live {
+            if &record.handle == handle
+                && matches!(
+                    record.state,
+                    SubscriptionState::Live | SubscriptionState::LiveTeardownDeferred
+                )
+            {
                 record.state = SubscriptionState::LiveTeardownFailed;
+            }
+        }
+    }
+
+    /// A live row whose delete a reopen's bounded teardown never started.
+    pub(crate) fn mark_deferred(&self, handle: &SubscriptionHandle) {
+        for record in &mut self.lock().rows {
+            if &record.handle == handle && record.state == SubscriptionState::Live {
+                record.state = SubscriptionState::LiveTeardownDeferred;
             }
         }
     }
