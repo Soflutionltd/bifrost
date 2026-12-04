@@ -462,16 +462,3 @@ controls and overlong lines, not the `id-left@id-right` shape (RFC 2045
 section 7, RFC 5322 msg-id). `content_id = "logo"` goes out as `<logo>`.
 Refusing it would break forwarding real mail whose inline parts carry such
 ids, so the right answer (refuse, repair, or keep as received) wants a ruling.
-
-## BUG-567 - Net parses Retry-After more than once while building response evidence
-
-**Reported by:** the 429 retry-hint consolidation.
-
-`send_streaming_inner` builds a header-only `FinalResponse` at dispatch
-receipt. It constructs another `FinalResponse` after draining a terminal
-status body, and the error observer can construct another during the drain.
-The pass-through `ExchangeBody` also parses the header again. These paths
-reuse the receipt instant, so the deadline stays anchored correctly, but
-repeat the parser and header cloning. Carry the receipt hint into later
-evidence and response wrappers while preserving the header-only evidence
-available if draining fails.

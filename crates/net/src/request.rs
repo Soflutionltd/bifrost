@@ -1060,25 +1060,6 @@ impl AttemptEvidence {
     }
 }
 
-/// The pass-through boundary is independent of body metering and admission.
-struct ExchangeBody {
-    status: StatusCode,
-    headers: HeaderMap,
-    retry_after: Option<bifrost_types::RetryHint>,
-    response: reqwest::Response,
-}
-
-impl ExchangeBody {
-    fn new(response: reqwest::Response, received: tokio::time::Instant) -> Self {
-        Self {
-            status: response.status(),
-            retry_after: retry_after_hint(response.headers(), received),
-            headers: response.headers().clone(),
-            response,
-        }
-    }
-}
-
 /// Internal streaming response carrying the originating `AccountNet`
 /// so `send()` and `send_streaming()` can share one underlying call
 /// site without re-binding the body. `body` is unmetered here; the
@@ -1520,7 +1501,10 @@ pub(crate) async fn send_streaming_inner(
                 }
             };
 
-            let status = response.status();
+            let receipt = pending_response
+                .as_mut()
+                .expect("dispatch recorded the response");
+            let status = receipt.status;
 
             // A 407 to an absolute-form request is the forward proxy (or a
             // chain behind it) refusing proxy credentials, whatever the
@@ -1532,39 +1516,36 @@ pub(crate) async fn send_streaming_inner(
             if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
                 && route.as_ref().is_some_and(|route| route.forward)
             {
-                pending_response = None;
-                let final_response = FinalResponse::received(
-                    status,
-                    response.headers().clone(),
-                    Bytes::new(),
-                    received,
-                );
+                let final_response = pending_response
+                    .take()
+                    .expect("response recorded at receipt");
                 drop(response);
                 return Err(Error::ProxyAuthenticationResponse { final_response });
             }
 
             if status.as_u16() >= 400 && !statuses_as_data.contains(&status) {
-                let evidence = final_response_from_response(
+                read_capped_response_body(
                     response,
-                    received,
+                    receipt,
                     &account,
                     deadline,
                     &bytes_in,
                     error_observer.as_ref(),
                 )
                 .await?;
+                let evidence = pending_response
+                    .take()
+                    .expect("response recorded at receipt");
                 if status == StatusCode::UNAUTHORIZED
                     && let Some(source) = hop_source.as_ref()
                 {
                     if !auth_budget.take() {
-                        pending_response = None;
                         return Err(Error::AuthLost {
                             transmission_state: Some(TransmissionState::Acknowledged),
                             final_response: Some(evidence),
                         });
                     }
-                    prior_attempts.push(status_evidence(&evidence));
-                    pending_response = None;
+                    prior_attempts.push(status_evidence(evidence));
                     if let Some(debit) = rate_debit.as_ref() {
                         debit.refund_acknowledged();
                     }
@@ -1580,7 +1561,6 @@ pub(crate) async fn send_streaming_inner(
                     && hop.auth_self_stripped
                     && !hop.auth_for_next_hop
                 {
-                    pending_response = None;
                     return Err(Error::UnauthenticatedRedirectHop {
                         message: format!(
                             "redirect hop to {} answered 401 after the redirect walker stripped \
@@ -1611,7 +1591,6 @@ pub(crate) async fn send_streaming_inner(
                         || attempt >= policy.max_attempts
                         || !status_error_is_replayable(status, replayable)
                     {
-                        pending_response = None;
                         if status == StatusCode::TOO_MANY_REQUESTS {
                             return Err(Error::RateLimited {
                                 final_response: evidence,
@@ -1633,7 +1612,6 @@ pub(crate) async fn send_streaming_inner(
                                 .min(policy.honor_retry_after_cap)
                         })
                         .unwrap_or_else(|| backoff_for(&policy, attempt));
-                    pending_response = None;
                     if let Some(debit) = rate_debit.as_ref() {
                         debit.refund_acknowledged();
                     }
@@ -1647,12 +1625,11 @@ pub(crate) async fn send_streaming_inner(
                             final_response: evidence,
                         });
                     }
-                    prior_attempts.push(status_evidence(&evidence));
+                    prior_attempts.push(status_evidence(evidence));
                     slept?;
                     continue;
                 }
-                pending_response = None;
-                return Err(status_evidence(&evidence));
+                return Err(status_evidence(evidence));
             }
 
             // Successful and selected statuses share one body
@@ -1662,34 +1639,38 @@ pub(crate) async fn send_streaming_inner(
             // with the same limits and evidence as any other response.
             let pass_through = status.is_success() || statuses_as_data.contains(&status);
             if pass_through {
-                return Ok(ExchangeBody::new(response, received));
+                return Ok(response);
             }
 
             if status.is_redirection() {
-                let resp_headers = response.headers().clone();
                 let active_policy: Option<&RedirectPolicy> = match &redirect_policy {
                     FollowRedirects::Disabled => None,
                     FollowRedirects::Enabled(p) => Some(p),
                 };
                 match active_policy {
-                    None => return Ok(ExchangeBody::new(response, received)),
+                    None => return Ok(response),
                     Some(policy) => {
-                        let response = response;
                         let action = if let Some(hop_policy) = &hop_policy {
                             classify_redirect_with_mode(
                                 policy,
                                 &hop.method,
                                 &hop.url,
                                 status,
-                                &resp_headers,
+                                &receipt.headers,
                                 hop_policy.method_rewrite(),
                             )?
                         } else {
-                            classify_redirect(policy, &hop.method, &hop.url, status, &resp_headers)?
+                            classify_redirect(
+                                policy,
+                                &hop.method,
+                                &hop.url,
+                                status,
+                                &receipt.headers,
+                            )?
                         };
                         match action {
                             RedirectAction::PassThrough => {
-                                return Ok(ExchangeBody::new(response, received));
+                                return Ok(response);
                             }
                             RedirectAction::Follow(step) => {
                                 if redirect_guard
@@ -1703,12 +1684,14 @@ pub(crate) async fn send_streaming_inner(
                                         ),
                                     });
                                 }
-                                let evidence = final_response_from_response(
-                                    response, received, &account, deadline, &bytes_in, None,
+                                read_capped_response_body(
+                                    response, receipt, &account, deadline, &bytes_in, None,
                                 )
                                 .await?;
-                                prior_attempts.push(status_evidence(&evidence));
-                                pending_response = None;
+                                let evidence = pending_response
+                                    .take()
+                                    .expect("response recorded at receipt");
+                                prior_attempts.push(status_evidence(evidence));
                                 redirects.follow()?;
                                 // The next hop will issue a fresh request
                                 // and debit anew, so refund the slot the
@@ -1733,39 +1716,50 @@ pub(crate) async fn send_streaming_inner(
             }
 
             // Any remaining informational status is terminal at this layer.
-            let headers_out = response.headers().clone();
-            let body = read_capped_response_body(response, &account, deadline, &bytes_in).await?;
-            pending_response = None;
-            return Err(Error::Status {
-                code: status,
-                body,
-                retry_after: retry_after_hint(&headers_out, received),
-                headers: headers_out,
-            });
+            read_capped_response_body(response, receipt, &account, deadline, &bytes_in, None)
+                .await?;
+            return Err(status_evidence(
+                pending_response
+                    .take()
+                    .expect("response recorded at receipt"),
+            ));
         }
     }
     .await;
-    if let Some(response) = pending_response {
-        prior_attempts.push(status_evidence(&response));
-    }
-    let evidence = AttemptEvidence {
-        attempts: prior_attempts,
-        ledger,
-    };
     match outcome {
-        Ok(response) => Ok(InternalStreaming {
-            evidence,
-            status: response.status,
-            headers: response.headers,
-            retry_after: response.retry_after,
-            body: into_byte_stream(response.response, account.read_timeout()),
-            account,
-            deadline,
-            bytes_out,
-            bytes_in,
-            permit,
-        }),
-        Err(error) => Err(evidence.finish(error)),
+        Ok(response) => {
+            let receipt = pending_response.expect("response recorded at receipt");
+            let status = receipt.status;
+            let headers = receipt.headers.clone();
+            let retry_after = receipt.retry_after;
+            // Body failures still need the acknowledged response in their history.
+            prior_attempts.push(status_evidence(receipt));
+            Ok(InternalStreaming {
+                evidence: AttemptEvidence {
+                    attempts: prior_attempts,
+                    ledger,
+                },
+                status,
+                headers,
+                retry_after,
+                body: into_byte_stream(response, account.read_timeout()),
+                account,
+                deadline,
+                bytes_out,
+                bytes_in,
+                permit,
+            })
+        }
+        Err(error) => {
+            if let Some(receipt) = pending_response {
+                prior_attempts.push(status_evidence(receipt));
+            }
+            Err(AttemptEvidence {
+                attempts: prior_attempts,
+                ledger,
+            }
+            .finish(error))
+        }
     }
 }
 
@@ -1953,35 +1947,13 @@ fn native_tls_error_in_source_chain(e: &reqwest::Error) -> bool {
     false
 }
 
-fn status_evidence(response: &FinalResponse) -> Error {
+fn status_evidence(response: FinalResponse) -> Error {
     Error::Status {
         code: response.status,
-        headers: response.headers.clone(),
-        body: response.body.clone(),
+        headers: response.headers,
+        body: response.body,
         retry_after: response.retry_after,
     }
-}
-
-async fn final_response_from_response(
-    response: reqwest::Response,
-    received: tokio::time::Instant,
-    account: &AccountNet,
-    deadline: RequestDeadline,
-    request_bytes: &RequestByteCounter,
-    observer: Option<&ErrorObserver>,
-) -> Result<FinalResponse, Error> {
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = read_capped_response_body_observed(
-        response,
-        received,
-        account,
-        deadline,
-        request_bytes,
-        observer,
-    )
-    .await?;
-    Ok(FinalResponse::received(status, headers, body, received))
 }
 
 /// Drain a terminal-status body up to `STATUS_BODY_CAP`, so the error the
@@ -1996,38 +1968,13 @@ async fn final_response_from_response(
 /// failed. Revisit if the cap ever grows to payload size.
 async fn read_capped_response_body(
     response: reqwest::Response,
-    account: &AccountNet,
-    deadline: RequestDeadline,
-    request_bytes: &RequestByteCounter,
-) -> Result<Bytes, Error> {
-    // No observer, so no evidence is built and the receipt anchor is unused.
-    let received = tokio::time::Instant::now();
-    read_capped_response_body_observed(response, received, account, deadline, request_bytes, None)
-        .await
-}
-
-async fn read_capped_response_body_observed(
-    response: reqwest::Response,
-    received: tokio::time::Instant,
+    evidence: &mut FinalResponse,
     account: &AccountNet,
     deadline: RequestDeadline,
     request_bytes: &RequestByteCounter,
     observer: Option<&ErrorObserver>,
-) -> Result<Bytes, Error> {
+) -> Result<(), Error> {
     use futures::StreamExt;
-
-    let status = response.status();
-    let headers = response.headers().clone();
-    let observe = |body: &Bytes| {
-        if let Some(observer) = observer {
-            observer(&FinalResponse::received(
-                status,
-                headers.clone(),
-                body.clone(),
-                received,
-            ));
-        }
-    };
 
     let mut stream = wrap_delivery(
         into_byte_stream(response, account.read_timeout()),
@@ -2052,9 +1999,14 @@ async fn read_capped_response_body_observed(
                 // diagnostic prefix and retry hint so users can retry a
                 // throttled save with a definite outcome for this attempt.
                 if let Some(error) = total_error
-                    && status != StatusCode::TOO_MANY_REQUESTS
+                    && evidence.status != StatusCode::TOO_MANY_REQUESTS
                 {
-                    observe(&crate::error::cap_status_body(Bytes::from(buf)));
+                    if let Some(observer) = observer {
+                        evidence.body = crate::error::cap_status_body(Bytes::from(buf));
+                        observer(evidence);
+                        // The failing drain leaves header-only attempt evidence.
+                        evidence.body = Bytes::new();
+                    }
                     return Err(error);
                 }
                 break;
@@ -2071,9 +2023,11 @@ async fn read_capped_response_body_observed(
             break;
         }
     }
-    let body = crate::error::cap_status_body(Bytes::from(buf));
-    observe(&body);
-    Ok(body)
+    evidence.body = crate::error::cap_status_body(Bytes::from(buf));
+    if let Some(observer) = observer {
+        observer(evidence);
+    }
+    Ok(())
 }
 
 fn append_status_marker(buf: &mut Vec<u8>, marker: &[u8]) {

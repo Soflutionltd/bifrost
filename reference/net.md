@@ -577,11 +577,11 @@ the response's headers arrived, and HTTP-dates produce `RetryHint::At`,
 including elapsed deadlines, without reading the wall clock. A delta past the
 clock's range (or past `u64`) saturates to the furthest representable deadline
 rather than being dropped; a non-digit delta (`+5`, `1.5`) is invalid. The
-retry loop samples `received` once per attempt, before any body drain, and
-stores the result on the evidence it hands out: `FinalResponse::retry_after`
-(built by `FinalResponse::received`), `Error::Status::retry_after`, and
-`Response::retry_after` / `StreamingResponse::retry_after` for statuses passed
-through as data. Every reader - net's own translation and auth refresh, Graph,
+retry loop parses the header once per response, before any body drain, in
+`FinalResponse::received`. The error observer uses the same evidence with the
+capped body attached. If the drain returns an error, attempt history keeps the
+header-only evidence. `Error::Status::retry_after`, `Response::retry_after` and
+`StreamingResponse::retry_after` carry the hint from receipt. Every reader - net's own translation and auth refresh, Graph,
 JMAP, Google and DAV - reads that field and never reparses `Retry-After` from
 headers, because a reparse anchors a delta at the reader's moment and restarts
 the server's wait: a 429 whose diagnostic body stalled, or one whose backoff
