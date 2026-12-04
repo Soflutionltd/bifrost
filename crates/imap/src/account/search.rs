@@ -497,7 +497,8 @@ fn criteria_from_filter(
 ) -> Result<CriteriaPart, AccountError> {
     match filter {
         SearchFilter::From(value) => leaf(SearchCriteria::new().from(value), op),
-        SearchFilter::To(value) => leaf(SearchCriteria::new().to(value), op),
+        // A recipient search includes people copied on the message.
+        SearchFilter::To(value) => leaf(recipient_criteria(value), op),
         SearchFilter::Subject(value) => leaf(SearchCriteria::new().subject(value), op),
         SearchFilter::Body(value) => leaf(SearchCriteria::new().body(value), op),
         // No IMAP SEARCH key sees MIME part headers or parameters, and BODY
@@ -576,6 +577,13 @@ fn criteria_from_filter(
         }
         _ => Err(super::error::unsupported(op)),
     }
+}
+
+fn recipient_criteria(value: &str) -> Result<SearchCriteria, crate::Error> {
+    let to = SearchCriteria::new().to(value)?;
+    let cc = SearchCriteria::new().cc(value)?;
+    let bcc = SearchCriteria::new().bcc(value)?;
+    Ok(SearchCriteria::new().or(&to, &SearchCriteria::new().or(&cc, &bcc)))
 }
 
 fn leaf(
@@ -895,6 +903,17 @@ fn restored_runtime_skip(folder: &MailboxName, kind: u8, op: AccountOperation) -
     }
 }
 
+fn has_recipient_filter(filter: &SearchFilter) -> bool {
+    match filter {
+        SearchFilter::To(_) => true,
+        SearchFilter::And(filters) | SearchFilter::Or(filters) => {
+            filters.iter().any(has_recipient_filter)
+        }
+        SearchFilter::Not(inner) => has_recipient_filter(inner),
+        _ => false,
+    }
+}
+
 /// Pages a multi-folder search by position, not by offset.
 ///
 /// IMAP has no server-side result state a page cursor could pin, so every
@@ -934,8 +953,12 @@ impl<T> SearchPager<T> {
         // only; filter, provider query and result surface define the request.
         // Debug here is a private, versioned structural representation, not
         // wire syntax. A representation change safely refuses older cursors.
-        let binding =
+        let mut binding =
             format!("{:?}|{:?}|{:?}", request.filter, request.provider_query, op).into_bytes();
+        // Restart recipient searches whose old position could hide copied mail.
+        if request.filter.as_ref().is_some_and(has_recipient_filter) {
+            binding.extend_from_slice(b"|recipient-headers-v2");
+        }
         let continuation = request
             .page_cursor
             .as_deref()

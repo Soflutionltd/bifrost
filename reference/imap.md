@@ -132,6 +132,14 @@ Older `imapsearch1:` and `imapsearch2:` cursors are refused with the shared `pag
 invalid-argument signal so callers restart the walk. An enterprise user changing
 a query expects fresh results rather than a continuation through another query.
 
+Structured recipient search (`SearchFilter::To`) uses a disjunction of typed
+`TO`, `CC` and `BCC` keys on both search surfaces. An enterprise user searching
+for a recipient expects messages where that person was copied to appear too.
+Cursors for filters containing this leaf, including nested filters, bind to
+the three-header semantics. Cursors from the earlier single-header search get
+the `page_cursor` invalid-argument signal so callers restart from page one and
+include matching mail before the saved position.
+
 Both search surfaces also include retained mail discovery gaps on every page,
 including continuations: failed NAMESPACE, failed shared-prefix LIST, and shares
 excluded by a reported ACL without lookup and read rights. Folder restrictions

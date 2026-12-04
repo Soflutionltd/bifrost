@@ -387,6 +387,20 @@ fn search_plan_quotes_filter_operands() {
 }
 
 #[test]
+fn search_plan_matches_all_recipient_headers() {
+    let plan = search_plan(
+        &super::super::DavScopeIndex::default(),
+        &SearchRequest::filter(SearchFilter::To("a@b.test".to_owned())),
+        AccountOperation::SearchMessages,
+    )
+    .expect("plan");
+    assert_eq!(
+        plan.criteria(),
+        "OR TO \"a@b.test\" (OR CC \"a@b.test\" BCC \"a@b.test\")"
+    );
+}
+
+#[test]
 fn search_plan_substitutes_or_conjoins_the_provider_query() {
     // With no structured filter the raw query replaces the ALL.
     let plan = search_plan(
@@ -720,6 +734,35 @@ fn search_continuations_bind_filter_provider_query_and_surface_but_not_limit() {
     changed.provider_query = Some("SEEN".into());
     assert!(SearchPager::<u32>::new(&changed, None, AccountOperation::SearchMessages).is_err());
     assert!(SearchPager::<u32>::new(&request, None, AccountOperation::Search).is_err());
+}
+
+#[test]
+fn recipient_search_refuses_cursors_from_the_to_only_compiler() {
+    let position = SearchPosition {
+        folder: MailboxName::new("INBOX").unwrap(),
+        uidvalidity: crate::types::UidValidity::new(7).unwrap(),
+        held: None,
+        key: crate::types::Uid::new(9).unwrap(),
+    };
+    let op = AccountOperation::SearchMessages;
+    let mut request = SearchRequest::filter(SearchFilter::Not(Box::new(SearchFilter::Or(vec![
+        SearchFilter::Subject("quarterly".into()),
+        SearchFilter::To("a@b.test".into()),
+    ]))));
+    let old_binding = format!("{:?}|{:?}|{:?}", request.filter, request.provider_query, op);
+    request.page_cursor =
+        Some(encode_bound_position(&position, old_binding.as_bytes(), &[]).into());
+
+    let error = SearchPager::<u32>::new(&request, None, op)
+        .err()
+        .expect("recipient searches must restart after the compiler changes");
+    assert!(matches!(
+        error.chain().outermost(),
+        Cause::Request(RequestCause::InvalidArgument {
+            field: Some("page_cursor"),
+            ..
+        })
+    ));
 }
 
 #[test]
