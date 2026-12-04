@@ -441,10 +441,11 @@ pub(crate) async fn update(
         reject_unwritable_status(status, operation)?;
     }
     // Refuse a recurrence Graph cannot take before spending the fetch; the
-    // range anchor a rule may still need is resolved against the fetched
-    // event below.
+    // range anchor a rule may still need, and whether it is an echo, are
+    // resolved against the fetched event below.
     if let Some(recurrence) = &patch.recurrence {
-        validate_recurrence(recurrence).map_err(|refusal| refusal.into_account_error(operation))?;
+        prevalidate_patch_recurrence(recurrence)
+            .map_err(|refusal| refusal.into_account_error(operation))?;
     }
     let (event_calendar_id, native_event_id) = split_event_id(&event.0, operation)?;
     reject_calendar_move(&patch, &event_calendar_id)?;
@@ -997,6 +998,27 @@ fn create_recurrence(event: &EventCreate) -> Result<Option<GraphRecurrence>, Rec
 /// single create or patch cannot do. Dropping either writes a different series
 /// than the one asked for.
 fn validate_recurrence(recurrence: &EventRecurrence) -> Result<(), RecurrenceRefusal> {
+    validate_recurrence_dates(recurrence)?;
+    if let Some(rrule) = recurrence.rrule.as_deref() {
+        graph_recurrence_rule(rrule)?;
+    }
+    Ok(())
+}
+
+/// The update's pre-fetch check: what `validate_recurrence` refuses, except a
+/// rule that is well formed and only unwritable. That one may be an echo of
+/// the rule the consumer read for a series Graph holds in a shape this
+/// writer does not produce, which the update leaves untouched rather than
+/// refuses, and only the fetched event can tell.
+fn prevalidate_patch_recurrence(recurrence: &EventRecurrence) -> Result<(), RecurrenceRefusal> {
+    validate_recurrence_dates(recurrence)?;
+    match recurrence.rrule.as_deref().map(graph_recurrence_rule) {
+        Some(Err(refusal @ RecurrenceRefusal::Malformed { .. })) => Err(refusal),
+        _ => Ok(()),
+    }
+}
+
+fn validate_recurrence_dates(recurrence: &EventRecurrence) -> Result<(), RecurrenceRefusal> {
     if !recurrence.rdate.is_empty() {
         return Err(unexpressible(
             "Graph recurrence has no RDATE: extra occurrences cannot be written",
@@ -1007,9 +1029,6 @@ fn validate_recurrence(recurrence: &EventRecurrence) -> Result<(), RecurrenceRef
             "Graph recurrence has no EXDATE: an occurrence is removed by deleting it once the \
              series exists",
         ));
-    }
-    if let Some(rrule) = recurrence.rrule.as_deref() {
-        graph_recurrence_rule(rrule)?;
     }
     Ok(())
 }
@@ -1030,27 +1049,25 @@ struct CurrentSeries<'a> {
 }
 
 impl CurrentSeries<'_> {
-    /// The anchor of the series as it stands. The range `startDate` is a
-    /// plain date Graph reports untouched by the UTC `Prefer` the read uses,
-    /// so it is the series' local start date. `all_day` is the patch's own
-    /// all-day mode where it sets one.
+    /// The anchor of a rule replacing this series' rule without moving its
+    /// start: the fetched event start, the rule's DTSTART (see
+    /// `RecurrenceAnchor::of_stored_start`). `all_day` is the patch's own
+    /// all-day mode where it sets one. `None` when the series has no range or
+    /// the start cannot be decoded.
     fn start_anchor(&self, all_day: Option<bool>) -> Option<RecurrenceAnchor> {
         let range = self.recurrence?.range.as_ref()?;
-        let start = parse_start_date(range.start_date.as_deref()?)?;
+        let start = self.start?;
+        let stored_all_day = self.is_all_day.unwrap_or(false);
         // The event's start is not moving, so Graph's own reading of the range
         // stands: only a range zone it already holds is sent back, never one
         // inferred from `originalStartTimeZone`.
-        let stored_start = self
-            .start
-            .and_then(|start| Some((start.date_time.as_deref()?, start.time_zone.as_deref())));
-        Some(RecurrenceAnchor::of_stored_series(
-            start,
+        RecurrenceAnchor::of_stored_start(
             &self.zone(),
             range.recurrence_time_zone.clone(),
-            stored_start,
-            self.recurrence?.pattern.as_ref(),
-            all_day.or(self.is_all_day).unwrap_or(false),
-        ))
+            (start.date_time.as_deref()?, start.time_zone.as_deref()),
+            stored_all_day,
+            all_day.unwrap_or(stored_all_day),
+        )
     }
 
     /// The zone the series recurs in: the range's `recurrenceTimeZone`, else
@@ -1069,7 +1086,10 @@ impl CurrentSeries<'_> {
 ///
 /// Graph's `recurrenceRange.startDate` must be the series' local start date.
 /// A patch carrying `start` supplies it. Without one, an event that already
-/// recurs keeps its own range start. An event that does not recur yet has no
+/// recurs either gets back the rule it reads (an echo: the recurrence is left
+/// out and Graph keeps its own range) or has its rule replaced from the
+/// fetched event start, the rule's DTSTART, never from a stored range start
+/// that may lie before it. An event that does not recur yet has no
 /// such date, and its UTC-normalised `start` can sit on a different calendar
 /// day than the local one Graph wants, so that patch is refused as
 /// `Unsupported` rather than anchored on a guessed date.
@@ -1093,19 +1113,36 @@ fn patch_recurrence(
     let Some(requested) = &patch.recurrence else {
         return Ok(restarted_series(start, series).map_err(refuse)?.map(Some));
     };
-    validate_recurrence(requested).map_err(refuse)?;
+    validate_recurrence_dates(requested).map_err(refuse)?;
     let Some(rrule) = requested.rrule.as_deref() else {
         // A recurrence with no rule and no dates is how a patch makes the
         // event a one-off again.
         return Ok(Some(None));
     };
+    // The rule the consumer read, sent back with no start: the series stays
+    // as Graph holds it (see `rrule_echoes`). Decided before the rule is
+    // compiled, since Graph may hold a series in a shape this writer would
+    // refuse to produce.
+    if start.is_none()
+        && let Some(stored) = series.recurrence
+        && rrule_echoes(rrule, stored)
+    {
+        return Ok(None);
+    }
     let rule = graph_recurrence_rule(rrule).map_err(refuse)?;
-    let anchor = match (start, series.start_anchor(patch.is_all_day)) {
-        (Some(start), _) if series.recurrence.is_some() => {
+    let anchor = match (start, series.recurrence) {
+        (Some(start), Some(_)) => {
             RecurrenceAnchor::in_series_zone(start, &series.zone()).map_err(refuse)?
         }
-        (Some(start), _) => RecurrenceAnchor::from_event_time(start).map_err(refuse)?,
-        (None, Some(anchor)) => anchor,
+        (Some(start), None) => RecurrenceAnchor::from_event_time(start).map_err(refuse)?,
+        (None, Some(_)) => series.start_anchor(patch.is_all_day).ok_or_else(|| {
+            unsupported_error(
+                operation,
+                "Graph recurrence replacement needs the event's start date in the series' time \
+                 zone, which could not be read: restate the start in the same patch"
+                    .to_string(),
+            )
+        })?,
         (None, None) => {
             return Err(unsupported_error(
                 operation,
@@ -2542,20 +2579,77 @@ mod tests {
 
     /// A recurrence patch without `start` built its range from an empty
     /// time, sending `startDate: ""`. An event that already recurs is
-    /// anchored on its own series start; one that does not is refused.
+    /// anchored on its fetched start, the rule's DTSTART, even where Graph's
+    /// range start is earlier; one whose start cannot be read, or that does
+    /// not recur, is refused. The rule it reads, sent back, is an echo that
+    /// leaves the recurrence out of the PATCH.
     #[test]
     fn graph_event_patch_recurrence_without_start_is_anchored_or_refused() {
         let patch = recurrence_patch("FREQ=DAILY;COUNT=3", None);
 
-        let existing = existing_series("2026-05-04");
+        let existing = existing_series("2026-05-01");
+        let fetched = GraphDateTime {
+            date_time: Some("2026-05-04T09:00:00".to_string()),
+            time_zone: Some("UTC".to_string()),
+        };
         let series = CurrentSeries {
             recurrence: Some(&existing),
-            time_zone: None,
-            ..CurrentSeries::default()
+            time_zone: Some("UTC"),
+            start: Some(&fetched),
+            is_all_day: Some(false),
         };
 
         let anchored = graph_event_from_patch(&patch, series).expect("series start anchors");
         assert_eq!(range_start(&anchored), Some("2026-05-04"));
+
+        let unreadable = CurrentSeries {
+            start: None,
+            ..series
+        };
+        let error = graph_event_from_patch(&patch, unreadable)
+            .expect_err("a replacement with no readable DTSTART must be refused");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+
+        let echo = graph_event_from_patch(
+            &recurrence_patch(
+                &rrule_from_graph(&existing).expect("stored rule projects"),
+                None,
+            ),
+            unreadable,
+        )
+        .expect("an echo needs no anchor");
+        let value = serde_json::to_value(&echo).expect("patch json");
+        assert!(value.get("recurrence").is_none());
+
+        // Graph defaults an omitted relative index to "first"; the projected
+        // rule reads as every Monday of November, which this writer refuses
+        // to produce, yet sent back it is still an echo, before and after
+        // the fetch.
+        let mut november = existing_series("2026-11-02");
+        if let Some(pattern) = november.pattern.as_mut() {
+            pattern.kind = Some("relativeYearly".to_string());
+            pattern.month = Some(11);
+            pattern.days_of_week = Some(vec!["monday".to_string()]);
+        }
+        let read_back = rrule_from_graph(&november).expect("stored rule projects");
+        let echo_patch = recurrence_patch(&read_back, None);
+        assert!(
+            prevalidate_patch_recurrence(echo_patch.recurrence.as_ref().expect("recurrence"))
+                .is_ok()
+        );
+        let echo = graph_event_from_patch(
+            &echo_patch,
+            CurrentSeries {
+                recurrence: Some(&november),
+                ..unreadable
+            },
+        )
+        .expect("an echo the writer could not produce");
+        let value = serde_json::to_value(&echo).expect("patch json");
+        assert!(value.get("recurrence").is_none());
 
         let error = graph_event_from_patch(&patch, CurrentSeries::default())
             .expect_err("no start and no series start must be refused");
@@ -2927,7 +3021,7 @@ mod tests {
     /// occurrence on its date starts after ends the range the day before: a
     /// 10:00 Oslo series cut at 09:59:59 local stops on the 14th. A patch
     /// that moves no start reads the series' time of day from the fetched
-    /// start; without it, only a cutoff that decides nothing is written.
+    /// start; without it, the replacement has no DTSTART and is refused.
     #[test]
     fn a_restated_timed_until_ends_on_the_last_date_it_admits() {
         let oslo = {
@@ -2972,21 +3066,26 @@ mod tests {
             ..read
         };
         let error = graph_event_from_patch(&restated("FREQ=DAILY;UNTIL=20260315T085959Z"), unread)
-            .expect_err("an unknown start clock cannot place the cutoff");
+            .expect_err("an unknown start cannot anchor the replacement");
         assert_eq!(
             error.kind(),
             &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
         );
         // 2026-03-15 is a Sunday; a Monday-only series has nothing to cut.
         assert_eq!(
-            end("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260315T050000Z", unread).as_deref(),
+            end("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260315T050000Z", read).as_deref(),
             Some("2026-03-15")
         );
         // An all-day series starts at midnight, so any cutoff on a date
         // keeps it.
+        let all_day_start = GraphDateTime {
+            date_time: Some("2026-03-02T00:00:00.0000000".to_string()),
+            time_zone: Some("UTC".to_string()),
+        };
         let all_day = CurrentSeries {
             is_all_day: Some(true),
-            ..unread
+            start: Some(&all_day_start),
+            ..read
         };
         assert_eq!(
             end("FREQ=DAILY;UNTIL=20260315T000000", all_day).as_deref(),
@@ -3022,11 +3121,8 @@ mod tests {
             }),
             ..utc_start(start)
         };
-        // A caller's start always holds an occurrence once an off-pattern
-        // start is refused, so a new rule's empty range is met through a
-        // stored range start, which a startless restatement keeps: Graph
-        // holds this Monday series from a Tuesday range start, its event
-        // starting on the first Monday.
+        // Graph holds this Monday series from a Tuesday range start, its
+        // event starting on the first Monday.
         let mut tuesday = existing_series("2026-03-03");
         if let Some(pattern) = tuesday.pattern.as_mut() {
             pattern.kind = Some("weekly".to_string());
@@ -3065,9 +3161,15 @@ mod tests {
                 "{rrule}"
             );
         }
+        // A replacement is anchored on the event's own Monday, never on the
+        // earlier stored Tuesday, from which Graph could count meetings the
+        // rule does not have.
         let patch = graph_event_from_patch(&restate("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260309"), stored)
             .expect("the range reaches a Monday");
-        assert_eq!(range_start(&patch), Some("2026-03-03"));
+        assert_eq!(range_start(&patch), Some("2026-03-09"));
+        let patch = graph_event_from_patch(&restate("FREQ=WEEKLY;BYDAY=MO;COUNT=2"), stored)
+            .expect("a counted replacement");
+        assert_eq!(range_start(&patch), Some("2026-03-09"));
         // Restated to Wednesdays without a start, the series would lose its
         // Monday meeting: refused, though the patch moved no start.
         let error = graph_event_from_patch(&restate("FREQ=WEEKLY;BYDAY=WE"), stored)
@@ -3076,8 +3178,8 @@ mod tests {
             error.kind(),
             &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
         );
-        // Graph may hold the event start itself off its pattern; the stored
-        // series already lacks that meeting, so echoing the rule is written.
+        // Graph may hold the event start itself off its pattern; the rule
+        // the consumer reads, sent back, is an echo the PATCH leaves out.
         let tuesday_start = GraphDateTime {
             date_time: Some("2026-03-03T12:00:00".to_string()),
             time_zone: Some("UTC".to_string()),
@@ -3086,13 +3188,14 @@ mod tests {
             start: Some(&tuesday_start),
             ..stored
         };
-        graph_event_from_patch(&restate("FREQ=WEEKLY;BYDAY=MO"), off_pattern)
+        let echo = graph_event_from_patch(&restate("FREQ=WEEKLY;BYDAY=MO"), off_pattern)
             .expect("an echo over a start Graph never held as a meeting");
-        // With no event start to protect, a range holding no selected date
-        // is the new rule's emptiness: Tuesday to Wednesday holds no Monday.
+        let value = serde_json::to_value(&echo).expect("patch json");
+        assert!(value.get("recurrence").is_none());
+        // A replacement over that Tuesday start would drop it.
         let error =
-            graph_event_from_patch(&restate("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260304"), off_pattern)
-                .expect_err("Tuesday to Wednesday holds no Monday");
+            graph_event_from_patch(&restate("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260309"), off_pattern)
+                .expect_err("the Tuesday start is no Monday");
         assert_eq!(
             error.kind(),
             &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
@@ -3244,16 +3347,20 @@ mod tests {
         assert!(value.get("recurrence").is_none());
     }
 
-    /// Through `update` itself: the series start comes off the fetched
-    /// event and reaches the PATCH body on the wire.
+    /// Through `update` itself: a replacement rule is anchored on the
+    /// fetched event's start, its DTSTART, which reaches the PATCH body on
+    /// the wire. The stored range start (a Friday here) is earlier, and
+    /// anchoring there would let Graph add meetings before the event start.
     #[tokio::test]
     async fn update_anchors_a_startless_recurrence_patch_on_the_series_start() {
         let current = json!({
             "id": "e1",
             "changeKey": "ck1",
+            "originalStartTimeZone": "UTC",
+            "start": {"dateTime": "2026-05-04T09:00:00.0000000", "timeZone": "UTC"},
             "recurrence": {
                 "pattern": {"type": "daily", "interval": 1},
-                "range": {"type": "noEnd", "startDate": "2026-05-04"}
+                "range": {"type": "noEnd", "startDate": "2026-05-01"}
             }
         });
         let (account, script) = scripted_search_account_pages(vec![current, json!({})]);

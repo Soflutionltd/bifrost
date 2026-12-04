@@ -2365,7 +2365,10 @@ edits stay available. The PATCH carries the etag of the snapshot that passed
 as `If-Match`, so a change landing after the read is a conflict. A caller
 `expected_version` the read already proves stale is a `ConcurrencyConflict`
 before any write is sent. A parameter on the RRULE, or a parameter with no
-`=`, also counts as not carried. With a move, the source is checked before the move
+`=`, also counts as not carried, and so does an RDATE/EXDATE parameter other
+than one single-valued `TZID` and one `VALUE` (an `X-` parameter, a repeated
+`TZID`, `VALUE=DATE-TIME,DATE-TIME`): its values still read, but the writer
+would emit the line without it. This is CalDAV's rule. With a move, the source is checked before the move
 and the move response, which is the destination resource, is checked again and
 supplies the `If-Match`; a refusal there reports through the partial-commit
 path, since the move has committed.

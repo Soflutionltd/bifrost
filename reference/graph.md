@@ -527,9 +527,26 @@ takes from `DTSTART` (the weekday, the day of month, the month) come from the
 event start; a timed `UNTIL` becomes the inclusive local end date in the
 event's zone (see the cutoff rule below); and `WKST` is carried
 as `firstDayOfWeek` on weekly patterns. The range `startDate` is the series'
-local start date. A recurrence patch with no `start` anchors on the series' own
-range start, read from the event fetched for the update; on an event that does
-not recur yet it is `Unsupported`, since its UTC-normalised start can sit on a
+local start date. A recurrence patch with no `start` on an event that already
+recurs is one of two things, decided on the rule text. When its RRULE equals
+the rule a consumer reads for the stored series (parts in any order, `BYDAY`
+as a set, numbers by value, `INTERVAL=1` and `WKST=MO` as the defaults they
+are, no part named twice), it is an echo: the PATCH leaves `recurrence` out and
+Graph keeps the series as it holds it, range start and interval phase included,
+so an Outlook user editing a series' title never has its schedule rewritten or
+refused. Any other rule replaces the series and is anchored on the fetched
+event's start, the rule's DTSTART, dated in the series zone and decoded under
+the event's fetched all-day mode; never on the stored range start, which Graph
+may hold earlier than the event start, where Graph would then add meetings the
+rule does not have, push the first meeting out of a `COUNT`, and take pattern
+defaults and the interval phase from the wrong date. A fetched start that
+cannot be dated makes a replacement `Unsupported` rather than anchored on a
+guess, including on a series reporting no zone at all, whose UTC-read start
+has no knowable local date. The echo is recognised before the rule is
+compiled, both before the fetch (where only a malformed rule is refused) and
+after it, since Graph may hold a series in a shape this writer would refuse to
+produce (a relative yearly pattern with its `index` left to Graph's default
+reads back as every Monday of a month). On an event that does not recur yet a startless rule is `Unsupported`, since its UTC-normalised start can sit on a
 different day than the local one Graph wants and an empty `startDate` is never
 sent. A patch that moves `start` on a recurring event without restating the
 recurrence re-sends the event's own recurrence with the range start moved along;
@@ -583,19 +600,14 @@ occurrence is the first pattern date on or after `startDate`, so the meeting on
 the start would be silently dropped, RFC 5545 leaves an unsynchronized start
 undefined, and moving the start onto the pattern writes a start nobody asked
 for. The check ignores the interval and `firstDayOfWeek`, which only remove
-dates. The event start is the create's or patch's own `start`; a rule restated
-without one is checked against the fetched event's start in the series zone (a
-stored Monday series restated to Wednesdays is refused), not against the range
-start it is anchored on. That check is skipped when the stored pattern already
-cannot select the fetched start, since Graph then holds the series without that
-meeting and an echoed rule loses nothing, and when the fetched start's date
-cannot be read. A start-only move keeps Graph's pattern as held and is not
-checked. An end before the start is still refused first as
-`Request(Malformed)`, and so is a restated end before that fetched event
-start, even where the range holds a selected date, since it too drops the
-first meeting. An ordered range in which no date can carry an
-occurrence of the pattern (a Monday-only series restated from a stored Tuesday
-range start to the Wednesday after) is
+dates. The event start is the create's or patch's own `start`, or for a
+startless replacement the fetched start it is anchored on (a stored Monday
+series restated to Wednesdays is refused). An echo is not checked, so a rule
+sent back over a start its stored pattern already skips stands as Graph holds
+it. A start-only move keeps Graph's pattern as held and is not checked. An end
+before the start is still refused first as `Request(Malformed)`. An ordered
+range in which no date can carry an occurrence of the pattern (a Monday-only
+series from a Tuesday start to the Wednesday after) is
 refused too, since Outlook refuses a recurrence with no occurrence in its
 range: a new rule is `Unsupported` (RFC 5545 counts its start as an instance,
 which Graph cannot hold), and a start-only move that empties a stored

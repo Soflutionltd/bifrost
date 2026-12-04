@@ -509,25 +509,6 @@ written into a `draft_send` draft that carried no Message-ID, besides
 composed messages. An address literal should map to a known-valid domain
 (the account default's, else `localhost`), not to its stripped characters.
 
-## BUG-739 - A JMAP identity listing over the server limit has no reason of its own
-
-**Reported by:** T-jsub3 implementer, lateral (source-traced).
-
-JMAP cannot page an `ids: null` `Identity/get` (RFC 8621 defines no
-`Identity/query`), so a send on an account holding more identities than
-`maxObjectsInGet` now refuses `Unsupported(IdentitySelection)` with the
-server's `requestTooLarge` kept in the cause chain. Two gaps remain. The
-consumer sees the same `UnsupportedReason` as an ambiguous default, so a UI
-cannot say "this account has too many identities to list"; a distinct
-variant needs a persisted ordinal in
-`crates/sync/src/cursor/ledger_envelope.rs` beside the one in
-`crates/types/src/error/kind.rs`. And `identities_list`
-(`crates/jmap/src/sync/pim/settings.rs`) still reports the same server refusal
-as `Request(PayloadTooLarge)`, which reads as the caller sending too much
-rather than the account being unlistable; it would take that same new reason.
-Also, saehrimnir's `Identity/get` never enforces `maxObjectsInGet`, so no
-downstream test reaches either path.
-
 ## BUG-641 - JMAP duration grammar refuses week combinations RFC 8984 may allow
 
 **Reported by:** codex spar of T-jcal, lateral (unverified against the ABNF).
@@ -623,16 +604,19 @@ Exchange start-month phase model does not. A live write of such a series, read
 back with its occurrences, decides which phase Graph counts from, and then
 whether a phase-aware walk can refuse these too.
 
-## BUG-733 - A Graph rule restated without a start can add occurrences before the event start
+## BUG-751 - A Graph patch that flips isAllDay without a start sends the flag alone
 
-**Reported by:** T-graph3 (codex spar), lateral. Read from source, not run.
+**Reported by:** T-gmisc2 spar (codex), lateral. Read from source, not run.
 
-A recurrence patch that restates the rule without a `start` keeps the stored
-range start, which can lie before the event's own start. Graph then expands
-occurrences between the stored range start and the later event start that the
-series never held, and with `COUNT` those extra dates can push the original
-first meeting out of the counted set. The off-pattern check now judges the
-fetched event start; the range start itself is not re-anchored.
+A patch setting `is_all_day` (or an end-only patch whose end infers a mode
+change) with no `start` and `end` sends `isAllDay` alone
+(`graph_event_from_patch`, `crates/graph/src/account/calendar.rs`). Graph
+requires an all-day event's start and end at midnight in one zone, and the
+reverse change leaves the timed start and duration unspecified, so the write is
+refused by Graph or coerced into times nobody chose. A startless recurrence
+replacement in the same patch also judges a timed `UNTIL` against a midnight
+clock the patch never sends. Likely answer: refuse a mode change without both
+endpoints as `Request(Malformed)`, unless a complete conversion is defined.
 
 ## BUG-666 - A loss drained at detach before a queued reset is refused stale after it
 
@@ -657,22 +641,6 @@ drain opens a window for consumer backfill permits: `issue_backfill_permit`
 refuses while a current request stands, but a request detach already drained
 is invisible to it, so a permit issued in that window is handed the row past
 the hole (the drained discard revokes it only when it later deletes).
-
-## BUG-747 - A deferred or undelivered repair charges a lineage whose entry an operator took over
-
-**Reported by:** T-sync6 spar (codex), lateral. Read from source, not run.
-
-`apply_repair_resolutions` (`crates/sync/src/engine/writer/repair.rs`)
-charges a `Deferred` resolution, an undelivered `Recovered`, and an
-undelivered region `Replaced` through `DebtLedger::record_attempt`, which
-charges the key's lineage whatever the entry's policy. Waive or block child A
-while its repair is in flight, leave automatic sibling B one attempt from the
-cap, and A's deferral exhausts the lineage and blocks B: an operator's
-decision on one member spends the budget of members still being retried.
-Refused results already go through `DebtLedger::charge_refused`, which
-charges only an `Automatic` entry; the same rule would close these three, but
-a provider deferral is the account's own answer rather than a malformed one,
-so whether it should ever charge a non-automatic entry wants its own look.
 
 ## BUG-736 - An outstanding backfill discard request can outlive every owner in its attachment
 
@@ -739,21 +707,6 @@ VTIMEZONE is evaluated, both can read real instants. Separately, bifrost-jmap
 adds a duration's days to the written start wall clock while the shared
 `zoned_end` counts from the resolved start, so the two differ for a start
 written inside a DST gap; JMAP could use `RfcDuration` and `zoned_end`.
-
-## BUG-727 - A Google recurrence replacement drops parameters other than TZID and VALUE on RDATE and EXDATE
-
-**Reported by:** T-rdnorm implementer, lateral; narrowed by T-caldav2. Read from source, not run.
-
-`read_line` in `crates/google/src/account/calendar/recurrence.rs` keeps only
-TZID and VALUE on an RDATE/EXDATE line and does not count any other parameter
-(an `X-` one, a repeated `TZID`, a multi-valued `VALUE`) as a loss, so a
-recurrence replacement rewrites the line without it. The product question is
-settled by the CalDAV twin: the values still read, but the line counts as not
-carried whole and a recurrence replacement is refused (`has_only_params` in
-`crates/caldav/src/ical.rs`, called from `ical/recurrence_dates.rs`; the rule
-is in `reference/caldav.md`, RDATE and EXDATE values). Google already counts a
-parameter on RRULE as a loss; extend `lossy` to date lines the same way and
-state it in `reference/google.md`.
 
 ## BUG-731 - A DAV MOVE answered 207 Multi-Status with an unreadable body is taken as a committed move
 

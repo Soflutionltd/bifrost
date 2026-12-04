@@ -19,7 +19,8 @@
 //!
 //! A read reports whether the projection carried every line whole
 //! ([`Recurrence::lossy`]): a dropped value, a second RRULE, an EXRULE, a line
-//! of any other name or one that does not tokenise. A Google recurrence patch
+//! of any other name or one that does not tokenise, and an RDATE/EXDATE
+//! parameter other than one single-valued `TZID` and one `VALUE`. A Google recurrence patch
 //! replaces the whole array, so the update path refuses one over a lossy
 //! server state rather than delete what the projection could not show.
 
@@ -76,11 +77,40 @@ pub(super) fn read(lines: Option<&[String]>) -> Recurrence {
             DateProperty::Exdate => &mut out.exdate,
             _ => &mut out.rdate,
         };
+        if !has_only_date_params(&params) {
+            tracing::warn!(
+                line,
+                "Google recurrence line carries a parameter a replacement would not write back"
+            );
+            out.lossy = true;
+        }
         if !read_line(&params, values, property, target) {
             out.lossy = true;
         }
     }
     out
+}
+
+/// Whether a date line's parameters are at most one `TZID` and one `VALUE`,
+/// each single-valued: the only ones the shared writer emits. Anything else
+/// (an `X-` parameter, a repeated `TZID`, `VALUE=DATE-TIME,DATE-TIME`) the
+/// values still read past, but a replacement would rewrite the line without
+/// it, so the line is not carried whole. `param` alone would pass over a
+/// repeat silently. The same rule as CalDAV's.
+fn has_only_date_params(params: &[(&str, &str)]) -> bool {
+    let mut tzid = false;
+    let mut value = false;
+    params.iter().all(|(name, text)| {
+        let slot = if name.eq_ignore_ascii_case("TZID") {
+            &mut tzid
+        } else if name.eq_ignore_ascii_case("VALUE") {
+            &mut value
+        } else {
+            return false;
+        };
+        let first = !std::mem::replace(slot, true);
+        first && !text.contains(',')
+    })
 }
 
 /// Pushes the line's values; false when any of them was dropped.
@@ -356,6 +386,40 @@ mod tests {
         }
         assert!(!read(None).lossy);
         assert!(read(Some(&lines(&["RRULE;X-FOO=1:FREQ=DAILY"]))).lossy);
+    }
+
+    /// A date line's values read past a parameter the writer would not emit
+    /// back, but the line is then not carried whole.
+    #[test]
+    fn a_date_parameter_the_writer_drops_marks_it_lossy() {
+        for line in [
+            "EXDATE;X-ORIGIN=sync:20260330T090000Z",
+            "EXDATE;TZID=Europe/Oslo;TZID=Europe/Oslo:20260330T090000",
+            "RDATE;X-NOTE=x:20260330T090000Z",
+            "EXDATE;VALUE=DATE;value=DATE:20260330",
+        ] {
+            let read = read(Some(&lines(&[line])));
+            assert!(read.lossy, "{line:?}");
+            // The values themselves still read.
+            assert_eq!(read.exdate.len() + read.rdate.len(), 1, "{line:?}");
+        }
+        // A multi-valued VALUE is no value type at all, so that line's
+        // values are dropped as well.
+        assert!(
+            read(Some(&lines(&[
+                "EXDATE;VALUE=DATE-TIME,DATE-TIME:20260330T090000Z"
+            ])))
+            .lossy
+        );
+        for line in [
+            "EXDATE;TZID=Europe/Oslo;VALUE=DATE-TIME:20260330T090000",
+            "EXDATE;VALUE=DATE-TIME;TZID=Europe/Oslo:20260330T090000",
+            "EXDATE;VALUE=DATE:20260330",
+        ] {
+            let read = read(Some(&lines(&[line])));
+            assert!(!read.lossy, "{line:?}");
+            assert_eq!(read.exdate.len(), 1, "{line:?}");
+        }
     }
 
     #[test]

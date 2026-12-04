@@ -188,14 +188,6 @@ pub(crate) struct RecurrenceAnchor {
     pub(crate) zone: Option<TimeZone>,
     pub(crate) zone_name: Option<String>,
     pub(crate) clocks: Vec<civil::Time>,
-    /// The event start's date in the series zone, which RFC 5545 counts as
-    /// the series' first instance and which the written pattern must
-    /// therefore select. A caller's own start is that date. For a stored
-    /// series restated without a start it is the fetched event's start,
-    /// `None` when that date cannot be read or the stored pattern already
-    /// fails to select it: Graph holds the series without that meeting
-    /// already, so restating the rule loses nothing new.
-    pub(crate) instance: Option<civil::Date>,
 }
 
 /// The zone an existing series recurs in, as the event fetched for an update
@@ -258,7 +250,6 @@ impl RecurrenceAnchor {
             zone: resolve_time_zone(time.timezone().unwrap_or("UTC")),
             zone_name: None,
             clocks: vec![local.time()],
-            instance: Some(local.date()),
         })
     }
 
@@ -297,7 +288,6 @@ impl RecurrenceAnchor {
             zone: series.zone.clone(),
             zone_name: series.name.clone(),
             clocks,
-            instance: Some(start),
         };
         if time.is_all_day() {
             return Ok(anchor(local.date(), vec![civil::Time::midnight()]));
@@ -351,58 +341,102 @@ impl RecurrenceAnchor {
         Ok(anchor(first.date(), clocks))
     }
 
-    /// The anchor of a series a patch restates without moving its start: the
-    /// range start date Graph holds, and the start's time of day read from the
-    /// fetched event. `stored_start` is that event's start, a wall clock in
-    /// its own `timeZone` (UTC under the read's `Prefer`), turned into its
-    /// series-zone clock. An all-day series starts at midnight. A clock that
-    /// cannot be read is left empty, which refuses only a timed `UNTIL` it
-    /// would decide.
+    /// The anchor of a rule that replaces a stored series' rule without
+    /// moving its start: the fetched event's start, which is the rule's
+    /// DTSTART, read as its date and time of day in the series zone.
+    /// `stored_start` is that start, a wall clock in its own `timeZone` (UTC
+    /// under the read's `Prefer`). It is decoded under the event's fetched
+    /// all-day mode (`stored_all_day`), since that is how Graph wrote it;
+    /// `all_day` is the patch's effective mode, which only decides the clock
+    /// a timed `UNTIL` is judged against (midnight for all-day, none when a
+    /// stored all-day start turns timed).
     ///
-    /// The instance a restated rule must keep is the fetched event's start
-    /// date in the series zone, not the range start: Graph may hold a range
-    /// start its pattern does not select, and the event the consumer sees
-    /// then starts on the first occurrence. It is kept only where
-    /// `stored_pattern` may select it, so a rule echoed back over such a
-    /// series is not refused for a meeting Graph never held.
-    pub(crate) fn of_stored_series(
-        start: civil::Date,
+    /// The stored range start is not the anchor. Graph may hold one earlier
+    /// than the event start, and a replacement anchored there would let
+    /// Graph add occurrences between the two that the rule, counted from its
+    /// DTSTART, never has, push the first meeting out of a `COUNT`, and take
+    /// pattern defaults and the interval phase from the wrong date. `None`
+    /// when the start cannot be decoded: the caller refuses rather than
+    /// anchoring on a guess.
+    pub(crate) fn of_stored_start(
         series: &SeriesZone,
         zone_name: Option<String>,
-        stored_start: Option<(&str, Option<&str>)>,
-        stored_pattern: Option<&GraphRecurrencePattern>,
+        stored_start: (&str, Option<&str>),
+        stored_all_day: bool,
         all_day: bool,
-    ) -> Self {
-        let stored_local = if all_day {
-            stored_start
-                .and_then(|(value, _)| parse_start_date(value))
-                .map(|date| (date, civil::Time::midnight()))
+    ) -> Option<Self> {
+        let (value, zone) = stored_start;
+        let (date, clock) = if stored_all_day {
+            (parse_start_date(value)?, civil::Time::midnight())
         } else {
-            stored_start.and_then(|(value, zone)| {
-                let local: civil::DateTime = value.parse().ok()?;
-                let own = resolve_time_zone(zone?)?;
-                let instant = own.to_ambiguous_timestamp(local).unambiguous().ok()?;
-                let there = series.zone.as_ref()?.to_datetime(instant);
-                Some((there.date(), there.time()))
-            })
+            let local: civil::DateTime = value.parse().ok()?;
+            let own = resolve_time_zone(zone?)?;
+            let instant = own.to_ambiguous_timestamp(local).unambiguous().ok()?;
+            let there = series.zone.as_ref()?.to_datetime(instant);
+            (there.date(), there.time())
         };
         let clocks = if all_day {
             vec![civil::Time::midnight()]
+        } else if stored_all_day {
+            Vec::new()
         } else {
-            stored_local
-                .map(|(_, clock)| vec![clock])
-                .unwrap_or_default()
+            vec![clock]
         };
-        let instance = stored_local.map(|(date, _)| date).filter(|date| {
-            stored_pattern.is_some_and(|pattern| pattern_may_admit(pattern, *date) != Some(false))
-        });
-        Self {
-            start,
+        Some(Self {
+            start: date,
             zone: series.zone.clone(),
             zone_name,
             clocks,
-            instance,
+        })
+    }
+}
+
+/// Whether `requested` restates exactly the rule a consumer reads for
+/// `stored` ([`rrule_from_graph`]). Such an echo is not a replacement: the
+/// patch leaves the recurrence out and Graph keeps the series as it holds
+/// it, range start and interval phase included. Recompiling it would either
+/// re-anchor a series nobody asked to change or refuse it over a start the
+/// stored pattern already skips; an Outlook user editing a series' title
+/// expects its schedule untouched. Parts are compared by name, in any order,
+/// with `INTERVAL=1` and `WKST=MO` read as the RFC 5545 defaults they are,
+/// numbers by value and `BYDAY` as a set. A rule naming a part twice is never
+/// an echo.
+pub(crate) fn rrule_echoes(requested: &str, stored: &GraphRecurrence) -> bool {
+    fn parts(rule: &str) -> Option<std::collections::BTreeMap<String, String>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for part in rule.split(';').filter(|part| !part.is_empty()) {
+            let (name, value) = part.split_once('=')?;
+            let name = name.trim().to_ascii_uppercase();
+            if !seen.insert(name.clone()) {
+                return None;
+            }
+            let value = value.trim().to_ascii_uppercase();
+            let value = match name.as_str() {
+                "BYDAY" => {
+                    let mut days: Vec<&str> = value.split(',').collect();
+                    days.sort_unstable();
+                    days.dedup();
+                    days.join(",")
+                }
+                "INTERVAL" | "COUNT" | "BYMONTH" | "BYMONTHDAY" | "BYSETPOS" => {
+                    value.parse::<i64>().ok()?.to_string()
+                }
+                _ => value,
+            };
+            if (name == "INTERVAL" && value == "1") || (name == "WKST" && value == "MO") {
+                continue;
+            }
+            out.insert(name, value);
         }
+        Some(out)
+    }
+    let Some(projected) = rrule_from_graph(stored) else {
+        return false;
+    };
+    match (parts(requested), parts(&projected)) {
+        (Some(requested), Some(projected)) => requested == projected,
+        _ => false,
     }
 }
 
@@ -784,14 +818,6 @@ impl GraphRecurrenceRule {
                     "Graph recurrence UNTIL ends on {end}, before the series starts on {start}"
                 )));
             }
-            // A restated rule anchored on a stored range start can still end
-            // before the event's own later start, the first instance under
-            // RFC 5545: the same contradiction, one date further on.
-            if let Some(instance) = anchor.instance.filter(|instance| end < *instance) {
-                return Err(malformed_rrule(format!(
-                    "Graph recurrence UNTIL ends on {end}, before the event starts on {instance}"
-                )));
-            }
         }
         // Graph's first occurrence is the first pattern date on or after
         // `startDate`, so an event start the pattern cannot select (a
@@ -804,11 +830,9 @@ impl GraphRecurrenceRule {
         // cannot hold it. Interval and `firstDayOfWeek` only remove dates, so
         // `Some(false)` is a proof, not a guess. An inverted range is refused
         // first, as the caller's own contradiction.
-        if let Some(instance) = anchor.instance
-            && pattern_may_admit(&pattern, instance) == Some(false)
-        {
+        if pattern_may_admit(&pattern, start) == Some(false) {
             return Err(unexpressible(format!(
-                "Graph recurrence cannot hold the event start on {instance}, which its pattern \
+                "Graph recurrence cannot hold the event start on {start}, which its pattern \
                  does not select: Graph would begin the series on a later pattern date and drop \
                  that meeting"
             )));
@@ -861,7 +885,6 @@ pub(crate) fn graph_recurrence_from_rrule(
         zone: resolve_time_zone("UTC"),
         zone_name: None,
         clocks: vec![civil::Time::midnight()],
-        instance: Some(start),
     };
     graph_recurrence_rule(rrule)?.anchored(&anchor)
 }
@@ -1238,7 +1261,6 @@ mod tests {
             zone: Some(zone),
             zone_name: None,
             clocks: vec![clock.parse().expect("test clock")],
-            instance: Some(date("2026-01-05")),
         }
     }
 
@@ -1248,9 +1270,8 @@ mod tests {
 
     /// A caller's start the pattern cannot select would be written with that
     /// meeting dropped, since Graph begins at the next pattern date: refused.
-    /// A stored range start is Graph's own boundary and restates as is.
     #[test]
-    fn off_pattern_caller_start_is_refused_and_stored_start_is_not() {
+    fn off_pattern_start_is_refused() {
         // 2026-06-02 is a Tuesday, 2026-06-01 a Monday.
         for (rrule, start) in [
             ("FREQ=WEEKLY;BYDAY=MO", "2026-06-02"),
@@ -1277,31 +1298,16 @@ mod tests {
                 "{rrule} from {start}"
             );
         }
-        let stored = RecurrenceAnchor {
-            start: date("2026-06-02"),
-            zone: resolve_time_zone("UTC"),
-            zone_name: None,
-            clocks: vec![civil::Time::midnight()],
-            instance: None,
-        };
-        let restated = graph_recurrence_rule("FREQ=WEEKLY;BYDAY=MO")
-            .expect("rule parses")
-            .anchored(&stored)
-            .expect("a stored off-pattern range start restates");
-        assert_eq!(
-            restated.range.and_then(|range| range.start_date).as_deref(),
-            Some("2026-06-02")
-        );
         // An end before an off-pattern start stays the caller's malformed
         // range, not an unsupported start.
         assert!(matches!(
             graph_recurrence_from_rrule("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260601", "2026-06-02"),
             Err(RecurrenceRefusal::Malformed { .. })
         ));
-        // A stored range start bypasses the start check, so the month walk
-        // still decides it: February 2028 precedes the start and is no
-        // occurrence, so COUNT=1 reaches February 2029, which Graph would
-        // clamp, and a February 2027 range start reaches 2028 whole.
+        // The month walk decides an off-pattern start on its own: February
+        // 2028 precedes the start and is no occurrence, so COUNT=1 reaches
+        // February 2029, which Graph would clamp, and a February 2027 start
+        // reaches 2028 whole.
         assert!(check_absolute_series(date("2028-03-29"), 2, 12, 29, Some(1), None).is_err());
         assert!(check_absolute_series(date("2027-03-01"), 2, 12, 29, Some(1), None).is_ok());
     }
