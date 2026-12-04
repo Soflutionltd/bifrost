@@ -118,21 +118,36 @@ pub(crate) fn events_in_range(
         .await?;
         // The query selected matching occurrences but returns master ids.
         // Retain that decision when recurrence or timezone needs server context.
+        //
+        // A series travels whole: admitted when its master or any patched
+        // occurrence is, and then with every patched occurrence, in range or
+        // not. Filtering an exception out while keeping its master would let
+        // the consumer's expansion put the meeting back at the slot the
+        // exception moved it from.
         let events = hydrated
-            .events
+            .series
             .into_iter()
-            .filter(|event| range.admits(event))
+            .filter(|series| range_admits_series(&range, series))
+            .flat_map(Series::into_events)
             .map(|event| qualify_event(&calendars, event))
             .collect::<Vec<_>>();
         Ok(Page {
             truncated: false,
             items: events,
             next_cursor,
-            estimated_total: total,
+            // The server counts query hits, which are series; a series
+            // projects to one item per patched occurrence besides its master,
+            // so the count is not the item total the page promises.
+            estimated_total: None,
             failed_ids: calendars.qualify_all(hydrated.failed_ids),
             skipped_scopes: Vec::new(),
         })
     })
+}
+
+/// A series is in range when its master or any patched occurrence is.
+fn range_admits_series(range: &EventRange, series: &Series) -> bool {
+    range.admits(&series.master) || series.instances.iter().any(|event| range.admits(event))
 }
 
 fn range_filter(range: &EventRange) -> Result<QueryFilter<EventFilter>, AccountError> {
@@ -159,16 +174,36 @@ pub(crate) fn get(
         // cannot destroy a page of neighbours; with a page of one there is
         // no neighbour to protect, and swallowing the reason would leave
         // the caller with "no event" for an event the server did return.
+        let operation = AccountOperation::EventGet;
+        let (native, key) = split_occurrence_id(&event.0);
         let (raw, version) = get_raw_event(
             &calendars,
-            CalendarEventId::new(event.0),
-            AccountOperation::EventGet,
+            CalendarEventId::new(native),
+            &event.0,
+            operation,
         )
         .await?;
-        event_from_jmap(raw, AccountOperation::EventGet).map(|mut event| {
-            event.version = Some(version);
-            qualify_event(&calendars, event)
-        })
+        let projected = match key {
+            None => event_from_jmap(raw, operation)?,
+            // A listed occurrence id reads that occurrence alone. The series
+            // was returned but holds no patched occurrence under the key any
+            // more (excluded, reverted, or the series rebased): absent, as
+            // this client read it, so no consumer settles absence on it.
+            Some(key) => occurrence_from_jmap(&raw, key, operation)?.ok_or_else(|| {
+                let id = calendars.qualify(&event.0);
+                super::error::local_not_found(
+                    operation,
+                    bifrost_types::ResourceKind::Event,
+                    &id,
+                    bifrost_types::ErrorScope::Event {
+                        id: EventId(id.clone()),
+                    },
+                )
+            })?,
+        };
+        let mut projected = qualify_event(&calendars, projected);
+        projected.version = Some(version);
+        Ok(projected)
     })
 }
 
@@ -216,11 +251,14 @@ pub(crate) fn update(
     patch: EventPatch,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
+        let operation = AccountOperation::EventUpdate;
+        refuse_occurrence_write(&calendars, &event, operation)?;
         let expected = super::mutation::caller_state(
             patch.expected_version.as_ref(),
-            AccountOperation::EventUpdate,
+            operation,
             calendars.id().as_str(),
-        )?;
+        )?
+        .map(str::to_owned);
         let id = CalendarEventId::new(event.0);
         // A patch that changes only the recurrence rule carries neither the
         // event start nor its all-day flag, yet `UNTIL` conversion and the
@@ -231,12 +269,37 @@ pub(crate) fn update(
         // participant beside the attendees, so writing the attendee list as a
         // whole-map replacement without carrying the owner over would silently
         // delete the organizer from the event.
-        let context = if event_patch_needs_current(&patch) {
-            let (raw, _) =
-                get_raw_event(&calendars, id.clone(), AccountOperation::EventUpdate).await?;
-            event_context_from_patch(&patch, Some(&raw))
+        //
+        // A patch that writes the series start, zone, all-day mode,
+        // recurrence, locations or attendees also needs the read to know
+        // whether the stored series holds patched occurrences that write
+        // would rebase or orphan (`patch_disturbs_occurrences`). The decision
+        // rides on what that read saw, so the write is pinned to the read's
+        // state: a caller version that differs is a conflict before any
+        // decision, and without one the read's state guards the /set.
+        let current = if event_patch_needs_current(&patch) || event_patch_touches_series(&patch) {
+            let (raw, version) =
+                get_raw_event(&calendars, id.clone(), id.as_str(), operation).await?;
+            let read_state = version
+                .expected_jmap_state(calendars.id().as_str(), operation)?
+                .to_owned();
+            if let Some(expected) = expected.as_deref()
+                && expected != read_state
+            {
+                return Err(super::error::concurrency_conflict(
+                    operation,
+                    "the event changed since the caller's version; read it again before editing"
+                        .into(),
+                ));
+            }
+            Some((raw, read_state))
         } else {
-            event_context_from_patch(&patch, None)
+            None
+        };
+        let context = event_context_from_patch(&patch, current.as_ref().map(|(raw, _)| raw));
+        let expected = match &current {
+            Some((_, read_state)) if !read_state.is_empty() => Some(read_state.clone()),
+            _ => expected,
         };
         if let Some(recurrence) = &patch.recurrence {
             validate_shared_recurrence(
@@ -249,8 +312,15 @@ pub(crate) fn update(
         if let Some(attendees) = &patch.attendees {
             validate_shared_attendees(attendees, AccountOperation::EventUpdate)?;
         }
-        let jmap_patch =
-            jmap_patch_from_event_patch(&patch, &context, AccountOperation::EventUpdate)?;
+        let jmap_patch = jmap_patch_from_event_patch(&patch, &context, operation)?;
+        if let Some((raw, _)) = &current
+            && patch_disturbs_occurrences(&jmap_patch, raw)
+        {
+            return Err(unsupported(
+                operation,
+                "this JMAP series holds edited occurrences that changing its start, time zone, all-day mode, recurrence, locations or attendees would undo",
+            ));
+        }
         let mut set = CalendarEventSet::new();
         if let Some(state) = expected {
             set = set.if_in_state(state);
@@ -282,6 +352,7 @@ pub(crate) fn delete_if_version(
     expected_version: Option<bifrost_types::ServerVersion>,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
+        refuse_occurrence_write(&calendars, &event, AccountOperation::EventDelete)?;
         let expected = super::mutation::caller_state(
             expected_version.as_ref(),
             AccountOperation::EventDelete,
@@ -305,6 +376,32 @@ pub(crate) fn delete_if_version(
             AccountOperation::EventDelete,
         ))
     })
+}
+
+/// A write naming a patched occurrence (`{native}#{key}`, minted by the
+/// listing lanes) is refused before any I/O. Sent as it is, the id names no
+/// JMAP object, and the server's `notFound` would read to the consumer as the
+/// occurrence being gone; sent as its master id, an update or RSVP would edit
+/// every occurrence and a delete would remove the series. A real per-occurrence write goes through
+/// `recurrenceOverrides/{key}` pointers, and a correct per-occurrence delete
+/// must tell a rule-generated occurrence (exclude it) from an added one
+/// (remove the entry), which needs RRULE expansion this crate does not do.
+fn refuse_occurrence_write(
+    calendars: &CalendarRoute,
+    event: &EventId,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    if split_occurrence_id(&event.0).1.is_none() {
+        return Ok(());
+    }
+    Err(super::error::unsupported_error(
+        operation,
+        Some(bifrost_types::ErrorScope::Event {
+            id: EventId(calendars.qualify(&event.0)),
+        }),
+        bifrost_types::UnsupportedReason::OperationUnavailable,
+        "JMAP cannot yet write a single edited occurrence of a recurring event; write the series instead",
+    ))
 }
 
 /// The per-item refusal adapter for a write to one event, scoped to its
@@ -353,6 +450,7 @@ pub(crate) fn rsvp_if_version(
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
         let operation = AccountOperation::EventRsvp;
+        refuse_occurrence_write(&calendars, &event, operation)?;
         let expected = super::mutation::caller_state(
             expected_version.as_ref(),
             operation,
@@ -360,7 +458,8 @@ pub(crate) fn rsvp_if_version(
         )?
         .map(str::to_owned);
         let id = CalendarEventId::new(event.0);
-        let (current, version) = get_raw_event(&calendars, id.clone(), operation).await?;
+        let (current, version) =
+            get_raw_event(&calendars, id.clone(), id.as_str(), operation).await?;
         let read_state = version.expected_jmap_state(calendars.id().as_str(), operation)?;
         if read_state.is_empty() {
             return Err(super::error::contract_violation(
@@ -473,12 +572,9 @@ pub(crate) fn search(
         // pages it receives, and no total is the honest answer then. The
         // cursor stays live either way - it addresses the server-side result
         // set, and a page whose every hit was cancelled is legitimately empty
-        // with more pages behind it.
-        let reported_total = if request.include_cancelled {
-            total
-        } else {
-            None
-        };
+        // with more pages behind it. The count is not reported in any case:
+        // it counts series, and a series projects to one item per patched
+        // occurrence besides its master.
         let next_cursor = super::page_cursor::bind_account(
             CalendarPages::next_cursor(
                 cursor.as_ref(),
@@ -501,9 +597,15 @@ pub(crate) fn search(
             AccountOperation::EventSearch,
         )
         .await?;
+        // Search rows are lookup hits, not a placement view (the range lane
+        // is that), so the cancelled filter applies per row: a cancelled
+        // patched occurrence is dropped and its master is left as the server
+        // holds it, never given a synthetic EXDATE that a later write could
+        // carry back to the server.
         let events = hydrated
-            .events
+            .series
             .into_iter()
+            .flat_map(Series::into_events)
             .filter(|event| request.include_cancelled || event.status != EventStatus::Cancelled)
             .map(|event| qualify_event(&calendars, event))
             .collect();
@@ -511,17 +613,18 @@ pub(crate) fn search(
             truncated: false,
             items: events,
             next_cursor,
-            estimated_total: reported_total,
+            estimated_total: None,
             failed_ids: calendars.qualify_all(hydrated.failed_ids),
             skipped_scopes: Vec::new(),
         })
     })
 }
 
-/// The result of hydrating a page of event ids: the events that
-/// materialized, plus every submitted id that did not produce one.
+/// The result of hydrating a page of event ids: the series that
+/// materialized (each a master and its patched occurrences), plus every
+/// submitted id that did not produce one.
 struct HydratedEvents {
-    events: Vec<CalendarEvent>,
+    series: Vec<Series>,
     failed_ids: Vec<String>,
 }
 
@@ -535,7 +638,7 @@ async fn get_events(
 ) -> Result<HydratedEvents, AccountError> {
     if ids.is_empty() {
         return Ok(HydratedEvents {
-            events: Vec::new(),
+            series: Vec::new(),
             failed_ids: Vec::new(),
         });
     }
@@ -561,7 +664,7 @@ async fn get_events(
         in_calendar,
         operation,
     );
-    for event in &mut hydrated.events {
+    for event in hydrated.series.iter_mut().flat_map(Series::events_mut) {
         event.version = Some(version.clone());
     }
     Ok(hydrated)
@@ -573,9 +676,10 @@ async fn get_events(
 /// Two distinct losses land in the same lane. An id the server answered in
 /// neither `list` nor `notFound` has simply vanished from the page, the
 /// shape `contacts.rs::reconcile_cards` exists to prevent: read as absence
-/// it looks like a deletion. And an event `event_from_jmap` refuses - a
-/// modified recurrence override, multiple or excluded recurrence rules, an
-/// unknown participant role - is a resource the provider fetched but could
+/// it looks like a deletion. And an event `series_from_jmap` refuses -
+/// multiple or excluded recurrence rules, an unknown participant role, a
+/// patched occurrence that does not project (which fails its whole series,
+/// under the master id) - is a resource the provider fetched but could
 /// not materialize, which is precisely what `Page::failed_ids` is for.
 /// Before this, one such event anywhere in the queried window failed the
 /// entire call, permanently, because the event does not go away.
@@ -601,7 +705,7 @@ fn reconcile_events(
             .map(CalendarEventId::into_string)
             .filter(|id| !id.is_empty())
     });
-    let mut events = Vec::new();
+    let mut series = Vec::new();
     let mut failed_ids = Vec::new();
     for (id, answer) in answers {
         match answer {
@@ -614,13 +718,15 @@ fn reconcile_events(
                         continue;
                     }
                 }
-                match event_from_jmap(event, operation) {
-                    Ok(mut event) => {
+                match series_from_jmap(event, operation) {
+                    Ok(mut projected) => {
                         if let Some(calendar) = in_calendar {
-                            event.calendar_id = bifrost_types::CalendarId(calendar.to_owned());
-                            event.provenance.calendar_native = Some(calendar.to_owned());
+                            for event in projected.events_mut() {
+                                event.calendar_id = bifrost_types::CalendarId(calendar.to_owned());
+                                event.provenance.calendar_native = Some(calendar.to_owned());
+                            }
                         }
-                        events.push(event);
+                        series.push(projected);
                     }
                     Err(_) => failed_ids.push(id),
                 }
@@ -628,7 +734,7 @@ fn reconcile_events(
             _ => failed_ids.push(id),
         }
     }
-    HydratedEvents { events, failed_ids }
+    HydratedEvents { series, failed_ids }
 }
 
 enum Membership {
@@ -676,9 +782,12 @@ fn in_view(event: &JmapCalendarEvent, in_calendar: Option<&str>) -> Membership {
     }
 }
 
+/// `consumer_native` is the native id the caller asked about, which names the
+/// error scope: the wire `id` itself, or a patched occurrence of it.
 async fn get_raw_event(
     calendars: &CalendarRoute,
     id: CalendarEventId,
+    consumer_native: &str,
     operation: AccountOperation,
 ) -> Result<(JmapCalendarEvent, bifrost_types::ServerVersion), AccountError> {
     let response = calendars
@@ -692,7 +801,7 @@ async fn get_raw_event(
     );
     let not_found = response.not_found().contains(&id);
     let answer_context = response.answer_context;
-    let consumer_id = calendars.qualify(id.as_str());
+    let consumer_id = calendars.qualify(consumer_native);
     super::single_get::require_one(
         response.into_list(),
         |event| event.id().is_some_and(|returned| returned == id),

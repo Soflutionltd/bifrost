@@ -810,6 +810,19 @@ pub(crate) fn pim_departed(
     id: &str,
     scope: ErrorScope,
 ) -> AccountError {
+    local_not_found(operation, what, id, scope)
+}
+
+/// A scoped `NotFound` this client concluded itself (`AbsenceEvidence::Local`)
+/// rather than one the server answered: a departed share, or a patched
+/// occurrence its returned series no longer holds.
+#[must_use]
+pub(crate) fn local_not_found(
+    operation: AccountOperation,
+    what: ResourceKind,
+    id: &str,
+    scope: ErrorScope,
+) -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what,
         id: Some(id.to_string()),

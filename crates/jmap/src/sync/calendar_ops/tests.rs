@@ -139,6 +139,7 @@ async fn single_event_reads_correlate_identity_and_reject_unanswered_ids() {
     let event = get_raw_event(
         &account,
         CalendarEventId::new("e2"),
+        "e2",
         AccountOperation::EventGet,
     )
     .await
@@ -149,9 +150,14 @@ async fn single_event_reads_correlate_identity_and_reject_unanswered_ids() {
         AccountOperation::EventUpdate,
         AccountOperation::EventRsvp,
     ] {
-        let error = get_raw_event(&account, CalendarEventId::new("absent"), operation)
-            .await
-            .expect_err("unrelated events do not answer this id");
+        let error = get_raw_event(
+            &account,
+            CalendarEventId::new("absent"),
+            "absent",
+            operation,
+        )
+        .await
+        .expect_err("unrelated events do not answer this id");
         assert_eq!(
             error.kind(),
             &AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::PartialResponse,)
@@ -542,11 +548,12 @@ async fn wrong_event_version_kind_is_refused_before_io() {
 }
 
 /// BITES the server-side calendar condition. A requested calendar is an
-/// `inCalendar` condition on the query, so the server's total is this
-/// calendar's total (here 0, against 9 unfiltered) and is reported.
-/// Dropping the condition from the wire reports the account-wide 9.
+/// `inCalendar` condition on the query, so the filtered walk matches nothing
+/// here while the unfiltered one matches two. Dropping the condition from the
+/// wire returns the account-wide hits. No total is reported either way: the
+/// server counts series, and a series can project to several items.
 #[tokio::test]
-async fn a_calendar_filtered_search_reports_the_server_total() {
+async fn a_calendar_filtered_search_sends_the_condition_and_reports_no_total() {
     let unfiltered = search(
         search_account(),
         EventSearchRequest {
@@ -557,7 +564,7 @@ async fn a_calendar_filtered_search_reports_the_server_total() {
     .await
     .expect("search");
     assert_eq!(unfiltered.items.len(), 2);
-    assert_eq!(unfiltered.estimated_total, Some(9));
+    assert_eq!(unfiltered.estimated_total, None);
 
     let filtered = search(
         search_account(),
@@ -570,7 +577,7 @@ async fn a_calendar_filtered_search_reports_the_server_total() {
     .await
     .expect("search");
     assert!(filtered.items.is_empty());
-    assert_eq!(filtered.estimated_total, Some(0));
+    assert_eq!(filtered.estimated_total, None);
 }
 
 /// On a colleague's calendar the requested calendar arrives native and the
@@ -1138,6 +1145,8 @@ struct ScriptedQueryTransport {
     identity: &'static str,
     /// The `isOrigin` every hydrated event carries.
     is_origin: bool,
+    /// The `recurrenceOverrides` every hydrated event carries, if any.
+    overrides: Option<Value>,
 }
 
 impl ScriptedQueryTransport {
@@ -1148,7 +1157,13 @@ impl ScriptedQueryTransport {
             created: None,
             identity: "MAILTO:attendee@EXAMPLE.test",
             is_origin: false,
+            overrides: None,
         }
+    }
+
+    fn with_overrides(mut self, overrides: Value) -> Self {
+        self.overrides = Some(overrides);
+        self
     }
 
     fn with_origin(mut self) -> Self {
@@ -1228,7 +1243,7 @@ impl crate::test_wire::ServerDouble for ScriptedQueryTransport {
                     .expect("ids")
                     .iter()
                     .map(|id| {
-                        json!({
+                        let mut event = json!({
                             "id": id,
                             "calendarIds": {"cal": true},
                             "isOrigin": self.is_origin,
@@ -1240,7 +1255,11 @@ impl crate::test_wire::ServerDouble for ScriptedQueryTransport {
                                 "roles": {"attendee": true},
                                 "participationStatus": "needs-action"
                             }}
-                        })
+                        });
+                        if let Some(overrides) = &self.overrides {
+                            event["recurrenceOverrides"] = overrides.clone();
+                        }
+                        event
                     })
                     .collect();
                 json!({
@@ -2055,48 +2074,413 @@ fn typed_time_patches_own_the_wire_mode_without_a_sibling_flag() {
     }
 }
 
-#[test]
-fn a_modified_recurrence_override_is_not_silently_discarded() {
-    let overrides: Map<String, Value> = serde_json::from_value(json!({
-        "2026-06-03T12:00:00": {"title": "moved"}
+/// A weekly series in Oslo with one retitled occurrence, one moved and
+/// lengthened, one answered by a single attendee, and one exclusion.
+fn edited_series() -> JmapCalendarEvent {
+    jmap_event(json!({
+        "id": "e1",
+        "uid": "series-uid",
+        "calendarIds": {"cal": true},
+        "title": "Shift",
+        "start": "2026-06-01T09:00:00",
+        "timeZone": "Europe/Oslo",
+        "duration": "PT1H",
+        "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly"}],
+        "participants": {
+            "p1": {"@type": "Participant", "email": "a@example.test",
+                "calendarAddress": "mailto:a@example.test",
+                "roles": {"attendee": true}, "participationStatus": "accepted"}
+        },
+        "recurrenceOverrides": {
+            "2026-06-08T09:00:00": {"title": "Swapped shift"},
+            "2026-06-15T09:00:00": {"start": "2026-06-16T14:00:00", "duration": "PT2H"},
+            "2026-06-22T09:00:00": {"participants/p1/participationStatus": "declined",
+                "uid": "ignored", "recurrenceRules": null},
+            "2026-06-29T09:00:00": {"excluded": true}
+        }
     }))
-    .expect("overrides");
-    assert_eq!(
-        recurrence_dates_from_overrides(Some(&overrides)),
-        Err(
-            "a modified JMAP recurrence override cannot be represented by the shared recurrence model"
-        )
-    );
-
-    // Pure exclusions and pure additions still project.
-    let plain: Map<String, Value> = serde_json::from_value(json!({
-        "2026-06-04T12:00:00": {"excluded": true},
-        "2026-06-05T12:00:00": {}
-    }))
-    .expect("overrides");
-    let (rdate, exdate) =
-        recurrence_dates_from_overrides(Some(&plain)).expect("representable overrides");
-    assert_eq!(rdate, vec!["2026-06-05T12:00:00".to_string()]);
-    assert_eq!(exdate, vec!["2026-06-04T12:00:00".to_string()]);
 }
 
+fn oslo(value: &str) -> EventTime {
+    EventTime::from_observed(
+        shared_time_from_jmap(value, false),
+        Some("Europe/Oslo".into()),
+    )
+    .converted(false)
+}
+
+/// BITES the projection of patched overrides (bz bifrost#18): each edited
+/// occurrence is its own event under `{native}#{key}`, inheriting the master
+/// and taking the key as its start unless the patch moves it, while the
+/// master keeps its rule and the exclusion. Restricted pointers are ignored.
 #[test]
-fn a_modified_override_fails_event_hydration() {
-    let event = JmapCalendarEvent {
-        properties: serde_json::from_value(json!({
+fn patched_overrides_project_as_occurrences_of_their_series() {
+    let series = series_from_jmap(edited_series(), AccountOperation::EventsInRange)
+        .expect("an edited series projects");
+    assert_eq!(series.master.id.0, "e1");
+    assert_eq!(series.master.title.as_deref(), Some("Shift"));
+    assert!(series.master.recurrence.rrule.is_some());
+    assert_eq!(series.master.recurrence.exdate, ["2026-06-29T09:00:00"]);
+    assert!(series.master.recurrence.rdate.is_empty());
+
+    let ids = series
+        .instances
+        .iter()
+        .map(|event| event.id.0.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        [
+            "e1#2026-06-08T09:00:00",
+            "e1#2026-06-15T09:00:00",
+            "e1#2026-06-22T09:00:00"
+        ]
+    );
+    for (event, key) in series.instances.iter().zip([
+        "2026-06-08T09:00:00",
+        "2026-06-15T09:00:00",
+        "2026-06-22T09:00:00",
+    ]) {
+        assert_eq!(event.native_id, "e1");
+        assert_eq!(event.provenance.native, "e1");
+        assert_eq!(event.uid.as_deref(), Some("series-uid"));
+        assert_eq!(event.recurrence.recurrence_id.as_deref(), Some(key));
+        assert!(event.recurrence.rrule.is_none());
+        assert!(event.recurrence.exdate.is_empty());
+    }
+
+    let retitled = &series.instances[0];
+    assert_eq!(retitled.title.as_deref(), Some("Swapped shift"));
+    assert_eq!(retitled.start, oslo("2026-06-08T09:00:00"));
+    assert_eq!(retitled.end, Some(oslo("2026-06-08T10:00:00")));
+
+    let moved = &series.instances[1];
+    assert_eq!(moved.title.as_deref(), Some("Shift"));
+    assert_eq!(moved.start, oslo("2026-06-16T14:00:00"));
+    assert_eq!(moved.end, Some(oslo("2026-06-16T16:00:00")));
+
+    let answered = &series.instances[2];
+    assert_eq!(answered.attendees[0].status, RsvpStatus::Declined);
+    assert_eq!(series.master.attendees[0].status, RsvpStatus::Accepted);
+}
+
+/// An exception that cannot be projected fails its whole series: a master
+/// without it would expand a meeting back into the slot it was moved from.
+#[test]
+fn an_unprojectable_occurrence_fails_its_series() {
+    for overrides in [
+        json!({"2026-06-08T09:00:00": {"excluded": true, "title": "moved"}}),
+        json!({"2026-06-08T09:00:00": {"start": null}}),
+        json!({"2026-06-08T09:00:00": {"locations/none/name": "Room"}}),
+        json!({"2026-06-08T09:00:00": {"title~2": "bad escape"}}),
+        json!({"not-a-date": {"title": "x"}}),
+        json!({"2026-06-08T09:00:00": "not an object"}),
+        json!("not a map"),
+    ] {
+        let event = jmap_event(json!({
             "id": "e1",
             "start": "2026-06-01T09:00:00",
             "duration": "PT1H",
-            "recurrenceOverrides": {"2026-06-03T09:00:00": {"title": "moved"}}
+            "recurrenceOverrides": overrides
+        }));
+        let error = series_from_jmap(event, AccountOperation::EventGet)
+            .expect_err("the series must fail whole");
+        assert_eq!(
+            *error.kind(),
+            AccountErrorKind::Unsupported(AccountOperation::EventGet),
+            "{overrides}"
+        );
+    }
+    // `null` is the property's default, not a malformed map.
+    let event = jmap_event(json!({
+        "id": "e1",
+        "start": "2026-06-01T09:00:00",
+        "recurrenceOverrides": null
+    }));
+    assert!(series_from_jmap(event, AccountOperation::EventGet).is_ok());
+}
+
+/// A listed occurrence id reads that occurrence even when a sibling is
+/// malformed; a key that names no patched occurrence is no occurrence.
+#[test]
+fn an_occurrence_reads_on_its_own() {
+    let event = jmap_event(json!({
+        "id": "e1",
+        "start": "2026-06-01T09:00:00",
+        "duration": "PT1H",
+        "recurrenceOverrides": {
+            "2026-06-08T09:00:00": {"title": "Swapped"},
+            "2026-06-15T09:00:00": {"excluded": true, "title": "bad"},
+            "2026-06-22T09:00:00": {"excluded": true},
+            "2026-06-29T09:00:00": {}
+        }
+    }));
+    let operation = AccountOperation::EventGet;
+    let read = occurrence_from_jmap(&event, "2026-06-08T09:00:00", operation)
+        .expect("readable")
+        .expect("a patched occurrence");
+    assert_eq!(read.id.0, "e1#2026-06-08T09:00:00");
+    assert_eq!(read.title.as_deref(), Some("Swapped"));
+    for absent in [
+        "2026-06-22T09:00:00",
+        "2026-06-29T09:00:00",
+        "2026-07-06T09:00:00",
+    ] {
+        assert!(
+            occurrence_from_jmap(&event, absent, operation)
+                .expect("readable")
+                .is_none()
+        );
+    }
+    assert!(occurrence_from_jmap(&event, "2026-06-15T09:00:00", operation).is_err());
+    assert_eq!(
+        split_occurrence_id("e1#2026-06-08T09:00:00"),
+        ("e1", Some("2026-06-08T09:00:00"))
+    );
+    assert_eq!(split_occurrence_id("e1"), ("e1", None));
+}
+
+#[test]
+fn patch_objects_apply_by_rfc_8984_pointer_rules() {
+    let apply = |patch: Value| {
+        let mut target: Map<String, Value> = serde_json::from_value(json!({
+            "title": "t",
+            "locations": {"a/b": {"name": "x"}, "l~1": {"name": "y"}},
+            "keywords": ["k"]
         }))
-        .expect("event"),
+        .expect("target");
+        let patch: Map<String, Value> = serde_json::from_value(patch).expect("patch");
+        let edits = patch.iter().collect::<Vec<_>>();
+        apply_patch_object(&mut target, &edits).map(|()| target)
     };
-    let error = event_from_jmap(event, AccountOperation::EventGet)
-        .expect_err("modified override must reject");
-    assert!(matches!(
-        error.kind(),
-        bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventGet)
+    let applied = apply(json!({
+        "locations/a~1b/name": "slash",
+        "locations/l~01/name": "tilde",
+        "title": null,
+        "description": "new"
+    }))
+    .expect("applies");
+    assert_eq!(applied["locations"]["a/b"]["name"], "slash");
+    assert_eq!(applied["locations"]["l~1"]["name"], "tilde");
+    assert!(!applied.contains_key("title"));
+    assert_eq!(applied["description"], "new");
+    // A null leaf that is already absent is a no-op.
+    assert!(apply(json!({"color": null})).is_ok());
+
+    for refused in [
+        json!({"locations/missing/name": "x"}),
+        json!({"keywords/0": "y"}),
+        json!({"locations/a~1b": {}, "locations/a~1b/name": "x"}),
+        json!({"title~": "x"}),
+    ] {
+        assert!(apply(refused.clone()).is_err(), "{refused}");
+    }
+}
+
+/// BITES the series-edit guard: a write that would rebase or orphan a
+/// stored exception is refused, a write with no such effect passes.
+#[test]
+fn series_edits_that_would_undo_an_exception_are_refused() {
+    let current = edited_series();
+    let patch = |properties: Value| CalendarEventPatch {
+        properties: serde_json::from_value(properties).expect("patch"),
+    };
+    for disturbing in [
+        json!({"start": "2026-06-01T10:00:00"}),
+        json!({"timeZone": "Europe/London"}),
+        json!({"showWithoutTime": true}),
+        json!({"recurrenceRules": null}),
+        json!({"recurrenceOverrides": null}),
+        json!({"participants": {}}),
+        json!({"locations": {"x": {"name": "Room"}}}),
+    ] {
+        assert!(
+            patch_disturbs_occurrences(&patch(disturbing.clone()), &current),
+            "{disturbing}"
+        );
+    }
+    for harmless in [
+        json!({"title": "Renamed", "duration": "PT2H"}),
+        json!({"start": "2026-06-01T09:00:00", "timeZone": "Europe/Oslo",
+            "showWithoutTime": false, "duration": "PT90M"}),
+        json!({"locations": null}),
+    ] {
+        assert!(
+            !patch_disturbs_occurrences(&patch(harmless.clone()), &current),
+            "{harmless}"
+        );
+    }
+    // No patched occurrence, nothing to disturb.
+    let plain = jmap_event(json!({
+        "id": "e2",
+        "start": "2026-06-01T09:00:00",
+        "recurrenceOverrides": {"2026-06-08T09:00:00": {"excluded": true}}
+    }));
+    assert!(!patch_disturbs_occurrences(
+        &patch(json!({"start": "2026-06-01T10:00:00"})),
+        &plain
     ));
+    // Unclassifiable override data is presumed to hold one.
+    let malformed = jmap_event(json!({"id": "e3", "recurrenceOverrides": []}));
+    assert!(patch_disturbs_occurrences(
+        &patch(json!({"recurrenceOverrides": {}})),
+        &malformed
+    ));
+}
+
+/// A range page keeps a series whole: an exception moved out of the window
+/// travels with its admitted master, and a master outside the window comes
+/// back when an exception moved into it.
+#[test]
+fn a_range_admits_a_series_whole() {
+    let one_off = jmap_event(json!({
+        "id": "e1",
+        "start": "2026-06-01T09:00:00",
+        "timeZone": "Europe/Oslo",
+        "duration": "PT1H",
+        "recurrenceOverrides": {"2026-07-01T09:00:00": {"title": "added and edited"}}
+    }));
+    let mut series = series_from_jmap(one_off, AccountOperation::EventsInRange).expect("series");
+    // A zoned JMAP wall time is never anchored, so `admits` would keep every
+    // timed row; pin explicit instants so the window actually decides.
+    series.master.start = time("2026-06-01T07:00:00Z");
+    series.master.end = Some(time("2026-06-01T08:00:00Z"));
+    series.instances[0].start = time("2026-07-01T07:00:00Z");
+    series.instances[0].end = Some(time("2026-07-01T08:00:00Z"));
+    let range =
+        |start: &str, end: &str| EventRange::new(CalendarId("cal".into()), time(start), time(end));
+    // Only the edited addition falls in July; the whole series comes back.
+    let july = range("2026-07-01T00:00:00Z", "2026-07-02T00:00:00Z");
+    assert!(!july.admits(&series.master));
+    assert!(range_admits_series(&july, &series));
+    let august = range("2026-08-01T00:00:00Z", "2026-08-02T00:00:00Z");
+    assert!(!range_admits_series(&august, &series));
+}
+
+/// BITES the update wiring of the series-edit guard: a series start change
+/// over a stored exception is refused after the read and never written, a
+/// duration-only change goes through pinned to the read's state.
+#[tokio::test]
+async fn an_update_that_would_undo_an_exception_is_refused_after_the_read() {
+    let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
+    let error = update(
+        transport.account(),
+        EventId("e1".into()),
+        EventPatch {
+            start: Some(time("2026-06-01T10:00:00")),
+            end: Some(time("2026-06-01T11:00:00")),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("a rebasing edit is refused");
+    assert_eq!(
+        *error.kind(),
+        AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+    );
+    let names = |transport: &ScriptedQueryTransport| {
+        transport
+            .calls()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&transport), ["CalendarEvent/get"]);
+
+    let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
+    // The double answers no update, so the outcome is a partial response;
+    // what matters is that the write was sent, and how it was guarded.
+    let _ = update(
+        transport.account(),
+        EventId("e1".into()),
+        EventPatch {
+            start: Some(time("2026-06-01T09:00:00")),
+            end: Some(time("2026-06-01T11:00:00")),
+            ..Default::default()
+        },
+    )
+    .await;
+    let calls = transport.calls();
+    let (_, set) = calls
+        .iter()
+        .find(|(name, _)| name == "CalendarEvent/set")
+        .expect("written");
+    assert_eq!(set["ifInState"], "s1");
+}
+
+/// A listed occurrence id reads that occurrence through its master; a key
+/// the series no longer holds is a locally concluded `NotFound`.
+#[tokio::test]
+async fn an_occurrence_id_reads_through_its_master() {
+    let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
+    let read = get(
+        transport.account(),
+        EventId("e1#2026-06-08T09:00:00".into()),
+    )
+    .await
+    .expect("the occurrence reads");
+    assert_eq!(read.id.0, "e1#2026-06-08T09:00:00");
+    assert_eq!(read.title.as_deref(), Some("Swapped"));
+    assert!(read.version.is_some());
+    let (_, sent) = &transport.calls()[0];
+    assert_eq!(sent["ids"], json!(["e1"]));
+
+    let missing = get(
+        transport.account(),
+        EventId("e1#2026-06-15T09:00:00".into()),
+    )
+    .await
+    .expect_err("no such occurrence");
+    assert_eq!(
+        *missing.kind(),
+        AccountErrorKind::NotFound(bifrost_types::ResourceKind::Event)
+    );
+    assert!(!missing.permits_absence_inference(bifrost_types::ResourceKind::Event));
+    assert_eq!(
+        missing.scope(),
+        Some(&bifrost_types::ErrorScope::Event {
+            id: EventId("e1#2026-06-15T09:00:00".into())
+        })
+    );
+}
+
+/// A write that names a listed occurrence never reaches the wire: sent as
+/// it is the id names nothing, and stripped it would act on the series.
+#[tokio::test]
+async fn writes_to_an_occurrence_id_are_refused_before_io() {
+    let transport = ScriptedQueryTransport::new(Vec::new());
+    let id = || EventId("e1#2026-06-08T09:00:00".into());
+    let update = update(
+        transport.account(),
+        id(),
+        EventPatch {
+            title: Some(Some("x".into())),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("update refused");
+    let delete = delete(transport.account(), id())
+        .await
+        .expect_err("delete refused");
+    let rsvp = rsvp(transport.account(), id(), RsvpStatus::Declined)
+        .await
+        .expect_err("rsvp refused");
+    for (error, operation) in [
+        (update, AccountOperation::EventUpdate),
+        (delete, AccountOperation::EventDelete),
+        (rsvp, AccountOperation::EventRsvp),
+    ] {
+        assert_eq!(*error.kind(), AccountErrorKind::Unsupported(operation));
+        assert_eq!(
+            error.scope(),
+            Some(&bifrost_types::ErrorScope::Event { id: id() })
+        );
+    }
+    assert!(transport.calls().is_empty());
 }
 
 fn jmap_event(properties: Value) -> JmapCalendarEvent {
@@ -2125,21 +2509,23 @@ fn unconvertible_and_unanswered_event_ids_ride_failed_ids() {
                 "start": "2026-06-01T09:00:00",
                 "duration": "PT1H"
             })),
-            // Refused by `event_from_jmap`: a modified recurrence
-            // override has no shared representation.
+            // Refused by `series_from_jmap`: an override that both
+            // excludes and edits its occurrence is malformed.
             jmap_event(json!({
                 "id": "e2",
                 "start": "2026-06-01T09:00:00",
                 "duration": "PT1H",
-                "recurrenceOverrides": {"2026-06-03T09:00:00": {"title": "moved"}}
+                "recurrenceOverrides": {
+                    "2026-06-03T09:00:00": {"excluded": true, "title": "moved"}
+                }
             })),
         ],
         None,
         AccountOperation::EventSearch,
     );
 
-    assert_eq!(hydrated.events.len(), 1);
-    assert_eq!(hydrated.events[0].id.0, "e1");
+    assert_eq!(hydrated.series.len(), 1);
+    assert_eq!(hydrated.series[0].master.id.0, "e1");
     let mut failed_ids = hydrated.failed_ids;
     failed_ids.sort();
     assert_eq!(
@@ -2159,7 +2545,7 @@ fn a_not_found_event_id_is_reported_once() {
         Some("cal"),
         AccountOperation::EventsInRange,
     );
-    assert!(hydrated.events.is_empty());
+    assert!(hydrated.series.is_empty());
     assert_eq!(hydrated.failed_ids, vec!["e0".to_string()]);
 }
 
@@ -2193,11 +2579,15 @@ fn a_scoped_walk_projects_its_own_calendar_and_rechecks_membership() {
         Some("b"),
         AccountOperation::EventSearch,
     );
-    assert_eq!(hydrated.events.len(), 1);
-    assert_eq!(hydrated.events[0].id.0, "both");
-    assert_eq!(hydrated.events[0].calendar_id.0, "b");
+    assert_eq!(hydrated.series.len(), 1);
+    assert_eq!(hydrated.series[0].master.id.0, "both");
+    assert_eq!(hydrated.series[0].master.calendar_id.0, "b");
     assert_eq!(
-        hydrated.events[0].provenance.calendar_native.as_deref(),
+        hydrated.series[0]
+            .master
+            .provenance
+            .calendar_native
+            .as_deref(),
         Some("b")
     );
     let mut failed_ids = hydrated.failed_ids;
@@ -2474,16 +2864,23 @@ fn recurrence_validation_rejects_unsupported_rrule_parts() {
 
 #[test]
 fn recurrence_overrides_read_simple_rdate_and_exdate() {
-    let overrides = serde_json::from_value::<Map<String, Value>>(json!({
-        "2026-06-03T12:00:00": {},
-        "2026-06-04T12:00:00": {"excluded": true}
-    }))
-    .expect("override map");
-    let (rdate, exdate) =
-        recurrence_dates_from_overrides(Some(&overrides)).expect("representable overrides");
+    let event = jmap_event(json!({
+        "id": "e1",
+        "recurrenceOverrides": {
+            "2026-06-03T12:00:00": {},
+            "2026-06-04T12:00:00": {"excluded": true},
+            // Only ignored members: still an unmodified added occurrence.
+            "2026-06-05T12:00:00": {"excluded": false, "uid": "x"}
+        }
+    }));
+    let classified = classify_overrides(&event).expect("representable overrides");
 
-    assert_eq!(rdate, vec!["2026-06-03T12:00:00"]);
-    assert_eq!(exdate, vec!["2026-06-04T12:00:00"]);
+    assert_eq!(
+        classified.rdate,
+        vec!["2026-06-03T12:00:00", "2026-06-05T12:00:00"]
+    );
+    assert_eq!(classified.exdate, vec!["2026-06-04T12:00:00"]);
+    assert!(classified.patched.is_empty());
 }
 
 #[test]

@@ -58,8 +58,342 @@ pub(super) fn calendar_from_jmap(calendar: JmapCalendar) -> crate::Result<Calend
     })
 }
 
+/// One JMAP object projected whole: the master event plus one event per
+/// patched occurrence (an RFC 8984 `recurrenceOverrides` entry that edits the
+/// occurrence rather than only excluding or adding it).
+///
+/// The projection is all-or-nothing. A master handed back without one of its
+/// exceptions would, once expanded, put the original occurrence back at the
+/// slot the exception moved it from or retitled: an Outlook user would see a
+/// meeting that is not happening. So an exception that cannot be projected
+/// fails the series, never just itself.
+#[derive(Debug)]
+pub(super) struct Series {
+    pub(super) master: CalendarEvent,
+    pub(super) instances: Vec<CalendarEvent>,
+}
+
+impl Series {
+    pub(super) fn into_events(self) -> impl Iterator<Item = CalendarEvent> {
+        std::iter::once(self.master).chain(self.instances)
+    }
+
+    pub(super) fn events_mut(&mut self) -> impl Iterator<Item = &mut CalendarEvent> {
+        std::iter::once(&mut self.master).chain(self.instances.iter_mut())
+    }
+}
+
+/// The consumer id of a patched occurrence: the master's native id, `#`, and
+/// the override key (the occurrence's original `LocalDateTime` in the series
+/// zone). The same shape bifrost-caldav mints for an override VEVENT. A JMAP
+/// `Id` is limited to `A-Za-z0-9_-` (RFC 8620 s1.2), so the first `#` always
+/// separates the two halves.
+pub(super) fn occurrence_event_id(native: &str, key: &str) -> String {
+    format!("{native}#{key}")
+}
+
+/// Split a native event id into the master's wire id and, for a patched
+/// occurrence, its override key.
+pub(super) fn split_occurrence_id(id: &str) -> (&str, Option<&str>) {
+    match id.split_once('#') {
+        Some((native, key)) => (native, Some(key)),
+        None => (id, None),
+    }
+}
+
+/// The master of a JMAP object, its patched occurrences validated with it
+/// (see [`Series`]). The single-event read of a bare id: series details, not
+/// an expansion; the occurrences are listed by the range and search lanes.
 pub(super) fn event_from_jmap(
     event: JmapCalendarEvent,
+    operation: AccountOperation,
+) -> Result<CalendarEvent, AccountError> {
+    series_from_jmap(event, operation).map(|series| series.master)
+}
+
+pub(super) fn series_from_jmap(
+    event: JmapCalendarEvent,
+    operation: AccountOperation,
+) -> Result<Series, AccountError> {
+    let ClassifiedOverrides {
+        rdate,
+        exdate,
+        patched,
+    } = classify_overrides(&event).map_err(|message| unsupported(operation, message))?;
+    let instances = patched
+        .iter()
+        .map(|(key, patch)| occurrence_from_patch(&event, key, patch, operation))
+        .collect::<Result<Vec<_>, _>>()?;
+    let master = master_from_jmap(event, rdate, exdate, operation)?;
+    Ok(Series { master, instances })
+}
+
+/// The patched occurrence `key` of `event`, standing on its own: a malformed
+/// sibling does not stop it. `None` when the object holds no patched
+/// occurrence under that key (never one, or since excluded or reverted).
+pub(super) fn occurrence_from_jmap(
+    event: &JmapCalendarEvent,
+    key: &str,
+    operation: AccountOperation,
+) -> Result<Option<CalendarEvent>, AccountError> {
+    let refuse = |message| unsupported(operation, message);
+    let Some(entry) = raw_overrides(event)
+        .map_err(refuse)?
+        .and_then(|map| map.get(key))
+    else {
+        return Ok(None);
+    };
+    match classify_override(entry).map_err(refuse)? {
+        OverrideEntry::Patched(patch) => {
+            occurrence_from_patch(event, key, patch, operation).map(Some)
+        }
+        OverrideEntry::Excluded | OverrideEntry::Added => Ok(None),
+    }
+}
+
+/// The `recurrenceOverrides` map. Absent and `null` are both "no
+/// overrides" (JMAP `null` is the property's default); any other non-object
+/// is malformed and refused, rather than read as "no overrides" and losing
+/// every exception the server holds.
+pub(super) fn raw_overrides(
+    event: &JmapCalendarEvent,
+) -> Result<Option<&Map<String, Value>>, &'static str> {
+    match event.property("recurrenceOverrides") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => Ok(Some(map)),
+        Some(_) => Err("JMAP recurrenceOverrides is not an object"),
+    }
+}
+
+/// Whether the stored series holds any patched occurrence, or override data
+/// this mapper cannot classify (which must be presumed to hold one).
+pub(super) fn holds_patched_occurrences(event: &JmapCalendarEvent) -> bool {
+    match raw_overrides(event) {
+        Err(_) => true,
+        Ok(None) => false,
+        Ok(Some(map)) => map.values().any(|entry| {
+            !matches!(
+                classify_override(entry),
+                Ok(OverrideEntry::Excluded | OverrideEntry::Added)
+            )
+        }),
+    }
+}
+
+/// Properties an RFC 8984 s4.3.5 override patch must not touch, which the
+/// RFC says to ignore, plus the object-level `id` and `calendarIds`, which
+/// name the master and cannot differ per occurrence. This mapper speaks the
+/// RFC 8984 dialect (plural `recurrenceRules`), so it takes that list rather
+/// than JSCalendarbis's, which ignores different paths.
+const IGNORED_OVERRIDE_PROPERTIES: &[&str] = &[
+    "@type",
+    "excludedRecurrenceRules",
+    "method",
+    "privacy",
+    "prodId",
+    "recurrenceId",
+    "recurrenceIdTimeZone",
+    "recurrenceOverrides",
+    "recurrenceRules",
+    "relatedTo",
+    "replyTo",
+    "sentBy",
+    "timeZones",
+    "uid",
+    "id",
+    "calendarIds",
+];
+
+/// Series-level properties an occurrence never inherits from its master.
+const SERIES_ONLY_PROPERTIES: &[&str] = &[
+    "recurrenceRules",
+    "excludedRecurrenceRules",
+    "recurrenceOverrides",
+    "excludedDates",
+    "recurrenceId",
+    "recurrenceIdTimeZone",
+];
+
+fn ignored_override_pointer(pointer: &str) -> bool {
+    let first = pointer.split('/').next().unwrap_or_default();
+    decode_pointer_token(first)
+        .is_ok_and(|first| IGNORED_OVERRIDE_PROPERTIES.contains(&first.as_str()))
+}
+
+enum OverrideEntry<'a> {
+    Excluded,
+    Added,
+    Patched(&'a Map<String, Value>),
+}
+
+fn classify_override(entry: &Value) -> Result<OverrideEntry<'_>, &'static str> {
+    let Some(object) = entry.as_object() else {
+        return Err("JMAP recurrenceOverrides entry is not an object");
+    };
+    let excluded = match object.get("excluded") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(excluded)) => *excluded,
+        Some(_) => return Err("JMAP recurrenceOverrides excluded is not a boolean"),
+    };
+    let effective = object
+        .keys()
+        .any(|key| key != "excluded" && !ignored_override_pointer(key));
+    match (excluded, effective) {
+        // RFC 8984 s4.3.5: an exclusion patches nothing else. Letting the
+        // exclusion win would hide an occurrence on malformed data.
+        (true, true) => Err("a JMAP recurrence override both excludes and edits its occurrence"),
+        (true, false) => Ok(OverrideEntry::Excluded),
+        (false, false) => Ok(OverrideEntry::Added),
+        (false, true) => Ok(OverrideEntry::Patched(object)),
+    }
+}
+
+/// `recurrenceOverrides` sorted by what it means for the shared model: an
+/// exclusion is an EXDATE, an override with no effective edit adds an
+/// unmodified occurrence (RDATE), and an override that edits its occurrence
+/// is a patched occurrence projected as an event of its own.
+pub(super) struct ClassifiedOverrides<'a> {
+    pub(super) rdate: Vec<String>,
+    pub(super) exdate: Vec<String>,
+    pub(super) patched: Vec<(String, &'a Map<String, Value>)>,
+}
+
+pub(super) fn classify_overrides(
+    event: &JmapCalendarEvent,
+) -> Result<ClassifiedOverrides<'_>, &'static str> {
+    let mut out = ClassifiedOverrides {
+        rdate: Vec::new(),
+        exdate: Vec::new(),
+        patched: Vec::new(),
+    };
+    for (key, entry) in raw_overrides(event)?.into_iter().flatten() {
+        match classify_override(entry)? {
+            OverrideEntry::Excluded => out.exdate.push(key.clone()),
+            OverrideEntry::Added => out.rdate.push(key.clone()),
+            OverrideEntry::Patched(patch) => out.patched.push((key.clone(), patch)),
+        }
+    }
+    Ok(out)
+}
+
+/// Build the patched occurrence `key`: the master with its series-only
+/// properties removed, `start` seeded from the key (a title-only edit keeps
+/// the occurrence's own start, not the series'), then the RFC 8984
+/// PatchObject applied atomically, then the ordinary projection.
+fn occurrence_from_patch(
+    master: &JmapCalendarEvent,
+    key: &str,
+    patch: &Map<String, Value>,
+    operation: AccountOperation,
+) -> Result<CalendarEvent, AccountError> {
+    let refuse = |message| unsupported(operation, message);
+    key.parse::<LocalDateTime>()
+        .map_err(|_| refuse("JMAP recurrenceOverrides key is not a LocalDateTime"))?;
+    let mut properties = master.as_properties().clone();
+    for property in SERIES_ONLY_PROPERTIES {
+        properties.remove(*property);
+    }
+    properties.insert("start".to_owned(), Value::String(key.to_owned()));
+    let edits = patch
+        .iter()
+        .filter(|(pointer, _)| *pointer != "excluded" && !ignored_override_pointer(pointer))
+        .collect::<Vec<_>>();
+    apply_patch_object(&mut properties, &edits).map_err(refuse)?;
+    if !properties
+        .get("start")
+        .and_then(Value::as_str)
+        .is_some_and(|start| !start.is_empty())
+    {
+        return Err(refuse("a patched JMAP occurrence has no start"));
+    }
+    let native = master
+        .id()
+        .map(CalendarEventId::into_string)
+        .unwrap_or_default();
+    let mut event = master_from_jmap(
+        JmapCalendarEvent { properties },
+        Vec::new(),
+        Vec::new(),
+        operation,
+    )?;
+    event.id = EventId(occurrence_event_id(&native, key));
+    event.recurrence = EventRecurrence {
+        recurrence_id: Some(key.to_owned()),
+        ..EventRecurrence::default()
+    };
+    Ok(event)
+}
+
+/// RFC 6901 reference-token decoding as RFC 8984 s1.4.9 uses it: `~1` is
+/// `/`, `~0` is `~`, any other `~` is malformed.
+fn decode_pointer_token(token: &str) -> Result<String, &'static str> {
+    let mut out = String::with_capacity(token.len());
+    let mut chars = token.chars();
+    while let Some(c) = chars.next() {
+        if c != '~' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('0') => out.push('~'),
+            Some('1') => out.push('/'),
+            _ => return Err("JMAP override patch pointer has a malformed escape"),
+        }
+    }
+    Ok(out)
+}
+
+/// Apply an RFC 8984 s1.4.9 PatchObject. Every key is a JSON pointer with an
+/// implied leading `/`; each parent must already exist and be an object (a
+/// pointer never reaches into an array); `null` removes the leaf; and no
+/// pointer may be a prefix of another in the same patch. Any violation
+/// refuses the whole patch, so a half-applied occurrence never projects.
+pub(super) fn apply_patch_object(
+    target: &mut Map<String, Value>,
+    edits: &[(&String, &Value)],
+) -> Result<(), &'static str> {
+    let decoded = edits
+        .iter()
+        .map(|(pointer, value)| {
+            pointer
+                .split('/')
+                .map(decode_pointer_token)
+                .collect::<Result<Vec<_>, _>>()
+                .map(|path| (path, *value))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for (index, (path, _)) in decoded.iter().enumerate() {
+        let collides = decoded.iter().enumerate().any(|(other, (other_path, _))| {
+            other != index && other_path.len() > path.len() && other_path.starts_with(path)
+        });
+        if collides {
+            return Err("JMAP override patch has a pointer inside another pointer it also sets");
+        }
+    }
+    for (path, value) in decoded {
+        let Some((leaf, parents)) = path.split_last() else {
+            return Err("JMAP override patch pointer is empty");
+        };
+        let mut node = &mut *target;
+        for parent in parents {
+            node = node
+                .get_mut(parent)
+                .and_then(Value::as_object_mut)
+                .ok_or("JMAP override patch pointer names a parent that is not an object")?;
+        }
+        if value.is_null() {
+            node.remove(leaf);
+        } else {
+            node.insert(leaf.clone(), value.clone());
+        }
+    }
+    Ok(())
+}
+
+fn master_from_jmap(
+    event: JmapCalendarEvent,
+    rdate: Vec<String>,
+    mut exdate: Vec<String>,
     operation: AccountOperation,
 ) -> Result<CalendarEvent, AccountError> {
     let native = event
@@ -117,8 +451,6 @@ pub(super) fn event_from_jmap(
         .converted(is_all_day),
     )
     .filter(|end| !end.value().is_empty());
-    let (rdate, mut exdate) = recurrence_dates_from_overrides(event.recurrence_overrides())
-        .map_err(|message| unsupported(operation, message))?;
     if let Some(dates) = event.excluded_dates() {
         exdate.extend(dates.keys().cloned());
     }
@@ -247,6 +579,17 @@ pub(super) fn event_patch_needs_context(patch: &EventPatch) -> bool {
 /// the current owner participants over.
 pub(super) fn event_patch_needs_current(patch: &EventPatch) -> bool {
     event_patch_needs_context(patch) || patch.attendees.is_some()
+}
+
+/// Whether the patch writes a property `patch_disturbs_occurrences` guards,
+/// so `update` must read the stored series to judge it.
+pub(super) fn event_patch_touches_series(patch: &EventPatch) -> bool {
+    patch.start.is_some()
+        || patch.end.is_some()
+        || patch.is_all_day.is_some()
+        || patch.recurrence.is_some()
+        || patch.location.is_some()
+        || patch.attendees.is_some()
 }
 
 pub(super) fn event_context_from_patch(
@@ -675,6 +1018,49 @@ pub(super) fn write_event_create(
     Ok(())
 }
 
+/// Whether writing `patch` over `current` would rebase or orphan a patched
+/// occurrence the stored series holds.
+///
+/// A patched occurrence is keyed by its original start and edits the master
+/// by JSON pointer. Changing the series start, zone or all-day mode moves
+/// the occurrences the keys name; replacing `recurrenceRules` or
+/// `recurrenceOverrides` drops or rebases them (the shared model carries no
+/// patch to write back); and the whole-map `locations` and `participants`
+/// writes re-key entries that an override may point into or reference. An
+/// Outlook user editing the series expects the moved meeting to stay moved,
+/// so such a write is refused rather than silently undoing the exception.
+/// Judged on the effect: a property written back with the value it already
+/// holds (JMAP `null` being absence) changes nothing and passes, so a
+/// duration-only edit or an unchanged echo goes through.
+pub(super) fn patch_disturbs_occurrences(
+    patch: &CalendarEventPatch,
+    current: &JmapCalendarEvent,
+) -> bool {
+    const GUARDED: [&str; 7] = [
+        "start",
+        "timeZone",
+        "showWithoutTime",
+        "recurrenceRules",
+        "recurrenceOverrides",
+        "locations",
+        "participants",
+    ];
+    fn effective<'a>(name: &str, value: Option<&'a Value>) -> Option<&'a Value> {
+        static FALSE: Value = Value::Bool(false);
+        match value {
+            None | Some(Value::Null) if name == "showWithoutTime" => Some(&FALSE),
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value),
+        }
+    }
+    holds_patched_occurrences(current)
+        && GUARDED.iter().any(|name| {
+            patch.properties.get(*name).is_some_and(|written| {
+                effective(name, Some(written)) != effective(name, current.property(name))
+            })
+        })
+}
+
 pub(super) fn recurrence_overrides_from_shared(recurrence: &EventRecurrence) -> Map<String, Value> {
     let mut overrides = Map::new();
     for date in &recurrence.rdate {
@@ -684,36 +1070,6 @@ pub(super) fn recurrence_overrides_from_shared(recurrence: &EventRecurrence) -> 
         overrides.insert(date.clone(), json!({ "excluded": true }));
     }
     overrides
-}
-
-pub(super) fn recurrence_dates_from_overrides(
-    overrides: Option<&Map<String, Value>>,
-) -> Result<(Vec<String>, Vec<String>), &'static str> {
-    let mut rdate = Vec::new();
-    let mut exdate = Vec::new();
-    let Some(overrides) = overrides else {
-        return Ok((rdate, exdate));
-    };
-    for (date, value) in overrides {
-        let Some(object) = value.as_object() else {
-            return Err("JMAP recurrenceOverrides entry is not an object");
-        };
-        // The shared model has only RDATE and EXDATE. An override that merely
-        // excludes an occurrence is an EXDATE and one that adds an unmodified
-        // occurrence is an RDATE; anything that patches the occurrence itself
-        // has no shared representation, and dropping it would hand back the
-        // master event as though the modified occurrence did not exist.
-        match object.get("excluded").and_then(Value::as_bool) {
-            Some(true) => exdate.push(date.clone()),
-            _ if object.keys().all(|key| key == "excluded") => rdate.push(date.clone()),
-            _ => {
-                return Err(
-                    "a modified JMAP recurrence override cannot be represented by the shared recurrence model",
-                );
-            }
-        }
-    }
-    Ok((rdate, exdate))
 }
 
 pub(super) fn validate_shared_recurrence(
