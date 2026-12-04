@@ -57,50 +57,297 @@ pub(crate) fn identities_list(
     })
 }
 
-#[cfg_attr(test, derive(Debug))]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct SendingIdentity {
     pub(super) id: String,
     pub(super) name: Option<String>,
     pub(super) email: String,
 }
 
-/// Select a concrete foreign identity. JMAP does not designate a default
-/// identity, so the first concrete address returned by the server is the
-/// documented best-effort convention. Wildcard identities cannot be used in
-/// an RFC 5322 From header.
-pub(super) async fn foreign_sending_identity(
+impl SendingIdentity {
+    /// A wildcard identity (RFC 8621 section 6) has the local part `*`
+    /// exactly; an asterisk elsewhere is an ordinary address character.
+    fn is_wildcard(&self) -> bool {
+        self.email
+            .rsplit_once('@')
+            .is_none_or(|(local, _)| local == "*")
+    }
+
+    /// The identity's own address as an RFC 5322 author, or `None` for a
+    /// wildcard (`*@domain`) identity, which names no mailbox of its own.
+    fn concrete_address(&self) -> Option<bifrost_types::Address> {
+        (!self.is_wildcard()).then(|| bifrost_types::Address {
+            name: self.name.clone(),
+            address: self.email.clone(),
+        })
+    }
+}
+
+/// The sending identities of the submission account in one `Identity/get`:
+/// only the `selected` row when the caller named one (a listing could exceed
+/// `maxObjectsInGet` on an account with many identities), else every row.
+/// Rows without an id or an email cannot be submitted with and are dropped,
+/// and so is every row of an id the server answered twice: contradictory
+/// rows are no evidence of who the sender is, and taking the first would
+/// let response order pick the persona.
+pub(super) async fn sending_identities(
     mail: &MailAccount,
-    requested: Option<&bifrost_types::IdentityId>,
-) -> Result<SendingIdentity, AccountError> {
+    op: AccountOperation,
+    selected: Option<&str>,
+) -> Result<Vec<SendingIdentity>, AccountError> {
+    let submission = mail
+        .view::<crate::core::capability::Submission>()
+        .map_err(to_acct_err(op))?;
     let get = IdentityGet::new().properties([
         crate::identity::Property::Id,
         crate::identity::Property::Name,
         crate::identity::Property::Email,
     ]);
-    let get = match requested {
-        Some(requested) => get.ids([JmapIdentityId::new(requested.0.clone())]),
+    let get = match selected {
+        Some(selected) => get.ids([JmapIdentityId::new(selected)]),
         None => get,
     };
-    let submission = mail
-        .view::<crate::core::capability::Submission>()
-        .map_err(to_acct_err(AccountOperation::Send))?;
+    // This read precedes every write of the send, so a transient failure is
+    // safe to retry even though the send itself is not: it must not ask the
+    // caller to reconcile a submission that was never attempted.
+    let preflight = |error: AccountError| {
+        error
+            .into_builder()
+            .idempotency_override(true)
+            .try_build()
+            .expect("valid send preflight error")
+    };
     let response = submission
         .call(get)
         .await
-        .map_err(to_acct_err(AccountOperation::Send))?;
-    select_concrete_identity(
-        response.into_list(),
-        if requested.is_some() {
-            "requested foreign sending identity is absent or has no concrete email"
-        } else {
-            "foreign account advertises no sending identity"
-        },
-    )
+        .map_err(to_acct_err(op))
+        .map_err(preflight)?;
+    let usable = |identity: &crate::identity::Identity| {
+        let id = identity.id()?.as_str().to_string();
+        let email = identity.email()?.to_string();
+        // An address without both a local part and a domain names no
+        // mailbox; it is as unreadable as a missing one.
+        let addressable = email
+            .rsplit_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty());
+        (!id.is_empty() && addressable).then(|| SendingIdentity {
+            id,
+            name: identity.name().map(str::to_string),
+            email,
+        })
+    };
+    if let Some(selected) = selected {
+        // A declared miss is an identity not on this account, which the
+        // resolver refuses by name; silence, a duplicate, or a row also
+        // listed in notFound is no evidence and fails the read.
+        let id = JmapIdentityId::new(selected);
+        let row = match response.answer(&id, |row| row.id() == Some(&id)) {
+            crate::core::answer::IdAnswer::NotFound(_) => return Ok(Vec::new()),
+            answer => answer
+                .into_result(id.as_str(), response.answer_context)
+                .map_err(answer_error(op))
+                .map_err(preflight)?,
+        };
+        return Ok(usable(row).into_iter().collect());
+    }
+    // Correlate every listed id before any row is judged usable: a repeated
+    // id, or one also declared notFound, makes the listing no evidence of
+    // which identities exist, and trimming it could promote an alias to the
+    // sole candidate. Such a read fails rather than choosing a persona.
+    // A row without an id or an address cannot be submitted with, but it is
+    // still an identity the account holds: it stays as an empty placeholder
+    // so `default_identity` knows the listing cannot prove an alias is the
+    // account's only identity.
+    let mut rows = Vec::new();
+    for listed in response.list() {
+        let row = match listed.id() {
+            Some(id) => usable(
+                response
+                    .answer(id, |row| row.id() == Some(id))
+                    .into_result(id.as_str(), response.answer_context)
+                    .map_err(answer_error(op))
+                    .map_err(preflight)?,
+            ),
+            None => None,
+        };
+        rows.push(row.unwrap_or(SendingIdentity {
+            id: String::new(),
+            name: None,
+            email: String::new(),
+        }));
+    }
+    Ok(rows)
 }
 
-/// Resolve only a caller-selected primary identity for scheduled envelope
-/// fallback. JMAP has no default identity, and Identity/get order is not a
-/// selection contract.
+/// Whether an identity's email covers an author address (RFC 8621 section
+/// 6: the identity's own address, or any mailbox of the domain for a
+/// `*@domain` identity). `Some(true)` is a wildcard cover, `Some(false)` an
+/// exact one. The domain compares case-insensitively, the local part as
+/// written.
+pub(super) fn identity_covers(identity_email: &str, author: &str) -> Option<bool> {
+    let (author_local, author_domain) = author.rsplit_once('@')?;
+    let (local, domain) = identity_email.rsplit_once('@')?;
+    if !domain.eq_ignore_ascii_case(author_domain) {
+        return None;
+    }
+    // A literal `*` local part is a valid mailbox, matched exactly by the
+    // identical identity address.
+    if local == author_local {
+        Some(false)
+    } else if local == "*" && author_local != "*" {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// The identity that covers EVERY author of an already-fixed author list,
+/// ranked exact over wildcard, then by id. The ranking is order independent:
+/// Identity/get order is server-defined and never selects. An empty author
+/// list covers nothing.
+pub(super) fn covering_identity<'a>(
+    rows: &'a [SendingIdentity],
+    authors: &[&str],
+) -> Option<&'a SendingIdentity> {
+    if authors.is_empty() {
+        return None;
+    }
+    rows.iter()
+        .filter(|row| !row.id.is_empty())
+        .filter_map(|row| {
+            let mut wildcard = false;
+            for author in authors {
+                wildcard |= identity_covers(&row.email, author)?;
+            }
+            Some((wildcard, row))
+        })
+        .min_by(|(a, a_row), (b, b_row)| a.cmp(b).then_with(|| a_row.id.cmp(&b_row.id)))
+        .map(|(_, row)| row)
+}
+
+/// The account's default sending identity when the request fixes neither an
+/// identity nor a usable author. JMAP has no default-identity concept, so
+/// this never guesses by order: walking the `hints` in order (the
+/// authenticated user's own addresses as discovered, login address first),
+/// the first one that is the address of exactly one concrete identity;
+/// else the unique concrete identity of a completely readable account.
+/// Anything else is ambiguous and refused, since an Outlook user must not
+/// see a message go out under a persona they did not pick.
+pub(super) fn default_identity<'a>(
+    rows: &'a [SendingIdentity],
+    hints: &[&str],
+) -> Result<&'a SendingIdentity, &'static str> {
+    fn unique<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+        let first = items.next()?;
+        items.next().is_none().then_some(first)
+    }
+    const AMBIGUOUS: &str = "no single sending identity can be chosen for this account; name an identity or a From address";
+    let concrete = || {
+        rows.iter()
+            .filter(|row| !row.id.is_empty() && !row.is_wildcard())
+    };
+    for hint in hints {
+        // Case-insensitive, because discovery lowercases the addresses it
+        // finds, yet still unique: where `Sales@` and `sales@` are both
+        // identities the hint proves neither, and the next hint is tried.
+        if let Some(row) = unique(concrete().filter(|row| row.email.eq_ignore_ascii_case(hint))) {
+            return Ok(row);
+        }
+    }
+    // An unreadable row could be the user's own identity, so a listing
+    // holding one cannot show that the remaining concrete row is the only.
+    if rows
+        .iter()
+        .any(|row| row.id.is_empty() || row.email.is_empty())
+    {
+        return Err(AMBIGUOUS);
+    }
+    unique(concrete()).ok_or(AMBIGUOUS)
+}
+
+/// How a structured send's author relates to its identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthorRule {
+    /// Personal send and `SendAs::OnBehalfOf`: an explicit From is the
+    /// caller's author and stays on the wire. The identity is the
+    /// association; when no identity covers that From, the default identity
+    /// is associated and the server judges the author (it may permit an
+    /// alias it does not list as an identity; a refusal arrives as
+    /// `forbiddenFrom` / `forbiddenMailFrom`).
+    Keep,
+    /// `SendAs::As`: the author is a concrete shared mailbox identity,
+    /// overriding the caller's From as the `SendAs` contract promises. An
+    /// explicit From equal to one of the mailbox's identities selects it;
+    /// any other (typically the user's personal address) is overridden by
+    /// the mailbox default. A wildcard identity never supplies the author.
+    Force,
+}
+
+/// Resolve the identity a structured send submits with and the From it
+/// carries. An explicitly selected identity always wins the association.
+pub(super) fn resolve_compose_identity(
+    rows: &[SendingIdentity],
+    selected: Option<&str>,
+    from: Option<bifrost_types::Address>,
+    rule: AuthorRule,
+    hints: &[&str],
+) -> Result<(JmapIdentityId, bifrost_types::Address), &'static str> {
+    let row = if let Some(selected) = selected {
+        rows.iter()
+            .find(|row| row.id == selected)
+            .ok_or("the selected sending identity is not on this account")?
+    } else if let Some(from) = from.as_ref() {
+        // Under `Force` only an exact identity selects: a wildcard would
+        // let the caller's own address (often in the mailbox's domain) ride
+        // through as the author the contract says the mailbox overrides.
+        match covering_identity(rows, &[from.address.as_str()])
+            .filter(|row| rule == AuthorRule::Keep || !row.is_wildcard())
+        {
+            Some(row) => row,
+            None => default_identity(rows, hints)?,
+        }
+    } else {
+        default_identity(rows, hints)?
+    };
+    let author = match (rule, row.concrete_address(), from) {
+        (AuthorRule::Force, Some(own), _) => own,
+        (AuthorRule::Keep, _, Some(from)) => from,
+        (_, Some(own), None) => own,
+        _ => return Err("a wildcard sending identity cannot supply the From address"),
+    };
+    Ok((JmapIdentityId::new(row.id.clone()), author))
+}
+
+/// Resolve the identity for a message whose author headers are already
+/// fixed and are never rewritten (the raw-MIME lane). `authors` is `None`
+/// when the From field is absent or did not parse completely: a partial
+/// list is not evidence of coverage. Falls back to the default association
+/// and leaves the server to judge the unchanged bytes.
+pub(super) fn resolve_fixed_author_identity(
+    rows: &[SendingIdentity],
+    authors: Option<&[String]>,
+    sender: Option<&str>,
+    hints: &[&str],
+) -> Result<JmapIdentityId, &'static str> {
+    let authors = authors
+        .unwrap_or_default()
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    // A message whose authors no single identity covers (several authors,
+    // or one sending through a delegate) names its transmitting mailbox in
+    // Sender, which is also what the server derives MAIL FROM from first.
+    let row = match covering_identity(rows, &authors)
+        .or_else(|| covering_identity(rows, sender.as_slice()))
+    {
+        Some(row) => row,
+        None => default_identity(rows, hints)?,
+    };
+    Ok(JmapIdentityId::new(row.id.clone()))
+}
+
+/// Resolve a caller-selected primary identity by id, for a draft patch
+/// that names an identity but no From.
 pub(super) async fn primary_sending_identity(
     mail: &MailAccount,
     requested: &bifrost_types::IdentityId,

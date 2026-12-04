@@ -3,7 +3,10 @@
 use super::body::{address_from_jmap, address_to_jmap, build_email_create_from_send};
 use super::containers::{missing_role_mailbox, role_mailboxes};
 use super::mail_mutation::destroy_emails;
-use super::settings::{foreign_sending_identity, primary_sending_identity};
+use super::settings::{
+    AuthorRule, SendingIdentity, covering_identity, resolve_compose_identity,
+    resolve_fixed_author_identity, sending_identities,
+};
 use super::{MailAccount, SubmissionAccount, checked_timestamp, to_acct_err};
 use crate::email::{DRAFT_KEYWORD, Email, EmailGet, EmailId, EmailSet, Property as EmailProperty};
 use crate::email_submission::{Address as SubmissionAddress, EmailSubmissionSet, UndoStatus};
@@ -22,23 +25,6 @@ use bytes::Bytes;
 use std::time::SystemTime;
 
 pub(super) const SUBMISSION_CREATE_ID: &str = "submit0";
-/// Resolve From/Sender for a foreign submission. `OnBehalfOf` keeps an
-/// explicit consumer From for compatibility with Graph; otherwise the
-/// foreign identity supplies it. The envelope deliberately follows From.
-pub(super) fn resolve_foreign_headers(
-    mode: &bifrost_types::SendAs,
-    ident: &bifrost_types::Address,
-    consumer_from: Option<bifrost_types::Address>,
-    self_address: Option<bifrost_types::Address>,
-) -> (bifrost_types::Address, Option<bifrost_types::Address>) {
-    match mode {
-        bifrost_types::SendAs::As(_) => (ident.clone(), None),
-        bifrost_types::SendAs::OnBehalfOf(_) => {
-            (consumer_from.unwrap_or_else(|| ident.clone()), self_address)
-        }
-        _ => (ident.clone(), None),
-    }
-}
 
 pub(super) fn email_targets(id: Option<&EmailId>) -> StepTargets {
     id.map_or_else(StepTargets::unknown, |id| {
@@ -474,6 +460,7 @@ pub(crate) fn send_message(
     mail: SubmissionAccount,
     max_delayed_send: usize,
     foreign: Option<ForeignSubmission>,
+    personal_hints: Vec<String>,
     mut request: bifrost_types::SendRequest,
 ) -> AccountFuture<Result<bifrost_types::SendReceipt, AccountError>> {
     let email_states = mail.email_states.clone();
@@ -490,24 +477,6 @@ pub(crate) fn send_message(
         // Refuse an out-of-range origination date before any wire contact;
         // the body build resolves the same instant into `sentAt`.
         request.resolve_origination_date(bifrost_types::Protocol::Jmap)?;
-        let personal_identity = request.identity.clone();
-        let identity = if let Some(foreign) = foreign.as_ref() {
-            let selected = foreign_sending_identity(&mail, request.identity.as_ref()).await?;
-            let ident_address = bifrost_types::Address {
-                name: selected.name,
-                address: selected.email,
-            };
-            let (from, sender) = resolve_foreign_headers(
-                &foreign.mode,
-                &ident_address,
-                request.from.take(),
-                foreign.self_address.clone(),
-            );
-            request.from = Some(from);
-            Some((JmapIdentityId::new(selected.id), sender))
-        } else {
-            None
-        };
         let scheduled = request.scheduled;
         if let Some(at) = scheduled {
             // A scheduled request on a relay with no delay window
@@ -529,31 +498,59 @@ pub(crate) fn send_message(
         let hold_until = scheduled
             .map(|at| checked_timestamp(at, AccountOperation::Send).map(|at| at.to_string()))
             .transpose()?;
+        // RFC 8621 section 7 makes identityId a required EmailSubmission
+        // property, so every send resolves one, and the From it submits
+        // with, from a single Identity/get of the submission account, once
+        // the request has passed every local check.
+        let personal_hints = personal_hints
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let (rule, hints, sender): (_, &[&str], _) = match foreign.as_ref() {
+            // The shared mailbox is the author; no delegate is named.
+            Some(foreign) if matches!(foreign.mode, bifrost_types::SendAs::As(_)) => {
+                (AuthorRule::Force, &[], None)
+            }
+            // The authenticated user's own address is the delegate (Sender),
+            // never a hint for the shared mailbox's identity.
+            Some(foreign) => (AuthorRule::Keep, &[], foreign.self_address.clone()),
+            None => (AuthorRule::Keep, &personal_hints, None),
+        };
+        let selected = request.identity.as_ref().map(|id| id.0.as_str());
+        let rows = sending_identities(&mail, AccountOperation::Send, selected).await?;
+        let (identity, from) =
+            resolve_compose_identity(&rows, selected, request.from.take(), rule, hints).map_err(
+                |detail| {
+                    crate::sync::error::unsupported_error(
+                        AccountOperation::Send,
+                        None,
+                        bifrost_types::UnsupportedReason::IdentitySelection,
+                        detail,
+                    )
+                },
+            )?;
+        request.from = Some(from);
+        // Every send carries an explicit envelope, so dedupe RCPT TO the way
+        // a server-derived envelope would: one recipient named in To and Bcc
+        // receives one copy.
+        let mut seen_recipients = std::collections::HashSet::new();
         let envelope_recipients = request
             .to
             .iter()
             .chain(&request.cc)
             .chain(&request.bcc)
+            .filter(|address| seen_recipients.insert(address.address.as_str()))
             .cloned()
             .collect::<Vec<_>>();
-        if scheduled.is_some() && request.from.is_none() && identity.is_none() {
-            if let Some(identity_id) = personal_identity.as_ref() {
-                let selected = primary_sending_identity(&mail, identity_id).await?;
-                request.from = Some(bifrost_types::Address {
-                    name: selected.name,
-                    address: selected.email,
-                });
-            } else {
-                return Err(scheduled_requires_envelope(AccountOperation::Send));
-            }
-        }
+        // From is always resolved above, so a scheduled send with neither
+        // From nor identity uses the account's default identity: an Outlook
+        // user scheduling from their own mailbox expects it to send as them.
+        // The envelope deliberately follows From, `OnBehalfOf` included, so
+        // a shared-mailbox send bounces to the mailbox. A caller-supplied
+        // From has always produced this explicit envelope; a From filled in
+        // here is the identity's own address, the same reverse path the
+        // server would derive, so filling it costs no server fallback.
         let envelope_from = request.from.clone();
-        if scheduled.is_some() && envelope_from.is_none() {
-            // JMAP has no default Identity: only an explicit identity id can
-            // supply From when the caller omits it. Do not choose an
-            // arbitrary Identity/get row, whose order is server-defined.
-            return Err(scheduled_requires_envelope(AccountOperation::Send));
-        }
         // One batched Mailbox/get for both roles: `fetch_mailboxes` is an
         // uncached full listing, so resolving Drafts and Sent separately
         // would double the wire cost of the hottest write path.
@@ -578,8 +575,8 @@ pub(crate) fn send_message(
 
         let mut create =
             build_email_create_from_send(&mail, request, draft_mailbox.clone()).await?;
-        if let Some((_, Some(sender))) = identity.as_ref() {
-            create.sender([address_to_jmap(sender.clone())]);
+        if let Some(sender) = sender {
+            create.sender([address_to_jmap(sender)]);
         }
         let mut email_set = EmailSet::new();
         let email_create_id = email_set.create_item(create);
@@ -587,11 +584,7 @@ pub(crate) fn send_message(
         let mut submission_set = EmailSubmissionSet::new();
         {
             let submit = submission_set.create_with_id(SUBMISSION_CREATE_ID);
-            if let Some((identity, _)) = identity.as_ref() {
-                submit.identity_id(identity.clone());
-            } else if let Some(identity) = personal_identity.as_ref() {
-                submit.identity_id(JmapIdentityId::new(identity.0.clone()));
-            }
+            submit.identity_id(identity);
             if let Some(from) = envelope_from.as_ref()
                 && !envelope_recipients.is_empty()
             {
@@ -758,6 +751,7 @@ pub(crate) fn send_raw_message(
     mail: SubmissionAccount,
     raw: Bytes,
     save_to_sent: Option<bool>,
+    personal_hints: Vec<String>,
 ) -> AccountFuture<Result<bifrost_types::SendReceipt, AccountError>> {
     let email_states = mail.email_states.clone();
 
@@ -765,6 +759,31 @@ pub(crate) fn send_raw_message(
         let mail = mail
             .view::<crate::core::capability::Mail>()
             .map_err(to_acct_err(AccountOperation::Send))?;
+
+        // RFC 8621 section 7 requires identityId here too. The bytes are the
+        // caller's and are never rewritten, so the identity follows the
+        // message's own From: the one covering every author, else the one
+        // covering its single Sender, else the account default, leaving the
+        // server to judge an unlisted alias.
+        let rows = sending_identities(&mail, AccountOperation::Send, None).await?;
+        let authors = raw_header_addresses(&raw, "from");
+        let sender = raw_header_addresses(&raw, "sender")
+            .filter(|sender| sender.len() == 1)
+            .and_then(|mut sender| sender.pop());
+        let hints = personal_hints
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let identity =
+            resolve_fixed_author_identity(&rows, authors.as_deref(), sender.as_deref(), &hints)
+                .map_err(|detail| {
+                    crate::sync::error::unsupported_error(
+                        AccountOperation::Send,
+                        None,
+                        bifrost_types::UnsupportedReason::IdentitySelection,
+                        detail,
+                    )
+                })?;
 
         // JMAP has no raw-bytes send. The pre-assembled RFC 5322 / RFC 8098
         // octets are uploaded as a blob, imported into Drafts via
@@ -807,7 +826,9 @@ pub(crate) fn send_raw_message(
         };
 
         let mut submission_set = EmailSubmissionSet::new();
-        submission_set.create_with_id(SUBMISSION_CREATE_ID);
+        submission_set
+            .create_with_id(SUBMISSION_CREATE_ID)
+            .identity_id(identity);
         let on_success = if let Some(sent) = sent_mailbox.as_ref() {
             submission_set
                 .on_success_update_email(SUBMISSION_CREATE_ID)
@@ -1200,27 +1221,52 @@ fn invalid_draft_send_input(scope: ErrorScope, detail: &str) -> AccountError {
     .expect("valid draft preflight refusal")
 }
 
+/// The addresses of one address field (`from`, `sender`) of a raw message,
+/// or `None` when the field is absent or any mailbox in it fails to parse:
+/// a partial list is not evidence that an identity covers the message.
+pub(super) fn raw_header_addresses(raw: &[u8], field: &str) -> Option<Vec<String>> {
+    // The header block ends at the first blank line, CRLF or bare LF,
+    // whichever comes first: a later delimiter is inside the body.
+    let end = raw
+        .windows(2)
+        .enumerate()
+        .find_map(|(at, window)| match window {
+            b"\n\n" => Some(at),
+            b"\n\r" if raw.get(at + 2) == Some(&b'\n') => Some(at),
+            _ => None,
+        })
+        .unwrap_or(raw.len());
+    let headers = bifrost_mime::HeaderMap::parse(&raw[..end]);
+    let addresses = headers.addresses_checked(field).ok()?;
+    (!addresses.is_empty()).then(|| {
+        addresses
+            .into_iter()
+            .map(|address| address.address)
+            .collect()
+    })
+}
+
 // The draft records its From address. Resolve an exact identity, or a
-// permitted wildcard for its domain, without switching to another sender.
+// permitted wildcard for its domain, without switching to another sender:
+// unlike a compose send, a saved draft's author has no default fallback.
 fn draft_sending_identity(
     identities: Vec<crate::identity::Identity>,
     from: &str,
 ) -> Result<JmapIdentityId, AccountError> {
-    let mailbox = from.rsplit_once('@');
-    let matched = identities
+    let rows = identities
         .into_iter()
         .filter_map(|mut identity| {
-            let id = identity.take_id();
-            let (from_local, from_domain) = mailbox?;
-            let (local, domain) = identity.email()?.rsplit_once('@')?;
-            let wildcard = local == "*" && from_local != "*";
-            (!id.as_str().is_empty()
-                && domain.eq_ignore_ascii_case(from_domain)
-                && (wildcard || local == from_local))
-                .then_some((wildcard, id))
+            let id = identity.take_id().into_string();
+            let email = identity.email()?.to_string();
+            (!id.is_empty()).then_some(SendingIdentity {
+                id,
+                name: None,
+                email,
+            })
         })
-        .min_by(|(a, a_id), (b, b_id)| a.cmp(b).then_with(|| a_id.as_str().cmp(b_id.as_str())));
-    matched.map(|(_, id)| id).ok_or_else(|| {
+        .collect::<Vec<_>>();
+    let matched = covering_identity(&rows, &[from]).map(|row| JmapIdentityId::new(row.id.clone()));
+    matched.ok_or_else(|| {
         crate::sync::error::unsupported_error(
             AccountOperation::DraftSend,
             None,

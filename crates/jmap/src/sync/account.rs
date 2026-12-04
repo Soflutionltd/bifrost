@@ -113,6 +113,22 @@ impl JmapAccount {
         }
     }
 
+    /// The authenticated user's own addresses in discovery order (configured
+    /// login address, then the Principal's address and aliases), then the
+    /// session username, commonly the login address and the only evidence
+    /// when bearer credentials meet a server without Principals. They only
+    /// corroborate which identity is the default for a personal send that
+    /// names neither an identity nor a From: a hint counts only when it is
+    /// the address of exactly one identity, and never supplies an author.
+    fn personal_identity_hints(&self) -> Vec<String> {
+        let username = self.client.session().username().trim().to_owned();
+        self.self_emails
+            .iter()
+            .cloned()
+            .chain((!username.is_empty()).then_some(username))
+            .collect()
+    }
+
     /// The contact family's routing table: the primary address-book account
     /// and every colleague account sharing address books with this user.
     fn contacts_family(&self) -> PimFamily<'_, crate::core::capability::Contacts> {
@@ -866,6 +882,7 @@ impl Account for JmapAccount {
                     mode: send_as.clone(),
                     self_address,
                 }),
+                Vec::new(),
                 request,
             );
         }
@@ -891,6 +908,7 @@ impl Account for JmapAccount {
             submission,
             self.registry.families.max_delayed_send,
             None,
+            self.personal_identity_hints(),
             request,
         )
     }
@@ -915,7 +933,12 @@ impl Account for JmapAccount {
         };
         // Same submission-account routing as `send_message`: the import +
         // EmailSubmission must both target the submission-capable account.
-        pim::send_raw_message(submission, raw, save_to_sent)
+        pim::send_raw_message(
+            submission,
+            raw,
+            save_to_sent,
+            self.personal_identity_hints(),
+        )
     }
 
     fn attachment_upload(

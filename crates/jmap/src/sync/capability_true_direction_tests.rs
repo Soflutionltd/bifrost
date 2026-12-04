@@ -903,7 +903,17 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
     request.body_text = Some("b".to_string());
     request.origination_date =
         Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
+    // Two identities, the alias listed first: the account's own address
+    // (the configured username) selects the user's identity as the default.
     wire.arm(vec![
+        ok(
+            "Identity/get",
+            PRIMARY,
+            json!({"list": [
+                {"id": "ident-0", "name": "Alias", "email": "alias@example.test"},
+                {"id": "ident-1", "name": "User", "email": "user@example.test"}
+            ], "notFound": []}),
+        ),
         mailboxes(PRIMARY),
         forbidden("Email/set", PRIMARY),
         forbidden("EmailSubmission/set", PRIMARY),
@@ -919,7 +929,12 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
         }),
         format!("the Email create must carry sentAt: {seen:?}"),
     );
-    check_send_batch(report, "send_message", &seen);
+    let submission = check_send_batch(report, "send_message", &seen);
+    report.check(
+        "send_message",
+        submission["identityId"] == json!("ident-1"),
+        format!("the default identity must be the user's own: {submission}"),
+    );
 
     // Scheduled send: the same batch, held until the requested instant.
     let (at, at_wire) = far_future();
@@ -930,6 +945,11 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
     request.from = Some(Address::bare("user@example.test"));
     request.scheduled = Some(at);
     wire.arm(vec![
+        ok(
+            "Identity/get",
+            PRIMARY,
+            json!({"list": identity_rows("user@example.test"), "notFound": []}),
+        ),
         mailboxes(PRIMARY),
         forbidden("Email/set", PRIMARY),
         forbidden("EmailSubmission/set", PRIMARY),
@@ -1589,6 +1609,11 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
 
     let mut report = Report::default();
     wire.arm(vec![
+        ok(
+            "Identity/get",
+            PRIMARY,
+            json!({"list": identity_rows("user@example.test"), "notFound": []}),
+        ),
         mailboxes(PRIMARY),
         forbidden("Email/set", PRIMARY),
         forbidden("EmailSubmission/set", PRIMARY),
