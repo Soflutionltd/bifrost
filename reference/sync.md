@@ -5297,8 +5297,8 @@ writer applies again at apply time (`check_region_proof` in
 the request's key or lineage root, or an uncovered empty residual, or an
 unknown proof shape is provably invalid. Such
 an answer publishes nothing and becomes `RepairResolution::Refused`, charged
-like a deferral while the entry is still `Automatic`
-(`DebtLedger::charge_refused`). `Terminated` explains why a
+as a deferral is, only while the entry is still `Automatic`
+(`DebtLedger::charge_result`). `Terminated` explains why a
 stream stopped and does NOT answer for outstanding requests: those become LOCAL
 deferrals, because recording a conclusion nobody reached is the same invented
 certainty the coverage model exists to prevent.
@@ -5438,12 +5438,17 @@ flight charges nothing, folded or not; that cannot let a loop escape the cap,
 because a key with no open entry is never planned again. A result for a key
 re-raised as a fresh occurrence meanwhile charges nothing: the writer checks
 the binding before it charges, and the re-raised sighting carries a fresh
-revision. A refused result - a malformed or colliding split, a non-covering
-`CoveredBy`, an unknown proof, an outcome refused before publishing - is
-charged through `charge_refused`, which charges only an entry still
-`Automatic`: one an operator waived or blocked while the result was in
-flight is no longer retried, and charging it would spend the budget its
-automatic siblings share. A `Stalled` replacement is charged through
+revision. Every repair result that closes nothing - a refusal (a malformed or
+colliding split, a non-covering `CoveredBy`, an unknown proof, an outcome
+refused before publishing), a deferral (the account's own, or one the pass
+made for an unanswered request, an unusable recovery or an unknown outcome),
+and a recovery or region proof never delivered - is charged through
+`charge_result`, which charges only an entry still `Automatic`: one an
+operator waived or blocked while the result was in flight is no longer
+retried, so no result for it, a provider deferral included, says whether
+automatic retry of the lineage works, and charging it would spend the budget
+its automatic siblings share. The writer calls `record_attempt` for no
+repair result. A `Stalled` replacement is charged through
 `charge_lineage` with a lineage the writer's repair handler
 (`engine/writer/repair.rs`) resolved via `open_lineage` BEFORE the swap, since
 the swap closes the answered sighting, and with it the key when that was its
@@ -6040,8 +6045,11 @@ paragraph under "Lifecycle"). Version 22 gives every entry its list of
 sightings and a separate generation high-water (see "One entry, many
 sightings"), and keys entry refusal reasons by entry and sighting position; an
 older row decodes as one sighting at its stored stamp, and sightings an older
-binary had already rebound over are not in the row to recover. The versions
-between, and any later one, are
+binary had already rebound over are not in the row to recover. Version 23
+appends unsupported-reason tag 19, `IdentityListingTooLarge`; the decoder
+accepts a reason tag only from the version that introduced it, so a row
+claiming an older version that carries it is rejected rather than read. The
+versions between, and any later one, are
 listed beside `LEDGER_ENVELOPE_VERSION` in `cursor/ledger_envelope.rs`; the
 readable window runs from `MIN_MIGRATABLE_LEDGER` through
 `LEDGER_ENVELOPE_VERSION`. Unknown tags, duplicate reason records, missing referenced records and reasons

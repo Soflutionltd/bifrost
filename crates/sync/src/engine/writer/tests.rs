@@ -2967,6 +2967,130 @@ async fn a_repair_result_never_closes_evidence_it_was_not_planned_against() {
     );
 }
 
+/// An operator's decision on one lineage member does not spend the budget of
+/// a sibling still being retried. Child `a` is waived and `b` blocked while
+/// their repairs are in flight, automatic sibling `c` sits one attempt from
+/// the cap, and every result that closes nothing - a deferral, an undelivered
+/// recovery, an undelivered region proof, a refusal - answers for the
+/// taken-over children. None of them may exhaust the lineage and block `c`;
+/// the same deferral for `c` itself still does.
+#[tokio::test]
+async fn a_failed_result_for_a_taken_over_member_spares_its_automatic_siblings() {
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let erased: Arc<DynCheckpointStore> = Arc::clone(&store) as Arc<DynCheckpointStore>;
+    let replayable = |key: &str| bifrost_types::InventoryObligation::Region {
+        key: bifrost_types::ObligationKey(key.as_bytes().to_vec()),
+        failure_label: "truncated".into(),
+        error: match unrepresentable(key) {
+            bifrost_types::InventoryObligation::Object { error, .. } => error,
+            _ => unreachable!("an object obligation"),
+        },
+        recovery: bifrost_types::RegionRecovery::DurableReplay {
+            token: b"tok".to_vec(),
+        },
+    };
+    let key = |name: &str| bifrost_types::ObligationKey(name.as_bytes().to_vec());
+    let mut ledger = crate::cursor::DebtLedger::new();
+    ledger.ingest(
+        &bifrost_types::InventoryCoverageReport::degraded(
+            bifrost_types::CoverageDomain::full(email_scope()),
+            vec![replayable("parent")],
+        ),
+        crate::cursor::WalkGeneration::for_test(1),
+        100,
+    );
+    let parent = key("parent");
+    ledger
+        .replace_obligation(
+            &parent,
+            &[],
+            &[replayable("a"), replayable("b"), replayable("c")],
+            ledger.binding_at(&parent, crate::cursor::WalkGeneration::for_test(1)),
+            crate::cursor::WalkGeneration::for_test(2),
+            200,
+        )
+        .expect("replacement accepted");
+    let binding = |ledger: &crate::cursor::DebtLedger, name: &str| {
+        ledger.binding_at(&key(name), crate::cursor::WalkGeneration::for_test(2))
+    };
+    let (a, b) = (binding(&ledger, "a"), binding(&ledger, "b"));
+    let c = binding(&ledger, "c");
+    for _ in 1..crate::repair::DEFAULT_REPAIR_BUDGET {
+        ledger.record_attempt(&key("c"), crate::repair::DEFAULT_REPAIR_BUDGET);
+    }
+    let spent = |ledger: &crate::cursor::DebtLedger| {
+        ledger.lineage_budget(&key("c")).expect("row").attempts
+    };
+    let before = spent(&ledger);
+    assert!(ledger.waive(&key("a"), "operator".into(), 0));
+    assert!(ledger.block(&key("b")));
+
+    let mut failed = Vec::new();
+    for (name, binding) in [("a", a), ("b", b)] {
+        failed.extend([
+            crate::repair::RepairResolution::Deferred {
+                key: key(name),
+                binding,
+            },
+            crate::repair::RepairResolution::Recovered {
+                key: key(name),
+                attempt: bifrost_types::RepairAttemptId(1),
+                binding,
+            },
+            crate::repair::RepairResolution::Replaced {
+                key: key(name),
+                proof: Box::new(bifrost_types::RegionRepairProof::ExactReplay),
+                binding,
+                needs_delivery: true,
+            },
+            crate::repair::RepairResolution::Refused {
+                key: key(name),
+                binding,
+            },
+        ]);
+    }
+    super::repair::apply_repair_resolutions(
+        &account,
+        &erased,
+        &PendingCoverage::from_durable_ledger(&ledger),
+        &mut ledger,
+        failed,
+        false,
+    )
+    .await
+    .expect("applied");
+    assert_eq!(
+        spent(&ledger),
+        before,
+        "a taken-over member charges nothing"
+    );
+    assert_eq!(
+        ledger.entry(&key("c")).expect("c").policy,
+        crate::cursor::EntryPolicy::Automatic,
+        "the automatic sibling keeps retrying"
+    );
+
+    super::repair::apply_repair_resolutions(
+        &account,
+        &erased,
+        &PendingCoverage::from_durable_ledger(&ledger),
+        &mut ledger,
+        vec![crate::repair::RepairResolution::Deferred {
+            key: key("c"),
+            binding: c,
+        }],
+        false,
+    )
+    .await
+    .expect("applied");
+    assert_eq!(
+        ledger.entry(&key("c")).expect("c").policy,
+        crate::cursor::EntryPolicy::OperatorBlocked,
+        "an automatic member's own deferral still spends the lineage"
+    );
+}
+
 /// A prior attachment's change receipt behind a scope reset's fence still
 /// hands over its debt. The fence refuses the POSITION; the reset carried only
 /// this attachment's claims, so an obligation recorded only in the departed

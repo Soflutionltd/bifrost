@@ -139,7 +139,10 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // sightings of a key in disjoint domains are both owed. An older row decodes
 // as one observation at its stored stamp. Unsupported reasons for entries
 // move to record 2, keyed by entry and observation position.
-pub const LEDGER_ENVELOPE_VERSION: u32 = 22;
+// Version 23 adds the IdentityListingTooLarge unsupported-reason tag (19).
+pub const LEDGER_ENVELOPE_VERSION: u32 = 23;
+/// First ledger version whose reason table may carry tag 19.
+const IDENTITY_LISTING_REASON_VERSION: u32 = 23;
 const _: () = assert!(LEDGER_ENVELOPE_VERSION >= bifrost_types::wire::ledger::VOCABULARY_VERSION);
 
 /// Lowest ledger envelope version still readable by this engine.
@@ -475,7 +478,7 @@ pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
             if !seen.insert((record, key.clone(), index)) {
                 return Err(duplicate("unsupported reason"));
             }
-            let reason = decode_unsupported_reason(reader.u8()?)?;
+            let reason = decode_unsupported_reason(reader.u8()?, version)?;
             let digest = match record {
                 0 if version < OBSERVATIONS_VERSION => entries
                     .get_mut(&key)
@@ -998,6 +1001,7 @@ fn encode_unsupported_reason(reason: bifrost_types::UnsupportedReason) -> Option
         bifrost_types::UnsupportedReason::IdentitySelection => 16,
         bifrost_types::UnsupportedReason::ConfigurationUnavailable => 17,
         bifrost_types::UnsupportedReason::ConditionalRelocation => 18,
+        bifrost_types::UnsupportedReason::IdentityListingTooLarge => 19,
         // A newer types crate may add reasons before this codec learns their
         // tags. Preserve the debt without optional detail, as old rows do;
         // users must not lose checkpoint writing to a diagnostic addition.
@@ -1005,7 +1009,13 @@ fn encode_unsupported_reason(reason: bifrost_types::UnsupportedReason) -> Option
     })
 }
 
-fn decode_unsupported_reason(tag: u8) -> Result<Option<bifrost_types::UnsupportedReason>, Error> {
+/// A tag is accepted only from the version that introduced it on, so bytes
+/// claiming an older version that carry a newer tag are refused as malformed
+/// rather than read as something that version could never have written.
+fn decode_unsupported_reason(
+    tag: u8,
+    version: u32,
+) -> Result<Option<bifrost_types::UnsupportedReason>, Error> {
     use bifrost_types::UnsupportedReason;
 
     Ok(Some(match tag {
@@ -1027,6 +1037,9 @@ fn decode_unsupported_reason(tag: u8) -> Result<Option<bifrost_types::Unsupporte
         16 => UnsupportedReason::IdentitySelection,
         17 => UnsupportedReason::ConfigurationUnavailable,
         18 => UnsupportedReason::ConditionalRelocation,
+        19 if version >= IDENTITY_LISTING_REASON_VERSION => {
+            UnsupportedReason::IdentityListingTooLarge
+        }
         // Label primitives now declare their shape. Read historical ledgers
         // with this retired diagnostic tag without losing their recovery debt.
         8 => return Ok(None),
@@ -1162,13 +1175,29 @@ mod tests {
     #[test]
     fn every_unsupported_reason_tag_round_trips() {
         // Pin existing tags independently of the fallback for future reasons.
-        for tag in (0..8).chain(9..=18) {
-            let reason = super::decode_unsupported_reason(tag)
+        for tag in (0..8).chain(9..=19) {
+            let reason = super::decode_unsupported_reason(tag, super::LEDGER_ENVELOPE_VERSION)
                 .expect("valid tag")
                 .expect("mapped reason");
             assert_eq!(super::encode_unsupported_reason(reason), Some(tag));
         }
-        assert!(super::decode_unsupported_reason(19).is_err());
+        assert!(super::decode_unsupported_reason(20, super::LEDGER_ENVELOPE_VERSION).is_err());
+    }
+
+    /// Tag 19 first appears in version 23: a row claiming version 22 that
+    /// carries it was written by nothing that version could be, so it is
+    /// refused rather than read.
+    #[test]
+    fn a_reason_tag_is_refused_below_its_introduction_version() {
+        assert!(
+            super::decode_unsupported_reason(19, super::IDENTITY_LISTING_REASON_VERSION - 1)
+                .is_err()
+        );
+        assert_eq!(
+            super::decode_unsupported_reason(19, super::IDENTITY_LISTING_REASON_VERSION)
+                .expect("valid tag"),
+            Some(bifrost_types::UnsupportedReason::IdentityListingTooLarge)
+        );
     }
 
     /// A version-21 row holds one domain per entry. It decodes as one

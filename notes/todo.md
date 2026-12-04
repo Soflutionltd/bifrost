@@ -461,12 +461,6 @@ face.
   Both fall back to ordinary polling. The `draft_send` draft FETCH
   (`account/compose/mod.rs`) now wakes too, but no transcript pins it: the
   scripted draft-send helper hard-codes its FETCH answer.
-- **No pass-level test pins a refused repair outcome publishing nothing.**
-  `run_repair_pass_observed` (`crates/sync/src/repair.rs`) refuses an outcome
-  of the wrong kind or a provably invalid region proof before collecting its
-  recovered ids, and routes it to `RepairResolution::Refused`. The test calls
-  `validate_outcome_shape` directly, so a dispatch that skipped the validator
-  and published the ids, or sent `Deferred` instead of `Refused`, passes.
 - **An IMAP DKIM-signed draft whose signature covers Bcc breaks on send.**
   `draft_send` finalization leaves a `DKIM-Signature` draft verbatim, but the
   SMTP copy still has its Bcc stripped (`strip_bcc_header` in

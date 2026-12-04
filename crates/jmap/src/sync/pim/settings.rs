@@ -32,7 +32,13 @@ pub(crate) fn identities_list(
                 crate::identity::Property::HtmlSignature,
             ]))
             .await
-            .map_err(to_acct_err(AccountOperation::IdentitiesList))?;
+            .map_err(|error| {
+                if listing_over_limit(&error) {
+                    listing_too_large(AccountOperation::IdentitiesList, error)
+                } else {
+                    to_acct_err(AccountOperation::IdentitiesList)(error)
+                }
+            })?;
         let mut identities = Vec::new();
         for mut identity in response.into_list() {
             let id = identity.take_id().into_string();
@@ -55,6 +61,45 @@ pub(crate) fn identities_list(
         }
         Ok(identities)
     })
+}
+
+/// Whether an `ids: null` `Identity/get` failed because the account holds
+/// more identities than the server answers in one read: it refuses such a
+/// read with `requestTooLarge` (RFC 8620 section 5.1). Only the full listing
+/// is judged this way; a by-id read over the limit is the caller asking for
+/// too much and stays `PayloadTooLarge`.
+fn listing_over_limit(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::Method(error)
+            if matches!(error.error_type(), crate::core::error::MethodErrorType::RequestTooLarge)
+    )
+}
+
+/// The refusal for a full identity listing over the server's object limit.
+/// No other door can enumerate an account's identities (RFC 8621 defines
+/// no `Identity/query`, and `Identity/changes` cannot bootstrap from
+/// nothing), so the account is unlistable, which is neither the caller sending too
+/// much (an Outlook user would read `PayloadTooLarge` as "message too big")
+/// nor an ambiguous choice (`IdentitySelection`, whose remedy of naming an
+/// identity a UI would offer from this very listing). Its own reason lets a
+/// UI say the account has too many identities to list. The server's refusal
+/// stays on as evidence (its cause chain, carrying the wire
+/// `requestTooLarge`); only the classification is ours. The response gives
+/// no identity count, so the message claims none.
+fn listing_too_large(op: AccountOperation, error: crate::Error) -> AccountError {
+    let server = to_acct_err(op)(error);
+    let mut builder = crate::sync::error::unsupported_error(
+        op,
+        None,
+        bifrost_types::UnsupportedReason::IdentityListingTooLarge,
+        "the server's object limit prevented listing this account's identities",
+    )
+    .into_builder();
+    for cause in server.chain().iter() {
+        builder = builder.push_cause(cause.clone());
+    }
+    builder.try_build().expect("valid identity listing refusal")
 }
 
 /// A submittable identity row: a non-empty id and an email that is one bare
@@ -118,7 +163,8 @@ impl SendingIdentity {
 /// only the `selected` row when the caller named one (a listing could exceed
 /// `maxObjectsInGet` on an account with many identities), else every row.
 /// A listing the server refuses as over that limit cannot be paged (JMAP
-/// has no `Identity/query`) and refuses `Unsupported(IdentitySelection)`.
+/// has no `Identity/query`) and refuses
+/// `Unsupported(IdentityListingTooLarge)`.
 /// Rows without an id or an addr-spec email cannot be submitted with and
 /// mark the listing unreadable; an id the server answered twice, or listed
 /// and declared notFound, fails the read: contradictory rows are no evidence
@@ -153,36 +199,8 @@ pub(super) async fn sending_identities<C: crate::core::capability::Capability>(
     };
     let response = match submission.call(get).await {
         Ok(response) => response,
-        // An `ids: null` read over `maxObjectsInGet` is refused with
-        // `requestTooLarge` (RFC 8620 section 5.1), and no other door can
-        // enumerate an account's identities: RFC 8621 defines no
-        // `Identity/query`, and `Identity/changes` cannot bootstrap from
-        // nothing. The server's limit, not anything in the message, is why
-        // no identity could be chosen, so this is the identity-selection
-        // refusal every other unprovable choice gets rather than a
-        // too-large error an Outlook user would read as "message too big".
-        Err(crate::Error::Method(error))
-            if selected.is_none()
-                && matches!(
-                    error.error_type(),
-                    crate::core::error::MethodErrorType::RequestTooLarge
-                ) =>
-        {
-            // The server's refusal stays on as evidence (its cause chain,
-            // carrying the wire `requestTooLarge`) so support can tell this
-            // from an ambiguous choice; only the classification is ours.
-            let server = to_acct_err(op)(crate::Error::Method(error));
-            let mut builder = crate::sync::error::unsupported_error(
-                op,
-                None,
-                bifrost_types::UnsupportedReason::IdentitySelection,
-                "the server's object limit prevented loading this account's sending identities",
-            )
-            .into_builder();
-            for cause in server.chain().iter() {
-                builder = builder.push_cause(cause.clone());
-            }
-            return Err(builder.try_build().expect("valid identity listing refusal"));
+        Err(error) if selected.is_none() && listing_over_limit(&error) => {
+            return Err(listing_too_large(op, error));
         }
         Err(error) => return Err(preflight(to_acct_err(op)(error))),
     };

@@ -255,9 +255,10 @@ pub(super) async fn apply_repair_resolutions(
                 binding,
             } => {
                 if !published_and_acknowledged {
-                    // Recovered but never delivered. Costs an attempt and stays
-                    // owed, which is the conservative direction.
-                    candidate.record_attempt(&key, crate::repair::DEFAULT_REPAIR_BUDGET);
+                    // Recovered but never delivered. Costs an attempt while the
+                    // entry is still automatic and stays owed, which is the
+                    // conservative direction.
+                    candidate.charge_result(&key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
                     continue;
                 }
                 resolved += usize::from(candidate.discharge_repaired(
@@ -290,7 +291,7 @@ pub(super) async fn apply_repair_resolutions(
                     // The proof accounts for recovered entries no consumer
                     // received: the region stays owed, as an undelivered
                     // object recovery does.
-                    candidate.record_attempt(&key, crate::repair::DEFAULT_REPAIR_BUDGET);
+                    candidate.charge_result(&key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
                     continue;
                 }
                 resolved += usize::from(apply_replacement(
@@ -302,11 +303,13 @@ pub(super) async fn apply_repair_resolutions(
                     now,
                 ));
             }
-            crate::repair::RepairResolution::Deferred { key, .. } => {
-                candidate.record_attempt(&key, crate::repair::DEFAULT_REPAIR_BUDGET);
-            }
-            crate::repair::RepairResolution::Refused { key, binding } => {
-                candidate.charge_refused(&key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
+            // A deferral, the account's own or one the pass made for an
+            // unanswered or unusable answer, is charged by the same rule as a
+            // refusal: once an operator took the entry over, it no longer
+            // measures whether automatic retry of the lineage works.
+            crate::repair::RepairResolution::Deferred { key, binding }
+            | crate::repair::RepairResolution::Refused { key, binding } => {
+                candidate.charge_result(&key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
             }
         }
     }
@@ -365,7 +368,7 @@ fn apply_replacement(
                         refusal = ?refusal,
                         "refusing a covering proof that does not cover its sighting"
                     );
-                    ledger.charge_refused(key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
+                    ledger.charge_result(key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
                     false
                 }
                 None => false,
@@ -421,7 +424,7 @@ fn apply_replacement(
                     // automatic obligation charges its lineage (repeating it is
                     // a loop), and one against a closed or unknown key, or an
                     // entry an operator has taken over, charges nothing.
-                    ledger.charge_refused(key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
+                    ledger.charge_result(key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
                     false
                 }
             }
@@ -430,7 +433,7 @@ fn apply_replacement(
         // pass refuses it before publishing; a resolution built by another
         // door is refused here the same way, and charged so it cannot loop.
         _ => {
-            ledger.charge_refused(key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
+            ledger.charge_result(key, binding, crate::repair::DEFAULT_REPAIR_BUDGET);
             false
         }
     }

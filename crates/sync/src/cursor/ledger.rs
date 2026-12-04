@@ -2131,17 +2131,23 @@ impl DebtLedger {
         }
     }
 
-    /// Charge a repair result the engine refused as malformed or unverifiable,
-    /// only while it still answers the sighting `binding` names and that
-    /// sighting's entry is still `Automatic`.
+    /// Charge a repair result that closed nothing - refused as malformed or
+    /// unverifiable, deferred by the account or by the pass, or recovered but
+    /// never delivered - only while it still answers the sighting `binding`
+    /// names and that sighting's entry is still `Automatic`.
     ///
-    /// Refusing changes nothing, so an account repeating the answer is a loop
+    /// Such a result changes nothing, so an account repeating it is a loop
     /// the budget must cap. But an entry an operator waived or blocked while
-    /// the result was in flight is no longer being retried, and charging it
-    /// would spend its lineage's budget on work nobody asked to continue -
-    /// enough, near the cap, to block an automatic sibling that was still
-    /// making progress.
-    pub fn charge_refused(
+    /// the result was in flight is no longer being retried, so no result for
+    /// it, a provider deferral included, says anything about whether
+    /// automatic retry of the lineage works; charging it would spend the
+    /// lineage's budget on work nobody asked to continue - enough, near the
+    /// cap, to block an automatic sibling that was still making progress.
+    ///
+    /// A stalled split is not charged here: its swap closes the bound
+    /// sighting, so the writer resolves the lineage before the swap and
+    /// charges it through [`Self::charge_lineage`].
+    pub fn charge_result(
         &mut self,
         key: &ObligationKey,
         binding: RepairBinding,
@@ -4097,22 +4103,22 @@ mod tests {
         );
     }
 
-    /// A refused result is charged only while its entry is still automatic: an
-    /// entry an operator waived in flight must not spend the lineage budget its
-    /// automatic siblings are still using.
+    /// A result that closed nothing is charged only while its entry is still
+    /// automatic: an entry an operator waived in flight must not spend the
+    /// lineage budget its automatic siblings are still using.
     #[test]
-    fn a_refused_result_charges_only_an_automatic_entry() {
+    fn a_failed_result_charges_only_an_automatic_entry() {
         let mut ledger = DebtLedger::new();
         ingest_one(&mut ledger, replayable("owed"), g(1));
         let key = ObligationKey(b"owed".to_vec());
         let binding = ledger.binding_at(&key, g(1));
         let attempts = |ledger: &DebtLedger| ledger.lineage_budget(&key).expect("row").attempts;
 
-        ledger.charge_refused(&key, binding, 10);
+        ledger.charge_result(&key, binding, 10);
         assert_eq!(attempts(&ledger), 1, "an automatic entry is charged");
 
         assert!(ledger.waive(&key, "operator".into(), 0));
-        ledger.charge_refused(&key, binding, 10);
+        ledger.charge_result(&key, binding, 10);
         assert_eq!(attempts(&ledger), 1, "a waived entry is not");
     }
 

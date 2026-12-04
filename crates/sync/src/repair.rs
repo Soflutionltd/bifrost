@@ -113,7 +113,8 @@ pub enum RepairResolution {
         /// the acknowledgement as an object `Recovered` does.
         needs_delivery: bool,
     },
-    /// This attempt did not resolve it. Costs one attempt against the lineage.
+    /// This attempt did not resolve it. Costs one attempt against the lineage
+    /// while the entry is still `Automatic` ([`DebtLedger::charge_result`]).
     Deferred {
         key: ObligationKey,
         binding: RepairBinding,
@@ -121,8 +122,8 @@ pub enum RepairResolution {
     /// The account answered with something the engine refused before
     /// publishing anything: an outcome of the wrong kind for the request's
     /// target, or a region proof provably invalid against the planned domain.
-    /// Charged like a deferral while the entry is still `Automatic`
-    /// ([`DebtLedger::charge_refused`]), so a repeating account exhausts its
+    /// Charged as a deferral is, only while the entry is still `Automatic`
+    /// ([`DebtLedger::charge_result`]), so a repeating account exhausts its
     /// lineage, and never charged to an entry an operator has taken over.
     Refused {
         key: ObligationKey,

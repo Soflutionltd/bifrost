@@ -109,6 +109,10 @@ pub enum UnsupportedReason {
     ConfigurationUnavailable,
     /// Relocation cannot preserve a caller-supplied version precondition.
     ConditionalRelocation,
+    /// The server refused to list the account's identities in one read as
+    /// over its object limit, and the protocol offers no paged listing. Not
+    /// an ambiguous choice (`IdentitySelection`): no choice could be offered.
+    IdentityListingTooLarge,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

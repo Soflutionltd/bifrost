@@ -3931,10 +3931,11 @@ To: to@example.test\r\n\r\nbody";
 }
 
 #[tokio::test]
-async fn an_identity_listing_over_the_server_limit_refuses_selection_before_any_write() {
+async fn an_identity_listing_over_the_server_limit_refuses_the_send_before_any_write() {
     // JMAP cannot page an `ids: null` Identity/get, so a server holding more
-    // identities than it will list proves no identity: the send is an
-    // identity-selection refusal, not a too-large payload.
+    // identities than it will list proves no identity: the send refuses with
+    // the unlistable-account reason, neither an ambiguous selection nor a
+    // too-large payload.
     let mut transport = SendTransport::new(false, false, false, false);
     transport.identity_limit = Some(1);
     let error = send_raw_message(
@@ -3946,7 +3947,7 @@ async fn an_identity_listing_over_the_server_limit_refuses_selection_before_any_
     .expect_err("the listing is refused");
     assert_eq!(
         error.unsupported_reason(),
-        Some(bifrost_types::UnsupportedReason::IdentitySelection)
+        Some(bifrost_types::UnsupportedReason::IdentityListingTooLarge)
     );
     assert_eq!(transport.method_sequence(), ["Identity/get"]);
     // The server's refusal is kept as evidence.
@@ -3955,7 +3956,7 @@ async fn an_identity_listing_over_the_server_limit_refuses_selection_before_any_
         "{error:?}"
     );
     // A by-id read the server refuses is no listing: it stays the server's
-    // too-large refusal, not an identity-selection one.
+    // too-large refusal, not an unlistable account.
     let mut transport = SendTransport::new(false, false, false, false);
     transport.identity_limit = Some(0);
     let mut request = basic_send_request();
@@ -3978,6 +3979,32 @@ async fn an_identity_listing_over_the_server_limit_refuses_selection_before_any_
         .expect("a named identity needs no listing");
     let submit = &transport.calls("EmailSubmission/set")[0]["create"]["submit0"];
     assert_eq!(submit["identityId"], "identity-selected");
+}
+
+#[tokio::test]
+async fn an_identity_settings_listing_over_the_server_limit_is_unlistable() {
+    // The settings listing reads the same `ids: null` Identity/get, so the
+    // same server refusal means the same thing: the account cannot be
+    // listed, not that the caller sent too much.
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.identity_limit = Some(1);
+    let error = super::settings::identities_list(Some(raw_send_slot(&transport)))
+        .await
+        .expect_err("the listing is refused");
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(bifrost_types::UnsupportedReason::IdentityListingTooLarge)
+    );
+    assert!(
+        error.chain().iter().any(|cause| cause.wire().is_some()),
+        "{error:?}"
+    );
+
+    let transport = SendTransport::new(false, false, false, false);
+    let listed = super::settings::identities_list(Some(raw_send_slot(&transport)))
+        .await
+        .expect("under the limit the listing succeeds");
+    assert!(!listed.is_empty());
 }
 
 #[tokio::test]

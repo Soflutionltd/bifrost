@@ -54,6 +54,23 @@ fn two_scope_ledger() -> DebtLedger {
     ledger
 }
 
+fn entry(id: ObjectId) -> InventoryEntry {
+    InventoryEntry {
+        id,
+        memberships: Vec::new(),
+        blob_id: None,
+        fingerprint: bifrost_types::Fingerprint {
+            server_version: bifrost_types::ServerVersion::Unavailable,
+            size: None,
+            flags_hash: bifrost_types::canonical_flags_hash(std::iter::empty::<&str>()),
+        },
+        thread_id: None,
+        message_id: None,
+        references: Vec::new(),
+        in_reply_to: None,
+    }
+}
+
 #[tokio::test]
 async fn recovered_ids_are_published_under_their_own_scope() {
     let account = StubAccount {
@@ -62,20 +79,7 @@ async fn recovered_ids_are_published_under_their_own_scope() {
             let id = ObjectId(String::from_utf8(key.clone()).expect("ascii key"));
             InventoryRepairEvent::Outcome(InventoryRepairOutcome::ObjectRecovered {
                 attempt: request.attempt,
-                entry: Box::new(InventoryEntry {
-                    id,
-                    memberships: Vec::new(),
-                    blob_id: None,
-                    fingerprint: bifrost_types::Fingerprint {
-                        server_version: bifrost_types::ServerVersion::Unavailable,
-                        size: None,
-                        flags_hash: bifrost_types::canonical_flags_hash(std::iter::empty::<&str>()),
-                    },
-                    thread_id: None,
-                    message_id: None,
-                    references: Vec::new(),
-                    in_reply_to: None,
-                }),
+                entry: Box::new(entry(id)),
             })
         })),
         ..StubAccount::new(vec![scope("scope-a"), scope("scope-b")])
@@ -179,6 +183,90 @@ async fn recovered_ids_are_published_under_their_own_scope() {
             (scope("scope-b"), vec![ObjectId("scope-b".into())]),
         ],
         "every recovered id must be announced under the scope it was recovered from"
+    );
+}
+
+/// An answer whose shape the pass can refuse before publishing - here a
+/// non-empty region recovery for an object request, carrying real ids - reaches
+/// no consumer and hands the writer exactly one `Refused` for the planned
+/// sighting. Publishing first and refusing at apply time would announce ids
+/// no obligation accounts for.
+#[tokio::test]
+async fn an_outcome_refused_before_publication_publishes_nothing() {
+    let account = StubAccount {
+        repair_hook: Some(Arc::new(|request| {
+            InventoryRepairEvent::Outcome(InventoryRepairOutcome::RegionRecovered {
+                attempt: request.attempt,
+                entries: vec![entry(ObjectId("smuggled".into()))],
+                proof: bifrost_types::RegionRepairProof::ExactReplay,
+            })
+        })),
+        ..StubAccount::new(vec![scope("scope-a")])
+    };
+    let mut ledger = DebtLedger::default();
+    ledger.ingest(
+        &InventoryCoverageReport::degraded(
+            CoverageDomain::full(scope("scope-a")),
+            vec![obligation("scope-a")],
+        ),
+        walk_generation(1),
+        1_700_000_000,
+    );
+    let key = ObligationKey(b"scope-a".to_vec());
+    let planned = ledger.entry(&key).expect("owed").observations()[0].repair_binding();
+
+    let coverage = Arc::new(PendingCoverage::new());
+    let (changes_tx, _sentinel) = broadcast::channel::<MultiplexerEvent>(16);
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::new(changes_tx));
+    let mut consumer = delivery.subscribe(None, Arc::clone(&coverage));
+
+    let (writer_tx, mut writer_rx) = mpsc::channel::<WriterRequest>(16);
+    let writer = tokio::spawn(async move {
+        let mut applied = Vec::new();
+        while let Some(request) = writer_rx.recv().await {
+            if let WriterRequest::ApplyRepair {
+                resolutions,
+                publication,
+                done,
+            } = request
+            {
+                let offered = publication.map_or(0, |publication| publication.ids.len());
+                applied.push((resolutions, offered));
+                let _ = done.send(Ok(0));
+            }
+        }
+        applied
+    });
+
+    run_repair_pass_observed(
+        &account,
+        &bifrost_types::AccountId("acct".into()),
+        &ledger,
+        Some(&delivery),
+        &WriterHandle::new(writer_tx.clone()),
+        8,
+        None,
+    )
+    .await
+    .expect("repair pass runs");
+    drop(writer_tx);
+    let applied = writer.await.expect("writer task");
+
+    assert_eq!(applied.len(), 1, "one writer request for the one scope");
+    let (resolutions, offered) = &applied[0];
+    assert_eq!(*offered, 0, "no id is offered for publication");
+    assert_eq!(resolutions.len(), 1);
+    assert!(
+        matches!(
+            &resolutions[0],
+            crate::repair::RepairResolution::Refused { key: refused, binding }
+                if *refused == key && *binding == planned
+        ),
+        "the planned sighting is refused, not deferred or recovered"
+    );
+    assert!(
+        consumer.try_recv().is_err(),
+        "the refused answer's ids reach no consumer"
     );
 }
 
