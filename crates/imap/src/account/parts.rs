@@ -66,7 +66,7 @@
 //! complete, and one level deeper is refused by the parser rather than
 //! silently shortened by the walk.
 
-use bifrost_mime::{TransferEncoding, decode_encoded_words, decode_rfc2231_params};
+use bifrost_mime::TransferEncoding;
 use bifrost_types::{AccountError, AccountOperation, AttachmentFilter};
 
 use crate::types::body::ContentDisposition;
@@ -412,21 +412,20 @@ fn leaf(body: &BodyStructure, path: PartPath) -> MessagePart {
 
 /// `Content-Disposition` `filename`, else the content-type `name` parameter.
 ///
-/// Both are matched case-insensitively (servers echo the sender's spelling),
-/// reassembled through RFC 2231 continuation handling, and passed through
-/// RFC 2047 decoding: `name*0*=`-style continuations and raw `=?utf-8?B?...?=`
-/// filenames both appear in the wild, and neither is decoded by the
-/// BODYSTRUCTURE parser, which faithfully reports what the server sent.
+/// Both are matched case-insensitively (servers echo the sender's spelling).
+/// No decoding happens here: the BODYSTRUCTURE parser already ran every
+/// parameter list through `bifrost_mime::decode_rfc2231_params`, which
+/// reassembles RFC 2231 continuations, decodes charset-tagged values, and
+/// RFC 2047-decodes a plain value that carries encoded words. A second pass
+/// would reinterpret decoded text: an RFC 2231 filename whose literal text
+/// spells `=?UTF-8?B?Yg==?=` would be shown as `b`.
 fn filename_of(
     disposition: Option<&ContentDisposition>,
     params: &[(String, String)],
 ) -> Option<String> {
-    let from_disposition = disposition
-        .map(|d| decode_rfc2231_params(&d.params))
-        .and_then(|decoded| lookup(&decoded, "filename"));
-    from_disposition
-        .or_else(|| lookup(&decode_rfc2231_params(params), "name"))
-        .map(|value| decode_encoded_words(value.as_bytes()))
+    disposition
+        .and_then(|d| lookup(&d.params, "filename"))
+        .or_else(|| lookup(params, "name"))
         .filter(|value| !value.is_empty())
 }
 

@@ -180,6 +180,9 @@ struct PoolInner {
     /// here because `dial` reads it: a member dialed while it is set is
     /// brought to QRESYNC before it is handed out.
     qresync: Mutex<(super::QresyncNegotiation, bool)>,
+    /// The message view every member must share, read once from the primed
+    /// connection's committed profile. See [`Utf8View`].
+    utf8_view: Utf8View,
     /// Every registered session minted by this pool, including checked-out and
     /// push sessions. The weak connection reference does not extend the
     /// command handle's lifetime; the shared driver owner does keep its join
@@ -241,6 +244,7 @@ impl Pool {
         incarnations: Arc<PoolIncarnations>,
     ) -> Self {
         let long_lived = incarnations.long_lived_slots(&sessions);
+        let utf8_view = Utf8View::of(&primed.server_profile());
         let primed = Arc::new(primed);
         let primed_weak = Arc::downgrade(&primed);
         let primed_driver = primed.driver_task();
@@ -263,6 +267,7 @@ impl Pool {
                 bandwidth_budget,
                 closed: std::sync::atomic::AtomicBool::new(false),
                 qresync: Mutex::new((super::QresyncNegotiation::NotRequested, false)),
+                utf8_view,
                 registry: Mutex::new(vec![SessionRegistration {
                     connection: primed_weak,
                     driver: primed_driver,
@@ -937,6 +942,9 @@ impl PoolInner {
             self.config.imap.command_timeout,
         )
         .await?;
+        if self.utf8_view.accept {
+            enable_utf8_accept(&conn, self.config.imap.command_timeout).await?;
+        }
         let qresync_enabled = self
             .qresync
             .lock()
@@ -945,6 +953,16 @@ impl PoolInner {
             == super::QresyncNegotiation::Enabled;
         if qresync_enabled {
             enable_qresync(&conn, self.config.imap.command_timeout).await?;
+        }
+        let view = Utf8View::of(&conn.server_profile());
+        if view != self.utf8_view {
+            return Err(Error::Provider(crate::error::ProviderFailure::Protocol(
+                format!(
+                    "a new session negotiated {view:?}, but the account was opened on \
+                     {:?}; a member with a different view is never handed out",
+                    self.utf8_view
+                ),
+            )));
         }
         Ok(conn)
     }
@@ -996,6 +1014,67 @@ pub(crate) async fn enable_qresync(
         return Ok(());
     }
     match conn.enable(&["QRESYNC"], timeout).await {
+        Ok(_) => Ok(()),
+        Err(
+            Error::ServerStatus(crate::error::ServerStatus::No { .. })
+            | Error::ServerStatus(crate::error::ServerStatus::Bad { .. }),
+        ) if conn.is_reusable() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The message view a session negotiated: its mailbox wire encoding and
+/// whether RFC 6855 `UTF8=ACCEPT` is enabled on it.
+///
+/// Every member of one pool shares a single view, fixed by the primed
+/// connection before discovery. RFC 6855 Section 7 lets a server show a
+/// legacy (non-UTF8) session a different message set (hidden or surrogate
+/// internationalized messages), and the changes path infers removals from
+/// absence; a session in the other view could make mail vanish from the
+/// user's mailbox. A dial that cannot reach the account's view is therefore
+/// retired rather than handed out, and a legacy account never sends
+/// `ENABLE UTF8=ACCEPT` on a later dial even where it would succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Utf8View {
+    mode: crate::types::wire::WireMode,
+    accept: bool,
+}
+
+impl Utf8View {
+    pub(crate) fn of(profile: &crate::types::ServerProfile) -> Self {
+        Self {
+            mode: profile.utf8_mode(),
+            accept: profile.utf8_accept_enabled(),
+        }
+    }
+}
+
+/// Bring a freshly authenticated connection to RFC 6855 `UTF8=ACCEPT`, before
+/// it has run a single mailbox command (RFC 5161 Section 3.1).
+///
+/// Drafts and Sent copies are filed with the bytes that were sent, and those
+/// may carry UTF-8 header fields (an internationalized address, or a MIME
+/// part's raw RFC 6532 Content-ID). RFC 6855 Section 4 obliges a server that
+/// supports `UTF8=ACCEPT` to refuse such an APPEND unless the client enabled
+/// it, so a user's Sent copy would fail to file after the send succeeded.
+/// With it enabled, every APPEND rides the RFC 6855 `UTF8 (...)` wrapper.
+///
+/// Its own `ENABLE`, separate from QRESYNC, so a refusal of one cannot sink
+/// the other. The result is read from the committed profile by the caller,
+/// never from this function: `Ok` covers a completed refusal on a reusable
+/// connection, exactly as [`enable_qresync`] does.
+pub(crate) async fn enable_utf8_accept(
+    conn: &ImapConnection,
+    timeout: std::time::Duration,
+) -> Result<(), Error> {
+    use crate::types::Capability;
+    let profile = conn.server_profile();
+    let advertised =
+        profile.supports(Capability::Utf8Accept) || profile.supports(Capability::Utf8Only);
+    if !advertised || !profile.supports(Capability::Enable) || profile.utf8_accept_enabled() {
+        return Ok(());
+    }
+    match conn.enable(&["UTF8=ACCEPT"], timeout).await {
         Ok(_) => Ok(()),
         Err(
             Error::ServerStatus(crate::error::ServerStatus::No { .. })
@@ -2043,6 +2122,109 @@ mod tests {
                 .supports(Capability::Binary)
         );
         assert_eq!(dials.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A primed session brought to `UTF8=ACCEPT` the way the factory does it.
+    async fn utf8_primed() -> (crate::ImapConnection, tokio::io::DuplexStream) {
+        let (primed, mut peer) =
+            driver_pair(&preauth_greeting("IMAP4rev1 ENABLE UTF8=ACCEPT")).await;
+        let enable = super::enable_utf8_accept(&primed, Duration::from_secs(5));
+        let answer = async {
+            let command = read_line(&mut peer).await;
+            assert!(command.contains("ENABLE UTF8=ACCEPT"), "{command}");
+            respond(
+                &mut peer,
+                &format!(
+                    "* ENABLED UTF8=ACCEPT\r\n{} OK enabled\r\n",
+                    tag_of(&command)
+                ),
+            )
+            .await;
+        };
+        let (enabled, ()) = tokio::join!(enable, answer);
+        enabled.unwrap();
+        assert!(primed.server_profile().utf8_accept_enabled());
+        (primed, peer)
+    }
+
+    /// Authenticate a dial on a `UTF8=ACCEPT` server and answer the
+    /// `ENABLE UTF8=ACCEPT` that must follow, granting it or not.
+    async fn answer_utf8_dial(
+        dials: &mut super::super::test_support::ScriptedDials,
+        grant: bool,
+    ) -> tokio::io::DuplexStream {
+        let mut peer = dials.servers.recv().await.unwrap();
+        let auth = read_line(&mut peer).await;
+        assert!(auth.contains("AUTHENTICATE PLAIN"), "{auth}");
+        respond(
+            &mut peer,
+            &format!(
+                "{} OK [CAPABILITY IMAP4rev1 ENABLE UTF8=ACCEPT IDLE UNSELECT] done\r\n",
+                tag_of(&auth)
+            ),
+        )
+        .await;
+        let enable = read_line(&mut peer).await;
+        assert!(enable.contains("ENABLE UTF8=ACCEPT"), "{enable}");
+        let reply = if grant {
+            format!(
+                "* ENABLED UTF8=ACCEPT\r\n{} OK enabled\r\n",
+                tag_of(&enable)
+            )
+        } else {
+            format!("{} NO not today\r\n", tag_of(&enable))
+        };
+        respond(&mut peer, &reply).await;
+        peer
+    }
+
+    /// An account opened on a `UTF8=ACCEPT` session brings every later member
+    /// to the same view, so a Sent copy carrying UTF-8 header bytes can be
+    /// filed on whichever member the pool hands out.
+    #[tokio::test]
+    async fn a_dial_joins_the_accounts_utf8_view() {
+        use super::super::test_support::{scripted_account_parts_with, scripted_connector};
+        let (primed, _primed_peer) = utf8_primed().await;
+        let (connector, mut dials) = scripted_connector(vec![DIAL_GREETING.to_vec()]);
+        let parts = scripted_account_parts_with(primed, 2, connector);
+        let _held = parts.pool.checkout_any().await.unwrap();
+        let (checkout, _peer) = tokio::join!(
+            parts.pool.checkout_any(),
+            answer_utf8_dial(&mut dials, true)
+        );
+        assert!(
+            checkout
+                .unwrap()
+                .connection()
+                .server_profile()
+                .utf8_accept_enabled()
+        );
+    }
+
+    /// A dial that cannot reach the account's view is never handed out: a
+    /// legacy session may be shown a different message set (RFC 6855 Section
+    /// 7), and a changes pass over it could report mail as removed.
+    #[tokio::test]
+    async fn a_dial_refused_utf8_is_never_handed_out() {
+        use super::super::test_support::{scripted_account_parts_with, scripted_connector};
+        let (primed, _primed_peer) = utf8_primed().await;
+        let (connector, mut dials) = scripted_connector(vec![DIAL_GREETING.to_vec()]);
+        let parts = scripted_account_parts_with(primed, 2, connector);
+        let _held = parts.pool.checkout_any().await.unwrap();
+        let (checkout, _peer) = tokio::join!(
+            parts.pool.checkout_any(),
+            answer_utf8_dial(&mut dials, false)
+        );
+        let Err(error) = checkout else {
+            panic!("a legacy member joined a UTF-8 account");
+        };
+        assert!(
+            matches!(
+                error,
+                Error::Provider(crate::error::ProviderFailure::Protocol(_))
+            ),
+            "{error:?}"
+        );
     }
 
     const DIAL_GREETING: &[u8] = b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR] ready\r\n";

@@ -268,8 +268,8 @@ fn modelled_encoding_keeps_the_servers_token_lowercased() {
 }
 
 /// Servers echo the sender's spelling, including RFC 2047 encoded words in a
-/// disposition filename. The BODYSTRUCTURE parser reports them verbatim, so
-/// the decode has to happen here.
+/// disposition filename. The BODYSTRUCTURE parser's parameter decode turns
+/// them into the display name the part walk reports.
 #[test]
 fn filename_decodes_encoded_words_and_falls_back_to_name() {
     let encoded = walk(
@@ -285,6 +285,18 @@ fn filename_decodes_encoded_words_and_falls_back_to_name() {
         walk(b"(\"APPLICATION\" \"PDF\" (\"NAME\" \"legacy.pdf\") NIL NIL \"BASE64\" 10)");
     assert_eq!(fallback[0].filename.as_deref(), Some("legacy.pdf"));
     assert_eq!(fallback[0].disposition, None);
+}
+
+/// The BODYSTRUCTURE parser decodes parameters once; the part walk must not
+/// decode them again. An RFC 2231 filename whose decoded text merely spells an
+/// encoded word stays that literal text, rather than being shown as `b`.
+#[test]
+fn filename_is_not_decoded_a_second_time() {
+    let parts = walk(
+        b"(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 10 NIL \
+          (\"ATTACHMENT\" (\"FILENAME*\" \"utf-8''%3D%3FUTF-8%3FB%3FYg%3D%3D%3F%3D\")) NIL NIL)",
+    );
+    assert_eq!(parts[0].filename.as_deref(), Some("=?UTF-8?B?Yg==?="));
 }
 
 // ----------------------------------------------------------------- nesting

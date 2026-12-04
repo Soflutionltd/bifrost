@@ -393,6 +393,11 @@ impl ImapAccountFactory {
                 conn.driver_task().retain_until_exit(lease);
             }
 
+            // Before discovery, so folders are listed in the view every later
+            // member of the pool must share (`pool::Utf8View`).
+            super::pool::enable_utf8_accept(&conn, cfg.imap.command_timeout)
+                .await
+                .map_err(discover_err)?;
             let mut profile = conn.server_profile();
             let server_id = read_server_id(&conn, &cfg, &profile)
                 .await

@@ -102,6 +102,13 @@ impl SessionCapabilities {
         }
     }
 
+    /// RFC 6855 `UTF8=ACCEPT` is enabled on this session. Narrower than
+    /// [`utf8_mode`](Self::utf8_mode): active rev2 alone is UTF-8 mailbox
+    /// strings without the APPEND `UTF8 (...)` wrapper.
+    pub(crate) fn utf8_accept_enabled(&self) -> bool {
+        self.enabled.contains(&Capability::Utf8Accept)
+    }
+
     pub(crate) fn qresync_enabled(&self) -> bool {
         self.enabled.contains(&Capability::QResync)
     }
