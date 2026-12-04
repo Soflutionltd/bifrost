@@ -8,6 +8,8 @@
 //! outbound validator; the one exception is the address grammar, whose
 //! strict entry point ([`parse_mailbox_list_strict`]) is what bifrost-smtp
 //! constructs mailboxes through, so a single grammar serves both directions.
+//! The outbound Content-Type grammar is its own strict module,
+//! [`media_type`].
 
 #![forbid(unsafe_code)]
 
@@ -16,6 +18,7 @@ mod charset;
 pub mod entity;
 mod header;
 mod limits;
+pub mod media_type;
 mod params;
 mod parse;
 mod render;

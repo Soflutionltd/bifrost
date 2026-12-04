@@ -35,6 +35,7 @@ use crate::entity::{
     canonicalize_text_crlf, choose_encoding, contains_delimiter, encode_payload, encoding_fits,
     mint_boundary, terminate_root, write_entity,
 };
+use crate::media_type::MediaType;
 #[cfg(test)]
 use crate::writer::{ENCODED_WORD_MAX, encode_header_value, encode_phrase};
 use crate::writer::{HeaderValue, is_atext, sanitize_header, write_header};
@@ -433,8 +434,9 @@ fn text_entity(mime: &str, body: &str) -> RenderEntity {
 ///   are emitted as 7bit when they are already legal 7bit on the wire.
 ///   8bit is never chosen: a draft rendered here may later be submitted
 ///   through a relay without 8BITMIME, so the renderer stays 7bit-clean.
-/// - Otherwise, and whenever the declared media type is not a plain
-///   `type/subtype` this renderer can classify, the part is sent as
+/// - Otherwise, and whenever the declared media type is refused by the
+///   outbound grammar, lacks multipart framing metadata, or cannot be
+///   written beside its `name`, the part is sent as
 ///   `application/octet-stream`, base64, filename kept. A user forwarding a
 ///   saved message expects the recipient to get the same file; refusing
 ///   the send, or labeling bytes as an encoding they are not, would not
@@ -445,14 +447,27 @@ fn attachment_entity(attachment: &AttachmentInline) -> Result<RenderEntity, Acco
     } else {
         "attachment"
     };
-    let (media_type, encoding) = attachment_encoding(&attachment.mime, &attachment.data);
-    let content_type = write_header(
-        "Content-Type",
-        HeaderValue::Parameterized {
-            value: media_type,
-            parameters: &[("name", &attachment.filename)],
-        },
-    )?;
+    let (declared, mut encoding) = attachment_encoding(&attachment.mime, &attachment.data);
+    let content_type = |media_type: &str, declares_name: bool| {
+        let name = [("name", attachment.filename.as_str())];
+        write_header(
+            "Content-Type",
+            HeaderValue::Parameterized {
+                value: media_type,
+                parameters: if declares_name { &[] } else { &name },
+            },
+        )
+    };
+    // A declared parameter long enough that the added `name` pushes the
+    // line past 998 octets is a type this renderer cannot emit: the file
+    // still goes, as octet-stream, like any other unsendable type.
+    let content_type = match content_type(&declared.spelled, declared.declares_name) {
+        Ok(field) => field,
+        Err(_) => {
+            encoding = OutboundEncoding::Base64;
+            content_type(OCTET_STREAM, false)?
+        }
+    };
     let disposition = write_header(
         "Content-Disposition",
         HeaderValue::Parameterized {
@@ -481,39 +496,60 @@ fn attachment_entity(attachment: &AttachmentInline) -> Result<RenderEntity, Acco
     })
 }
 
-/// The media type to declare for an attachment and the encoding of its
-/// bytes (see [`attachment_entity`]). Classification needs the essence a
-/// recipient reads, so anything other than `token/token`, optionally
-/// followed by `;` parameters, is not trusted to classify: a comment such
-/// as `message/rfc822 (forwarded)` would read as `message/rfc822` to a MIME
-/// reader while failing a token check here.
-fn attachment_encoding<'a>(declared: &'a str, data: &[u8]) -> (&'a str, OutboundEncoding) {
-    const OCTET_STREAM: &str = "application/octet-stream";
-    let essence = declared.split(';').next().unwrap_or_default().trim();
-    let Some((ty, subtype)) = essence
-        .split_once('/')
-        .filter(|(ty, subtype)| is_media_token(ty) && is_media_token(subtype))
-    else {
-        return (OCTET_STREAM, OutboundEncoding::Base64);
+const OCTET_STREAM: &str = "application/octet-stream";
+
+/// The Content-Type an attachment goes out under.
+struct DeclaredType {
+    /// Canonical spelling, every declared parameter kept.
+    spelled: String,
+    /// Whether the declaration already carries a `name` family. That one is
+    /// kept rather than replaced by the file name: in
+    /// `message/external-body` it names the file to retrieve.
+    declares_name: bool,
+}
+
+/// The media type to declare for an attachment, in canonical spelling, and
+/// the encoding of its bytes (see [`attachment_entity`]). The declared type
+/// goes through the shared outbound grammar, so a comment, a quoted
+/// parameter or folding white space classifies by the essence a recipient
+/// reads; a value that grammar refuses is not trusted to classify. A
+/// `multipart/*` attachment must carry framing a reader can use (one plain
+/// legal boundary), since the renderer cannot frame opaque bytes itself.
+fn attachment_encoding(declared: &str, data: &[u8]) -> (DeclaredType, OutboundEncoding) {
+    let fallback = || {
+        (
+            DeclaredType {
+                spelled: OCTET_STREAM.to_owned(),
+                declares_name: false,
+            },
+            OutboundEncoding::Base64,
+        )
     };
-    let encodings = MediaTypeEncodings::for_media_type(ty, subtype);
+    let Ok(media_type) = MediaType::parse(declared) else {
+        return fallback();
+    };
+    // Only the framing metadata is checked, as on bifrost-smtp's opaque
+    // multipart doors: the bytes are the caller's pre-assembled entity, and
+    // whether they use the boundary and declare consistent nested encodings
+    // is the caller's. A partial byte scan would promise a validation this
+    // renderer cannot keep without a full MIME walk.
+    if media_type.type_() == "multipart" && media_type.multipart_boundary().is_err() {
+        return fallback();
+    }
+    let spelled = DeclaredType {
+        spelled: media_type.to_string(),
+        declares_name: media_type.without_family("name") != media_type,
+    };
+    let encodings = MediaTypeEncodings::for_media_type(media_type.type_(), media_type.subtype());
     if encodings.allows(OutboundEncoding::Base64) {
-        (declared, OutboundEncoding::Base64)
+        (spelled, OutboundEncoding::Base64)
     } else if encodings.allows(OutboundEncoding::SevenBit)
         && encoding_fits(EncodingInput::Bytes(data), OutboundEncoding::SevenBit)
     {
-        (declared, OutboundEncoding::SevenBit)
+        (spelled, OutboundEncoding::SevenBit)
     } else {
-        (OCTET_STREAM, OutboundEncoding::Base64)
+        fallback()
     }
-}
-
-/// An RFC 2045 token.
-fn is_media_token(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b > b' ' && b < 0x7f && !b"()<>@,;:\\\"/[]?=".contains(&b))
 }
 
 fn push_address_header(
@@ -814,6 +850,29 @@ mod tests {
         assert!(raw.contains("filename=\"evil\\\"; x=\\\"y.txt\""));
     }
 
+    /// A declared `name` is the caller's and is kept, never replaced or
+    /// doubled: in `message/external-body` it names the file to retrieve.
+    #[test]
+    fn a_declared_name_parameter_is_kept() {
+        let request = send_request(|r| {
+            r.to = vec![addr(None, "a@example.com")];
+            r.body_text = Some("hi".to_owned());
+            r.attachments_inline = vec![AttachmentInline {
+                filename: "forwarded.eml".to_owned(),
+                mime: "message/external-body; access-type=anon-ftp; site=files.example.com; name=report.csv".to_owned(),
+                data: Bytes::from_static(b"Content-Type: text/csv\r\n\r\n"),
+                inline: false,
+                content_id: None,
+            }];
+        });
+        let rendered =
+            send_request_to_rfc5322(&request, &addr(None, "me@sender.test")).expect("renders");
+        let raw = String::from_utf8(rendered.raw).expect("utf8");
+        assert!(raw.contains("name=report.csv"), "{raw}");
+        assert_eq!(raw.matches("name=").count(), 2, "name and filename: {raw}");
+        assert!(raw.contains("filename=\"forwarded.eml\""));
+    }
+
     #[test]
     fn message_id_strips_odd_domain_chars() {
         let from = addr(None, "user@ex ample<>.com");
@@ -867,7 +926,55 @@ mod tests {
         for (mime, data, expected_type, expected_cte) in [
             ("image/png", &b"\x89PNG"[..], "image/png", "base64"),
             ("message/rfc822", &eml[..], "message/rfc822", "7bit"),
-            ("Message/RFC822", &eml[..], "Message/RFC822", "7bit"),
+            ("Message/RFC822", &eml[..], "message/rfc822", "7bit"),
+            (
+                "Text/Plain; Charset=\"US-ASCII\" (comment)",
+                &b"hi"[..],
+                "text/plain; charset=us-ascii",
+                "base64",
+            ),
+            (
+                "text/plain; name=a; name*=x''y",
+                &b"hi"[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            (
+                "multipart/mixed",
+                &eml[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            (
+                "multipart/mixed; boundary=\"\"",
+                &eml[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            (
+                "multipart/mixed; boundary=b; boundary*=utf-8''c",
+                &eml[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            (
+                "multipart/mixed (forwarded); boundary=\"b\"",
+                &b"--b\r\n\r\nx\r\n--b--\r\n"[..],
+                "multipart/mixed; boundary=b",
+                "7bit",
+            ),
+            (
+                "application/",
+                &b"x"[..],
+                "application/octet-stream",
+                "base64",
+            ),
+            (
+                "text/plain;",
+                &b"x"[..],
+                "application/octet-stream",
+                "base64",
+            ),
             (
                 "message/rfc822",
                 &b"Subject: h\xc3\xa9\r\n\r\nx\r\n"[..],
@@ -889,8 +996,8 @@ mod tests {
             (
                 "message/rfc822 (forwarded)",
                 &eml[..],
-                "application/octet-stream",
-                "base64",
+                "message/rfc822",
+                "7bit",
             ),
             ("message/global", &eml[..], "message/global", "base64"),
         ] {

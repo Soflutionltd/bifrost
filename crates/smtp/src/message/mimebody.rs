@@ -4,7 +4,7 @@ use bifrost_mime::entity::{
     EntityBody, MimeEntity, contains_delimiter, mint_boundary, terminate_root, write_entity,
     write_multipart_body,
 };
-use mime::Mime;
+use bifrost_mime::media_type::is_boundary;
 
 use crate::message::{
     EmailFormat, IntoBody, LiteralFallback, body,
@@ -246,72 +246,16 @@ pub enum MultiPartKind {
     Signed { protocol: String, micalg: String },
 }
 
-/// Edit the caller's `Content-Type` spelling so its only `boundary` parameter
-/// is `boundary`, keeping every other parameter, the subtype and all other
-/// bytes as written.
-///
-/// Every existing `boundary` parameter is removed (case-insensitive, quote
-/// aware), together with its own separator, then the new one is spliced in
-/// right after the first `;` as `; boundary="..";` followed by that `;`'s
-/// original whitespace. Folding units (a token and the whitespace run before
-/// it) therefore never grow: the type unit already owns its `;`, retained
-/// parameters keep their runs, and the new unit has a fresh single space and
-/// is at most 85 octets. A value that encoded before still encodes after,
-/// which is what lets the boundary re-roll stay infallible. With no
-/// parameter at all the type unit gains one `;` - that case only arises when
-/// a Content-Type first enters a multipart builder, where insertion is
-/// fallible.
-fn with_boundary(source: &str, boundary: &str) -> String {
-    let mut segments = Vec::new();
-    let mut start = 0;
-    let mut quoted = false;
-    let mut escaped = false;
-    for (index, byte) in source.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-        } else if quoted && byte == b'\\' {
-            escaped = true;
-        } else if byte == b'"' {
-            quoted = !quoted;
-        } else if byte == b';' && !quoted {
-            segments.push(&source[start..index]);
-            start = index + 1;
-        }
-    }
-    segments.push(&source[start..]);
-    let type_unit = segments.remove(0);
-    let new = format!("boundary=\"{boundary}\"");
-    let kept: Vec<&str> = segments
-        .into_iter()
-        .filter(|segment| {
-            // An RFC 2231 `boundary*` or `boundary*0*` form goes too: a
-            // reader prefers it to the plain one, so keeping it would
-            // advertise a delimiter other than the one written.
-            let name = segment
-                .split('=')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            name != "boundary" && !name.starts_with("boundary*")
-        })
-        .collect();
-    if kept.is_empty() {
-        return format!("{type_unit}; {new}");
-    }
-    format!("{type_unit}; {new};{}", kept.join(";"))
-}
-
 /// Create a cryptographically random MIME boundary (the shared minter).
 fn make_boundary() -> String {
     mint_boundary()
 }
 
 impl MultiPartKind {
-    pub(crate) fn to_mime<S: Into<String>>(&self, boundary: Option<S>) -> Mime {
+    pub(crate) fn to_content_type<S: Into<String>>(&self, boundary: Option<S>) -> ContentType {
         let boundary = boundary.map_or_else(make_boundary, Into::into);
         assert!(
-            is_mime_boundary(&boundary),
+            is_boundary(&boundary),
             "multipart boundary must contain 1 to 70 RFC 2046 boundary characters and must not end in a space"
         );
         if let Self::Report { report_type } = self {
@@ -354,7 +298,7 @@ impl MultiPartKind {
             }
         )
         .parse()
-        .unwrap()
+        .expect("a validated kind spells a legal media type")
     }
 }
 
@@ -370,17 +314,6 @@ fn is_mime_token(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte > b' ' && byte < 0x7f && !TSPECIALS.contains(&byte))
-}
-
-pub(super) fn is_mime_boundary(value: &str) -> bool {
-    const BCHARS_NO_SPACE: &[u8] =
-        b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'()+_,-./:=?";
-
-    (1..=70).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte == b' ' || BCHARS_NO_SPACE.contains(&byte))
-        && !value.ends_with(' ')
 }
 
 fn is_mime_quoted_value(value: &str) -> bool {
@@ -404,8 +337,8 @@ fn invalid(message: &str) -> crate::error::Error {
 /// one re-rolled (as adding a child does). The entry is always re-set from the
 /// parsed value, so the bytes emitted are the spelling the typed getter and
 /// `boundary()` read: a raw, parameterized or pre-encoded Content-Type cannot
-/// carry a different delimiter on the wire, and duplicate `boundary`
-/// parameters collapse to one. Adding a boundary can push an indivisible
+/// carry a different delimiter on the wire, and the grammar refuses duplicate
+/// `boundary` parameters outright. Adding a boundary can push an indivisible
 /// token past the line limit, which is why this runs at a fallible boundary
 /// and never at format time. Content-Transfer-Encoding of a multipart may only
 /// be 7bit, 8bit or binary (RFC 2046 section 5.1), since the delimiters and
@@ -441,22 +374,16 @@ fn validate_multipart_headers(
     let content_type = headers
         .get::<ContentType>()
         .ok_or_else(|| invalid("multipart Content-Type does not parse"))?;
-    let mime = content_type.as_ref();
-    if mime.type_() != mime::MULTIPART {
+    let media_type = content_type.media_type();
+    if media_type.type_() != "multipart" {
         return Err(invalid("a multipart Content-Type must be multipart/*"));
     }
-    // The delegated parser ends a quoted string at an escaped quote while
-    // the boundary splice below (and a quote-aware reader) does not, so in
-    // `x="a\"; boundary*=..` the two disagree on which parameters exist and
-    // a stale delimiter can survive. A quoted-pair is refused, as on the
-    // raw-body path.
-    if AsRef::<str>::as_ref(mime).contains('\\') {
-        return Err(invalid(
-            "a multipart Content-Type may not contain quoted-pairs",
-        ));
-    }
-    let existing = match mime.get_param(mime::BOUNDARY) {
-        Some(boundary) if is_mime_boundary(boundary.as_str()) => Some(boundary.as_str().to_owned()),
+    // The builder owns the whole boundary family: a plain boundary it can
+    // keep is kept, and any RFC 2231 `boundary*` form, which a reader would
+    // prefer to the plain one, is dropped with it when the plain one is
+    // re-set, so the advertised delimiter is always the one written.
+    let existing = match media_type.param("boundary") {
+        Some(boundary) if is_boundary(boundary) => Some(boundary.to_owned()),
         Some(_) => {
             return Err(invalid(
                 "multipart boundary must contain 1 to 70 RFC 2046 boundary characters and must not end in a space",
@@ -468,26 +395,10 @@ fn validate_multipart_headers(
     while children_contain_boundary(children, &boundary) {
         boundary = make_boundary();
     }
-    let spelled = with_boundary(mime.as_ref(), &boundary)
-        .parse::<Mime>()
-        .map_err(|_| invalid("multipart Content-Type does not accept a boundary"))?;
-    // Postcondition: the parsed result names exactly the chosen delimiter,
-    // once, and no extended form a reader would prefer.
-    let mut boundaries = spelled.params().filter(|(name, _)| *name == mime::BOUNDARY);
-    let single = matches!(
-        (boundaries.next(), boundaries.next()),
-        (Some((_, value)), None) if value.as_str() == boundary
-    );
-    if !single
-        || spelled
-            .params()
-            .any(|(name, _)| name.as_str().to_ascii_lowercase().starts_with("boundary*"))
-    {
-        return Err(invalid(
-            "multipart Content-Type must carry exactly one plain boundary",
-        ));
-    }
-    headers.set(ContentType::from_mime(spelled))
+    let framed = media_type
+        .with_boundary(&boundary)
+        .map_err(|error| invalid(&error.to_string()))?;
+    headers.set(ContentType::from(framed))
 }
 
 fn children_contain_boundary(children: &[Part], boundary: &str) -> bool {
@@ -518,11 +429,10 @@ pub(super) fn validate_for_message(part: &Part) -> Result<(), crate::error::Erro
     let content_type = multi.headers.get::<ContentType>();
     // The full essence: `subtype()` drops a `+suffix`, and only
     // multipart/digest itself changes the child default.
-    if content_type.as_ref().is_some_and(|ct| {
-        ct.as_ref()
-            .essence_str()
-            .eq_ignore_ascii_case("multipart/digest")
-    }) {
+    if content_type
+        .as_ref()
+        .is_some_and(|ct| ct.media_type().is("multipart", "digest"))
+    {
         for (index, child) in multi.parts.iter().enumerate() {
             let Part::Single(single) = child else {
                 continue;
@@ -542,15 +452,17 @@ pub(super) fn validate_for_message(part: &Part) -> Result<(), crate::error::Erro
         }
     }
     if let Some(content_type) = content_type
-        && content_type.as_ref().subtype() == "report"
+        && content_type.media_type().is("multipart", "report")
     {
         if !(2..=3).contains(&multi.parts.len()) {
             return Err(invalid("multipart/report requires two or three body parts"));
         }
+        // The grammar refuses a `report-type*` beside the plain token, so
+        // the token checked here is the one every reader sees.
         if !content_type
-            .as_ref()
-            .get_param("report-type")
-            .is_some_and(|value| is_mime_token(value.as_str()))
+            .media_type()
+            .param("report-type")
+            .is_some_and(is_mime_token)
         {
             return Err(invalid("multipart/report report-type must be a MIME token"));
         }
@@ -594,18 +506,48 @@ fn domain_rank(domain: ContentTransferEncoding) -> u8 {
 /// signing. The signed multipart's own header block is outside the
 /// signature and may still be given its declaration.
 ///
-/// A `SinglePart` is judged by its declared encoding, not its bytes: those
-/// are opaque caller-encoded payload. A standalone [`MultiPart`]'s formatted
-/// bytes are assembly output, and may gain this header when the multipart
-/// becomes a message body; bytes a caller commits to (a detached hash, a
-/// signature) need the encoding declared first.
+/// A `SinglePart`'s body is judged by its declared encoding, not its bytes:
+/// those are opaque caller-encoded payload. A part's own header section is
+/// different: it is octets of the enclosing multipart's body, and the
+/// header writer keeps an internationalized address or message identifier
+/// as raw UTF-8 (RFC 6532), so a part whose formatted headers are not ASCII
+/// is in the 8bit domain as far as its parent is concerned. The settled
+/// Content-Transfer-Encoding of a multipart covers its body only; the
+/// domain handed to the parent is the wider of that and the multipart's
+/// own header section. The root's header section belongs to the message,
+/// which the wire scan classifies for SMTPUTF8.
+///
+/// A standalone [`MultiPart`]'s formatted bytes are assembly output, and
+/// may gain this header when the multipart becomes a message body; bytes a
+/// caller commits to (a detached hash, a signature) need the encoding
+/// declared first.
 pub(super) fn settle_transfer_domains(
     part: &mut Part,
 ) -> Result<ContentTransferEncoding, crate::error::Error> {
     settle_domain(part, false)
 }
 
+/// The domain the part's whole entity (header section and body) puts into
+/// its parent's body. `protected` governs only whether a missing
+/// declaration may be added; the domain itself propagates through every
+/// ancestor.
 fn settle_domain(
+    part: &mut Part,
+    protected: bool,
+) -> Result<ContentTransferEncoding, crate::error::Error> {
+    let body = settle_body_domain(part, protected)?;
+    let headers = match part {
+        Part::Single(single) => &single.headers,
+        Part::Multi(multi) => &multi.headers,
+    };
+    if domain_rank(body) == 0 && !headers.to_string().is_ascii() {
+        return Ok(ContentTransferEncoding::EightBit);
+    }
+    Ok(body)
+}
+
+/// The domain of the part's body, settling a multipart's own declaration.
+fn settle_body_domain(
     part: &mut Part,
     protected: bool,
 ) -> Result<ContentTransferEncoding, crate::error::Error> {
@@ -623,8 +565,8 @@ fn settle_domain(
     // header block, so that multipart may still be given its declaration.
     let children_protected = protected
         || multi.headers.get::<ContentType>().is_some_and(|ct| {
-            let essence = ct.as_ref().essence_str().to_ascii_lowercase();
-            essence == "multipart/signed" || essence == "multipart/encrypted"
+            let media_type = ct.media_type();
+            media_type.is("multipart", "signed") || media_type.is("multipart", "encrypted")
         });
     let mut needed = ContentTransferEncoding::SevenBit;
     for child in &mut multi.parts {
@@ -689,8 +631,7 @@ impl MultiPartBuilder {
     /// Set `Content-Type` header using [`MultiPartKind`]
     pub fn kind(mut self, kind: MultiPartKind) -> Self {
         // The kind's parameters are validated and bounded by `to_mime`.
-        self.headers
-            .set_known(ContentType::from_mime(kind.to_mime::<String>(None)));
+        self.headers.set_known(kind.to_content_type::<String>(None));
         self
     }
 
@@ -706,7 +647,7 @@ impl MultiPartBuilder {
         boundary: S,
     ) -> Result<Self, crate::error::Error> {
         let boundary = boundary.into();
-        if !is_mime_boundary(&boundary) {
+        if !is_boundary(&boundary) {
             return Err(crate::error::Error::InvalidInput(
                 "multipart boundary must contain 1 to 70 RFC 2046 boundary characters and must not end in a space"
                     .to_owned(),
@@ -714,17 +655,18 @@ impl MultiPartBuilder {
         }
         match self.headers.get::<ContentType>() {
             // A Content-Type here already carries a boundary (added when it
-            // was inserted), so this edit only replaces it and stays
-            // encodable; see `with_boundary`.
+            // was inserted) as its first parameter, so this edit only
+            // replaces that folding unit with one of the same bound.
             Some(content_type) => {
-                let mime = with_boundary(content_type.as_ref().as_ref(), &boundary)
-                    .parse::<Mime>()
-                    .map_err(|_| invalid("multipart Content-Type does not accept a boundary"))?;
-                self.headers.set(ContentType::from_mime(mime))?;
+                let framed = content_type
+                    .media_type()
+                    .with_boundary(&boundary)
+                    .map_err(|error| invalid(&error.to_string()))?;
+                self.headers.set(ContentType::from(framed))?;
             }
-            None => self.headers.set_known(ContentType::from_mime(
-                MultiPartKind::Mixed.to_mime(Some(boundary)),
-            )),
+            None => self
+                .headers
+                .set_known(MultiPartKind::Mixed.to_content_type(Some(boundary))),
         }
         Ok(self)
     }
@@ -734,9 +676,8 @@ impl MultiPartBuilder {
         // Any Content-Type set through `header` or `kind` already has a
         // boundary; only the absent case remains.
         if self.headers.get::<ContentType>().is_none() {
-            self.headers.set_known(ContentType::from_mime(
-                MultiPartKind::Mixed.to_mime::<String>(None),
-            ));
+            self.headers
+                .set_known(MultiPartKind::Mixed.to_content_type::<String>(None));
         }
 
         MultiPart {
@@ -928,11 +869,10 @@ impl MultiPart {
     pub fn boundary(&self) -> String {
         let content_type = self.headers.get::<ContentType>().unwrap();
         content_type
-            .as_ref()
-            .get_param("boundary")
-            .unwrap()
-            .as_str()
-            .into()
+            .media_type()
+            .param("boundary")
+            .expect("a built multipart has a boundary")
+            .to_owned()
     }
 
     /// Get the headers from the multipart
@@ -990,14 +930,16 @@ impl MultiPart {
         loop {
             let boundary = make_boundary();
             if !children_contain_boundary(&self.parts, &boundary) {
-                // Re-roll the BOUNDARY, not the whole Content-Type: the edit
-                // keeps every other parameter and the subtype as the caller
-                // spelled them, and keeps the value encodable (see
-                // `with_boundary`), so no parameter is ever dropped.
-                let mime = with_boundary(existing.as_ref().as_ref(), &boundary)
-                    .parse::<Mime>()
-                    .expect("replacing a valid boundary keeps the Content-Type parseable");
-                self.headers.set_known(ContentType::from_mime(mime));
+                // Re-roll the BOUNDARY, not the whole Content-Type: every
+                // other parameter and the subtype are kept, and the boundary
+                // is always the first parameter, so the edit replaces one
+                // folding unit with another of the same bound and the field
+                // that encoded before still encodes.
+                let framed = existing
+                    .media_type()
+                    .with_boundary(&boundary)
+                    .expect("a minted boundary is legal");
+                self.headers.set_known(ContentType::from(framed));
                 return;
             }
         }
@@ -1201,7 +1143,7 @@ mod test {
             String::from_utf8(part.formatted()).unwrap(),
             concat!(
                 "Content-Type: multipart/mixed;\r\n",
-                " boundary=\"0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\"\r\n",
+                " boundary=0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
                 "\r\n",
                 "--0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
                 "Content-Type: text/plain; charset=utf-8\r\n",
@@ -1229,7 +1171,7 @@ mod test {
             String::from_utf8(part.formatted()).unwrap(),
             concat!(
                 "Content-Type: multipart/mixed;\r\n",
-                " boundary=\"0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\"\r\n",
+                " boundary=0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
                 "\r\n",
                 "--0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
                 "Content-Type: text/plain; charset=utf-8\r\n",
@@ -1259,7 +1201,7 @@ mod test {
             String::from_utf8(part.formatted()).unwrap(),
             concat!(
                 "Content-Type: multipart/mixed;\r\n",
-                " boundary=\"0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\"\r\n",
+                " boundary=0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
                 "\r\n",
                 "--0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
                 "Content-Disposition: attachment; filename=\"a.txt\"\r\n",
@@ -1293,7 +1235,7 @@ mod test {
             String::from_utf8(part.formatted()).unwrap(),
             concat!(
                 "Content-Type: multipart/report;\r\n",
-                " boundary=\"0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\";\r\n",
+                " boundary=0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1;\r\n",
                 " report-type=delivery-status\r\n",
                 "\r\n",
                 "--0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
@@ -1349,7 +1291,7 @@ mod test {
             String::from_utf8(part.formatted()).unwrap(),
             concat!(
                 "Content-Type: multipart/encrypted;\r\n",
-                " boundary=\"0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\";\r\n",
+                " boundary=0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1;\r\n",
                 " protocol=\"application/pgp-encrypted\"\r\n",
                 "\r\n",
                 "--0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
@@ -1358,7 +1300,7 @@ mod test {
                 "\r\n",
                 "Version: 1\r\n",
                 "--0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
-                "Content-Type: application/octet-stream; name=\"encrypted.asc\"\r\n",
+                "Content-Type: application/octet-stream; name=encrypted.asc\r\n",
                 "Content-Disposition: inline; filename=\"encrypted.asc\"\r\n",
                 "Content-Transfer-Encoding: 7bit\r\n",
                 "\r\n",
@@ -1405,9 +1347,9 @@ mod test {
             String::from_utf8(part.formatted()).unwrap(),
             concat!(
                 "Content-Type: multipart/signed;\r\n",
-                " boundary=\"0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\";\r\n",
+                " boundary=0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1;\r\n",
                 " protocol=\"application/pgp-signature\";",
-                " micalg=\"pgp-sha256\"\r\n",
+                " micalg=pgp-sha256\r\n",
                 "\r\n",
                 "--0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
                 "Content-Type: text/plain; charset=utf-8\r\n",
@@ -1415,7 +1357,7 @@ mod test {
                 "\r\n",
                 "Test email for signature\r\n",
                 "--0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
-                "Content-Type: application/pgp-signature; name=\"signature.asc\"\r\n",
+                "Content-Type: application/pgp-signature; name=signature.asc\r\n",
                 "Content-Disposition: attachment; filename=\"signature.asc\"\r\n",
                 "Content-Transfer-Encoding: 7bit\r\n",
                 "\r\n",
@@ -1449,7 +1391,7 @@ mod test {
             String::from_utf8(part.formatted()).unwrap(),
             concat!(
                 "Content-Type: multipart/alternative;\r\n",
-                " boundary=\"0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\"\r\n",
+                " boundary=0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
                 "\r\n",
                 "--0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
                 "Content-Type: text/plain; charset=utf-8\r\n",
@@ -1491,11 +1433,11 @@ mod test {
             String::from_utf8(part.formatted()).unwrap(),
             concat!(
                 "Content-Type: multipart/mixed;\r\n",
-                " boundary=\"0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\"\r\n",
+                " boundary=0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
                 "\r\n",
                 "--0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
                 "Content-Type: multipart/related;\r\n",
-                " boundary=\"1oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\"\r\n",
+                " boundary=1oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
                 "\r\n",
                 "--1oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1\r\n",
                 "Content-Type: text/html; charset=utf-8\r\n",
@@ -1567,11 +1509,22 @@ mod test {
         // raw spelling is re-set so the wire and `boundary()` agree.
         part.edit_headers(|h| h.set(ContentType::parse("multipart/alternative").unwrap()))
             .unwrap();
-        assert!(is_mime_boundary(&part.boundary()));
+        assert!(is_boundary(&part.boundary()));
+        // Two boundaries would give readers conflicting delimiters; the
+        // grammar refuses a duplicate parameter rather than pick one.
+        assert!(
+            part.edit_headers(|h| {
+                h.insert_raw(header::HeaderValue::new(
+                    ContentType::name(),
+                    "multipart/related; boundary=COLLIDE; boundary=other".to_owned(),
+                ))
+            })
+            .is_err()
+        );
         part.edit_headers(|h| {
             h.insert_raw(header::HeaderValue::new(
                 ContentType::name(),
-                "multipart/related; boundary=COLLIDE; boundary=other".to_owned(),
+                "multipart/related;\r\n\tboundary=\"COLLIDE\" (folded)".to_owned(),
             ))
         })
         .unwrap();
@@ -1579,6 +1532,22 @@ mod test {
         let wire = String::from_utf8(part.formatted()).unwrap();
         assert_eq!(wire.matches("boundary=").count(), 1);
         assert_eq!(wire.matches(&format!("--{}--", part.boundary())).count(), 1);
+    }
+
+    /// A single part typed multipart carries caller-framed bytes, so it
+    /// must name one usable boundary, as every multipart door requires.
+    #[test]
+    fn a_caller_framed_multipart_single_part_needs_a_boundary() {
+        let built = |content_type: &str| {
+            SinglePart::builder()
+                .header(ContentType::parse(content_type).unwrap())
+                .unwrap()
+                .body(String::from("--b\r\n\r\nx\r\n--b--\r\n"))
+        };
+        assert!(built("multipart/mixed").is_err());
+        assert!(built("multipart/mixed; boundary=\"\"").is_err());
+        assert!(built("multipart/mixed; boundary*=utf-8''b").is_err());
+        assert!(built("multipart/mixed; boundary=b").is_ok());
     }
 
     #[test]
@@ -1628,6 +1597,25 @@ mod test {
             .unwrap();
         assert!(from().multipart(bad_type).is_err());
 
+        // An RFC 2231 form could override the token checked here: beside the
+        // plain one the grammar refuses it, and alone it leaves no token.
+        assert!(
+            ContentType::parse(
+                "multipart/report; report-type=delivery-status; report-type*=utf-8''not%20a%20token",
+            )
+            .is_err()
+        );
+        let mut overridden = two.clone();
+        overridden
+            .edit_headers(|h| {
+                h.set(
+                    ContentType::parse("multipart/report; report-type*=utf-8''delivery-status")
+                        .unwrap(),
+                )
+            })
+            .unwrap();
+        assert!(from().multipart(overridden).is_err());
+
         assert!(
             from()
                 .header(ContentType::TEXT_PLAIN)
@@ -1672,10 +1660,9 @@ mod test {
                 .headers()
                 .get::<ContentType>()
                 .unwrap()
-                .as_ref()
-                .get_param("x-vendor")
-                .map(|value| value.as_str().to_owned()),
-            Some("keep-me".to_owned())
+                .media_type()
+                .param("x-vendor"),
+            Some("keep-me")
         );
 
         // Collision: the boundary must change and the parameter must not.
@@ -1685,13 +1672,11 @@ mod test {
                 "before\r\n--BOUNDARY\r\nafter".to_owned(),
             ));
         assert_ne!(re_rolled.boundary(), "BOUNDARY");
-        let mime = re_rolled.headers().get::<ContentType>().unwrap();
-        assert_eq!(mime.as_ref().subtype().as_ref(), "mixed");
+        let content_type = re_rolled.headers().get::<ContentType>().unwrap();
+        assert_eq!(content_type.media_type().subtype(), "mixed");
         assert_eq!(
-            mime.as_ref()
-                .get_param("x-vendor")
-                .map(|value| value.as_str().to_owned()),
-            Some("keep-me".to_owned()),
+            content_type.media_type().param("x-vendor"),
+            Some("keep-me"),
             "a re-roll must not drop parameters it does not understand"
         );
     }
@@ -1718,60 +1703,64 @@ mod test {
         assert!(!is_mime_token("delivery\u{80}status"));
     }
 
-    /// The boundary edit drops every old boundary (quote and case aware),
-    /// keeps other parameters and their whitespace, and gives the new unit a
-    /// fresh single space, so a value that encoded keeps encoding.
+    /// The boundary edit replaces the whole boundary family structurally,
+    /// puts the boundary first and keeps every other parameter, so a
+    /// boundary hidden inside a quoted value is never mistaken for one.
     #[test]
-    fn boundary_edit_replaces_every_boundary_and_keeps_spelling() {
+    fn boundary_edit_replaces_the_boundary_family_and_keeps_other_parameters() {
+        let part = MultiPart::builder()
+            .header(
+                ContentType::parse(
+                    "multipart/x-vendor; BOUNDARY*0*=utf-8''x; boundary*1=y; x=\"q;boundary=z\"",
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .boundary("new")
+            .singlepart(SinglePart::plain("x".to_owned()));
         assert_eq!(
-            with_boundary(
-                "multipart/x-vendor; BOUNDARY=a;  x=\"q;boundary=z\";boundary=\"b\"",
-                "new"
-            ),
-            "multipart/x-vendor; boundary=\"new\";  x=\"q;boundary=z\""
+            part.headers().get_raw(&ContentType::name()),
+            Some("multipart/x-vendor; boundary=new; x=\"q;boundary=z\"")
         );
-        let edited = with_boundary(
-            &format!("multipart/mixed;{}boundary=b", " ".repeat(988)),
-            &make_boundary(),
-        );
-        let mut headers = Headers::new();
-        headers.set_known(ContentType::parse(&edited).unwrap());
-        let mime: Mime = edited.parse().unwrap();
-        assert_eq!(mime.get_param(mime::BOUNDARY).unwrap().as_str().len(), 40);
     }
 
     /// A structured multipart owns its delimiter: an RFC 2231 `boundary*`
     /// a reader would prefer is dropped with the plain one, and a
-    /// quoted-pair, where the delegated parser and the splice disagree on
-    /// which parameters exist, is refused.
+    /// quoted-pair is read by the grammar, so an escaped quote cannot hide
+    /// or expose a parameter.
     #[test]
     fn a_multipart_advertises_only_the_delimiter_it_writes() {
+        assert!(
+            ContentType::parse("multipart/mixed; boundary=a; boundary*=utf-8''wrong; x=y").is_err()
+        );
+        let part = MultiPart::builder()
+            .header(ContentType::parse("multipart/mixed; boundary*=utf-8''wrong; x=y").unwrap())
+            .unwrap()
+            .singlepart(SinglePart::plain("x".to_owned()));
+        let content_type = part.headers().get::<ContentType>().unwrap();
+        assert!(
+            content_type
+                .media_type()
+                .params()
+                .all(|param| !param.name().starts_with("boundary*"))
+        );
+        assert_eq!(content_type.media_type().param("x"), Some("y"));
+        assert_ne!(part.boundary(), "wrong");
+
         let part = MultiPart::builder()
             .header(
-                ContentType::parse("multipart/mixed; boundary=a; boundary*=utf-8''wrong; x=y")
-                    .unwrap(),
+                ContentType::parse("multipart/mixed; x=\"a\\\"; boundary*=utf-8''wrong\"").unwrap(),
             )
             .unwrap()
             .singlepart(SinglePart::plain("x".to_owned()));
-        let mime = part.headers().get::<ContentType>().unwrap();
-        assert!(
-            mime.as_ref()
-                .params()
-                .all(|(name, _)| !name.as_str().starts_with("boundary*"))
-        );
-        assert_eq!(part.boundary(), "a");
+        let content_type = part.headers().get::<ContentType>().unwrap();
         assert_eq!(
-            with_boundary("multipart/mixed; BOUNDARY*0*=x; boundary*1=y; z=1", "new"),
-            "multipart/mixed; boundary=\"new\"; z=1"
+            content_type.media_type().param("x"),
+            Some("a\"; boundary*=utf-8''wrong")
         );
-
-        assert!(
-            MultiPart::builder()
-                .header(
-                    ContentType::parse("multipart/mixed; x=\"a\\\"; boundary*=utf-8''wrong")
-                        .unwrap()
-                )
-                .is_err()
+        assert_eq!(
+            content_type.media_type().multipart_boundary(),
+            Ok(part.boundary().as_str())
         );
     }
 

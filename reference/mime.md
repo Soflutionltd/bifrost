@@ -140,8 +140,17 @@ type that permits base64 is base64; `multipart/*`, ordinary `message/*`
 (a forwarded `.eml` is `message/rfc822`) and the 7bit-only `message/*`
 types are emitted as their original bytes in 7bit when those are already
 legal 7bit, and never 8bit, since a draft may later go out through a relay
-without 8BITMIME. Otherwise, and whenever the declared type is not a plain
-`token/token` the renderer can classify (a comment, say), the part goes as
+without 8BITMIME. The declared type is read through the outbound media-type
+grammar (below), so a comment or folding classifies by the essence a
+recipient reads, and is written back in canonical spelling. A declared `name`
+is the caller's and is kept (in `message/external-body` it names the file to
+retrieve); the file name is added as `name` only when none is declared. A `multipart/*` attachment must
+carry one plain legal boundary and no `boundary*` form, the framing rule
+bifrost-smtp's opaque multipart doors apply too; as there, the bytes are the
+caller's pre-assembled entity and are not walked, so whether they use that
+boundary and declare consistent nested encodings is the caller's.
+Otherwise, and whenever the declared type does not parse, lacks that framing,
+or cannot be written beside its `name` within 998 octets, the part goes as
 `application/octet-stream`, base64, filename kept: a user forwarding a
 saved message expects the recipient to get the same file, which neither a
 refused send nor base64 `message/rfc822` delivers. Root termination (shared `terminate_root`): one CRLF is
@@ -201,6 +210,43 @@ encode; an identifier too long for a physical line fails.
 `format_rfc5322_date`. Envelope derivation is shared as well (its
 `Envelope::try_from(&Headers)` delegates to `submission_envelope`), and so
 is MIME entity serialization (below).
+
+## Outbound media types
+
+`media_type::MediaType` is the one outbound Content-Type grammar, used by
+`bifrost-smtp`'s `ContentType` (and through it both multipart builder paths
+and the raw-body freeze) and by the renderer's attachment classification. The
+tolerant inbound `parse_content_type` cannot serve: it recovers from
+malformed input and resolves RFC 2231, while an outbound value must be
+refused when malformed and must keep its RFC 2231 sections literally, since
+they are what the recipient decodes.
+
+- Accepted: comments and folding white space between tokens (a CRLF before
+  WSP is dropped and the WSP kept, so an HTAB inside a quoted value stays),
+  quoted strings with quoted-pairs, empty quoted strings, RFC 2231 extended
+  and sectioned parameters (validated, never decoded).
+- Refused: non-ASCII and controls, a bare CR or LF, an empty type or
+  subtype, a trailing `;`, a parameter without a value, a duplicate name
+  (case-insensitive), and an RFC 2231 family that could resolve two ways: a
+  repeated or missing section index, or more than one representation (plain,
+  unsectioned extended, sections). RFC 2231 gives no precedence between a
+  plain and an extended value and readers differ, so `charset=a;
+  charset*=..''b` could be decoded either way. No parameter is exempt, not
+  even the customary `name` fallback pair, since `name` selects the file
+  `message/external-body` retrieves. A reader resolving an ambiguity
+  differently from us would read a different value than every check here read.
+- Written canonically: lowercase type, full subtype (`+suffix` kept),
+  names and `charset` value (charset names are case-insensitive; every other
+  value keeps its case); a plain value as a token when it is one and a quoted string
+  otherwise; an extended value as written. Each parameter is its own folding
+  unit. A single assignment too long to fit a 998-octet line with its `;` is
+  refused where the header is written, not given a second folding rule.
+- `with_boundary` replaces the whole `boundary` family with one plain
+  boundary placed first, so a re-roll replaces one bounded unit.
+  `without_family` drops a whole RFC 2231 family.
+- `multipart_boundary` is the framing rule every door that does not frame
+  the bytes itself shares: exactly one plain legal RFC 2046 boundary
+  (`is_boundary`) and no `boundary*` form.
 
 ## Entity serialization
 
@@ -269,6 +315,7 @@ crates/mime/src/
   entity.rs     outbound transfer encoding, framing and boundaries
   header.rs     HeaderMap, address-list parsing, submission envelope, dates
   limits.rs     MimeLimits and Defect hostile-input bounds
+  media_type.rs strict outbound Content-Type grammar and canonical writer
   params.rs     Content-Type / Content-Disposition, RFC 2231 parameters
   parse.rs      tolerant MIME tree parser
   render.rs     outbound renderer, Date and Message-ID minting

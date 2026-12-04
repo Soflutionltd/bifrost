@@ -85,7 +85,8 @@
 //! Subject: Happy new year
 //! MIME-Version: 1.0
 //! Date: Sat, 12 Dec 2020 16:33:19 GMT
-//! Content-Type: multipart/alternative; boundary="0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1"
+//! Content-Type: multipart/alternative;
+//!  boundary=0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1
 //!
 //! --0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1
 //! Content-Type: text/plain; charset=utf8
@@ -159,10 +160,12 @@
 //! Subject: Happy new year
 //! MIME-Version: 1.0
 //! Date: Sat, 12 Dec 2020 16:30:45 GMT
-//! Content-Type: multipart/mixed; boundary="0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1"
+//! Content-Type: multipart/mixed;
+//!  boundary=0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1
 //!
 //! --0oVZ2r6AoLAhLlb0gPNSKy6BEqdS2IfwxrcbUuo1
-//! Content-Type: multipart/alternative; boundary="EyXdAZIgZuyUjAounq4Aj44a6MpJfqCKhm6pE1zk"
+//! Content-Type: multipart/alternative;
+//!  boundary=EyXdAZIgZuyUjAounq4Aj44a6MpJfqCKhm6pE1zk
 //!
 //! --EyXdAZIgZuyUjAounq4Aj44a6MpJfqCKhm6pE1zk
 //! Content-Type: text/plain; charset=utf8
@@ -170,7 +173,8 @@
 //!
 //! Hello, world! :)
 //! --EyXdAZIgZuyUjAounq4Aj44a6MpJfqCKhm6pE1zk
-//! Content-Type: multipart/related; boundary="eM5Z18WZVOQsqi5GQ71XGAXk6NNvHUA1Xv1FWrXr"
+//! Content-Type: multipart/related;
+//!  boundary=eM5Z18WZVOQsqi5GQ71XGAXk6NNvHUA1Xv1FWrXr
 //!
 //! --eM5Z18WZVOQsqi5GQ71XGAXk6NNvHUA1Xv1FWrXr
 //! Content-Type: text/html; charset=utf8
@@ -899,9 +903,10 @@ fn check_raw_metadata(
     if let Some(content_type) = &content_type {
         headers.set(content_type.clone())?;
     }
-    let type_name = content_type
-        .as_ref()
-        .map_or("the default media type", |ct| ct.as_ref().as_ref());
+    let type_name = content_type.as_ref().map_or_else(
+        || "the default media type".to_owned(),
+        |ct| ct.media_type().essence(),
+    );
     if !body::LiteralFallback::for_content_type(content_type.as_ref()).allows(encoding) {
         return Err(EmailError::InvalidInput(format!(
             "Content-Transfer-Encoding {encoding} is invalid for {type_name}"
@@ -909,15 +914,16 @@ fn check_raw_metadata(
     }
     let multipart = content_type
         .as_ref()
-        .is_some_and(|ct| ct.as_ref().type_() == mime::MULTIPART);
-    if multipart {
-        single_boundary(content_type.as_ref())?;
+        .is_some_and(|ct| ct.media_type().type_() == "multipart");
+    if let Some(content_type) = content_type.as_ref().filter(|_| multipart) {
+        content_type
+            .media_type()
+            .multipart_boundary()
+            .map_err(|error| EmailError::InvalidInput(error.to_string()))?;
     }
     if let Some(previous) = previous {
         let before = previous.get::<header::ContentType>();
-        let essence = |ct: Option<&header::ContentType>| {
-            ct.map(|ct| ct.as_ref().essence_str().to_ascii_lowercase())
-        };
+        let essence = |ct: Option<&header::ContentType>| ct.map(|ct| ct.media_type().essence());
         if essence(before.as_ref()) != essence(content_type.as_ref())
             || parameters(before.as_ref()) != parameters(content_type.as_ref())
         {
@@ -941,10 +947,10 @@ fn check_raw_metadata(
 
 /// Every parameter of a raw body's Content-Type, in order: names
 /// lowercased, values as written except `charset`, whose values are
-/// case-insensitive. Order counts because a duplicate parameter or an
-/// RFC 2231 continuation index is resolved by position, so reordering can
-/// change what a reader decodes; a pure reorder of distinct parameters is
-/// refused too, which costs a rebuild and nothing else. Parameters are what tell a reader how the opaque
+/// case-insensitive. The grammar already refuses duplicates and ambiguous
+/// RFC 2231 families, so order carries no meaning a reader decodes; a pure
+/// reorder is still refused, which costs a rebuild and nothing else, and
+/// keeps the comparison a plain equality. Parameters are what tell a reader how the opaque
 /// bytes become content (`boundary`, `charset`, `format`/`delsp`,
 /// `protocol`, and their RFC 2231 `name*` forms that override the plain
 /// ones), and no single list of them is complete, so all are frozen
@@ -952,45 +958,18 @@ fn check_raw_metadata(
 fn parameters(content_type: Option<&header::ContentType>) -> Vec<(String, String)> {
     content_type
         .into_iter()
-        .flat_map(|ct| ct.as_ref().params())
-        .map(|(name, value)| {
-            let name = name.as_str().to_ascii_lowercase();
+        .flat_map(|ct| ct.media_type().params())
+        .map(|param| {
+            // Names are already lowercased by the grammar.
+            let name = param.name().to_owned();
             let value = if name == "charset" {
-                value.as_str().to_ascii_lowercase()
+                param.value().to_ascii_lowercase()
             } else {
-                value.as_str().to_owned()
+                param.value().to_owned()
             };
             (name, value)
         })
         .collect()
-}
-
-/// A raw multipart body's Content-Type must name exactly one boundary, legal
-/// by RFC 2046, and no RFC 2231 `boundary*` form a reader would prefer; two
-/// would give recipients conflicting delimiters, none leaves the bytes
-/// unframed.
-fn single_boundary(content_type: Option<&header::ContentType>) -> Result<(), EmailError> {
-    // The delegated parser ends a quoted string at an escaped quote, so
-    // `x="a\"; boundary=old` would expose a boundary a quote-aware reader
-    // sees inside the string. A quoted-pair is refused rather than trusted.
-    if content_type.is_some_and(|ct| AsRef::<str>::as_ref(ct.as_ref()).contains('\\')) {
-        return Err(EmailError::InvalidInput(
-            "a raw multipart Content-Type may not contain quoted-pairs".into(),
-        ));
-    }
-    let params = || content_type.into_iter().flat_map(|ct| ct.as_ref().params());
-    let extended =
-        params().any(|(name, _)| name.as_str().to_ascii_lowercase().starts_with("boundary*"));
-    let mut boundaries = params().filter(|(name, _)| *name == mime::BOUNDARY);
-    match (boundaries.next(), boundaries.next()) {
-        _ if extended => Err(EmailError::InvalidInput(
-            "a raw multipart Content-Type may not use an RFC 2231 boundary* parameter".into(),
-        )),
-        (Some((_, boundary)), None) if mimebody::is_mime_boundary(boundary.as_str()) => Ok(()),
-        _ => Err(EmailError::InvalidInput(
-            "a multipart Content-Type needs exactly one valid RFC 2046 boundary".into(),
-        )),
-    }
 }
 
 /// The RFC 5322 originator rule, shared by the build step and
@@ -1999,6 +1978,60 @@ mod test {
             )
             .unwrap();
         assert_eq!(cte(&root(&message)), Some(EightBit));
+
+        // A child's header section is octets of its parent's body: a raw
+        // UTF-8 address there puts the parent in the 8bit domain even when
+        // every body is 7bit, through every ancestor.
+        let utf8_headed = || {
+            SinglePart::builder()
+                .header(header::To::from(Mailboxes::from(
+                    "Jos\u{e9} <jos\u{e9}@example.com>"
+                        .parse::<Mailbox>()
+                        .unwrap(),
+                )))
+                .unwrap()
+                .body(String::from("plain"))
+                .unwrap()
+        };
+        assert!(!utf8_headed().headers().to_string().is_ascii());
+        let message = addressed()
+            .multipart(MultiPart::mixed().multipart(MultiPart::mixed().singlepart(utf8_headed())))
+            .unwrap();
+        assert_eq!(cte(&root(&message)), Some(EightBit));
+        let wire = message.formatted();
+        let declared = b"Content-Transfer-Encoding: 8bit\r\n";
+        assert_eq!(
+            wire.windows(declared.len())
+                .filter(|line| *line == declared)
+                .count(),
+            2,
+            "outer and inner multipart are 8bit, the leaf body stays 7bit"
+        );
+        // An explicit 7bit on the direct parent is the caller's and refused.
+        let declared = MultiPart::mixed()
+            .header(SevenBit)
+            .unwrap()
+            .singlepart(utf8_headed());
+        assert!(addressed().multipart(declared).is_err());
+        // Below a signed multipart the child's own header needs no edit of
+        // its own, but a protected multipart holding it cannot gain one.
+        let message = addressed()
+            .multipart(
+                signed()
+                    .singlepart(utf8_headed())
+                    .singlepart(SinglePart::plain("sig".to_owned())),
+            )
+            .unwrap();
+        assert_eq!(cte(&root(&message)), Some(EightBit));
+        assert!(
+            addressed()
+                .multipart(
+                    signed()
+                        .multipart(MultiPart::mixed().singlepart(utf8_headed()))
+                        .singlepart(SinglePart::plain("sig".to_owned()))
+                )
+                .is_err()
+        );
     }
 
     /// A raw body's bytes are already encoded, so a header edit may not make
@@ -2077,9 +2110,17 @@ mod test {
             )
             .body(String::from("hello \r\nworld"))
             .unwrap();
+        // A charset given twice (plain and RFC 2231) is ambiguous and the
+        // grammar refuses it before the freeze is reached.
+        assert!(
+            ContentType::parse(
+                "text/plain; charset=utf-8; charset*=utf-8''iso-8859-1; format=flowed; delsp=no"
+            )
+            .is_err()
+        );
         for changed in [
             "text/plain; charset=utf-8; format=flowed; delsp=yes",
-            "text/plain; charset=utf-8; charset*=utf-8''iso-8859-1; format=flowed; delsp=no",
+            "text/plain; charset*=utf-8''iso-8859-1; format=flowed; delsp=no",
             "text/plain; delsp=no; format=flowed; charset=utf-8",
         ] {
             refused(&mut flowed, &|h| {

@@ -959,6 +959,24 @@ structured rather than parameterized because the shared parameter rule
 turns a long ASCII value into RFC 2231 continuations, and a 70-octet
 `boundary*0*=` breaks many MIME parsers.
 
+`ContentType` holds a `bifrost_mime::media_type::MediaType`, the one outbound
+Content-Type grammar (see `reference/mime.md`, "Outbound media types"); the
+`mime` crate is no longer a dependency. Every way in (`ContentType::parse`,
+`FromStr`, serde, the typed getter over a raw field) reads the same grammar:
+comments, folding (an HTAB inside a quoted value stays an HTAB), quoted-pairs
+and empty quoted strings are accepted; an empty type or subtype, a trailing
+`;`, a parameter without a value, a duplicate parameter name and an RFC 2231
+family that could resolve two ways (two representations of one parameter
+included) are refused. A `ContentType` is written in canonical spelling
+(lowercase type, subtype, names and `charset` value; a value as a token when it
+is one, a quoted string otherwise; each parameter its own folding unit). A raw
+field inserted through `Headers::insert_raw` keeps the caller's spelling until a
+builder or `Message` gate re-sets it from the parsed value, which every body
+builder and the multipart validator do, so the entry that is sent carries
+exactly the value every check read. A single parameter
+assignment too long to share a 998-octet line with its `;` is refused where the
+header is set rather than given a second folding rule.
+
 The caller-spelling rule (`HeaderValue::new`): legal wire text (printable
 ASCII and WSP, CRLF only as a fold before WSP, every line within 998
 octets) is emitted byte-for-byte, with no trim and no inserted fold. That is
@@ -1010,28 +1028,28 @@ A minted `Date` (`date`, `date_now`, the automatic one) comes from the shared
 returns `Result` and refuses a year outside `1900..=9999`.
 
 A multipart `Content-Type` gets its `boundary` when it enters a multipart
-builder. Later boundary edits (`try_boundary`, the collision re-roll) edit
-the caller's spelling: every existing `boundary` parameter, and every RFC
-2231 `boundary*` form a reader would prefer to it, is removed and the new one
-is spliced after the first `;` with a fresh single space, so no other
-parameter, no subtype and no whitespace run changes, and a value that encoded
-keeps encoding. A multipart Content-Type holding a quoted-pair is refused, as
-on the raw-body path: the delegated parser ends a quoted string at an escaped
-quote while the splice does not, so the two could disagree on which
-parameters exist. After the splice the parsed result must name exactly the
-chosen delimiter, once, and no `boundary*`.
+builder. Every boundary edit (insertion, `try_boundary`, the collision
+re-roll) is structural on the parsed media type: the builder owns the whole
+`boundary` family, so the plain parameter and every RFC 2231 `boundary*` form
+a reader would prefer to it are removed and one plain `boundary` is put first.
+No other parameter and no subtype changes. Because the boundary is always the
+first parameter and each parameter is its own folding unit, a re-roll
+replaces one unit of at most 84 octets with another and a value that encoded
+keeps encoding, which is what keeps the re-roll infallible. Quoted-pairs are
+read by the grammar, so an escaped quote can neither hide nor expose a
+parameter.
 
 `MultiPart` kinds: `Mixed`, `Alternative`, `Related`, `Signed`, `Encrypted`, `Report { report_type }`. `Mixed` is the default for `MultiPart::builder().build()`.
 
 Multipart builders ensure a `boundary` is present even when a caller supplies a boundary-less multipart `Content-Type`, and refuse a non-multipart one. `try_boundary`, `try_encrypted`, and `try_signed` are the fallible validation entry points; the infallible `boundary`, `MultiPart::encrypted`, and `MultiPart::signed` keep their signatures and panic on values that would break out of the MIME parameter (a deliberate runtime behavior change for callers passing unvalidated strings); default boundaries use OS randomness, and a caller-supplied boundary is regenerated if it appears at a MIME delimiter position in an added part.
 
 A regeneration replaces the `boundary` PARAMETER and keeps every other
-parameter on the multipart `Content-Type` verbatim, including ones outside this
-crate's vocabulary. Rebuilding the header from `MultiPartKind` alone would
-reproduce only the kind's own parameters, and since a re-roll is data-driven,
-the same message would keep or lose a caller's vendor parameter depending on
-its body. The edit works on the caller's spelling, so there is no fallback
-case that loses parameters.
+parameter on the multipart `Content-Type`, name and value, including ones
+outside this crate's vocabulary. Rebuilding the header from `MultiPartKind`
+alone would reproduce only the kind's own parameters, and since a re-roll is
+data-driven, the same message would keep or lose a caller's vendor parameter
+depending on its body. The edit works on the parsed parameter list, so there
+is no fallback case that loses parameters.
 
 Multipart headers change only through checked doors: `MultiPartBuilder::header`
 and `MultiPart::edit_headers`, a transaction that runs the caller's closure on
@@ -1041,7 +1059,8 @@ a copy and commits only if the result still describes a multipart. There is no
 a child contains is re-rolled, an illegal one refused); the entry is then
 re-set from the parsed value, so the emitted bytes are what `boundary()` reads
 (a raw, parameterized or pre-encoded spelling cannot hide a different
-delimiter, and duplicate boundary parameters collapse to one).
+delimiter; duplicate boundary parameters are refused by the grammar, since
+readers disagree on which one wins).
 Content-Transfer-Encoding on a multipart may only be 7bit, 8bit or binary.
 `edit_headers` refuses a removed Content-Type; a builder may lack one until
 `build` supplies multipart/mixed. Repair at format time was rejected: adding a
@@ -1061,9 +1080,16 @@ so a byte body with non-ASCII chose base64 for the untyped default, and only
 the gate sees the final tree (the subtype can be set after the child is
 attached). The error names the child and the remedy (its real Content-Type).
 The gate then checks transfer domains bottom-up (RFC 2045 section 6.4): a
-part's declared encoding puts it in the 7bit (7bit, quoted-printable,
+part's declared encoding puts its body in the 7bit (7bit, quoted-printable,
 base64), 8bit or binary domain, and every enclosing multipart must declare
 at least the widest domain inside it; an absent declaration means 7bit. A
+part's own header section is octets of its parent's body too, and the header
+writer keeps an internationalized address or message identifier as raw UTF-8
+(RFC 6532), so a part whose emitted headers are not ASCII counts as 8bit to
+every ancestor even when its body is 7bit. That widens what the parent must
+declare, never the part's own Content-Transfer-Encoding, which describes its
+body only; the root's header section is the message's, classified by the
+wire scan. A
 multipart with no Content-Transfer-Encoding whose parts need 8bit or binary
 is given that declaration: the label is true, and a sender who attached an
 8bit part expects the message to go. An explicit narrower declaration is
@@ -1077,7 +1103,9 @@ is assembly output, and may gain that header when the multipart becomes a
 message body, so bytes a caller commits to (a detached hash or signature)
 need the encoding declared first. A
 `SinglePart` body is opaque caller-encoded bytes and is not inspected (the
-domain check reads its declared encoding), which
+domain check reads its declared encoding and its emitted headers); a
+`SinglePart` typed `multipart/*` must still name one plain legal boundary and
+no `boundary*`, the framing rule every multipart door shares, which
 keeps pre-assembled S/MIME or report blobs sendable. For a MIME body the part
 owns the root Content-Type and Content-Transfer-Encoding (it writes them in
 the same header block as the message headers), so a message-level copy is
@@ -1129,14 +1157,15 @@ type, and `MIME-Version: 1.0` where the message relies on MIME (any
 Content-Type or Content-Transfer-Encoding left in the headers, or a MIME
 body). The Content-Type of a raw body
 is frozen whole after build: media type and every parameter, compared in
-order (type, names and `charset` values case-insensitively; a duplicate or
-an RFC 2231 continuation is resolved by position, so a reorder is refused
-too), and an absent one cannot be added. Every part of it says how the
+order (type, names and the plain `charset` value case-insensitively, an
+RFC 2231 `charset*` value as written; a pure reorder
+of distinct parameters is refused too, which costs a rebuild and nothing
+else), and an absent one cannot be added. Every part of it says how the
 bytes are read (framing, `boundary` and its `boundary*` override, `charset`,
 `format`/`delsp`, markup versus literal text, the implicit US-ASCII charset
 of `text/*`); successive reviews found a new one each time only a subset
-was frozen, so none is editable. A raw multipart may not use `boundary*` or
-a quoted-pair at all (the delegated parser misreads an escaped quote). The
+was frozen, so none is editable. A raw multipart must name exactly one plain
+legal boundary and no `boundary*` (the shared framing rule). The
 bytes themselves stay opaque: a
 pre-assembled multipart body, raw or in a `SinglePart`, is not walked, so
 the digest default and other part-level rules are the caller's for such

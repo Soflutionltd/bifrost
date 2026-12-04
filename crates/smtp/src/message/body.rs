@@ -244,11 +244,10 @@ impl LiteralFallback {
         let Some(content_type) = content_type else {
             return Self::Reencode;
         };
-        // The full subtype from the essence: `subtype()` drops a `+suffix`,
-        // and `message/global+x` is not `message/global`.
-        let essence = content_type.as_ref().essence_str();
-        let (ty, subtype) = essence.split_once('/').unwrap_or((essence, ""));
-        match MediaTypeEncodings::for_media_type(ty, subtype) {
+        // The full subtype, `+suffix` included: `message/global+x` is not
+        // `message/global`.
+        let media_type = content_type.media_type();
+        match MediaTypeEncodings::for_media_type(media_type.type_(), media_type.subtype()) {
             MediaTypeEncodings::IdentityOnly => Self::Refuse,
             MediaTypeEncodings::SevenBitOnly => Self::SevenBitOnly,
             MediaTypeEncodings::GlobalReport => Self::GlobalReport,
@@ -300,17 +299,27 @@ impl LiteralFallback {
 /// parse is refused: treating it as absent would check the body against a
 /// default the recipient never sees, or overwrite the caller's request. A
 /// present Content-Type is re-set from its parsed value, so the field the
-/// recipient reads is the one the policy was checked against.
+/// recipient reads is the one the policy was checked against. A
+/// `multipart/*` type on a single part declares caller-framed bytes, which
+/// this builder cannot frame, so it must carry the framing a reader needs:
+/// one plain legal boundary (the rule every multipart door shares).
 pub(super) fn build_body(headers: &mut Headers, body: impl IntoBody) -> Result<Body, Error> {
     let content_type = headers.get_present::<ContentType>()?;
     let requested = headers.get_present::<ContentTransferEncoding>()?;
     if let Some(content_type) = &content_type {
+        if content_type.media_type().type_() == "multipart" {
+            content_type
+                .media_type()
+                .multipart_boundary()
+                .map_err(|error| Error::InvalidInput(error.to_string()))?;
+        }
         headers.set(content_type.clone())?;
     }
     let policy = LiteralFallback::for_content_type(content_type.as_ref());
-    let type_name = content_type
-        .as_ref()
-        .map_or("the default media type", |ct| ct.as_ref().as_ref());
+    let type_name = content_type.as_ref().map_or_else(
+        || "the default media type".to_owned(),
+        |ct| ct.media_type().essence(),
+    );
     let body = body.into_body(requested, policy).ok_or_else(|| {
         let detail = requested.map_or_else(
             || "any permitted Content-Transfer-Encoding".to_owned(),
