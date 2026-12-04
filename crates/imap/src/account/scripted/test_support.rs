@@ -237,7 +237,7 @@ pub(super) struct DraftScript {
     pub(super) mail_from: &'static str,
     pub(super) rcpts: &'static [&'static str],
     pub(super) sent_append: Option<&'static str>,
-    pub(super) mint: fn(&bifrost_types::Address) -> String,
+    pub(super) mint: fn(&[&bifrost_types::Address]) -> String,
 }
 
 impl DraftScript {

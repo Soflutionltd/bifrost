@@ -1241,20 +1241,11 @@ fn invalid_draft_send_input(scope: ErrorScope, detail: &str) -> AccountError {
     .expect("valid draft preflight refusal")
 }
 
-/// The top-level header block of a raw message, parsed once.
+/// The top-level header block of a raw message, parsed once. Split by
+/// bifrost-mime's shared splitter, the one IMAP submission uses, so both
+/// providers judge the same header block of the same bytes.
 pub(super) fn raw_header_block(raw: &[u8]) -> bifrost_mime::HeaderMap {
-    // The header block ends at the first blank line, CRLF or bare LF,
-    // whichever comes first: a later delimiter is inside the body.
-    let end = raw
-        .windows(2)
-        .enumerate()
-        .find_map(|(at, window)| match window {
-            b"\n\n" => Some(at),
-            b"\n\r" if raw.get(at + 2) == Some(&b'\n') => Some(at),
-            _ => None,
-        })
-        .unwrap_or(raw.len());
-    bifrost_mime::HeaderMap::parse(&raw[..end])
+    bifrost_mime::HeaderMap::parse(bifrost_mime::split_header_block(raw).header)
 }
 
 /// The addresses of one field of a raw message, as [`header_addresses`].

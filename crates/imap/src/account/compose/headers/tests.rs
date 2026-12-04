@@ -277,16 +277,16 @@ fn draft_send_header_only_draft_has_empty_body() {
 }
 
 #[test]
-fn split_header_body_handles_mixed_and_header_only() {
-    // CRLF blank line: header_end after `A: 1\r\nB: 2\r\n` (12),
-    // body_start after the second `\r\n` (14).
-    assert_eq!(split_header_body(b"A: 1\r\nB: 2\r\n\r\nbody"), (12, 14));
-    // Bare-LF blank line: header_end after `A: 1\nB: 2\n` (10),
-    // body_start after the second `\n` (11).
-    assert_eq!(split_header_body(b"A: 1\nB: 2\n\nbody"), (10, 11));
-    // No blank line: header-only.
-    let raw = b"A: 1\r\n";
-    assert_eq!(split_header_body(raw), (raw.len(), raw.len()));
+fn finalize_reads_nothing_behind_a_leading_blank_line() {
+    // A message opening with an empty line has no headers: a body line
+    // shaped like `DKIM-Signature:` must not skip finalization, and one
+    // shaped like `Date:` must not be dropped from the body.
+    let out = finalize(b"\r\nDKIM-Signature: body text\r\nDate: body text\r\n").expect("finalized");
+    let text = String::from_utf8(out).expect("ascii");
+    assert_eq!(
+        text,
+        "Date: Thu, 5 Nov 2026 12:00:00 +0000\r\nMessage-ID: <minted.default@sender.test>\r\n\r\nDKIM-Signature: body text\r\nDate: body text\r\n"
+    );
 }
 
 #[test]
@@ -303,9 +303,10 @@ fn fixed_now() -> jiff::Timestamp {
     "2026-11-05T12:00:00Z".parse().expect("timestamp")
 }
 
-/// Names the address it mints for, so a test sees which one was chosen.
-fn mint(from: &Address) -> String {
-    format!("minted.{}", from.address)
+/// Names the first candidate it mints for, so a test sees which one
+/// finalization preferred.
+fn mint(candidates: &[&Address]) -> String {
+    format!("minted.{}", candidates[0].address)
 }
 
 fn finalize(raw: &[u8]) -> Result<Vec<u8>, AccountError> {

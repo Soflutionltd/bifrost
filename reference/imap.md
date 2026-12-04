@@ -1688,7 +1688,8 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   offline outbox's message keeps it, as Outlook does) or the submission
   second; a saved draft carries
   its save time as a provisional `Date`.
-- Draft submission reads its header block through `HeaderMap::parse`, with
+- Draft submission splits with `bifrost_mime::split_header_block` and reads
+  its header block through `HeaderMap::parse`, with
   shared address-list parsing (quoted-pairs and RFC 2047 display names) and
   `HeaderMap::submission_message_id`. `HeaderMap::submission_envelope` validates From,
   Sender, To, Cc, and Bcc; any rejected item returns `Request(Malformed)` before

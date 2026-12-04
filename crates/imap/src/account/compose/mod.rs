@@ -195,7 +195,7 @@ where
             &account,
             sent_body.into(),
             save,
-            correlation(Some(&rendered.message_id), submission.default_from()),
+            correlation(Some(&rendered.message_id)),
         )
         .await
         .with_recipients_not_accepted(not_accepted))
@@ -239,7 +239,7 @@ pub(crate) fn send_raw_message(
             &account,
             raw,
             save,
-            correlation(parsed.message_id.as_deref(), submission.default_from()),
+            correlation(parsed.message_id.as_deref()),
         )
         .await
         .with_recipients_not_accepted(not_accepted))
@@ -252,16 +252,11 @@ pub(crate) fn send_raw_message(
 /// none (a raw send, which is never rewritten, or a DKIM-signed draft) gets
 /// `imaplocal1:<fresh>`, a local token unique to this send that matches no
 /// message, the way Gmail mints one for an empty response id.
-fn correlation(
-    message_id: Option<&str>,
-    default_from: &bifrost_types::Address,
-) -> CorrelationToken {
+fn correlation(message_id: Option<&str>) -> CorrelationToken {
     CorrelationToken(match message_id {
         Some(id) => format!("imapmsgid1:{id}"),
-        None => format!(
-            "imaplocal1:{}",
-            bifrost_mime::generate_message_id(default_from)
-        ),
+        // Local-only: no message carries it, so no sender domain is owed.
+        None => format!("imaplocal1:{}", bifrost_mime::generate_message_id(&[])),
     })
 }
 
@@ -292,7 +287,7 @@ pub(super) fn draft_send_with_clock(
     save_to_sent: Option<bool>,
     origination_date: Option<std::time::SystemTime>,
     now: fn() -> jiff::Timestamp,
-    mint: fn(&bifrost_types::Address) -> String,
+    mint: fn(&[&bifrost_types::Address]) -> String,
 ) -> AccountFuture<Result<SendReceipt, AccountError>> {
     Box::pin(async move {
         let _send_gate = account.send_gate.read().await;
@@ -354,7 +349,7 @@ pub(super) fn draft_send_with_clock(
             &account,
             raw,
             save,
-            correlation(parsed.message_id.as_deref(), submission.default_from()),
+            correlation(parsed.message_id.as_deref()),
         )
         .await
         .with_recipients_not_accepted(not_accepted);

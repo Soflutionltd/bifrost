@@ -468,13 +468,20 @@ face.
   whose `h=` covers a present Bcc field. The same holds on the raw lane. Needs
   a ruling: keep stripping (privacy wins, signature breaks), refuse such a
   message, or send it with the Bcc field intact.
-- **IMAP and JMAP split a raw message's header block with separate helpers.**
-  `split_header_body` (`crates/imap/src/account/compose/headers.rs`) and
-  `raw_header_block` (`crates/jmap/src/sync/pim/submission.rs`) each find the
-  blank line before `HeaderMap::parse`, so the shared read-receipt rule can be
-  fed different header blocks for the same bytes if the two ever disagree on
-  mixed line endings. Not compared; a shared splitter in bifrost-mime would
-  remove the question.
+- **Two header splitters still run their own blank-line scan.**
+  `bifrost_mime::split_header_block` is now the submission split, but
+  `split_entity` (`crates/mime/src/wire.rs`) repeats the tolerant parser's
+  rule and `splice_headers` (`crates/jmap/src/sync/pim/draft_edit.rs`) walks
+  lines itself, as does Gmail's date restamper
+  (`crates/google/src/account/pim/compose.rs`), which refuses an unsigned
+  draft without a real LF or CRLF separator. Each has its own policy for a
+  missing separator; folding them onto the shared scan needs those policies
+  stated first.
+- **bifrost-smtp and bifrost-mime mint Message-IDs under different literal
+  policies.** The smtp builder fails `InvalidInput` for a domain-literal author
+  unless the caller supplies `message_id_domain`; `generate_message_id` falls
+  through to the account default, then `localhost`. Pick one rule for a
+  literal author, or state why the builder, with no account default, differs.
 
 - **Coalesced acks can make an incomplete baseline durable.** A consumer that
   acknowledges a later change page without committing a walk's earlier pages

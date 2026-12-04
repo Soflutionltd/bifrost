@@ -220,21 +220,23 @@ async fn check_editable(
 }
 
 /// One fresh Message-ID per call, kept across re-reads, under the domain of
-/// the From the replacement will carry.
+/// the From the replacement will carry when it names a single author (the
+/// rule IMAP draft finalization applies); with several or none, or a domain
+/// unusable as written, `localhost`. An explicitly cleared From keeps the
+/// stored one out of it.
 fn mint_message_id(patch: &DraftPatch, stored: &Email) -> String {
     let from = match &patch.from {
         Some(Some(from)) => Some(from.clone()),
         Some(None) => None,
-        None => stored
-            .from()
-            .and_then(<[_]>::first)
-            .map(super::body::address_from_jmap),
+        None => match stored.from() {
+            Some([single]) => Some(super::body::address_from_jmap(single)),
+            _ => None,
+        },
+    };
+    match from.as_ref() {
+        Some(from) => bifrost_mime::generate_message_id(&[from]),
+        None => bifrost_mime::generate_message_id(&[]),
     }
-    .unwrap_or_else(|| bifrost_types::Address {
-        name: None,
-        address: String::new(),
-    });
-    bifrost_mime::generate_message_id(&from)
 }
 
 /// A write that did not land: the account moved past the state it was

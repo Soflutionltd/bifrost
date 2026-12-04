@@ -422,27 +422,72 @@ pub(super) fn split_headers(
     (headers, body)
 }
 
-/// Whether any `report-type` parameter (plain or an RFC 2231 section) of a
-/// Content-Type value carries RFC 2047 encoded-word syntax. Parameters are
-/// split on `;` without honouring quotes; a quoted `;` can only make the
-/// check see more of a value, which errs towards refusing.
 fn find_separator(raw: &[u8]) -> Option<(usize, usize)> {
+    // The tolerant parser also takes a final unterminated lone CR as the
+    // blank line; submission does not (see `split_header_block`).
+    scan_separator(raw, true)
+}
+
+/// The first empty line of `raw` as `(start, end)` offsets, its terminator
+/// included. A line is empty when it holds nothing but its LF or CRLF; with
+/// `tolerate_terminal_cr`, an unterminated lone CR ending the input counts
+/// too. One scan for both the parser and [`split_header_block`], so the two
+/// differ only in that named tolerance.
+fn scan_separator(raw: &[u8], tolerate_terminal_cr: bool) -> Option<(usize, usize)> {
     let mut index = 0;
     while index < raw.len() {
-        let end = match raw[index..].iter().position(|byte| *byte == b'\n') {
-            Some(offset) => index.saturating_add(offset),
-            None => raw.len(),
+        let (end, terminated) = match raw[index..].iter().position(|byte| *byte == b'\n') {
+            Some(offset) => (index.saturating_add(offset), true),
+            None => (raw.len(), false),
         };
         let line = raw[index..end]
             .strip_suffix(b"\r")
             .unwrap_or(&raw[index..end]);
-        let next = if end < raw.len() { end + 1 } else { end };
-        if line.is_empty() {
+        let next = if terminated { end + 1 } else { end };
+        if line.is_empty() && (terminated || tolerate_terminal_cr) {
             return Some((index, next));
         }
         index = next;
     }
     None
+}
+
+/// A raw message split at the blank line that ends its top-level header
+/// block. All three are borrowed from the input and concatenate back to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderSplit<'a> {
+    /// The header block, its last line's terminator included.
+    pub header: &'a [u8],
+    /// The empty separator line with its LF or CRLF, or empty when the
+    /// message has no separator.
+    pub separator: &'a [u8],
+    /// Everything after the separator; empty when there is none.
+    pub body: &'a [u8],
+}
+
+/// Split a raw message at the first empty line terminated by LF or CRLF,
+/// tolerating mixed line endings. A message with no such line is all header
+/// block (a header-only draft). A message opening with an empty line has an
+/// empty header block. A lone CR ending the input is not a separator.
+///
+/// Every submission path that reads a raw message's headers (the shared
+/// read-receipt rule, the envelope, the stored `Message-ID`) splits through
+/// this, so two providers cannot judge different header blocks of the same
+/// bytes.
+#[must_use]
+pub fn split_header_block(raw: &[u8]) -> HeaderSplit<'_> {
+    match scan_separator(raw, false) {
+        Some((start, end)) => HeaderSplit {
+            header: &raw[..start],
+            separator: &raw[start..end],
+            body: &raw[end..],
+        },
+        None => HeaderSplit {
+            header: raw,
+            separator: &[],
+            body: &[],
+        },
+    }
 }
 
 fn looks_like_header(raw: &[u8]) -> bool {

@@ -32,7 +32,7 @@ pub use address::{
     AddrSpec, parse_addr_spec, parse_address_list, parse_address_list_checked,
     parse_mailbox_list_strict,
 };
-pub use header::{HeaderMap, first_message_id};
+pub use header::{HeaderMap, HeaderSplit, first_message_id, split_header_block};
 pub use limits::{Defect, MimeLimits};
 pub use params::{
     ContentType, decode_rfc2231_params, parameter_is_repeated, parse_content_type,

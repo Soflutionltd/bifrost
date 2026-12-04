@@ -146,7 +146,7 @@ async fn draft_send_stamps_one_message_id_on_the_wire_the_sent_copy_and_the_rece
         save_to_sent: Some(true),
         saved: SAVED.to_owned(),
         sent_append: Some("OK filed"),
-        mint: |from| format!("stamped.{}", from.address),
+        mint: |candidates| format!("stamped.{}", candidates[0].address),
         ..DraftScript::plain(FINALIZED.to_owned())
     })
     .await;

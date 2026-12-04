@@ -24,8 +24,8 @@ pub(super) fn parse_draft_for_submission(
     // Copy the retained headers and body as bytes so SMTP and Sent keep
     // the same payload. The sender needs a receipt that can be correlated
     // with that message, so refuse an ID that needs display decoding.
-    let (header_end, body_start) = split_header_body(raw);
-    let header_block = &raw[..header_end];
+    let split = bifrost_mime::split_header_block(raw);
+    let header_block = split.header;
 
     let headers = bifrost_mime::HeaderMap::parse(header_block);
 
@@ -55,48 +55,13 @@ pub(super) fn parse_draft_for_submission(
         .map_err(|detail| pim_malformed(op, detail))?
         .map(str::to_owned);
 
-    let body = strip_bcc_header(header_block, &raw[body_start..]);
+    let body = strip_bcc_header(header_block, split.body);
 
     Ok(ParsedDraft {
         envelope: bifrost_mime::SubmissionEnvelope { from, recipients },
         body,
         message_id,
     })
-}
-
-/// Locate the header/body split of a raw RFC 5322 message, tolerating
-/// mixed CRLF / bare-LF line endings and a header-only draft (no blank
-/// line). Returns `(header_end, body_start)` byte offsets: the header
-/// block is `raw[..header_end]` and the body is `raw[body_start..]`. The
-/// separator blank line itself sits between the two and is dropped. For
-/// a header-only draft both offsets are `raw.len()` (empty body).
-fn split_header_body(raw: &[u8]) -> (usize, usize) {
-    // Find the empty line that ends the header block. We scan for the
-    // first line terminator (`\r\n` or bare `\n`) that is immediately
-    // followed by another line terminator. `header_end` is the offset
-    // just *after* the first terminator (so the last header line keeps
-    // its own ending); `body_start` is just *after* the second
-    // terminator (so the blank separator line is dropped). Mixed CRLF /
-    // bare-LF endings are tolerated on both sides.
-    let mut i = 0;
-    while i < raw.len() {
-        // Length of a terminator starting at `j`, if any.
-        let term_len = |j: usize| -> Option<usize> {
-            match raw.get(j) {
-                Some(b'\r') if raw.get(j + 1) == Some(&b'\n') => Some(2),
-                Some(b'\n') => Some(1),
-                _ => None,
-            }
-        };
-        if let Some(first) = term_len(i) {
-            let header_end = i + first;
-            if let Some(second) = term_len(header_end) {
-                return (header_end, header_end + second);
-            }
-        }
-        i += 1;
-    }
-    (raw.len(), raw.len())
 }
 
 /// Reassemble the message bytes with every `Bcc:` header line removed so
@@ -211,7 +176,8 @@ fn header_name_is(line: &[u8], name: &[u8]) -> bool {
 /// are built from: a structural id is kept as written, a lone bare id is
 /// wrapped in angle brackets and kept (a reader may already have recorded
 /// it), and otherwise every `Message-ID` field is replaced by one `mint`
-/// generates from the draft's single From mailbox, else `default_from`.
+/// generates under the domain of the draft's single From mailbox, else
+/// (no single From, or a domain unusable as written) `default_from`'s.
 /// The id goes second, after `Date`.
 ///
 /// Returns the draft unchanged when it carries a `DKIM-Signature`: the
@@ -229,11 +195,11 @@ pub(super) fn finalize_draft(
     raw: &[u8],
     now: jiff::Timestamp,
     default_from: &bifrost_types::Address,
-    mint: fn(&bifrost_types::Address) -> String,
+    mint: fn(&[&bifrost_types::Address]) -> String,
     op: AccountOperation,
 ) -> Result<Vec<u8>, AccountError> {
-    let (header_end, body_start) = split_header_body(raw);
-    let header_block = &raw[..header_end];
+    let split = bifrost_mime::split_header_block(raw);
+    let header_block = split.header;
     if split_inclusive_lf(header_block).any(|line| {
         !matches!(line.first(), Some(b' ' | b'\t'))
             && header_name_is(trim_leading_crlf(line), b"dkim-signature")
@@ -269,7 +235,12 @@ pub(super) fn finalize_draft(
                     .filter(|from| from.len() == 1)
                     .and_then(|mut from| from.pop())
                     .filter(|from| bifrost_mime::parse_addr_spec(&from.address).is_some());
-                mint(author.as_ref().unwrap_or(default_from))
+                // The author's domain unless it is not usable as written
+                // (an address literal), then the account default's.
+                match author.as_ref() {
+                    Some(author) => mint(&[author, default_from]),
+                    None => mint(&[default_from]),
+                }
             }
         };
         drop.push(b"message-id");
@@ -277,7 +248,7 @@ pub(super) fn finalize_draft(
     }
     Ok(rewrite_header_block(
         header_block,
-        &raw[body_start..],
+        split.body,
         &drop,
         &prepend,
     ))

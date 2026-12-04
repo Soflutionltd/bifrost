@@ -5,6 +5,41 @@ fn headers(raw: &[u8]) -> HeaderMap {
 }
 
 #[test]
+fn split_header_block_finds_the_first_terminated_blank_line() {
+    let parts = |raw: &'static [u8]| {
+        let split = split_header_block(raw);
+        (split.header, split.separator, split.body)
+    };
+    assert_eq!(
+        parts(b"A: 1\r\nB: 2\r\n\r\nbody\r\n\r\nmore"),
+        (
+            &b"A: 1\r\nB: 2\r\n"[..],
+            &b"\r\n"[..],
+            &b"body\r\n\r\nmore"[..]
+        )
+    );
+    // Mixed endings: a bare LF blank line after a CRLF header, and back.
+    assert_eq!(
+        parts(b"A: 1\r\n\nbody"),
+        (&b"A: 1\r\n"[..], &b"\n"[..], &b"body"[..])
+    );
+    assert_eq!(
+        parts(b"A: 1\n\r\nbody"),
+        (&b"A: 1\n"[..], &b"\r\n"[..], &b"body"[..])
+    );
+    // A leading empty line: no headers, the rest is body.
+    assert_eq!(
+        parts(b"\r\nDate: body"),
+        (&b""[..], &b"\r\n"[..], &b"Date: body"[..])
+    );
+    // Header-only, including a lone CR ending the input.
+    assert_eq!(parts(b"A: 1\r\n"), (&b"A: 1\r\n"[..], &b""[..], &b""[..]));
+    assert_eq!(parts(b"A: 1\n\r"), (&b"A: 1\n\r"[..], &b""[..], &b""[..]));
+    // The tolerant parser alone takes that lone CR as a separator.
+    assert_eq!(find_separator(b"A: 1\n\r"), Some((5, 6)));
+}
+
+#[test]
 fn header_unfolds_continuation_lines() {
     assert_eq!(
         headers(b"Subject: first\r\n second\r\n\r\nbody").get("subject"),

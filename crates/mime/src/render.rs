@@ -22,9 +22,6 @@
 //! `Address -> protocol envelope` conversion is the consuming crate's
 //! responsibility at its own transport boundary.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 #[cfg(test)]
 use base64::Engine;
 #[cfg(test)]
@@ -120,7 +117,7 @@ pub fn send_request_to_rfc5322(
     let date = request.resolve_origination_date(bifrost_types::Protocol::Unknown)?;
 
     let from = request.from.clone().unwrap_or_else(|| default_from.clone());
-    let message_id = generate_message_id(&from);
+    let message_id = generate_message_id(&[&from, default_from]);
 
     let mut composed = ComposedMessage {
         date: Some(date),
@@ -600,44 +597,48 @@ fn push_address_header(
     Ok(())
 }
 
-/// Mint a `Message-ID` value (without angle brackets) whose right-hand
-/// side is the sender's domain. Never derives from a machine hostname,
-/// so the value can safely surface to the consumer as a stable id.
+/// Mint a fresh `Message-ID` value (without angle brackets) for composed
+/// or raw submissions. Never derives from a machine hostname, so the value
+/// can safely surface to the consumer as a stable id.
 ///
-/// The domain is taken from `from.address` and filtered to the
-/// `dot-atom` character set so the minted id is a well-formed RFC 5322
-/// `msg-id` regardless of what the caller put in the address: the value
-/// returned to the consumer in [`RenderedMessage::message_id`] is the
-/// same sanitized string emitted in the header, never raw caller input.
-/// Generate a fresh sender-domain Message-ID for composed or raw submissions.
-pub fn generate_message_id(from: &Address) -> String {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let domain = from
-        .address
-        .rsplit_once('@')
-        .map(|(_, domain)| sanitize_msg_id_domain(domain))
-        // A leading, trailing or doubled dot would leave the id outside
-        // `dot-atom-text`, malformed on the wire.
-        .filter(|domain| domain.split('.').all(|label| !label.is_empty()))
-        .unwrap_or_else(|| "localhost".to_string());
-    format!("bifrost.{nanos}.{sequence}@{domain}")
+/// The right-hand side is the domain of the first of `candidates` (in
+/// preference order: the author, then the account default) that parses as
+/// one addr-spec whose domain is `dot-atom-text` exactly as written; with
+/// none, `localhost`. A domain is used as written or not at all: filtering
+/// characters out of one (an address literal `[IPv6:2001:db8::1]`, a stray
+/// space) would invent a domain nobody owns, so such an author yields to
+/// the account default. The left-hand side is 128 bits from the operating
+/// system's random source, so two clients minting under one shared-mailbox
+/// domain, or under `localhost`, do not collide.
+pub fn generate_message_id(candidates: &[&Address]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let domain = candidates
+        .iter()
+        .find_map(|candidate| {
+            crate::parse_addr_spec(&candidate.address)
+                .map(|spec| spec.domain)
+                .filter(|domain| is_dot_atom_text(domain))
+        })
+        .unwrap_or("localhost");
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random).expect("operating system random source is unavailable");
+    let mut id = String::with_capacity(8 + random.len() * 2 + 1 + domain.len());
+    id.push_str("bifrost.");
+    for byte in random {
+        id.push(char::from(HEX[usize::from(byte >> 4)]));
+        id.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    id.push('@');
+    id.push_str(domain);
+    id
 }
 
-/// Reduce a candidate domain to the RFC 5322 `dot-atom` character set
-/// (`atext` plus `.`), dropping anything else (spaces, `<`, `>`, `@`,
-/// quotes, control characters). Keeps a hostile or sloppy `from.address`
-/// from leaking odd characters into the returned `Message-ID`.
-fn sanitize_msg_id_domain(domain: &str) -> String {
-    domain
-        .trim()
-        .bytes()
-        .filter(|&b| is_atext(b) || b == b'.')
-        .map(char::from)
-        .collect()
+/// RFC 5322 `dot-atom-text`: non-empty `atext` runs joined by single dots.
+fn is_dot_atom_text(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .split('.')
+            .all(|label| !label.is_empty() && label.bytes().all(is_atext))
 }
 
 fn unsupported(operation: AccountOperation) -> AccountError {
@@ -920,24 +921,46 @@ mod tests {
     }
 
     #[test]
-    fn message_id_strips_odd_domain_chars() {
-        let from = addr(None, "user@ex ample<>.com");
-        let rendered = send_request_to_rfc5322(
-            &send_request(|r| {
-                r.to = vec![addr(None, "a@example.com")];
-                r.body_text = Some("hi".to_owned());
-                r.from = Some(from);
-            }),
-            &addr(None, "me@sender.test"),
-        )
-        .expect("renders");
-        // The returned id is the sanitized form actually in the header.
-        assert!(!rendered.message_id.contains(' '));
-        assert!(!rendered.message_id.contains('<'));
-        assert!(!rendered.message_id.contains('>'));
-        assert!(rendered.message_id.ends_with("@example.com"));
-        let raw = String::from_utf8(rendered.raw).expect("utf8");
-        assert!(raw.contains(&format!("Message-ID: <{}>", rendered.message_id)));
+    fn message_id_never_invents_a_domain() {
+        // An author whose domain is not dot-atom-text as written yields to
+        // the account default rather than to its filtered characters.
+        for author in ["user@[IPv6:2001:db8::1]", "user@[192.0.2.1]"] {
+            let rendered = send_request_to_rfc5322(
+                &send_request(|r| {
+                    r.to = vec![addr(None, "a@example.com")];
+                    r.body_text = Some("hi".to_owned());
+                    r.from = Some(addr(None, author));
+                }),
+                &addr(None, "me@sender.test"),
+            )
+            .expect("renders");
+            assert!(
+                rendered.message_id.ends_with("@sender.test"),
+                "{author}: {}",
+                rendered.message_id
+            );
+            let raw = String::from_utf8(rendered.raw).expect("utf8");
+            assert!(raw.contains(&format!("Message-ID: <{}>", rendered.message_id)));
+        }
+    }
+
+    #[test]
+    fn message_id_candidate_order_and_fallback() {
+        let author = addr(None, "a@author.test");
+        let literal = addr(None, "a@[192.0.2.1]");
+        let spaced = addr(None, "a@ex ample.com");
+        let doubled = addr(None, "broken@@example.com");
+        let default = addr(None, "me@default.test");
+        assert!(generate_message_id(&[&author, &default]).ends_with("@author.test"));
+        assert!(generate_message_id(&[&literal, &default]).ends_with("@default.test"));
+        assert!(generate_message_id(&[&spaced, &default]).ends_with("@default.test"));
+        assert!(generate_message_id(&[&doubled, &default]).ends_with("@default.test"));
+        assert!(generate_message_id(&[&literal]).ends_with("@localhost"));
+        assert!(generate_message_id(&[]).ends_with("@localhost"));
+        assert_ne!(
+            generate_message_id(&[&author]),
+            generate_message_id(&[&author])
+        );
     }
 
     #[test]

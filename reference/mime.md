@@ -160,11 +160,26 @@ whether the path is null or who receives it. IMAP's raw and draft
 submission use it ahead of `submission_envelope`, and JMAP's raw lane uses it
 to build its explicit EmailSubmission envelope; there is no second copy.
 
-`generate_message_id` owns fresh sender-domain ids, written into the bytes:
-the renderer's for composed messages, IMAP `draft_send` finalization's for a
-draft carrying none, and the uniqueness of IMAP's local correlation token. A
-domain whose sanitized form would leave an empty dot-separated label falls
-back to `localhost`, so the id stays `dot-atom-text`.
+`split_header_block` is the one header/body split for submission: the first
+empty line terminated by LF or CRLF, mixed endings tolerated, a leading empty
+line meaning no headers, no separator meaning all header block, and a lone CR
+ending the input not a separator. It returns the header (last terminator
+kept), separator and body as borrowed slices. IMAP's raw and draft submission
+and finalization and JMAP's raw lane split through it, so the read-receipt
+rule and the envelope never see different header blocks of the same bytes per
+provider. The tolerant parser shares its scan, differing only in taking that
+final lone CR as the separator (and reporting `MissingHeaderSeparator`).
+
+`generate_message_id` owns fresh ids, written into the bytes: the renderer's
+for composed messages, IMAP `draft_send` finalization's for a draft carrying
+none, JMAP's draft replacement, and IMAP's local correlation token. It takes
+candidate addresses in preference order (the author, then the account
+default) and uses the first that parses as one addr-spec whose domain is
+`dot-atom-text` as written, else `localhost`. A domain is never filtered into
+shape: an address literal or a stray character would yield a domain nobody
+owns, so such an author falls through to the account default. The left-hand
+side is 128 random bits, so clients sharing a mailbox domain, or falling back
+to `localhost`, do not collide.
 
 ## Renderer
 
