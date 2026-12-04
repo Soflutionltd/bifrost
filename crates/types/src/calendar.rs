@@ -6,6 +6,7 @@
 //! Account surface small.
 
 pub mod recurrence;
+pub mod recurrence_dates;
 pub use recurrence::{RecurrenceDay, RecurrenceRule, RecurrenceRuleError, RecurrenceUntil};
 
 use crate::cursor::ProtocolKind;
@@ -477,7 +478,9 @@ pub struct EventOrganizer {
 }
 
 /// Canonical recurrence payload. `rrule`, `rdate`, and `exdate` use
-/// RFC 5545 text forms. `recurrence_id` identifies an overridden
+/// RFC 5545 text forms; `rdate` and `exdate` hold parameter-free values in
+/// the forms [`recurrence_dates`] normalises to, and providers read and write
+/// them only through it. `recurrence_id` identifies an overridden
 /// occurrence using the provider's canonical string for that instance.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EventRecurrence {

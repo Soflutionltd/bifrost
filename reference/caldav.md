@@ -432,8 +432,8 @@ its scope and action.
   does; bifrost-jmap adds them to the written wall clock, so the two differ
   only for a start written inside a gap. A floating start or an unknown zone
   adds both parts on the wall clock; an instant start adds both as elapsed
-  time. The duration grammar is the strict RFC one (`recurrence_dates::
-  parse_duration`): a negative or malformed duration, or a time part on a
+  time. The duration grammar is the strict RFC one (bifrost-types
+  `recurrence_dates::RfcDuration::parse`): a negative or malformed duration, or a time part on a
   DATE start, projects no end. Known limit: the end is a bare wall clock, so
   one in the second occurrence of a fall-back hour reads as the first. A patch
   that echoes the projected end unchanged over an unchanged start keeps the
@@ -473,9 +473,11 @@ its scope and action.
   resource. An empty TZID (`TZID=` projects as `Some("")`) is no zone and
   writes no parameter.
 
-  **RDATE and EXDATE values** (`ical/recurrence_dates.rs`). The shared
+  **RDATE and EXDATE values** (`ical/recurrence_dates.rs`, over the value rules
+  in bifrost-types `calendar::recurrence_dates`, which bifrost-google shares;
+  this crate keeps only the caldata parameters and TZID lookup). The shared
   `EventRecurrence.rdate` / `exdate` carry bare values with no parameters, so
-  the reader normalises each one the way bifrost-google does: a zoned
+  the reader normalises each one: a zoned
   date-time (`TZID=`, Windows names through the same alias table) becomes the
   UTC instant it names, with `compatible` disambiguation; a `VALUE=DATE` value
   stays a bare `YYYYMMDD`; an RDATE `VALUE=PERIOD` keeps both ends, a nominal
@@ -491,8 +493,11 @@ its scope and action.
   dropped with a warning, never guessed: read as floating it would name a
   different occurrence. Because a recurrence replacement is built from the
   projection, a patch carrying `recurrence` over a target whose dates did not
-  all read is refused as `UnreadableRecurrenceDates` (`Unsupported`): a user
-  who only changed the repeat rule must not see a cancelled meeting come back.
+  all read, or whose VEVENT carries more than one `RRULE` (the projection keeps
+  the first), is refused as `UnrepresentableRecurrence` (`Unsupported`): a
+  user who only changed the repeat rule must not see a cancelled meeting come
+  back. The check is against the body the writer fetched; the relocation path
+  (MOVE, then `If-Match: *` PUT of that body) has no version check of its own.
   Scalar patches splice around the stored lines and keep them. `RECURRENCE-ID`
   is still read and written as its bare value.
 
@@ -550,8 +555,9 @@ its scope and action.
   `Unsupported`. The refusal still stands after the target selection above: the
   replacement would orphan the overrides when the target is the master, and
   rewrite an override's own `RECURRENCE-ID` when it is not.
-  `UnreadableRecurrenceDates` (a recurrence replacement on a target VEVENT
-  whose RDATE / EXDATE values did not all project, see below) is `Unsupported`
+  `UnrepresentableRecurrence` (a recurrence replacement on a target VEVENT
+  whose RDATE / EXDATE values did not all project, or which carries several
+  RRULEs, see above) is `Unsupported`
   too. `NoSpliceableVevent`
   (which also covers a body whose lines the splice cannot pair with the
   reader's) and `MissingSourceBody` are

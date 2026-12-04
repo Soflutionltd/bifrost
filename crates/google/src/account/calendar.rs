@@ -33,7 +33,7 @@ use crate::calendar::types::*;
 use crate::client::GmailClient;
 
 use super::error::{self, GmailErrorContext};
-use recurrence::DateProperty;
+use bifrost_types::calendar::recurrence_dates::DateProperty;
 
 mod recurrence;
 use bifrost_types::{AccountError, AccountFuture, AccountOperation};
@@ -263,11 +263,34 @@ pub(crate) fn update(
         } else {
             None
         };
+        // A recurrence patch replaces Google's whole `recurrence[]` array from
+        // the shared projection, so it is checked against the server state it
+        // replaces, and conditioned on exactly the version that passed: see
+        // `recurrence_snapshot`. The source is checked before any move, so a
+        // refusal leaves nothing committed.
+        let replaces_recurrence = google_patch
+            .as_ref()
+            .is_some_and(|patch| patch.recurrence.is_some());
+        let mut if_match = expected.clone();
+        if replaces_recurrence {
+            let current: GoogleEvent = client
+                .calendar()
+                .get(&event_url(
+                    client.calendar_base(),
+                    &calendar_id,
+                    &native_event_id,
+                ))
+                .await
+                .map_err(|error| {
+                    event_error(error, AccountOperation::EventUpdate, event.0.clone())
+                })?;
+            if_match = Some(recurrence_snapshot(&current, expected.as_deref())?);
+        }
         let mut moved = false;
         if let Some(target_calendar) = patch.calendar_id.as_ref()
             && target_calendar.0 != calendar_id
         {
-            let _: GoogleEvent = client
+            let destination: GoogleEvent = client
                 .calendar()
                 .post(
                     &event_move_url(
@@ -285,6 +308,19 @@ pub(crate) fn update(
                 })?;
             calendar_id = target_calendar.0.clone();
             moved = true;
+            // The move response is the destination resource, and the version
+            // the PATCH below is conditioned on. A change that landed between
+            // the source check and the move is caught here, after the move
+            // committed, so it reports through the partial-commit path.
+            if replaces_recurrence {
+                if_match = Some(recurrence_snapshot(&destination, None).map_err(|error| {
+                    moved_event_patch_error(
+                        error,
+                        &event,
+                        EventId(join_event_id(&calendar_id, &native_event_id)),
+                    )
+                })?);
+            }
         }
         if !has_field_patch {
             return Ok(());
@@ -303,7 +339,7 @@ pub(crate) fn update(
                 &url,
                 reqwest::Method::PATCH,
                 Some(&google_patch),
-                expected.as_deref(),
+                if_match.as_deref(),
                 bifrost_net::ReplayPolicy::Never,
             )
             .await;
@@ -331,6 +367,63 @@ pub(crate) fn update(
         })?;
         Ok(())
     })
+}
+
+/// The `If-Match` a recurrence replacement over `current` is conditioned on,
+/// or why it may not run.
+///
+/// The replacement is the shared projection written back over the whole
+/// `recurrence[]` array, so a line the projection did not carry whole (a
+/// dropped RDATE/EXDATE value, a second RRULE, an EXRULE) would be deleted by
+/// a save that reports success, and an Outlook-style user who only changed the
+/// repeat rule would see a cancelled meeting come back. That is refused as
+/// `Unsupported`; scalar edits stay available. The PATCH then carries the
+/// exact etag of the snapshot that passed, so a change landing between this
+/// read and the write is a conflict, not a silent overwrite. A caller version
+/// the snapshot already proves stale is that conflict now, before anything is
+/// inspected or sent.
+fn recurrence_snapshot(
+    current: &GoogleEvent,
+    caller: Option<&str>,
+) -> Result<String, AccountError> {
+    let operation = AccountOperation::EventUpdate;
+    if let Some(caller) = caller
+        && current.etag.as_deref() != Some(caller)
+    {
+        return Err(stale_caller_version(operation));
+    }
+    let unsupported = |message: &'static str| {
+        error::into_account_error(
+            crate::error::Error::unsupported_with(operation, message),
+            GmailErrorContext::calendar_collection(operation),
+        )
+    };
+    if recurrence::read(current.recurrence.as_deref()).lossy {
+        return Err(unsupported(
+            "Google event recurrence holds lines the shared model cannot carry; replacing it would delete them",
+        ));
+    }
+    current.etag.clone().ok_or_else(|| {
+        unsupported("Google event carries no etag to condition a recurrence replacement on")
+    })
+}
+
+/// The conflict a caller version the server has already moved past reports,
+/// before anything was sent.
+fn stale_caller_version(operation: AccountOperation) -> AccountError {
+    bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
+        bifrost_types::StateCause::ConcurrencyConflict,
+    ))
+    .push_cause(bifrost_types::Cause::Attempt(
+        bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+    ))
+    .operation(operation)
+    .context(GmailErrorContext::calendar_collection(operation).identity())
+    .text(bifrost_types::DiagnosticText::support_only(
+        "Google event changed since the caller read it; refresh before replacing its recurrence",
+    ))
+    .try_build()
+    .expect("valid account error classification")
 }
 
 pub(crate) fn delete(
@@ -836,18 +929,14 @@ fn event_from_google(
         // surface yet; other providers (CalDAV VALARM, JMAP alerts) supply
         // them.
         reminders: Vec::new(),
-        recurrence: EventRecurrence {
-            rrule: event
-                .recurrence
-                .as_ref()
-                .and_then(|values| values.iter().find_map(|value| value.strip_prefix("RRULE:")))
-                .map(ToString::to_string),
-            rdate: recurrence::read_values(event.recurrence.as_deref(), DateProperty::Rdate),
-            exdate: recurrence::read_values(event.recurrence.as_deref(), DateProperty::Exdate),
-            recurrence_id: event
-                .original_start_time
-                .map(event_time)
-                .map(|time| time.value().to_owned()),
+        recurrence: {
+            let read = recurrence::read(event.recurrence.as_deref());
+            EventRecurrence {
+                rrule: read.rrule,
+                rdate: read.rdate,
+                exdate: read.exdate,
+                recurrence_id: event.original_start_time.and_then(recurrence_id),
+            }
         },
         html_link: event.html_link,
         raw_ical: None,
@@ -1146,6 +1235,40 @@ fn google_range_bound(time: &EventTime, field: &'static str) -> Result<String, A
         AccountOperation::EventsInRange,
         format!("Google Calendar range bound `{field}` requires an RFC 3339 offset"),
     ))
+}
+
+/// The `recurrence_id` an `originalStartTime` names. A `date` stays a date and
+/// a `dateTime` with an offset is already the instant, kept as Google wrote
+/// it. Google also allows a `dateTime` with no offset when `timeZone` is set;
+/// that wall clock is resolved in its zone to a UTC instant (a fold takes the
+/// earlier instant and a gap the pre-transition offset, the RFC 5545
+/// date-time rule, chosen here: Google does not document which one it means).
+/// Without a resolvable zone the value is left absent with a warning rather
+/// than kept as a bare wall clock, which would look like a usable occurrence
+/// key while naming a different instant in every viewer's zone.
+fn recurrence_id(time: GoogleEventTime) -> Option<String> {
+    let Some(value) = time.date_time else {
+        return time.date;
+    };
+    if value.parse::<jiff::Timestamp>().is_ok() {
+        return Some(value);
+    }
+    let resolved = value
+        .parse::<jiff::civil::DateTime>()
+        .ok()
+        .and_then(|civil| {
+            let zone = jiff::tz::TimeZone::get(time.time_zone.as_deref()?).ok()?;
+            bifrost_types::calendar::recurrence_dates::resolve(&zone, civil)
+        });
+    if resolved.is_none() {
+        tracing::warn!(
+            original_start = value,
+            time_zone = time.time_zone,
+            "Google originalStartTime names no resolvable instant; recurrence_id left absent"
+        );
+    }
+    // RFC 3339 in UTC, keeping any fractional second the wall clock had.
+    resolved.map(|at| at.to_string())
 }
 
 fn event_time(time: GoogleEventTime) -> EventTime {
@@ -1752,6 +1875,183 @@ mod tests {
             &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
         );
         assert!(script.requests().is_empty());
+    }
+
+    fn recurrence_patch(expected: Option<&str>, calendar: Option<&str>) -> EventPatch {
+        EventPatch {
+            expected_version: expected.map(|tag| {
+                bifrost_types::ServerVersion::etag(
+                    bifrost_types::Protocol::GoogleCalendar,
+                    bifrost_types::ObjectType::CalendarEvent,
+                    tag,
+                )
+            }),
+            calendar_id: calendar.map(|id| CalendarId(id.into())),
+            recurrence: Some(EventRecurrence {
+                rrule: Some("FREQ=DAILY".into()),
+                ..EventRecurrence::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recurrence_patch_over_lines_the_projection_drops_is_refused() {
+        for lossy in [
+            "EXDATE;TZID=Not/AZone:20260603T090000",
+            "RRULE:FREQ=MONTHLY",
+            "EXRULE:FREQ=WEEKLY;BYDAY=FR",
+        ] {
+            let (client, script) = scripted_client(vec![canned_json(
+                StatusCode::OK,
+                json!({"etag": "\"v1\"", "recurrence": ["RRULE:FREQ=WEEKLY", lossy]}),
+            )]);
+            let error = update(
+                client,
+                EventId(join_event_id("primary", "e1")),
+                recurrence_patch(None, None),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate),
+                "{lossy:?}"
+            );
+            let requests = script.requests();
+            assert_eq!(requests.len(), 1, "{lossy:?}: only the read went out");
+            assert_eq!(requests[0].method, reqwest::Method::GET);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recurrence_patch_is_conditioned_on_the_snapshot_it_inspected() {
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                json!({"etag": "\"v1\"", "recurrence": ["RRULE:FREQ=WEEKLY", "EXDATE:20260603T090000Z"]}),
+            ),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        update(
+            client,
+            EventId(join_event_id("primary", "e1")),
+            recurrence_patch(None, None),
+        )
+        .await
+        .unwrap();
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].headers.get("If-Match").unwrap(), "\"v1\"");
+    }
+
+    #[tokio::test]
+    async fn a_stale_caller_version_conflicts_before_the_recurrence_write() {
+        let (client, script) = scripted_client(vec![canned_json(
+            StatusCode::OK,
+            json!({"etag": "\"v2\"", "recurrence": ["RRULE:FREQ=WEEKLY"]}),
+        )]);
+        let error = update(
+            client,
+            EventId(join_event_id("primary", "e1")),
+            recurrence_patch(Some("\"v1\""), None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::ConcurrencyConflict
+        );
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_moved_recurrence_patch_is_conditioned_on_the_move_response() {
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                json!({"etag": "\"v1\"", "recurrence": ["RRULE:FREQ=WEEKLY"]}),
+            ),
+            canned_json(
+                StatusCode::OK,
+                json!({"etag": "\"moved\"", "recurrence": ["RRULE:FREQ=WEEKLY"]}),
+            ),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        update(
+            client,
+            EventId(join_event_id("primary", "e1")),
+            recurrence_patch(None, Some("other")),
+        )
+        .await
+        .unwrap();
+        let requests = script.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].headers.get("If-Match").unwrap(), "\"moved\"");
+
+        // A line that arrived between the source read and the move is caught
+        // on the move response, after the move committed.
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                json!({"etag": "\"v1\"", "recurrence": ["RRULE:FREQ=WEEKLY"]}),
+            ),
+            canned_json(
+                StatusCode::OK,
+                json!({"etag": "\"moved\"", "recurrence": ["RRULE:FREQ=WEEKLY", "EXRULE:FREQ=DAILY"]}),
+            ),
+        ]);
+        let error = update(
+            client,
+            EventId(join_event_id("primary", "e1")),
+            recurrence_patch(None, Some("other")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(script.requests().len(), 2, "no PATCH after the refusal");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        let record = error
+            .partial_commit()
+            .expect("the committed move is reported");
+        assert_eq!(record.steps()[0].effect(), Some(StepEffect::Moved));
+    }
+
+    #[test]
+    fn original_start_time_names_an_instant_or_nothing() {
+        let time = |date_time: &str, zone: Option<&str>| GoogleEventTime {
+            date: None,
+            date_time: Some(date_time.into()),
+            time_zone: zone.map(Into::into),
+        };
+        assert_eq!(
+            recurrence_id(time("2026-06-02T12:00:00+02:00", Some("Europe/Oslo"))).as_deref(),
+            Some("2026-06-02T12:00:00+02:00")
+        );
+        assert_eq!(
+            recurrence_id(time("2026-06-02T12:00:00", Some("Europe/Oslo"))).as_deref(),
+            Some("2026-06-02T10:00:00Z")
+        );
+        assert_eq!(
+            recurrence_id(time("2026-06-02T12:00:00.5", Some("Europe/Oslo"))).as_deref(),
+            Some("2026-06-02T10:00:00.5Z")
+        );
+        assert_eq!(recurrence_id(time("2026-06-02T12:00:00", None)), None);
+        assert_eq!(
+            recurrence_id(time("2026-06-02T12:00:00", Some("Not/AZone"))),
+            None
+        );
+        assert_eq!(
+            recurrence_id(GoogleEventTime {
+                date: Some("2026-06-02".into()),
+                date_time: None,
+                time_zone: None,
+            })
+            .as_deref(),
+            Some("2026-06-02")
+        );
     }
 
     #[tokio::test]

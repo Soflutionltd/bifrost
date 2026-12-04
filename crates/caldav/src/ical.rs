@@ -6,6 +6,7 @@ use bifrost_dav_core::content_line::{
     unescape_text,
 };
 
+use bifrost_types::calendar::recurrence_dates as shared_dates;
 use bifrost_types::{
     AttendeeRole, CalendarEvent, CalendarId, CalendarProvenance, EventAttendee, EventAvailability,
     EventCreate, EventId, EventOrganizer, EventPatch, EventRecurrence, EventReminder, EventStatus,
@@ -298,11 +299,13 @@ pub(crate) enum PatchError {
     /// shared recurrence model cannot rewrite those instances losslessly, so
     /// this is a request this client cannot express - `Unsupported`.
     RecurrenceOverride,
-    /// A recurrence replacement on a resource whose RDATE / EXDATE values did
-    /// not all project (an unresolvable TZID, a value type the property does
-    /// not allow, a malformed member). The replacement would delete them, so
-    /// this too is `Unsupported`.
-    UnreadableRecurrenceDates,
+    /// A recurrence replacement on a resource whose recurrence did not all
+    /// project: an RDATE / EXDATE value was dropped (an unresolvable TZID, a
+    /// value type the property does not allow, a malformed member), or the
+    /// master carries more than one RRULE where the shared model holds one.
+    /// The replacement would delete what was not read, so this too is
+    /// `Unsupported`.
+    UnrepresentableRecurrence,
     /// The body holds no complete VEVENT to splice into, or will not tokenize.
     ///
     /// Unreachable through `event_update` / `event_rsvp`, and so an internal
@@ -361,18 +364,28 @@ pub(crate) fn patch_to_ical(
         .ok()
         .and_then(|index| blocks.get(index))
         .ok_or(PatchError::NoSpliceableVevent)?;
-    // A replacement is built from the projected RDATE / EXDATE lists, so a
-    // value the reader had to drop would be deleted by it. See
-    // `recurrence_dates` for why that is refused rather than written.
+    // A replacement is built from the projected RRULE and RDATE / EXDATE
+    // lists, so a value the reader had to drop, or an RRULE past the first
+    // (the shared model holds one; RFC 5545 deprecates several and leaves the
+    // set they make undefined, but other clients still write them), would be
+    // deleted by it. See `recurrence_dates` for why that is refused rather
+    // than written. This guards the body the writer inspected; the relocation
+    // path writes that body after a MOVE without a version check of its own.
     if patch.recurrence.is_some()
-        && [
-            recurrence_dates::DateProperty::Rdate,
-            recurrence_dates::DateProperty::Exdate,
-        ]
-        .into_iter()
-        .any(|property| recurrence_dates::read(&master.props, property).dropped)
+        && (master
+            .props
+            .iter()
+            .filter(|prop| prop.name.eq_ignore_ascii_case("RRULE"))
+            .count()
+            > 1
+            || [
+                recurrence_dates::DateProperty::Rdate,
+                recurrence_dates::DateProperty::Exdate,
+            ]
+            .into_iter()
+            .any(|property| recurrence_dates::read(&master.props, property).dropped))
     {
-        return Err(PatchError::UnreadableRecurrenceDates);
+        return Err(PatchError::UnrepresentableRecurrence);
     }
 
     let mut replacements = Vec::new();
@@ -1091,7 +1104,7 @@ fn ical_offset_suffix(value: &str) -> String {
 /// duration is malformed, negative, or carries a time part on an all-day
 /// start (RFC 5545 allows only days and weeks there).
 fn event_end_from_duration(start: &EventTime, duration: &str) -> Option<EventTime> {
-    let duration = recurrence_dates::parse_duration(duration)?;
+    let duration = shared_dates::RfcDuration::parse(duration)?;
     if duration.negative {
         return None;
     }
@@ -1125,8 +1138,8 @@ fn event_end_from_duration(start: &EventTime, duration: &str) -> Option<EventTim
         // back unchanged, so an echo does not write the earlier instant.
         match start.timezone().and_then(recurrence_dates::zone_for) {
             Some(zone) => {
-                let start_at = recurrence_dates::resolve(&zone, value)?;
-                zone.to_datetime(recurrence_dates::zoned_end(&zone, start_at, &duration)?)
+                let start_at = shared_dates::resolve(&zone, value)?;
+                zone.to_datetime(shared_dates::zoned_end(&zone, start_at, &duration)?)
             }
             None => value
                 .checked_add(duration.day_span()?)
@@ -1989,6 +2002,37 @@ mod tests {
     }
 
     #[test]
+    fn a_second_rrule_blocks_a_recurrence_replacement() {
+        let body = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+             DTSTART:20260602T090000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=TU\r\n\
+             rrule:FREQ=MONTHLY;BYMONTHDAY=1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let current = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            body,
+        );
+        let patch = EventPatch {
+            recurrence: Some(EventRecurrence {
+                rrule: Some("FREQ=DAILY".to_string()),
+                ..current.recurrence.clone()
+            }),
+            ..EventPatch::default()
+        };
+        assert_eq!(
+            patch_to_ical(&current, &patch),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+        let single = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            &body.replace("rrule:FREQ=MONTHLY;BYMONTHDAY=1\r\n", ""),
+        );
+        assert!(patch_to_ical(&single, &patch).is_ok());
+    }
+
+    #[test]
     fn unreadable_recurrence_dates_are_dropped_and_block_a_recurrence_replacement() {
         let current = parse_event(
             "/cal/one.ics".to_string(),
@@ -2014,7 +2058,7 @@ mod tests {
                 ..EventPatch::default()
             },
         );
-        assert_eq!(replaced, Err(PatchError::UnreadableRecurrenceDates));
+        assert_eq!(replaced, Err(PatchError::UnrepresentableRecurrence));
 
         // A patch that leaves recurrence alone splices around the raw lines.
         let renamed = patch_to_ical(

@@ -2333,18 +2333,42 @@ before writing RRULE text. A malformed rule is a local malformed-request refusal
 an omitted patch still leaves recurrence alone, and an empty recurrence patch
 still clears it. Users expect invalid meeting rules to fail before a write.
 
-RDATE and EXDATE lines go through `account/calendar/recurrence.rs`. The reader
-parses property parameters and comma lists. A `TZID=` date-time becomes the UTC
-instant it names (`YYYYMMDDTHHMMSSZ`, using the RFC 5545 fold and gap rule). A
-`VALUE=DATE` date stays a bare date. An RDATE period keeps both ends, and a
+The `recurrence[]` array is read by `account/calendar/recurrence.rs`, which
+tokenises the lines and resolves TZIDs through the bundled tzdb; the RDATE and
+EXDATE value rules are bifrost-types `calendar::recurrence_dates`, shared with
+bifrost-caldav. A `TZID=` date-time becomes the UTC instant it names
+(`YYYYMMDDTHHMMSSZ`, using the RFC 5545 fold and gap rule). A `VALUE=DATE` date
+stays a bare date. An RDATE period keeps both ends and must run forwards, and a
 nominal day or week duration on a zoned start becomes an explicit UTC end
-computed on the zone's clock. A declared `VALUE` that does not match its payload
-or property, a malformed value, and a TZID the bundled tzdb cannot resolve are
-dropped with a warning; a floating guess could name a different meeting. The
-writer emits `;VALUE=DATE:` for a date and `RDATE;VALUE=PERIOD:` for a period.
-It refuses a period in `exdate` as caller input. So a zoned exclusion written
-by another client still excludes the same meeting after a bifrost recurrence
-save.
+computed on the zone's clock; the duration grammar is RFC 5545's, so fractions
+and years or months are not durations. A declared `VALUE` that does not match
+its payload or property, a malformed or empty value, and a TZID the bundled
+tzdb cannot resolve are dropped with a warning; a floating guess could name a
+different meeting. The RRULE is matched case-insensitively; the first is kept.
+The writer emits `;VALUE=DATE:` for a date and `RDATE;VALUE=PERIOD:` for a
+period, and refuses as caller input a period in `exdate`, an empty member, and
+any value its reader would drop. So a zoned exclusion written by another client
+still excludes the same meeting after a bifrost recurrence save.
+
+A recurrence patch replaces the whole array, so `update` first reads the event
+and refuses the patch as `Unsupported` when the projection did not carry every
+line whole: a dropped RDATE/EXDATE value, a second RRULE, an EXRULE, a line of
+any other name or one that does not tokenise. An Outlook-style user who only
+changed the repeat rule must not see a cancelled meeting come back; scalar
+edits stay available. The PATCH carries the etag of the snapshot that passed
+as `If-Match`, so a change landing after the read is a conflict. A caller
+`expected_version` the read already proves stale is a `ConcurrencyConflict`
+before any write is sent. A parameter on the RRULE, or a parameter with no
+`=`, also counts as not carried. With a move, the source is checked before the move
+and the move response, which is the destination resource, is checked again and
+supplies the `If-Match`; a refusal there reports through the partial-commit
+path, since the move has committed.
+
+`recurrence_id` comes from `originalStartTime`: a `date` stays a date, a
+`dateTime` with an offset is kept as Google wrote it, and an offset-less
+`dateTime` with a `timeZone` is resolved to a UTC instant (`compatible`, a
+bifrost choice; Google does not say). An unresolvable one leaves
+`recurrence_id` absent with a warning rather than a bare wall clock.
 Single-label writes admit Message or Thread before accepting an empty patch.
 Those are currently the only constructible target variants; the order preserves
 that refusal contract if the shared target vocabulary grows.

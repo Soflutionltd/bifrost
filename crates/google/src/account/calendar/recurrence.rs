@@ -1,158 +1,151 @@
-//! Google Calendar `recurrence` content lines <-> shared `EventRecurrence`
-//! value lists.
+//! Google Calendar `recurrence` content lines <-> shared `EventRecurrence`.
 //!
 //! Google returns `recurrence` as RFC 5545 content lines, and an event written
 //! by another client routinely carries parameterised forms:
 //! `EXDATE;TZID=Europe/Oslo:20260330T090000`, `EXDATE;VALUE=DATE:20260330`,
-//! `RDATE;VALUE=PERIOD:...`, comma-packed value lists. The shared
-//! `EventRecurrence.rdate` / `exdate` hold bare RFC 5545 values with no
-//! parameters, so the reader normalises each value to a form that keeps its
-//! meaning without a parameter, and the writer puts back the one parameter a
-//! bare value cannot imply:
+//! `RDATE;VALUE=PERIOD:...`, comma-packed value lists. The value rules (zoned
+//! value to UTC instant, date and period forms, the writer refusing what the
+//! reader drops, the strict RFC 5545 duration grammar) are
+//! `bifrost_types::calendar::recurrence_dates`, shared with every provider.
+//! What stays here is Google's side: tokenising the `recurrence[]` strings and
+//! resolving a `TZID` through the bundled IANA tzdb.
 //!
-//! - A zoned date-time (`TZID=`) is resolved through the bundled IANA tzdb to
-//!   the UTC instant it names (`YYYYMMDDTHHMMSSZ`). RFC 5545 allows UTC
-//!   EXDATE/RDATE values on a zoned series and an occurrence is identified by
-//!   its instant, so the exclusion still names the same meeting after a
-//!   read and a later write. Folds take the earlier instant and gaps the
-//!   pre-transition offset, the RFC 5545 date-time rule (jiff's
-//!   `compatible` disambiguation).
-//! - A date (`VALUE=DATE`, eight digits) stays a bare date and is written back
-//!   as `;VALUE=DATE:`; without the parameter Google would read it as a
-//!   malformed date-time.
-//! - A period (`VALUE=PERIOD`, `start/end` or `start/duration`) keeps both
-//!   ends. A zoned start and end are resolved like a date-time; a nominal
-//!   duration (days or weeks) is applied on the zone's wall clock first and
-//!   written as an explicit UTC end, because a UTC start plus `P1D` would
-//!   be 24 hours where the zone's day across a DST change is 23 or 25.
-//!   Exact durations are carried verbatim.
-//! - UTC and floating values are kept as they are.
+//! A `TZID` the bundled tzdb cannot resolve drops that line's values with a
+//! warning. Guessing it as floating would read it in the series zone, which
+//! can name a different occurrence: an Outlook-style user would then see the
+//! excluded meeting come back AND a valid meeting disappear on the next save,
+//! which is worse than the excluded meeting alone coming back. Google stores
+//! IANA zone ids, which the bundled tzdb covers, so this is a degraded path.
 //!
-//! A `TZID` the bundled tzdb cannot resolve drops that value with a warning.
-//! Guessing it as floating would read it in the series zone, which can name a
-//! different occurrence: an Outlook-style user would then see the excluded
-//! meeting come back AND a valid meeting disappear on the next save, which is
-//! worse than the excluded meeting alone coming back. Google stores IANA zone
-//! ids, which the bundled tzdb covers, so this is a degraded path, not the
-//! expected one.
+//! A read reports whether the projection carried every line whole
+//! ([`Recurrence::lossy`]): a dropped value, a second RRULE, an EXRULE, a line
+//! of any other name or one that does not tokenise. A Google recurrence patch
+//! replaces the whole array, so the update path refuses one over a lossy
+//! server state rather than delete what the projection could not show.
 
-use jiff::civil::{Date, DateTime};
-use jiff::tz::{Offset, TimeZone};
-use jiff::{Span, Timestamp};
+use bifrost_types::calendar::recurrence_dates::{
+    self as rules, DateProperty, DateValueType, DateWriteRefusal,
+};
+use jiff::tz::TimeZone;
 
-/// Which recurrence-date property a line carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DateProperty {
-    Rdate,
-    Exdate,
+/// The shared projection of a `recurrence[]` array.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Recurrence {
+    pub(super) rrule: Option<String>,
+    pub(super) rdate: Vec<String>,
+    pub(super) exdate: Vec<String>,
+    /// Some line was not carried whole (see the module doc).
+    pub(super) lossy: bool,
 }
 
-impl DateProperty {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Rdate => "RDATE",
-            Self::Exdate => "EXDATE",
-        }
-    }
-}
-
-/// Every value of every `property` line in Google's `recurrence` array,
-/// normalised to a parameter-free RFC 5545 value (see the module doc).
-pub(super) fn read_values(lines: Option<&[String]>, property: DateProperty) -> Vec<String> {
-    let mut out = Vec::new();
+/// Project Google's `recurrence` array.
+pub(super) fn read(lines: Option<&[String]>) -> Recurrence {
+    let mut out = Recurrence::default();
     for line in lines.unwrap_or_default() {
         let Some((name, params, values)) = split_content_line(line) else {
+            tracing::warn!(
+                line,
+                "Google recurrence line does not tokenise; it is dropped"
+            );
+            out.lossy = true;
             continue;
         };
-        if !name.eq_ignore_ascii_case(property.name()) {
+        let property = if name.eq_ignore_ascii_case("RRULE") {
+            if out.rrule.is_some() || !params.is_empty() {
+                // RFC 5545 deprecates several RRULEs and leaves the set they
+                // make undefined, but other clients still write them; the
+                // shared model holds one, so the projection shows the first.
+                // A parameter on the rule is not carried either.
+                out.lossy = true;
+            }
+            if out.rrule.is_none() {
+                out.rrule = Some(values.to_owned());
+            }
             continue;
-        }
-        let tzid = param(&params, "TZID");
-        let zone = match tzid {
-            Some(id) => match TimeZone::get(id) {
-                Ok(zone) => Some(zone),
-                Err(error) => {
-                    tracing::warn!(
-                        property = property.name(),
-                        tzid = id,
-                        %error,
-                        "Google recurrence line names a zone the tzdb cannot resolve; its values are dropped"
-                    );
-                    continue;
-                }
-            },
-            None => None,
+        } else if name.eq_ignore_ascii_case("RDATE") {
+            DateProperty::Rdate
+        } else if name.eq_ignore_ascii_case("EXDATE") {
+            DateProperty::Exdate
+        } else {
+            // EXRULE (which Google documents) or anything else the shared
+            // model has no field for.
+            out.lossy = true;
+            continue;
         };
-        let kind = match param(&params, "VALUE") {
-            None => ValueKind::Inferred,
-            Some(kind) if kind.eq_ignore_ascii_case("DATE") => ValueKind::Date,
-            Some(kind) if kind.eq_ignore_ascii_case("DATE-TIME") => ValueKind::DateTime,
-            Some(kind)
-                if kind.eq_ignore_ascii_case("PERIOD") && property == DateProperty::Rdate =>
-            {
-                ValueKind::Period
-            }
-            Some(kind) => {
-                tracing::warn!(
-                    property = property.name(),
-                    value_type = kind,
-                    "Google recurrence line has a value type the property does not allow; its values are dropped"
-                );
-                continue;
-            }
+        let target = match property {
+            DateProperty::Exdate => &mut out.exdate,
+            _ => &mut out.rdate,
         };
-        for value in values.split(',').map(str::trim).filter(|v| !v.is_empty()) {
-            match normalise_value(value, kind, property, zone.as_ref()) {
-                Some(normalised) => out.push(normalised),
-                None => tracing::warn!(
-                    property = property.name(),
-                    value,
-                    "Google recurrence value is malformed; it is dropped"
-                ),
-            }
+        if !read_line(&params, values, property, target) {
+            out.lossy = true;
         }
     }
     out
 }
 
-/// The content lines for one property's stored values. A stored string may be
-/// a comma-packed list (the reader once kept one string per line), so it is
-/// split before each value's form is classified. A period in `exdate` is
-/// refused: RFC 5545 EXDATE has no PERIOD value type.
+/// Pushes the line's values; false when any of them was dropped.
+fn read_line(
+    params: &[(&str, &str)],
+    values: &str,
+    property: DateProperty,
+    out: &mut Vec<String>,
+) -> bool {
+    let zone = match param(params, "TZID") {
+        Some(id) => match TimeZone::get(id) {
+            Ok(zone) => Some(zone),
+            Err(error) => {
+                tracing::warn!(
+                    property = property.name(),
+                    tzid = id,
+                    %error,
+                    "Google recurrence line names a zone the tzdb cannot resolve; its values are dropped"
+                );
+                return false;
+            }
+        },
+        None => None,
+    };
+    let Some(value_type) = DateValueType::from_param(property, param(params, "VALUE")) else {
+        tracing::warn!(
+            property = property.name(),
+            value_type = param(params, "VALUE"),
+            "Google recurrence line has a value type the property does not allow; its values are dropped"
+        );
+        return false;
+    };
+    let mut complete = true;
+    for value in values.split(',').map(str::trim) {
+        match rules::normalise_value(property, value_type, zone.as_ref(), value) {
+            Some(normalised) => out.push(normalised),
+            None => {
+                tracing::warn!(
+                    property = property.name(),
+                    value,
+                    "Google recurrence value is malformed; it is dropped"
+                );
+                complete = false;
+            }
+        }
+    }
+    complete
+}
+
+/// The content lines for one property's stored values, through the shared
+/// writer: an empty member, a period in `exdate` and anything the reader
+/// would drop are refused with the caller-facing message returned here.
 pub(super) fn write_lines(
     values: &[String],
     property: DateProperty,
 ) -> Result<Vec<String>, String> {
-    let name = property.name();
-    values
-        .iter()
-        .flat_map(|packed| packed.split(','))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            if value.contains('/') {
-                if property == DateProperty::Exdate {
-                    return Err(format!(
-                        "EXDATE value {value:?} is a period, which EXDATE does not allow"
-                    ));
-                }
-                Ok(format!("{name};VALUE=PERIOD:{value}"))
-            } else if is_date(value) {
-                Ok(format!("{name};VALUE=DATE:{value}"))
-            } else {
-                Ok(format!("{name}:{value}"))
-            }
-        })
-        .collect()
-}
-
-/// The `VALUE` parameter a line declared, or `Inferred` when it named none.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ValueKind {
-    Inferred,
-    Date,
-    DateTime,
-    Period,
+    let mut lines = Vec::new();
+    for packed in values {
+        lines.extend(rules::write_lines(property, packed).map_err(
+            |refusal: DateWriteRefusal| {
+                format!("{} value {packed:?} {}", property.name(), refusal.reason())
+            },
+        )?);
+    }
+    Ok(lines)
 }
 
 /// A content line's `NAME=VALUE` parameters, in written order.
@@ -177,12 +170,17 @@ fn split_content_line(line: &str) -> Option<(&str, Params<'_>, &str)> {
     let (head, value) = (&line[..colon], &line[colon + 1..]);
     let mut parts = split_unquoted(head, ';').into_iter();
     let name = parts.next()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    // A parameter with no `=` does not tokenise: dropping it silently could
+    // turn `TZID` into a floating value the loss check never sees.
     let params = parts
-        .filter_map(|part| {
+        .map(|part| {
             let (key, value) = part.split_once('=')?;
             Some((key.trim(), value.trim().trim_matches('"')))
         })
-        .collect();
+        .collect::<Option<_>>()?;
     Some((name, params, value))
 }
 
@@ -209,132 +207,16 @@ fn param<'a>(params: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
         .map(|(_, value)| *value)
 }
 
-fn normalise_value(
-    value: &str,
-    kind: ValueKind,
-    property: DateProperty,
-    zone: Option<&TimeZone>,
-) -> Option<String> {
-    if let Some((start, end)) = value.split_once('/') {
-        // A period without `VALUE=PERIOD` is tolerated on RDATE only.
-        let allowed = kind == ValueKind::Period
-            || (kind == ValueKind::Inferred && property == DateProperty::Rdate);
-        return allowed.then(|| normalise_period(start, end, zone))?;
-    }
-    if is_date(value) {
-        if !matches!(kind, ValueKind::Date | ValueKind::Inferred) {
-            return None;
-        }
-        parse_date(value)?;
-        return Some(value.to_owned());
-    }
-    if !matches!(kind, ValueKind::DateTime | ValueKind::Inferred) {
-        return None;
-    }
-    let (civil, utc) = parse_date_time(value)?;
-    if utc {
-        return Some(value.to_ascii_uppercase());
-    }
-    match zone {
-        Some(zone) => Some(utc_text(resolve(zone, civil)?)),
-        None => Some(value.to_owned()),
-    }
-}
-
-fn normalise_period(start: &str, end: &str, zone: Option<&TimeZone>) -> Option<String> {
-    let (start_civil, start_utc) = parse_date_time(start)?;
-    let zoned = match (start_utc, zone) {
-        (false, Some(zone)) => Some((zone, resolve(zone, start_civil)?)),
-        _ => None,
-    };
-    let start_text = match zoned {
-        Some((_, at)) => utc_text(at),
-        None if start_utc => start.to_ascii_uppercase(),
-        None => start.to_owned(),
-    };
-    if end.starts_with(['P', 'p', '+', '-']) {
-        let span: Span = end.parse().ok()?;
-        let nominal = span.get_days() != 0 || span.get_weeks() != 0;
-        return match (zoned, nominal) {
-            (Some((zone, start_at)), true) => {
-                // RFC 5545: days and weeks are nominal (wall clock in the
-                // zone), the time part is exact and added after. The days
-                // run from the RESOLVED start's wall time: a start inside a
-                // gap has already moved forward, and adding to the written
-                // wall time could land on the start instant itself.
-                let days = Span::new().weeks(span.get_weeks()).days(span.get_days());
-                let exact = Span::new()
-                    .hours(span.get_hours())
-                    .minutes(span.get_minutes())
-                    .seconds(span.get_seconds());
-                let end_civil = zone.to_datetime(start_at).checked_add(days).ok()?;
-                let end = resolve(zone, end_civil)?.checked_add(exact).ok()?;
-                (end > start_at).then(|| format!("{start_text}/{}", utc_text(end)))
-            }
-            _ => Some(format!("{start_text}/{}", end.to_ascii_uppercase())),
-        };
-    }
-    let (end_civil, end_utc) = parse_date_time(end)?;
-    let end_text = match (end_utc, zone) {
-        (true, _) => end.to_ascii_uppercase(),
-        (false, Some(zone)) => utc_text(resolve(zone, end_civil)?),
-        (false, None) => end.to_owned(),
-    };
-    Some(format!("{start_text}/{end_text}"))
-}
-
-fn is_date(value: &str) -> bool {
-    value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn parse_date(value: &str) -> Option<Date> {
-    let number = |range: std::ops::Range<usize>| value.get(range)?.parse::<i16>().ok();
-    Date::new(
-        number(0..4)?,
-        i8::try_from(number(4..6)?).ok()?,
-        i8::try_from(number(6..8)?).ok()?,
-    )
-    .ok()
-}
-
-/// `YYYYMMDDTHHMMSS[Z]` as a civil date-time and whether it carried `Z`.
-fn parse_date_time(value: &str) -> Option<(DateTime, bool)> {
-    let (body, utc) = match value.strip_suffix(['Z', 'z']) {
-        Some(body) => (body, true),
-        None => (value, false),
-    };
-    if body.len() != 15 || !body.is_char_boundary(8) || !matches!(&body[8..9], "T" | "t") {
-        return None;
-    }
-    let date = parse_date(&body[..8])?;
-    let time = &body[9..];
-    if !time.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let part = |range: std::ops::Range<usize>| time[range].parse::<i8>().ok();
-    // RFC 5545 allows a leap second (60); jiff does not, so clamp it.
-    let second = part(4..6)?.min(59);
-    let time = jiff::civil::Time::new(part(0..2)?, part(2..4)?, second, 0).ok()?;
-    Some((date.to_datetime(time), utc))
-}
-
-fn resolve(zone: &TimeZone, civil: DateTime) -> Option<Timestamp> {
-    zone.to_ambiguous_timestamp(civil).compatible().ok()
-}
-
-fn utc_text(at: Timestamp) -> String {
-    Offset::UTC
-        .to_datetime(at)
-        .strftime("%Y%m%dT%H%M%SZ")
-        .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn lines(values: &[&str]) -> Vec<String> {
         values.iter().map(ToString::to_string).collect()
+    }
+
+    fn exdate(values: &[&str]) -> Vec<String> {
+        read(Some(&lines(values))).exdate
     }
 
     #[test]
@@ -346,8 +228,9 @@ mod tests {
             "EXDATE:20260420T070000Z",
             "RDATE;TZID=\"Europe/Oslo\":20260501T090000",
         ]);
+        let read = read(Some(&recurrence));
         assert_eq!(
-            read_values(Some(&recurrence), DateProperty::Exdate),
+            read.exdate,
             [
                 "20260330T070000Z",
                 "20260406",
@@ -355,17 +238,15 @@ mod tests {
                 "20260420T070000Z"
             ]
         );
-        assert_eq!(
-            read_values(Some(&recurrence), DateProperty::Rdate),
-            ["20260501T070000Z"]
-        );
+        assert_eq!(read.rdate, ["20260501T070000Z"]);
+        assert_eq!(read.rrule.as_deref(), Some("FREQ=WEEKLY"));
+        assert!(!read.lossy);
     }
 
     #[test]
     fn zoned_exclusion_keeps_its_instant_across_read_and_write() {
         // Winter and summer offsets differ; each value resolves on its own date.
-        let recurrence = lines(&["EXDATE;TZID=Europe/Oslo:20260301T090000,20260701T090000"]);
-        let values = read_values(Some(&recurrence), DateProperty::Exdate);
+        let values = exdate(&["EXDATE;TZID=Europe/Oslo:20260301T090000,20260701T090000"]);
         assert_eq!(values, ["20260301T080000Z", "20260701T070000Z"]);
         assert_eq!(
             write_lines(&values, DateProperty::Exdate).unwrap(),
@@ -382,10 +263,9 @@ mod tests {
             "EXDATE:20260402T090000Z/PT1H",
             "EXDATE;VALUE=DATE-TIME:20260403T090000Z",
         ]);
-        assert_eq!(
-            read_values(Some(&recurrence), DateProperty::Exdate),
-            ["20260403T090000Z"]
-        );
+        let read = read(Some(&recurrence));
+        assert_eq!(read.exdate, ["20260403T090000Z"]);
+        assert!(read.lossy);
         let period = lines(&["20260401T090000Z/PT1H"]);
         assert!(write_lines(&period, DateProperty::Exdate).is_err());
     }
@@ -396,19 +276,18 @@ mod tests {
         // and one nominal day must run from there, not from the written date.
         let recurrence = lines(&["RDATE;VALUE=PERIOD;TZID=Pacific/Apia:20111230T120000/P1D"]);
         assert_eq!(
-            read_values(Some(&recurrence), DateProperty::Rdate),
+            read(Some(&recurrence)).rdate,
             ["20111230T220000Z/20111231T220000Z"]
         );
     }
 
     #[test]
     fn dst_fold_and_gap_follow_rfc_5545() {
-        let recurrence = lines(&[
-            "EXDATE;TZID=Europe/Oslo:20261025T023000",
-            "EXDATE;TZID=Europe/Oslo:20260329T023000",
-        ]);
         assert_eq!(
-            read_values(Some(&recurrence), DateProperty::Exdate),
+            exdate(&[
+                "EXDATE;TZID=Europe/Oslo:20261025T023000",
+                "EXDATE;TZID=Europe/Oslo:20260329T023000",
+            ]),
             ["20261025T003000Z", "20260329T013000Z"]
         );
     }
@@ -438,7 +317,7 @@ mod tests {
             "RDATE;VALUE=PERIOD;TZID=Europe/Oslo:20260328T120000/P1D,20260328T120000/PT24H",
         ]);
         assert_eq!(
-            read_values(Some(&recurrence), DateProperty::Rdate),
+            read(Some(&recurrence)).rdate,
             [
                 "20260328T110000Z/20260329T100000Z",
                 "20260328T110000Z/PT24H"
@@ -454,9 +333,43 @@ mod tests {
             "EXDATE:20260330T250000",
             "EXDATE:20260331T090000",
         ]);
-        assert_eq!(
-            read_values(Some(&recurrence), DateProperty::Exdate),
-            ["20260331T090000"]
-        );
+        let read = read(Some(&recurrence));
+        assert_eq!(read.exdate, ["20260331T090000"]);
+        assert!(read.lossy);
+    }
+
+    #[test]
+    fn every_line_the_projection_cannot_carry_marks_it_lossy() {
+        for extra in [
+            "RRULE:FREQ=MONTHLY",
+            "EXRULE:FREQ=WEEKLY;BYDAY=FR",
+            "no colon here",
+            "EXDATE;TZID:20260603T090000",
+            "RRULE;X-FOO=1:FREQ=DAILY",
+            "RDATE;VALUE=PERIOD:20260501T090000Z/PT1.5H",
+            "EXDATE:20260406,,20260413",
+        ] {
+            let recurrence = lines(&["rrule:FREQ=WEEKLY", extra]);
+            let read = read(Some(&recurrence));
+            assert!(read.lossy, "{extra:?}");
+            assert_eq!(read.rrule.as_deref(), Some("FREQ=WEEKLY"), "{extra:?}");
+        }
+        assert!(!read(None).lossy);
+        assert!(read(Some(&lines(&["RRULE;X-FOO=1:FREQ=DAILY"]))).lossy);
+    }
+
+    #[test]
+    fn the_writer_refuses_what_the_reader_would_drop() {
+        for (values, property) in [
+            (lines(&["20261340"]), DateProperty::Exdate),
+            (lines(&["20260406,,20260413"]), DateProperty::Exdate),
+            (lines(&["20260501T090000Z/PT1.5H"]), DateProperty::Rdate),
+            (
+                lines(&["20260501T100000Z/20260501T090000Z"]),
+                DateProperty::Rdate,
+            ),
+        ] {
+            assert!(write_lines(&values, property).is_err(), "{values:?}");
+        }
     }
 }

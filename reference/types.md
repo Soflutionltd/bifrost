@@ -1056,6 +1056,20 @@ it before writing RECUR text. Malformed caller rules are request faults;
 valid rules a provider cannot express remain Unsupported. This does not change
 `EventRange::admits`, which retains recurring masters without expanding them.
 
+`EventRecurrence::rdate` and `exdate` hold parameter-free RFC 5545 values, and
+`calendar::recurrence_dates` is the one rule for them that every provider
+reading iCalendar lines (CalDAV, Google) goes through: a zoned date-time becomes
+the UTC instant it names (`compatible` for folds and gaps), a date stays bare
+`YYYYMMDD`, an RDATE period keeps both ends and must run forwards, UTC and
+floating values stay as written; a value that cannot be normalised is dropped,
+never guessed. The writer restores `VALUE=DATE` / `VALUE=PERIOD`, never writes
+a period into EXDATE, and refuses any value its reader would drop. The module
+also owns the strict RFC 5545 duration split (`RfcDuration`: nominal days,
+exact time) and `zoned_end`, which counts days from the RESOLVED start. Zone
+lookup and content-line tokenising stay with the provider. A provider that
+replaces a whole recurrence from its projection refuses to do so over a read
+that dropped anything.
+
 ## Account composition ownership
 
 `account_compose::merge_capabilities` owns contact/directory and calendar PIM
