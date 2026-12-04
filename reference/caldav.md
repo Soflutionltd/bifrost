@@ -493,11 +493,16 @@ its scope and action.
   dropped with a warning, never guessed: read as floating it would name a
   different occurrence. Because a recurrence replacement is built from the
   projection, a patch carrying `recurrence` over a target whose dates did not
-  all read, or whose VEVENT carries more than one `RRULE` (the projection keeps
-  the first), is refused as `UnrepresentableRecurrence` (`Unsupported`): a
-  user who only changed the repeat rule must not see a cancelled meeting come
-  back. The check is against the body the writer fetched; the relocation path
-  (MOVE, then `If-Match: *` PUT of that body) has no version check of its own.
+  all read, whose date lines carry any parameter but one single-valued `TZID`
+  and one single-valued `VALUE` (an `X-` parameter, a repeated `TZID`: the
+  values still read, but the rewrite would strip it, and RFC 5545 tells a
+  reader to ignore an unknown parameter, not a writer to delete it), or whose
+  VEVENT carries more than one `RRULE` (the projection keeps the first), is
+  refused as `UnrepresentableRecurrence` (`Unsupported`): a user who only
+  changed the repeat rule must not see a cancelled meeting come back. The
+  check is against the body the writer fetched, and both write paths replace
+  only that body: in place under its validator, and after a cross-calendar
+  MOVE only when the destination reads back byte-identical to it.
   Scalar patches splice around the stored lines and keep them. `RECURRENCE-ID`
   is still read and written as its bare value.
 
@@ -814,11 +819,20 @@ Supported calendar primitives:
   carries the real UTC offset for the event's instant in a single STANDARD
   block (resolved via jiff's bundled tzdb), not full timezone transition-rule
   definitions; an unknown zone emits the bare VTIMEZONE with no offset block.
-  A TZID-bearing time whose value is an instant (`...Z` / numeric offset)
-  renders as that instant's wall clock in the named zone (a `Z` value is
-  projected through the tzdb; an unknown zone falls back to the UTC wall
-  clock): emitting the UTC wall clock under a TZID would shift the event by
-  the zone offset on the wire.
+  A TZID-bearing time whose value is an explicit instant (`...Z` or a numeric
+  offset alike) renders as that instant's wall clock in the named zone,
+  projected through the tzdb, and the VTIMEZONE anchor follows the same
+  projection: the value's own clock under the zone label would move the
+  meeting by the difference between the two offsets. A repeated wall clock
+  resolves to its earlier instant (RFC 5545 section 3.3.5), so an instant in
+  the second pass of a fall-back hour is refused as `Unsupported`
+  (`DataRepresentation`), for DTSTART and DTEND alike, rather than rewritten in
+  UTC, which would drop the zone the series recurs in. An unknown zone keeps
+  the value's own wall clock (for `Z`, the UTC one), as the JMAP writer does:
+  a compatibility choice, not instant-preserving, since a server resolving the
+  name through a definition of its own reads that clock in its offset. Under
+  the single-offset VTIMEZONE approximation above, a server honouring a stale
+  embedded offset over the TZID name can still disagree with the projection.
   The UID is the bare UUID, with `.ics` only in the resource path. CardDAV
   uses the same separation for new contacts; existing contact UIDs retain
   their original spelling so edits and moves preserve identity for peers.
@@ -864,14 +878,47 @@ Supported calendar primitives:
   and re-checked against `is_trusted_url` after the rebase: the destination is
   made relative to the pre-hop URL and joined onto the post-hop one, so a
   cross-collection move stays cross-collection in the new namespace, and a
-  destination on a different origin than the source is left verbatim. Only 405 and
-  501 mean "no MOVE support"; 412 (destination occupied) and 502 (destination
-  refused) stay real errors.
+  destination on a different origin than the source is left verbatim, and the
+  rebased destination is what the rest of the relocation addresses. Only 405 and
+  501 mean "no MOVE support"; 412 (destination occupied, or the source no longer
+  matching the MOVE's `If-Match`; the answer does not say which, and both are
+  `ConcurrencyConflict`) and 502 (destination refused) stay real errors.
+
+  **A move with edits never overwrites a concurrent edit.** The edits were
+  built from the fetched body, so they may only replace that exact body. The
+  MOVE carries `If-Match` on the fetch's strong validator, an early refusal
+  before anything moves on servers that evaluate it (RFC 4918 applies it to the
+  source). After the MOVE the destination is read back, and the edits are
+  written only when that body is byte-identical to the fetched one, with
+  `If-Match` on the read-back's own validator at the URL that served it; a
+  weak or absent validator there keeps `If-Match: *`, the accepted loss of every
+  weak-validator update. Byte identity rather than validator equality: two URLs
+  may number their revisions independently, so equal tags at source and
+  destination prove nothing. A differing body is refused as
+  `ConcurrencyConflict` carrying the committed Moved step: the event moved, the
+  edits were not saved, and a refresh shows the other client's change. That
+  also keeps the recurrence-replacement guard sound, since it inspected the
+  body that is replaced. A failed read-back keeps its own classification, so an
+  in-flight drop of that GET reports the Updated primary as uncertain although
+  no PUT was sent: conservative, never in the unsafe direction. A server that
+  serves a moved resource with different bytes than the source did fails every
+  move with edits this way, which is the loud direction.
 
   A server without MOVE falls back to PUT-to-new then DELETE-from-old. That
   order is the recoverable one: a failed copy leaves the event exactly where it
-  was, while a failed delete leaves it readable in two places. The delete-leg
-  failure keeps its leaf classification and carries a committed Copied step.
+  was, while a failed delete leaves it readable in two places. A move-only
+  patch copies the body as fetched, not a re-serialisation. Before the delete
+  the source is read again: already gone is the cleanup's end state; a body
+  other than the one copied (edited or replaced since the fetch) is kept and
+  reported as `ConcurrencyConflict` with the committed Copied step, since
+  deleting it would destroy the other client's change while the copy made the
+  move look done; a matching body is deleted with `If-Match` on that read's
+  strong validator, unconditionally when it is weak or absent (the window
+  between that read and the delete stays open on such servers). A copy that
+  someone deletes at the destination before the guarded source delete can still
+  leave neither copy: the property of any non-atomic copy-then-delete. The
+  delete-leg failure keeps its leaf classification and carries a committed
+  Copied step.
   The relocation helper returns typed progress; event_update attaches once,
   with source/destination targets and a Repeatable Deleted primary. A MOVE
   followed by a failed PUT similarly records a Blocking Moved effect and
@@ -879,8 +926,9 @@ Supported calendar primitives:
   project to PartialCommit reconciliation with CheckTarget and ObserveOnly;
   terminal and auth/permission leaves retain their classes and the record.
 
-  A move-only patch is ONE request beyond the fetch - no content changed, so no
-  write is issued and no partial-failure verdict can attach to a leg that was
+  A move-only patch is ONE request beyond the fetch, an unconditional MOVE (a
+  move that carries someone else's concurrent edit along still does exactly
+  what the user asked) - no content changed, so no write is issued and no partial-failure verdict can attach to a leg that was
   never needed. Whether content changed is decided by zeroing `calendar_id` on
   the patch and comparing against `EventPatch::default()`, not by comparing
   serialized bytes: the writers re-emit, so a byte comparison reads a move-only
@@ -1562,7 +1610,9 @@ The kernel translates directory guard refusals into retirement of the original
 personal cursor scope, retaining transmission evidence.
 
 Relocation tries MOVE, then copies with If-None-Match before deleting the old
-resource when MOVE is unsupported. A failed cleanup retains typed committed
+resource when MOVE is unsupported. Content follows a MOVE, and a cleanup deletes
+the source, only over the exact body the caller read (`RelocationSource`); see
+`event_update` above. A failed cleanup retains typed committed
 progress and the failed leaf's recovery, hints and evidence. Resource filenames
 and item scopes come from the dialect. Calendar PUTs remain Never because
 replaying can send another scheduling message; vCard creates are Never and
@@ -1778,8 +1828,10 @@ Unconditional delete conforms too: an event absent before the request is
 `If-Match: *` (`PutCondition::IfExists`), so an event deleted after it was read
 is reported `NotFound` (a 412 with no possibly committed earlier attempt) rather
 than recreated. That guards existence only; weak-tag servers still offer no
-lost-update protection. The same condition guards the content write after a
-successful MOVE, where the missing item is the destination.
+lost-update protection. After a successful MOVE the content write is
+conditioned on the destination read-back's validator, `If-Match: *` only where
+that validator is weak or absent; a destination deleted elsewhere is reported
+`NotFound` by the read-back itself.
 
 Discovery credential scenarios and wire assertions live in dav-core's
 `test_support::discovery`, parameterized by `DavProtocol`. Thin tests in both

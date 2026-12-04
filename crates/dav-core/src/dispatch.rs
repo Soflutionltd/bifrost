@@ -875,16 +875,25 @@ impl DavDispatch {
     /// consumer-supplied collection id must not be able to steer it anywhere
     /// the credential gate would refuse.
     ///
-    /// `Ok(false)` means the server does not implement MOVE, so the caller can
-    /// fall back to copy-then-delete. Every other non-2xx is a real error - in
-    /// particular 412 (the destination is occupied) and 502 (the server refuses
-    /// the destination) are failures, not fallback triggers.
+    /// `if_match` conditions the move on the SOURCE's version (RFC 4918
+    /// s10.6: `If-Match` applies to the Request-URI), so a resource edited
+    /// since it was read is refused before anything moves.
+    ///
+    /// `Ok(None)` means the server does not implement MOVE, so the caller can
+    /// fall back to copy-then-delete. `Ok(Some(destination))` names where the
+    /// resource now lives: a redirect of the source rebases the `Destination`
+    /// on the same hop, so it can differ from `to`. Every other non-2xx is a
+    /// real error - in particular 412 (the destination is occupied, or the
+    /// source no longer matches `if_match`; both are a conflict and the answer
+    /// does not say which) and 502 (the server refuses the destination) are
+    /// failures, not fallback triggers.
     pub async fn move_resource(
         &self,
         from: &str,
         to: &str,
+        if_match: Option<&crate::StrongTag>,
         operation: AccountOperation,
-    ) -> Result<bool, AccountError> {
+    ) -> Result<Option<String>, AccountError> {
         if !self.is_trusted_url(to) {
             return Err(local_error(
                 operation,
@@ -898,7 +907,7 @@ impl DavDispatch {
         let method = crate::MOVE.clone();
         let destination = HeaderValue::from_str(to)
             .map_err(|error| local_error(operation, error.to_string(), self.protocol))?;
-        let request = DavRequest::new(method, from)
+        let mut request = DavRequest::new(method, from)
             .header(DESTINATION, destination)
             .header("Overwrite", "F")
             // `MOVE` is an extension method, so `bifrost-net` never replays it
@@ -912,15 +921,29 @@ impl DavDispatch {
             // reported as a permanent refusal. Declaring it unreplayable
             // routes the drop to `Reconcile(CheckTarget)` instead.
             .replay(bifrost_net::ReplayPolicy::Never);
+        if let Some(tag) = if_match {
+            let value = HeaderValue::from_str(&tag.to_header())
+                .map_err(|error| local_error(operation, error.to_string(), self.protocol))?;
+            request = request.header(reqwest::header::IF_MATCH, value);
+        }
         let response = self.send_raw_request(request, operation).await?;
         if response.status.is_success() {
-            return Ok(true);
+            let served = response.url.as_str();
+            let moved_to = if served == from {
+                to.to_owned()
+            } else {
+                Url::parse(served)
+                    .ok()
+                    .and_then(|next| rebase_destination(from, &next, to))
+                    .unwrap_or_else(|| to.to_owned())
+            };
+            return Ok(Some(moved_to));
         }
         if matches!(
             response.status,
             StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
         ) {
-            return Ok(false);
+            return Ok(None);
         }
         Err(item_status_error(
             response.retry_after,
@@ -1188,7 +1211,7 @@ mod tests {
                         .await
                         .unwrap_err(),
                     dispatch
-                        .move_resource(BASE, raw, operation)
+                        .move_resource(BASE, raw, None, operation)
                         .await
                         .unwrap_err(),
                     dispatch
@@ -1551,6 +1574,7 @@ mod tests {
             .move_resource(
                 &format!("{BASE}/cal/a/one.ics"),
                 &format!("{BASE}/cal/b/one.ics"),
+                None,
                 AccountOperation::EventUpdate,
             )
             .await
@@ -1735,11 +1759,16 @@ mod tests {
             .move_resource(
                 &format!("{BASE}/cal/a/one.ics"),
                 &format!("{BASE}/cal/b/one.ics"),
+                None,
                 AccountOperation::EventUpdate,
             )
             .await
             .expect("the followed MOVE succeeds");
-        assert!(moved);
+        assert_eq!(
+            moved.as_deref(),
+            Some(format!("{BASE}/dav/cal/b/one.ics").as_str()),
+            "the caller learns where the resource now lives, not where it asked"
+        );
 
         let sent = transcripts(&script);
         assert_eq!(sent.len(), 2, "one hop, then the redirected MOVE");
@@ -1910,14 +1939,16 @@ mod tests {
             let script = dav_script([replay_dav_response(status, "unsupported")]);
             let dispatch = scripted_dispatch(scripted_dav_net(&script));
             assert!(
-                !dispatch
+                dispatch
                     .move_resource(
                         &format!("{BASE}/one.ics"),
                         &format!("{BASE}/two.ics"),
+                        None,
                         AccountOperation::EventUpdate
                     )
                     .await
                     .unwrap()
+                    .is_none()
             );
         }
         let script = dav_script([replay_dav_response(
@@ -2301,14 +2332,16 @@ mod tests {
         ]);
         let dispatch = scripted_dispatch(scripted_dav_net(&script));
         assert!(
-            !dispatch
+            dispatch
                 .move_resource(
                     &format!("{BASE}/a.ics"),
                     &format!("{BASE}/b.ics"),
+                    None,
                     AccountOperation::EventUpdate
                 )
                 .await
                 .unwrap()
+                .is_none()
         );
         assert_eq!(transcripts(&script).len(), 2);
         let script = dav_script([
@@ -2731,7 +2764,7 @@ mod tests {
                         .map(|_| ()),
                     2 => dispatch.delete_resource(BASE, operation).await,
                     3 => dispatch
-                        .move_resource(BASE, &format!("{BASE}/target"), operation)
+                        .move_resource(BASE, &format!("{BASE}/target"), None, operation)
                         .await
                         .map(|_| ()),
                     _ => dispatch.auth_headers(BASE, operation).await.map(|_| ()),

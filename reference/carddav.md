@@ -455,8 +455,9 @@ Supported contact primitives:
   the same guarantees as `bifrost-caldav::event_update`; see
   `reference/caldav.md` for the MOVE-then-fallback sequence, the `Overwrite: F`
   and credential-gated `Destination` rules, the typed partial-commit
-  record on a failed cleanup leg, and why a move-only patch issues no content
-  write. The contact id is the resource URL and `contact_update` returns `()`,
+  record on a failed cleanup leg, why a move-only patch issues no content
+  write, and why edits riding a move, and the fallback's source delete, apply
+  only over the exact body that was read. The contact id is the resource URL and `contact_update` returns `()`,
   so the new id reaches the consumer through sync rather than the call.
 
   This crate refused the relocation until dav-B11 and, unlike its CalDAV twin,

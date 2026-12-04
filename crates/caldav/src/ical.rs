@@ -369,8 +369,9 @@ pub(crate) fn patch_to_ical(
     // (the shared model holds one; RFC 5545 deprecates several and leaves the
     // set they make undefined, but other clients still write them), would be
     // deleted by it. See `recurrence_dates` for why that is refused rather
-    // than written. This guards the body the writer inspected; the relocation
-    // path writes that body after a MOVE without a version check of its own.
+    // than written. This guards the body the writer inspected, and both write
+    // paths replace only that body: in place under its validator, and after a
+    // MOVE only when the destination still reads byte-identical to it.
     if patch.recurrence.is_some()
         && (master
             .props
@@ -1019,6 +1020,26 @@ impl Prop {
         self.params.get_param(name)
     }
 
+    /// Whether the line carries no parameter outside `known` (at most two
+    /// names, upper case, as the tokenizer stores them), each at most once
+    /// and single-valued. caldata exposes no parameter iterator, so the line
+    /// is compared whole against the parameters rebuilt from what `param`
+    /// reads, in either order: anything the comparison misses is something
+    /// `param` alone would silently pass over.
+    fn has_only_params(&self, known: [&str; 2]) -> bool {
+        let present: Vec<(String, Vec<String>)> = known
+            .iter()
+            .filter_map(|name| {
+                self.param(name)
+                    .map(|value| ((*name).to_owned(), vec![value.to_owned()]))
+            })
+            .collect();
+        let mut reversed = present.clone();
+        reversed.reverse();
+        self.params == caldata::parser::ContentLineParams::from(present)
+            || self.params == caldata::parser::ContentLineParams::from(reversed)
+    }
+
     /// A parameter carrying free text (CN, TZID) rather than a grammar
     /// token. caldata hands back the raw parameter, so the RFC 6868 caret
     /// decoding that undoes [`escape_param`] happens here; without it a
@@ -1167,37 +1188,55 @@ fn event_end_from_duration(start: &EventTime, duration: &str) -> Option<EventTim
     ))
 }
 
-fn ical_time_from_event_time(time: &EventTime) -> String {
+/// The `WriteError` reason for an explicit instant in the second pass of a
+/// fall-back hour; `write_error` maps it to a data-representation refusal, not
+/// a malformed request, because the instant is valid and only its zone cannot
+/// carry it.
+pub(crate) const REPEATED_HOUR: &str = "falls in the repeated hour of a daylight-saving change in its time zone, which iCalendar resolves to the earlier hour";
+
+fn ical_time_from_event_time(time: &EventTime, field: &'static str) -> Result<String, WriteError> {
     if time.is_all_day() {
         // `EventTime`'s all-day end is exclusive, matching iCalendar's
         // exclusive DTEND, so the date serializes verbatim - no +1 day.
-        return time.value().replace('-', "");
+        return Ok(time.value().replace('-', ""));
     }
     if let Some(instant) = time.instant() {
         if time.timezone().is_some() {
-            // Under a TZID the wall clock is what belongs on the wire. An
-            // offset-carrying value renders in its own offset (the civil
-            // parser accepts and drops a numeric offset); a `Z` value names
-            // an instant, which must be projected into the TZID's wall clock
-            // - emitting the UTC wall clock under the zone label would shift
-            // the event by the zone offset.
-            let wall = if time.value().ends_with(['Z', 'z']) {
-                instant_zone_wall(time.timezone(), instant)
-            } else {
-                time.local_datetime().expect("parsed offset wall clock")
-            };
-            return wall.strftime("%Y%m%dT%H%M%S").to_string();
+            // Under a TZID the wall clock is what belongs on the wire, and an
+            // explicit instant (`Z` or a numeric offset) is written as its
+            // wall clock in that zone, so the server resolves the instant the
+            // caller gave: the value's own clock under the zone label would
+            // move the meeting by the difference between the two offsets.
+            //
+            // A repeated wall clock resolves to its earlier instant (RFC 5545
+            // section 3.3.5), so an instant in the second pass of a fall-back
+            // hour cannot be written in its zone and is refused; rewriting it
+            // in UTC would silently drop the zone the series recurs in. The
+            // check runs at the emitted whole-second precision, so a
+            // fractional instant is not mistaken for a fold.
+            let wall = instant_wall(time, instant);
+            if let Some(zone) = known_zone(time.timezone())
+                && zone.to_timestamp(wall).ok().is_none_or(|resolved| {
+                    instant.duration_since(resolved).abs() >= jiff::SignedDuration::from_secs(1)
+                })
+            {
+                return Err(WriteError {
+                    field,
+                    reason: REPEATED_HOUR,
+                });
+            }
+            return Ok(wall.strftime("%Y%m%dT%H%M%S").to_string());
         }
-        return Offset::UTC
+        return Ok(Offset::UTC
             .to_datetime(instant)
             .strftime("%Y%m%dT%H%M%SZ")
-            .to_string();
+            .to_string());
     }
     let mut value = time.value().replace(['-', ':'], "");
     if time.timezone().is_some() {
         value = value.trim_end_matches('Z').to_string();
     }
-    value
+    Ok(value)
 }
 
 fn default_time() -> EventTime {
@@ -1397,23 +1436,31 @@ fn push_vtimezones(lines: &mut Vec<String>, event: &EventCreate) -> Result<(), W
 /// stored value is a local wall-clock instant (mirrors `push_time`, which
 /// strips the trailing `Z` and emits the date/time verbatim under the zone).
 fn event_naive_local(time: &EventTime) -> Option<civil::DateTime> {
-    if time.value().ends_with(['Z', 'z'])
-        && let Some(instant) = time.instant()
-    {
-        return Some(instant_zone_wall(time.timezone(), instant));
+    match time.instant() {
+        Some(instant) => Some(instant_wall(time, instant)),
+        None => time.local_datetime(),
     }
-    time.local_datetime()
 }
 
-/// Project an instant into `tzid`'s wall clock. Falls back to the UTC wall
-/// clock when the zone is absent or unknown to the tzdb - the least-wrong
-/// rendering available once the value has already committed to an instant.
-fn instant_zone_wall(tzid: Option<&str>, instant: Timestamp) -> civil::DateTime {
+/// The tzdb zone a TZID names, through the Windows alias table.
+fn known_zone(tzid: Option<&str>) -> Option<TimeZone> {
     tzid.and_then(|name| TimeZone::get(&canonical_tzid(name)).ok())
-        .map_or_else(
-            || Offset::UTC.to_datetime(instant),
-            |tz| tz.to_datetime(instant),
-        )
+}
+
+/// The wall clock an explicit instant is written as under its TZID: the
+/// instant projected into the zone when the tzdb knows it. An unknown zone
+/// keeps the value's own wall clock (for a `Z` value, the UTC one), the only
+/// clock the caller stated, as the JMAP writer does. That is a compatibility
+/// choice, not instant-preserving: a server resolving the unknown name through
+/// a definition of its own reads that clock in its offset.
+fn instant_wall(time: &EventTime, instant: Timestamp) -> civil::DateTime {
+    known_zone(time.timezone()).map_or_else(
+        || {
+            time.local_datetime()
+                .unwrap_or_else(|| Offset::UTC.to_datetime(instant))
+        },
+        |tz| tz.to_datetime(instant),
+    )
 }
 
 /// Resolve the iCalendar UTC-offset string (`+HHMM` / `-HHMM`) for `tzid` at
@@ -1490,7 +1537,7 @@ fn push_time(
     } else {
         time
     };
-    let value = ical_time_from_event_time(time);
+    let value = ical_time_from_event_time(time, field)?;
     let timezone = time.timezone();
     if time.is_all_day() {
         lines.push(format!("{name};VALUE=DATE:{value}"));
@@ -2072,6 +2119,56 @@ mod tests {
         assert!(renamed.contains("EXDATE;TZID=Office:20260603T090000"));
     }
 
+    /// A parameter the projection does not keep - an `X-` one, a second
+    /// `TZID`, a multi-valued `VALUE` - leaves the values readable but blocks
+    /// a recurrence replacement, which would rewrite the line without it.
+    /// A line with only `TZID` and `VALUE`, in either order, still replaces.
+    #[test]
+    fn a_recurrence_date_parameter_the_projection_drops_blocks_a_replacement() {
+        let replace = |lines: &str| {
+            let current = parse_event(
+                "/cal/one.ics".to_string(),
+                CalendarId("/cal/".to_string()),
+                None,
+                &format!(
+                    "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+                     DTSTART:20260602T090000Z\r\nRRULE:FREQ=DAILY\r\n\
+                     {lines}END:VEVENT\r\nEND:VCALENDAR\r\n"
+                ),
+            );
+            assert!(!current.recurrence.exdate.is_empty(), "{lines}");
+            patch_to_ical(
+                &current,
+                &EventPatch {
+                    recurrence: Some(EventRecurrence {
+                        rrule: Some("FREQ=WEEKLY".to_string()),
+                        ..current.recurrence.clone()
+                    }),
+                    ..EventPatch::default()
+                },
+            )
+        };
+        for lines in [
+            "EXDATE;X-ORIGIN=sync:20260603T090000Z\r\n",
+            "EXDATE;TZID=Europe/Oslo;TZID=Europe/Oslo:20260603T110000\r\n",
+            "EXDATE;VALUE=DATE-TIME,DATE-TIME:20260603T090000Z\r\n",
+            "EXDATE:20260604T090000Z\r\nRDATE;X-NOTE=x:20260610T090000Z\r\n",
+        ] {
+            assert_eq!(
+                replace(lines),
+                Err(PatchError::UnrepresentableRecurrence),
+                "{lines}"
+            );
+        }
+        for lines in [
+            "EXDATE;TZID=Europe/Oslo;VALUE=DATE-TIME:20260603T110000\r\n",
+            "EXDATE;VALUE=DATE-TIME;TZID=Europe/Oslo:20260603T110000\r\n",
+            "EXDATE;VALUE=DATE:20260603\r\n",
+        ] {
+            assert!(replace(lines).is_ok(), "{lines}");
+        }
+    }
+
     #[test]
     fn parses_numeric_offset_datetime() {
         let event = parse_event(
@@ -2521,6 +2618,86 @@ mod tests {
         // clock the old code emitted (a silent 2h shift on the wire).
         assert!(body.contains("DTSTART;TZID=Europe/Oslo:20260602T140000"));
         assert!(body.contains("DTEND;TZID=Europe/Oslo:20260602T150000"));
+    }
+
+    fn zoned_create(start: &str, end: &str, zone: &str) -> EventCreate {
+        EventCreate {
+            calendar_id: CalendarId("/cal/".to_string()),
+            title: None,
+            description: None,
+            location: None,
+            start: EventTime::from_observed(start.to_string(), Some(zone.to_string())),
+            end: EventTime::from_observed(end.to_string(), Some(zone.to_string())),
+            status: EventStatus::Confirmed,
+            availability: EventAvailability::Busy,
+            visibility: EventVisibility::Default,
+            organizer: None,
+            attendees: Vec::new(),
+            recurrence: EventRecurrence::default(),
+        }
+    }
+
+    /// A numeric-offset value names an instant exactly as a `Z` one does, so
+    /// under a TZID it is written as that instant's wall clock in the zone:
+    /// `12:00+00:00` in Oslo's summer is 14:00 there, and its own clock under
+    /// the zone label would put the meeting two hours early. The VTIMEZONE
+    /// anchor moves with it. An unknown zone keeps the value's own clock.
+    #[test]
+    fn a_numeric_offset_value_is_written_in_its_zone() {
+        let body = create_to_ical(
+            &zoned_create(
+                "2026-06-02T12:00:00+00:00",
+                "2026-06-02T13:00:00+01:00",
+                "Europe/Oslo",
+            ),
+            "uid-1",
+        );
+        assert!(body.contains("DTSTART;TZID=Europe/Oslo:20260602T140000"));
+        assert!(body.contains("DTEND;TZID=Europe/Oslo:20260602T140000"));
+        assert!(body.contains("TZOFFSETFROM:+0200"));
+
+        let body = create_to_ical(
+            &zoned_create(
+                "2026-06-02T12:00:00+05:00",
+                "2026-06-02T13:00:00+05:00",
+                "Nowhere/Unknown",
+            ),
+            "uid-1",
+        );
+        assert!(body.contains("DTSTART;TZID=Nowhere/Unknown:20260602T120000"));
+    }
+
+    /// 02:30 happens twice in Oslo on 2026-10-25. The first pass (00:30Z) is
+    /// written; the second (01:30Z, the same wall clock an hour later) would
+    /// be read back as the first, so it is refused as unrepresentable.
+    #[test]
+    fn an_instant_in_the_second_pass_of_a_fall_back_hour_is_refused() {
+        let first = super::create_to_ical(
+            &zoned_create(
+                "2026-10-25T00:30:00Z",
+                "2026-10-25T03:30:00+01:00",
+                "Europe/Oslo",
+            ),
+            "uid-1",
+        )
+        .expect("the first pass is representable");
+        assert!(first.contains("DTSTART;TZID=Europe/Oslo:20261025T023000"));
+
+        let second = super::create_to_ical(
+            &zoned_create(
+                "2026-10-25T02:30:00+01:00",
+                "2026-10-25T03:30:00+01:00",
+                "Europe/Oslo",
+            ),
+            "uid-1",
+        );
+        assert_eq!(
+            second,
+            Err(WriteError {
+                field: "start",
+                reason: REPEATED_HOUR,
+            })
+        );
     }
 
     #[test]

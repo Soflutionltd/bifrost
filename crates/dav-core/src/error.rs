@@ -188,6 +188,26 @@ pub fn local_error(
     .expect("valid account error classification")
 }
 
+/// A resource found changed since the body a write was built from was read,
+/// before the write was sent. `ConcurrencyConflict` with an unsent attempt:
+/// the consumer refreshes and decides again, as it would after a 412.
+#[must_use]
+pub fn changed_elsewhere_error(
+    operation: AccountOperation,
+    message: impl Into<String>,
+    protocol: DavProtocol,
+) -> AccountError {
+    AccountErrorBuilder::new(PrimaryCause::State(
+        bifrost_types::StateCause::ConcurrencyConflict,
+    ))
+    .push_cause(Cause::Attempt(AttemptCause::new(TransmissionState::Unsent)))
+    .context(protocol.identity())
+    .operation(operation)
+    .text(DiagnosticText::support_only(message))
+    .try_build()
+    .expect("valid account error classification")
+}
+
 /// A server response whose body will not decode into what the request asked
 /// for.
 ///

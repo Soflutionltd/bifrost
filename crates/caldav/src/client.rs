@@ -63,8 +63,8 @@ impl CalDavClient {
         from: &str,
         to: &str,
         operation: AccountOperation,
-    ) -> Result<bool, AccountError> {
-        self.dav.move_resource(from, to, operation).await
+    ) -> Result<Option<String>, AccountError> {
+        self.dav.move_resource(from, to, None, operation).await
     }
     pub(crate) fn collection_dispatch(&self) -> &DavDispatch {
         &self.dav
@@ -2113,6 +2113,8 @@ mod tests {
                 response(StatusCode::METHOD_NOT_ALLOWED, ""),
                 // PUT to the destination succeeds.
                 response(StatusCode::CREATED, ""),
+                // The source still holds the body that was copied.
+                response(StatusCode::OK, ics),
             ]
             .into_iter()
             .map(Into::into)
@@ -2164,10 +2166,193 @@ mod tests {
             .into_iter()
             .map(|request| request.method.as_str().to_string())
             .collect::<Vec<_>>();
-        // The trailing DELETEs are the retry budget being spent on the 500.
+        // The GET before the cleanup re-reads the source; the trailing DELETEs
+        // are the retry budget being spent on the 500.
         assert_eq!(
             methods,
-            vec!["GET", "MOVE", "PUT", "DELETE", "DELETE", "DELETE"]
+            vec!["GET", "MOVE", "PUT", "GET", "DELETE", "DELETE", "DELETE"]
+        );
+    }
+
+    /// Scripted answers for the relocation-with-edits tests: a body, with an
+    /// optional `ETag`.
+    fn tagged(status: StatusCode, body: &str, etag: Option<&str>) -> DavResponse {
+        let mut headers = HeaderMap::new();
+        if let Some(etag) = etag {
+            headers.insert("etag", etag.parse().expect("test etag"));
+        }
+        DavResponse {
+            retry_after: None,
+            status,
+            headers,
+            body: body.to_string(),
+            url: bifrost_dav_core::DavHref::parse("https://dav.example.test/")
+                .expect("test DAV URL"),
+        }
+    }
+
+    const MOVED_ICS: &str = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:One\r\n\
+                             DTSTART:20260602T120000Z\r\nDTEND:20260602T130000Z\r\n\
+                             END:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    fn retitle_into_personal() -> bifrost_types::EventPatch {
+        bifrost_types::EventPatch {
+            calendar_id: Some(bifrost_types::CalendarId(
+                "https://dav.example.test/cal/personal/".to_string(),
+            )),
+            title: Some(Some("Renamed".to_string())),
+            ..Default::default()
+        }
+    }
+
+    async fn relocate_with_edits(
+        script: &Arc<bifrost_net::test_support::ScriptedDispatch>,
+    ) -> Result<(), AccountError> {
+        use bifrost_types::account::Account as _;
+        let client = Arc::new(CalDavClient::with_account_net(
+            "https://dav.example.test",
+            scripted_dav_net(script),
+        ));
+        crate::account::CalDavAccount::for_tests(client, "https://dav.example.test/cal/work/")
+            .event_update(
+                bifrost_types::EventId("https://dav.example.test/cal/work/one.ics".to_string()),
+                retitle_into_personal(),
+            )
+            .await
+    }
+
+    /// A move with edits never overwrites a concurrent edit: the MOVE is
+    /// conditioned on the version the edits were built from, and after it the
+    /// destination is read back; a body other than the one read is refused as
+    /// a conflict, with the committed move on the record and no content write.
+    /// Ablation: with the byte comparison removed the edited body is PUT over
+    /// the other client's change and the update reports success.
+    #[tokio::test]
+    async fn a_move_with_edits_refuses_to_overwrite_a_concurrent_edit() {
+        let edited = MOVED_ICS.replace("SUMMARY:One", "SUMMARY:Edited elsewhere");
+        let script = dav_script([
+            tagged(StatusCode::OK, MOVED_ICS, Some("\"v1\"")),
+            tagged(StatusCode::CREATED, "", None),
+            tagged(StatusCode::OK, &edited, Some("\"v2\"")),
+        ]);
+        let error = relocate_with_edits(&script)
+            .await
+            .expect_err("a concurrent edit must not be overwritten");
+
+        assert_eq!(error.kind(), &AccountErrorKind::ConcurrencyConflict);
+        let record = error.partial_commit().expect("the move committed");
+        assert_eq!(
+            record.steps()[0].effect(),
+            Some(bifrost_types::StepEffect::Moved)
+        );
+        let requests = transcripts(&script);
+        let methods = requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(methods, vec!["GET", "MOVE", "GET"], "no content write");
+        assert_eq!(
+            requests[1]
+                .headers
+                .get("If-Match")
+                .and_then(|value| value.to_str().ok()),
+            Some("\"v1\""),
+            "the MOVE is conditioned on the version the edits were built from"
+        );
+        assert_eq!(
+            requests[2].url, "https://dav.example.test/cal/personal/one.ics",
+            "the read-back addresses the destination"
+        );
+    }
+
+    /// The uncontended case: the destination still holds the body that was
+    /// read, so the edits are written conditioned on the read-back's own
+    /// validator - not on the source's, which another URL may not share.
+    #[tokio::test]
+    async fn a_move_with_edits_writes_against_the_destination_read_back() {
+        let script = dav_script([
+            tagged(StatusCode::OK, MOVED_ICS, Some("\"v1\"")),
+            tagged(StatusCode::CREATED, "", None),
+            tagged(StatusCode::OK, MOVED_ICS, Some("\"d1\"")),
+            tagged(StatusCode::NO_CONTENT, "", Some("\"d2\"")),
+        ]);
+        relocate_with_edits(&script)
+            .await
+            .expect("an uncontended move with edits succeeds");
+
+        let requests = transcripts(&script);
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[3].method.as_str(), "PUT");
+        assert_eq!(
+            requests[3].url,
+            "https://dav.example.test/cal/personal/one.ics"
+        );
+        assert_eq!(
+            requests[3]
+                .headers
+                .get("If-Match")
+                .and_then(|value| value.to_str().ok()),
+            Some("\"d1\"")
+        );
+        assert!(requests[3].body.contains("SUMMARY:Renamed"));
+    }
+
+    /// The copy-then-delete fallback keeps a source edited since it was read:
+    /// deleting it would destroy the other client's change while the copy made
+    /// the move look done. A source already gone is the cleanup's end state.
+    /// Ablation: with the re-read removed the edited source is deleted.
+    #[tokio::test]
+    async fn the_move_fallback_keeps_a_source_edited_since_the_read() {
+        let edited = MOVED_ICS.replace("SUMMARY:One", "SUMMARY:Edited elsewhere");
+        let script = dav_script([
+            tagged(StatusCode::OK, MOVED_ICS, Some("\"v1\"")),
+            tagged(StatusCode::METHOD_NOT_ALLOWED, "", None),
+            tagged(StatusCode::CREATED, "", None),
+            tagged(StatusCode::OK, &edited, Some("\"v2\"")),
+        ]);
+        let error = relocate_with_edits(&script)
+            .await
+            .expect_err("an edited source is not deleted");
+        assert_eq!(error.kind(), &AccountErrorKind::ConcurrencyConflict);
+        assert_eq!(
+            error.partial_commit().expect("committed copy").steps()[0].effect(),
+            Some(bifrost_types::StepEffect::Copied)
+        );
+        let methods = transcripts(&script)
+            .iter()
+            .map(|request| request.method.as_str().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(methods, vec!["GET", "MOVE", "PUT", "GET"]);
+
+        let script = dav_script([
+            tagged(StatusCode::OK, MOVED_ICS, Some("\"v1\"")),
+            tagged(StatusCode::METHOD_NOT_ALLOWED, "", None),
+            tagged(StatusCode::CREATED, "", None),
+            tagged(StatusCode::NOT_FOUND, "", None),
+        ]);
+        relocate_with_edits(&script)
+            .await
+            .expect("a source already gone is the cleanup's end state");
+
+        let script = dav_script([
+            tagged(StatusCode::OK, MOVED_ICS, Some("\"v1\"")),
+            tagged(StatusCode::METHOD_NOT_ALLOWED, "", None),
+            tagged(StatusCode::CREATED, "", None),
+            tagged(StatusCode::OK, MOVED_ICS, Some("\"v1\"")),
+            tagged(StatusCode::NO_CONTENT, "", None),
+        ]);
+        relocate_with_edits(&script)
+            .await
+            .expect("an unchanged source is deleted");
+        let requests = transcripts(&script);
+        assert_eq!(requests[4].method.as_str(), "DELETE");
+        assert_eq!(
+            requests[4]
+                .headers
+                .get("If-Match")
+                .and_then(|value| value.to_str().ok()),
+            Some("\"v1\""),
+            "the cleanup is conditioned on the re-read's validator"
         );
     }
 

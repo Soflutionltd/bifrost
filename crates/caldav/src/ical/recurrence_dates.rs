@@ -29,7 +29,8 @@ fn field(property: DateProperty) -> &'static str {
     }
 }
 
-/// The normalised values of one property, and whether any were dropped.
+/// The normalised values of one property, and whether a replacement built
+/// from them would lose anything the lines held (`dropped`).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct DateValues {
     pub(super) values: Vec<String>,
@@ -54,7 +55,8 @@ pub(super) fn read<'a>(
     out
 }
 
-/// Pushes the line's values; false when any of them was dropped.
+/// Pushes the line's values; false when the projection does not carry the
+/// line whole (a value or a parameter was dropped).
 fn read_line(prop: &Prop, property: DateProperty, out: &mut Vec<String>) -> bool {
     let zone = match prop.text_param("TZID") {
         Some(id) => match zone_for(&id) {
@@ -78,7 +80,21 @@ fn read_line(prop: &Prop, property: DateProperty, out: &mut Vec<String>) -> bool
         );
         return false;
     };
-    let mut complete = true;
+    // Any other parameter (an `X-` one, an IANA one this reader does not
+    // model), or a repeated or multi-valued `TZID` / `VALUE`, is not carried by
+    // the parameter-free projection: the values still read, but the line
+    // counts as not carried whole, so a recurrence replacement - which rewrites
+    // every date line from the projection - is refused rather than silently
+    // stripping data another client may rely on. RFC 5545 tells a reader to
+    // ignore an unknown parameter, not a writer to delete it, and nothing in
+    // its name says whether some client still reads it.
+    let mut complete = prop.has_only_params(["TZID", "VALUE"]);
+    if !complete {
+        tracing::warn!(
+            property = property.name(),
+            "CalDAV recurrence line carries a parameter the projection does not keep"
+        );
+    }
     // An empty member (`A,,B`, or an empty property) is a drop too: it is a
     // value the server sent that the projection cannot carry.
     for value in prop.value.split(',').map(str::trim) {

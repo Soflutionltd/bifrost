@@ -498,51 +498,141 @@ pub enum RelocateFailure {
     },
 }
 
+/// The resource a relocation moves, as the caller read it: the body every
+/// content decision was made against, and the validator that read returned.
+#[derive(Debug, Clone)]
+pub struct RelocationSource<'a> {
+    pub url: &'a str,
+    pub etag: Option<EntityTag>,
+    pub data: &'a str,
+}
+
 impl<D: Dialect> DavCollectionAccount<D> {
+    /// Move one resource into `target`, writing `content` there when the
+    /// patch changed it (`None` for a move-only patch).
+    ///
+    /// `content` was built from `source.data`, so it may only replace that
+    /// exact body: a concurrent edit must never be overwritten while the
+    /// update reports success. The MOVE carries `If-Match` on the read's
+    /// strong validator when content follows (an early refusal before
+    /// anything moves, on servers that evaluate it), and after the MOVE the
+    /// destination is read back and the content written only when that body
+    /// is byte-identical to `source.data`, conditioned on the validator of the
+    /// read-back at the URL that served it. Byte identity, not validator
+    /// equality: two URLs can number their revisions independently, so equal
+    /// tags at source and destination prove nothing. A body that differs is
+    /// refused as a conflict after the committed MOVE: the user's event moved,
+    /// their edits were not saved, and a refresh shows the other client's
+    /// change. A move-only patch is a bare MOVE with no condition: a move that
+    /// carries someone else's concurrent edit with it still does exactly what
+    /// the user asked.
     pub async fn relocate(
         dispatch: &crate::DavDispatch,
-        source: &str,
+        source: RelocationSource<'_>,
         target: &str,
-        body: String,
-        changed: bool,
+        content: Option<String>,
         operation: AccountOperation,
         fallback_name: impl FnOnce() -> String,
     ) -> Result<(), RelocateFailure> {
-        let destination = crate::append_path(target, &resource_file_name(source, fallback_name));
+        let destination =
+            crate::append_path(target, &resource_file_name(source.url, fallback_name));
         let client = crate::collection::DavCollectionClient::<D>::new(dispatch);
-        if dispatch
-            .move_resource(source, &destination, operation)
-            .await
-            .map_err(RelocateFailure::Before)?
-        {
-            if !changed {
-                return Ok(());
-            }
-            // `If-Match: *`: a destination deleted elsewhere after the MOVE is
-            // reported missing rather than recreated by this content write.
-            return client
-                .put(&destination, body, PutCondition::IfExists, operation)
-                .await
-                .map(|_| ())
-                .map_err(|error| RelocateFailure::MovedThenPut { destination, error });
-        }
-        // Copy before delete: a failed cleanup leaves the user's resource
-        // readable twice, the recoverable direction of a non-atomic move.
-        client
-            .put(&destination, body, PutCondition::IfNoneMatch, operation)
+        let strong = match &source.etag {
+            Some(EntityTag::Strong(tag)) => Some(tag.clone()),
+            _ => None,
+        };
+        let condition = content.as_ref().and(strong.as_ref());
+        let moved = dispatch
+            .move_resource(source.url, &destination, condition, operation)
             .await
             .map_err(RelocateFailure::Before)?;
-        // Cleanup's obligation is only that the source is gone after the copy:
-        // a source already absent, for whatever reason, is its end state.
+        if let Some(destination) = moved {
+            let Some(body) = content else {
+                return Ok(());
+            };
+            let failed = |destination: String| {
+                move |error| RelocateFailure::MovedThenPut { destination, error }
+            };
+            let current = client
+                .get_current(&destination, operation)
+                .await
+                .map_err(failed(destination.clone()))?;
+            let served = match current {
+                // Deleted elsewhere after the MOVE: reported missing, never
+                // recreated by this content write.
+                crate::collection::Current::Absent(error) => {
+                    return Err(failed(destination)(error));
+                }
+                crate::collection::Current::Served(served) => served,
+            };
+            if served.data != source.data {
+                return Err(failed(destination)(changed_elsewhere::<D>(operation)));
+            }
+            // A weak or absent validator on the read-back keeps `If-Match: *`,
+            // the accepted loss of every weak-validator update: the window
+            // between this read and the write stays open on such servers.
+            return client
+                .put(
+                    &served.uri,
+                    body,
+                    PutCondition::from_etag(served.etag.as_deref()),
+                    operation,
+                )
+                .await
+                .map(|_| ())
+                .map_err(failed(destination));
+        }
+        // Copy before delete: a failed cleanup leaves the user's resource
+        // readable twice, the recoverable direction of a non-atomic move. A
+        // move-only patch copies the body as read, not a re-serialisation.
+        let copy = content.unwrap_or_else(|| source.data.to_owned());
         client
-            .delete(source, operation)
+            .put(&destination, copy, PutCondition::IfNoneMatch, operation)
             .await
-            .map(|_| ())
+            .map_err(RelocateFailure::Before)?;
+        Self::clean_up_source(&client, &source, operation)
+            .await
             .map_err(|error| RelocateFailure::CopiedThenDelete {
                 destination,
-                source: source.to_owned(),
+                source: source.url.to_owned(),
                 error,
             })
+    }
+
+    /// The fallback's cleanup: delete the source only while it still holds the
+    /// body that was copied. A source already absent, for whatever reason, is
+    /// the end state. A source edited (or replaced) since the read is kept and
+    /// reported as a conflict: deleting it would destroy the other client's
+    /// change while the copy made it look like a successful move. The delete
+    /// is conditioned on the re-read's strong validator at the URL that served
+    /// it; a weak or absent one deletes unconditionally, leaving open only the
+    /// window between this read and the delete.
+    async fn clean_up_source(
+        client: &crate::collection::DavCollectionClient<'_, D>,
+        source: &RelocationSource<'_>,
+        operation: AccountOperation,
+    ) -> Result<(), AccountError> {
+        let served = match client.get_current(source.url, operation).await? {
+            crate::collection::Current::Absent(_) => return Ok(()),
+            crate::collection::Current::Served(served) => served,
+        };
+        if served.data != source.data {
+            return Err(changed_elsewhere::<D>(operation));
+        }
+        let deleted = match served.etag.as_deref().map(EntityTag::parse) {
+            Some(EntityTag::Strong(tag)) => {
+                client
+                    .delete_if_match(&served.uri, &tag.to_header(), operation)
+                    .await
+            }
+            _ => client.delete(&served.uri, operation).await.map(|_| ()),
+        };
+        // The conditional DELETE is unreplayable, so its 404 is never the echo
+        // of an earlier landed attempt: the source is gone, the end state.
+        match deleted {
+            Err(error) if matches!(error.kind(), AccountErrorKind::NotFound(_)) => Ok(()),
+            other => other,
+        }
     }
 
     pub fn relocation_error(failure: RelocateFailure, original: &str) -> AccountError {
@@ -599,6 +689,14 @@ impl<D: Dialect> DavCollectionAccount<D> {
             .try_build()
             .expect("valid relocation record")
     }
+}
+
+fn changed_elsewhere<D: Dialect>(operation: AccountOperation) -> AccountError {
+    crate::changed_elsewhere_error(
+        operation,
+        "the resource changed since it was read; the move did not overwrite it",
+        D::DAV,
+    )
 }
 
 pub fn resource_file_name(url: &str, fallback: impl FnOnce() -> String) -> String {

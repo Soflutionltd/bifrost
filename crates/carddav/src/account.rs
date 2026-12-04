@@ -4,7 +4,7 @@ use bifrost_dav_core::SnapshotEntry;
 use bifrost_dav_core::append_path;
 use bifrost_dav_core::collection::{COLLECTION_PAGE_SIZE, Dialect};
 use bifrost_dav_core::collection_account::{
-    CollectionSnapshot, DavCollectionAccount, IdleLifecycle, RelocateFailure,
+    CollectionSnapshot, DavCollectionAccount, IdleLifecycle, RelocateFailure, RelocationSource,
 };
 use bifrost_dav_core::worse_recovery;
 #[cfg(test)]
@@ -294,25 +294,26 @@ impl CardDavAccount {
     /// `MOVE` is the atomic form and is tried first; a server that does not
     /// implement it falls back to PUT-to-new then DELETE-from-old, which is not
     /// atomic. Typed progress preserves the committed copy and failing leg.
+    ///
+    /// `content` is the patched vCard, `None` for a move-only patch; the kernel
+    /// writes it only over the exact body `source` was read as.
     async fn relocate_contact(
         client: &CardDavClient,
-        source_url: &str,
+        source: RelocationSource<'_>,
         target_addressbook: &str,
-        data: String,
-        content_changed: bool,
+        content: Option<String>,
     ) -> Result<(), RelocateFailure> {
         client
-            .refuse_directory_access(source_url, AccountOperation::ContactUpdate)
+            .refuse_directory_access(source.url, AccountOperation::ContactUpdate)
             .map_err(RelocateFailure::Before)?;
         client
             .refuse_directory_access(target_addressbook, AccountOperation::ContactUpdate)
             .map_err(RelocateFailure::Before)?;
         Kernel::relocate(
             client.collection_dispatch(),
-            source_url,
+            source,
             target_addressbook,
-            data,
-            content_changed,
+            content,
             AccountOperation::ContactUpdate,
             || format!("{}.{}", Uuid::new_v4(), CardDavDialect::FILE_EXTENSION),
         )
@@ -781,8 +782,17 @@ impl Account for CardDavAccount {
             // A content patch riding along with the move needs a write of its
             // own; a move-only patch does not, and must not be charged a
             // partial-failure verdict for a leg it never needed.
-            let content_changed = patch_changes_content(&patch);
-            Self::relocate_contact(&client, &url, &target_addressbook, data, content_changed)
+            let content = patch_changes_content(&patch).then_some(data);
+            let source = RelocationSource {
+                url: &url,
+                etag: current
+                    .version
+                    .as_ref()
+                    .and_then(bifrost_types::ServerVersion::entity_tag)
+                    .cloned(),
+                data: &raw.data,
+            };
+            Self::relocate_contact(&client, source, &target_addressbook, content)
                 .await
                 .map_err(|failure| Kernel::relocation_error(failure, &url))
         })

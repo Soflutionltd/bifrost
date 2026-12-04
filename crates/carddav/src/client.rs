@@ -144,8 +144,8 @@ impl CardDavClient {
         from: &str,
         to: &str,
         operation: AccountOperation,
-    ) -> Result<bool, AccountError> {
-        self.dav.move_resource(from, to, operation).await
+    ) -> Result<Option<String>, AccountError> {
+        self.dav.move_resource(from, to, None, operation).await
     }
     pub(crate) fn collection_dispatch(&self) -> &DavDispatch {
         &self.dav
@@ -2164,6 +2164,11 @@ mod tests {
                 ),
                 response(StatusCode::METHOD_NOT_ALLOWED, ""),
                 response(StatusCode::CREATED, ""),
+                // The source still holds the body that was copied.
+                response(
+                    StatusCode::OK,
+                    "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:One\r\nEND:VCARD\r\n",
+                ),
             ]
             .into_iter()
             .map(Canned::from)
@@ -2217,10 +2222,11 @@ mod tests {
             .into_iter()
             .map(|request| request.method.as_str().to_string())
             .collect::<Vec<_>>();
-        // The trailing DELETEs are the retry budget being spent on the 500.
+        // The GET before the cleanup re-reads the source; the trailing DELETEs
+        // are the retry budget being spent on the 500.
         assert_eq!(
             methods,
-            vec!["GET", "MOVE", "PUT", "DELETE", "DELETE", "DELETE"]
+            vec!["GET", "MOVE", "PUT", "GET", "DELETE", "DELETE", "DELETE"]
         );
     }
 

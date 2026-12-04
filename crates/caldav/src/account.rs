@@ -2,7 +2,7 @@ use crate::dialect::CalDavDialect;
 use bifrost_dav_core::append_path;
 use bifrost_dav_core::collection::{COLLECTION_PAGE_SIZE, Dialect};
 use bifrost_dav_core::collection_account::{
-    CollectionSnapshot, DavCollectionAccount, IdleLifecycle, RelocateFailure,
+    CollectionSnapshot, DavCollectionAccount, IdleLifecycle, RelocateFailure, RelocationSource,
 };
 #[cfg(test)]
 use bifrost_dav_core::{encode_watermark_cursor, slice_after_watermark, sorted_candidate_hrefs};
@@ -220,19 +220,21 @@ impl CalDavAccount {
     /// The destination keeps the resource's own file name, so a collection that
     /// already holds that name refuses the move (`Overwrite: F`) rather than
     /// overwriting a stranger's resource.
+    ///
+    /// `content` is the patched body, `None` for a move-only patch; it was
+    /// built from `source`'s body and the kernel writes it only over that
+    /// exact body, never over a concurrent edit.
     async fn relocate_event(
         client: &CalDavClient,
-        source_url: &str,
+        source: RelocationSource<'_>,
         target_calendar: &str,
-        body: String,
-        content_changed: bool,
+        content: Option<String>,
     ) -> Result<(), RelocateFailure> {
         Kernel::relocate(
             client.collection_dispatch(),
-            source_url,
+            source,
             target_calendar,
-            body,
-            content_changed,
+            content,
             AccountOperation::EventUpdate,
             || format!("{}.{}", new_uid(), CalDavDialect::FILE_EXTENSION),
         )
@@ -713,8 +715,20 @@ impl Account for CalDavAccount {
             // A content patch riding along with the move needs a write of its
             // own; a move-only patch does not, and must not be charged a
             // partial-failure verdict for a leg it never needed.
-            let content_changed = patch_changes_content(&patch);
-            Self::relocate_event(&client, &url, &target_calendar, body, content_changed)
+            let content = patch_changes_content(&patch).then_some(body);
+            let source = RelocationSource {
+                url: &url,
+                etag: current
+                    .version
+                    .as_ref()
+                    .and_then(bifrost_types::ServerVersion::entity_tag)
+                    .cloned(),
+                data: current
+                    .raw_ical
+                    .as_deref()
+                    .expect("event_from_ical always keeps the body it projected"),
+            };
+            Self::relocate_event(&client, source, &target_calendar, content)
                 .await
                 .map_err(|failure| Kernel::relocation_error(failure, &url))
         })
@@ -1065,7 +1079,22 @@ fn patch_error(operation: AccountOperation, error: PatchError) -> AccountError {
 /// write goes out (a create sends nothing at all; an update has already read the
 /// resource it splices into, since the splice needs its body). The value itself is not echoed into the
 /// message, so a hostile string cannot reach a log through it.
+///
+/// The one exception is an explicit instant its zone cannot carry (the second
+/// pass of a fall-back hour): the request is valid, the representation is
+/// not, so it is a data-representation refusal rather than a client bug.
 fn write_error(operation: AccountOperation, error: WriteError) -> AccountError {
+    if error.reason == crate::ical::REPEATED_HOUR {
+        return unsupported_error(operation)
+            .into_builder()
+            .unsupported_reason(bifrost_types::UnsupportedReason::DataRepresentation)
+            .text(DiagnosticText::support_only(format!(
+                "CalDAV event {} {}",
+                error.field, error.reason
+            )))
+            .try_build()
+            .expect("valid time representation refusal");
+    }
     crate::client::local_error(operation, format!("event {} {}", error.field, error.reason))
 }
 
@@ -4060,5 +4089,22 @@ fn guarded_relocation_has_typed_reason() {
     assert_eq!(
         error.kind(),
         &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+    );
+}
+
+/// A valid instant its zone cannot carry is a representation refusal, not
+/// the caller's malformed request.
+#[test]
+fn a_repeated_hour_start_is_a_representation_refusal() {
+    let error = write_error(
+        AccountOperation::EventCreate,
+        WriteError {
+            field: "start",
+            reason: crate::ical::REPEATED_HOUR,
+        },
+    );
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(bifrost_types::UnsupportedReason::DataRepresentation)
     );
 }

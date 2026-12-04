@@ -329,6 +329,44 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
         })
     }
 
+    /// GET that reports a missing resource as [`Current::Absent`] rather than
+    /// an error, and names the URL that actually served the body: a validator
+    /// read here is bound to that URL, so a write conditioned on it must go
+    /// there, not to a URL a redirect moved away from.
+    pub async fn get_current(
+        &self,
+        url: &str,
+        operation: AccountOperation,
+    ) -> Result<Current, AccountError> {
+        let request = self
+            .dispatch
+            .request(Method::GET, url)
+            .replay(ReplayPolicy::Idempotent);
+        let response = self.dispatch.send_raw_request(request, operation).await?;
+        if crate::delete_target_already_gone(response.status) {
+            return Ok(Current::Absent(absent_item_error::<D>(
+                response.retry_after,
+                operation,
+                response.status,
+            )));
+        }
+        if !response.status.is_success() {
+            return Err(item_status_error(
+                response.retry_after,
+                operation,
+                response.status,
+                response.body,
+                D::DAV,
+            ));
+        }
+        let served = response.url.as_str().to_owned();
+        Ok(Current::Served(FetchedResource {
+            uri: served,
+            etag: response_etag(&response.headers),
+            data: response.body,
+        }))
+    }
+
     pub async fn put(
         &self,
         url: &str,
@@ -444,6 +482,16 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
             ))
         }
     }
+}
+
+/// What [`DavCollectionClient::get_current`] found.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Current {
+    /// The body, with `uri` naming the URL that served it.
+    Served(FetchedResource),
+    /// 404/410: the item `NotFound` an account door returns for it.
+    Absent(AccountError),
 }
 
 /// What an unconditional DELETE found.
