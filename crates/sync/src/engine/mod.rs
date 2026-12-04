@@ -199,6 +199,12 @@ pub struct SyncEngine {
     /// sibling that declares the same budget. Recovery paths record; the per-scope poll
     /// loop and the push reconciler consult it before driving work.
     throttles: Arc<crate::throttle::ThrottleBucket>,
+    /// Push-ask admission per account id, outliving attachments: an ask is
+    /// never cancelled and can outlive the detach that abandoned it, so the
+    /// next attachment of the same id must find its slot still held. One
+    /// small entry per id ever attached, never removed: removing it on
+    /// detach would hand a successor a fresh slot beside a live ask.
+    push_admissions: DashMap<AccountId, Arc<crate::push::subscription::PushAskAdmission>>,
 }
 
 impl std::fmt::Debug for SyncEngine {
@@ -290,6 +296,7 @@ impl SyncEngineBuilder {
             bandwidth_registry: self.bandwidth_registry,
             lifecycle_inflight: Arc::new(AsyncMutex::new(std::collections::HashSet::new())),
             throttles: Arc::new(crate::throttle::ThrottleBucket::new()),
+            push_admissions: DashMap::new(),
         })
     }
 }
@@ -2007,7 +2014,10 @@ impl SyncEngine {
     /// becomes push intent, accepted or refused, even with no handle: a
     /// reopen recreates the accepted coverage and asks again for the rest,
     /// until `unsubscribe_push` clears it. An `Err` records nothing, including
-    /// a provider that reports an all-refused request as `Err`.
+    /// a provider that reports an all-refused request as `Err`, and
+    /// `Error::PushSubscribeStalled` for a request that was not answered in
+    /// time or was never sent (an earlier request on the account id still
+    /// unsettled, or a pending provider hold).
     pub async fn subscribe_push(
         &self,
         account_id: &AccountId,
@@ -2047,17 +2057,33 @@ impl SyncEngine {
         // drops this future, deletes whatever it later creates on the account
         // it asked; the caller is told push was not enabled and no intent is
         // recorded. See `reattach::ask`.
+        //
+        // A pending hold refuses the call before the provider is asked: the
+        // account-wide throttle deadline, or the deadline the last push
+        // subscribe refusal on this account id named (in time or late, on
+        // this attachment or an earlier one). An enterprise user asking for
+        // live updates while the server has said "not yet" expects to be
+        // told when to try again with mail still syncing, not to be blocked
+        // for the server's chosen wait, which would also hold the reopen lock
+        // every reconnect and detach queues on.
         let ask_ctx = reattach::ask::AskContext::of_slot(&slot);
-        let mut ask = match reattach::ask::PushAsk::spawn(
+        let mut ask = match reattach::ask::PushAsk::spawn_unless_held(
             &ask_ctx,
             Arc::clone(account.account()),
             scopes.to_vec(),
+            || crate::throttle::account_throttle_wait(&slot.throttles, account_id),
         ) {
             Ok(ask) => ask,
-            Err(reattach::ask::Backpressure) => {
+            Err(crate::push::subscription::NotAdmitted::Busy) => {
                 return Err(Error::PushSubscribeStalled {
                     account: account_id.clone(),
                     stall: crate::PushAskStall::Backpressure,
+                });
+            }
+            Err(crate::push::subscription::NotAdmitted::Held(wait)) => {
+                return Err(Error::PushSubscribeStalled {
+                    account: account_id.clone(),
+                    stall: crate::PushAskStall::Held { wait },
                 });
             }
         };

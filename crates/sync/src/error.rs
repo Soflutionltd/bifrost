@@ -191,12 +191,19 @@ pub enum PushAskStall {
     /// meanwhile. It keeps running.
     #[error("no answer in time")]
     TimedOut,
-    /// The request was NOT sent: an earlier request on the same account was
-    /// still unanswered or still being cleaned up, and the engine runs one at
-    /// a time so that a provider that never answers costs one pending request
-    /// per account rather than one per retry.
+    /// The request was NOT sent: an earlier request on the same account id,
+    /// possibly made before a detach and re-attach, was still unanswered or
+    /// still being cleaned up, and the engine runs one at a time so that a
+    /// provider that never answers costs one pending request per account
+    /// rather than one per retry.
     #[error("an earlier request is still unanswered")]
     Backpressure,
+    /// The request was NOT sent: the provider asked the engine to hold off,
+    /// account-wide or by refusing an earlier push subscription request on
+    /// the same account id, and `wait` of that hold was left when the
+    /// request was made. Ask again once it has run.
+    #[error("the provider asked to wait {wait:?} before asking again")]
+    Held { wait: std::time::Duration },
     /// The provider call panicked. Whether it created a subscription is
     /// unknown; a teardown departure reports the account's push teardown as
     /// unconfirmed.

@@ -3016,6 +3016,17 @@ it cannot answer stays outstanding, exactly as before, and the later attempt's
 own repair - the rescan's reopen and its unbounded pre-retry discard - is what
 removes rows if any need removing.
 
+A later walk that has READ the rows but minted nothing is invisible to that
+check, so the delete can land under it. That is safe because resume validity is
+decided at the walk, not here: `BackfillScan::begin_walk` reads the scope's
+watermark, then asks `PendingCoverage::backfill_loss_outstanding` (under the
+primary ledger lock, so a loss the baseline counts cannot hide its request) and
+restarts from scratch while a current request is unsettled, whichever
+incarnation's walk lost the page. A loss recorded after the baseline poisons the
+walk through the watermark: no row, no proof, a withheld marker and a fresh
+retry. Either way the delete costs re-work, never a resume past the hole. A
+request a reset outdated does not count.
+
 **The discard is requested when the loss is recorded, and settled only by a
 delete that succeeded.** `note_undelivered` records the scope in a request
 set, because every trigger that ran at walk end lived in the attachment that
@@ -3450,12 +3461,34 @@ or the registry through `record`). An answer that arrives after its caller
 stopped waiting (the bound, a detach, or the caller's future dropped) is
 deleted, never adopted: the caller was told the ask did not answer, and its
 scopes stay intent, asked again by the next reopen. A late refusal still
-records its throttle evidence. One ask per attachment may be unresolved at a
-time, from its spawn until its disposition settles (taken in time, answered
-without a handle, or its late handle deleted or retained as an orphan), so a
-provider that never answers costs one task, and for a reopen one retained
-replacement, per attachment rather than per retry; an ask that finds the slot
-held is not sent.
+records its throttle evidence. One ask per account id may be unresolved at a
+time, across every attachment of that id, from its spawn until its disposition
+settles (taken in time, answered without a handle, or its late handle deleted
+or retained as an orphan), so a provider that never answers costs one task, and
+for a reopen one retained replacement, per account rather than per retry or per
+detach-and-attach cycle; an ask that finds the slot held is not sent. The slot
+is `PushAskAdmission`, one per id for the engine's lifetime
+(`SyncEngine::push_admissions`), shared by each attachment's registry; debt and
+teardown accounting stay with the registry of the attachment that asked.
+Pinned by `an_unanswered_ask_holds_off_the_next_attachment_of_the_same_id`.
+
+`subscribe_push` is also refused, before the provider is asked, while a hold
+is pending: the account-wide throttle hold, or the latest account-wide or
+budget hold a push subscribe refusal on this account id named (in time or
+late, on this attachment or an earlier one). Folder and owner holds and
+operation-local hints are not consulted: they name one resource or one call.
+The refusal's deadline is kept on the admission rather than read from the
+bucket because no keys are declared for push registration work (the declared
+scope keys describe polling, which can hold budgets a registration never
+uses) and because a retired attachment cannot write account holds into the
+bucket. Both holds are read under the admission's lock once the slot is known
+free, so a hold the previous ask recorded before releasing the slot is always
+seen. An enterprise user asking for live updates while the server has said
+"not yet" expects to be told when to try again with mail still syncing, not to
+be blocked for the server's wait while holding the reopen lock. A reopen's
+asks are not checked here; repair pacing paces them. Pinned by
+`a_retry_inside_a_refusals_hold_is_told_to_wait` and
+`a_refusal_after_detach_holds_off_the_next_attachment`.
 
 What a stalled ask does to its caller:
 
@@ -3469,7 +3502,8 @@ What a stalled ask does to its caller:
   and `a_stalled_recreate_ask_holds_the_slot_and_the_final_attempt_degrades`.
 - The RETRY ask is skipped and the reopen goes on, as for a fault.
 - `subscribe_push` answers `Error::PushSubscribeStalled` (`TimedOut`,
-  `Backpressure` when another ask holds the slot and nothing was sent, or
+  `Backpressure` when another ask holds the slot and nothing was sent,
+  `Held { wait }` when a pending hold refused it and nothing was sent, or
   `Panicked`), or `Error::AccountNotAttached` when the account was detaching
   by then; no intent is recorded either way. Pinned by
   `an_unanswered_subscribe_is_bounded_never_recorded_and_deleted_late`.

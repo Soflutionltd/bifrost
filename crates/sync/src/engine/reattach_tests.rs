@@ -3975,6 +3975,103 @@ async fn a_refused_known_handle_is_retried_while_an_abandoned_ask_is_unanswered(
     );
 }
 
+/// A late handle's delete already in flight when the paced issuer retry comes
+/// due runs to its outcome before the retry is admitted, so its bounded wait is
+/// not spent while it sits unpolled behind the retry's own slow delete. The
+/// late delete needs two polls apart in time (as a real provider call does),
+/// and fits its budget only if it is driven.
+///
+/// Ablation: awaiting the retry inside the timer arm while the late delete is
+/// pending times it out, and the final issuer pass deletes it a second time.
+#[tokio::test(start_paused = true)]
+async fn a_late_delete_in_flight_is_not_starved_by_the_paced_retry() {
+    let retry_ask = Arc::new(tokio::sync::Notify::new());
+    let wait = Arc::new(std::sync::OnceLock::<Duration>::new());
+    let known_calls = Arc::new(AtomicUsize::new(0));
+    let late_calls = Arc::new(AtomicUsize::new(0));
+    let mut old = push_capable("old");
+    old.scopes = vec![SCOPE, NEVER_COVERED];
+    old.unsubscribe_error_hook = Some(Arc::new(|_| Some(common::push_teardown_refused())));
+    let mut replacement = push_capable("replacement");
+    replacement.scopes = vec![SCOPE, NEVER_COVERED];
+    let (budget, known, late) = (
+        Arc::clone(&wait),
+        Arc::clone(&known_calls),
+        Arc::clone(&late_calls),
+    );
+    replacement.lanes.push.push_unsubscribe = Some(Arc::new(
+        move |handle: bifrost_types::SubscriptionHandle| -> AccountFuture<_> {
+            let w = *budget.get().expect("budget set before any delete");
+            if handle.0 == "replacement" {
+                // The known handle: refused at once the first time, then
+                // refused after most of a budget on every retry.
+                let call = known.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if call > 0 {
+                        tokio::time::sleep(w.mul_f64(0.9)).await;
+                    }
+                    Err(common::push_teardown_refused())
+                })
+            } else {
+                late.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    tokio::time::sleep(w.mul_f64(0.55)).await;
+                    tokio::time::sleep(w.mul_f64(0.3)).await;
+                    Ok(())
+                })
+            }
+        },
+    ));
+    *replacement.push_subscribe_park.lock().expect("park lock") = Some((1, Arc::clone(&retry_ask)));
+    let replacement = Arc::new(replacement);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(old),
+        Arc::<common::StubAccount>::clone(&replacement),
+    ])))
+    .await;
+    let w = fixture.slot.close_wait;
+    wait.set(w).expect("budget set once");
+    assert!(fixture.slot.subscriptions.record(
+        &[SCOPE, NEVER_COVERED],
+        Some(bifrost_types::SubscriptionHandle("old".into())),
+        vec![SCOPE]
+    ));
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+
+    let (lock, activity, next) = open_replacement(&ctx)
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    let mut pacing = RepairPacing::default();
+    let result =
+        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
+    drop(lock);
+    assert!(matches!(result, Err(Error::Account(_))), "{result:?}");
+    // The retirement's first delete of the known handle was refused at once,
+    // starting the pacing. Half a budget later the ask answers, so its late
+    // delete is still in flight when the retry comes due.
+    assert_eq!(known_calls.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(w / 2).await;
+    retry_ask.notify_one();
+    // Virtual time passes only while this task sleeps.
+    for _ in 0..1000 {
+        if replacement.closed.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(w / 20).await;
+    }
+    assert_eq!(replacement.closed.load(Ordering::SeqCst), 1, "closed");
+    assert_eq!(
+        late_calls.load(Ordering::SeqCst),
+        1,
+        "the late delete confirmed on its one attempt"
+    );
+    assert!(
+        known_calls.load(Ordering::SeqCst) >= 2,
+        "the known handle was retried"
+    );
+}
+
 /// A subscribe refusal that arrives after the caller stopped waiting still
 /// records the provider's hold, so the next ask is paced by it.
 ///

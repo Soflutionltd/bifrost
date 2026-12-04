@@ -534,15 +534,8 @@ async fn retire_stranded(stranded: Stranded) {
     // Settled at once, so a departure waiting on the debt is not held, nor
     // told "unconfirmed", by a delete that already landed. Every handle gets
     // this first attempt, as the unwind under the lock gave it.
-    let (mut refused, mut hold) = retry_on_issuer(
-        live,
-        &teardown,
-        account.as_ref(),
-        delete_wait,
-        &mut debt,
-        false,
-    )
-    .await;
+    let (mut refused, mut hold) =
+        delete_each_on_issuer(live, &teardown, account.as_ref(), delete_wait, &mut debt).await;
     hold = hold.max(handed_hold);
     let mut last_try = tokio::time::Instant::now();
     let start_close = |close: Option<Arc<dyn Account>>| {
@@ -572,67 +565,114 @@ async fn retire_stranded(stranded: Stranded) {
         // aborted the attempt may have recorded one), and retried once more
         // after the asks settled, once any hold has run out: the close waits
         // for that, since after it the issuer can no longer be asked.
-        let mut late_debt = super::ask::DebtUnits::new(Arc::clone(&subscriptions), 0);
         let held_until = |hold: Option<tokio::time::Instant>| {
             let now = tokio::time::Instant::now();
             let account_hold = crate::throttle::account_throttle_wait(&throttles, &account_id)
                 .map(|wait| now + wait);
             hold.max(account_hold).filter(|until| *until > now)
         };
-        let abandoned = {
-            let settling =
-                super::ask::settle_abandoned(asks, account.as_ref(), &ask_ctx, &mut late_debt);
-            tokio::pin!(settling);
-            loop {
-                let retrying = close.is_some() && !refused.is_empty();
-                let paced = last_try + delete_wait;
-                let next = held_until(hold).map_or(paced, |until| until.max(paced));
-                tokio::select! {
-                    biased;
-                    settled = &mut settling => break settled,
-                    () = tokio::time::sleep_until(next), if retrying => {
-                        // A hold recorded while this slept defers the retry.
-                        if held_until(hold).is_some() {
-                            continue;
-                        }
-                        let fresh;
-                        (refused, fresh) = retry_on_issuer(
-                            std::mem::take(&mut refused),
-                            &teardown,
-                            account.as_ref(),
-                            delete_wait,
-                            &mut debt,
-                            true,
-                        )
-                        .await;
-                        hold = hold.max(fresh);
+        // One delete at a time, each a scheduling step of its own. A bounded
+        // delete's timeout runs on the clock whether or not its future is
+        // polled, and providers serialize teardowns behind a lock, actor or
+        // shared exchange, so a late handle's delete must neither sit
+        // unpolled behind a retry nor queue behind one inside the provider:
+        // either spends its budget before it is tried. Waiting for an answer
+        // costs nothing (no timer runs), so receiving stays live across
+        // retries, and an answer ready at a step boundary is taken before
+        // the next retry is admitted, folding its hold first.
+        let mut late = super::ask::Abandoned {
+            refused: Vec::new(),
+            permits: Vec::new(),
+            hold: None,
+        };
+        let mut pending = asks.into_iter();
+        let mut receiving = pending.next().map(|ask| Box::pin(ask.settle()));
+        // The retry pass in progress, one handle per step.
+        let mut pass = std::collections::VecDeque::new();
+        while let Some(answer_in) = receiving.as_mut() {
+            let retrying = close.is_some() && !refused.is_empty() && pass.is_empty();
+            let paced = last_try + delete_wait;
+            let next = held_until(hold).map_or(paced, |until| until.max(paced));
+            tokio::select! {
+                biased;
+                answer = answer_in => {
+                    receiving = pending.next().map(|ask| Box::pin(ask.settle()));
+                    let Some(answer) = answer else {
+                        continue;
+                    };
+                    let failed = super::ask::take_late(
+                        answer,
+                        account.as_ref(),
+                        &ask_ctx,
+                        &mut debt,
+                        &mut late,
+                    )
+                    .await;
+                    hold = hold.max(late.hold);
+                    refused.append(&mut late.refused);
+                    // A late handle that failed has had its first attempt:
+                    // its retry is spaced from it like any other.
+                    if failed {
                         last_try = tokio::time::Instant::now();
                     }
                 }
+                () = std::future::ready(()), if !pass.is_empty() => {
+                    // A hold recorded since the pass began (by a refusal in
+                    // it, or by an answer taken between its steps) leaves
+                    // the rest of the pass untried.
+                    if held_until(hold).is_some() {
+                        refused.extend(pass.drain(..));
+                        continue;
+                    }
+                    let Some(record) = pass.pop_front() else {
+                        continue;
+                    };
+                    match delete_within(&teardown, account.as_ref(), &record, delete_wait).await {
+                        Ok(()) => teardown.settle_units(debt.hand_over(1)),
+                        Err(recorded) => {
+                            hold = hold.max(recorded);
+                            refused.push(record);
+                        }
+                    }
+                    last_try = tokio::time::Instant::now();
+                }
+                () = tokio::time::sleep_until(next), if retrying => {
+                    // A hold recorded while this slept defers the retry.
+                    if held_until(hold).is_some() {
+                        continue;
+                    }
+                    pass.extend(refused.drain(..));
+                }
             }
-        };
-        // Each late handle's pending unit moves to this task's own tally.
-        debt.add(late_debt.hand_over(abandoned.refused.len()));
-        refused.extend(abandoned.refused);
-        permits = abandoned.permits;
-        hold = hold.max(abandoned.hold);
+        }
+        // The asks are all settled: an untried rest of a pass goes to the
+        // final retry with the others.
+        refused.extend(pass);
+        permits = late.permits;
         if close.is_some() && !refused.is_empty() {
             // The last chance on the issuer: spaced from the previous attempt
             // and past every hold, then one delete per handle, stopping at a
-            // refusal that records a new hold.
+            // hold recorded since (by a refusal in this pass, or account-wide
+            // by another task): the untried rest is retained.
             tokio::time::sleep_until(last_try + delete_wait).await;
             while let Some(until) = held_until(hold) {
                 tokio::time::sleep_until(until).await;
             }
-            (refused, _) = retry_on_issuer(
-                refused,
-                &teardown,
-                account.as_ref(),
-                delete_wait,
-                &mut debt,
-                true,
-            )
-            .await;
+            let mut still = Vec::new();
+            for record in std::mem::take(&mut refused) {
+                if held_until(hold).is_some() {
+                    still.push(record);
+                    continue;
+                }
+                match delete_within(&teardown, account.as_ref(), &record, delete_wait).await {
+                    Ok(()) => teardown.settle_units(debt.hand_over(1)),
+                    Err(recorded) => {
+                        hold = hold.max(recorded);
+                        still.push(record);
+                    }
+                }
+            }
+            refused = still;
         }
         start_close(close.take());
     }
@@ -658,23 +698,19 @@ async fn retire_stranded(stranded: Stranded) {
 
 /// Delete each handle once on its issuer, settling a confirmed delete's unit
 /// from `debt`. Returns the ones still unconfirmed, and the latest hold a
-/// refusal recorded, if any. With `stop_on_hold`, a refusal that records a
-/// hold leaves the remaining handles untried rather than deleting into it.
-async fn retry_on_issuer(
+/// refusal recorded, if any. Every handle is tried: this is the first
+/// attempt, which a hold does not defer (the retries in [`retire_stranded`]
+/// check the holds before each delete).
+async fn delete_each_on_issuer(
     refused: Vec<RegisteredSubscription>,
     teardown: &crate::push::teardown::SubscriptionTeardown<'_>,
     issuer: &dyn Account,
     wait: Duration,
     debt: &mut super::ask::DebtUnits,
-    stop_on_hold: bool,
 ) -> (Vec<RegisteredSubscription>, Option<tokio::time::Instant>) {
     let mut still = Vec::new();
     let mut hold = None;
     for record in refused {
-        if stop_on_hold && hold.is_some() {
-            still.push(record);
-            continue;
-        }
         match delete_within(teardown, issuer, &record, wait).await {
             Ok(()) => teardown.settle_units(debt.hand_over(1)),
             Err(recorded) => {

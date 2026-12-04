@@ -444,3 +444,223 @@ controls and overlong lines, not the `id-left@id-right` shape (RFC 2045
 section 7, RFC 5322 msg-id). `content_id = "logo"` goes out as `<logo>`.
 Refusing it would break forwarding real mail whose inline parts carry such
 ids, so the right answer (refuse, repair, or keep as received) wants a ruling.
+
+## BUG-633 - The shared raw-query balance check does not model escapes or nesting
+
+**Reported by:** codex spar of T-gq, lateral (source-traced; pre-existing).
+
+`balanced_raw_query` (`crates/types/src/search.rs`) counts `"` as a toggle and
+`()` depth independently of quotes' escapes, so `"a\"` reads as balanced while
+a parser honouring the backslash leaves the quote, and any group the caller
+wraps around it, open. Gmail now screens its own embedded raw text with a
+stricter local check (no backslash, `()` and `{}` on one stack); Graph's KQL
+`ProviderQuery` leaf (`crates/graph/src/account/pim/search.rs`) still relies on
+the shared helper alone, so a raw KQL operand can escape its parentheses.
+Either the helper learns the escape rules of the providers that use it, or each
+caller refuses a backslash the way Gmail does.
+
+## BUG-634 - A blank Gmail field value renders as a bare operator
+
+**Reported by:** codex spar of T-gq, lateral (source-traced; pre-existing).
+
+`compile_condition` (`crates/google/src/account/query.rs`) renders
+`Subject("")`, `From("  ")` and the other field leaves as `subject:` / `from:`
+with nothing after the colon; `nonempty` checks only the whole fragment.
+Gmail's reading of a valueless operator is unspecified (it may take the next
+term as the value). A blank field value should be refused as
+`Request(Malformed)`, as `Attachment(Name)` already is, or folded to a
+constant; the shared types do not say which.
+
+## BUG-636 - A raw-lane read receipt goes out with a non-null reverse path
+
+**Reported by:** codex spar of T-jsub, lateral (RFC-traced; pre-existing).
+
+RFC 8098 section 3 asks an MDN's SMTP reverse path to be null. JMAP
+`send_raw_message` (`crates/jmap/src/sync/pim/submission.rs`) submits with no
+explicit envelope, so the server derives MAIL FROM from Sender/From (RFC 8621
+section 7) and the receipt bounces like ordinary mail. The raw lane cannot tell
+an MDN from other raw bytes: `Account::send_raw_message(raw, save_to_sent)` in
+`crates/types/src/account.rs` carries no intent. Fixing it means either a
+receipt-specific door (JMAP `MDN/send`, RFC 9007, which also sets `$mdnsent`) or
+an envelope argument on the raw lane, and an empty `mailFrom` a server may
+refuse. A product and contract ruling.
+
+## BUG-637 - JMAP OnBehalfOf sends without Sender when no own address was discovered
+
+**Reported by:** codex spar and review of T-jsub, lateral (source-traced;
+pre-existing).
+
+The foreign `SendAs::OnBehalfOf` route in `crates/jmap/src/sync/account.rs`
+takes the delegate Sender from `self_emails.first()` only. With bearer
+credentials and no Principals extension that list is empty, so the message goes
+out from the shared mailbox with no Sender and the recipient loses the
+delegation the request asked for. The personal default-identity hints already
+fall back to the session username (`personal_identity_hints`); the Sender could
+use the same evidence, or the send could refuse rather than silently drop
+on-behalf-of.
+
+## BUG-638 - No test pins that the JMAP raw lane uploads the caller's bytes verbatim
+
+**Reported by:** codex review of T-jsub, lateral (test gap).
+
+The `SendTransport` upload double in `crates/jmap/src/sync/pim/tests.rs`
+measures the uploaded body and discards it, so a change that rewrote line
+endings or headers after `raw_header_addresses` parses them would pass every
+raw-send test, while `Account::send_raw_message` promises the original octets.
+Record the uploaded bytes and assert them in one raw-send test.
+
+## BUG-639 - A zoned JMAP event time does not survive a read-modify-write echo across a fold
+
+**Reported by:** codex spar of T-jcal (bz bifrost#13), source-traced.
+
+The shared `EventTime` carries a zoned time as a bare wall clock plus a zone
+name, with no offset. The JMAP reader now derives a zoned end correctly per
+RFC 8984 (days on the wall clock, time exact), so Oslo `2026-10-25T02:45`
+plus `PT30M` reads as end `02:15` in the SECOND 02:00 hour. Echoing those
+bounds through `event_duration` resolves `02:15` compatibly (earlier
+instant): the pair is ordered backwards and refused, and `02:15` plus `PT1H`
+projects as `02:15` to `02:15` and is silently written back as `PT0S`. At the
+previous HEAD the end read an hour wrong but echoed the original duration, so
+this is a regression on fold-crossing events whose time fields are echoed;
+patches that omit times are unaffected.
+
+Related loss: a recurring event's duration is re-encoded on echo with the
+most-days policy, so an original `PT24H` comes back `P1D` (and vice versa
+before the change it went `PT86400S`), shifting later occurrences that cross
+DST.
+
+Fix options: an offset or instant beside `EventTimeKind::Zoned` in
+bifrost-types, projected by every provider; or, narrower, the JMAP patch path
+keeping the stored `duration` when the patched bounds equal the current
+event's projection (only when the pre-read happens).
+
+## BUG-640 - The JMAP start writer takes an offset time's clock from its offset while sending its zone
+
+**Reported by:** codex spar of T-jcal, lateral (pre-existing).
+
+`jmap_time_from_shared` (`crates/jmap/src/sync/calendar_mapping.rs`) writes an
+`EventTimeKind::Offset` start as the wall clock in its own numeric offset,
+and the create and patch writers send `start.timezone()` as `timeZone` beside
+it. When the annotation's offset at that instant differs from the numeric
+one, the server reads a different instant. One conversion producing the wire
+start, zone and duration together would close it.
+
+## BUG-641 - JMAP duration grammar refuses week combinations RFC 8984 may allow
+
+**Reported by:** codex spar of T-jcal, lateral (unverified against the ABNF).
+
+`duration_parts` (`crates/jmap/src/calendar_event/value.rs`) accepts a week
+only alone (`P2W`), refusing `P1W1D` and `P1WT1H`, and the scalar test pins
+`P1W1D` as invalid; `reference/jmap.md` states week-only as enforced. Codex
+reads RFC 8984 section 1.4.6 as allowing weeks with days and time. A server
+sending such a duration fails the event's hydration. Check the ABNF; if it
+allows them, accept and split them like any other days-plus-time duration.
+
+## BUG-642 - A Graph reply threads for its recipients but not in the sender's own conversation
+
+**Reported by:** codex spar of T-gdraft, lateral.
+
+Structured Graph replies now carry In-Reply-To and References as the MAPI
+properties `String 0x1042` and `String 0x1039`
+(`crates/graph/src/account/pim/drafts.rs`, `threading_properties`), which
+Exchange renders into the outbound headers. Exchange computes the sender-side
+`conversationId` from conversation metadata (PidTagConversationIndex), not from
+those properties, so the sent copy may sit in a conversation of its own, and
+Graph thread queries (`crates/graph/src/account/pim/threads.rs`) key on
+`conversationId`. Joining the parent's conversation needs `createReply` /
+`createReplyAll` on a mailbox-local parent resolved from its Message-ID, or a
+stamped conversation index. Needs live confirmation of what Exchange does
+before a design.
+
+## BUG-643 - A reopened Graph draft does not read back its reply threading
+
+**Reported by:** codex spar of T-gdraft, lateral.
+
+Graph hydration reads In-Reply-To and References from `internetMessageHeaders`
+(`crates/graph/src/account/pim/hydrate.rs`), which Exchange does not populate
+for an unsent draft, so a draft saved with threading reopens with none. A
+consumer that saves a full patch built from the reopened draft would send a
+clear and strip the threading. Reading `String 0x1042` / `String 0x1039` via
+`$expand=singleValueExtendedProperties` for drafts would close it.
+
+## BUG-645 - A Graph series start moved via a UTC round-trip may rezone the series to UTC
+
+**Reported by:** codex spar of T-grec (bz bifrost#11), lateral. Suspected, not
+confirmed against Graph.
+
+Graph event reads use `Prefer: outlook.timezone="UTC"`, so a consumer that edits
+a recurring event's start and sends it back sends `start.timeZone: "UTC"`
+(`crates/graph/src/account/calendar.rs`, `graph_time`). The range start and its
+`recurrenceTimeZone` are now dated and written in the series zone, but if
+Exchange expands occurrences at the wall clock of `start.timeZone`, a weekly
+Oslo 00:30 meeting would sit at 23:30 UTC and drift by an hour across DST.
+Rewriting the emitted start into the series zone would fix it, but changes the
+start zone the consumer sent: a product decision. Needs a live check of an
+occurrence after a DST boundary before a design.
+
+## BUG-646 - A Graph start move can carry a range start past the series end
+
+**Reported by:** codex cold review of T-grec, lateral.
+
+`restarted_series` (`crates/graph/src/account/calendar.rs`) moves only
+`range.startDate` and keeps `endDate`, and a restated rule maps a UTC `UNTIL`
+without comparing it to the anchor, so moving a bounded series' start past its
+end writes a range with no occurrences. Pre-existing: the series-zone anchoring
+only moves which date that is. Decide whether such a patch is refused as
+caller input or the range end is moved along.
+
+## BUG-653 - A Google EXDATE or RDATE with an unresolvable TZID is lost on the next recurrence save
+
+**Reported by:** codex spar of T-gexdate (bz bifrost#12), residual. Degraded
+path, no captured response reaches it.
+
+The Google recurrence reader (`crates/google/src/account/calendar/recurrence.rs`)
+resolves a `TZID=` value to its UTC instant through the bundled IANA tzdb. A
+TZID the tzdb cannot resolve drops that line with a warning, rather than
+guessing it as floating, which could name another occurrence. A scalar patch
+leaves recurrence alone, but a recurrence patch built from that read replaces
+the whole array, so the exclusion is deleted server-side and the meeting comes
+back after a save that reported success. Reaching it needs Google to return a
+non-IANA zone id, or one newer than the bundle. A captured v3 `recurrence[]` response like that would confirm it.
+Candidate fixes: an incompleteness marker on the shared `EventRecurrence` that
+a recurrence write refuses, or a read-before-write of the server lines on a
+recurrence patch.
+
+## BUG-654 - CalDAV EXDATE and RDATE lose their TZID and VALUE parameters on read
+
+**Reported by:** scout of T-gexdate, lateral. Read from source, not run.
+
+`crates/caldav/src/ical.rs` builds `rdate` / `exdate` from `Props::all`, which
+returns the bare value and drops `TZID` and `VALUE`, and the writer emits
+`RDATE:` / `EXDATE:` without parameters. A zoned exclusion read and written
+back becomes floating, and a `VALUE=DATE` exclusion is written as a malformed
+date-time. A comma-packed value is kept as one string. The Google side now
+normalises: a zoned value becomes its UTC instant, a date or period keeps its
+`VALUE`. CalDAV could share that code, or the shared type could carry the
+parameters.
+
+## BUG-655 - Google keeps only the first RRULE and drops the originalStartTime zone
+
+**Reported by:** scout of T-gexdate, lateral. Read from source, not run.
+
+The Google event projection (`crates/google/src/account/calendar.rs`) keeps the
+first `RRULE:` line only, so the next recurrence write drops any further RRULE
+lines. RFC 5545 deprecates multiple RRULEs, but other clients still write them. `recurrence_id` takes
+`originalStartTime`'s value and drops its `timeZone`, so a zoned instance id
+is a bare wall clock with no zone.
+
+## BUG-666 - A row-preserving scope reset drops the replay obligation of a backfill loss it outdated
+
+**Reported by:** spar on T-discard (codex), lateral. Read from source, not run.
+
+A recorded backfill loss requests a discard stamped with the scope fence.
+`ScopeReset::Disable` and `ScopeReset::Restart` (`reset_scope` in
+`crates/sync/src/engine/writer/reset.rs`) raise that fence but keep the
+backfill rows, so the request goes stale and the writer refuses it, and the
+old marker's late acknowledgement is refused by the same fence before it can
+delete anything. The rows that point past the hole (or a `Fixed` plan's
+durable completion marker) survive. A walk on a new incarnation has no
+lost-page note and `PendingCoverage::backfill_loss_outstanding` deliberately
+ignores the stale request, so the walk resumes past the hole or skips the
+scope. Fix: a reset that keeps backfill rows either purges the suspect rows
+or carries the replay obligation forward under the new fence.

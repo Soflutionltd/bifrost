@@ -34,13 +34,15 @@
 //! it too, and a provider call that panicked (or whose task was torn down
 //! after entering it) moves it to `lost`, which no later event releases.
 //!
-//! Admission: one ask per attachment at a time, held from spawn until its
-//! disposition is settled (taken by its caller, answered without a handle, or
-//! its late handle deleted or retained as an orphan). An abandoned ask that
-//! never answers therefore costs one task, and for a reattach one retained
-//! replacement connection, per attachment, never one per retry. A caller that
-//! finds the slot held does not start a provider call at all
-//! ([`Backpressure`]), and says so distinctly from a timeout.
+//! Admission: one ask per account id at a time, across every attachment of
+//! that id, held from spawn until its disposition is settled (taken by its
+//! caller, answered without a handle, or its late handle deleted or retained
+//! as an orphan). An abandoned ask that never answers therefore costs one
+//! task, and for a reattach one retained replacement connection, per account,
+//! never one per retry or per detach-and-attach cycle. A caller that finds
+//! the slot held does not start a provider call at all ([`Backpressure`]),
+//! and says so distinctly from a timeout. The consumer's `subscribe_push` is
+//! also refused while a hold is pending (see `PushAskAdmission`).
 //!
 //! The task holds no sync activity. It can only settle provider work already
 //! admitted and delete what that work created; it never delivers changes, so
@@ -90,12 +92,31 @@ impl AskContext {
     }
 }
 
-/// The attachment's ask slot was held by an earlier ask that has not settled,
-/// so no provider call was started.
+/// The account id's ask slot was held by an earlier ask that has not
+/// settled, possibly one a previous attachment started, so no provider call
+/// was started.
 #[derive(Debug)]
 pub(in crate::engine) struct Backpressure;
 
-/// The attachment's single ask slot, released on drop.
+/// The latest deadline among a push subscribe refusal's account-wide and
+/// budget holds, anchored as the throttle bucket anchors them.
+fn admission_hold(error: &AccountError) -> Option<tokio::time::Instant> {
+    let now = tokio::time::Instant::now();
+    let wall = std::time::SystemTime::now();
+    error
+        .throttle_holds()
+        .into_iter()
+        .filter(|(target, _)| {
+            matches!(
+                target,
+                bifrost_types::HoldTarget::Account | bifrost_types::HoldTarget::Budget(_)
+            )
+        })
+        .map(|(_, hint)| hint.deadline(wall, now))
+        .max()
+}
+
+/// The account id's single ask slot, released on drop.
 pub(in crate::engine) struct AskPermit(Arc<SubscriptionRegistry>);
 
 impl Drop for AskPermit {
@@ -161,6 +182,28 @@ impl PushAsk {
         if !ctx.registry.try_reserve_ask() {
             return Err(Backpressure);
         }
+        Ok(Self::spawn_reserved(ctx, issuer, scopes))
+    }
+
+    /// As [`spawn`](Self::spawn), but also refused while a hold is pending:
+    /// the last push refusal's on this account id, or `account_hold`. For
+    /// the consumer's `subscribe_push`; a reopen's asks are paced by its
+    /// own repair pacing instead.
+    pub(in crate::engine) fn spawn_unless_held(
+        ctx: &AskContext,
+        issuer: Arc<dyn Account>,
+        scopes: Vec<CursorScope>,
+        account_hold: impl FnOnce() -> Option<Duration>,
+    ) -> Result<Self, crate::push::subscription::NotAdmitted> {
+        ctx.registry.admission().admit(account_hold)?;
+        Ok(Self::spawn_reserved(ctx, issuer, scopes))
+    }
+
+    fn spawn_reserved(
+        ctx: &AskContext,
+        issuer: Arc<dyn Account>,
+        scopes: Vec<CursorScope>,
+    ) -> Self {
         let permit = AskPermit(Arc::clone(&ctx.registry));
         ctx.registry.owe_ask();
         let mut reservation = Reservation {
@@ -202,6 +245,13 @@ impl PushAsk {
                 .as_ref()
                 .err()
                 .and_then(|error| ctx.throttles.observe(&ctx.account_id, error));
+            // Its account-wide and budget holds also go on the account id's
+            // admission, before the slot can be released, so the next
+            // consumer ask is held off by them even when this attachment
+            // retired (see `PushAskAdmission` for what is left out).
+            if let Some(until) = result.as_ref().err().and_then(admission_hold) {
+                ctx.registry.admission().note_refusal(until);
+            }
             let handle = result.as_ref().ok().and_then(|ok| ok.handle()).is_some();
             reservation.settle(handle);
             let answer = Answer {
@@ -217,7 +267,7 @@ impl PushAsk {
             // handle it holds.
             drop(tx.send(answer));
         });
-        Ok(Self { rx: Some(rx) })
+        Self { rx: Some(rx) }
     }
 
     /// Wait for the answer up to `bound`, or until `cancel` fires. The ask
@@ -460,43 +510,60 @@ pub(in crate::engine) async fn settle_abandoned(
     ctx: &AskContext,
     debt: &mut DebtUnits,
 ) -> Abandoned {
-    let teardown = ctx.registry.teardown(&ctx.account_id, &ctx.throttles);
-    let mut refused = Vec::new();
-    let mut permits = Vec::new();
-    let mut hold = None;
+    let mut abandoned = Abandoned {
+        refused: Vec::new(),
+        permits: Vec::new(),
+        hold: None,
+    };
     for ask in asks {
         let Some(answer) = ask.settle().await else {
             continue;
         };
-        // A refused ask's hold paces the caller's own retries on the issuer.
-        hold = hold.max(answer.hold);
-        let (record, permit) = answer.take_record();
-        permits.extend(permit);
-        let Some(record) = record else {
-            continue;
-        };
-        debt.add(1);
-        let deleted = {
-            let _topology = crate::engine::TopologyBump(&ctx.topology);
-            crate::engine::within_caught(ctx.delete_wait, || {
-                teardown.delete(issuer, &record.handle)
-            })
+        take_late(answer, issuer, ctx, debt, &mut abandoned).await;
+    }
+    abandoned
+}
+
+/// Dispose of one abandoned ask's answer: fold its hold into `into.hold`,
+/// keep its permit in `into.permits`, and delete any handle it carries on
+/// `issuer` with one bounded attempt, pushing it to `into.refused` unless the
+/// delete confirmed. The handle's pending unit moves into `debt` before the
+/// first await. Returns whether a delete was attempted and did not confirm.
+///
+/// The bounded delete is driven to its outcome before anything else the
+/// caller does: the timeout runs on the clock whether or not the future is
+/// polled, so a caller must not interleave other awaits with it.
+pub(in crate::engine) async fn take_late(
+    answer: Answer,
+    issuer: &dyn Account,
+    ctx: &AskContext,
+    debt: &mut DebtUnits,
+    into: &mut Abandoned,
+) -> bool {
+    // A refused ask's hold paces the caller's own retries on the issuer.
+    into.hold = into.hold.max(answer.hold);
+    let (record, permit) = answer.take_record();
+    into.permits.extend(permit);
+    let Some(record) = record else {
+        return false;
+    };
+    debt.add(1);
+    let teardown = ctx.registry.teardown(&ctx.account_id, &ctx.throttles);
+    let deleted = {
+        let _topology = crate::engine::TopologyBump(&ctx.topology);
+        crate::engine::within_caught(ctx.delete_wait, || teardown.delete(issuer, &record.handle))
             .await
-        };
-        match deleted {
-            crate::engine::Caught::Answered(Ok(())) => ctx.registry.settle(debt.hand_over(1)),
-            crate::engine::Caught::Answered(Err(refusal)) => {
-                hold = hold.max(refusal.local_deadline);
-                refused.push(record);
-            }
-            crate::engine::Caught::TimedOut | crate::engine::Caught::Panicked => {
-                refused.push(record);
-            }
+    };
+    match deleted {
+        crate::engine::Caught::Answered(Ok(())) => {
+            ctx.registry.settle(debt.hand_over(1));
+            return false;
         }
+        crate::engine::Caught::Answered(Err(refusal)) => {
+            into.hold = into.hold.max(refusal.local_deadline);
+        }
+        crate::engine::Caught::TimedOut | crate::engine::Caught::Panicked => {}
     }
-    Abandoned {
-        refused,
-        permits,
-        hold,
-    }
+    into.refused.push(record);
+    true
 }

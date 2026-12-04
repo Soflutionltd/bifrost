@@ -659,7 +659,15 @@ impl SyncEngine {
             throttles: Arc::clone(&throttles),
             boundary: boundary.clone(),
             capabilities: Arc::clone(&capabilities),
-            subscriptions: Arc::new(SubscriptionRegistry::new(shutdown.clone())),
+            subscriptions: Arc::new(SubscriptionRegistry::with_admission(
+                shutdown.clone(),
+                Arc::clone(
+                    self.push_admissions
+                        .entry(account_id.clone())
+                        .or_default()
+                        .value(),
+                ),
+            )),
             account_generation_tx: account_generation_tx.clone(),
             push_retired_tx: push_retired_tx.clone(),
             push_topology_tx: push_topology_tx.clone(),

@@ -157,6 +157,22 @@ Nothing hermetic can settle these.
 Product, API-shape and error-model decisions. None is a live defect on its
 face.
 
+### Search semantics
+
+- **Gmail `Body` is free text, wider than the shared contract.**
+  `crates/google/src/account/query.rs`. Gmail has no body-only operator, so
+  `SearchFilter::Body` (and a stored `FilterCondition::Body`) is a quoted-if-
+  needed bare term, which Gmail also matches against headers such as the
+  subject. A subject-only hit satisfies `Body("invoice")`, and beneath `Not` it
+  drops a message the user expected; a stored rule can fire on it.
+  `crates/types/src/search.rs` says a leaf is "never approximated by a search
+  over a different field". Kept because refusing would remove body search from
+  Gmail accounts (a capability removal) and Gmail's own UI searches message
+  text the same way; documented in `reference/google.md`. Ruling wanted:
+  keep and amend the shared contract, refuse `Body` on Gmail (raw queries
+  still reach Gmail-wide text), or refuse only beneath `Not` and in stored
+  rules.
+
 ### Error model and published surface
 
 - **Whether "maybe sent" becomes an `Ok` receipt state for all providers.**
@@ -391,7 +407,43 @@ face.
   the chunk contract (one Batch per chunk, metering) for every bulk op, so it
   needs its own ruling. Surfaced by the link 4 mixed-move spar.
 
+- **IMAP data-session event queues are never drained.** Only push sessions
+  read `ImapConnection::next_event`; on a pooled data session or a retained
+  selection every response a consumer declines (an unsolicited EXPUNGE during
+  a SEARCH, a FETCH during NOOP) fills the 256-slot channel and is then counted
+  into a `QueueOverflow` nobody reads. Draining at checkin was refused under
+  bz bifrost#9: nothing records which selection a queued response belongs to,
+  and a SELECT flattens the old mailbox's pre-`[CLOSED]` data into the same
+  queue as the new one's (an `A` FETCH before `[CLOSED]` and a `B` VANISHED
+  after it would both be woken as `B`). Building it needs per-response
+  selection provenance at the driver's response router, then a sink like
+  `account/wakes.rs` with the same per-folder spacing; EXISTS and RECENT
+  would need a guard against servers that send them on every command, or
+  every sync pass would wake its own folder.
+- **Basic folders could verify flags on attributable evidence.** A Basic
+  changes pass reads flags only from SELECT's opportunistic FETCH rows, so an
+  out-of-operand FETCH that wakes a Basic folder (`account/wakes.rs`) brings
+  forward a pass that cannot see the flag change. A request-to-verify bound to
+  the folder incarnation and UIDVALIDITY, kept pending until a successful pass
+  fetches FLAGS for the named live UIDs, would surface it without building an
+  `Updated` from an uncertain UID (which `basic_updated_change` turns into a
+  cursor invalidation). New capability on top of the documented Basic
+  limitation; needs a ruling.
+
 ## 5. Low priority
+
+- **More IMAP commands could read out-of-operand evidence.** bz bifrost#9
+  wakes a folder from STORE, MOVE and hydration answers naming a UID outside
+  the operand. Still unread: the blob raw FETCH (`account/blob.rs`), the
+  attachment-search FETCH (`account/search/attachment.rs`), destroy's
+  `UID EXPUNGE` result (live VANISHED outside the operand), the MOVE
+  fallback's intermediate STORE rows (kept inside `uid_move_messages`), and
+  removals a native MOVE reports before a tagged refusal (surrendered to the
+  undrained event queue). Each falls back to ordinary polling. Two test gaps
+  from the same change: the CONDSTORE dedup transcript fits on one page, so it
+  would not catch a seen-set cleared per flush, and nothing pins that account
+  close ends a live `scope_wakes` subscription (the unit test calls
+  `ScopeWakes::close` directly).
 
 - **Coalesced acks can make an incomplete baseline durable.** A consumer that
   acknowledges a later change page without committing a walk's earlier pages
@@ -502,13 +554,6 @@ Narrow edge cases, audits with no known defect, and design work.
   pass it in instead of `run_establish` sampling its own. Moving the
   retirement's commit point ahead of in-store writes is a separate, unruled
   design.
-- **A stale comment on the reattach insert's epoch check.**
-  `crates/sync/src/engine/reattach/transaction.rs`, at the check before
-  `reattach_insert_at`, still says a process exit before the commit or the
-  retirement's purge "keeps the row" and that closing it needs the retirement
-  made durable. Since reattach rows are born condemned the kept row carries
-  its purge mark and the next read purges it; the comment describes the
-  behaviour before that change. Reword it to the born-condemned guarantee.
 - **A reattach awaits the replacement's open with no bound and no shutdown
   arm, and its discovery and membership read with no time bound.**
   `open_replacement_admitted` (`crates/sync/src/engine/reattach/transaction.rs`)
@@ -535,29 +580,26 @@ Narrow edge cases, audits with no known defect, and design work.
   `restart_account`. Since push asks are owned tasks, it also leaves an
   abandoned ask's late answer buffered in the guard until the reattach moves
   on, delaying its delete. Raised by a cold review of the owned push asks.
-- **The one-unresolved-push-ask limit is per attachment, not per account.**
-  The slot lives in each attachment's `SubscriptionRegistry`
-  (`crates/sync/src/push/subscription.rs`), and an unanswered ask outlives a
-  detach, so a consumer that detaches and attaches the same account
-  repeatedly against a provider that never answers leaves one pending task
-  (and its account `Arc`) per cycle. Bounded by the consumer's own calls; a
-  per-account-id limit needs engine-level state across attachments. Raised by
-  a cold review of the owned push asks.
-- **`SyncEngine::subscribe_push` does not consult throttle holds before its
-  provider call.** `crates/sync/src/engine/mod.rs`: a consumer calling again
-  during a hold a previous refusal recorded (in time or late, now that late
-  refusals are recorded) reaches the provider. Predates the owned asks;
-  reopen asks are paced by `RepairPacing`, the public entry is not. Whether
-  it should wait, refuse, or report the hold is a product question. Raised by
-  a cold review of the owned push asks.
-- **A replacement retirement's paced retry can starve a late delete's
-  timeout.** In `retire_stranded` (`crates/sync/src/engine/reattach/guard.rs`)
-  the timer arm that retries refused known handles on the issuer awaits its
-  deletes while the abandoned asks' settlement, which may have a late
-  handle's bounded delete in flight, is not polled, so that delete's timeout
-  runs down meanwhile and it can be counted refused. The handle still gets the
-  final retry on the issuer before the close. Raised by a cold review of the
-  owned push asks.
+- **Push registration work declares no throttle keys.** `ThrottleWork`
+  (`crates/types/src/error/recovery.rs`) has no push-subscribe variant, so
+  `SyncEngine::subscribe_push` honours only the account-wide hold and the
+  account-wide or budget holds its own account id's push refusals named
+  (`PushAskAdmission`, `crates/sync/src/push/subscription.rs`). A budget a
+  sibling account recorded that a push registration also consumes (Graph's
+  EWS push uses the Graph budget for id translation on primary-mailbox
+  scopes; webhook create and renew are unmetered) is not consulted. The fix
+  is a `ThrottleWork` variant for push registration, declared per provider,
+  read through `declared_keys` at admission. Scope keys are the wrong
+  substitute: they describe polling and would refuse a webhook on a
+  mailbox-budget hold it never consumes.
+- **A manual `reattach` throws away a healthy replacement when the RECREATE
+  ask meets a held ask slot.** `crates/sync/src/engine/reattach/transaction.rs`:
+  `Backpressure` aborts the one-attempt public reattach (only
+  `restart_account`'s final attempt degrades), and reopening again cannot
+  settle the ask that holds the slot. Reachable once an attachment with live
+  push coverage has abandoned an ask of its own. Local backpressure could
+  degrade RECREATE at once (owed coverage, `PushDegraded`) on any attempt.
+  Raised by the review of per-account push-ask admission.
 - **A Graph webhook release holding the factory-shared exchange can stall a
   reopen's RECREATE ask.** Graph runs a delete in a spawned task holding the
   webhook exchange every account from the factory shares
@@ -689,31 +731,6 @@ Narrow edge cases, audits with no known defect, and design work.
   of a publication from the condemned walk can settle the mark (deleting the
   row) and then write the condemned position. Found while sparring the
   parked-restart mark below; not reproduced by a test.
-- **A ceilinged ack-path discard can delete rows a newer attempt already
-  read.** `discard_backfill` in `crates/sync/src/engine/writer/reset.rs` asks
-  `backfill_minted_after` whether a newer attempt exists, which only sees
-  attempts that have minted a publication. A newer scan incarnation (a scope
-  omitted by one topology replacement and rediscovered by the next) can have
-  read the resume row and be inside its first provider call when the old
-  walk's `WalkNotWhole` marker acknowledgement deletes every row. The newer
-  walk resumes past the hole it never replays, and an `OpenPages` plan can then
-  land a completion marker over it. Refused in December 2026: a resume-read
-  ordering stamp (the writer samples `backfill_floor` in `get_backfill`, a
-  ceilinged discard spares rows read after its marker was minted) orders events
-  but carries no ownership or validity, and it makes the opposite case worse: a
-  newer walk that read the OLD walk's row past a known hole would be protected
-  and continue past the hole, and leaving the request outstanding does not make
-  it replay. The converse race stands too: a delete that proceeds fences only
-  `ceiling + 1`, so a walk that read its prefix earlier stays current, and
-  `backfill_minted_after` is sampled before the store awaits. The real residue
-  is resume validity, two cases: a loss known when a walk acquires its resume
-  position must stop it adopting the suspect prefix, and a loss found after
-  adoption must revoke that dependency and force replay before the dependent
-  walk commits progress or completion, while replacement progress earned
-  independently stays protected from the old discard. Touches
-  `crates/sync/src/engine/backfill.rs` (resume adoption),
-  `crates/sync/src/cursor/coverage.rs` (an attempt identity the ack-side
-  discard can compare) and `crates/sync/src/engine/writer/acknowledge.rs`.
 - **No operator action releases a barrier block without waiving the loss.**
   `OperatorDecision` has `Block` and `Waive` only. A block on a region that
   has since vanished (deleted mail, or an account schema reset that re-minted

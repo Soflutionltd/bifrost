@@ -114,9 +114,109 @@ pub struct SubscriptionRegistry {
     inner: Mutex<Inner>,
     shutdown: CancellationToken,
     debt: tokio::sync::watch::Sender<PushDebt>,
-    /// The one engine push ask this attachment may have unresolved; see
-    /// `crate::push::ask`.
-    ask_slot: std::sync::atomic::AtomicBool,
+    /// The one engine push ask this account id may have unresolved, shared
+    /// with every other attachment of the same id; see
+    /// `crate::engine::reattach::ask`.
+    admission: std::sync::Arc<PushAskAdmission>,
+}
+
+/// Engine push-ask admission for one account id, shared by every attachment
+/// of that id for the engine's lifetime.
+///
+/// An ask is never cancelled and outlives the detach of the attachment that
+/// started it, so a slot owned by the attachment would let a consumer that
+/// detaches and re-attaches against a provider that never answers leave one
+/// pending task (holding its account) per cycle. Keyed by the id instead, an
+/// unanswered ask holds off every later attachment's ask too, and the cost
+/// of a provider that never answers is one task per account.
+///
+/// It also remembers the latest deadline a push subscribe refusal named for
+/// the account as a whole or for a provider budget the request was charged
+/// to, so a consumer asking again during that hold is told so instead of
+/// reaching the provider. Folder and owner holds are left out (they name one
+/// resource, and a request for another must not wait on them), and so are
+/// operation-local hints and local gate refusals, which pace only the call
+/// that saw them. The deadline is written by the ask task before it releases
+/// the slot and read under the same lock as the reservation, so a retry can
+/// never be admitted between a late refusal and its hold. It is kept here
+/// rather than read back from the throttle bucket because the keys a push
+/// subscribe consumes are not declared (the declared scope keys describe
+/// polling work, which can hold budgets a push registration never uses), and
+/// because a refusal that lands after its attachment retired cannot write
+/// account holds into the bucket.
+#[derive(Debug, Default)]
+pub(crate) struct PushAskAdmission {
+    state: Mutex<AdmissionState>,
+}
+
+#[derive(Debug, Default)]
+struct AdmissionState {
+    busy: bool,
+    refused_until: Option<tokio::time::Instant>,
+}
+
+/// Why [`PushAskAdmission::admit`] did not reserve the slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotAdmitted {
+    /// An earlier ask on this account id has not settled.
+    Busy,
+    /// A recorded hold has this much left to run.
+    Held(std::time::Duration),
+}
+
+impl PushAskAdmission {
+    fn state(&self) -> std::sync::MutexGuard<'_, AdmissionState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Reserve the slot regardless of any recorded hold. `false` when an
+    /// earlier ask still holds it.
+    pub(crate) fn try_reserve(&self) -> bool {
+        let mut state = self.state();
+        !std::mem::replace(&mut state.busy, true)
+    }
+
+    /// Reserve the slot unless it is held, or a hold is pending: the later
+    /// of the last push refusal's deadline and `other_hold` (a hold read
+    /// from elsewhere, such as the account-wide throttle deadline). The
+    /// other hold is read only once the slot is known free, and under this
+    /// lock, so a hold an earlier ask's late delete recorded before it
+    /// released the slot is always seen.
+    pub(crate) fn admit(
+        &self,
+        other_hold: impl FnOnce() -> Option<std::time::Duration>,
+    ) -> Result<(), NotAdmitted> {
+        let mut state = self.state();
+        if state.busy {
+            return Err(NotAdmitted::Busy);
+        }
+        let now = tokio::time::Instant::now();
+        let refused = state
+            .refused_until
+            .map(|until| until.saturating_duration_since(now))
+            .filter(|wait| !wait.is_zero());
+        if refused.is_none() {
+            state.refused_until = None;
+        }
+        if let Some(wait) = refused.max(other_hold()).filter(|wait| !wait.is_zero()) {
+            return Err(NotAdmitted::Held(wait));
+        }
+        state.busy = true;
+        Ok(())
+    }
+
+    /// Note a refusal's hold deadline; the later deadline wins.
+    pub(crate) fn note_refusal(&self, until: tokio::time::Instant) {
+        let mut state = self.state();
+        state.refused_until = state.refused_until.max(Some(until));
+    }
+
+    /// Give the slot back.
+    pub(crate) fn release(&self) {
+        self.state().busy = false;
+    }
 }
 
 /// Rows and intent under one lock, so a take clears both in one critical
@@ -135,29 +235,41 @@ impl Default for SubscriptionRegistry {
 }
 
 impl SubscriptionRegistry {
+    /// A registry with an ask admission of its own, shared with nothing.
     #[must_use]
     pub fn new(shutdown: CancellationToken) -> Self {
+        Self::with_admission(shutdown, std::sync::Arc::default())
+    }
+
+    /// A registry whose asks share `admission` with every other attachment
+    /// of the same account id.
+    pub(crate) fn with_admission(
+        shutdown: CancellationToken,
+        admission: std::sync::Arc<PushAskAdmission>,
+    ) -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
             shutdown,
             debt: tokio::sync::watch::Sender::new(PushDebt::default()),
-            ask_slot: std::sync::atomic::AtomicBool::new(false),
+            admission,
         }
     }
 
-    /// Take the attachment's single ask slot. `false` when an earlier ask
-    /// still holds it.
+    /// The account id's ask admission.
+    pub(crate) fn admission(&self) -> &PushAskAdmission {
+        &self.admission
+    }
+
+    /// Take the account id's single ask slot, ignoring holds. `false` when
+    /// an earlier ask still holds it.
     pub(crate) fn try_reserve_ask(&self) -> bool {
-        !self
-            .ask_slot
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        self.admission.try_reserve()
     }
 
     /// Give the ask slot back. Called exactly once per successful
-    /// [`try_reserve_ask`](Self::try_reserve_ask), by the ask's permit.
+    /// reservation, by the ask's permit.
     pub(crate) fn release_ask(&self) {
-        self.ask_slot
-            .store(false, std::sync::atomic::Ordering::Release);
+        self.admission.release();
     }
 
     /// Count one ask the engine is about to start.
