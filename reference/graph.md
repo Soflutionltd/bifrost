@@ -557,6 +557,17 @@ zone), a start zone that cannot be resolved, or a wall clock a DST fold or gap
 places on two different dates in the series zone. A create, and a patch on an
 event that does not recur yet, anchor on the start's own date and send no range
 zone, so Graph takes the event's.
+A range is never written ending before it starts, and is never repaired by
+moving a bound, since either repair writes a series nobody asked for and an
+Outlook user moving a series past its "end by" date is asked to change the
+end. A create or restated rule whose `UNTIL`, projected as above, falls before
+the range start is `Request(Malformed)` naming `recurrence.rrule`, or
+`Unsupported` when that `UNTIL` was only read on its UTC date for want of a
+resolvable zone. A start-only move past an `endDate` range's stored end date
+is `Request(Malformed)` naming `start`; the caller restates the recurrence
+with a later end. An end on the start date is valid, and a stored end this
+crate cannot read is sent back unchecked. Only the date order is checked: the
+time of day of an `UNTIL` is not carried into Graph's date-only `endDate`.
 A patch recurrence carrying no rule and no dates clears the series
 (`"recurrence": null`). An empty attendee list in a patch is sent as `[]` and
 clears the attendees, where omitting it had left them in place. Outbound times map a conservative IANA
@@ -2639,6 +2650,19 @@ record listing each committed leg. An Outlook user replying
 expects the answer to join the conversation for its recipients. The sender's
 own Exchange `conversationId` for the reply is not joined to the parent by this
 route.
+Reading threading back splits on `isDraft`, which the hydration select carries.
+A sent or received message reads In-Reply-To and References from
+`internetMessageHeaders`, as it went over the wire. A draft has no rendered
+headers, so `message_hydrate` and `thread_hydrate` read its two properties
+instead, each by its own by-id GET with a single-id filtered
+`$expand=singleValueExtendedProperties` (no etag is recorded from these reads).
+On an answer whose `id` is the draft's, an omitted expansion reads as absence
+(cleared, even if a header names a value); an answer for another message, a
+malformed or ambiguous one, or a failed read fails
+the hydration, because a reopened draft reporting no threading would be saved
+back as a clear. An Outlook user reopening a reply draft expects it still to be
+a reply. The inventory lane (delta and `$batch` metadata reads,
+`inventory_entry_from_value`) still reads headers only.
 Scheduled send PATCHes `PidTagDeferredSendTime` (`SystemTime 0x3FEF`, ISO-8601
 UTC) onto the draft between create and send; the draft id is the
 cancel/reschedule handle. Direct draft update, discard and send evict the
@@ -2730,9 +2754,17 @@ under `Not`) routes the whole filter onto `$search`/KQL (`kql_filter`); other
 searches keep the `$filter` path. A nonblank request-level `provider_query`
 is the same raw KQL as a `ProviderQuery` leaf and is folded into the planned
 filter as an AND-ed leaf (after folder planning), so it forces KQL exactly as
-the leaf does and is `Request(Malformed)` when unbalanced; a blank one is no
-query, as on the other providers. A `Subject` or `Body` beside it therefore
-matches as KQL does, not as OData `contains()`.
+the leaf does and is `Request(Malformed)` when it fails the leaf's screen; a
+blank one is no query, as on the other providers. Unlike Gmail's lone query it
+cannot be sent as typed: the whole KQL always sits inside the quoted `$search`
+value. A `Subject` or `Body` beside it therefore matches as KQL does, not as
+OData `contains()`. Every operand is validated on the request as written
+(`validate_search_request`), before folder planning or constant folding could
+drop it or lift it into the URL: a blank `From`, `To`, `Subject`, `Body`,
+`Attachment(Name)`, `Labeled` or `In` (judged on its native folder id, so an
+owner-qualified id with a blank folder part counts) is `Request(Malformed)`,
+since KQL `subject:""` and OData `contains(subject,'')` disagree and a sibling
+leaf that moves the request onto KQL would change what it matches.
 Folder restrictions are planned per mailbox (`plan_for_owner`) before either
 path compiles. Folder identity is (owner, native id): against each walked
 mailbox an `In` naming another mailbox's folder reduces to false and one
@@ -2786,8 +2818,17 @@ list does not name it) and awaits a live probe. `Attachment(Any)` is
 excludes inline attachments); `Attachment(Name)` is KQL `attachment:`
 (Exchange word matching; blank is `Request(Malformed)`);
 `Attachment(MediaType)` is `Unsupported` (no property carries the type). A
-`ProviderQuery` leaf is raw KQL, escaped, grouped, and `Request(Malformed)`
-when blank or unbalanced.
+`ProviderQuery` leaf is raw KQL, its double quotes escaped for the `$search`
+wrapper, grouped, and `Request(Malformed)` when blank or when it fails the
+shared `embeddable_raw_query` screen under `()`: parentheses nest outside
+double quotes, quotes close, and no backslash appears, since the wrapper's
+escaping is not modelled and a trailing backslash would swallow its closing
+quote (a UNC path cannot be searched raw). Generated phrases (`kql_quoted`)
+double a backslash and then escape a double quote; both rest on the same
+backslash-escape assumption, which no live probe has confirmed. The cursor
+binding carries a KQL rendering tag, bumped whenever an accepted request
+renders differently, so a cursor minted under the old encoding is refused
+rather than mixing two renderings across mailboxes.
 
 Both `pim_methods.directory_search` (non-empty lookup) and
 `pim_methods.directory_enumerate` (empty-query enumeration) are true.

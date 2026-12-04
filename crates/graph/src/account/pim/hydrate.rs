@@ -39,7 +39,9 @@ pub(crate) async fn message_hydrate(
     let owner = crate::account::foreign::parse_message_id(&message)
         .owner()
         .map(str::to_string);
-    message_from_value(&value, projection, owner.as_deref())
+    let mut hydrated = message_from_value(&value, projection, owner.as_deref())?;
+    apply_draft_threading(&account, &value, &mut hydrated).await?;
+    Ok(hydrated)
 }
 
 /// The public folder a read of `id` must route through EWS `GetItem`, or
@@ -205,9 +207,9 @@ pub(crate) fn select_query(select: &str) -> String {
 
 pub(super) fn hydrate_select(include_attachments: bool) -> &'static str {
     if include_attachments {
-        "$select=id,conversationId,subject,bodyPreview,body,uniqueBody,from,toRecipients,ccRecipients,bccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,isRead,importance,categories,flag,internetMessageHeaders,internetMessageId,hasAttachments,changeKey&$expand=attachments"
+        "$select=id,conversationId,subject,bodyPreview,body,uniqueBody,from,toRecipients,ccRecipients,bccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,isRead,importance,categories,flag,internetMessageHeaders,internetMessageId,hasAttachments,isDraft,changeKey&$expand=attachments"
     } else {
-        "id,conversationId,subject,bodyPreview,body,uniqueBody,from,toRecipients,ccRecipients,bccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,isRead,importance,categories,flag,internetMessageHeaders,internetMessageId,hasAttachments,changeKey"
+        "id,conversationId,subject,bodyPreview,body,uniqueBody,from,toRecipients,ccRecipients,bccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,isRead,importance,categories,flag,internetMessageHeaders,internetMessageId,hasAttachments,isDraft,changeKey"
     }
 }
 
@@ -449,6 +451,141 @@ pub(super) fn flags_from_message(value: &Value) -> FlagSet {
         flags.insert(crate::account::flags::GraphFlag::Category(&category).token());
     }
     flags
+}
+
+/// The MAPI tag of PidTagInReplyToId, the property draft writes carry
+/// In-Reply-To in (`drafts.rs`, `IN_REPLY_TO_PROPERTY_ID`).
+const IN_REPLY_TO_TAG: u32 = 0x1042;
+/// The MAPI tag of PidTagInternetReferences (`REFERENCES_PROPERTY_ID`).
+const REFERENCES_TAG: u32 = 0x1039;
+
+/// Replace a DRAFT's threading with what its extended properties hold.
+///
+/// Draft writes carry In-Reply-To and References as the MAPI properties
+/// `String 0x1042` / `String 0x1039`, and Exchange renders those into
+/// headers only when the message is sent, so `internetMessageHeaders` on an
+/// unsent draft shows none of it. Reading the headers alone made a draft
+/// saved with threading reopen without it, and a consumer saving a full
+/// patch built from that reopened draft sent a clear. An Outlook user
+/// reopening a reply draft expects it still to be a reply, so for a draft
+/// the properties are the source of truth: a confirmed-absent property
+/// reads as no threading even if a header says otherwise (a DELETE-cleared
+/// value must not come back), and a read that cannot confirm the state
+/// fails the hydration rather than return a clear the caller could save.
+///
+/// Non-drafts keep the header projection: that is what was on the wire.
+/// Each property is read by the documented by-id GET with a single-id
+/// filtered `$expand`, one request per property, kept apart from ordinary
+/// hydration so a server refusing the shape costs only draft reopens. The
+/// two reads are not one snapshot; a concurrent edit between them can mix.
+/// No etag is recorded from them, so they cannot freshen a validator for a
+/// body this hydration read earlier.
+pub(super) async fn apply_draft_threading(
+    account: &GraphAccount,
+    value: &Value,
+    message: &mut Message,
+) -> Result<(), AccountError> {
+    if value.get("isDraft").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    let in_reply_to = fetch_threading_property(account, &message.id, IN_REPLY_TO_TAG).await?;
+    let references = fetch_threading_property(account, &message.id, REFERENCES_TAG).await?;
+    message.in_reply_to = in_reply_to;
+    message.references = references
+        .map(|value| value.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default();
+    Ok(())
+}
+
+async fn fetch_threading_property(
+    account: &GraphAccount,
+    id: &ObjectId,
+    tag: u32,
+) -> Result<Option<String>, AccountError> {
+    let scope = ErrorScope::Message { id: id.clone() };
+    let context =
+        GraphErrorContext::graph(AccountOperation::HydrateMessage).with_scope(scope.clone());
+    let parsed = crate::account::foreign::parse_message_id(id);
+    let client = account
+        .mailboxes
+        .client_for_owner(parsed.owner())
+        .map_err(|error| crate::account::graph_error::into_account_error(error, context.clone()))?;
+    let expand = format!("singleValueExtendedProperties($filter=id eq 'String {tag:#06x}')");
+    let path = format!(
+        "{}/messages/{}?$select=id&$expand={}",
+        client.api_path_prefix(),
+        bifrost_net::url::encode_path_component(parsed.native_id()),
+        bifrost_net::url::encode_query_value(&expand),
+    );
+    let response = client
+        .get_json(crate::client::Resource::Outlook, &path)
+        .await
+        .map_err(|error| crate::account::graph_error::into_account_error(error, context))?;
+    threading_property_from_value(&response, parsed.native_id(), tag).map_err(|detail| {
+        pim_protocol_error(
+            AccountOperation::HydrateMessage,
+            Some(scope),
+            acknowledged(),
+            detail,
+        )
+    })
+}
+
+/// Decode one threading property from a by-id GET that expanded it.
+///
+/// The answer must be the requested message (its `id` equal to `native`),
+/// or nothing in it says anything about that draft. On that message, an
+/// omitted `singleValueExtendedProperties` is read as absence: Graph omits
+/// an expansion that matched nothing, though that it never silently drops
+/// the expansion itself is not hermetically confirmable. A present key must
+/// be a well-formed array holding at most one row for `tag`; anything else
+/// cannot establish the property's state and is refused. The property id is
+/// matched by type token (case-insensitively) and numeric tag, so a server
+/// spelling `string 0x1042` or `String 0x00001042` still matches.
+pub(super) fn threading_property_from_value(
+    value: &Value,
+    native: &str,
+    tag: u32,
+) -> Result<Option<String>, &'static str> {
+    if value.get("id").and_then(Value::as_str) != Some(native) {
+        return Err("extended property read answered for a different or no message");
+    }
+    let Some(properties) = value.get("singleValueExtendedProperties") else {
+        return Ok(None);
+    };
+    let rows = properties
+        .as_array()
+        .ok_or("singleValueExtendedProperties is not an array")?;
+    let mut found = None;
+    for row in rows {
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("extended property row has no string id")?;
+        if !is_string_property(id, tag) {
+            return Err("extended property row names a property that was not asked for");
+        }
+        let text = row
+            .get("value")
+            .and_then(Value::as_str)
+            .ok_or("extended property row has no string value")?;
+        if found.replace(text.to_string()).is_some() {
+            return Err("extended property returned twice");
+        }
+    }
+    Ok(found)
+}
+
+fn is_string_property(id: &str, tag: u32) -> bool {
+    let mut parts = id.split_whitespace();
+    let (Some(kind), Some(number), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let digits = number
+        .strip_prefix("0x")
+        .or_else(|| number.strip_prefix("0X"));
+    kind.eq_ignore_ascii_case("String")
+        && digits.is_some_and(|digits| u32::from_str_radix(digits, 16) == Ok(tag))
 }
 
 pub(super) fn internet_header(value: &Value, name: &str) -> Option<String> {

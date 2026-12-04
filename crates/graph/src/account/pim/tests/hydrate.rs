@@ -371,3 +371,151 @@ fn importance_read_maps_graph_wire_field() {
         Importance::Normal
     );
 }
+
+fn scripted_graph_account(
+    bodies: Vec<serde_json::Value>,
+) -> (
+    GraphAccount,
+    std::sync::Arc<bifrost_net::test_support::ScriptedDispatch>,
+) {
+    use bifrost_net::test_support::{Canned, ScriptedDispatch, scripted_account};
+    use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource, TokenSource};
+    use std::sync::Arc;
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    let script = ScriptedDispatch::new(bodies.into_iter().map(|body| Canned::Response {
+        status: reqwest::StatusCode::OK,
+        headers: headers.clone(),
+        body: Bytes::from(body.to_string()),
+    }));
+    let token_source: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
+    let net = scripted_account(
+        &script,
+        NetConfig::default(),
+        Vec::new(),
+        Arc::clone(&token_source),
+        RetryPolicy::disabled(),
+    );
+    let client =
+        GraphClient::with_account_net(net, "https://graph.contoso.test/v1.0", token_source);
+    (
+        GraphAccount::new_for_tests(client, PushMode::EwsStreaming),
+        script,
+    )
+}
+
+/// A reopened draft reads its threading from the extended properties its
+/// writes carried, not from headers Exchange renders only at send: a
+/// present property wins over a stale header, and a confirmed-absent one
+/// reads as cleared even though a header still names a value.
+#[tokio::test]
+async fn a_reopened_draft_reads_threading_from_its_extended_properties() {
+    let (account, script) = scripted_graph_account(vec![
+        json!({
+            "id": "draft-1",
+            "isDraft": true,
+            "internetMessageHeaders": [
+                { "name": "In-Reply-To", "value": "<stale@x>" },
+                { "name": "References", "value": "<cleared@x>" },
+            ],
+        }),
+        json!({
+            "id": "draft-1",
+            "singleValueExtendedProperties": [
+                { "id": "String 0x1042", "value": "<parent@x>" },
+            ],
+        }),
+        json!({ "id": "draft-1" }),
+    ]);
+    let message = message_hydrate(
+        account,
+        ObjectId("draft-1".to_string()),
+        HydrationProjection::Headers,
+    )
+    .await
+    .expect("draft hydrates");
+    assert_eq!(message.in_reply_to.as_deref(), Some("<parent@x>"));
+    assert!(message.references.is_empty(), "{:?}", message.references);
+
+    let requests = script.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[0].url.as_str().contains("isDraft"),
+        "{}",
+        requests[0].url
+    );
+    for (request, tag) in requests[1..].iter().zip(["0x1042", "0x1039"]) {
+        let url = request.url.as_str();
+        assert!(
+            url.contains("/messages/draft-1?$select=id&$expand="),
+            "{url}"
+        );
+        assert!(url.contains("singleValueExtendedProperties"), "{url}");
+        assert!(url.contains(tag), "{url}");
+    }
+}
+
+/// A sent or received message keeps reading what was on the wire, with no
+/// extra request.
+#[tokio::test]
+async fn a_non_draft_reads_threading_from_its_headers_only() {
+    let (account, script) = scripted_graph_account(vec![json!({
+        "id": "m-1",
+        "isDraft": false,
+        "internetMessageHeaders": [
+            { "name": "In-Reply-To", "value": "<a@x>" },
+            { "name": "References", "value": "<r@x> <a@x>" },
+        ],
+    })]);
+    let message = message_hydrate(
+        account,
+        ObjectId("m-1".to_string()),
+        HydrationProjection::Headers,
+    )
+    .await
+    .expect("message hydrates");
+    assert_eq!(message.in_reply_to.as_deref(), Some("<a@x>"));
+    assert_eq!(message.references, vec!["<r@x>", "<a@x>"]);
+    assert_eq!(script.requests().len(), 1);
+}
+
+#[test]
+fn threading_property_decoder_confirms_state_or_refuses() {
+    use crate::account::pim::hydrate::threading_property_from_value;
+
+    assert_eq!(
+        threading_property_from_value(&json!({ "id": "d" }), "d", 0x1042),
+        Ok(None)
+    );
+    assert_eq!(
+        threading_property_from_value(
+            &json!({ "id": "d", "singleValueExtendedProperties": [
+                { "id": "string 0x00001042", "value": "<p@x>" }
+            ] }),
+            "d",
+            0x1042
+        ),
+        Ok(Some("<p@x>".to_string()))
+    );
+    for bad in [
+        json!({}),
+        json!(null),
+        json!({ "id": "other" }),
+        json!({ "id": "d", "singleValueExtendedProperties": {} }),
+        json!({ "id": "d", "singleValueExtendedProperties": [{ "id": "String 0x1039", "value": "v" }] }),
+        json!({ "id": "d", "singleValueExtendedProperties": [{ "id": "String 0x1042" }] }),
+        json!({ "id": "d", "singleValueExtendedProperties": [
+            { "id": "String 0x1042", "value": "a" },
+            { "id": "String 0x1042", "value": "b" }
+        ] }),
+    ] {
+        assert!(
+            threading_property_from_value(&bad, "d", 0x1042).is_err(),
+            "{bad}"
+        );
+    }
+}

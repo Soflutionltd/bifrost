@@ -27,11 +27,12 @@ pub(crate) async fn thread_hydrate(
         .map(str::to_string);
     let mut messages = Vec::new();
     for value in values {
-        messages.push(message_from_value(
-            &value,
-            HydrationProjection::Full,
-            owner.as_deref(),
-        )?);
+        let mut message = message_from_value(&value, HydrationProjection::Full, owner.as_deref())?;
+        // A draft member's threading comes from its extended properties;
+        // a failed read fails the thread, since `ThreadHydration` has no
+        // per-message failure lane and a silent clear could be saved back.
+        apply_draft_threading(&account, &value, &mut message).await?;
+        messages.push(message);
     }
     messages.sort_by_key(|message| message.date);
     Ok(ThreadHydration {
