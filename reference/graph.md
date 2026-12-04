@@ -577,15 +577,32 @@ pattern cannot select needs no clock and stands. A DATE `UNTIL` admits its
 whole day. A create or restated rule whose end, projected this way, falls
 before the range start is `Request(Malformed)` naming `recurrence.rrule`,
 which includes a cutoff before the first occurrence's time of day on the start
-date. An ordered range in which no date can carry an occurrence of the
-pattern (a Monday-only series from a Tuesday to the Wednesday after) is
+date. A written rule whose event start falls on a date the pattern cannot select
+(`FREQ=WEEKLY;BYDAY=MO` from a Tuesday) is `Unsupported`: Graph's first
+occurrence is the first pattern date on or after `startDate`, so the meeting on
+the start would be silently dropped, RFC 5545 leaves an unsynchronized start
+undefined, and moving the start onto the pattern writes a start nobody asked
+for. The check ignores the interval and `firstDayOfWeek`, which only remove
+dates. The event start is the create's or patch's own `start`; a rule restated
+without one is checked against the fetched event's start in the series zone (a
+stored Monday series restated to Wednesdays is refused), not against the range
+start it is anchored on. That check is skipped when the stored pattern already
+cannot select the fetched start, since Graph then holds the series without that
+meeting and an echoed rule loses nothing, and when the fetched start's date
+cannot be read. A start-only move keeps Graph's pattern as held and is not
+checked. An end before the start is still refused first as
+`Request(Malformed)`, and so is a restated end before that fetched event
+start, even where the range holds a selected date, since it too drops the
+first meeting. An ordered range in which no date can carry an
+occurrence of the pattern (a Monday-only series restated from a stored Tuesday
+range start to the Wednesday after) is
 refused too, since Outlook refuses a recurrence with no occurrence in its
 range: a new rule is `Unsupported` (RFC 5545 counts its start as an instance,
 which Graph cannot hold), and a start-only move that empties a stored
 `endDate` range is `Request(Malformed)` naming `start`. Emptiness is judged
 with the interval and `firstDayOfWeek` ignored, which only add candidate
 dates, so a range empty only because the interval skips its one candidate
-(whose phase Graph's documentation leaves open for an off-pattern start) is
+(whose phase Graph's documentation leaves open for an off-pattern range start) is
 written. A start-only move past an `endDate` range's stored end date
 is `Request(Malformed)` naming `start`; the caller restates the recurrence
 with a later end. An end on the start date is valid when that date can carry
@@ -716,6 +733,16 @@ and forwarded with its original spelling.
 `contact_delete_if_version` and `event_delete_if_version` accept the same optional
 caller ETag and send it without fetching a replacement. The ordinary delete
 doors and conditional doors with no version retain their immediate-read guards.
+A contact delete whose subject is already gone fails as `NotFound(Contact)`
+scoped to that contact, whether the etag read or the DELETE meets the 404, so
+a contact vanishing between the legs answers like one gone before the call.
+This follows the shared absent-subject policy (non-mail edits keep NotFound,
+and every provider answers a contact delete alike): an Outlook user deleting a
+card removed elsewhere expects it gone from view, which the consumer does when
+the error's `permits_absence_inference(Contact)` holds, while `Ok(())` would
+claim this call deleted it. Mailbox-level 404s Graph identifies keep their own
+classification; an unrecognized 404 on either leg takes the contact fallback,
+as the single-card read already did.
 Other token kinds are refused as `Unsupported` before I/O.
 Updates send sparse PATCH (scalar clears as null;
 contacts emit `null`/`[]` for emptied buckets). Event organizer/status are

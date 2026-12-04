@@ -188,6 +188,14 @@ pub(crate) struct RecurrenceAnchor {
     pub(crate) zone: Option<TimeZone>,
     pub(crate) zone_name: Option<String>,
     pub(crate) clocks: Vec<civil::Time>,
+    /// The event start's date in the series zone, which RFC 5545 counts as
+    /// the series' first instance and which the written pattern must
+    /// therefore select. A caller's own start is that date. For a stored
+    /// series restated without a start it is the fetched event's start,
+    /// `None` when that date cannot be read or the stored pattern already
+    /// fails to select it: Graph holds the series without that meeting
+    /// already, so restating the rule loses nothing new.
+    pub(crate) instance: Option<civil::Date>,
 }
 
 /// The zone an existing series recurs in, as the event fetched for an update
@@ -250,6 +258,7 @@ impl RecurrenceAnchor {
             zone: resolve_time_zone(time.timezone().unwrap_or("UTC")),
             zone_name: None,
             clocks: vec![local.time()],
+            instance: Some(local.date()),
         })
     }
 
@@ -288,6 +297,7 @@ impl RecurrenceAnchor {
             zone: series.zone.clone(),
             zone_name: series.name.clone(),
             clocks,
+            instance: Some(start),
         };
         if time.is_all_day() {
             return Ok(anchor(local.date(), vec![civil::Time::midnight()]));
@@ -348,30 +358,50 @@ impl RecurrenceAnchor {
     /// series-zone clock. An all-day series starts at midnight. A clock that
     /// cannot be read is left empty, which refuses only a timed `UNTIL` it
     /// would decide.
+    ///
+    /// The instance a restated rule must keep is the fetched event's start
+    /// date in the series zone, not the range start: Graph may hold a range
+    /// start its pattern does not select, and the event the consumer sees
+    /// then starts on the first occurrence. It is kept only where
+    /// `stored_pattern` may select it, so a rule echoed back over such a
+    /// series is not refused for a meeting Graph never held.
     pub(crate) fn of_stored_series(
         start: civil::Date,
         series: &SeriesZone,
         zone_name: Option<String>,
         stored_start: Option<(&str, Option<&str>)>,
+        stored_pattern: Option<&GraphRecurrencePattern>,
         all_day: bool,
     ) -> Self {
+        let stored_local = if all_day {
+            stored_start
+                .and_then(|(value, _)| parse_start_date(value))
+                .map(|date| (date, civil::Time::midnight()))
+        } else {
+            stored_start.and_then(|(value, zone)| {
+                let local: civil::DateTime = value.parse().ok()?;
+                let own = resolve_time_zone(zone?)?;
+                let instant = own.to_ambiguous_timestamp(local).unambiguous().ok()?;
+                let there = series.zone.as_ref()?.to_datetime(instant);
+                Some((there.date(), there.time()))
+            })
+        };
         let clocks = if all_day {
             vec![civil::Time::midnight()]
         } else {
-            stored_start
-                .and_then(|(value, zone)| {
-                    let local: civil::DateTime = value.parse().ok()?;
-                    let own = resolve_time_zone(zone?)?;
-                    let instant = own.to_ambiguous_timestamp(local).unambiguous().ok()?;
-                    Some(vec![series.zone.as_ref()?.to_datetime(instant).time()])
-                })
+            stored_local
+                .map(|(_, clock)| vec![clock])
                 .unwrap_or_default()
         };
+        let instance = stored_local.map(|(date, _)| date).filter(|date| {
+            stored_pattern.is_some_and(|pattern| pattern_may_admit(pattern, *date) != Some(false))
+        });
         Self {
             start,
             zone: series.zone.clone(),
             zone_name,
             clocks,
+            instance,
         }
     }
 }
@@ -754,6 +784,36 @@ impl GraphRecurrenceRule {
                     "Graph recurrence UNTIL ends on {end}, before the series starts on {start}"
                 )));
             }
+            // A restated rule anchored on a stored range start can still end
+            // before the event's own later start, the first instance under
+            // RFC 5545: the same contradiction, one date further on.
+            if let Some(instance) = anchor.instance.filter(|instance| end < *instance) {
+                return Err(malformed_rrule(format!(
+                    "Graph recurrence UNTIL ends on {end}, before the event starts on {instance}"
+                )));
+            }
+        }
+        // Graph's first occurrence is the first pattern date on or after
+        // `startDate`, so an event start the pattern cannot select (a
+        // Monday-only series from a Tuesday, or a stored Monday series
+        // restated to Wednesdays) would be written with that meeting silently
+        // gone. RFC 5545 leaves an unsynchronized start undefined, and moving
+        // the start onto the first pattern date writes a start nobody asked
+        // for, so the rule is refused: an Outlook user expects the meeting
+        // they placed to exist, and a refusal is the honest answer when Graph
+        // cannot hold it. Interval and `firstDayOfWeek` only remove dates, so
+        // `Some(false)` is a proof, not a guess. An inverted range is refused
+        // first, as the caller's own contradiction.
+        if let Some(instance) = anchor.instance
+            && pattern_may_admit(&pattern, instance) == Some(false)
+        {
+            return Err(unexpressible(format!(
+                "Graph recurrence cannot hold the event start on {instance}, which its pattern \
+                 does not select: Graph would begin the series on a later pattern date and drop \
+                 that meeting"
+            )));
+        }
+        if let Some(end) = until {
             // An ordered range can still hold no date the pattern selects (a
             // Monday-only series from a Tuesday to the Wednesday after).
             // Outlook refuses a recurrence with no occurrence in its range,
@@ -794,12 +854,14 @@ pub(crate) fn graph_recurrence_from_rrule(
     rrule: &str,
     start_date: &str,
 ) -> Result<GraphRecurrence, RecurrenceRefusal> {
+    let start =
+        parse_start_date(start_date).ok_or_else(|| malformed_rrule("test start is not a date"))?;
     let anchor = RecurrenceAnchor {
-        start: parse_start_date(start_date)
-            .ok_or_else(|| malformed_rrule("test start is not a date"))?,
+        start,
         zone: resolve_time_zone("UTC"),
         zone_name: None,
         clocks: vec![civil::Time::midnight()],
+        instance: Some(start),
     };
     graph_recurrence_rule(rrule)?.anchored(&anchor)
 }
@@ -1176,11 +1238,72 @@ mod tests {
             zone: Some(zone),
             zone_name: None,
             clocks: vec![clock.parse().expect("test clock")],
+            instance: Some(date("2026-01-05")),
         }
     }
 
     fn utc(value: &str) -> RRuleUntil {
         RRuleUntil::Utc(value.parse().expect("test datetime"))
+    }
+
+    /// A caller's start the pattern cannot select would be written with that
+    /// meeting dropped, since Graph begins at the next pattern date: refused.
+    /// A stored range start is Graph's own boundary and restates as is.
+    #[test]
+    fn off_pattern_caller_start_is_refused_and_stored_start_is_not() {
+        // 2026-06-02 is a Tuesday, 2026-06-01 a Monday.
+        for (rrule, start) in [
+            ("FREQ=WEEKLY;BYDAY=MO", "2026-06-02"),
+            ("FREQ=MONTHLY;BYDAY=1MO", "2026-06-02"),
+            ("FREQ=MONTHLY;BYMONTHDAY=1", "2026-06-02"),
+            ("FREQ=YEARLY;BYMONTH=7;BYMONTHDAY=2", "2026-06-02"),
+        ] {
+            assert!(
+                matches!(
+                    graph_recurrence_from_rrule(rrule, start),
+                    Err(RecurrenceRefusal::Unsupported(_))
+                ),
+                "{rrule} from {start}"
+            );
+        }
+        for (rrule, start) in [
+            ("FREQ=WEEKLY;BYDAY=MO", "2026-06-01"),
+            ("FREQ=WEEKLY", "2026-06-02"),
+            ("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TU", "2026-06-02"),
+            ("FREQ=MONTHLY;BYDAY=1MO", "2026-06-01"),
+        ] {
+            assert!(
+                graph_recurrence_from_rrule(rrule, start).is_ok(),
+                "{rrule} from {start}"
+            );
+        }
+        let stored = RecurrenceAnchor {
+            start: date("2026-06-02"),
+            zone: resolve_time_zone("UTC"),
+            zone_name: None,
+            clocks: vec![civil::Time::midnight()],
+            instance: None,
+        };
+        let restated = graph_recurrence_rule("FREQ=WEEKLY;BYDAY=MO")
+            .expect("rule parses")
+            .anchored(&stored)
+            .expect("a stored off-pattern range start restates");
+        assert_eq!(
+            restated.range.and_then(|range| range.start_date).as_deref(),
+            Some("2026-06-02")
+        );
+        // An end before an off-pattern start stays the caller's malformed
+        // range, not an unsupported start.
+        assert!(matches!(
+            graph_recurrence_from_rrule("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260601", "2026-06-02"),
+            Err(RecurrenceRefusal::Malformed { .. })
+        ));
+        // A stored range start bypasses the start check, so the month walk
+        // still decides it: February 2028 precedes the start and is no
+        // occurrence, so COUNT=1 reaches February 2029, which Graph would
+        // clamp, and a February 2027 range start reaches 2028 whole.
+        assert!(check_absolute_series(date("2028-03-29"), 2, 12, 29, Some(1), None).is_err());
+        assert!(check_absolute_series(date("2027-03-01"), 2, 12, 29, Some(1), None).is_ok());
     }
 
     /// A relative pattern indexes over the union of its weekdays across the

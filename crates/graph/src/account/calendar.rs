@@ -975,6 +975,7 @@ impl CurrentSeries<'_> {
             &self.zone(),
             range.recurrence_time_zone.clone(),
             stored_start,
+            self.recurrence?.pattern.as_ref(),
             all_day.or(self.is_all_day).unwrap_or(false),
         ))
     }
@@ -2111,7 +2112,7 @@ mod tests {
     /// weekly pattern instead. Every Monday of June has no Graph shape.
     #[test]
     fn relative_monthly_without_index_is_weekly_or_refused() {
-        let every_monday = graph_recurrence_from_rrule("FREQ=MONTHLY;BYDAY=MO", "2026-06-02")
+        let every_monday = graph_recurrence_from_rrule("FREQ=MONTHLY;BYDAY=MO", "2026-06-01")
             .expect("every Monday maps");
         let pattern = every_monday.pattern.expect("pattern");
         assert_eq!(pattern.kind.as_deref(), Some("weekly"));
@@ -2119,11 +2120,11 @@ mod tests {
         assert_eq!(pattern.index, None);
 
         assert!(matches!(
-            graph_recurrence_from_rrule("FREQ=MONTHLY;INTERVAL=2;BYDAY=MO", "2026-06-02"),
+            graph_recurrence_from_rrule("FREQ=MONTHLY;INTERVAL=2;BYDAY=MO", "2026-06-01"),
             Err(RecurrenceRefusal::Unsupported(_))
         ));
         assert!(matches!(
-            graph_recurrence_from_rrule("FREQ=YEARLY;BYMONTH=6;BYDAY=MO", "2026-06-02"),
+            graph_recurrence_from_rrule("FREQ=YEARLY;BYMONTH=6;BYDAY=MO", "2026-06-01"),
             Err(RecurrenceRefusal::Unsupported(_))
         ));
     }
@@ -2299,11 +2300,11 @@ mod tests {
             description: None,
             location: None,
             start: EventTime::from_observed(
-                "2026-06-02T12:00:00".to_string(),
+                "2026-06-08T12:00:00".to_string(),
                 Some("UTC".to_string()),
             ),
             end: EventTime::from_observed(
-                "2026-06-02T13:00:00".to_string(),
+                "2026-06-08T13:00:00".to_string(),
                 Some("UTC".to_string()),
             ),
             status: EventStatus::Confirmed,
@@ -2328,7 +2329,7 @@ mod tests {
         assert_eq!(pattern.days_of_week, Some(vec!["monday".to_string()]));
         assert_eq!(pattern.index.as_deref(), Some("second"));
         assert_eq!(range.kind.as_deref(), Some("numbered"));
-        assert_eq!(range.start_date.as_deref(), Some("2026-06-02"));
+        assert_eq!(range.start_date.as_deref(), Some("2026-06-08"));
         assert_eq!(range.number_of_occurrences, Some(3));
     }
 
@@ -2922,20 +2923,92 @@ mod tests {
             }),
             ..utc_start(start)
         };
-        let error = graph_event_from_patch(
-            &weekly("2026-03-03T12:00:00", "FREQ=WEEKLY;BYDAY=MO;UNTIL=20260304"),
-            CurrentSeries::default(),
-        )
-        .expect_err("Tuesday to Wednesday holds no Monday");
+        // A caller's start always holds an occurrence once an off-pattern
+        // start is refused, so a new rule's empty range is met through a
+        // stored range start, which a startless restatement keeps: Graph
+        // holds this Monday series from a Tuesday range start, its event
+        // starting on the first Monday.
+        let mut tuesday = existing_series("2026-03-03");
+        if let Some(pattern) = tuesday.pattern.as_mut() {
+            pattern.kind = Some("weekly".to_string());
+            pattern.days_of_week = Some(vec!["monday".to_string()]);
+        }
+        let first_monday = GraphDateTime {
+            date_time: Some("2026-03-09T12:00:00".to_string()),
+            time_zone: Some("UTC".to_string()),
+        };
+        let stored = CurrentSeries {
+            recurrence: Some(&tuesday),
+            start: Some(&first_monday),
+            time_zone: Some("UTC"),
+            ..CurrentSeries::default()
+        };
+        let restate = |rrule: &str| EventPatch {
+            recurrence: Some(EventRecurrence {
+                rrule: Some(rrule.to_string()),
+                ..EventRecurrence::default()
+            }),
+            ..EventPatch::default()
+        };
+        // Ending before the event's own Monday start drops that meeting even
+        // where the range holds a selected date: the caller's contradiction.
+        for rrule in [
+            "FREQ=WEEKLY;BYDAY=MO;UNTIL=20260304",
+            "FREQ=WEEKLY;BYDAY=MO,WE;UNTIL=20260304",
+        ] {
+            let error = graph_event_from_patch(&restate(rrule), stored)
+                .expect_err("an end before the event start");
+            assert_eq!(
+                error.kind(),
+                &bifrost_types::AccountErrorKind::Request(
+                    bifrost_types::RequestErrorKind::Malformed
+                ),
+                "{rrule}"
+            );
+        }
+        let patch = graph_event_from_patch(&restate("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260309"), stored)
+            .expect("the range reaches a Monday");
+        assert_eq!(range_start(&patch), Some("2026-03-03"));
+        // Restated to Wednesdays without a start, the series would lose its
+        // Monday meeting: refused, though the patch moved no start.
+        let error = graph_event_from_patch(&restate("FREQ=WEEKLY;BYDAY=WE"), stored)
+            .expect_err("the stored Monday start is not a Wednesday");
         assert_eq!(
             error.kind(),
             &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
         );
-        graph_event_from_patch(
+        // Graph may hold the event start itself off its pattern; the stored
+        // series already lacks that meeting, so echoing the rule is written.
+        let tuesday_start = GraphDateTime {
+            date_time: Some("2026-03-03T12:00:00".to_string()),
+            time_zone: Some("UTC".to_string()),
+        };
+        let off_pattern = CurrentSeries {
+            start: Some(&tuesday_start),
+            ..stored
+        };
+        graph_event_from_patch(&restate("FREQ=WEEKLY;BYDAY=MO"), off_pattern)
+            .expect("an echo over a start Graph never held as a meeting");
+        // With no event start to protect, a range holding no selected date
+        // is the new rule's emptiness: Tuesday to Wednesday holds no Monday.
+        let error =
+            graph_event_from_patch(&restate("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260304"), off_pattern)
+                .expect_err("Tuesday to Wednesday holds no Monday");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        // The same rule from a caller's Tuesday start would drop that
+        // meeting, and is refused whatever its range holds.
+        let error = graph_event_from_patch(
             &weekly("2026-03-03T12:00:00", "FREQ=WEEKLY;BYDAY=MO;UNTIL=20260309"),
             CurrentSeries::default(),
         )
-        .expect("the range reaches a Monday");
+        .expect_err("an off-pattern caller start");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
 
         let mut mondays = existing_series("2026-03-02");
         if let Some(pattern) = mondays.pattern.as_mut() {
@@ -2970,15 +3043,15 @@ mod tests {
         let refused = [
             ("FREQ=MONTHLY;COUNT=3", "2026-01-31"),
             ("FREQ=MONTHLY", "2026-01-29"),
-            ("FREQ=MONTHLY;BYMONTHDAY=30", "2026-01-01"),
+            ("FREQ=MONTHLY;BYMONTHDAY=30", "2026-01-30"),
             ("FREQ=YEARLY", "2028-02-29"),
-            ("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29", "2026-01-01"),
-            ("FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=31", "2026-01-01"),
+            ("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29", "2028-02-29"),
+            ("FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=31", "2026-04-30"),
             // Every sixth month from August reaches February.
             ("FREQ=MONTHLY;INTERVAL=6", "2026-08-31"),
             // A leap-year start still reaches a February without a 29th.
             ("FREQ=MONTHLY", "2028-01-29"),
-            ("FREQ=MONTHLY;BYMONTHDAY=30", "2026-02-10"),
+            ("FREQ=MONTHLY;BYMONTHDAY=30", "2026-02-28"),
             // Graph would write February 28th, inside UNTIL; RFC 5545 skips it.
             ("FREQ=MONTHLY;UNTIL=20260228", "2026-01-31"),
             // The second candidate, 2037, is not a leap year: a horizon that
@@ -2987,11 +3060,13 @@ mod tests {
             // 2100 is not a leap year, the nineteenth candidate from 2028.
             ("FREQ=YEARLY;INTERVAL=4", "2028-02-29"),
             ("FREQ=YEARLY;INTERVAL=4;COUNT=19", "2028-02-29"),
-            // February 2028 precedes the start and is no occurrence, so
-            // COUNT=1 reaches February 2029, which Graph would clamp.
-            ("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29;COUNT=1", "2028-03-29"),
             // A huge interval must not overflow its way to acceptance.
             ("FREQ=MONTHLY;INTERVAL=2147483647", "2026-01-31"),
+            // A start the day does not select is refused before the month
+            // walk: Graph would drop the instance the caller placed there.
+            ("FREQ=MONTHLY;BYMONTHDAY=15;COUNT=1", "2026-01-20"),
+            ("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29;COUNT=1", "2027-03-01"),
+            ("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29;COUNT=1", "2028-03-29"),
         ];
         // The shared RRULE parser bounds INTERVAL at i32::MAX, so a larger one
         // is refused as a malformed rule before it reaches the series check.
@@ -3010,9 +3085,9 @@ mod tests {
         }
         let accepted = [
             ("FREQ=MONTHLY", "2026-01-28"),
-            ("FREQ=MONTHLY;BYMONTHDAY=28", "2026-01-01"),
+            ("FREQ=MONTHLY;BYMONTHDAY=28", "2026-01-28"),
             ("FREQ=YEARLY", "2026-01-31"),
-            ("FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=30", "2026-01-01"),
+            ("FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=30", "2026-04-30"),
             // Only the months the series visits count: July and January.
             ("FREQ=MONTHLY;INTERVAL=6;COUNT=3", "2026-07-31"),
             ("FREQ=MONTHLY;INTERVAL=12", "2026-01-31"),
@@ -3024,11 +3099,6 @@ mod tests {
             // century rule, so only a series ending before 2100 is exact.
             ("FREQ=YEARLY;INTERVAL=4;UNTIL=20960301", "2028-02-29"),
             ("FREQ=YEARLY;INTERVAL=4;COUNT=18", "2028-02-29"),
-            // A day before the start in the start's month is not an occurrence.
-            ("FREQ=MONTHLY;BYMONTHDAY=15;COUNT=1", "2026-01-20"),
-            // February 2027 lacks the 29th but precedes the start; the one
-            // occurrence is February 2028.
-            ("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29;COUNT=1", "2027-03-01"),
         ];
         for (rrule, start) in accepted {
             assert!(
@@ -3446,11 +3516,11 @@ mod tests {
             description: None,
             location: None,
             start: EventTime::from_observed(
-                "2026-06-02T12:00:00".to_string(),
+                "2026-06-29T12:00:00".to_string(),
                 Some("UTC".to_string()),
             ),
             end: EventTime::from_observed(
-                "2026-06-02T13:00:00".to_string(),
+                "2026-06-29T13:00:00".to_string(),
                 Some("UTC".to_string()),
             ),
             status: EventStatus::Confirmed,

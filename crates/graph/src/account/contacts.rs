@@ -1011,7 +1011,20 @@ pub(crate) async fn delete_if_version(
             .delete(Resource::Outlook, &path, bifrost_net::ReplayPolicy::Never)
             .await
     };
-    result.map_err(|error| into_error(error, AccountOperation::ContactDelete))
+    // A contact already gone stays a NotFound scoped to that contact, at the
+    // etag read and at the DELETE alike, so a contact vanishing between the
+    // two legs answers the same as one gone before the call. The shared
+    // absent-subject policy keeps NotFound for every non-mail edit, and every
+    // provider answers a contact delete that way: an Outlook user deleting a
+    // card removed elsewhere expects it gone from view, which the consumer
+    // does when `permits_absence_inference(Contact)` holds, while an `Ok(())`
+    // would claim this call deleted it.
+    result.map_err(|error| {
+        graph_error::into_account_error(
+            error,
+            contact_context(AccountOperation::ContactDelete, &contact),
+        )
+    })
 }
 
 pub(crate) async fn search(
@@ -3062,6 +3075,46 @@ mod tests {
                 .url
                 .ends_with("/contacts/contact-1/photo/$value")
         );
+    }
+
+    /// A contact already gone fails the delete as NotFound scoped to that
+    /// contact, whether the etag read or the DELETE itself meets the 404.
+    #[tokio::test]
+    async fn contact_delete_of_a_gone_contact_is_scoped_not_found_at_either_leg() {
+        let gone = || {
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::NOT_FOUND,
+                serde_json::json!({"error": {"code": "ErrorItemNotFound"}}),
+            )
+        };
+        for script in [vec![gone()], vec![contact_answer(), gone()]] {
+            let legs = script.len();
+            let (client, account) = test_account();
+            client.script_rest(script);
+            let error = delete(account, ContactId("contact-1".into()))
+                .await
+                .expect_err("a gone contact is not reported deleted");
+            assert_eq!(error.operation(), Some(AccountOperation::ContactDelete));
+            assert!(
+                matches!(
+                    error.kind(),
+                    bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Contact)
+                ),
+                "{legs} legs: {:?}",
+                error.kind()
+            );
+            assert_eq!(
+                error.scope(),
+                Some(&bifrost_types::ErrorScope::Contact {
+                    id: ContactId("contact-1".into()),
+                })
+            );
+            assert!(
+                error.permits_absence_inference(bifrost_types::ResourceKind::Contact),
+                "a plain item miss lets the consumer settle the row"
+            );
+            assert_eq!(client.take_rest_requests().len(), legs);
+        }
     }
 
     async fn photo_read_error(photo: crate::client::ScriptedRestResponse) -> AccountError {
