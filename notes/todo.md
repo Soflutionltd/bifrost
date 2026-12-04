@@ -321,47 +321,30 @@ face.
   the cutover's disposition of the scope out of `restart_account`
   (`crates/sync/src/engine/reattach/transaction.rs`), or the scope
   obligation moved into the cutover.
-- **An unstamped strategy downgrade can restart the account that replaced
-  the one it sampled.** The `DowngradeStrategy` arm in
-  `crates/sync/src/engine/recovery/dispatch.rs` samples the scope's epoch and
-  incarnation under the reopen lock, releases it, and calls
-  `restart_account`, which pins an unstamped request to the generation
-  installed when it starts. An explicit reattach landing between the two
-  makes the restart target the replacement while the tail still carries a
-  scope sample from the previous incarnation. Fix: bind the fallback
-  generation under the dispatch's sampling guard and pass it into
-  `restart_account` (which today reads it at entry). Every give-up in
-  `restart_account` already rechecks staleness under the lock; this is the
-  remaining window, filed rather than landed because the dispatch was owned
-  by another change at the time.
-- **A queued `ScopeCreated` can reinstall a deleted scope until its
-  `ScopeDeleted` is handled.** The lifecycle reader retires a deletion's
-  scopes locally before sending (`crates/sync/src/multiplexer/lifecycle.rs`),
-  but a `ScopeCreated` already queued ahead on the reopen channel reads the
-  current lifecycle epoch when the listener handles it
-  (`crates/sync/src/engine/supervisor.rs`), so it establishes the scope under
-  the epoch the deletion bumped, and a poll or push drive can publish for it
-  until the listener reaches the `ScopeDeleted` and retires it again; a
-  multi-scope deletion's earlier purges widen that window. The create
-  deliberately carries no epoch (a folder deleted and created again must not
-  be revoked by a read that predates the listener's bump). An epoch marker
-  does not work as the witness: with `Deleted`, `Created`, `Deleted` queued,
-  the listener's bump for the first deletion moves the epoch past the second
-  deletion's marker, so the create passes while the second deletion is still
-  pending, and a quarantine moves the epoch without consuming any deletion.
-  The invariant that does work: fresh establishment of a scope is blocked
-  while any provider deletion of it is unconsumed. The reader publishes the
-  pending deletion before its epoch bump, the `ScopeDeleted` arm in
-  `crates/sync/src/engine/supervisor.rs` consumes it, and admission reads it
-  after sampling the epoch. It must cover `establish_if_absent`,
-  `establish_without_reset`, the strategy-downgrade tail's direct restart
-  (`engine/recovery/dispatch.rs`), and reattach discovery, which samples the
-  live epoch too. Discovery must keep its obligation and revalidate it after
-  the purge, because discovery may have seen a real recreation. A
-  consumer-assembled `Multiplexer` has no engine listener in this handshake,
-  so the witness must stay optional there. Not landed with the window
-  residue because the consuming side is the listener's arm. Reported by the
-  cold review of the producer change; refined by the T-lifecycle spar.
+- **A strategy downgrade that a reattach supersedes before its restart
+  starts still pays the restart's pacing hold.** The `DowngradeStrategy` arm
+  in `crates/sync/src/engine/recovery/dispatch.rs` now pins the target
+  generation under its sampling guard, so `restart_account`
+  (`crates/sync/src/engine/reattach/transaction.rs`) declines such a request
+  rather than restarting the replacement. But it notices only at its first
+  locked check, after `pacing.wait`, so the stale request can still wait out
+  an account hold and hold up the serial listener meanwhile. Closing it needs
+  a staleness check before the pacing wait inside `restart_account`. Only
+  reachable on a multi-threaded runtime: no await separates the dispatch's
+  guard release from the restart's entry.
+- **Reattach discovery does not consult the pending-deletion mark.** Every
+  establishment under the reopen listener declines while a provider deletion
+  of its scope is marked pending (`PendingDeletions`,
+  `crates/sync/src/multiplexer/deletions.rs`), but reattach discovery
+  (`crates/sync/src/engine/reattach/`) samples the live epoch after the
+  reader's retirement and can establish the deleted scope until the queued
+  deletion retires it again. Discovery must not just skip the scope: it may
+  have seen a real recreation, so it keeps the obligation and revalidates it
+  once the deletion is handled. Two smaller gaps share the mark: between the
+  reader's mark and its epoch bump an establishment that passed every check
+  just before the mark can still install (the listener's deletion retires
+  it), and a reader aborted before enqueuing a deletion releases the mark and
+  loses the durable purge with it, as it did before the mark existed.
 
 ### New capability
 
@@ -530,38 +513,41 @@ Narrow edge cases, audits with no known defect, and design work.
   already in the store when the retirement lands has no durable ordering
   point under the current retirement ordering; moving the retirement's commit
   point ahead of it is a separate, unruled design.
-- **A reattach row whose delete the store refuses survives detach as a
-  resumable cursor.** A commit's delete of a row its cutover did not install
-  (`reattach_commit`) and an abort's rollback (`reattach_abort`), both in
-  `crates/sync/src/engine/writer/provisional.rs`, record the refusal only in
-  the writer's in-memory provisional map; neither owes a change-lane purge
-  mark, so after detach the next attachment's preflight resumes a row no
-  installed topology stood behind (a skipped or retired scope's, or a
-  never-installed replacement's). A plausible fix: the writer owes a
-  change-lane mark before such a delete, as a restart reset does, so the
-  settle-before-read rule covers it. Reported by a cold review of the
-  reattach drop-verdict change; predates it. A second trigger with a dead
-  writer, which a mark the abort writes cannot cover: a reattach that detach
-  outlasts now refuses its cutover (the slot's cutover seal in
-  `crates/sync/src/engine/reattach/transaction.rs`) and rolls back its
-  provisional inserts, but once detach has stopped the writer the
-  `reattach_abort` request is lost and `rollback_reattach_inserts` clears the
-  obligation anyway, so a same-id attach can resume a fresh row nothing
-  acknowledged. The writer would have to settle the cutover verdict before it
-  exits, or the store keep enough ownership to settle it on the next attach.
-  Acceptance case: a successful provisional insert, a stall in the old-handle
-  teardown, detach exhausting its writer and reopen waits, then the refused
-  cutover; the next attach must not resume the row.
-- **A reattach unwind can wait forever on a replacement unsubscribe.**
-  `unwind_replacement_subscriptions`
-  (`crates/sync/src/engine/reattach/transaction.rs`) awaits each replacement
-  `push_unsubscribe` with no bound, on every abort that holds replacement
-  handles (an old-handle teardown refusal, a cutover refused after detach
-  began, the refused registry install). A provider that never answers keeps
-  the reattach from reaching its close while it holds the reopen lock; detach
-  times out on the lock and the replacement stays open until the caller drops
-  the future, whose guard drop path does bound the deletes. Predates the
-  cutover seal; reported by its cold review.
+- **A reattach verdict that never reaches the writer leaves its row
+  resumable.** A verdict the writer receives now owes a durable change-lane
+  purge mark before its first delete (`condemn_rows` in
+  `crates/sync/src/engine/writer/provisional.rs`), which covers a refused
+  delete and one detach aborts mid-flight. A verdict detach outlasts does
+  not: a reattach that detach outlasts refuses its cutover (the slot's
+  cutover seal in `crates/sync/src/engine/reattach/transaction.rs`) and rolls
+  back its provisional inserts, but once detach has stopped the writer the
+  `reattach_abort` request is lost (`WriterHandle::reattach_abort` ignores
+  the failed send) and `rollback_reattach_inserts`
+  (`crates/sync/src/engine/reattach/guard.rs`) clears the obligation anyway,
+  so a same-id attach can resume a fresh row nothing acknowledged. The
+  writer would have to settle the cutover verdict before it exits (teardown
+  waiting for the reattach's verdict, or the insert itself owing a mark the
+  commit releases), or the store keep enough ownership to settle it on the
+  next attach. Acceptance case: a successful provisional insert, a stall in
+  the old-handle teardown, detach exhausting its writer and reopen waits,
+  then the refused cutover; the next attach must not resume the row.
+- **A reattach's old-handle deletes and RECREATE ask still wait on the
+  provider under the reopen lock.** `reattach_account_paced`
+  (`crates/sync/src/engine/reattach/transaction.rs`) awaits each old-handle
+  `SubscriptionTeardown::delete` against the previous account with no bound,
+  and the RECREATE `push_subscribe` likewise (the RETRY ask is bounded by the
+  close budget). A provider that never answers holds the reattach, the reopen
+  lock and `restart_account`'s retries exactly as the replacement unwind did
+  before it shared one close-budget deadline. The unwind's fix feeds this
+  loop: a replacement handle whose delete timed out becomes an orphan, and the
+  next reattach deletes that orphan here, unbounded. A bound for the old loop
+  has a different obligation from the unwind's: a timed-out delete of a
+  desired handle may have landed or may still serve the installed account, so
+  it must keep the desire and mark the teardown unconfirmed, and the abort it
+  causes needs an error to return. Provider-side cancellation is a further
+  limit: Graph webhook and Gmail unsubscribes keep running in owned tasks or
+  actors after the engine stops waiting, so a later attempt can still queue
+  behind them.
 - **Two standalone `InventoryFusion` walks of one scope can overwrite each
   other's terminal cursor.** `crates/sync/src/multiplexer/fusion.rs` (`run`,
   `run_with_broadcast`, `run_resume_with_broadcast` take no establishment
