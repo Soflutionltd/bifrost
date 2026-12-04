@@ -407,13 +407,6 @@ face.
   only reattach. Needs a ruling on whether an ack covers the pages before it,
   or whether the engine must refuse a later ack until the earlier pages are
   committed.
-- **A spawned settlement after a dropped reattach can be overtaken by the next
-  reattach.** The settlement a dropped reattach spawns is not ordered against
-  the next reattach of the same scope. Two cases differ and want separate
-  tests: the abort takeover, where the next reattach overtakes a spawned abort
-  (intended), and the discard takeover, where it overtakes a spawned discard
-  (must not happen, since it can adopt the refused row).
-
 - **A restart condemnation that never reached a durable ledger is forgotten
   at detach.** A failed restart reset now owes a change-lane purge mark in
   the writer's ledger (`reset_scope` in
@@ -494,17 +487,52 @@ Narrow edge cases, audits with no known defect, and design work.
   a lineage id on resume cursors or a mirror check on every door; narrowing
   them removes a published capability. Reported by a cold review of the
   lineage change (round 7).
-- **A reattach insert racing a provider deletion has two residual windows.**
-  `crates/sync/src/engine/reattach/transaction.rs` (`ReattachInsert`) and the
-  writer handle and task. (a) A deletion that lands while the reattach insert
-  is queued or mid-write leaves a durable row that only the queued purge
-  removes, so a process exit first keeps it. (b) If a cancelled cutover's
-  discard falls back to a spawned send because the writer channel is full,
-  the next reattach can read and adopt the refused row before the discard
-  arrives; the existing drop-abort fallback has the same shape. Fixing both
-  needs state shared synchronously between the writer handle and task, or a
-  gate the next reattach waits on. There is also no writer-side fence on
-  `ReattachInsert` yet.
+- **A scope retirement is not durable until the writer records its purge.**
+  A provider deletion (`ScopeDeleted` in
+  `crates/sync/src/engine/supervisor.rs`) and a quarantine
+  (`disable_scope` in `crates/sync/src/engine/recovery/scoped.rs`) retire a
+  scope in memory first; any change-cursor write already queued ahead of the
+  writer's purge - a reattach insert, a live `PersistEstablished`, an
+  acknowledgement that passed admission before the retirement - lands a
+  durable row, and a process exit before the purge keeps it for the next
+  attachment (a folder recreated under the same id resumes it). Not
+  reattach-specific; a writer-side check on the request cannot close it, since
+  the retirement can land during the store write. Closing it needs the
+  retirement made durable ahead of every queued write. Related: a quarantine's
+  `ScopeReset::Disable` owes no change-lane mark, so its refused delete leaves
+  a row of a retired lifecycle that ordinary reads and the next attach resume;
+  only a reattach claim is fenced from it (by lifecycle epoch).
+- **A reattach row whose delete the store refuses survives detach as a
+  resumable cursor.** A commit's delete of a row its cutover did not install
+  (`reattach_commit`) and an abort's rollback (`reattach_abort`), both in
+  `crates/sync/src/engine/writer/provisional.rs`, record the refusal only in
+  the writer's in-memory provisional map; neither owes a change-lane purge
+  mark, so after detach the next attachment's preflight resumes a row no
+  installed topology stood behind (a skipped or retired scope's, or a
+  never-installed replacement's). A plausible fix: the writer owes a
+  change-lane mark before such a delete, as a restart reset does, so the
+  settle-before-read rule covers it. Reported by a cold review of the
+  reattach drop-verdict change; predates it.
+- **A reattach can cut over after detach gave up waiting for it.** A replacement
+  whose scopes all stage (purge, reader or capacity waits) and that then stalls
+  in `link_discovered_memberships`
+  (`crates/sync/src/engine/reattach/transaction.rs`) can outlast detach's
+  reopen-lock wait; detach closes the old account, and the reattach later swaps
+  into the removed slot without a shutdown check, leaving the replacement with
+  no close owner and reporting success. Reported by a cold review of the
+  reattach drop-verdict change; not reproduced. The same exposure predates it
+  for every staged wait; that change added one more trigger (a resume read's
+  refused purge, which used to fail the attempt before membership discovery).
+- **An `AlreadyPersisted` acknowledgement can promote a provisional row past a
+  retirement or a pending cutover verdict.** The no-write promotion
+  (`ProvisionalRow::holds` in `crates/sync/src/engine/writer/provisional.rs`,
+  used from `crates/sync/src/engine/writer/acknowledge.rs`) checks the row is
+  byte-equal and not refused, but its claim lookup and the promotion are
+  separate steps: a retirement between them, or a dropped committed reattach
+  whose verdict (deleting a row its cutover did not install) is still posted,
+  lets the replay strip provisional ownership first, so the verdict or the
+  attempt's abort no longer deletes the row. Reported by the codex spar of the
+  reattach drop-verdict change; not reproduced.
 - **Two standalone `InventoryFusion` walks of one scope can overwrite each
   other's terminal cursor.** `crates/sync/src/multiplexer/fusion.rs` (`run`,
   `run_with_broadcast`, `run_resume_with_broadcast` take no establishment
@@ -605,17 +633,6 @@ Narrow edge cases, audits with no known defect, and design work.
   (`WatchEvent` or `SinkPush` side) while keeping the unattributed door;
   sampling the current generation at push time was rejected, since it labels
   an old event with the new identity.
-- **A refused change-lane purge still fails a reattach for the whole
-  account.** Initial attach now classifies a refused settle per scope
-  (`WriterRequest::GetChangeCursorClassified`, `ChangeRead::PurgeBlocked`)
-  and parks the folder for a retry, but a reattach's resume read
-  (`reattach_scope_step` in `crates/sync/src/engine/reattach/transaction.rs`)
-  still maps the settle failure to `Fail`, failing the replacement and
-  spending `restart_account`'s budget, which can pause the account. Only for
-  a mark the slot does not already record (a folder absent from initial
-  discovery, say); a scope attach blocked is staged as a restart through its
-  slot record. The fix is the same classified read there, staging the scope
-  as a purge wait instead of failing.
 - **A deletion purge is lost at detach when the store refuses every write.**
   The deletion attempts both deletes even when its ledger write fails (and
   from an unloaded writer), writes the ledger once more to release the
