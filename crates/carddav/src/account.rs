@@ -379,7 +379,7 @@ impl CardDavAccount {
                 )
                 .map(|card| vec![card])
             },
-            keep,
+            |cards| cards.into_iter().filter(|card| keep(card)).collect(),
             |card| card.native_id.as_str(),
         )
         .await

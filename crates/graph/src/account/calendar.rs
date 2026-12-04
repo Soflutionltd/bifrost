@@ -126,8 +126,8 @@ pub(crate) async fn events_in_range(
                 .mailboxes.primary()
                 .api_url(&format!(
                     "{prefix}/calendars/{calendar}/calendarView?startDateTime={}&endDateTime={}&$select={EVENT_SELECT}&$top={}",
-                    bifrost_net::url::encode_query_value(range.start.value()),
-                    bifrost_net::url::encode_query_value(range.end.value()),
+                    bifrost_net::url::encode_query_value(&graph_range_bound(&range.start)),
+                    bifrost_net::url::encode_query_value(&graph_range_bound(&range.end)),
                     range.limit.unwrap_or(250).clamp(1, 250)
                 ))
                 .map_err(|error| into_error(error, operation))?
@@ -204,6 +204,7 @@ pub(crate) async fn create(
         AccountOperation::EventCreate,
         Some(&event.start),
         Some(&event.end),
+        event.is_all_day(),
     )?;
     validate_event_create_timezones(&event)?;
     let calendar_id = event.calendar_id.0.clone();
@@ -284,6 +285,7 @@ fn reject_unusable_write_times(
     operation: AccountOperation,
     start: Option<&EventTime>,
     end: Option<&EventTime>,
+    all_day: bool,
 ) -> Result<(), AccountError> {
     if start.is_some_and(is_blank_time) {
         return Err(graph_error::invalid_argument_account_error(
@@ -309,16 +311,82 @@ fn reject_unusable_write_times(
             })?;
         }
     }
-    if let (Some(start), Some(end)) = (start, end.filter(|end| !end.is_unspecified())) {
-        start.validate_end(end).map_err(|_| {
-            graph_error::invalid_argument_account_error(
+    // An all-day write sends only each bound's date, so the pass of a
+    // repeated hour is not on the wire.
+    for (field, time) in [("start", start), ("end", end)] {
+        if !all_day && time.is_some_and(wall_clock_loses_instant) {
+            return Err(unsupported_error(
                 operation,
-                "end",
-                "Graph event end must follow start in the same time domain",
-            )
-        })?;
+                format!(
+                    "Graph event `{field}` falls in the repeated hour of a daylight-saving change \
+                     in its time zone; a Graph dateTime names that wall clock's earlier hour"
+                ),
+            ));
+        }
+    }
+    if let (Some(start), Some(end)) = (start, end.filter(|end| !end.is_unspecified())) {
+        resolve_bound(start)
+            .validate_end(&resolve_bound(end))
+            .map_err(|_| {
+                graph_error::invalid_argument_account_error(
+                    operation,
+                    "end",
+                    "Graph event end must follow start in the same time domain",
+                )
+            })?;
     }
     Ok(())
+}
+
+/// A calendarView window bound. A bound that names an instant (an explicit
+/// offset, a zoned wall clock this crate or another provider resolved) is
+/// sent as that instant in UTC: Graph reads a zoneless `startDateTime` as
+/// UTC, so the bare wall clock of an Oslo bound would query a window two
+/// hours off. Any other bound is sent as spelled.
+fn graph_range_bound(time: &EventTime) -> String {
+    match resolve_bound(time).resolved_instant() {
+        Some(at) => jiff::tz::Offset::UTC
+            .to_datetime(at)
+            .strftime("%Y-%m-%dT%H:%M:%S%.fZ")
+            .to_string(),
+        None => time.value().to_owned(),
+    }
+}
+
+/// A bound with the instant its zone gives it, so a pair orders by instant
+/// however each bound was spelled. A floating wall clock is read in UTC, the
+/// zone this crate sends beside it (`graph_time_zone`) and the one Graph reads
+/// a zoneless window bound in.
+fn resolve_bound(time: &EventTime) -> EventTime {
+    let time = match time.kind() {
+        bifrost_types::EventTimeKind::Floating(_) => {
+            time.clone().with_timezone(Some("UTC".to_owned()))
+        }
+        _ => time.clone(),
+    };
+    match time
+        .timezone()
+        .and_then(crate::calendar::time_zone::resolve_time_zone)
+    {
+        Some(zone) => time.resolved_in(&zone),
+        None => time,
+    }
+}
+
+/// Whether a zoned wall clock carries an instant (attached by the provider
+/// that projected it, such as an end in the second pass of a fall-back hour)
+/// that the same wall clock, sent as a Graph `dateTime` in its zone, would
+/// not name. Graph resolves a repeated wall clock to the earlier hour, so
+/// such a value is refused rather than written an hour early.
+fn wall_clock_loses_instant(time: &EventTime) -> bool {
+    let (bifrost_types::EventTimeKind::Zoned(local), Some(at)) =
+        (time.kind(), time.resolved_instant())
+    else {
+        return false;
+    };
+    time.timezone()
+        .and_then(crate::calendar::time_zone::resolve_time_zone)
+        .is_some_and(|zone| zone.to_timestamp(local).ok() != Some(at))
 }
 
 fn validate_event_create_timezones(event: &EventCreate) -> Result<(), AccountError> {
@@ -362,7 +430,12 @@ pub(crate) async fn update(
     if let Some(calendar) = &patch.calendar_id {
         public::reject_calendar(calendar, operation)?;
     }
-    reject_unusable_write_times(operation, patch.start.as_ref(), patch.end.as_ref())?;
+    reject_unusable_write_times(
+        operation,
+        patch.start.as_ref(),
+        patch.end.as_ref(),
+        patch.is_all_day == Some(true),
+    )?;
     validate_event_patch_timezones(&patch)?;
     if let Some(status) = patch.status {
         reject_unwritable_status(status, operation)?;
@@ -1953,6 +2026,32 @@ mod tests {
         );
         assert_eq!(graph_time_zone(Some("America/Unknown")), "UTC");
         assert_eq!(graph_time_zone(None), "UTC");
+    }
+
+    #[test]
+    fn a_second_pass_wall_clock_is_refused_and_mixed_shapes_order_by_instant() {
+        let op = AccountOperation::EventUpdate;
+        let start = EventTime::from_observed("2026-10-25T02:45:00", Some("Europe/Oslo".into()));
+        let second_pass = EventTime::zoned_at(
+            "2026-10-25T02:15:00".parse().unwrap(),
+            "Europe/Oslo",
+            "2026-10-25T01:15:00Z".parse().unwrap(),
+        );
+        let error = reject_unusable_write_times(op, Some(&start), Some(&second_pass), false)
+            .expect_err("a Graph dateTime cannot carry the second pass");
+        assert!(matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::Unsupported(_)
+        ));
+        let offset = EventTime::from_observed("2026-06-02T10:00:00Z", Some("Europe/Oslo".into()));
+        let end = EventTime::from_observed("2026-06-02T13:00:00", Some("Europe/Oslo".into()));
+        assert!(reject_unusable_write_times(op, Some(&offset), Some(&end), false).is_ok());
+        let early = EventTime::from_observed("2026-06-02T11:30:00", Some("Europe/Oslo".into()));
+        assert!(reject_unusable_write_times(op, Some(&offset), Some(&early), false).is_err());
+        // A floating end goes out in UTC, so 12:00 is before 15:00 Oslo (13:00Z).
+        let afternoon = EventTime::from_observed("2026-06-02T15:00:00", Some("Europe/Oslo".into()));
+        let floating = EventTime::from_observed("2026-06-02T12:00:00", None);
+        assert!(reject_unusable_write_times(op, Some(&afternoon), Some(&floating), false).is_err());
     }
 
     #[test]

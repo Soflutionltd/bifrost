@@ -63,6 +63,11 @@ pub(crate) fn events_in_range(
     range: EventRange,
 ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
     Box::pin(async move {
+        // Named window bounds are resolved once, so the wire filter and the
+        // post-hydration guard read the same instants.
+        let mut range = range;
+        range.start = resolve_bound(range.start);
+        range.end = resolve_bound(range.end);
         let filter = range_filter(&range)?;
         let criteria = super::page_cursor::walk_criteria(&filter);
         let cursor = CalendarPages::decode_page_cursor(

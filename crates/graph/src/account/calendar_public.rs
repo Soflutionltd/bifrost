@@ -114,6 +114,11 @@ struct Position {
     // Integer 100ns ticks preserve Exchange date-time precision. Both children
     // include the split boundary; stable instance ids deduplicate overlap.
     windows: Vec<(i64, i64)>,
+    /// The query's bounds in ticks. Two passes of a fall-back hour share a
+    /// wall clock and zone, so the spelled bounds alone cannot tell a cursor
+    /// begun on one from a query on the other. Absent in older cursors.
+    #[serde(default)]
+    bounds: Option<(i64, i64)>,
     seen: BTreeSet<String>,
     ready: Vec<String>,
     requests: u32,
@@ -126,7 +131,10 @@ fn ticks(time: &EventTime, op: AccountOperation) -> Result<i64, AccountError> {
             "public CalendarView needs valid start/end instants and a resolvable zone",
         )
     };
-    let instant = match time.instant() {
+    // An instant the bound already names (an explicit offset, or one a
+    // provider attached to a zoned wall clock, such as the second pass of a
+    // fall-back hour) is the boundary itself.
+    let instant = match time.resolved_instant() {
         Some(instant) => instant,
         None => {
             let local = time.local_datetime().ok_or_else(invalid)?;
@@ -183,6 +191,7 @@ pub(super) async fn range(
             || p.end != query.end.value()
             || p.start_zone.as_deref() != query.start.timezone()
             || p.end_zone.as_deref() != query.end.timezone()
+            || p.bounds.is_some_and(|bounds| bounds != (start, end))
             || (p.windows.is_empty() && p.ready.is_empty())
             || p.windows
                 .iter()
@@ -203,6 +212,7 @@ pub(super) async fn range(
             start_zone: query.start.timezone().map(str::to_owned),
             end_zone: query.end.timezone().map(str::to_owned),
             windows: vec![(start, end)],
+            bounds: Some((start, end)),
             seen: BTreeSet::new(),
             ready: Vec::new(),
             requests: 0,

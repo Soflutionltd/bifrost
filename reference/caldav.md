@@ -434,12 +434,30 @@ its scope and action.
   adds both parts on the wall clock; an instant start adds both as elapsed
   time. The duration grammar is the strict RFC one (bifrost-types
   `recurrence_dates::RfcDuration::parse`): a negative or malformed duration, or a time part on a
-  DATE start, projects no end. Known limit: the end is a bare wall clock, so
-  one in the second occurrence of a fall-back hour reads as the first. A patch
-  that echoes the projected end unchanged over an unchanged start keeps the
-  stored `DURATION` instead of materialising that wall clock as `DTEND`
+  DATE start, projects no end. A DTSTART or DTEND under a TZID the tz
+  database knows projects with the instant it names attached
+  (`EventTime::resolved_instant`, compatible resolution), and a DURATION end
+  with the exact instant it lands on, so one in the second pass of a
+  fall-back hour stays the second pass. The resource's own VTIMEZONE is not
+  evaluated: these instants are the tz database's, as every TZID resolution in
+  this crate is. A patch that echoes the projected end unchanged over an
+  unchanged start keeps the stored `DURATION` instead of materialising it as
+  `DTEND`, so a nominal day keeps following DST in later occurrences
   (`an_echoed_end_keeps_the_stored_duration`); an explicit end change removes
-  DURATION before emitting DTEND. A resource with no VEVENT
+  DURATION before emitting DTEND. An end whose instant is the later pass of a
+  repeated hour (attached or explicit) has no DTEND under its TZID, since a
+  repeated wall clock resolves to its earlier pass, so the writer (create,
+  patch and reply alike) emits it as an exact positive `DURATION` from the
+  instant the written DTSTART resolves to; with a start whose instant is not
+  known here (floating, unknown zone) it stays refused as a repeated hour
+  (`a_second_pass_end_is_written_as_an_exact_duration`). Ordering: two wall
+  clocks under the same TZID are ordered by wall clock, as the server reads
+  them through the resource's VTIMEZONE (a pair across a spring-forward gap the
+  resource's zone lacks stays valid), unless one carries the second pass; any
+  other pair is ordered by instant, so an explicit-instant start pairs with a
+  zoned end. A stored DURATION retained under a moved start is not ordered
+  against the stale projected end, while a start turned into a date is (an
+  hour DURATION under a DATE start is no valid end). A resource with no VEVENT
   (a VTODO or VJOURNAL sharing the collection) maps to
   `NotFound(Calendar)` for `event_get`/`event_update` - stamped with an
   acknowledged attempt, since it is read out of the server's answer, and scoped
@@ -726,10 +744,21 @@ Supported calendar primitives:
   an upper bound on the items, not a count of them. A short or empty page that
   still carries a cursor is normal.
   `EventRange::new(calendar_id, start, end)` constructs an unlimited first
-  window without validating provider time forms. The local guard is
-  `EventRange::admits`, shared with JMAP. It compares
-  explicit nonrecurring instant intervals, retaining recurring masters (RRULE
-  or RDATE), floating times and unknown ends for the provider's decision.
+  window without validating provider time forms. A window bound under a zone
+  the tz database knows is resolved once and the same instant feeds the
+  server filter and the local guard; the wire's whole-second end rounds up.
+  The local guard is `EventRange::admits`, shared with JMAP, run over each
+  resource's projected events together (`select_range_resource`): a resource
+  is kept whole, a recurring master with every override VEVENT it holds, when
+  any of them is admitted, and dropped whole otherwise. Filtering an override
+  that moved out of the window while keeping its master would let a consumer's
+  expansion put the meeting back at its original slot. The guard here reads
+  only explicit offsets, never the tz-database instants attached to TZID wall
+  clocks: the server selected the resource through its own VTIMEZONE, which
+  can disagree, and a meeting it returned is not dropped on that guess. It
+  compares explicit nonrecurring instant intervals, retaining recurring masters
+  (RRULE or RDATE), floating and zoned times and unknown ends for the
+  provider's decision.
   UNTIL bounds occurrence starts, not ends, and explicit dates can extend a
   series. Without recurrence expansion a listing fallback can include extra
   candidates; discarding a matching meeting would be worse for a calendar user.
@@ -882,7 +911,11 @@ Supported calendar primitives:
   rebased destination is what the rest of the relocation addresses. Only 405 and
   501 mean "no MOVE support"; 412 (destination occupied, or the source no longer
   matching the MOVE's `If-Match`; the answer does not say which, and both are
-  `ConcurrencyConflict`) and 502 (destination refused) stay real errors.
+  `ConcurrencyConflict`) and 502 (destination refused) stay real errors. A
+  207 Multi-Status (RFC 4918 section 9.9.4) whose body names a failed member
+  is that member's refusal, classified by its own status, not a committed
+  move; a 207 naming only successes moves. A 207 whose body cannot be read
+  still counts as moved.
 
   **A move with edits never overwrites a concurrent edit.** The edits were
   built from the fetched body, so they may only replace that exact body. The

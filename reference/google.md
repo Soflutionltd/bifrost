@@ -934,7 +934,13 @@ into its aggregate `Page` rather than zeroing the lane. The shared typed start
 owns `is_all_day()`, including a cancelled instance whose effective start comes
 from `originalStartTime.date`. No independent bool can contradict that date.
 Write and range guards inspect shared parsed kinds, and paired write bounds use
-the shared compatible-shape and exclusive-end validation. Calendar update
+the shared compatible-shape and exclusive-end validation, each bound first
+resolved in its IANA `timeZone` so the pair orders by instant however it was
+spelled. A zoned bound carrying an instant another provider attached (an end in
+the second pass of a fall-back hour, read from JMAP or CalDAV) is written as
+that instant with its offset in the zone (UTC when a historical offset has
+seconds), since Google reads a bare `dateTime` compatibly and would move it to
+the first pass; a range bound carrying one is sent as its UTC instant. Calendar update
 uses `events.move` when `EventPatch.calendar_id` targets a different
 calendar, then applies any remaining field patch against the destination.
 Patch-local validation runs before the move, so a patch that could never

@@ -873,16 +873,37 @@ also construct valid bounds. `value()` retains the original spelling, including
 offset and fractional precision; `timezone()` retains unknown provider TZIDs.
 `kind()`, `instant()` and `local_datetime()` read the parsed state without
 repeating provider-local shape grammars. A named timezone is an annotation,
-not proof that the local time resolves uniquely in an IANA database.
+not proof that the local time resolves uniquely in an IANA database: parsing
+never resolves one.
+
+A zoned wall clock can also carry the instant it names, attached by the
+provider that resolved it: `resolved_in(zone)` attaches the compatible
+resolution (a fold takes the earlier pass, a gap moves forward, the RFC 5545
+and RFC 8984 rule), and `zoned_at(local, zone, at)` attaches an instant the
+provider computed, such as a duration end in the second pass of a fall-back
+hour, which its bare wall clock would name as the first. `resolved_instant()`
+is that instant or an explicit offset's; `instant()` stays the explicit offset
+only, the "caller spelled an instant" signal writers key on. Equality includes
+the attached instant, so the two passes of a repeated hour are different
+values. `with_timezone` drops it on a zone change, `converted` on a date turned
+timed, and `without_resolution()` strips it for a decision that must not rest
+on the provider's zone rules. Which rules a zone name stands for is the
+provider's knowledge (the tz database, a Windows name map, a resource's own
+VTIMEZONE), which is why the type does not resolve names itself.
 
 `from_observed` additionally preserves Unspecified and Invalid observations.
 These let a consumer inspect a tombstone or edit metadata on a damaged meeting
 without fabricating a time. Writers validate touched bounds; an untouched
 malformed bound must not prevent an unrelated scalar patch. Empty-end policy
 remains provider-specific. `validate_end` owns compatible bound shapes and
-ordering: a date-only end is exclusive and must be later than the start; an
-explicit timed instant may have equal bounds. Local times in different named
-zones are not ordered by their wall clocks.
+ordering: a date-only end is exclusive and must be later than the start, and a
+date never pairs with a timed bound. Timed bounds that both name an instant
+(explicit or attached) are ordered by instant and may be equal. Without
+instants, two floating clocks, or two clocks (an explicit offset counting its
+own) under the same unresolved named zone, are ordered by wall clock; an
+explicit instant never pairs with a floating clock or with a zoned clock
+nobody resolved. Local times in different zones nobody resolved are not
+ordered here: a provider resolves the bounds it writes before calling this.
 
 `CalendarEvent::is_all_day()` and `EventCreate::is_all_day()` derive their
 answer from the typed start. Neither payload stores a sibling flag.
@@ -908,9 +929,10 @@ provider query boundaries retain responsibility for supported time forms.
 
 `EventRange::admits` is the shared defensive guard used by CalDAV and JMAP
 range reads after provider selection. It rejects provably disjoint timed,
-nonrecurring intervals with explicit offset-bearing bounds and ends. Ends are
-exclusive; an explicit zero-length event includes the window start and excludes
-its end. It retains all-day dates, floating local times, unknown or malformed
+nonrecurring intervals whose bounds and ends all name instants
+(`resolved_instant`: explicit offsets, and zoned clocks a provider resolved).
+Ends are exclusive; a zero-length event includes the window start and excludes
+its end. It retains all-day dates, floating and unresolved zoned local times, unknown or malformed
 ends and recurring masters (RRULE or RDATE), because this seam cannot reproduce
 the provider's timezone and recurrence matching. UNTIL limits occurrence starts,
 not their ends, and explicit dates can extend a series. Calendar users expect

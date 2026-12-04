@@ -631,7 +631,15 @@ all-day inference or `isAllDay`, so an echoed event leaves the stored end
 alone. Shared `EventTime` values own parsed dates, local times and instants;
 the create payload and returned event derive `is_all_day()` from their starts.
 Malformed touched bounds and incompatible or reversed bound pairs are refused
-through shared validation before I/O. An explicit patch `is_all_day` remains a
+through shared validation before I/O, each bound first resolved in its zone
+(a floating one in UTC, the zone written beside it) so the pair orders by
+instant. A timed zoned bound carrying an instant its wall clock does not
+resolve to (the second pass of a fall-back hour, attached by another provider)
+is refused `Unsupported`: a Graph `dateTime` names that wall clock's earlier
+hour. A REST `calendarView` window bound that names an instant (explicit, or
+a zoned clock resolved in its zone) is sent as that UTC instant, since Graph
+reads a zoneless bound as UTC; the public-folder CalendarView reads the same
+instant. An explicit patch `is_all_day` remains a
 conversion request; otherwise supplied typed bounds determine `isAllDay`.
 Graph and public-folder EWS reads retain provider timezone names, while range
 and recurrence writers consume the shared parsed clock rather than re-parsing
@@ -788,7 +796,9 @@ doors; they do not claim a live-server round trip.
 CalendarView has no offset. A non-final response or one reaching the requested
 250-row cap is discarded and its time window bisected, left child first.
 Both children share the split boundary. The versioned JSON cursor binds the
-native folder, original start/end strings and zones, pending windows, accepted
+native folder, original start/end strings and zones, the bounds' ticks (the
+two passes of a fall-back hour share a string and zone; a cursor without
+ticks, from before they were bound, is checked as before), pending windows, accepted
 instance ids awaiting delivery, seen ids and cumulative request count. Stable
 native instance ids deduplicate events spanning multiple windows. Accepted
 ids drain in caller-sized pages without repeating FindItem, and are hydrated

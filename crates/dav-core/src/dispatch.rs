@@ -927,6 +927,22 @@ impl DavDispatch {
             request = request.header(reqwest::header::IF_MATCH, value);
         }
         let response = self.send_raw_request(request, operation).await?;
+        // RFC 4918 section 9.9.4: a 207 reports a MOVE that failed for some
+        // member, and a server may answer one even for a single resource. An
+        // Outlook user whose move the server refused expects the item where it
+        // was and an error, never a "moved" pointing at a destination that may
+        // not exist, so a 207 naming a failed member is that member's refusal.
+        if response.status == StatusCode::MULTI_STATUS
+            && let Some(status) = move_member_failure(&response.body)
+        {
+            return Err(item_status_error(
+                response.retry_after,
+                operation,
+                status,
+                response.body,
+                self.protocol,
+            ));
+        }
         if response.status.is_success() {
             let served = response.url.as_str();
             let moved_to = if served == from {
@@ -1078,6 +1094,36 @@ impl HopPolicy for DavHopPolicy {
             crate::DavHref::from_url(url.clone()).map_err(|detail| self.local(detail))?;
         Ok(())
     }
+}
+
+/// The first failed member status a MOVE's 207 body reports, read the way the
+/// listing lanes read a member (`ResponseParts::member_status_code`: a
+/// response-level code wins). A failure read before a malformed tail still
+/// counts. `None` for a body naming no failure, one that cannot be parsed, or
+/// one whose failure carries no readable code: the 2xx class of the answer
+/// then stands, as it did before the body was read.
+fn move_member_failure(body: &str) -> Option<StatusCode> {
+    #[derive(Default)]
+    struct NoProps;
+    impl crate::multistatus::PropSet for NoProps {
+        fn commit_from(&mut self, _staged: Self) {}
+    }
+    #[derive(Default)]
+    struct Failures(Option<u16>);
+    impl crate::multistatus::MultiStatusSink for Failures {
+        type Props = NoProps;
+        fn finish_response(&mut self, parts: &crate::multistatus::ResponseParts<NoProps>) {
+            if self.0.is_none() {
+                self.0 = parts
+                    .member_status_code()
+                    .filter(|code| !(200..300).contains(code));
+            }
+        }
+    }
+    let mut failures = Failures::default();
+    // A malformed document reads as no failure beyond what was already read.
+    let _ = crate::multistatus::parse_multistatus(body, &mut failures);
+    failures.0.and_then(|code| StatusCode::from_u16(code).ok())
 }
 
 /// Re-express `destination` against the URL the source was redirected to.
@@ -1589,6 +1635,40 @@ mod tests {
             reconciles(&error),
             "a dropped MOVE must reconcile against the destination: {:?}",
             error.recovery()
+        );
+    }
+
+    /// BITES the 207 MOVE: a Multi-Status naming a failed member is that
+    /// member's refusal, not a committed move. A 207 naming only successes
+    /// still moves.
+    #[tokio::test]
+    async fn a_move_answered_207_with_a_failed_member_is_refused() {
+        let multistatus = |status: &str| Canned::Response {
+            status: StatusCode::MULTI_STATUS,
+            headers: HeaderMap::new(),
+            body: Bytes::from(format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/cal/a/one.ics</d:href><d:status>HTTP/1.1 {status}</d:status></d:response></d:multistatus>"#
+            )),
+        };
+        let script = dav_script([multistatus("423 Locked"), multistatus("201 Created")]);
+        let dispatch = scripted_dispatch(scripted_dav_net(&script));
+        let (from, to) = (
+            format!("{BASE}/cal/a/one.ics"),
+            format!("{BASE}/cal/b/one.ics"),
+        );
+        let relocate = || dispatch.move_resource(&from, &to, None, AccountOperation::EventUpdate);
+        let error = relocate().await.expect_err("a refused member is no move");
+        assert_eq!(
+            error.diagnostics().status,
+            Some(423),
+            "the member's own status classifies it: {error:?}"
+        );
+        assert_eq!(
+            relocate()
+                .await
+                .expect("a 207 of successes moves")
+                .as_deref(),
+            Some(format!("{BASE}/cal/b/one.ics").as_str())
         );
     }
 

@@ -422,7 +422,7 @@ fn master_from_jmap(
         )));
     }
     let timezone = event.time_zone().as_value().map(ToString::to_string);
-    let raw_end = end_from_start_duration(
+    let (start, end) = projected_times(
         raw_start,
         duration.as_str(),
         is_all_day,
@@ -434,23 +434,6 @@ fn master_from_jmap(
                 .into(),
         ))
     })?;
-    // Keep the provider's all-day mode even without a start: the user should
-    // still see an all-day row, without a fabricated date.
-    let start = EventTime::from_observed(
-        shared_time_from_jmap(raw_start, is_all_day),
-        timezone.clone(),
-    )
-    .converted(is_all_day);
-    // An absent `duration` is RFC 8984's `PT0S`, a real zero-length end; only
-    // an event with no `start` to measure from has no end at all.
-    let end = Some(
-        EventTime::from_observed(
-            shared_time_from_jmap(&raw_end, is_all_day),
-            timezone.clone(),
-        )
-        .converted(is_all_day),
-    )
-    .filter(|end| !end.value().is_empty());
     if let Some(dates) = event.excluded_dates() {
         exdate.extend(dates.keys().cloned());
     }
@@ -493,6 +476,106 @@ fn master_from_jmap(
         html_link: None,
         raw_ical: None,
     })
+}
+
+/// The shared start and end a JSCalendar `start`, `duration`, `showWithoutTime`
+/// and `timeZone` project to, or `None` when the end cannot be computed.
+///
+/// A timed wall clock in a zone the tz database knows carries the instant it
+/// names (`timeZone` is an IANA name by RFC 8984): the start its compatible
+/// resolution, the end the exact instant the duration lands on. That is what
+/// lets an end in the second pass of a fall-back hour (Oslo 02:45 plus PT30M
+/// is the second 02:15) survive a read-modify-write, and the range guard
+/// compare a zoned row at all. An empty start projects the shared empty time
+/// and no end.
+fn projected_times(
+    raw_start: &str,
+    duration: &str,
+    is_all_day: bool,
+    timezone: Option<&str>,
+) -> Option<(EventTime, Option<EventTime>)> {
+    let raw_end = end_from_start_duration(raw_start, duration, is_all_day, timezone)?;
+    let zone = known_zone(timezone);
+    // Keep the provider's all-day mode even without a start: the user should
+    // still see an all-day row, without a fabricated date.
+    let start = EventTime::from_observed(
+        shared_time_from_jmap(raw_start, is_all_day),
+        timezone.map(str::to_owned),
+    )
+    .converted(is_all_day);
+    let start = match &zone {
+        Some(zone) => start.resolved_in(zone),
+        None => start,
+    };
+    // An absent `duration` is RFC 8984's `PT0S`, a real zero-length end; only
+    // an event with no `start` to measure from has no end at all.
+    let end = EventTime::from_observed(
+        shared_time_from_jmap(&raw_end, is_all_day),
+        timezone.map(str::to_owned),
+    )
+    .converted(is_all_day);
+    let end = match (&zone, end.kind(), timezone) {
+        (Some(zone), EventTimeKind::Zoned(local), Some(name)) => {
+            let exact = start
+                .local_datetime()
+                .and_then(|start| local_end_at(start, duration, zone));
+            match exact {
+                Some(at) => EventTime::zoned_at(local, name, at),
+                None => end.resolved_in(zone),
+            }
+        }
+        _ => end,
+    };
+    Some((start, Some(end).filter(|end| !end.value().is_empty())))
+}
+
+/// The exact instant a timed JSCalendar duration lands on from `start` in
+/// `zone`: whole days on the wall clock, compatibly resolved, then the time
+/// part as elapsed time.
+fn local_end_at(start: civil::DateTime, duration: &str, zone: &TimeZone) -> Option<Timestamp> {
+    let (days, exact) = duration
+        .parse::<CalendarDuration>()
+        .ok()?
+        .nominal_days_and_exact()?;
+    let anchor = start.checked_add(Span::new().try_days(days).ok()?).ok()?;
+    resolve_wall(anchor, Some(zone))?.checked_add(exact).ok()
+}
+
+/// A write-side bound with the instant its zone gives it, when the tz
+/// database knows the zone and the bound carries none yet. Range bounds and
+/// both halves of a written pair go through here, so the wire query, the guard
+/// and the ordering check all read the same instant.
+pub(super) fn resolve_bound(time: EventTime) -> EventTime {
+    match known_zone(time.timezone()) {
+        Some(zone) => time.resolved_in(&zone),
+        None => time,
+    }
+}
+
+/// Whether two bounds say the same thing on the wire: the same mode, wall
+/// clock and zone, and the same instant once each is resolved. A caller that
+/// rebuilt a read's bounds from their wall clock and zone matches the read; a
+/// rebuilt second-pass end does not (it resolves to the first pass), and that
+/// is a real edit.
+fn same_time(left: &EventTime, right: &EventTime) -> bool {
+    let left = resolve_bound(left.clone());
+    let right = resolve_bound(right.clone());
+    left.is_all_day() == right.is_all_day()
+        && left.local_datetime() == right.local_datetime()
+        && left.timezone() == right.timezone()
+        && left.resolved_instant() == right.resolved_instant()
+}
+
+/// Whether a resolved zoned bound names an instant its own wall clock, written
+/// in its zone, would not: the second pass of a fall-back hour (or an
+/// attachment that disagrees with the tz database). JSCalendar resolves the
+/// written wall clock compatibly, so such a value cannot go on the wire as a
+/// `start`.
+fn wall_clock_loses_instant(time: &EventTime) -> bool {
+    let (EventTimeKind::Zoned(local), Some(at)) = (time.kind(), time.resolved_instant()) else {
+        return false;
+    };
+    known_zone(time.timezone()).is_some_and(|zone| resolve_wall(local, Some(&zone)) != Some(at))
 }
 
 pub(super) fn recurrence_from_jmap(
@@ -543,6 +626,11 @@ pub(super) fn jmap_create_from_event(
 pub(super) struct EventContext {
     pub(super) start: Option<EventTime>,
     pub(super) is_all_day: bool,
+    /// The stored event's projected start, end and all-day mode, when the
+    /// update read it. A patch whose time fields equal these is an echo of
+    /// the read, and leaves the stored `start`, `timeZone` and `duration`
+    /// alone rather than re-deriving a duration from the two bounds.
+    pub(super) stored_times: Option<(EventTime, Option<EventTime>, bool)>,
     /// The current event's owner-roled `participants` entries, keyed as the
     /// server stores them. `EventPatch.attendees` describes only attendees,
     /// but JSCalendar keeps the organizer in the same `participants` map, so
@@ -616,12 +704,28 @@ pub(super) fn event_context_from_patch(
         .unwrap_or(false);
     let start = patch.start.clone().or_else(|| {
         current.map(|event| {
-            EventTime::from_observed(
-                shared_time_from_jmap(event.start().unwrap_or_default(), is_all_day),
-                event.time_zone().as_value().map(ToString::to_string),
+            resolve_bound(
+                EventTime::from_observed(
+                    shared_time_from_jmap(event.start().unwrap_or_default(), is_all_day),
+                    event.time_zone().as_value().map(ToString::to_string),
+                )
+                .converted(is_all_day),
             )
-            .converted(is_all_day)
         })
+    });
+    let stored_times = current.and_then(|event| {
+        let stored_all_day = event.show_without_time().unwrap_or(false);
+        let (start, end) = projected_times(
+            event.start().unwrap_or_default(),
+            event.duration().unwrap_or("PT0S"),
+            stored_all_day,
+            event
+                .time_zone()
+                .as_value()
+                .map(ToString::to_string)
+                .as_deref(),
+        )?;
+        Some((start, end, stored_all_day))
     });
     let owner_participants = current
         .and_then(JmapCalendarEvent::participants)
@@ -639,6 +743,7 @@ pub(super) fn event_context_from_patch(
     EventContext {
         start,
         is_all_day,
+        stored_times,
         owner_participants,
     }
 }
@@ -702,7 +807,23 @@ pub(super) fn jmap_patch_from_event_patch(
     validate_start(patch.start.as_ref(), context.is_all_day, operation)?;
     let end_is_blank = patch.end.as_ref().is_some_and(is_blank_time);
     let end = patch.end.as_ref().filter(|end| !is_blank_time(end));
+    // A read-modify-write that sends the read's own bounds back changes no
+    // time field. Re-deriving the duration from them would re-encode it: a
+    // stored `PT24H` comes back `P1D`, and later occurrences of the series
+    // shift an hour across a DST change. The update's pre-read supplies the
+    // stored projection and pins the /set to that read's state.
+    let echoed = match (&patch.start, end, &context.stored_times) {
+        (Some(start), Some(end), Some((stored_start, Some(stored_end), stored_all_day))) => {
+            same_time(start, stored_start)
+                && same_time(end, stored_end)
+                && patch
+                    .is_all_day
+                    .is_none_or(|all_day| all_day == *stored_all_day)
+        }
+        _ => false,
+    };
     match (&patch.start, end) {
+        _ if echoed => {}
         (Some(start), Some(end)) => {
             let all_day = context.is_all_day;
             let value = event_duration(start, end, all_day, operation)?;
@@ -1692,46 +1813,11 @@ pub(super) fn event_duration(
     is_all_day: bool,
     operation: AccountOperation,
 ) -> Result<CalendarDuration, AccountError> {
-    // A wall-clock start is written with `start.timezone()` as the event
-    // `timeZone`, so its day anchors are taken in that zone (an explicit
-    // instant pair is exact seconds, whatever the zones); the end is resolved
-    // in its own zone
-    // when it names one, so a noon-Oslo to noon-New-York pair is six hours,
-    // not zero.
-    let zone = known_zone(start.timezone());
-    let end_zone = known_zone(end.timezone());
-    // A floating start has no time basis a zoned end could be measured
-    // against; the start would go on the wire floating, so any duration
-    // derived here would be invented.
-    let floating_start_zoned_end = matches!(start.kind(), EventTimeKind::Floating(_))
-        && matches!(end.kind(), EventTimeKind::Zoned(_));
+    let start_time = resolve_bound(start.clone());
     let effective_start = start.converted(is_all_day);
     let effective_end = end.converted(is_all_day);
-    let mut validate_pair = !is_all_day || start.instant().is_none() && end.instant().is_none();
     let start = parse_time(start, "start", is_all_day, operation)?;
-    let end = parse_time(end, "end", is_all_day, operation)?;
-    if !is_all_day && matches!((&start, &end), (Moment::Local(_), Moment::Local(_))) {
-        // Timed wall clocks are ordered by their resolved instants below: in
-        // a spring-forward gap an end written earlier on the wall clock can
-        // still be the later instant.
-        validate_pair = false;
-        if floating_start_zoned_end {
-            return Err(malformed_time(
-                operation,
-                "end",
-                "JMAP calendar event `end` names a time zone but `start` is floating".to_string(),
-            ));
-        }
-    }
-    if validate_pair {
-        effective_start.validate_end(&effective_end).map_err(|_| {
-            malformed_time(
-                operation,
-                "end",
-                "JMAP calendar event end must follow start in the same time domain".to_string(),
-            )
-        })?;
-    }
+    let end_moment = parse_time(end, "end", is_all_day, operation)?;
     let before_start = || {
         malformed_time(
             operation,
@@ -1751,6 +1837,14 @@ pub(super) fn event_duration(
             .parse::<CalendarDuration>()
             .map_err(|error| malformed_time(operation, "end", error.into()))
     };
+    if is_all_day {
+        if start_time.instant().is_none() && end.instant().is_none() {
+            effective_start
+                .validate_end(&effective_end)
+                .map_err(|_| same_domain(operation))?;
+        }
+        return days(start.date(), end_moment.date());
+    }
     let render = |days: i64, elapsed: jiff::SignedDuration| {
         if elapsed.is_negative() {
             return Err(before_start());
@@ -1774,7 +1868,6 @@ pub(super) fn event_duration(
         text.parse::<CalendarDuration>()
             .map_err(|error| malformed_time(operation, "end", error.into()))
     };
-    let seconds = |start: Timestamp, end: Timestamp| render(0, end.duration_since(start));
     let out_of_range = || {
         malformed_time(
             operation,
@@ -1783,13 +1876,12 @@ pub(super) fn event_duration(
         )
     };
     // RFC 8984 section 1.4.6, the inverse of `local_end`: as many whole days
-    // as land the start's wall clock, resolved in the event zone, at or before
-    // the end, then the exact time that remains. Subtracting the two wall
-    // clocks as if both were UTC would make an overnight event across a DST
-    // change an hour long or short on the server.
-    let local = |start: civil::DateTime, end: civil::DateTime| {
-        let zone = zone.as_ref();
-        let end_at = resolve_wall(end, end_zone.as_ref().or(zone)).ok_or_else(out_of_range)?;
+    // as land the written start's wall clock, resolved in `zone`, at or
+    // before the end, then the exact time that remains. Subtracting the two
+    // wall clocks as if both were UTC would make an overnight event across a
+    // DST change an hour long or short on the server. Without a zone the
+    // arithmetic is civil (both clocks read at UTC).
+    let local = |start: civil::DateTime, end_at: Timestamp, zone: Option<&TimeZone>| {
         let anchor = |days: i64| {
             let wall = start.checked_add(Span::new().try_days(days).ok()?).ok()?;
             resolve_wall(wall, zone)
@@ -1813,19 +1905,92 @@ pub(super) fn event_duration(
         };
         render(days, end_at.duration_since(anchor_at))
     };
-    if is_all_day {
-        return days(start.date(), end.date());
+    // Two explicit instants are exact seconds, whatever the zones: the
+    // writer refuses a start its wire clock cannot carry.
+    if let (Moment::Instant(start_at), Moment::Instant(end_at)) = (&start, &end_moment) {
+        effective_start
+            .validate_end(&effective_end)
+            .map_err(|_| same_domain(operation))?;
+        return render(0, end_at.duration_since(*start_at));
     }
-    match (start, end) {
-        (Moment::Date(start), Moment::Date(end)) => days(start, end),
-        (Moment::Instant(start), Moment::Instant(end)) => seconds(start, end),
-        (Moment::Local(start), Moment::Local(end)) => local(start, end),
-        _ => Err(malformed_time(
+    if let (Moment::Date(start), Moment::Date(end)) = (&start, &end_moment) {
+        effective_start
+            .validate_end(&effective_end)
+            .map_err(|_| same_domain(operation))?;
+        return days(*start, *end);
+    }
+    if matches!(start, Moment::Date(_)) || matches!(end_moment, Moment::Date(_)) {
+        return Err(malformed_time(
             operation,
             "end",
             "JMAP calendar event `start` and `end` must use the same time shape".to_string(),
-        )),
+        ));
     }
+    // The start goes on the wire as a wall clock in `wire_time_zone`; that
+    // clock, in that zone, is what the server measures the duration from.
+    let (start_wall, _) = jmap_time_from_shared(&start_time, false, operation)?;
+    let start_wall = start_wall.civil();
+    let named = |time: &EventTime| {
+        time.timezone()
+            .filter(|zone| !zone.is_empty())
+            .map(str::to_owned)
+    };
+    let start_zone = wire_time_zone(&start_time)
+        .filter(|zone| !zone.is_empty())
+        .map(str::to_owned);
+    // JSCalendar has one `timeZone` per event, so an end that names no zone
+    // of its own is read in the zone the start names. Only a zone the start
+    // names: the `Etc/UTC` an explicit start with none is written in is this
+    // crate's choice, and a floating end measured in it would be invented.
+    let end_zone = named(end).or_else(|| named(&start_time));
+    let zone = known_zone(start_zone.as_deref());
+    let end_time = resolve_bound(match named(end) {
+        Some(_) => end.clone(),
+        None => end.clone().with_timezone(end_zone.clone()),
+    });
+    // A real time basis on both sides: the start in a zone the tz database
+    // knows, the end an explicit instant or a wall clock resolved in its
+    // zone (a fall-back end keeps the pass its read attached).
+    if let (Some(zone), Some(end_at)) = (zone.as_ref(), end_time.resolved_instant()) {
+        return local(start_wall, end_at, Some(zone));
+    }
+    // Both bounds carry instants some provider resolved in a zone the tz
+    // database here lacks: exact seconds land the server on the same end
+    // whatever that zone's rules, where wall-clock arithmetic would not (a
+    // fall-back end would read as before its start).
+    if start_zone == end_zone
+        && let (Some(start_at), Some(end_at)) =
+            (start_time.resolved_instant(), end_time.resolved_instant())
+    {
+        return render(0, end_at.duration_since(start_at));
+    }
+    // A shared civil basis: both floating, or both in the same zone nobody
+    // knows, where each value keeps its own wall clock. Anything else (a
+    // floating start with a zoned end, or a known zone measured against an
+    // unknown one) has no common clock, and a duration derived from it
+    // would be invented.
+    if start_zone == end_zone
+        && zone.is_none()
+        && (start_zone.is_some() || end_time.instant().is_none())
+    {
+        let end_wall = end_time.local_datetime().ok_or_else(out_of_range)?;
+        let end_at = resolve_wall(end_wall, None).ok_or_else(out_of_range)?;
+        return local(start_wall, end_at, None);
+    }
+    let message = if start_zone.is_none() && end_time.instant().is_none() {
+        "JMAP calendar event `end` names a time zone but `start` is floating"
+    } else {
+        "JMAP calendar event `start` and `end` have no common time basis"
+    };
+    Err(malformed_time(operation, "end", message.to_string()))
+}
+
+fn same_domain(operation: AccountOperation) -> AccountError {
+    malformed_time(
+        operation,
+        "end",
+        "JMAP calendar event end must follow start in the same time domain".to_string(),
+    )
 }
 
 pub(super) fn shared_time_from_jmap(value: &str, is_all_day: bool) -> String {
@@ -1861,6 +2026,11 @@ pub(super) fn jmap_time_from_shared(
         // accepts, and only reads back because our own read path truncates
         // the same way.
         Moment::Date(date) => date.to_datetime(civil::Time::MIN),
+        // A zoned start that carries the second pass of a fall-back hour is
+        // refused for the reason an explicit one is (`instant_wall`).
+        Moment::Local(_) if wall_clock_loses_instant(time) => {
+            return Err(unsupported(operation, REPEATED_HOUR_START));
+        }
         Moment::Local(datetime) => datetime,
         Moment::Instant(instant) => instant_wall(time, instant, operation)?,
     };
@@ -1896,6 +2066,8 @@ pub(super) fn wire_time_zone(start: &EventTime) -> Option<&str> {
 /// series recurs in. An unknown zone name is kept with the value's own wall
 /// clock, the only clock the caller stated, matching the wall-clock arithmetic
 /// unknown zones get elsewhere. No zone means UTC.
+const REPEATED_HOUR_START: &str = "JMAP calendar event `start` falls in the repeated hour of a daylight-saving change in its time zone; JSCalendar resolves that wall clock to the earlier hour";
+
 fn instant_wall(
     time: &EventTime,
     instant: Timestamp,
@@ -1909,10 +2081,7 @@ fn instant_wall(
             };
             let wall = zone.to_datetime(instant);
             if resolve_wall(wall, Some(&zone)) != Some(instant) {
-                return Err(unsupported(
-                    operation,
-                    "JMAP calendar event `start` falls in the repeated hour of a daylight-saving change in its time zone; JSCalendar resolves that wall clock to the earlier hour",
-                ));
+                return Err(unsupported(operation, REPEATED_HOUR_START));
             }
             Ok(wall)
         }
@@ -2005,7 +2174,11 @@ pub(super) fn jmap_utc_filter_time(
 ) -> Result<LocalDateTime, AccountError> {
     let wall = match parse_time(time, field, false, AccountOperation::EventsInRange)? {
         Moment::Date(date) => date.to_datetime(civil::Time::MIN),
-        Moment::Local(datetime) => datetime,
+        // A zoned bound the range lane resolved (`resolve_bound`) is sent as
+        // the instant it names, the same one the post-hydration guard reads.
+        Moment::Local(datetime) => time
+            .resolved_instant()
+            .map_or(datetime, |at| Offset::UTC.to_datetime(at)),
         Moment::Instant(instant) => Offset::UTC.to_datetime(instant),
     };
     LocalDateTime::from_civil(wall)

@@ -722,11 +722,14 @@ pub struct PageRequest<'a> {
 impl<D: Dialect> DavCollectionAccount<D> {
     /// Page resources before hydration. Projection may expand one resource into
     /// several events, so the cursor always names an href, never a projected id.
+    /// `select` sees each resource's projected items together, so a lane can
+    /// keep or drop a resource whole (a recurring series and its overrides) or
+    /// filter item by item.
     pub async fn hydrated_page<T, E, F, Fut>(
         request: PageRequest<'_>,
         fetch: F,
         mut project: impl FnMut(crate::collection::FetchedResource) -> Result<Vec<T>, E>,
-        keep: impl Fn(&T) -> bool,
+        select: impl Fn(Vec<T>) -> Vec<T>,
         key: impl Fn(&T) -> &str,
     ) -> Result<Page<T>, AccountError>
     where
@@ -760,7 +763,7 @@ impl<D: Dialect> DavCollectionAccount<D> {
             match project(resource) {
                 Ok(projected) => {
                     materialized.insert(uri);
-                    items.extend(projected.into_iter().filter(&keep));
+                    items.extend(select(projected));
                 }
                 Err(_) => failed_hrefs.push(uri),
             }

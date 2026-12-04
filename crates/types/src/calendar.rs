@@ -119,6 +119,13 @@ pub enum AttendeeRole {
 /// 2026-06-02 starts on that date and ends on 2026-06-03. Local date-times
 /// remain floating unless accompanied by a timezone. Named zones are retained
 /// without requiring an IANA lookup, including provider-specific TZIDs.
+///
+/// A zoned wall clock may also carry the instant it names, attached by the
+/// provider that resolved it (`zoned_at`, `resolved_in`). Parsing never
+/// resolves a zone name: which rules a name stands for (tzdb, a Windows name
+/// map, a resource's own VTIMEZONE) is the provider's knowledge, not this
+/// type's. The attached instant is what tells the two passes of a fall-back
+/// hour apart, so equality includes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventTime {
     value: String,
@@ -126,6 +133,7 @@ pub struct EventTime {
     kind: EventTimeKind,
     all_day: bool,
     local: Option<jiff::civil::DateTime>,
+    resolved: Option<jiff::Timestamp>,
 }
 
 /// The parsed meaning of an event bound. Unknown observations are explicit,
@@ -205,7 +213,54 @@ impl EventTime {
             kind,
             all_day: matches!(kind, EventTimeKind::Date(_)),
             local,
+            resolved: None,
         }
+    }
+
+    /// A zoned wall clock with the instant the provider resolved it to. The
+    /// instant is the provider's word: in a spring-forward gap it does not
+    /// read back as `local`, and in a fall-back hour it names which pass.
+    #[must_use]
+    pub fn zoned_at(
+        local: jiff::civil::DateTime,
+        timezone: impl Into<String>,
+        at: jiff::Timestamp,
+    ) -> Self {
+        Self::from(local)
+            .with_timezone(Some(timezone.into()))
+            .with_resolution(at)
+    }
+
+    /// Attach the instant a zoned wall clock names in `zone`, with RFC 5545 /
+    /// RFC 8984 compatible disambiguation (a fold takes the earlier instant, a
+    /// gap moves forward). A value that already carries an instant, or is not
+    /// a zoned wall clock, is returned unchanged.
+    #[must_use]
+    pub fn resolved_in(self, zone: &jiff::tz::TimeZone) -> Self {
+        match self.kind {
+            EventTimeKind::Zoned(local) if self.resolved.is_none() => {
+                match zone.to_timestamp(local) {
+                    Ok(at) => self.with_resolution(at),
+                    Err(_) => self,
+                }
+            }
+            _ => self,
+        }
+    }
+
+    /// This bound with any attached resolution removed, for a decision that
+    /// must not rest on the provider's zone rules.
+    #[must_use]
+    pub fn without_resolution(mut self) -> Self {
+        self.resolved = None;
+        self
+    }
+
+    fn with_resolution(mut self, at: jiff::Timestamp) -> Self {
+        if matches!(self.kind, EventTimeKind::Zoned(_)) {
+            self.resolved = Some(at);
+        }
+        self
     }
 
     /// Original wire spelling, retained for lossless projection and diagnostics.
@@ -234,9 +289,14 @@ impl EventTime {
         matches!(self.kind, EventTimeKind::Unspecified)
     }
 
-    /// Return this bound with a different provider timezone annotation.
+    /// Return this bound with a different provider timezone annotation. A
+    /// changed zone reinterprets the wall clock, so an attached instant is
+    /// dropped; the same zone keeps it.
     #[must_use]
     pub fn with_timezone(mut self, timezone: Option<String>) -> Self {
+        if self.timezone != timezone {
+            self.resolved = None;
+        }
         if let EventTimeKind::Floating(local) | EventTimeKind::Zoned(local) = self.kind {
             self.kind = if timezone.as_deref().is_some_and(|zone| !zone.is_empty()) {
                 EventTimeKind::Zoned(local)
@@ -257,6 +317,14 @@ impl EventTime {
         }
     }
 
+    /// The instant this bound names: an explicit offset's, or the one a
+    /// provider attached to a zoned wall clock. Floating values and zoned
+    /// values nobody resolved have none.
+    #[must_use]
+    pub fn resolved_instant(&self) -> Option<jiff::Timestamp> {
+        self.instant().or(self.resolved)
+    }
+
     /// The value's wall clock, retaining its own numeric offset rather than
     /// shifting it to UTC. Named-zone resolution remains provider-specific.
     #[must_use]
@@ -273,18 +341,47 @@ impl EventTime {
     }
 
     /// Validate an exclusive end in the same time domain. Date-only ranges
-    /// must cover at least one day; timed events may be explicit instants.
+    /// must cover at least one day; a date never pairs with a timed bound.
+    ///
+    /// Timed bounds are ordered by instant when both name one (an explicit
+    /// offset, or a provider-attached resolution), so an explicit-instant
+    /// start pairs with a resolved zoned end and a fall-back end in the second
+    /// pass orders after a start in the first. Without instants, two wall
+    /// clocks in the same zone (or both floating) order by wall clock, an
+    /// explicit offset counting its own clock under the same unresolved named
+    /// zone (the clock a writer keeps for a zone it does not know). An explicit
+    /// instant never pairs with a floating wall clock. Any other pair (different
+    /// zones nobody resolved) is left to the provider, which must resolve the
+    /// bounds it writes before calling this.
     pub fn validate_end(&self, end: &Self) -> Result<(), EventTimeError> {
         self.validate()?;
         end.validate()?;
+        use EventTimeKind::{Date, Floating, Offset, Zoned};
+        fn named(time: &EventTime) -> Option<&str> {
+            time.timezone().filter(|zone| !zone.is_empty())
+        }
         let ordered = match (self.kind, end.kind) {
-            (EventTimeKind::Date(start), EventTimeKind::Date(end)) => end > start,
-            (EventTimeKind::Offset(start), EventTimeKind::Offset(end)) => end >= start,
-            (
-                EventTimeKind::Floating(start) | EventTimeKind::Zoned(start),
-                EventTimeKind::Floating(end_time) | EventTimeKind::Zoned(end_time),
-            ) => self.timezone() != end.timezone() || end_time >= start,
-            _ => false,
+            (Date(start), Date(end)) => end > start,
+            (Date(_), _) | (_, Date(_)) => false,
+            _ => match (self.resolved_instant(), end.resolved_instant()) {
+                (Some(start), Some(end_at)) => end_at >= start,
+                _ => match (self.kind, end.kind) {
+                    (Offset(_), Floating(_)) | (Floating(_), Offset(_)) => false,
+                    (Floating(start), Floating(end_time)) => end_time >= start,
+                    (Zoned(_) | Offset(_), Zoned(_) | Offset(_))
+                        if named(self).is_some() && named(self) == named(end) =>
+                    {
+                        match (self.local_datetime(), end.local_datetime()) {
+                            (Some(start), Some(end_time)) => end_time >= start,
+                            _ => false,
+                        }
+                    }
+                    // An explicit instant beside a zoned clock nobody resolved
+                    // has no common basis to order them on.
+                    (Offset(_), Zoned(_)) | (Zoned(_), Offset(_)) => false,
+                    _ => true,
+                },
+            },
         };
         if ordered { Ok(()) } else { Err(EventTimeError) }
     }
@@ -320,6 +417,7 @@ impl From<jiff::civil::Date> for EventTime {
             kind: EventTimeKind::Date(date),
             all_day: true,
             local: Some(date.to_datetime(jiff::civil::Time::MIN)),
+            resolved: None,
         }
     }
 }
@@ -332,6 +430,7 @@ impl From<jiff::civil::DateTime> for EventTime {
             kind: EventTimeKind::Floating(local),
             all_day: false,
             local: Some(local),
+            resolved: None,
         }
     }
 }
@@ -344,6 +443,7 @@ impl From<jiff::Timestamp> for EventTime {
             kind: EventTimeKind::Offset(instant),
             all_day: false,
             local: Some(jiff::tz::Offset::UTC.to_datetime(instant)),
+            resolved: None,
         }
     }
 }
@@ -574,8 +674,10 @@ impl EventRange {
     /// overlap is possible; it does not prove an occurrence exists in the window.
     /// Calendar membership and request validation remain the caller's job.
     ///
-    /// Floating dates, local times, unknown ends and recurring masters retain
-    /// the provider's decision. Calendar users expect matching appointments to
+    /// Bounds are compared by `EventTime::resolved_instant`: explicit offsets,
+    /// and zoned wall clocks a provider resolved. Dates, floating times, zoned
+    /// times nobody resolved, unknown ends and recurring masters retain the
+    /// provider's decision. Calendar users expect matching appointments to
     /// remain visible when their timezone or recurrence cannot be resolved here.
     #[must_use]
     pub fn admits(&self, event: &CalendarEvent) -> bool {
@@ -591,7 +693,7 @@ impl EventRange {
             // also extend a series. Comparing the master loses valid meetings.
             return true;
         }
-        let instant = EventTime::instant;
+        let instant = EventTime::resolved_instant;
         let (Some(start), Some(end), Some(event_start)) = (
             instant(&self.start),
             instant(&self.end),
@@ -768,6 +870,107 @@ mod tests {
                 "{start} / {end}"
             );
         }
+    }
+
+    #[test]
+    fn resolved_bounds_order_by_instant_and_unresolved_ones_by_their_clock() {
+        let oslo = jiff::tz::TimeZone::get("Europe/Oslo").unwrap();
+        let zoned = |value: &str| {
+            EventTime::from_observed(value, Some("Europe/Oslo".into())).resolved_in(&oslo)
+        };
+        // 02:45 in the first pass plus 30 minutes is 02:15 in the second.
+        let start = zoned("2026-10-25T02:45:00");
+        let second_pass = EventTime::zoned_at(
+            "2026-10-25T02:15:00".parse().unwrap(),
+            "Europe/Oslo",
+            "2026-10-25T01:15:00Z".parse().unwrap(),
+        );
+        assert!(start.validate_end(&second_pass).is_ok());
+        let first_pass = zoned("2026-10-25T02:15:00");
+        assert!(start.validate_end(&first_pass).is_err());
+        assert_ne!(second_pass, first_pass);
+        // An explicit-instant start pairs with a resolved zoned end.
+        let offset =
+            EventTime::from_observed("2026-06-02T12:00:00+00:00", Some("Europe/Oslo".into()));
+        assert!(offset.validate_end(&zoned("2026-06-02T15:00:00")).is_ok());
+        assert!(offset.validate_end(&zoned("2026-06-02T13:30:00")).is_err());
+        // Different zones order by their instants.
+        let new_york =
+            EventTime::from_observed("2026-06-02T08:00:00", Some("America/New_York".into()))
+                .resolved_in(&jiff::tz::TimeZone::get("America/New_York").unwrap());
+        assert!(zoned("2026-06-02T13:00:00").validate_end(&new_york).is_ok());
+        assert!(
+            zoned("2026-06-02T15:00:00")
+                .validate_end(&new_york)
+                .is_err()
+        );
+        // Unresolved: an offset counts its own clock under the same named zone,
+        // never pairs with a floating clock, and a date never pairs with time.
+        let custom = |value: &str| EventTime::from_observed(value, Some("Custom/Office".into()));
+        assert!(
+            time("2026-06-02T12:00:00Z")
+                .validate_end(&custom("2026-06-02T13:00:00"))
+                .is_err()
+        );
+        assert!(
+            custom("2026-06-02T12:00:00+05:00")
+                .validate_end(&custom("2026-06-02T12:30:00"))
+                .is_ok()
+        );
+        assert!(
+            custom("2026-06-02T12:00:00+05:00")
+                .validate_end(&custom("2026-06-02T11:30:00"))
+                .is_err()
+        );
+        assert!(
+            time("2026-06-02T12:00:00Z")
+                .validate_end(&time("2026-06-02T13:00:00"))
+                .is_err()
+        );
+        assert!(
+            time("2026-06-02")
+                .validate_end(&zoned("2026-06-03T00:00:00"))
+                .is_err()
+        );
+        // A zone change reinterprets the clock; the same zone keeps the instant.
+        assert_eq!(
+            second_pass
+                .clone()
+                .with_timezone(Some("Europe/Oslo".into())),
+            second_pass
+        );
+        assert_eq!(
+            second_pass
+                .clone()
+                .with_timezone(Some("UTC".into()))
+                .resolved_instant(),
+            None
+        );
+        assert_eq!(
+            second_pass.clone().without_resolution().resolved_instant(),
+            None
+        );
+        assert_eq!(second_pass.instant(), None);
+    }
+
+    #[test]
+    fn range_excludes_resolved_zoned_rows_outside_the_window() {
+        let oslo = jiff::tz::TimeZone::get("Europe/Oslo").unwrap();
+        let range = range();
+        let zoned = |value: &str| {
+            EventTime::from_observed(value, Some("Europe/Oslo".into())).resolved_in(&oslo)
+        };
+        let mut event = event("2026-06-01T23:00:00Z", "2026-06-02T01:00:00Z", false);
+        // 01:00 to 02:00 Oslo summer time is 23:00 to 00:00 UTC, the day before.
+        event.start = zoned("2026-06-02T01:00:00");
+        event.end = Some(zoned("2026-06-02T02:00:00"));
+        assert!(!range.admits(&event));
+        event.end = Some(zoned("2026-06-02T02:30:00"));
+        assert!(range.admits(&event));
+        // Nobody resolved it: the provider's decision stands.
+        event.start = event.start.clone().without_resolution();
+        event.end = Some(zoned("2026-06-02T02:00:00").without_resolution());
+        assert!(range.admits(&event));
     }
 
     #[test]

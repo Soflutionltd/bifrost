@@ -260,16 +260,15 @@ pub(crate) fn create_to_ical(event: &EventCreate, uid: &str) -> Result<String, W
         "location",
         event.location.as_deref(),
     )?;
-    push_start(&mut vevent, &event.start)?;
-    push_end(&mut vevent, &event.end)?;
-    if !event.end.is_unspecified() {
-        event
-            .start
-            .validate_end(&event.end)
-            .map_err(|_| WriteError {
-                field: "end",
-                reason: "must follow start in the same time domain",
-            })?;
+    let start = resolve_bound(event.start.clone());
+    let end = resolve_bound(event.end.clone());
+    push_start(&mut vevent, &start)?;
+    push_end_after(&mut vevent, &start, &end)?;
+    if !end.is_unspecified() {
+        validate_pair(&start, &end).map_err(|_| WriteError {
+            field: "end",
+            reason: "must follow start in the same time domain",
+        })?;
     }
     vevent.push(format!("STATUS:{}", ical_event_status(event.status)));
     vevent.push(format!("TRANSP:{}", transparency(event.availability)));
@@ -336,7 +335,12 @@ pub(crate) fn patch_to_ical(
     current: &CalendarEvent,
     patch: &EventPatch,
 ) -> Result<String, PatchError> {
-    let merged = patch_event(current, patch);
+    let mut merged = patch_event(current, patch);
+    // A caller's fresh bound gets the instant its zone gives it, as a
+    // projected one already carries, so the pair orders by instant and an
+    // unchanged end compares equal to the stored one.
+    merged.start = resolve_bound(merged.start);
+    merged.end = resolve_bound(merged.end);
     // Every event this crate patches was projected by `project_event`, which
     // always sets `raw_ical`: the only callers hand in `current` straight from
     // `fetch_event_from_url`. The branch this replaces rebuilt the whole
@@ -430,23 +434,21 @@ pub(crate) fn patch_to_ical(
         }
     }
     // An end echoed back unchanged over an unchanged start, on a body that
-    // states its end as a DURATION, is left as the DURATION. The projected
-    // end is a bare wall clock, so rewriting it as DTEND can move it: an end
-    // in the second occurrence of a fall-back hour would be written as the
-    // first, and a nominal day would stop following DST in later occurrences
-    // of a series. The same pair is not re-validated below either: such an
-    // end can read as earlier than its start (02:45 + PT30M is the second
-    // 02:15), and refusing it would refuse every edit that echoes it.
-    let duration_kept = current.end.as_ref() == Some(&merged.end)
-        && current.start == merged.start
-        && !master
-            .props
-            .iter()
-            .any(|prop| prop.name.eq_ignore_ascii_case("DTEND"))
+    // states its end as a DURATION, is left as the DURATION: rewriting it as
+    // DTEND would stop a nominal day following DST in later occurrences of a
+    // series.
+    let states_duration = !master
+        .props
+        .iter()
+        .any(|prop| prop.name.eq_ignore_ascii_case("DTEND"))
         && master
             .props
             .iter()
             .any(|prop| prop.name.eq_ignore_ascii_case("DURATION"));
+    let duration_kept = states_duration
+        && current.end.as_ref() == Some(&merged.end)
+        && current.start == merged.start;
+    let mut end_written = false;
     if patch.end.is_some() || patch.is_all_day.is_some() {
         // An empty end is "not stated", and it leaves the stored DTEND and
         // DURATION exactly as they are: the projection yields no end for a
@@ -454,22 +456,29 @@ pub(crate) fn patch_to_ical(
         // cannot resolve, so neither an echoed `None` (merged here as the
         // empty time) nor an explicit empty end may delete either.
         if !merged.end.value().is_empty() && !duration_kept {
-            push_end(&mut replacements, &merged.end)?;
+            push_end_after(&mut replacements, &merged.start, &merged.end)?;
             replace_names.extend(["DTEND", "DURATION"]);
+            end_written = true;
         }
     }
+    // A DURATION the body keeps (an echo, or a start moved with no end
+    // written) runs from whatever start is written, so the end it gives is not
+    // `merged.end`, the old projection: ordering that stale end against a
+    // moved start would refuse moving a 12:00 + PT1H meeting to 14:00.
+    // Only while the start keeps its date-or-time shape: a DURATION with a
+    // time part under a start turned into a date is no valid end, and the
+    // ordering check below refuses that pair as it always has.
+    let duration_retained =
+        states_duration && !end_written && merged.start.is_all_day() == current.start.is_all_day();
     if (patch.start.is_some() || patch.end.is_some() || patch.is_all_day.is_some())
         && !merged.start.is_unspecified()
         && !merged.end.is_unspecified()
-        && !duration_kept
+        && !duration_retained
     {
-        merged
-            .start
-            .validate_end(&merged.end)
-            .map_err(|_| WriteError {
-                field: "end",
-                reason: "must follow start in the same time domain",
-            })?;
+        validate_pair(&merged.start, &merged.end).map_err(|_| WriteError {
+            field: "end",
+            reason: "must follow start in the same time domain",
+        })?;
     }
     if let Some(status) = patch.status {
         replacements.push(format!("STATUS:{}", ical_event_status(status)));
@@ -652,7 +661,7 @@ pub(crate) fn rsvp_reply_ical(
     ));
     push_start(&mut lines, &current.start)?;
     if let Some(end) = &current.end {
-        push_end(&mut lines, end)?;
+        push_end_after(&mut lines, &current.start, end)?;
     }
     lines.push(organizer_to_line(organizer)?);
     lines.push(attendee_to_line(&attendee)?);
@@ -1055,12 +1064,28 @@ impl Prop {
     }
 }
 
+/// A DTSTART / DTEND projection. A wall clock under a TZID the tz database
+/// knows carries the instant it names (RFC 5545 section 3.3.5 resolution: a
+/// fold takes the earlier pass, a gap moves forward), so the shared ordering
+/// check and a fall-back end can tell instants apart. The tz database is the
+/// basis every CalDAV time computation here uses; the resource's own
+/// VTIMEZONE is not read, which is why the range lane does not exclude on
+/// these instants (`select_range_resource` in the account).
 fn event_time_from_property(prop: &Prop) -> EventTime {
     let tzid = prop.text_param("TZID");
-    EventTime::from_observed(
+    resolve_bound(EventTime::from_observed(
         format_ical_time(&prop.value, prop.value_type_date()),
         tzid.as_deref().map(canonical_tzid),
-    )
+    ))
+}
+
+/// A bound with the instant its TZID gives it in the tz database, when the
+/// zone is known and the bound carries none yet.
+pub(crate) fn resolve_bound(time: EventTime) -> EventTime {
+    match known_zone(time.timezone()) {
+        Some(zone) => time.resolved_in(&zone),
+        None => time,
+    }
 }
 
 /// Resolve a raw TZID to its IANA name when it is a known Microsoft/Windows
@@ -1152,15 +1177,22 @@ fn event_end_from_duration(start: &EventTime, duration: &str) -> Option<EventTim
         // zone the tzdb does not know, has no transitions to honour and adds
         // both parts on the wall clock.
         //
-        // Known limit: the end is projected back to a bare wall clock, so an
-        // end inside the SECOND occurrence of a fall-back hour reads as the
-        // first; the shared `EventTime` carries no offset to tell them apart.
-        // The patch writer keeps the stored `DURATION` when the end comes
-        // back unchanged, so an echo does not write the earlier instant.
+        // Under a known zone the end carries the exact instant it lands on,
+        // so one inside the SECOND pass of a fall-back hour stays the second
+        // pass (its bare wall clock would resolve to the first).
         match start.timezone().and_then(recurrence_dates::zone_for) {
             Some(zone) => {
                 let start_at = shared_dates::resolve(&zone, value)?;
-                zone.to_datetime(shared_dates::zoned_end(&zone, start_at, &duration)?)
+                let end_at = shared_dates::zoned_end(&zone, start_at, &duration)?;
+                let wall = zone.to_datetime(end_at);
+                return Some(EventTime::zoned_at(
+                    wall.strftime("%Y-%m-%dT%H:%M:%S")
+                        .to_string()
+                        .parse()
+                        .ok()?,
+                    start.timezone()?.to_owned(),
+                    end_at,
+                ));
             }
             None => value
                 .checked_add(duration.day_span()?)
@@ -1232,11 +1264,138 @@ fn ical_time_from_event_time(time: &EventTime, field: &'static str) -> Result<St
             .strftime("%Y%m%dT%H%M%SZ")
             .to_string());
     }
+    // A zoned wall clock carrying an instant it does not resolve to (the
+    // second pass of a fall-back hour) cannot be written under its TZID
+    // either; `push_end_after` writes such an end as a DURATION instead.
+    if let (bifrost_types::EventTimeKind::Zoned(local), Some(at)) =
+        (time.kind(), time.resolved_instant())
+        && let Some(zone) = known_zone(time.timezone())
+        && zone.to_timestamp(local).ok().is_none_or(|resolved| {
+            at.duration_since(resolved).abs() >= jiff::SignedDuration::from_secs(1)
+        })
+    {
+        return Err(WriteError {
+            field,
+            reason: REPEATED_HOUR,
+        });
+    }
     let mut value = time.value().replace(['-', ':'], "");
     if time.timezone().is_some() {
         value = value.trim_end_matches('Z').to_string();
     }
     Ok(value)
+}
+
+/// The shared ordering check, on the instants that are this crate's to trust.
+///
+/// Two wall clocks under the same TZID are ordered by wall clock, as the server
+/// reads them through the resource's own VTIMEZONE (which this crate keeps on
+/// write and does not evaluate): the tz-database instants attached on read
+/// would refuse a pair that VTIMEZONE makes valid, such as a meeting across
+/// a spring-forward gap the resource's zone does not have. The exception is a
+/// bound that carries the second pass of a fall-back hour, whose wall clock
+/// alone would read as earlier than it is. Any other pair (an explicit instant
+/// beside a zoned clock, two different zones) is ordered by instant, the only
+/// common basis. A create orders same-TZID clocks the same way: the VTIMEZONE
+/// it writes carries one fixed offset, so the server reads both bounds in it
+/// and their wall-clock order is the order it sees.
+fn validate_pair(start: &EventTime, end: &EventTime) -> Result<(), bifrost_types::EventTimeError> {
+    let wall_pair = matches!(
+        (start.kind(), end.kind()),
+        (
+            bifrost_types::EventTimeKind::Zoned(_),
+            bifrost_types::EventTimeKind::Zoned(_)
+        )
+    ) && start.timezone() == end.timezone()
+        && !carries_second_pass(start)
+        && !carries_second_pass(end);
+    if wall_pair {
+        start
+            .clone()
+            .without_resolution()
+            .validate_end(&end.clone().without_resolution())
+    } else {
+        start.validate_end(end)
+    }
+}
+
+/// Whether a zoned bound carries an instant its wall clock does not resolve to
+/// in the tz database: the later pass of a repeated hour.
+fn carries_second_pass(time: &EventTime) -> bool {
+    let (bifrost_types::EventTimeKind::Zoned(local), Some(at)) =
+        (time.kind(), time.resolved_instant())
+    else {
+        return false;
+    };
+    known_zone(time.timezone()).is_some_and(|zone| zone.to_timestamp(local).ok() != Some(at))
+}
+
+/// Write an event's end beside `start`: as `DTEND` (see `push_end`), or, for
+/// an end in the second pass of a fall-back hour, as the exact `DURATION`
+/// from the instant the server reads the written `DTSTART` as.
+///
+/// A repeated wall clock under a TZID resolves to its earlier pass (RFC 5545
+/// section 3.3.5), so no `DTEND` names the later one; a `DURATION` of
+/// whole seconds does, since its time part is exact elapsed time. The
+/// fallback is taken only for a verified fold (the end's wall clock in its
+/// zone is ambiguous and the end is its later instant) with a start whose
+/// written clock resolves to a known instant at or before it. Anything else
+/// keeps the `REPEATED_HOUR` refusal.
+fn push_end_after(
+    lines: &mut Vec<String>,
+    start: &EventTime,
+    end: &EventTime,
+) -> Result<(), WriteError> {
+    let refusal = match push_end(lines, end) {
+        Err(refusal) if refusal.reason == REPEATED_HOUR => refusal,
+        other => return other,
+    };
+    let duration = second_pass_duration(start, end).ok_or(refusal)?;
+    lines.push(format!("DURATION:{duration}"));
+    Ok(())
+}
+
+fn second_pass_duration(start: &EventTime, end: &EventTime) -> Option<String> {
+    let end_at = end.resolved_instant()?;
+    let zone = known_zone(end.timezone())?;
+    let wall = zone.to_datetime(end_at);
+    let jiff::tz::AmbiguousOffset::Fold { after, .. } = zone.to_ambiguous_timestamp(wall).offset()
+    else {
+        return None;
+    };
+    if after.to_timestamp(wall).ok()? != end_at {
+        return None;
+    }
+    // The start's instant is taken from the tz database, as every TZID
+    // resolution here is; a retained resource VTIMEZONE whose offset at the
+    // start differs makes the server's end differ by the same amount. Without
+    // this fallback the end could not be written in its second pass at all.
+    let start_at = written_instant(start)?;
+    let elapsed = end_at.duration_since(start_at);
+    // RFC 5545 section 3.8.2.5: a VEVENT duration is positive.
+    if !elapsed.is_positive() || elapsed.subsec_nanos() != 0 {
+        return None;
+    }
+    Some(format!("PT{}S", elapsed.as_secs()))
+}
+
+/// The instant a server reads the `DTSTART` this crate writes for `start` as:
+/// the written wall clock resolved under its TZID, or the UTC instant of a
+/// zoneless explicit one. `None` for a floating start or an unknown zone,
+/// whose instant is not known here.
+fn written_instant(start: &EventTime) -> Option<Timestamp> {
+    if start.is_all_day() {
+        return None;
+    }
+    let zone = start.timezone().filter(|zone| !zone.is_empty());
+    match (zone, start.instant()) {
+        (None, instant) => instant,
+        (Some(_), _) => {
+            let zone = known_zone(zone)?;
+            let wall = event_naive_local(start)?;
+            zone.to_timestamp(wall).ok()
+        }
+    }
 }
 
 fn default_time() -> EventTime {
@@ -1960,6 +2119,84 @@ mod tests {
         )
         .expect("echo inside the fold");
         assert!(echo.contains("DURATION:PT30M"), "{echo}");
+    }
+
+    /// BITES the second-pass end: the projection carries the later 02:15, and
+    /// a write that cannot keep the stored DURATION (the start moved) writes
+    /// that instant as an exact DURATION from the written start, since no
+    /// DTEND under the TZID names it. A start moved over a stored DURATION is
+    /// not ordered against the stale projected end.
+    #[test]
+    fn a_second_pass_end_is_written_as_an_exact_duration() {
+        let inside = duration_event("DTSTART;TZID=Europe/Oslo:20261025T024500", "PT30M");
+        let end = inside.end.clone().expect("resolved end");
+        assert_eq!(
+            end.resolved_instant(),
+            Some("2026-10-25T01:15:00Z".parse().unwrap())
+        );
+        let moved = patch_to_ical(
+            &inside,
+            &EventPatch {
+                start: Some(EventTime::from_observed(
+                    "2026-10-25T02:40:00".to_string(),
+                    Some("Europe/Oslo".to_string()),
+                )),
+                end: Some(end.clone()),
+                ..EventPatch::default()
+            },
+        )
+        .expect("second-pass end");
+        // 02:40 first pass is 00:40Z; the end is 01:15Z.
+        assert!(moved.contains("DURATION:PT2100S"), "{moved}");
+        assert!(!moved.contains("DTEND"), "{moved}");
+
+        let created = create_to_ical(
+            &EventCreate {
+                start: inside.start.clone(),
+                end,
+                ..writable_create()
+            },
+            "uid-1",
+        );
+        assert!(created.contains("DURATION:PT1800S"), "{created}");
+        assert!(!created.contains("DTEND"), "{created}");
+
+        let hour = duration_event("DTSTART;TZID=Europe/Oslo:20260602T120000", "PT1H");
+        let later = patch_to_ical(
+            &hour,
+            &EventPatch {
+                start: Some(EventTime::from_observed(
+                    "2026-06-02T14:00:00".to_string(),
+                    Some("Europe/Oslo".to_string()),
+                )),
+                ..EventPatch::default()
+            },
+        )
+        .expect("a start moved past the old projected end");
+        assert!(later.contains("DURATION:PT1H"), "{later}");
+        // Same-TZID wall clocks keep wall-clock order: 02:45 to 03:15 across
+        // the Oslo spring-forward is valid under a resource VTIMEZONE without
+        // the gap, though the tz database puts 02:45 after 03:15.
+        let oslo = |value: &str| {
+            resolve_bound(EventTime::from_observed(
+                value.to_string(),
+                Some("Europe/Oslo".to_string()),
+            ))
+        };
+        assert!(validate_pair(&oslo("2026-03-29T02:45:00"), &oslo("2026-03-29T03:15:00")).is_ok());
+        assert!(validate_pair(&oslo("2026-03-29T03:15:00"), &oslo("2026-03-29T02:45:00")).is_err());
+        // Turned into a date, the same start would keep an hour DURATION no
+        // date start can carry: refused, as before.
+        assert!(
+            patch_to_ical(
+                &hour,
+                &EventPatch {
+                    start: Some(EventTime::from_observed("2026-06-03".to_string(), None)),
+                    ..EventPatch::default()
+                },
+            )
+            .is_err()
+        );
     }
 
     #[test]

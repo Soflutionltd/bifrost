@@ -1089,9 +1089,56 @@ fn google_time(time: &EventTime, all_day: bool) -> GoogleEventTime {
     } else {
         GoogleEventTime {
             date: None,
-            date_time: Some(time.value().to_owned()),
+            date_time: Some(
+                attached_instant_spelling(time).unwrap_or_else(|| time.value().to_owned()),
+            ),
             time_zone: time.timezone().map(str::to_owned),
         }
+    }
+}
+
+/// A zoned wall clock another provider projected with the instant it names
+/// (an end in the second pass of a fall-back hour, say) is written as that
+/// instant with its offset in the zone. Google reads a bare `dateTime`
+/// compatibly, which would move such an end to the first pass; an offset
+/// `dateTime` beside the same `timeZone` is the instant itself.
+fn attached_instant_spelling(time: &EventTime) -> Option<String> {
+    if !matches!(time.kind(), EventTimeKind::Zoned(_)) {
+        return None;
+    }
+    let at = time.resolved_instant()?;
+    let zone = jiff::tz::TimeZone::get(time.timezone()?).ok()?;
+    let offset = zone.to_offset(at);
+    let seconds = offset.seconds();
+    // RFC 3339 offsets are whole minutes; a historical offset with seconds
+    // is spelled in UTC instead, which is the same instant.
+    if seconds % 60 != 0 {
+        return Some(
+            jiff::tz::Offset::UTC
+                .to_datetime(at)
+                .strftime("%Y-%m-%dT%H:%M:%S%.fZ")
+                .to_string(),
+        );
+    }
+    let sign = if seconds < 0 { '-' } else { '+' };
+    let minutes = seconds.abs() / 60;
+    Some(format!(
+        "{}{sign}{:02}:{:02}",
+        offset.to_datetime(at).strftime("%Y-%m-%dT%H:%M:%S%.f"),
+        minutes / 60,
+        minutes % 60
+    ))
+}
+
+/// A write-side bound with the instant its IANA `timeZone` gives it, so the
+/// pair orders by instant whichever way each bound was spelled.
+fn resolve_bound(time: &EventTime) -> EventTime {
+    match time
+        .timezone()
+        .and_then(|zone| jiff::tz::TimeZone::get(zone).ok())
+    {
+        Some(zone) => time.clone().resolved_in(&zone),
+        None => time.clone(),
     }
 }
 
@@ -1176,12 +1223,14 @@ fn reject_unusable_write_times(
         ));
     }
     if let (Some(start), Some(end)) = (start, end.filter(|end| !end.is_unspecified())) {
-        start.validate_end(end).map_err(|_| {
-            caller_input_error(
-                operation,
-                "Google Calendar end must follow start in the same time domain".to_string(),
-            )
-        })?;
+        resolve_bound(start)
+            .validate_end(&resolve_bound(end))
+            .map_err(|_| {
+                caller_input_error(
+                    operation,
+                    "Google Calendar end must follow start in the same time domain".to_string(),
+                )
+            })?;
     }
     Ok(())
 }
@@ -1223,6 +1272,13 @@ fn google_range_bound(time: &EventTime, field: &'static str) -> Result<String, A
     }
     if time.instant().is_some() {
         return Ok(time.value().to_owned());
+    }
+    // A zoned bound another provider resolved names its instant outright.
+    if let Some(at) = time.resolved_instant() {
+        return Ok(jiff::tz::Offset::UTC
+            .to_datetime(at)
+            .strftime("%Y-%m-%dT%H:%M:%S%.fZ")
+            .to_string());
     }
     if matches!(time.kind(), EventTimeKind::Zoned(_))
         && time
@@ -2017,6 +2073,30 @@ mod tests {
             .partial_commit()
             .expect("the committed move is reported");
         assert_eq!(record.steps()[0].effect(), Some(StepEffect::Moved));
+    }
+
+    /// A zoned end another provider projected in the second pass of a
+    /// fall-back hour goes out as that instant with its offset, which Google
+    /// reads exactly; the bare wall clock would name the first pass. A wall
+    /// clock nobody resolved keeps its own spelling.
+    #[test]
+    fn an_attached_instant_is_written_with_its_offset() {
+        let second_pass = EventTime::zoned_at(
+            "2026-10-25T02:15:00".parse().unwrap(),
+            "Europe/Oslo",
+            "2026-10-25T01:15:00Z".parse().unwrap(),
+        );
+        let written = google_time(&second_pass, false);
+        assert_eq!(
+            written.date_time.as_deref(),
+            Some("2026-10-25T02:15:00+01:00")
+        );
+        assert_eq!(written.time_zone.as_deref(), Some("Europe/Oslo"));
+        let bare = EventTime::from_observed("2026-10-25T02:15:00", Some("Europe/Oslo".into()));
+        assert_eq!(
+            google_time(&bare, false).date_time.as_deref(),
+            Some("2026-10-25T02:15:00")
+        );
     }
 
     #[test]

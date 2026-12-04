@@ -2214,12 +2214,14 @@ fn edited_series() -> JmapCalendarEvent {
     }))
 }
 
+/// A projected Oslo wall clock, carrying the instant the projection attaches.
 fn oslo(value: &str) -> EventTime {
     EventTime::from_observed(
         shared_time_from_jmap(value, false),
         Some("Europe/Oslo".into()),
     )
     .converted(false)
+    .resolved_in(&jiff::tz::TimeZone::get("Europe/Oslo").expect("tzdb knows Oslo"))
 }
 
 /// BITES the projection of patched overrides (bz bifrost#18): each edited
@@ -2453,13 +2455,9 @@ fn a_range_admits_a_series_whole() {
         "duration": "PT1H",
         "recurrenceOverrides": {"2026-07-01T09:00:00": {"title": "added and edited"}}
     }));
-    let mut series = series_from_jmap(one_off, AccountOperation::EventsInRange).expect("series");
-    // A zoned JMAP wall time is never anchored, so `admits` would keep every
-    // timed row; pin explicit instants so the window actually decides.
-    series.master.start = time("2026-06-01T07:00:00Z");
-    series.master.end = Some(time("2026-06-01T08:00:00Z"));
-    series.instances[0].start = time("2026-07-01T07:00:00Z");
-    series.instances[0].end = Some(time("2026-07-01T08:00:00Z"));
+    // The projection's own zoned times decide: each carries the instant its
+    // Oslo wall clock names, so the guard can exclude a zoned row.
+    let series = series_from_jmap(one_off, AccountOperation::EventsInRange).expect("series");
     let range =
         |start: &str, end: &str| EventRange::new(CalendarId("cal".into()), time(start), time(end));
     // Only the edited addition falls in July; the whole series comes back.
@@ -3457,6 +3455,129 @@ fn zoned_durations_add_days_to_the_wall_clock_and_time_exactly() {
         .expect_err("floating start, zoned end");
     assert_malformed_field(&error, "end");
 }
+/// BITES the fall-back end: Oslo 02:45 plus PT30M ends in the SECOND 02:15,
+/// and the projection carries that instant, so the pair measures back to
+/// thirty minutes instead of being refused as backwards. An echo of the read
+/// writes no time field at all, a genuine edit still does, and a start that
+/// carries the second pass is refused like an explicit one.
+#[test]
+fn a_fall_back_end_survives_a_read_modify_write() {
+    let op = AccountOperation::EventUpdate;
+    let fold = jmap_event(json!({
+        "id": "e1",
+        "start": "2026-10-25T02:45:00",
+        "timeZone": "Europe/Oslo",
+        "duration": "PT30M"
+    }));
+    let read = series_from_jmap(fold, op).expect("series").master;
+    let end = read.end.clone().expect("end");
+    assert_eq!(
+        end.local_datetime(),
+        Some("2026-10-25T02:15:00".parse().unwrap())
+    );
+    assert_eq!(
+        end.resolved_instant(),
+        Some("2026-10-25T01:15:00Z".parse().unwrap())
+    );
+    assert_eq!(
+        event_duration(&read.start, &end, false, op).expect("fold pair"),
+        "PT1800S"
+    );
+
+    let day = jmap_event(json!({
+        "id": "e2",
+        "start": "2026-10-24T12:00:00",
+        "timeZone": "Europe/Oslo",
+        "duration": "PT24H"
+    }));
+    let read = series_from_jmap(day.clone(), op).expect("series").master;
+    let echo = EventPatch {
+        start: Some(read.start.clone()),
+        end: read.end.clone(),
+        ..EventPatch::default()
+    };
+    let built =
+        jmap_patch_from_event_patch(&echo, &event_context_from_patch(&echo, Some(&day)), op)
+            .expect("echo");
+    for name in ["start", "timeZone", "duration"] {
+        assert!(!built.properties.contains_key(name), "{name}");
+    }
+    // Bounds rebuilt from their wall clock and zone are the same echo: the
+    // stored PT24H is not re-encoded as P1D.
+    let ordinary = jmap_event(json!({
+        "id": "e3",
+        "start": "2026-06-01T12:00:00",
+        "timeZone": "Europe/Oslo",
+        "duration": "PT24H"
+    }));
+    let rebuilt = EventPatch {
+        start: Some(EventTime::from_observed(
+            "2026-06-01T12:00:00",
+            Some("Europe/Oslo".into()),
+        )),
+        end: Some(EventTime::from_observed(
+            "2026-06-02T12:00:00",
+            Some("Europe/Oslo".into()),
+        )),
+        ..EventPatch::default()
+    };
+    let built = jmap_patch_from_event_patch(
+        &rebuilt,
+        &event_context_from_patch(&rebuilt, Some(&ordinary)),
+        op,
+    )
+    .expect("rebuilt echo");
+    assert!(!built.properties.contains_key("duration"));
+    let mut moved = echo.clone();
+    moved.start = Some(EventTime::from_observed(
+        "2026-10-24T13:00:00",
+        Some("Europe/Oslo".into()),
+    ));
+    let built =
+        jmap_patch_from_event_patch(&moved, &event_context_from_patch(&moved, Some(&day)), op)
+            .expect("edit");
+    assert!(built.properties.contains_key("duration"));
+
+    let second_pass = EventTime::zoned_at(
+        "2026-10-25T02:15:00".parse().unwrap(),
+        "Europe/Oslo",
+        "2026-10-25T01:15:00Z".parse().unwrap(),
+    );
+    assert!(jmap_time_from_shared(&second_pass, false, op).is_err());
+}
+
+/// An explicit-instant start pairs with a zoned end in a known zone, and an
+/// end in a zone nobody knows is not measured against a known start.
+#[test]
+fn mixed_time_shapes_are_measured_on_one_basis() {
+    let op = AccountOperation::EventUpdate;
+    let start = EventTime::from_observed("2026-06-02T10:00:00+00:00", Some("Europe/Oslo".into()));
+    let end = EventTime::from_observed("2026-06-02T13:00:00", Some("Europe/Oslo".into()));
+    assert_eq!(
+        event_duration(&start, &end, false, op).expect("mixed"),
+        "PT3600S"
+    );
+    // An explicit start naming no zone has no clock a floating end is in.
+    let error = event_duration(
+        &time("2026-06-02T12:00:00+02:00"),
+        &time("2026-06-02T13:00:00"),
+        false,
+        op,
+    )
+    .expect_err("floating end beside an explicit start");
+    assert_malformed_field(&error, "end");
+    let office = EventTime::from_observed("2026-06-02T13:00:00", Some("Custom/Office".into()));
+    let error = event_duration(&end, &office, false, op).expect_err("no common basis");
+    assert_malformed_field(&error, "end");
+    // The same unknown zone keeps each value's own clock.
+    let office_start =
+        EventTime::from_observed("2026-06-02T12:00:00", Some("Custom/Office".into()));
+    assert_eq!(
+        event_duration(&office_start, &office, false, op).expect("civil"),
+        "PT3600S"
+    );
+}
+
 #[test]
 fn invalid_recurrence_is_malformed_before_provider_projection() {
     for text in [

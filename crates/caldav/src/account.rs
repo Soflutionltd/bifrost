@@ -537,6 +537,11 @@ impl Account for CalDavAccount {
                 AccountOperation::EventsInRange,
             )?;
             let calendar_url = client.resolve_url(&range.calendar_id.0);
+            // Named window bounds are resolved once, for the wire filter and
+            // the local guard alike.
+            let mut range = range;
+            range.start = crate::ical::resolve_bound(range.start);
+            range.end = crate::ical::resolve_bound(range.end);
             let (range_start, range_end) = caldav_query_range(&range.start, &range.end)?;
             // An omitted `limit` means `EVENT_PAGE_SIZE`; an explicit one is
             // honoured as given (a `u32` that does not fit `usize` saturates,
@@ -568,7 +573,7 @@ impl Account for CalDavAccount {
                 watermark.as_deref(),
                 page_size,
                 AccountOperation::EventsInRange,
-                |event| range.admits(event),
+                |events| select_range_resource(&range, events),
             )
             .await
         })
@@ -925,9 +930,14 @@ impl Account for CalDavAccount {
                 // everything, which is the match-all lane. The cancelled filter
                 // is client-side for the same reason: a server-side status
                 // filter would be lost on the degrade lane anyway.
-                |event| {
-                    (include_cancelled || event.status != EventStatus::Cancelled)
-                        && (needle.is_empty() || event_matches(event, &needle))
+                |events| {
+                    events
+                        .into_iter()
+                        .filter(|event| {
+                            (include_cancelled || event.status != EventStatus::Cancelled)
+                                && (needle.is_empty() || event_matches(event, &needle))
+                        })
+                        .collect()
                 },
             )
             .await
@@ -976,6 +986,27 @@ async fn listing_candidates(
     Ok(candidates)
 }
 
+/// Whether a range keeps one resource's projected events, which then travel
+/// whole: a recurring master with every override VEVENT the resource holds.
+/// Filtering an override out while keeping its master would let a consumer's
+/// expansion put the meeting back at the slot the override moved it from, so
+/// a resource is admitted when any of its events is (the JMAP lane admits a
+/// series the same way).
+///
+/// The guard reads only explicit offsets here, never the instants this crate
+/// attaches to TZID wall clocks: those come from the tz database, while the
+/// server selected the resource by its own VTIMEZONE, and the two can
+/// disagree. A meeting the server returned is not dropped on that guess.
+fn select_range_resource(range: &EventRange, events: Vec<CalendarEvent>) -> Vec<CalendarEvent> {
+    let admitted = events.iter().any(|event| {
+        let mut event = event.clone();
+        event.start = event.start.without_resolution();
+        event.end = event.end.map(EventTime::without_resolution);
+        range.admits(&event)
+    });
+    if admitted { events } else { Vec::new() }
+}
+
 /// Slice the page that follows `watermark` out of the candidate hrefs, multiget
 /// ONLY that page, and project it.
 ///
@@ -991,24 +1022,25 @@ async fn listing_candidates(
 ///
 /// The page size therefore counts RESOURCES, not emitted events: a page may
 /// carry more items than `limit` when its resources expand into overrides, and
-/// fewer when `keep` rejects some. `estimated_total` is the number of candidate
+/// fewer when `select` rejects some. `estimated_total` is the number of candidate
 /// resources the server named, which is an upper bound on the items.
 ///
-/// `keep` is the local match, and it is the AUTHORITY over the page even where
+/// `select` is the local match, over each resource's projected events
+/// together, and it is the AUTHORITY over the page even where
 /// the server already filtered - the server side is a prefilter that may be
 /// generous (or, on the degrade lane, absent entirely).
 ///
 /// `failed_ids` carries both legs' casualties: the candidate leg's refused
 /// hrefs (collection-wide, and re-observed on every page, per the
 /// `Page::failed_ids` contract) and the ones this page's own multiget lost.
-async fn hydrated_event_page<K: Fn(&CalendarEvent) -> bool>(
+async fn hydrated_event_page<K: Fn(Vec<CalendarEvent>) -> Vec<CalendarEvent>>(
     client: &CalDavClient,
     calendar_url: &str,
     candidates: HrefQuery,
     watermark: Option<&str>,
     page_size: usize,
     operation: AccountOperation,
-    keep: K,
+    select: K,
 ) -> Result<Page<CalendarEvent>, AccountError> {
     Kernel::hydrated_page(
         bifrost_dav_core::collection_account::PageRequest {
@@ -1026,7 +1058,7 @@ async fn hydrated_event_page<K: Fn(&CalendarEvent) -> bool>(
                 &event.data,
             )
         },
-        keep,
+        select,
         |event| event.id.0.as_str(),
     )
     .await
@@ -1440,14 +1472,22 @@ fn apply_sync_report_with_key(
     changes
 }
 
-fn caldav_query_time(time: &EventTime) -> Option<String> {
-    let instant = if let bifrost_types::EventTimeKind::Date(date) = time.kind() {
+/// A window bound on the whole-second wire: an explicit instant, or a TZID
+/// wall clock resolved in the tz database. The end rounds up, so a fractional
+/// window still selects every resource the exact one overlaps.
+fn caldav_query_time(time: &EventTime, round_up: bool) -> Option<String> {
+    let mut instant = if let bifrost_types::EventTimeKind::Date(date) = time.kind() {
         Offset::UTC
             .to_timestamp(date.to_datetime(civil::Time::MIN))
             .ok()?
     } else {
-        time.instant()?
+        time.resolved_instant()?
     };
+    if round_up && instant.subsec_nanosecond() != 0 {
+        instant = instant
+            .checked_add(jiff::SignedDuration::from_secs(1))
+            .ok()?;
+    }
     Some(
         Offset::UTC
             .to_datetime(instant)
@@ -1460,13 +1500,13 @@ fn caldav_query_range(
     start: &EventTime,
     end: &EventTime,
 ) -> Result<(String, String), AccountError> {
-    let start = caldav_query_time(start).ok_or_else(|| {
+    let start = caldav_query_time(start, false).ok_or_else(|| {
         crate::client::local_error(
             AccountOperation::EventsInRange,
             format!("invalid event range start: {}", start.value()),
         )
     })?;
-    let end = caldav_query_time(end).ok_or_else(|| {
+    let end = caldav_query_time(end, true).ok_or_else(|| {
         crate::client::local_error(
             AccountOperation::EventsInRange,
             format!("invalid event range end: {}", end.value()),
@@ -3020,10 +3060,49 @@ mod tests {
         );
     }
 
+    /// BITES whole-resource selection: an override VEVENT moved out of the
+    /// window travels with its admitted recurring master, so a consumer's
+    /// expansion does not put the meeting back at its original slot. A
+    /// resource none of whose events overlaps is dropped whole, and a TZID
+    /// wall clock's tz-database instant never excludes one.
+    #[test]
+    fn a_range_keeps_a_recurring_resource_whole() {
+        let window = EventRange::new(
+            CalendarId("/cal/".to_string()),
+            time("2026-06-01T00:00:00Z"),
+            time("2026-06-08T00:00:00Z"),
+        );
+        // The override moved the June 2 occurrence, inside the window, to July.
+        let master = recurring_event(
+            "2026-05-26T12:00:00Z",
+            "2026-05-26T13:00:00Z",
+            "FREQ=WEEKLY",
+        );
+        let mut moved = recurring_event("2026-07-20T12:00:00Z", "2026-07-20T13:00:00Z", "");
+        moved.recurrence.rrule = None;
+        moved.recurrence.recurrence_id = Some("20260602T120000Z".to_string());
+        assert!(!window.admits(&moved));
+        let kept = select_range_resource(&window, vec![master, moved.clone()]);
+        assert_eq!(kept.len(), 2);
+        assert!(select_range_resource(&window, vec![moved]).is_empty());
+
+        let oslo = jiff::tz::TimeZone::get("Europe/Oslo").unwrap();
+        let mut zoned = recurring_event("2026-07-20T12:00:00Z", "2026-07-20T13:00:00Z", "");
+        zoned.recurrence.rrule = None;
+        zoned.start = EventTime::from_observed("2026-07-20T12:00:00", Some("Europe/Oslo".into()))
+            .resolved_in(&oslo);
+        zoned.end = Some(
+            EventTime::from_observed("2026-07-20T13:00:00", Some("Europe/Oslo".into()))
+                .resolved_in(&oslo),
+        );
+        assert!(!window.admits(&zoned));
+        assert_eq!(select_range_resource(&window, vec![zoned]).len(), 1);
+    }
+
     #[test]
     fn caldav_query_time_formats_rfc3339_as_utc_basic() {
         assert_eq!(
-            caldav_query_time(&time("2026-06-02T02:30:00+02:00")).as_deref(),
+            caldav_query_time(&time("2026-06-02T02:30:00+02:00"), false).as_deref(),
             Some("20260602T003000Z")
         );
     }
@@ -3031,7 +3110,7 @@ mod tests {
     #[test]
     fn caldav_query_time_formats_dates_as_utc_midnight() {
         assert_eq!(
-            caldav_query_time(&time("2026-06-02")).as_deref(),
+            caldav_query_time(&time("2026-06-02"), false).as_deref(),
             Some("20260602T000000Z")
         );
     }
