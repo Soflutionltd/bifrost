@@ -514,14 +514,20 @@ fn reconcile_hydration_responses(
             // the same response classifier the top-level boundary
             // uses. Headers and body flow through so retry-after,
             // throttle scope, and inner error envelope are preserved.
-            let (headers, body) = super::batch::response_parts(&item);
+            let (headers, body, retry_after) = super::batch::response_parts(&item);
             let mut ctx = GraphErrorContext::graph(AccountOperation::Hydrate).with_scope(
                 ErrorScope::Message {
                     id: (id.0.clone()).into(),
                 },
             );
             ctx.budget = budget_for(&id);
-            let error = super::graph_error::batch_status_error(item.status, headers, body, &ctx);
+            let error = super::graph_error::batch_status_error(
+                item.status,
+                headers,
+                body,
+                retry_after,
+                &ctx,
+            );
             outcomes.push(ItemOutcome::Failed(BatchFailure::new(batch_id, error)));
             continue;
         }
@@ -778,6 +784,7 @@ mod tests {
                     status,
                     headers: None,
                     body: None,
+                    received: tokio::time::Instant::now(),
                 }],
                 Projection::FlagsOnly,
                 &mut outcomes,
@@ -840,6 +847,7 @@ mod tests {
                     status: 200,
                     headers: None,
                     body: Some(value),
+                    received: tokio::time::Instant::now(),
                 }],
                 Projection::FlagsOnly,
                 &mut outcomes,
@@ -859,6 +867,7 @@ mod tests {
                 status: 200,
                 headers: None,
                 body: Some(valid),
+                received: tokio::time::Instant::now(),
             }],
             Projection::FlagsOnly,
             &mut outcomes,
@@ -875,6 +884,7 @@ mod tests {
             status: 200,
             headers: None,
             body: Some(json!({ "id": message_id, "parentFolderId": "inbox" })),
+            received: tokio::time::Instant::now(),
         }
     }
 

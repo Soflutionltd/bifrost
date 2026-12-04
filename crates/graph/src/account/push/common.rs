@@ -73,7 +73,7 @@ pub(super) fn operational_push_fault(
     operational: &[bifrost_types::SubmissionIndex],
     failed: &[bifrost_types::BatchFailure<bifrost_types::SubmissionIndex>],
 ) -> Option<AccountError> {
-    let now = std::time::SystemTime::now();
+    let now = (std::time::SystemTime::now(), tokio::time::Instant::now());
     let primary = failed
         .iter()
         .filter(|failure| operational.contains(&failure.item))
@@ -111,12 +111,13 @@ pub(super) fn operational_push_fault(
 /// the longest wait wins, for the same reason: two throttled chunks of one
 /// request answer for the same Graph budget, and promoting the shorter hold
 /// would retry while the longer one still stands. The wait is measured as
-/// `min_delay` against one `now` for the whole comparison, so a past
-/// deadline ties at zero and no header-sized delay is added to a clock.
-/// Then plain severity.
+/// what remains of it against one sample of both clocks for the whole
+/// comparison, so a past deadline ties at zero, two copies of one deadline
+/// rank equal whatever order they are read in, and no header-sized delay is
+/// added to a clock. Then plain severity.
 fn promotion_rank(
     error: &AccountError,
-    now: std::time::SystemTime,
+    (wall_now, now): (std::time::SystemTime, tokio::time::Instant),
 ) -> (bool, Option<std::time::Duration>, u8) {
     let severity = error.recovery().severity();
     (
@@ -126,7 +127,7 @@ fn promotion_rank(
         error
             .throttle_holds()
             .iter()
-            .map(|(_, hint)| hint.min_delay(now))
+            .map(|(_, hint)| hint.remaining(wall_now, now))
             .max(),
         severity,
     )

@@ -698,11 +698,12 @@ fn reconcile_mutation_responses(
         let scope = ErrorScope::Message {
             id: (id.0.clone()).into(),
         };
-        let (headers, body) = super::batch::response_parts(&item);
+        let (headers, body, retry_after) = super::batch::response_parts(&item);
         item_outcomes.push(mutation_item_outcome(
             item.status,
             headers,
             body,
+            retry_after,
             if skips_absent_write(operation_for_kind(kind), absent_sources.contains(&index)) {
                 crate::account::batch::AbsentMeans::Success
             } else {
@@ -2074,6 +2075,7 @@ mod tests {
             status: 200,
             headers: None,
             body: None,
+            received: tokio::time::Instant::now(),
         }
     }
 
@@ -2232,6 +2234,7 @@ mod tests {
                         status: 404,
                         headers: None,
                         body,
+                        received: tokio::time::Instant::now(),
                     },
                 )],
                 &kind,
@@ -2263,6 +2266,7 @@ mod tests {
             status: 200,
             headers: Some(HashMap::from([("ETag".to_string(), "new".to_string())])),
             body: None,
+            received: tokio::time::Instant::now(),
         }];
         let ids = [ObjectId("m0".to_string())];
         update_etag_cache_from_responses(
@@ -2282,6 +2286,7 @@ mod tests {
             status: 412,
             headers: None,
             body: None,
+            received: tokio::time::Instant::now(),
         }];
         update_etag_cache_from_responses(
             &account,
@@ -2307,6 +2312,7 @@ mod tests {
             status: 404,
             headers: None,
             body: None,
+            received: tokio::time::Instant::now(),
         }];
 
         update_etag_cache_from_responses(
@@ -2343,12 +2349,14 @@ mod tests {
                     status: 412,
                     headers: None,
                     body: None,
+                    received: tokio::time::Instant::now(),
                 },
                 crate::types::BatchResponseItem {
                     id: "0".to_string(),
                     status: 200,
                     headers: Some(HashMap::from([("ETag".to_string(), "new".to_string())])),
                     body: None,
+                    received: tokio::time::Instant::now(),
                 },
             ],
         );

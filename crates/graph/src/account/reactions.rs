@@ -223,13 +223,19 @@ fn classify_chunk(
                 reaction_state(message_id, item.body.as_ref()),
             );
         } else {
-            let (headers, body) = super::batch::response_parts(&item);
+            let (headers, body, retry_after) = super::batch::response_parts(&item);
             let ctx = GraphErrorContext::graph(operation).with_scope(ErrorScope::Message {
                 id: (message_id.0.clone()).into(),
             });
             builder.push_failed(
                 message_id.clone(),
-                super::graph_error::batch_status_error(item.status, headers, body, &ctx),
+                super::graph_error::batch_status_error(
+                    item.status,
+                    headers,
+                    body,
+                    retry_after,
+                    &ctx,
+                ),
             );
         }
     }

@@ -31,7 +31,27 @@ fn classify(
     ctx: GraphErrorContext,
     extra_headers: &[(&str, &str)],
 ) -> AccountError {
-    let response = GraphResponseError::from_response(status, headers(extra_headers), body(json));
+    classify_at(
+        status,
+        json,
+        ctx,
+        extra_headers,
+        tokio::time::Instant::now(),
+    )
+}
+
+/// `classify` with the response's arrival instant named, so a test can
+/// compare two classifications of one response, or pin `Until(received + d)`.
+fn classify_at(
+    status: StatusCode,
+    json: &str,
+    ctx: GraphErrorContext,
+    extra_headers: &[(&str, &str)],
+    received: tokio::time::Instant,
+) -> AccountError {
+    let headers = headers(extra_headers);
+    let retry_after = bifrost_net::request::retry_after_hint(&headers, received);
+    let response = GraphResponseError::from_response(status, headers, body(json), retry_after);
     into_account_error(GraphError::Response(response), ctx)
 }
 
@@ -47,16 +67,20 @@ fn shared_http_status_envelope_and_plain_body_agree() {
         413, 400, 404, 408, 409, 410, 412, 422, 429, 500, 502, 503, 504, 507, 599,
     ] {
         let status = StatusCode::from_u16(status).unwrap();
-        let response = classify(
+        let received = tokio::time::Instant::now();
+        let response = classify_at(
             status,
             r#"{"error":{"code":"NewUnknownCode"}}"#,
             ctx.clone(),
             &[("retry-after", "17")],
+            received,
         );
+        let transport_headers = headers(&[("retry-after", "17")]);
         let transport = into_account_error(
             GraphError::Net(bifrost_net::Error::Status {
                 code: status,
-                headers: headers(&[("retry-after", "17")]),
+                retry_after: bifrost_net::request::retry_after_hint(&transport_headers, received),
+                headers: transport_headers,
                 body: Bytes::from_static(b"plain failure"),
             }),
             ctx.clone(),
@@ -331,6 +355,7 @@ fn claims_challenge_on_a_net_403_without_envelope_maps_to_reauth() {
             code: StatusCode::FORBIDDEN,
             body: body("<html>Forbidden</html>"),
             headers: headers(&[("www-authenticate", CLAIMS_CHALLENGE)]),
+            retry_after: None,
         }),
         graph_ctx(AccountOperation::Discover),
     );
@@ -541,11 +566,13 @@ fn novel_400_code_off_cursor_scope_stays_malformed() {
 
 #[test]
 fn too_many_requests_carries_retry_hint_and_throttle_scope() {
-    let err = classify(
+    let received = tokio::time::Instant::now();
+    let err = classify_at(
         StatusCode::TOO_MANY_REQUESTS,
         r#"{"error":{"code":"TooManyRequests"}}"#,
         graph_ctx(AccountOperation::BulkMove),
         &[("retry-after", "30")],
+        received,
     );
     assert!(matches!(
         err.kind(),
@@ -554,7 +581,12 @@ fn too_many_requests_carries_retry_hint_and_throttle_scope() {
     match err.recovery() {
         RecoveryClass::Retry(advice) => {
             assert_eq!(advice.throttle_scope, Some(ThrottleScope::Account));
-            assert!(advice.retry_hint.is_some());
+            assert_eq!(
+                advice.retry_hint,
+                Some(RetryHint::Until(
+                    received + std::time::Duration::from_secs(30)
+                ))
+            );
         }
         other => panic!("expected Retry, got {other:?}"),
     }
@@ -738,6 +770,7 @@ fn response_evidence_is_safe_to_debug_and_export() {
         body(
             r#"{"error":{"code":"AccessDenied","message":"echoed-credential","innerError":{"code":"InnerCode","message":"echoed-credential","date":"echoed-credential","request-id":"Bearer-echoed-credential","client-request-id":"Bearer-echoed-credential"}}}"#,
         ),
+        None,
     );
     assert!(!format!("{response:?}").contains("echoed-credential"));
     let error = response_to_account_error(response, &graph_ctx(AccountOperation::SyncInventory));
@@ -818,6 +851,7 @@ fn a_transport_status_carrying_a_graph_envelope_classifies_on_its_signal() {
             code: StatusCode::BAD_REQUEST,
             body: body(r#"{"error":{"code":"InvalidDeltaToken","message":"expired"}}"#),
             headers: HeaderMap::new(),
+            retry_after: None,
         }),
         GraphErrorContext::delta(AccountOperation::SyncChanges, CursorScope::Account),
     );
@@ -842,6 +876,7 @@ fn a_transport_status_carrying_a_graph_envelope_classifies_on_its_signal() {
                 status: StatusCode::FORBIDDEN,
                 headers: HeaderMap::new(),
                 body: body(r#"{"error":{"code":"AdminConsentRequired"}}"#),
+                retry_after: None,
             }),
             retry_after_history: Vec::new(),
             stop_reason: bifrost_net::RetryStopReason::AttemptBudget,
@@ -863,6 +898,7 @@ fn a_transport_status_carrying_a_graph_envelope_classifies_on_its_signal() {
             code: StatusCode::PRECONDITION_FAILED,
             body: Bytes::new(),
             headers: HeaderMap::new(),
+            retry_after: None,
         }),
         graph_ctx(AccountOperation::UpdateFlags),
     );
@@ -887,6 +923,7 @@ fn a_transport_status_without_a_graph_envelope_keeps_the_net_classification() {
             code: StatusCode::FORBIDDEN,
             body: body("<html><body>Forbidden</body></html>"),
             headers: HeaderMap::new(),
+            retry_after: None,
         }),
         graph_ctx(AccountOperation::Discover),
     );
@@ -904,11 +941,12 @@ fn a_transport_status_without_a_graph_envelope_keeps_the_net_classification() {
 fn non_envelope_batch_server_failures_keep_status_recovery() {
     for status in [500, 502, 503, 504, 507] {
         let ctx = graph_ctx(AccountOperation::Hydrate);
-        let empty = batch_status_error(status, HeaderMap::new(), Bytes::new(), &ctx);
+        let empty = batch_status_error(status, HeaderMap::new(), Bytes::new(), None, &ctx);
         let malformed = batch_status_error(
             status,
             HeaderMap::new(),
             body("<html>upstream failure</html>"),
+            None,
             &ctx,
         );
         assert_eq!(malformed.kind(), empty.kind(), "HTTP {status}");
@@ -992,6 +1030,7 @@ fn invalid_batch_statuses_are_contract_violations() {
             status,
             HeaderMap::new(),
             Bytes::new(),
+            None,
             crate::account::batch::AbsentMeans::Failure,
             bifrost_types::ObjectId("m1".into()),
             AccountOperation::UpdateFlags,
@@ -1009,6 +1048,7 @@ fn mutation_2xx_is_applied() {
         204,
         HeaderMap::new(),
         Bytes::new(),
+        None,
         crate::account::batch::AbsentMeans::Failure,
         bifrost_types::ObjectId("m1".to_string()),
         AccountOperation::UpdateFlags,
@@ -1029,6 +1069,7 @@ fn mutation_destroy_404_is_skipped() {
         404,
         HeaderMap::new(),
         Bytes::new(),
+        None,
         crate::account::batch::AbsentMeans::Success,
         bifrost_types::ObjectId("m1".to_string()),
         AccountOperation::BulkDestroy,
@@ -1049,6 +1090,7 @@ fn mutation_destroy_404_that_classifies_as_denial_is_not_skipped() {
         404,
         HeaderMap::new(),
         Bytes::from_static(br#"{"error":{"code":"AccessDenied","message":"denied"}}"#),
+        None,
         crate::account::batch::AbsentMeans::Success,
         bifrost_types::ObjectId("m1".to_string()),
         AccountOperation::BulkDestroy,
@@ -1071,6 +1113,7 @@ fn a_property_clear_settles_an_ordinary_404_but_not_a_denial() {
             404,
             HeaderMap::new(),
             Bytes::from_static(body),
+            None,
             crate::account::batch::AbsentMeans::AlreadyClear,
             bifrost_types::ObjectId("m1".to_string()),
             AccountOperation::UpdateFlags,
@@ -1096,6 +1139,7 @@ fn mutation_non_destroy_404_is_failed_notfound() {
         404,
         HeaderMap::new(),
         Bytes::new(),
+        None,
         crate::account::batch::AbsentMeans::Failure,
         bifrost_types::ObjectId("m1".to_string()),
         AccountOperation::SetIsRead,
@@ -1121,6 +1165,7 @@ fn mutation_412_is_failed_concurrency_conflict_not_skipped() {
         412,
         HeaderMap::new(),
         Bytes::new(),
+        None,
         crate::account::batch::AbsentMeans::Failure,
         bifrost_types::ObjectId("m1".to_string()),
         AccountOperation::UpdateFlags,
@@ -1142,10 +1187,14 @@ fn mutation_412_is_failed_concurrency_conflict_not_skipped() {
 
 #[test]
 fn mutation_429_carries_retry_hint_and_throttle_scope() {
+    let received = tokio::time::Instant::now();
+    let item_headers = headers(&[("retry-after", "10")]);
+    let retry_after = bifrost_net::request::retry_after_hint(&item_headers, received);
     let outcome = mutation_item_outcome(
         429,
-        headers(&[("retry-after", "10")]),
+        item_headers,
         Bytes::new(),
+        retry_after,
         crate::account::batch::AbsentMeans::Failure,
         bifrost_types::ObjectId("m1".to_string()),
         AccountOperation::BulkMove,
@@ -1163,7 +1212,12 @@ fn mutation_429_carries_retry_hint_and_throttle_scope() {
             match failure.error.recovery() {
                 RecoveryClass::Retry(advice) => {
                     assert_eq!(advice.throttle_scope, Some(ThrottleScope::Account));
-                    assert!(advice.retry_hint.is_some());
+                    assert_eq!(
+                        advice.retry_hint,
+                        Some(RetryHint::Until(
+                            received + std::time::Duration::from_secs(10)
+                        ))
+                    );
                 }
                 other => panic!("expected Retry, got {other:?}"),
             }
@@ -1181,6 +1235,7 @@ fn mutation_429_routes_non_idempotent_with_retry_classification() {
         429,
         HeaderMap::new(),
         Bytes::new(),
+        None,
         crate::account::batch::AbsentMeans::Failure,
         bifrost_types::ObjectId("m1".to_string()),
         AccountOperation::BulkMove,
@@ -1262,6 +1317,7 @@ fn forbidden_response() -> GraphError {
         StatusCode::FORBIDDEN,
         HeaderMap::new(),
         body(r#"{"error":{"code":"Forbidden","message":"nope"}}"#),
+        None,
     ))
 }
 
@@ -1519,6 +1575,7 @@ fn ews_endpoint_404_does_not_name_the_requested_message() {
             code: StatusCode::NOT_FOUND,
             body: bytes::Bytes::new(),
             headers: HeaderMap::new(),
+            retry_after: None,
         }),
         GraphErrorContext::ews(AccountOperation::HydrateMessage).with_scope(ErrorScope::Message {
             id: "message".into(),

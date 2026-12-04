@@ -10,7 +10,7 @@ use bifrost_types::ServerCause;
 use bifrost_types::{
     AbsenceEvidence, AccountError, AccountErrorBuilder, AccountErrorKind, AccountOperation,
     AttemptCause, Cause, DiagnosticText, PrimaryCause, Protocol, ProtocolErrorKind, RequestCause,
-    RequestErrorKind, ResourceKind, ServerErrorKind, TransmissionState, TransportCause,
+    RequestErrorKind, ResourceKind, RetryHint, ServerErrorKind, TransmissionState, TransportCause,
     TransportErrorKind, WireCause,
 };
 use reqwest::StatusCode;
@@ -280,8 +280,12 @@ pub fn response_read_error(
 /// state-refresh classification. A 410 is cursor invalid
 /// only on sync-collection; that caller interprets it before this generic
 /// resource ladder. A 400/422 remains malformed and 408/502/503/504 unavailable,
-/// matching the shared HTTP classification. Synthetic member statuses pass an
-/// empty header map because a 207 member has no separate HTTP headers.
+/// matching the shared HTTP classification. `retry_hint` is the response's
+/// `Retry-After` as bifrost-net anchored it when the response arrived
+/// (`DavResponse::retry_after`), never reparsed from its headers: a reparse
+/// here would restart a relative wait at classification time. Synthetic
+/// member statuses pass `None` because a 207 member has no separate HTTP
+/// headers.
 ///
 /// Every status here is one the server sent - on the response line, or as the
 /// member status of a 207 whose every response failed - so the error carries an
@@ -292,14 +296,14 @@ pub fn response_read_error(
 /// and support exports, which claimed the request never left the process.
 #[must_use]
 pub fn status_error(
-    headers: &reqwest::header::HeaderMap,
+    retry_hint: Option<RetryHint>,
     operation: AccountOperation,
     status: StatusCode,
     body: String,
     protocol: DavProtocol,
 ) -> AccountError {
     status_error_for(
-        headers,
+        retry_hint,
         operation,
         status,
         body,
@@ -312,14 +316,14 @@ pub fn status_error(
 /// 403 / 404 name [`DavProtocol::item_resource`] instead of the collection.
 #[must_use]
 pub fn item_status_error(
-    headers: &reqwest::header::HeaderMap,
+    retry_hint: Option<RetryHint>,
     operation: AccountOperation,
     status: StatusCode,
     body: String,
     protocol: DavProtocol,
 ) -> AccountError {
     status_error_for(
-        headers,
+        retry_hint,
         operation,
         status,
         body,
@@ -329,15 +333,13 @@ pub fn item_status_error(
 }
 
 fn status_error_for(
-    headers: &reqwest::header::HeaderMap,
+    retry_hint: Option<RetryHint>,
     operation: AccountOperation,
     status: StatusCode,
     body: String,
     protocol: DavProtocol,
     resource: ResourceKind,
 ) -> AccountError {
-    let retry_hint =
-        bifrost_net::request::parse_retry_after_hint(headers.get(reqwest::header::RETRY_AFTER));
     let policy = http_error_policy(resource);
     let class = bifrost_net::classify_status(status.as_u16(), None, retry_hint, &policy.status);
     let builder = AccountErrorBuilder::new(policy.apply_throttle(class))
@@ -527,7 +529,7 @@ mod tests {
     fn status_diagnostics_do_not_retain_echoed_secrets() {
         for protocol in [DavProtocol::CalDav, DavProtocol::CardDav] {
             let error = status_error(
-                &reqwest::header::HeaderMap::new(),
+                None,
                 AccountOperation::EventGet,
                 StatusCode::FORBIDDEN,
                 "Authorization: Bearer echoed-secret; Cookie: session-secret".to_string(),
@@ -549,22 +551,31 @@ mod tests {
 
     #[test]
     fn status_headers_preserve_retry_timing_and_account_throttle_scope() {
-        use bifrost_types::{RetryHint, ThrottleScope};
+        use bifrost_types::ThrottleScope;
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::RETRY_AFTER,
             "300".parse().expect("valid header"),
         );
+        // bifrost-net anchors a delta when the response arrives; the ladder
+        // must carry that anchored deadline through untouched.
+        let received = tokio::time::Instant::now();
+        let hint = bifrost_net::request::retry_after_hint(&headers, received);
+        assert_eq!(
+            hint,
+            Some(RetryHint::Until(
+                received + std::time::Duration::from_secs(300)
+            ))
+        );
         for protocol in [DavProtocol::CalDav, DavProtocol::CardDav] {
             for status in [429, 503, 507, 408, 502, 504] {
                 let error = status_error(
-                    &headers,
+                    hint,
                     AccountOperation::EventGet,
                     StatusCode::from_u16(status).expect("valid status"),
                     String::new(),
                     protocol,
                 );
-                let hint = Some(RetryHint::After(std::time::Duration::from_secs(300)));
                 assert!(error.chain().iter().any(|cause| matches!(cause,
                     Cause::Server(ServerCause::RateLimited { throttle: _,  retry_hint }
                         | ServerCause::Unavailable { retry_hint }
@@ -580,7 +591,7 @@ mod tests {
             for status in [400, 422] {
                 assert_eq!(
                     status_error(
-                        &headers,
+                        hint,
                         AccountOperation::EventGet,
                         StatusCode::from_u16(status).expect("valid status"),
                         String::new(),
@@ -595,7 +606,6 @@ mod tests {
 
     #[test]
     fn status_headers_preserve_absolute_and_elapsed_retry_dates() {
-        use bifrost_types::RetryHint;
         // Fixed dates keep this independent of the wall clock. Both must stay At,
         // even when the date has elapsed, rather than being dropped or relativized.
         for (value, seconds) in [
@@ -610,10 +620,14 @@ mod tests {
             let hint = Some(RetryHint::At(
                 std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
             ));
+            assert_eq!(
+                bifrost_net::request::retry_after_hint(&headers, tokio::time::Instant::now()),
+                hint
+            );
             for protocol in [DavProtocol::CalDav, DavProtocol::CardDav] {
                 for status in [429, 503, 507, 408, 502, 504] {
                     let error = status_error(
-                        &headers,
+                        hint,
                         AccountOperation::EventGet,
                         StatusCode::from_u16(status).expect("valid status"),
                         String::new(),
@@ -640,7 +654,7 @@ mod tests {
         for protocol in [DavProtocol::CalDav, DavProtocol::CardDav] {
             let status = |status| {
                 status_error(
-                    &reqwest::header::HeaderMap::new(),
+                    None,
                     AccountOperation::Discover,
                     status,
                     String::new(),
@@ -759,7 +773,7 @@ mod tests {
                 StatusCode::INSUFFICIENT_STORAGE,
             ] {
                 let error = status_error(
-                    &reqwest::header::HeaderMap::new(),
+                    None,
                     AccountOperation::EventCreate,
                     status,
                     String::new(),
@@ -799,7 +813,7 @@ mod tests {
             )));
 
             let unavailable = status_error(
-                &reqwest::header::HeaderMap::new(),
+                None,
                 AccountOperation::EventCreate,
                 StatusCode::SERVICE_UNAVAILABLE,
                 String::new(),
@@ -811,7 +825,7 @@ mod tests {
                 unavailable.recovery()
             );
             let missing = status_error(
-                &reqwest::header::HeaderMap::new(),
+                None,
                 AccountOperation::EventCreate,
                 StatusCode::NOT_FOUND,
                 String::new(),
@@ -826,7 +840,7 @@ mod tests {
     #[test]
     fn discovery_fallback_reads_the_dialects_own_not_found() {
         let contact_missing = status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             AccountOperation::Discover,
             StatusCode::NOT_FOUND,
             String::new(),
@@ -893,7 +907,7 @@ mod tests {
                 StatusCode::LOCKED,
             ] {
                 let error = status_error(
-                    &reqwest::header::HeaderMap::new(),
+                    None,
                     AccountOperation::EventUpdate,
                     status,
                     String::new(),
@@ -914,7 +928,7 @@ mod tests {
         for protocol in [DavProtocol::CalDav, DavProtocol::CardDav] {
             let kind = |status| {
                 status_error(
-                    &reqwest::header::HeaderMap::new(),
+                    None,
                     AccountOperation::EventUpdate,
                     status,
                     String::new(),
@@ -939,7 +953,7 @@ mod tests {
     #[test]
     fn status_error_names_the_dialects_own_resource() {
         let calendar = status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             AccountOperation::EventGet,
             StatusCode::NOT_FOUND,
             String::new(),
@@ -951,7 +965,7 @@ mod tests {
         ));
         // A request addressing one event names the event, not its calendar.
         let event = item_status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             AccountOperation::EventGet,
             StatusCode::NOT_FOUND,
             String::new(),
@@ -971,7 +985,7 @@ mod tests {
         // CardDAV is unchanged: both doors name the contact.
         assert!(matches!(
             item_status_error(
-                &reqwest::header::HeaderMap::new(),
+                None,
                 AccountOperation::ContactGet,
                 StatusCode::NOT_FOUND,
                 String::new(),
@@ -981,7 +995,7 @@ mod tests {
             AccountErrorKind::NotFound(ResourceKind::Contact)
         ));
         let contact = status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             AccountOperation::ContactGet,
             StatusCode::NOT_FOUND,
             String::new(),
@@ -1002,7 +1016,7 @@ mod tests {
         for protocol in [DavProtocol::CalDav, DavProtocol::CardDav] {
             let error = |status| {
                 status_error(
-                    &reqwest::header::HeaderMap::new(),
+                    None,
                     AccountOperation::EventSearch,
                     status,
                     "refused".to_string(),
@@ -1073,9 +1087,8 @@ mod net_policy_tests {
                 413, 400, 404, 408, 409, 410, 412, 422, 423, 429, 500, 502, 503, 504, 507, 599,
             ] {
                 let code = StatusCode::from_u16(status).unwrap();
-                let headers = reqwest::header::HeaderMap::new();
                 let response = status_error(
-                    &headers,
+                    None,
                     AccountOperation::Discover,
                     code,
                     String::new(),
@@ -1085,8 +1098,9 @@ mod net_policy_tests {
                     bifrost_net::Error::RetryBudgetExhausted {
                         final_response: Some(bifrost_net::FinalResponse {
                             status: code,
-                            headers,
+                            headers: reqwest::header::HeaderMap::new(),
                             body: bytes::Bytes::new(),
+                            retry_after: None,
                         }),
                         retry_after_history: vec![],
                         stop_reason: bifrost_net::RetryStopReason::AttemptBudget,
@@ -1125,6 +1139,7 @@ mod net_policy_tests {
                     code: reqwest::StatusCode::TOO_MANY_REQUESTS,
                     headers: reqwest::header::HeaderMap::new(),
                     body: bytes::Bytes::new(),
+                    retry_after: None,
                 },
                 protocol,
                 AccountOperation::Discover,

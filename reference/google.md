@@ -100,22 +100,25 @@ response cannot authorize sending to Gmail, Calendar, People or another host. Th
 Gmail cannot record Calendar/People errors into its project hold.
 
 The client observes each error response before net's retry decision and
-resolves its deadline once. `Retry-After` retains both delta-seconds and
-HTTP-date syntax; a delta is converted to an absolute time at observation.
+resolves its deadline once. A delta-seconds `Retry-After` arrives already
+anchored by bifrost-net at header receipt (`RetryHint::Until`) and the hold
+keeps that monotonic deadline exactly (`HoldDeadline::from_instant`), with
+the wall time only as its reporting projection; an HTTP-date stays absolute.
 A provider hint wins. Without one, a daily limit waits until the next civil
 date's midnight in `America/Los_Angeles`, using jiff zoned arithmetic and a
 bundled timezone database. This is neither a fixed UTC offset nor an addition
 of 24 hours: transition days can be 23 or 25 hours. A project rate limit without
-a hint uses a one-second stamped fallback. The response carries the resolved
-deadline as `ServerCause`'s `RetryHint::At`, and net records the paired
-monotonic deadline using its shared hold's maximum semantics.
+a hint uses a one-second stamped fallback. The response carries the hold's
+monotonic deadline as `ServerCause`'s `RetryHint::Until`, so the engine's
+pacing ends when net's refusal does whatever the wall clock does, and net
+records that deadline using its shared hold's maximum semantics.
 
 Every Gmail request funnel attaches that gate: typed requests, raw builders,
 `users.watch`, and `users.stop`. Label lifecycle polling and the watch renewer
 therefore make no wire calls while held, including when a request was already
 waiting for admission when another account recorded the hold. A local refusal
 uses the hold's winning kind, stamps the same budget, retains prior attempt
-evidence, and reports `RetryHint::After` from the remaining monotonic duration.
+evidence, and reports `RetryHint::Until` at the hold's monotonic deadline.
 If a prior non-idempotent attempt was acknowledged, including a mutation that
 returned a redirect, the refusal carries effective `InFlight` evidence and
 reconciles through `ThrottledMidFlight`; it does not replay the mutation.
@@ -1816,14 +1819,16 @@ Mapping highlights:
   comes from `ErrorScope::resource()`, then defaults to `Message` if unknown.
   Not-found IDs come from `ErrorScope::object_id()`. Calendar and contact
   collection scopes retain their resource kind without an object ID.
-- Gmail-envelope `Retry-After` is resolved at response observation to
-  `RetryHint::At` on the originating
+- Gmail-envelope `Retry-After` is the hint bifrost-net anchored at response
+  receipt (`RetryHint::Until` for delta-seconds, `RetryHint::At` for an
+  HTTP date), placed on the originating
   `ServerCause::{Unavailable, RateLimited, QuotaExhausted}` and forwarded to
-  `RetryAdvice::retry_hint`. Unrecognized bodies retain net's generic hint
-  handling. Header parsing outside the observer never reads the real wall clock:
-unobserved delta hints remain `RetryHint::After`, and HTTP dates remain
-`RetryHint::At`. Only observation resolves a delta against the injected client
-clock. There is no separate `retry_not_before` side-channel.
+  `RetryAdvice::retry_hint`; a project-quota refusal instead carries its
+  hold's `RetryHint::Until`. Unrecognized bodies retain net's generic hint
+  handling. No Gmail path reparses `Retry-After` from headers, observed or
+  not, and none reads the real wall clock: the injected client clock only
+  computes the hintless midnight fallback and the hold's reported wall time.
+  There is no separate `retry_not_before` side-channel.
 - Local failures (`GmailLocalError::*`) map by who is at fault, per the
   three disjoint blame families in `reference/error-model.md`:
   - `InvalidRequest` (caller input this crate cannot use, refused before

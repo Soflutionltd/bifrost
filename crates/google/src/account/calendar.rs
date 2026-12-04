@@ -2534,9 +2534,10 @@ mod tests {
                 bifrost_types::ReconcileAction::ObserveOnly
             ]
         );
+        // A delta `Retry-After`, anchored when the 429 arrived.
         assert!(matches!(
             advice.retry_hint,
-            Some(bifrost_types::RetryHint::At(_))
+            Some(bifrost_types::RetryHint::Until(_))
         ));
         assert!(
             matches!(error.leg_recovery(), RecoveryClass::Retry(a) if a.disposition == bifrost_types::RetryDisposition::SameRequest)

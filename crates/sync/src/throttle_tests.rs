@@ -9,6 +9,35 @@ use std::time::Duration;
 use std::time::SystemTime;
 use tokio::time::Instant;
 
+/// A relative server hint anchored at its response's arrival keeps that
+/// deadline however late the engine observes the error: observing it five
+/// seconds after a 30-second `Retry-After` holds for the remaining 25, not
+/// another 30. Anchoring at observation (the old `After` reading) restarts it.
+#[tokio::test(start_paused = true)]
+async fn a_late_observed_receipt_anchored_hint_holds_only_its_remainder() {
+    let bucket = ThrottleBucket::new();
+    let account = AccountId("late".into());
+    let received = Instant::now();
+    let refusal = AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::RateLimited {
+        throttle: Default::default(),
+        retry_hint: Some(RetryHint::until_from(received, Duration::from_secs(30))),
+    }))
+    .push_cause(Cause::Attempt(AttemptCause::new(TransmissionState::Unsent)))
+    .operation(AccountOperation::SyncChanges)
+    .with_throttle(|throttle| throttle.scope = Some(ThrottleScope::Account))
+    .try_build()
+    .expect("provider refusal");
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(
+        bucket.observe(&account, &refusal),
+        Some(received + Duration::from_secs(30))
+    );
+    assert_eq!(
+        bucket.wait_for(&ThrottleKey::Account(account), Instant::now()),
+        Some(Duration::from_secs(25))
+    );
+}
+
 /// Removing the slot fence extends the successor's account hold to 120 seconds.
 /// Clearing the bucket on retirement instead loses the original 30-second hold.
 #[tokio::test(start_paused = true)]

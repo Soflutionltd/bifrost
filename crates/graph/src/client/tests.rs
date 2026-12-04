@@ -12,6 +12,7 @@ fn a_graph_rest_parse_failure_names_graph_json() {
         status: reqwest::StatusCode::OK,
         headers: reqwest::header::HeaderMap::new(),
         body: Bytes::from_static(b"{not json"),
+        retry_after: None,
     };
     match parse_json_response::<serde_json::Value>(response) {
         Err(GraphError::Json { message, body }) => {
@@ -384,6 +385,7 @@ fn routed_error_context_leaves_throttle_decisions_to_classification() {
             reqwest::StatusCode::from_u16(status).unwrap(),
             reqwest::header::HeaderMap::new(),
             Bytes::from(body),
+            None,
         ));
         let error = crate::account::graph_error::into_account_error(
             client.with_mailbox_context(&Resource::Outlook, source),
@@ -1187,11 +1189,16 @@ async fn a_scripted_status_takes_the_shape_bifrost_net_produces() {
                 retry_after,
                 final_response,
             }) => {
-                assert_eq!(
-                    retry_after,
-                    Some(bifrost_types::RetryHint::After(
-                        std::time::Duration::from_secs(5)
-                    ))
+                // The delta was resolved against the response's arrival,
+                // so the hint is an instant the server's 5 seconds end at.
+                let Some(hint @ bifrost_types::RetryHint::Until(_)) = &retry_after else {
+                    panic!("a delta Retry-After resolves to Until, got {retry_after:?}");
+                };
+                let remaining = hint.min_delay(std::time::SystemTime::now());
+                assert!(
+                    remaining > std::time::Duration::ZERO
+                        && remaining <= std::time::Duration::from_secs(5),
+                    "{remaining:?}"
                 );
                 assert_eq!(final_response.status, StatusCode::TOO_MANY_REQUESTS);
             }

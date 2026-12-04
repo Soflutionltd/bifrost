@@ -1599,6 +1599,7 @@ mod tests {
     #[tokio::test]
     async fn a_match_all_event_page_multigets_only_the_page_hrefs() {
         let multistatus = |body: &str| DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: body.to_string(),
@@ -1692,6 +1693,7 @@ mod tests {
     #[tokio::test]
     async fn a_continued_event_page_multigets_only_what_follows_the_watermark() {
         let multistatus = |body: String| DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body,
@@ -1747,6 +1749,7 @@ mod tests {
 
     fn cal_multistatus(body: String) -> DavResponse {
         DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body,
@@ -1840,6 +1843,7 @@ mod tests {
         {
             let script = dav_script([
                 DavResponse {
+                    retry_after: None,
                     status,
                     body: "<D:error xmlns:D=\"DAV:\"><D:valid-sync-token/></D:error>".into(),
                     ..cal_multistatus(String::new())
@@ -1975,6 +1979,7 @@ mod tests {
     #[tokio::test]
     async fn the_cursor_listing_degrades_to_the_propfind_when_the_filter_is_refused() {
         let refusal = DavResponse {
+            retry_after: None,
             status: StatusCode::METHOD_NOT_ALLOWED,
             headers: HeaderMap::new(),
             body: String::new(),
@@ -2256,6 +2261,7 @@ mod tests {
             )
         };
         let envelope = |body: String| DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: format!(
@@ -2308,6 +2314,7 @@ mod tests {
     #[tokio::test]
     async fn a_range_page_degrades_to_the_listing_when_the_filter_is_refused() {
         let refusal = DavResponse {
+            retry_after: None,
             status: StatusCode::FORBIDDEN,
             headers: HeaderMap::new(),
             body: "<D:error xmlns:D=\"DAV:\"><C:supported-filter/></D:error>".to_string(),
@@ -2493,6 +2500,7 @@ mod tests {
     async fn a_text_search_degrades_when_one_query_leg_refuses_the_filter() {
         let query = wrap(&[queried("a"), queried("b")]);
         let refusal = DavResponse {
+            retry_after: None,
             status: StatusCode::BAD_REQUEST,
             headers: HeaderMap::new(),
             body: String::new(),
@@ -2651,7 +2659,7 @@ mod tests {
     #[test]
     fn a_degraded_leg_becomes_a_skipped_calendar_scope() {
         let error = crate::client::status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             AccountOperation::EventSearch,
             reqwest::StatusCode::UNAUTHORIZED,
             "refused".to_string(),
@@ -3585,6 +3593,7 @@ mod tests {
         let listing_response = cal_multistatus(wrap(&[queried("a")]));
         let listing_bytes = listing_response.body.len() as u64;
         let refusal = DavResponse {
+            retry_after: None,
             status: reqwest::StatusCode::METHOD_NOT_ALLOWED,
             headers: reqwest::header::HeaderMap::new(),
             body: "x".repeat(5000),
@@ -3725,6 +3734,7 @@ mod tests {
         use reqwest::header::HeaderMap;
 
         let multistatus = |body: &str| DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: body.to_string(),
@@ -3794,6 +3804,7 @@ mod tests {
         let first_body = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/cal/</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response><D:sync-token>partial</D:sync-token></D:multistatus>";
         let second_body = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/cal/one.ics</D:href><D:propstat><D:prop><D:getetag>\"a\"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response><D:sync-token>complete</D:sync-token></D:multistatus>";
         let multistatus = |body: &str| DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: body.to_string(),

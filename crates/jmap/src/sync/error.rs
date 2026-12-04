@@ -1804,24 +1804,20 @@ pub(super) fn status_from_net(net: Option<&bifrost_net::Error>) -> Option<u16> {
     }
 }
 
-/// The server's lossless retry hint for the final problem-details response.
+/// The server's retry hint for the final problem-details response, as the
+/// transport anchored it when the response arrived. Never reparsed from the
+/// headers: a reparse here would restart a delta-seconds wait at
+/// classification time, after the transport may already have slept it.
 fn retry_after_from_net(net: Option<&bifrost_net::Error>) -> Option<RetryHint> {
     match net?.terminal() {
-        bifrost_net::Error::Status { headers, .. } => retry_after_header(headers),
-        bifrost_net::Error::RateLimited {
-            retry_after,
-            final_response,
-        } => retry_after_header(&final_response.headers).or(*retry_after),
-        bifrost_net::Error::RetryBudgetExhausted {
+        bifrost_net::Error::Status { retry_after, .. } => *retry_after,
+        bifrost_net::Error::RateLimited { final_response, .. }
+        | bifrost_net::Error::RetryBudgetExhausted {
             final_response: Some(final_response),
             ..
-        } => retry_after_header(&final_response.headers),
+        } => final_response.retry_after,
         _ => None,
     }
-}
-
-fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<RetryHint> {
-    bifrost_net::request::parse_retry_after_hint(headers.get(reqwest::header::RETRY_AFTER))
 }
 
 fn state_expiry_error(wire: JmapMethod, ctx: &JmapErrorContext) -> (PrimaryCause, JmapMethod) {
@@ -2669,13 +2665,15 @@ mod tests {
         for status in [
             408, 400, 404, 409, 410, 412, 413, 422, 429, 500, 502, 503, 504, 507, 599,
         ] {
+            let received = tokio::time::Instant::now();
             let translate = |body| {
                 into_account_error(
-                    from_net(bifrost_net::Error::Status {
-                        code: reqwest::StatusCode::from_u16(status).unwrap(),
-                        headers: retry_after_headers("17"),
-                        body: bytes::Bytes::from_static(body),
-                    }),
+                    from_net(net_status(
+                        reqwest::StatusCode::from_u16(status).unwrap(),
+                        retry_after_headers("17"),
+                        bytes::Bytes::from_static(body),
+                        received,
+                    )),
                     JmapErrorContext::new(AccountOperation::SyncChanges),
                 )
             };
@@ -2709,6 +2707,7 @@ mod tests {
                 code: reqwest::StatusCode::from_u16(code).unwrap(),
                 headers: reqwest::header::HeaderMap::new(),
                 body: bytes::Bytes::from_static(body),
+                retry_after: None,
             })
         };
         for error in [
@@ -2759,6 +2758,7 @@ mod tests {
                     code: reqwest::StatusCode::GONE,
                     headers: reqwest::header::HeaderMap::new(),
                     body: bytes::Bytes::from_static(body),
+                    retry_after: None,
                 }),
                 ctx,
             )
@@ -2807,6 +2807,7 @@ mod tests {
                 code: reqwest::StatusCode::TOO_MANY_REQUESTS,
                 headers: reqwest::header::HeaderMap::new(),
                 body: bytes::Bytes::from_static(b"proxy throttle"),
+                retry_after: None,
             }),
             JmapErrorContext::new(AccountOperation::SyncChanges),
         );
@@ -2821,6 +2822,22 @@ mod tests {
     /// exactly what a live response produces.
     fn from_net(error: bifrost_net::Error) -> crate::Error {
         crate::Error::from(crate::core::transport::TransportError::from_net(error))
+    }
+
+    /// A terminal status the way the transport builds one: its
+    /// `Retry-After` anchored at `received`, the moment its headers arrived.
+    fn net_status(
+        code: reqwest::StatusCode,
+        headers: reqwest::header::HeaderMap,
+        body: bytes::Bytes,
+        received: tokio::time::Instant,
+    ) -> bifrost_net::Error {
+        bifrost_net::Error::Status {
+            code,
+            body,
+            retry_after: bifrost_net::request::retry_after_hint(&headers, received),
+            headers,
+        }
     }
 
     /// A local failure is the client's own invariant and stops; it is never
@@ -2899,14 +2916,16 @@ mod tests {
     /// a status - dropped the server's hint on every one of them.
     #[test]
     fn a_terminal_limit_problem_keeps_the_servers_retry_after_header() {
+        let received = tokio::time::Instant::now();
         let err = into_account_error(
-            from_net(bifrost_net::Error::Status {
-                code: reqwest::StatusCode::BAD_REQUEST,
-                body: bytes::Bytes::from_static(
+            from_net(net_status(
+                reqwest::StatusCode::BAD_REQUEST,
+                retry_after_headers("120"),
+                bytes::Bytes::from_static(
                     br#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxConcurrentRequests"}"#,
                 ),
-                headers: retry_after_headers("120"),
-            }),
+                received,
+            )),
             JmapErrorContext::new(AccountOperation::SyncChanges),
         );
 
@@ -2919,7 +2938,9 @@ mod tests {
         };
         assert_eq!(
             advice.retry_hint,
-            Some(bifrost_types::RetryHint::After(Duration::from_secs(120))),
+            Some(bifrost_types::RetryHint::Until(
+                received + Duration::from_secs(120)
+            )),
             "the server's Retry-After must survive the problem-details path"
         );
     }
@@ -2929,13 +2950,14 @@ mod tests {
         let date = "Sun, 06 Nov 1994 08:49:37 GMT";
         let at = std::time::UNIX_EPOCH + Duration::from_secs(784111777);
         let err = into_account_error(
-            from_net(bifrost_net::Error::Status {
-                code: reqwest::StatusCode::BAD_REQUEST,
-                body: bytes::Bytes::from_static(
+            from_net(net_status(
+                reqwest::StatusCode::BAD_REQUEST,
+                retry_after_headers(date),
+                bytes::Bytes::from_static(
                     br#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxConcurrentRequests"}"#,
                 ),
-                headers: retry_after_headers(date),
-            }),
+                tokio::time::Instant::now(),
+            )),
             JmapErrorContext::new(AccountOperation::SyncChanges),
         );
         let RecoveryClass::Retry(advice) = err.recovery() else {
@@ -2949,16 +2971,17 @@ mod tests {
     /// than as a status. Its problem document must still be read.
     #[test]
     fn a_retried_429_still_reaches_the_problem_details_mapping() {
+        let received = tokio::time::Instant::now();
+        let final_response = bifrost_net::FinalResponse::received(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            retry_after_headers("30"),
+            bytes::Bytes::from_static(br#"{"type":"urn:ietf:params:jmap:error:limit"}"#),
+            received,
+        );
         let err = into_account_error(
             from_net(bifrost_net::Error::RateLimited {
-                retry_after: Some(bifrost_types::RetryHint::After(Duration::from_secs(30))),
-                final_response: bifrost_net::FinalResponse {
-                    status: reqwest::StatusCode::TOO_MANY_REQUESTS,
-                    headers: reqwest::header::HeaderMap::new(),
-                    body: bytes::Bytes::from_static(
-                        br#"{"type":"urn:ietf:params:jmap:error:limit"}"#,
-                    ),
-                },
+                retry_after: final_response.retry_after,
+                final_response,
             }),
             JmapErrorContext::new(AccountOperation::SyncChanges),
         );
@@ -2972,9 +2995,40 @@ mod tests {
         };
         assert_eq!(
             advice.retry_hint,
-            Some(bifrost_types::RetryHint::After(Duration::from_secs(30)))
+            Some(bifrost_types::RetryHint::Until(
+                received + Duration::from_secs(30)
+            ))
         );
         assert_eq!(advice.throttle_scope, Some(ThrottleScope::Account));
+    }
+
+    /// The transport may already have slept part of a 429's wait before it
+    /// gave up, and classification can run later still. The hint must be
+    /// the one anchored when the response arrived, so reaching this
+    /// boundary late shortens the remaining wait instead of restarting it.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_classified_429_keeps_the_wait_anchored_at_receipt() {
+        let received = tokio::time::Instant::now();
+        let final_response = bifrost_net::FinalResponse::received(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            retry_after_headers("30"),
+            bytes::Bytes::from_static(br#"{"type":"urn:ietf:params:jmap:error:limit"}"#),
+            received,
+        );
+        let error = from_net(bifrost_net::Error::RateLimited {
+            retry_after: final_response.retry_after,
+            final_response,
+        });
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let err = into_account_error(error, JmapErrorContext::new(AccountOperation::SyncChanges));
+        let RecoveryClass::Retry(advice) = err.recovery() else {
+            panic!("expected Retry, got {:?}", err.recovery());
+        };
+        let hint = advice.retry_hint.expect("the server hint survives");
+        assert_eq!(
+            hint.min_delay(std::time::SystemTime::now()),
+            Duration::from_secs(25)
+        );
     }
 
     #[test]
@@ -2985,14 +3039,17 @@ mod tests {
             br#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxSizeRequest"}"#,
             br#"{"type":"about:blank","status":400}"#,
         ] {
+            let received = tokio::time::Instant::now();
+            let final_response = bifrost_net::FinalResponse::received(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                retry_after_headers("30"),
+                bytes::Bytes::copy_from_slice(body),
+                received,
+            );
             let error = into_account_error(
                 from_net(bifrost_net::Error::RateLimited {
-                    retry_after: Some(RetryHint::After(Duration::from_secs(30))),
-                    final_response: bifrost_net::FinalResponse {
-                        status: reqwest::StatusCode::TOO_MANY_REQUESTS,
-                        headers: retry_after_headers("30"),
-                        body: bytes::Bytes::copy_from_slice(body),
-                    },
+                    retry_after: final_response.retry_after,
+                    final_response,
                 }),
                 JmapErrorContext::new(AccountOperation::SyncChanges),
             );
@@ -3007,7 +3064,7 @@ mod tests {
             };
             assert_eq!(
                 advice.retry_hint,
-                Some(RetryHint::After(Duration::from_secs(30)))
+                Some(RetryHint::Until(received + Duration::from_secs(30)))
             );
             assert_eq!(advice.throttle_scope, Some(ThrottleScope::Account));
         }
@@ -3018,14 +3075,17 @@ mod tests {
     /// final attempt is the one to surface.
     #[test]
     fn a_retry_exhausted_5xx_problem_keeps_its_final_retry_hint() {
+        let received = tokio::time::Instant::now();
+        let final_response = bifrost_net::FinalResponse::received(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            retry_after_headers("45"),
+            bytes::Bytes::from_static(br#"{"type":"about:blank"}"#),
+            received,
+        );
         let err = into_account_error(
             from_net(bifrost_net::Error::RetryBudgetExhausted {
-                final_response: Some(bifrost_net::FinalResponse {
-                    status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
-                    headers: retry_after_headers("45"),
-                    body: bytes::Bytes::from_static(br#"{"type":"about:blank"}"#),
-                }),
-                retry_after_history: vec![bifrost_types::RetryHint::After(Duration::from_secs(45))],
+                retry_after_history: final_response.retry_after.into_iter().collect(),
+                final_response: Some(final_response),
                 stop_reason: bifrost_net::RetryStopReason::AttemptBudget,
             }),
             JmapErrorContext::new(AccountOperation::SyncChanges),
@@ -3040,7 +3100,9 @@ mod tests {
         };
         assert_eq!(
             advice.retry_hint,
-            Some(bifrost_types::RetryHint::After(Duration::from_secs(45)))
+            Some(bifrost_types::RetryHint::Until(
+                received + Duration::from_secs(45)
+            ))
         );
         // The generic net mapping reaches the same kind and hint, so pin
         // the one thing only the problem-details path can produce: the
@@ -3277,11 +3339,12 @@ mod tests {
                     "limit": limit,
                 }))
                 .unwrap();
-                let net_error = bifrost_net::Error::Status {
-                    code: reqwest::StatusCode::from_u16(status).unwrap(),
-                    headers: retry_after_headers("120"),
-                    body: body.into(),
-                };
+                let net_error = net_status(
+                    reqwest::StatusCode::from_u16(status).unwrap(),
+                    retry_after_headers("120"),
+                    body.into(),
+                    tokio::time::Instant::now(),
+                );
                 let err = into_account_error(
                     from_net(net_error),
                     JmapErrorContext::new(AccountOperation::Send),
@@ -3351,14 +3414,14 @@ mod tests {
     #[test]
     fn concurrent_upload_limit_overrides_http_input_error() {
         let err = into_account_error(
-            from_net(bifrost_net::Error::Status {
-                code: reqwest::StatusCode::BAD_REQUEST,
-                headers: retry_after_headers("120"),
-                body:
-                    br#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxConcurrentUpload"}"#
-                        .as_slice()
-                        .into(),
-            }),
+            from_net(net_status(
+                reqwest::StatusCode::BAD_REQUEST,
+                retry_after_headers("120"),
+                br#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxConcurrentUpload"}"#
+                    .as_slice()
+                    .into(),
+                tokio::time::Instant::now(),
+            )),
             JmapErrorContext::new(AccountOperation::Send),
         );
         assert_eq!(

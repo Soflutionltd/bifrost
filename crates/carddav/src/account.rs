@@ -1450,6 +1450,7 @@ mod tests {
 
     fn book_multistatus(body: String) -> DavResponse {
         DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body,
@@ -1471,6 +1472,7 @@ mod tests {
         let addressbook_home = "https://dav.example.test/books/";
         let addressbook = "https://dav.example.test/books/ada/";
         let collection_response = DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/">
@@ -1528,6 +1530,7 @@ mod tests {
         let home = "https://dav.example.test/books/";
         let addressbook = "https://dav.example.test/books/ada/";
         let collection = DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/">
@@ -1540,6 +1543,7 @@ mod tests {
             url: bifrost_dav_core::DavHref::parse(addressbook).expect("test DAV URL"),
         };
         let contacts = DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/books/ada/one.vcf</D:href>
@@ -1597,6 +1601,7 @@ mod tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(reqwest::header::LOCATION, "/books/".parse().unwrap());
         let redirect = bifrost_dav_core::DavResponse {
+            retry_after: None,
             status: reqwest::StatusCode::TEMPORARY_REDIRECT,
             headers,
             body: "redirect body".to_string(),
@@ -1854,6 +1859,7 @@ mod tests {
     async fn a_text_search_degrades_when_one_query_leg_refuses_the_filter() {
         let query = book_document(&[listed_vcard("a")]);
         let mut responses = vec![DavResponse {
+            retry_after: None,
             status: StatusCode::BAD_REQUEST,
             headers: HeaderMap::new(),
             body: String::new(),
@@ -2543,7 +2549,7 @@ mod tests {
     #[test]
     fn a_degraded_leg_becomes_a_skipped_contact_collection_scope() {
         let error = crate::client::status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             AccountOperation::ContactSearch,
             reqwest::StatusCode::UNAUTHORIZED,
             "refused".to_string(),

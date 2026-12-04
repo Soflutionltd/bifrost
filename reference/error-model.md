@@ -299,11 +299,24 @@ shared/other-user IMAP folder). There is no longer a
 
 `RetryAdvice { disposition, retry_hint, reason, throttle_scope }`.
 Retry timing is a single **`RetryHint` enum**, not split fields:
-`After(Duration)` (delta-seconds / `min_delay` semantics) or
-`At(SystemTime)` (HTTP-date `Retry-After`). `not_before(now)` and
-`min_delay(now)` resolve it either way (the split `not_before` +
-`min_delay` fields the spec once carried produced the side-channel bug
-the convergence rewrite eliminated). `disposition` is
+`Until(tokio::time::Instant)` (a relative server hint anchored when its
+response arrived), `At(SystemTime)` (HTTP-date `Retry-After`) or
+`After(Duration)` (caller-relative advice and the hintless fallback, which
+anchors wherever it is read). `not_before(now)` and `min_delay(now)` resolve
+any of them; a caller comparing or anchoring several hints in one decision
+samples both clocks once and uses `remaining(wall, now)` /
+`deadline(wall, now)`, so two copies of one `Until` never resolve
+differently (the split `not_before` + `min_delay` fields the spec once
+carried produced the side-channel bug the convergence rewrite eliminated).
+A delta-seconds `Retry-After` is never stored as `After`: bifrost-net
+resolves it to `Until` at header receipt and carries it on its evidence
+(`FinalResponse::retry_after`, `Error::Status::retry_after`,
+`Response::retry_after`), and every classifier reads that field instead of
+reparsing headers. An `After` read late restarted the server's clock at each
+reader - a 429 whose body drain stalled, a transport that slept part of the
+wait before giving up, a push subscribe whose other chunks ran first - so the
+user's account waited longer than the server asked, every time. `Until` is
+process-local and in tokio's clock domain; it is not serialized. `disposition` is
 `RetryDisposition::{SameRequest, AfterStateRefresh, AfterAuthRefresh}`;
 `reason` is `RetryReason::{Transport, ServerUnavailable, RateLimited,
 QuotaExhausted, ConcurrencyConflict, RefreshTransient}`. Net's rate-limit,

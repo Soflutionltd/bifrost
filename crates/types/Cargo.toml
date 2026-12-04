@@ -21,6 +21,9 @@ bytes = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 bifrost-types-macros = { path = "../types-macros" }
+# `RetryHint::Until` holds a deadline in tokio's clock domain, the clock every
+# hold and sleep in the workspace is enforced on (paused in tests).
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

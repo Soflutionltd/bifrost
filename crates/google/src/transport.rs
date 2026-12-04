@@ -680,8 +680,10 @@ impl GmailApi {
         builder = builder.observe_errors(move |response| {
             let wall_now = wall_clock();
             let now = tokio::time::Instant::now();
-            let mut headers =
-                crate::error::GmailResponseHeaders::from_headers_at(&response.headers, wall_now);
+            let mut headers = crate::error::GmailResponseHeaders::from_headers(
+                &response.headers,
+                response.retry_after,
+            );
             if let (Some(budget), Some(gate), Some(kind)) = (
                 project.as_ref(),
                 gate.as_ref(),
@@ -741,7 +743,10 @@ pub(crate) async fn parse_json_response<T: DeserializeOwned>(
 ) -> Result<T> {
     let status = response.status();
     if !status.is_success() {
-        let headers = crate::error::GmailResponseHeaders::from_headers(response.headers());
+        let headers = crate::error::GmailResponseHeaders::from_headers(
+            response.headers(),
+            response.retry_after,
+        );
         return Err(Error::response_from_parts(
             service,
             status.as_u16(),
@@ -761,7 +766,8 @@ pub(crate) async fn check_response_status(
     if status.is_success() {
         return Ok(());
     }
-    let headers = crate::error::GmailResponseHeaders::from_headers(response.headers());
+    let headers =
+        crate::error::GmailResponseHeaders::from_headers(response.headers(), response.retry_after);
     Err(Error::response_from_parts(
         service,
         status.as_u16(),

@@ -669,6 +669,7 @@ fn write_leg_classifier_reads_the_wire_answer() {
             code: reqwest::StatusCode::from_u16(code).unwrap(),
             body: bytes::Bytes::from_static(body.as_bytes()),
             headers: reqwest::header::HeaderMap::new(),
+            retry_after: None,
         })
         .into()
     }

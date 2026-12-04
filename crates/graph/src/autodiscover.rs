@@ -559,8 +559,12 @@ impl GraphClient {
         if !status.is_success() {
             // The real response headers, not an empty map: `Retry-After` and
             // `WWW-Authenticate` are part of the classification input.
-            let response =
-                GraphResponseError::from_response(status, resp.headers, cap_status_body(resp.body));
+            let response = GraphResponseError::from_response(
+                status,
+                resp.headers,
+                cap_status_body(resp.body),
+                resp.retry_after,
+            );
             return Err(response_to_account_error_pub(response, &ctx));
         }
         Ok(String::from_utf8_lossy(resp.body.as_ref()).into_owned())

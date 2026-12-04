@@ -622,9 +622,10 @@ fn translate_net_error(net_error: bifrost_net::Error, ctx: &GmailErrorContext) -
         ref code,
         ref body,
         ref headers,
+        retry_after,
     } = net_error
         && let Some(refined) =
-            refine_status_with_gmail_body(code.as_u16(), headers, body.as_ref(), ctx)
+            refine_status_with_gmail_body(code.as_u16(), headers, retry_after, body.as_ref(), ctx)
     {
         return refined;
     }
@@ -661,6 +662,7 @@ fn try_refine_net_with_final_response(
     refine_status_with_gmail_body(
         response.status.as_u16(),
         &response.headers,
+        response.retry_after,
         response.body.as_ref(),
         ctx,
     )
@@ -669,6 +671,7 @@ fn try_refine_net_with_final_response(
 fn refine_status_with_gmail_body(
     status: u16,
     headers: &reqwest::header::HeaderMap,
+    retry_after: Option<RetryHint>,
     body: &[u8],
     ctx: &GmailErrorContext,
 ) -> Option<AccountError> {
@@ -676,7 +679,7 @@ fn refine_status_with_gmail_body(
     let resp_headers = ctx
         .observed_headers
         .clone()
-        .unwrap_or_else(|| crate::error::GmailResponseHeaders::from_headers(headers));
+        .unwrap_or_else(|| crate::error::GmailResponseHeaders::from_headers(headers, retry_after));
     let resp = GmailResponseError {
         service: ctx.surface,
         status,
@@ -715,12 +718,12 @@ fn translate_response(resp: GmailResponseError, ctx: &GmailErrorContext) -> Acco
             && crate::quota::project_kind(status, &resp.body).is_some()
     });
     let retry_hint = project
-        .map(|observation| RetryHint::At(observation.deadline.at))
-        .or_else(|| {
-            resp.headers
-                .retry_after
-                .map(|hint| resp.headers.retry_at.map(RetryHint::At).unwrap_or(hint))
-        });
+        // The monotonic deadline net enforces for the project hold, so the
+        // engine's pacing and the transport's refusal end together whatever
+        // the wall clock does; `deadline.at` is only its report.
+        .map(|observation| RetryHint::Until(observation.deadline.instant))
+        // Otherwise the hint bifrost-net anchored at receipt paces as it is.
+        .or(resp.headers.retry_after);
 
     let cause = classify_response(status, &signal, ctx, retry_hint);
     let mut policy = http_error_policy(ctx);
@@ -1336,6 +1339,7 @@ mod tests {
                         code: reqwest::StatusCode::from_u16(status).unwrap(),
                         headers: reqwest::header::HeaderMap::new(),
                         body: Bytes::from_static(b"plain failure"),
+                        retry_after: None,
                     }),
                     ctx.clone(),
                 );
@@ -1452,6 +1456,7 @@ mod tests {
                 code: reqwest::StatusCode::TOO_MANY_REQUESTS,
                 headers: reqwest::header::HeaderMap::new(),
                 body: bytes::Bytes::from_static(b"proxy throttle"),
+                retry_after: None,
             },
             &ctx,
         );
@@ -1967,6 +1972,7 @@ mod tests {
             code: reqwest::StatusCode::FORBIDDEN,
             body: Bytes::copy_from_slice(body.as_bytes()),
             headers: reqwest::header::HeaderMap::new(),
+            retry_after: None,
         });
         assert!(!is_batch_delete_scope_failure(&wrapped));
 
@@ -1980,6 +1986,7 @@ mod tests {
             code: reqwest::StatusCode::FORBIDDEN,
             body: Bytes::copy_from_slice(reasonless.as_bytes()),
             headers: reqwest::header::HeaderMap::new(),
+            retry_after: None,
         });
         assert!(!is_batch_delete_scope_failure(&wrapped_reasonless));
     }
@@ -1989,6 +1996,7 @@ mod tests {
             status: reqwest::StatusCode::from_u16(status).expect("status"),
             headers: reqwest::header::HeaderMap::new(),
             body: Bytes::copy_from_slice(body.as_bytes()),
+            retry_after: None,
         }
     }
 
@@ -2001,6 +2009,7 @@ mod tests {
             code: reqwest::StatusCode::FORBIDDEN,
             body: Bytes::copy_from_slice(body_with_reason("insufficientPermissions").as_bytes()),
             headers: reqwest::header::HeaderMap::new(),
+            retry_after: None,
         });
         assert!(is_batch_delete_scope_failure(&err));
     }
@@ -2011,6 +2020,7 @@ mod tests {
             code: reqwest::StatusCode::FORBIDDEN,
             body: Bytes::new(),
             headers: reqwest::header::HeaderMap::new(),
+            retry_after: None,
         });
         assert!(!is_batch_delete_scope_failure(&err));
     }
@@ -2044,6 +2054,7 @@ mod tests {
             code: reqwest::StatusCode::TOO_MANY_REQUESTS,
             body: Bytes::copy_from_slice(body_with_reason("rateLimitExceeded").as_bytes()),
             headers: reqwest::header::HeaderMap::new(),
+            retry_after: None,
         });
         assert!(!is_batch_delete_scope_failure(&err));
     }
@@ -2066,6 +2077,7 @@ mod tests {
             code: reqwest::StatusCode::FORBIDDEN,
             body: Bytes::copy_from_slice(body_with_reason("dailyLimitExceeded").as_bytes()),
             headers: reqwest::header::HeaderMap::new(),
+            retry_after: None,
         });
         assert!(!is_batch_delete_scope_failure(&err));
     }
@@ -2130,7 +2142,7 @@ mod tests {
             reqwest::header::HeaderName::from_static("x-goog-request-id"),
             reqwest::header::HeaderValue::from_static("abc-123"),
         );
-        let resp_headers = crate::error::GmailResponseHeaders::from_headers(&headers);
+        let resp_headers = crate::error::GmailResponseHeaders::from_headers(&headers, None);
         let resp = GmailResponseError {
             service: crate::quota::ApiSurface::Gmail,
             status: 500,
@@ -2435,15 +2447,25 @@ mod tests {
 
     /// `Retry-After` flows structurally through `ServerCause`
     /// and surfaces as `RetryAdvice::retry_hint`.
-    #[test]
-    fn retry_after_propagates_to_retry_hint() {
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_propagates_to_retry_hint() {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::RETRY_AFTER,
             reqwest::header::HeaderValue::from_static("42"),
         );
         let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
-        let resp_headers = crate::error::GmailResponseHeaders::from_headers_at(&headers, now);
+        let received = tokio::time::Instant::now();
+        let response = bifrost_net::FinalResponse::received(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            headers.clone(),
+            bytes::Bytes::new(),
+            received,
+        );
+        let resp_headers = crate::error::GmailResponseHeaders::from_headers(
+            &response.headers,
+            response.retry_after,
+        );
         let body = body_with_reason("rateLimitExceeded");
         let resp = GmailResponseError {
             service: crate::quota::ApiSurface::Gmail,
@@ -2464,7 +2486,10 @@ mod tests {
         let resp = GmailResponseError {
             service: crate::quota::ApiSurface::Gmail,
             status: 429,
-            headers: crate::error::GmailResponseHeaders::from_headers(&headers),
+            headers: crate::error::GmailResponseHeaders::from_headers(
+                &headers,
+                response.retry_after,
+            ),
             body: bytes::Bytes::copy_from_slice(body.as_bytes()),
             envelope: super::parse_envelope(body.as_bytes()),
         };
@@ -2474,7 +2499,9 @@ mod tests {
         };
         assert_eq!(
             advice.retry_hint,
-            Some(RetryHint::After(std::time::Duration::from_secs(42)))
+            Some(RetryHint::Until(
+                received + std::time::Duration::from_secs(42)
+            ))
         );
     }
 

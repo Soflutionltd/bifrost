@@ -213,35 +213,109 @@ impl EngineDirective {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RetryHint {
-    /// Wait at least this long. Suitable for parsed `Retry-After` in
-    /// seconds and for `min_delay` semantics.
+    /// Wait at least this long from whenever the hint is read. For
+    /// caller-relative advice and the hintless fallback; a server's
+    /// delta-seconds `Retry-After` is `Until`, anchored at its response, so
+    /// a late reader does not restart the server's wait.
     After(Duration),
     /// Do not retry before this wall-clock time. Suitable for parsed
     /// HTTP-date `Retry-After` values.
     At(SystemTime),
+    /// Do not retry before this monotonic deadline. A relative server
+    /// hint (delta-seconds `Retry-After`) is resolved to this once, when
+    /// the response that carried it arrives, so the time an error spends
+    /// travelling to whoever paces on it is subtracted from the wait
+    /// rather than added to it. An `After` anchored at observation
+    /// restarted the server's clock at every late reader.
+    ///
+    /// The instant is in tokio's clock domain and process-local: it is
+    /// only meaningful against `tokio::time::Instant::now()` in the
+    /// runtime clock it was produced under (paused in tests).
+    Until(tokio::time::Instant),
 }
 
 impl RetryHint {
     /// Resolve the hint to an absolute wall-clock deadline given the
-    /// caller's notion of "now".
+    /// caller's notion of "now". An `Until` is projected through its
+    /// remaining monotonic time, which is for reporting only: a wall
+    /// step moves the projection, never the enforced wait.
     #[must_use]
     pub fn not_before(&self, now: SystemTime) -> SystemTime {
         match self {
-            Self::After(duration) => now + *duration,
+            Self::After(_) | Self::Until(_) => now.checked_add(self.min_delay(now)).unwrap_or(now),
             Self::At(when) => *when,
         }
     }
 
     /// Resolve the hint to a duration to wait given the caller's notion
     /// of "now". Returns `Duration::ZERO` if `now` is already past the
-    /// `At(_)` deadline.
+    /// `At(_)` deadline, or the `Until(_)` deadline has passed on the
+    /// monotonic clock.
     #[must_use]
     pub fn min_delay(&self, now: SystemTime) -> Duration {
+        self.remaining(now, tokio::time::Instant::now())
+    }
+
+    /// Resolve the hint against ONE sample of both clocks. A caller
+    /// that compares or anchors several hints in one decision samples
+    /// once and resolves every hint here, so two copies of one
+    /// `Until` never resolve to different waits.
+    #[must_use]
+    pub fn remaining(&self, wall_now: SystemTime, now: tokio::time::Instant) -> Duration {
         match self {
             Self::After(duration) => *duration,
-            Self::At(when) => when.duration_since(now).unwrap_or(Duration::ZERO),
+            Self::At(when) => when.duration_since(wall_now).unwrap_or(Duration::ZERO),
+            Self::Until(deadline) => deadline.saturating_duration_since(now),
         }
     }
+
+    /// The monotonic deadline this hint names when anchored at `now`
+    /// (with `wall_now` sampled at the same moment). An `Until` is its
+    /// own deadline, floored at `now`; the relative forms anchor at the
+    /// sample. A deadline past the clock's range saturates to the
+    /// furthest representable instant.
+    #[must_use]
+    pub fn deadline(
+        &self,
+        wall_now: SystemTime,
+        now: tokio::time::Instant,
+    ) -> tokio::time::Instant {
+        match self {
+            Self::Until(deadline) => (*deadline).max(now),
+            Self::After(_) | Self::At(_) => {
+                saturating_instant_add(now, self.remaining(wall_now, now))
+            }
+        }
+    }
+
+    /// Resolve a relative hint of `delay` to a deadline anchored at
+    /// `received`, the moment the response carrying it arrived. A delay
+    /// past the clock's range saturates rather than panicking or being
+    /// dropped: a server asking for "forever" still gets the longest
+    /// wait the clock can name.
+    #[must_use]
+    pub fn until_from(received: tokio::time::Instant, delay: Duration) -> Self {
+        Self::Until(saturating_instant_add(received, delay))
+    }
+}
+
+/// `start + delay`, saturating at the furthest instant the platform can
+/// represent from `start` instead of panicking on overflow.
+fn saturating_instant_add(start: tokio::time::Instant, delay: Duration) -> tokio::time::Instant {
+    if let Some(deadline) = start.checked_add(delay) {
+        return deadline;
+    }
+    // Halve until the addition fits; at most ~64 steps.
+    let mut step = delay;
+    let mut deadline = start;
+    while !step.is_zero() {
+        if let Some(next) = deadline.checked_add(step) {
+            deadline = next;
+        } else {
+            step /= 2;
+        }
+    }
+    deadline
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

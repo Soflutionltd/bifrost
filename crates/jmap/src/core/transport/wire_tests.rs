@@ -21,6 +21,7 @@ fn problem_details_from_every_body_bearing_transport_error() {
         status,
         headers: reqwest::header::HeaderMap::new(),
         body: problem.clone(),
+        retry_after: None,
     };
 
     let shapes = [
@@ -28,6 +29,7 @@ fn problem_details_from_every_body_bearing_transport_error() {
             code: reqwest::StatusCode::BAD_REQUEST,
             body: problem.clone(),
             headers: reqwest::header::HeaderMap::new(),
+            retry_after: None,
         },
         bifrost_net::Error::RateLimited {
             retry_after: None,
@@ -72,6 +74,7 @@ fn auth_lost_stays_a_transport_error() {
             status: reqwest::StatusCode::UNAUTHORIZED,
             headers: reqwest::header::HeaderMap::new(),
             body: bytes::Bytes::from_static(br#"{"type":"urn:ietf:params:jmap:error:limit"}"#),
+            retry_after: None,
         }),
     })
     .into();

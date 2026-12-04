@@ -17,13 +17,9 @@ use bifrost_types::{
     RetryHint, ServerCause, TransmissionState, TransportCause, TransportErrorKind, WireCause,
 };
 use bytes::Bytes;
-use reqwest::{
-    StatusCode,
-    header::{HeaderMap, RETRY_AFTER},
-};
+use reqwest::{StatusCode, header::HeaderMap};
 
 use crate::error::{Error, FinalResponse, RangeFailureKind};
-use crate::request::parse_retry_after_hint;
 use crate::{HttpErrorPolicy, StatusPolicy, classify_status};
 
 #[derive(Clone, Debug)]
@@ -170,7 +166,11 @@ fn translate(error: Error, ctx: NetErrorContext, policy: &HttpErrorPolicy) -> Ac
             finish(builder, &ctx)
         }
         Error::LocalHold { held, evidence, .. } => {
-            let hint = RetryHint::After(held.deadline.remaining());
+            // The deadline net itself enforces, not a remaining duration:
+            // an `After(remaining)` restarted at whichever later moment
+            // the engine observed it, so the engine could pace past a hold
+            // net still refused, or behind one that had already lifted.
+            let hint = RetryHint::Until(held.deadline.instant);
             let cause = held.kind.server_cause(hint);
             let commit = evidence.verdict();
             let (attempts, ledger) = evidence.into_parts();
@@ -222,14 +222,8 @@ fn translate(error: Error, ctx: NetErrorContext, policy: &HttpErrorPolicy) -> Ac
             code,
             body,
             headers,
-        } => status_error(
-            &ctx,
-            code,
-            &headers,
-            &body,
-            parse_retry_after_hint(headers.get(RETRY_AFTER)),
-            policy,
-        ),
+            retry_after,
+        } => status_error(&ctx, code, &headers, &body, retry_after, policy),
         Error::RetryBudgetExhausted {
             final_response,
             retry_after_history,
@@ -240,7 +234,7 @@ fn translate(error: Error, ctx: NetErrorContext, policy: &HttpErrorPolicy) -> Ac
                 response.status,
                 &response.headers,
                 &response.body,
-                parse_retry_after_hint(response.headers.get(RETRY_AFTER)),
+                response.retry_after,
                 policy,
             ),
             // DEFENSIVE ARM, unreachable from the retry loop. `request.rs`
@@ -867,10 +861,7 @@ fn support_cause_from_source(error: &Error) -> Option<Cause> {
         Error::RetryBudgetExhausted {
             final_response: Some(response),
             ..
-        } => server_cause_from_status(
-            response.status.as_u16(),
-            parse_retry_after_hint(response.headers.get(RETRY_AFTER)),
-        ),
+        } => server_cause_from_status(response.status.as_u16(), response.retry_after),
         Error::RetryBudgetExhausted {
             final_response: None,
             ..
@@ -878,10 +869,9 @@ fn support_cause_from_source(error: &Error) -> Option<Cause> {
             TransportErrorKind::Network,
             Some(DiagnosticText::support_only("retry budget exhausted")),
         ))),
-        Error::Status { code, headers, .. } => server_cause_from_status(
-            code.as_u16(),
-            parse_retry_after_hint(headers.get(RETRY_AFTER)),
-        ),
+        Error::Status {
+            code, retry_after, ..
+        } => server_cause_from_status(code.as_u16(), *retry_after),
         Error::Cancelled => Some(Cause::Transport(TransportCause::new(
             TransportErrorKind::Network,
             Some(DiagnosticText::support_only("request cancelled")),
@@ -932,6 +922,7 @@ mod retry_hint_tests {
                     status: StatusCode::NOT_MODIFIED,
                     headers: HeaderMap::new(),
                     body: Bytes::from_static(b"stream unavailable"),
+                    retry_after: None,
                 },
             },
             NetErrorContext {
@@ -955,17 +946,22 @@ mod retry_hint_tests {
         let date = "Sun, 06 Nov 1994 08:49:37 GMT";
         let at = httpdate::parse_http_date(date).expect("fixed HTTP-date");
         let mut headers = HeaderMap::new();
-        headers.insert(RETRY_AFTER, reqwest::header::HeaderValue::from_static(date));
-        let response = FinalResponse {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            headers: headers.clone(),
-            body: Bytes::new(),
-        };
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static(date),
+        );
+        let response = FinalResponse::received(
+            StatusCode::SERVICE_UNAVAILABLE,
+            headers.clone(),
+            Bytes::new(),
+            tokio::time::Instant::now(),
+        );
         let errors = [
             Error::Status {
                 code: StatusCode::SERVICE_UNAVAILABLE,
                 headers,
                 body: Bytes::new(),
+                retry_after: response.retry_after,
             },
             Error::RateLimited {
                 retry_after: Some(RetryHint::At(at)),
@@ -1041,6 +1037,7 @@ mod explicit_throttle_scope_tests {
             code: StatusCode::TOO_MANY_REQUESTS,
             body: Bytes::new(),
             headers: HeaderMap::new(),
+            retry_after: None,
         };
 
         let unscoped = into_account_error_with_throttle_scope(error, ctx.clone(), None);
@@ -1055,6 +1052,7 @@ mod explicit_throttle_scope_tests {
                 code: StatusCode::TOO_MANY_REQUESTS,
                 body: Bytes::new(),
                 headers: HeaderMap::new(),
+                retry_after: None,
             },
             ctx,
             Some(ThrottleScope::ScopedResource),

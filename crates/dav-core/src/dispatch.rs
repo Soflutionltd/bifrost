@@ -680,6 +680,7 @@ impl DavDispatch {
                         status: response.status,
                         headers: response.headers,
                         body: decode_body(&response.body),
+                        retry_after: response.retry_after,
                         url: url.clone(),
                     },
                     earlier_may_have_committed,
@@ -744,7 +745,7 @@ impl DavDispatch {
             Ok(())
         } else {
             Err(status_error(
-                &response.headers,
+                response.retry_after,
                 operation,
                 response.status,
                 response.body,
@@ -765,7 +766,7 @@ impl DavDispatch {
             Ok(())
         } else {
             Err(item_status_error(
-                &response.headers,
+                response.retry_after,
                 operation,
                 response.status,
                 response.body,
@@ -854,7 +855,7 @@ impl DavDispatch {
             Ok(())
         } else {
             Err(item_status_error(
-                &response.headers,
+                response.retry_after,
                 operation,
                 response.status,
                 response.body,
@@ -922,7 +923,7 @@ impl DavDispatch {
             return Ok(false);
         }
         Err(item_status_error(
-            &response.headers,
+            response.retry_after,
             operation,
             response.status,
             response.body,
@@ -2343,6 +2344,7 @@ mod tests {
                         code: StatusCode::PRECONDITION_FAILED,
                         headers: HeaderMap::new(),
                         body: Bytes::new(),
+                        retry_after: None,
                     }),
                     evidence: bifrost_net::RequestEvidence::new(
                         vec![NetError::Network {
@@ -2561,6 +2563,7 @@ mod tests {
                         status: StatusCode::SERVICE_UNAVAILABLE,
                         headers: HeaderMap::new(),
                         body: Bytes::new(),
+                        retry_after: None,
                     }),
                     retry_after_history: vec![bifrost_types::RetryHint::After(
                         std::time::Duration::from_secs(300),

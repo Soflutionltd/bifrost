@@ -253,6 +253,7 @@ mod tests {
                 code: StatusCode::SERVICE_UNAVAILABLE,
                 headers: Default::default(),
                 body: Default::default(),
+                retry_after: None,
             }],
             CommitEvidence::MayHaveCommitted,
         );

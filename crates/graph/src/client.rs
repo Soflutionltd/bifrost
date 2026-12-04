@@ -175,6 +175,8 @@ pub(crate) struct RestResponse {
     pub(crate) status: reqwest::StatusCode,
     pub(crate) headers: reqwest::header::HeaderMap,
     pub(crate) body: Bytes,
+    /// The `Retry-After` bifrost-net anchored at receipt.
+    pub(crate) retry_after: Option<bifrost_types::RetryHint>,
 }
 
 impl From<bifrost_net::Response> for RestResponse {
@@ -183,6 +185,7 @@ impl From<bifrost_net::Response> for RestResponse {
             status: response.status(),
             headers: response.headers,
             body: response.body,
+            retry_after: response.retry_after,
         }
     }
 }
@@ -1419,9 +1422,14 @@ fn derive_outlook_base(api_base: &Base) -> Base {
 /// (`graph_error::into_account_error`), not here.
 fn parse_json_response<T: DeserializeOwned>(response: RestResponse) -> Result<T, GraphError> {
     let status = response.status;
-    let RestResponse { headers, body, .. } = response;
+    let RestResponse {
+        headers,
+        body,
+        retry_after,
+        ..
+    } = response;
     if !status.is_success() {
-        let err = GraphResponseError::from_response(status, headers, body);
+        let err = GraphResponseError::from_response(status, headers, body, retry_after);
         return Err(GraphError::Response(err));
     }
 
@@ -1442,7 +1450,8 @@ fn check_response_status(response: RestResponse) -> Result<(), GraphError> {
         return Ok(());
     }
     let body = Bytes::copy_from_slice(response.body.as_ref());
-    let err = GraphResponseError::from_response(status, response.headers, body);
+    let err =
+        GraphResponseError::from_response(status, response.headers, body, response.retry_after);
     Err(GraphError::Response(err))
 }
 

@@ -29,6 +29,7 @@ fn dispatch<D: Dialect>(
 
 fn response(body: String) -> DavResponse {
     DavResponse {
+        retry_after: None,
         status: StatusCode::MULTI_STATUS,
         headers: HeaderMap::new(),
         body,
@@ -90,6 +91,7 @@ pub async fn partial_multiget<D: Dialect>(http_failure: bool) {
     let good = bifrost_net::test_support::Canned::from(good_member::<D>());
     let later = if http_failure {
         dav_retried(DavResponse {
+            retry_after: None,
             status: StatusCode::SERVICE_UNAVAILABLE,
             ..response(String::new())
         })

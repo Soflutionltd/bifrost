@@ -15,12 +15,10 @@ use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
 use bifrost_types::{AccountFuture, RetryHint};
-use reqwest::header::RETRY_AFTER;
 use tokio::sync::{Mutex, oneshot};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, FinalResponse};
-use crate::request::parse_retry_after_hint;
 
 /// Default age at which a token without an `expires_at` is treated as
 /// stale enough to refresh. Typical OAuth access tokens have a 60-min
@@ -879,6 +877,7 @@ fn arc_err_to_error(err: Arc<Error>) -> Error {
         code,
         body,
         headers,
+        retry_after,
     } = err.as_ref()
         && (*code == reqwest::StatusCode::UNAUTHORIZED || *code == reqwest::StatusCode::FORBIDDEN)
     {
@@ -888,6 +887,7 @@ fn arc_err_to_error(err: Arc<Error>) -> Error {
                 status: *code,
                 headers: headers.clone(),
                 body: body.clone(),
+                retry_after: *retry_after,
             }),
         };
     }
@@ -907,20 +907,48 @@ fn is_terminal_auth_error(err: &Error) -> bool {
         )
 }
 
+/// Whether `err` ends in a response the server sent, whose own hint (or lack
+/// of one) is the answer. Only a failure WITHOUT such a response - a
+/// timeout, a local refusal - borrows an earlier attempt's hint.
+fn ends_in_response(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Status { .. }
+            | Error::RateLimited { .. }
+            | Error::RetryBudgetExhausted {
+                final_response: Some(_),
+                ..
+            }
+    )
+}
+
 fn retry_after_hint(err: &Error) -> Option<RetryHint> {
     match err {
+        // A terminal response decides even when it carries no hint: a hinted
+        // 503 retried into an unhinted final one has no server wait left.
+        Error::AttemptHistory { source, .. } if ends_in_response(source) => {
+            retry_after_hint(source)
+        }
         Error::AttemptHistory { source, evidence } => retry_after_hint(source)
             .or_else(|| evidence.attempts().iter().rev().find_map(retry_after_hint)),
         Error::LocalHold { evidence, .. } => {
             evidence.attempts().iter().rev().find_map(retry_after_hint)
         }
         Error::RateLimited { retry_after, .. } => *retry_after,
-        Error::Status { code, headers, .. }
-            if *code == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || *code == reqwest::StatusCode::SERVICE_UNAVAILABLE =>
+        Error::Status {
+            code, retry_after, ..
+        } if *code == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || *code == reqwest::StatusCode::SERVICE_UNAVAILABLE =>
         {
-            parse_retry_after_hint(headers.get(RETRY_AFTER))
+            *retry_after
         }
+        // The terminal response's own hint, not the history's last entry:
+        // the history holds only responses that HAD a hint, so a hinted 503
+        // followed by an unhinted final one would hand back the stale one.
+        Error::RetryBudgetExhausted {
+            final_response: Some(response),
+            ..
+        } => response.retry_after,
         Error::RetryBudgetExhausted {
             retry_after_history,
             ..
@@ -1229,6 +1257,7 @@ mod tests {
                     code: reqwest::StatusCode::UNAUTHORIZED,
                     body: Bytes::from_static(br#"{"error":"invalid_grant"}"#),
                     headers: HeaderMap::new(),
+                    retry_after: None,
                 })
             })
         }
@@ -1733,49 +1762,77 @@ mod tests {
         assert_eq!(source.calls.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn retry_after_hint_parses_status_header() {
+    /// A status error built with its headers at `received`, the way the
+    /// transport builds one.
+    fn status_with_retry_after(value: &str, received: tokio::time::Instant) -> Error {
         let mut headers = HeaderMap::new();
-        headers.insert(RETRY_AFTER, HeaderValue::from_static("30"));
-        let hint = retry_after_hint(&Error::Status {
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            HeaderValue::from_str(value).expect("valid header value"),
+        );
+        Error::Status {
             code: reqwest::StatusCode::TOO_MANY_REQUESTS,
             body: Bytes::new(),
+            retry_after: crate::request::retry_after_hint(&headers, received),
             headers,
-        })
-        .expect("retry-after hint should parse");
-        assert_eq!(hint, RetryHint::After(Duration::from_secs(30)));
+        }
+    }
+
+    #[test]
+    fn retry_after_hint_reads_the_status_hint_anchored_at_receipt() {
+        let received = tokio::time::Instant::now();
+        let hint = retry_after_hint(&status_with_retry_after("30", received))
+            .expect("retry-after hint should parse");
+        assert_eq!(hint, RetryHint::Until(received + Duration::from_secs(30)));
     }
 
     #[test]
     fn retry_after_hint_preserves_an_elapsed_http_date() {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_234);
         let date = httpdate::fmt_http_date(at);
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            RETRY_AFTER,
-            HeaderValue::from_str(&date).expect("formatted HTTP-date is a valid header"),
-        );
 
         assert_eq!(
-            retry_after_hint(&Error::Status {
-                code: reqwest::StatusCode::TOO_MANY_REQUESTS,
-                body: Bytes::new(),
-                headers,
-            }),
+            retry_after_hint(&status_with_retry_after(&date, tokio::time::Instant::now())),
             Some(RetryHint::At(at)),
             "an elapsed date is still a retry deadline, not an absent hint"
         );
+    }
+
+    /// The terminal response decides, not the history: a hinted retry
+    /// followed by an unhinted final answer has no server hint left, bare
+    /// or inside the attempt-history envelope the transport wraps it in.
+    #[test]
+    fn retry_after_hint_of_an_exhausted_budget_is_the_final_responses() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_234);
+        let earlier = RetryHint::At(at);
+        let exhausted = || Error::RetryBudgetExhausted {
+            final_response: Some(FinalResponse::received(
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                HeaderMap::new(),
+                Bytes::new(),
+                tokio::time::Instant::now(),
+            )),
+            retry_after_history: vec![earlier],
+            stop_reason: crate::RetryStopReason::AttemptBudget,
+        };
+        assert_eq!(retry_after_hint(&exhausted()), None);
+        let wrapped = Error::AttemptHistory {
+            source: Box::new(exhausted()),
+            evidence: crate::RequestEvidence::new(
+                vec![status_with_retry_after(
+                    &httpdate::fmt_http_date(at),
+                    tokio::time::Instant::now(),
+                )],
+                crate::CommitEvidence::Unsent,
+            ),
+        };
+        assert_eq!(retry_after_hint(&wrapped), None);
     }
 
     #[test]
     fn retry_after_hint_finds_a_hint_in_prior_attempt_history() {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_234);
         let date = httpdate::fmt_http_date(at);
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            RETRY_AFTER,
-            HeaderValue::from_str(&date).expect("formatted HTTP-date is a valid header"),
-        );
 
         assert_eq!(
             retry_after_hint(&Error::AttemptHistory {
@@ -1783,11 +1840,7 @@ mod tests {
                     transmission_state: bifrost_types::TransmissionState::Unsent,
                 }),
                 evidence: crate::RequestEvidence::new(
-                    vec![Error::Status {
-                        code: reqwest::StatusCode::TOO_MANY_REQUESTS,
-                        body: Bytes::new(),
-                        headers,
-                    }],
+                    vec![status_with_retry_after(&date, tokio::time::Instant::now())],
                     crate::CommitEvidence::Unsent,
                 ),
             }),
@@ -1807,6 +1860,7 @@ mod tests {
             code: reqwest::StatusCode::UNAUTHORIZED,
             body: Bytes::from_static(br#"{"error":"invalid_grant"}"#),
             headers,
+            retry_after: None,
         }));
 
         let Error::AuthLost {

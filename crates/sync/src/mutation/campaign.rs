@@ -1324,12 +1324,19 @@ pub(crate) fn unresolved_readback_ids(
 /// campaign resubmits them together, so honoring the shortest would resubmit
 /// an id whose provider named a later deadline. Ties keep the incumbent.
 fn keep_longer_advice(current: &mut Option<RetryAdvice>, candidate: RetryAdvice) {
-    let now = std::time::SystemTime::now();
+    // One sample of both clocks for the whole comparison: a receipt-anchored
+    // `Until` read against a later monotonic sample would look shorter than
+    // an identical one read first, and lose a tie it should keep.
+    let (wall, now) = (std::time::SystemTime::now(), tokio::time::Instant::now());
     let fallback = crate::recovery::HINTLESS_RETRY_WAIT;
-    let candidate_delay = crate::recovery::retry_delay(&candidate, now, fallback);
+    let delay = |advice: &RetryAdvice| {
+        advice
+            .retry_hint
+            .map_or(fallback, |hint| hint.remaining(wall, now))
+    };
+    let candidate_delay = delay(&candidate);
     match current {
-        Some(existing)
-            if crate::recovery::retry_delay(existing, now, fallback) >= candidate_delay => {}
+        Some(existing) if delay(existing) >= candidate_delay => {}
         _ => *current = Some(candidate),
     }
 }

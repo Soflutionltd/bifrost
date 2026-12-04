@@ -395,7 +395,7 @@ impl CalDavClient {
             return Err(cursor_invalid_error(calendar_url, status, body));
         }
         if !status.is_success() {
-            return Err(status_error(&response.headers, operation, status, body));
+            return Err(status_error(response.retry_after, operation, status, body));
         }
         let mut report = parse_sync_collection_report(&body).map_err(|error| {
             parse_error(AccountOperation::SyncChanges, format!("sync: {error}"))
@@ -620,12 +620,12 @@ pub(crate) fn missing_event_error(operation: AccountOperation, id: String) -> Ac
 /// names `ResourceKind::Event`, where a collection request names the calendar.
 #[cfg(test)]
 pub(crate) fn item_status_error(
-    headers: &reqwest::header::HeaderMap,
+    retry_hint: Option<bifrost_types::RetryHint>,
     operation: AccountOperation,
     status: StatusCode,
     body: String,
 ) -> AccountError {
-    bifrost_dav_core::item_status_error(headers, operation, status, body, DAV)
+    bifrost_dav_core::item_status_error(retry_hint, operation, status, body, DAV)
 }
 
 /// Scope a single-resource failure to the event URL so reconciliation can
@@ -698,7 +698,7 @@ mod tests {
     fn every_error_this_crate_mints_is_stamped_caldav() {
         let errors = [
             status_error(
-                &reqwest::header::HeaderMap::new(),
+                None,
                 AccountOperation::EventGet,
                 StatusCode::NOT_FOUND,
                 String::new(),
@@ -717,7 +717,7 @@ mod tests {
             );
         }
         let collection = status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             AccountOperation::CalendarsList,
             StatusCode::NOT_FOUND,
             String::new(),
@@ -730,7 +730,7 @@ mod tests {
             "a CalDAV collection 404 names a calendar: {collection:?}"
         );
         let missing = item_status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             AccountOperation::EventGet,
             StatusCode::NOT_FOUND,
             String::new(),
@@ -750,6 +750,7 @@ mod tests {
 
         let url = "https://dav.example.test/calendar/missing.ics";
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::NOT_FOUND,
             headers: HeaderMap::new(),
             body: String::new(),
@@ -836,6 +837,7 @@ mod tests {
             );
             let script = dav_script([
                 DavResponse {
+                    retry_after: None,
                     status: StatusCode::OK,
                     headers,
                     body: "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nSUMMARY:One\r\nDTSTART:20260602T120000Z\r\nDTEND:20260602T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n".to_string(),
@@ -843,6 +845,7 @@ mod tests {
                         .expect("test DAV URL"),
                 },
                 DavResponse {
+                    retry_after: None,
                     status: if expected.is_some() { StatusCode::PRECONDITION_FAILED } else { StatusCode::NO_CONTENT },
                     headers: HeaderMap::new(),
                     body: String::new(),
@@ -937,6 +940,7 @@ mod tests {
 
         for expected in [Some("stale"), None] {
             let script = dav_script([DavResponse {
+                retry_after: None,
                 status: if expected.is_some() {
                     StatusCode::PRECONDITION_FAILED
                 } else {
@@ -1041,6 +1045,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_delete_replays_and_a_gone_target_is_a_success() {
         let answer = |status: StatusCode| DavResponse {
+            retry_after: None,
             status,
             headers: HeaderMap::new(),
             body: String::new(),
@@ -1087,6 +1092,7 @@ mod tests {
     async fn deleting_an_already_absent_event_is_not_found() {
         for status in [StatusCode::NOT_FOUND, StatusCode::GONE] {
             let script = dav_script([DavResponse {
+                retry_after: None,
                 status,
                 headers: HeaderMap::new(),
                 body: String::new(),
@@ -1122,6 +1128,7 @@ mod tests {
     #[tokio::test]
     async fn a_weak_tag_update_never_recreates_a_deleted_event() {
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::PRECONDITION_FAILED,
             headers: HeaderMap::new(),
             body: String::new(),
@@ -1259,6 +1266,7 @@ mod tests {
         let script = dav_script([
             dav_dropped_after_send(),
             DavResponse {
+                retry_after: None,
                 status: StatusCode::NO_CONTENT,
                 headers: HeaderMap::new(),
                 body: String::new(),
@@ -1288,6 +1296,7 @@ mod tests {
         let script = dav_script([
             dav_dropped_after_send(),
             DavResponse {
+                retry_after: None,
                 status: StatusCode::NO_CONTENT,
                 headers: HeaderMap::new(),
                 body: String::new(),
@@ -1320,6 +1329,7 @@ mod tests {
         let script = dav_script([
             dav_dropped_after_send(),
             Canned::from(DavResponse {
+                retry_after: None,
                 status: StatusCode::NO_CONTENT,
                 headers,
                 body: String::new(),
@@ -1461,6 +1471,7 @@ mod tests {
         let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260602T120000Z\r\n\
                    DTEND:20260602T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::OK,
             headers: HeaderMap::new(),
             body: ics.to_string(),
@@ -1511,6 +1522,7 @@ mod tests {
                    SUMMARY:Second\r\nDTSTART:20260616T140000Z\r\nDTEND:20260616T150000Z\r\n\
                    END:VEVENT\r\nEND:VCALENDAR\r\n";
         let ok = |status: StatusCode, body: &str| DavResponse {
+            retry_after: None,
             status,
             headers: HeaderMap::new(),
             body: body.to_string(),
@@ -1611,6 +1623,7 @@ mod tests {
         const MALFORMED: &str = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=\"unterminated:20260602T120000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let url = "https://dav.example.test/calendar/one.ics";
         let malformed = || DavResponse {
+            retry_after: None,
             status: StatusCode::OK,
             headers: HeaderMap::new(),
             body: MALFORMED.to_string(),
@@ -1688,6 +1701,7 @@ mod tests {
         const TASK: &str = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:t1\r\nSUMMARY:Task\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
         let url = "https://dav.example.test/calendar/task.ics";
         let task = || DavResponse {
+            retry_after: None,
             status: StatusCode::OK,
             headers: HeaderMap::new(),
             body: TASK.to_string(),
@@ -1760,6 +1774,7 @@ mod tests {
         let url = "https://dav.example.test/calendar/one.ics";
         let script = dav_script([
             DavResponse {
+                retry_after: None,
                 status: StatusCode::OK,
                 headers: HeaderMap::new(),
                 body: FOLDED.to_string(),
@@ -1767,6 +1782,7 @@ mod tests {
                     .expect("test DAV URL"),
             },
             DavResponse {
+                retry_after: None,
                 status: StatusCode::NO_CONTENT,
                 headers: HeaderMap::new(),
                 body: String::new(),
@@ -1819,6 +1835,7 @@ mod tests {
         let url = "https://dav.example.test/calendar/one.ics";
         let script = dav_script([
             DavResponse {
+                retry_after: None,
                 status: StatusCode::OK,
                 headers: HeaderMap::new(),
                 body: BLANK_IN_FOLD.to_string(),
@@ -1826,6 +1843,7 @@ mod tests {
                     .expect("test DAV URL"),
             },
             DavResponse {
+                retry_after: None,
                 status: StatusCode::NO_CONTENT,
                 headers: HeaderMap::new(),
                 body: String::new(),
@@ -2045,6 +2063,7 @@ mod tests {
         use bifrost_types::account::Account as _;
 
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: "<D:multistatus xmlns:D=\"DAV:\"/>".to_string(),
@@ -2080,6 +2099,7 @@ mod tests {
                    DTSTART:20260602T120000Z\r\nDTEND:20260602T130000Z\r\n\
                    END:VEVENT\r\nEND:VCALENDAR\r\n";
         let response = |status: StatusCode, body: &str| DavResponse {
+            retry_after: None,
             status,
             headers: HeaderMap::new(),
             body: body.to_string(),
@@ -2184,6 +2204,7 @@ mod tests {
         // the resource's own file name.
         let script = dav_script([
             DavResponse {
+                retry_after: None,
                 status: StatusCode::OK,
                 headers: HeaderMap::new(),
                 body: ics.to_string(),
@@ -2191,6 +2212,7 @@ mod tests {
                     .expect("test DAV URL"),
             },
             DavResponse {
+                retry_after: None,
                 status: StatusCode::CREATED,
                 headers: HeaderMap::new(),
                 body: String::new(),
@@ -2239,6 +2261,7 @@ mod tests {
         // Restating the event's own calendar is not a move, and still updates.
         let script = dav_script([
             DavResponse {
+                retry_after: None,
                 status: StatusCode::OK,
                 headers: HeaderMap::new(),
                 body: ics.to_string(),
@@ -2246,6 +2269,7 @@ mod tests {
                     .expect("test DAV URL"),
             },
             DavResponse {
+                retry_after: None,
                 status: StatusCode::NO_CONTENT,
                 headers: HeaderMap::new(),
                 body: String::new(),
@@ -2272,6 +2296,7 @@ mod tests {
 
     fn discovery_script(home_href: &str) -> Arc<ScriptedDispatch> {
         let response = |body: String| DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body,
@@ -2298,6 +2323,7 @@ mod tests {
     #[tokio::test]
     async fn a_principal_naming_no_home_is_a_missing_field() {
         let response = |body: &str| DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: body.to_string(),
@@ -2340,6 +2366,7 @@ mod tests {
     async fn principal_404_does_not_restart_discovery_at_base() {
         let script = dav_script([
             DavResponse {
+                retry_after: None,
                 status: StatusCode::MULTI_STATUS,
                 headers: HeaderMap::new(),
                 body: "<D:current-user-principal xmlns:D=\"DAV:\"><D:href>/principals/ada/</D:href></D:current-user-principal>".to_string(),
@@ -2347,6 +2374,7 @@ mod tests {
                     .expect("test DAV URL"),
             },
             DavResponse {
+                retry_after: None,
                 status: StatusCode::NOT_FOUND,
                 headers: HeaderMap::new(),
                 body: String::new(),
@@ -2425,6 +2453,7 @@ mod tests {
                 "https://dav.example.test/dav/users/ada/calendar/",
             ),
             DavResponse {
+                retry_after: None,
                 status: StatusCode::MULTI_STATUS,
                 headers: HeaderMap::new(),
                 body: "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>one.ics</D:href><D:propstat><D:prop><D:getetag>\"e1\"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>".to_string(),
@@ -2474,6 +2503,7 @@ mod tests {
     #[tokio::test]
     async fn account_discovery_reads_all_principal_properties_in_two_requests() {
         let response = |body: &str| DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: body.to_string(),
@@ -2510,6 +2540,7 @@ mod tests {
         // A 503 is retried to exhaustion first; the surviving classification
         // is still the server's own status, not a transport error.
         let script = dav_script(dav_retried(DavResponse {
+            retry_after: None,
             status: StatusCode::SERVICE_UNAVAILABLE,
             headers: HeaderMap::new(),
             body: "try later".to_string(),
@@ -2533,6 +2564,7 @@ mod tests {
     #[tokio::test]
     async fn sync_events_uses_depth_zero_report_transcript() {
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body:
@@ -2587,6 +2619,7 @@ mod tests {
         // both responses in the scripted wire transcript so the test reaches
         // the terminal reauthorization classification.
         let unauthorized = || DavResponse {
+            retry_after: None,
             status: StatusCode::UNAUTHORIZED,
             headers: HeaderMap::new(),
             body: "<html><body>401 Unauthorized</body></html>".to_string(),
@@ -2627,6 +2660,7 @@ mod tests {
             ),
         ] {
             let script = dav_script([DavResponse {
+                retry_after: None,
                 status,
                 headers: HeaderMap::new(),
                 body: body.to_string(),
@@ -2723,6 +2757,7 @@ mod tests {
     #[tokio::test]
     async fn calendar_multiget_uses_depth_zero() {
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: "<D:multistatus xmlns:D=\"DAV:\"/>".to_string(),
@@ -2889,7 +2924,7 @@ mod tests {
     #[test]
     fn a_refused_leg_after_a_usable_one_keeps_the_events_and_the_recovery_class() {
         let refusal = status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             AccountOperation::EventSearch,
             StatusCode::UNAUTHORIZED,
             "refused".to_string(),
@@ -2908,7 +2943,7 @@ mod tests {
     #[test]
     fn a_refused_leg_with_nothing_usable_stays_an_error() {
         let refusal = status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             AccountOperation::EventSearch,
             StatusCode::UNAUTHORIZED,
             "refused".to_string(),

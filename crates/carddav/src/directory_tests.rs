@@ -13,6 +13,7 @@ const BASE: &str = "https://dav.example.test";
 
 fn answer(status: StatusCode, body: impl Into<String>) -> Canned {
     DavResponse {
+        retry_after: None,
         status,
         headers: HeaderMap::new(),
         body: body.into(),
@@ -400,6 +401,7 @@ async fn directory_filter_refusals_never_enumerate() {
         // The transport retries a 501 before directory classification.
         let attempts = if status == StatusCode::NOT_IMPLEMENTED {
             bifrost_dav_core::test_support::dav_retried(DavResponse {
+                retry_after: None,
                 status,
                 headers: HeaderMap::new(),
                 body: body.into(),

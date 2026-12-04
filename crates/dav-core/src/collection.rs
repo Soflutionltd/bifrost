@@ -175,7 +175,7 @@ pub fn complete_failure_error<D: Dialect>(
     match outcome {
         MultiStatusOutcome::Usable => None,
         MultiStatusOutcome::CompleteFailure { status } => Some(status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             operation,
             status,
             format!("multi-status body reported failure for all {failed} resources"),
@@ -259,7 +259,7 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
                 return Ok(None);
             }
             return Err(status_error(
-                &response.headers,
+                response.retry_after,
                 operation,
                 response.status,
                 response.body,
@@ -315,7 +315,7 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
         let response = self.dispatch.send_raw_request(request, operation).await?;
         if !response.status.is_success() {
             return Err(item_status_error(
-                &response.headers,
+                response.retry_after,
                 operation,
                 response.status,
                 response.body,
@@ -365,13 +365,13 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
             // classification (an unreplayable request never gets here: dispatch
             // already returned its ambiguity).
             Err(absent_item_error::<D>(
-                &response.headers,
+                response.retry_after,
                 operation,
                 response.status,
             ))
         } else {
             Err(item_status_error(
-                &response.headers,
+                response.retry_after,
                 operation,
                 response.status,
                 response.body,
@@ -426,7 +426,7 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
                 DeleteOutcome::GoneAfterReplay
             } else {
                 DeleteOutcome::Absent(absent_item_error::<D>(
-                    &response.headers,
+                    response.retry_after,
                     operation,
                     response.status,
                 ))
@@ -436,7 +436,7 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
             Ok(DeleteOutcome::Deleted(response_etag(&response.headers)))
         } else {
             Err(item_status_error(
-                &response.headers,
+                response.retry_after,
                 operation,
                 response.status,
                 response.body,
@@ -465,12 +465,12 @@ pub enum DeleteOutcome {
 /// recording the status the server actually sent (404, 410, or 412 to
 /// `If-Match: *`). Recovery is derived from the kind, never from the status.
 fn absent_item_error<D: Dialect>(
-    headers: &reqwest::header::HeaderMap,
+    retry_hint: Option<bifrost_types::RetryHint>,
     operation: AccountOperation,
     status: StatusCode,
 ) -> AccountError {
     item_status_error(
-        headers,
+        retry_hint,
         operation,
         StatusCode::NOT_FOUND,
         String::new(),

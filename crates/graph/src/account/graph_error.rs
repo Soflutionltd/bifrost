@@ -19,7 +19,7 @@ use bifrost_types::{
     ThrottleScope, TransmissionState, WireCause,
 };
 use reqwest::StatusCode;
-use reqwest::header::{HeaderMap, RETRY_AFTER, WWW_AUTHENTICATE};
+use reqwest::header::{HeaderMap, WWW_AUTHENTICATE};
 
 use crate::error::{GraphError, GraphInnerError, GraphResponseError};
 use crate::ews::{EwsError, SoapFaultCode};
@@ -271,8 +271,8 @@ fn internal(kind: InternalErrorKind, message: String, ctx: &GraphErrorContext) -
 /// bifrost-net's mapping it would read as `PermissionDenied`.
 #[must_use]
 fn net_to_account_error(net: bifrost_net::Error, ctx: &GraphErrorContext) -> AccountError {
-    if let Some((status, headers, body)) = graph_envelope_evidence(&net) {
-        let response = GraphResponseError::from_response(status, headers, body);
+    if let Some((status, headers, body, retry_after)) = graph_envelope_evidence(&net) {
+        let response = GraphResponseError::from_response(status, headers, body, retry_after);
         if response.signal.is_some()
             || response.body.is_empty()
             || is_claims_challenge(&response.headers)
@@ -318,18 +318,21 @@ fn http_error_policy(ctx: &GraphErrorContext) -> bifrost_net::HttpErrorPolicy {
     }
 }
 
-/// Status, headers, and body of the response a `bifrost_net::Error`
-/// preserved, for the variants whose body may carry a Graph error
-/// envelope.
+/// Status, headers, body and receipt-anchored retry hint of the response a
+/// `bifrost_net::Error` preserved, for the variants whose body may carry a
+/// Graph error envelope. The hint is net's, never reparsed: net may have
+/// slept part of a 429's wait before giving up, and a reparse here would
+/// hand the engine the whole wait again.
 fn graph_envelope_evidence(
     net: &bifrost_net::Error,
-) -> Option<(StatusCode, HeaderMap, bytes::Bytes)> {
+) -> Option<(StatusCode, HeaderMap, bytes::Bytes, Option<RetryHint>)> {
     match net {
         bifrost_net::Error::Status {
             code,
             body,
             headers,
-        } => Some((*code, headers.clone(), body.clone())),
+            retry_after,
+        } => Some((*code, headers.clone(), body.clone(), *retry_after)),
         bifrost_net::Error::RateLimited { final_response, .. }
         | bifrost_net::Error::RetryBudgetExhausted {
             final_response: Some(final_response),
@@ -338,6 +341,7 @@ fn graph_envelope_evidence(
             final_response.status,
             final_response.headers.clone(),
             final_response.body.clone(),
+            final_response.retry_after,
         )),
         _ => None,
     }
@@ -405,7 +409,7 @@ pub(crate) fn ews_error_to_account_error(error: EwsError, ctx: GraphErrorContext
             // the standard status-fallback classification applies,
             // but stamp the protocol as EWS via the context. The body
             // stays available for classification; diagnostics export only its size.
-            let response = GraphResponseError::from_response(status, HeaderMap::new(), body);
+            let response = GraphResponseError::from_response(status, HeaderMap::new(), body, None);
             response_to_account_error(response, &ctx)
         }
         EwsError::SoapFault { code, detail } => soap_fault_to_account_error(code, detail, &ctx),
@@ -728,13 +732,13 @@ fn response_to_account_error(
         status,
         headers,
         body,
+        retry_after: retry_hint,
         signal,
         message: _,
         inner,
     } = response;
 
     let code = status.as_u16();
-    let retry_hint = parse_retry_after_header(&headers);
 
     // `signal == None` means we could not decode a Graph error
     // envelope; that is provider contract violation territory unless
@@ -1083,10 +1087,6 @@ fn unquote(value: &str) -> String {
         }
     }
     out
-}
-
-fn parse_retry_after_header(headers: &HeaderMap) -> Option<RetryHint> {
-    bifrost_net::request::parse_retry_after_hint(headers.get(RETRY_AFTER))
 }
 
 /// `Account`, never tenant-wide. Microsoft documents the Outlook mail, calendar
@@ -1559,11 +1559,12 @@ pub(crate) fn batch_status_error(
     status: u16,
     headers: HeaderMap,
     body: bytes::Bytes,
+    retry_after: Option<RetryHint>,
     ctx: &GraphErrorContext,
 ) -> AccountError {
     match StatusCode::from_u16(status) {
         Ok(status) => response_to_account_error(
-            GraphResponseError::from_response(status, headers, body),
+            GraphResponseError::from_response(status, headers, body, retry_after),
             ctx,
         ),
         Err(_) => provider_answer_violation(
@@ -1586,6 +1587,7 @@ pub(crate) fn mutation_item_outcome<K>(
     status: u16,
     headers: HeaderMap,
     body: bytes::Bytes,
+    retry_after: Option<RetryHint>,
     absent: crate::account::batch::AbsentMeans,
     item_id: K,
     operation: AccountOperation,
@@ -1602,7 +1604,7 @@ pub(crate) fn mutation_item_outcome<K>(
     }
     let mut ctx = GraphErrorContext::graph(operation).with_scope(scope);
     ctx.budget = budget;
-    let error = batch_status_error(status, headers, body, &ctx);
+    let error = batch_status_error(status, headers, body, retry_after, &ctx);
     // The 404 is classified before the absence policy reads it, so a claims
     // challenge, an `AccessDenied` envelope or an undecodable body on a 404
     // stays the failure it is rather than a silent skip. Every caller scopes
@@ -1658,6 +1660,7 @@ mod export_policy_tests {
                     StatusCode::SERVICE_UNAVAILABLE,
                     HeaderMap::new(),
                     body.into(),
+                    None,
                 ),
                 &GraphErrorContext::graph(AccountOperation::SyncChanges),
             );
@@ -1683,6 +1686,7 @@ mod export_policy_tests {
                     StatusCode::SERVICE_UNAVAILABLE,
                     HeaderMap::new(),
                     body.into(),
+                    None,
                 ),
                 &ctx,
             );
@@ -1700,6 +1704,7 @@ mod export_policy_tests {
             status: StatusCode::BAD_REQUEST,
             headers: HeaderMap::new(),
             body: bytes::Bytes::new(),
+            retry_after: None,
             signal: Some(GraphSignal::Unknown {
                 code: "Bearer private-value".into(),
             }),

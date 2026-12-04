@@ -87,7 +87,10 @@ impl ThrottleBucket {
             .throttle_holds()
             .into_iter()
             .map(|(target, hint)| {
-                let deadline = now + hint.min_delay(wall);
+                // A hint anchored at its response (`RetryHint::Until`) keeps
+                // its own deadline, so a late observation waits only what is
+                // left of it; the relative forms anchor at this one sample.
+                let deadline = hint.deadline(wall, now);
                 if let Some(key) = hold_key(target, account) {
                     self.record(key, deadline);
                 }

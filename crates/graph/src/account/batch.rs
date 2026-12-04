@@ -98,7 +98,11 @@ pub(crate) async fn submit(
 /// until batch_status_error validates it, so an invalid status becomes an
 /// individual protocol failure without discarding valid siblings. Headers use
 /// the same tolerant observation policy as top-level provider diagnostics.
-pub(crate) fn response_parts(item: &BatchResponseItem) -> (HeaderMap, Bytes) {
+/// The answer's `Retry-After` is resolved against the moment the envelope
+/// was decoded, never against the moment the caller classifies the item.
+pub(crate) fn response_parts(
+    item: &BatchResponseItem,
+) -> (HeaderMap, Bytes, Option<bifrost_types::RetryHint>) {
     let mut headers = HeaderMap::new();
     if let Some(entries) = &item.headers {
         for (name, value) in entries {
@@ -117,5 +121,6 @@ pub(crate) fn response_parts(item: &BatchResponseItem) -> (HeaderMap, Bytes) {
         .as_ref()
         .map(|value| Bytes::from(value.to_string()))
         .unwrap_or_default();
-    (headers, body)
+    let retry_after = bifrost_net::request::retry_after_hint(&headers, item.received);
+    (headers, body, retry_after)
 }

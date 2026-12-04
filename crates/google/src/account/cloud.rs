@@ -409,6 +409,7 @@ async fn cancel_upload_session(
         // An unfollowed 3xx is not Drive accepting the cancel.
         Ok(response) if response.status().is_redirection() => Err(Some(response_error(
             &response.headers,
+            response.retry_after,
             response.status().as_u16(),
             response.body,
         ))),
@@ -456,6 +457,7 @@ async fn create_upload_session(
     if !status.is_success() {
         return Err(response_error(
             &response.headers,
+            response.retry_after,
             status.as_u16(),
             response.body,
         ));
@@ -625,7 +627,12 @@ async fn upload_file_chunked_progress(
                 *chunks += 1;
             }
             _ => {
-                return Err(response_error(&response.headers, status, response.body));
+                return Err(response_error(
+                    &response.headers,
+                    response.retry_after,
+                    status,
+                    response.body,
+                ));
             }
         }
     }
@@ -731,8 +738,13 @@ fn account_domain(account_email: &str) -> Result<String, Error> {
         })
 }
 
-fn response_error(headers: &reqwest::header::HeaderMap, status: u16, body: Bytes) -> Error {
-    let parsed = GmailResponseHeaders::from_headers(headers);
+fn response_error(
+    headers: &reqwest::header::HeaderMap,
+    retry_after: Option<bifrost_types::RetryHint>,
+    status: u16,
+    body: Bytes,
+) -> Error {
+    let parsed = GmailResponseHeaders::from_headers(headers, retry_after);
     Error::response_from_parts(ApiSurface::Drive, status, parsed, body)
 }
 

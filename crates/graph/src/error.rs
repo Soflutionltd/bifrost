@@ -91,6 +91,11 @@ pub(crate) struct GraphResponseError {
     pub(crate) status: StatusCode,
     pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
+    /// The response's `Retry-After`, anchored when the response arrived
+    /// (by bifrost-net for an HTTP response, at envelope decode for a
+    /// `$batch` subresponse). Classification reads this, never `headers`,
+    /// so a late classification does not restart a relative wait.
+    pub(crate) retry_after: Option<bifrost_types::RetryHint>,
     /// `error.code` decoded into the typed signal enum. Stable
     /// Microsoft codes map onto named variants; everything else lands
     /// in `GraphSignal::Unknown { code }` carrying a shape-checked token
@@ -219,8 +224,17 @@ impl GraphResponseError {
     /// error envelope, the result still carries the status and bytes
     /// and `signal` is `None`; the account boundary turns that into
     /// `WireCause::MalformedResponse` and classifies on the status.
+    ///
+    /// `retry_after` is the response's hint as anchored at receipt: a net
+    /// `Response`'s own `retry_after`, or for headers decoded from a body
+    /// `bifrost_net::request::retry_after_hint` at the decode moment.
     #[must_use]
-    pub(crate) fn from_response(status: StatusCode, headers: HeaderMap, body: Bytes) -> Self {
+    pub(crate) fn from_response(
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Bytes,
+        retry_after: Option<bifrost_types::RetryHint>,
+    ) -> Self {
         let envelope: Option<ErrorEnvelope> = if body.is_empty() {
             None
         } else {
@@ -250,6 +264,7 @@ impl GraphResponseError {
             status,
             headers,
             body,
+            retry_after,
             signal,
             message,
             inner,
@@ -296,6 +311,7 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             HeaderMap::new(),
             body(json),
+            None,
         );
         assert!(matches!(
             err.signal,
@@ -314,6 +330,7 @@ mod tests {
             StatusCode::BAD_REQUEST,
             HeaderMap::new(),
             body(json),
+            None,
         );
         assert!(
             matches!(err.signal, Some(GraphSignal::InvalidDeltaToken)),
@@ -329,6 +346,7 @@ mod tests {
             StatusCode::BAD_REQUEST,
             HeaderMap::new(),
             body(json),
+            None,
         );
         match err.signal {
             Some(GraphSignal::Unknown { code }) => assert_eq!(code, "SomeUnknownCode"),
@@ -342,6 +360,7 @@ mod tests {
             StatusCode::BAD_GATEWAY,
             HeaderMap::new(),
             body("Bad Gateway\n"),
+            None,
         );
         // No envelope decoded -> `signal: None`; the boundary turns this
         // into `WireCause::MalformedResponse`.

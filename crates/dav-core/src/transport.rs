@@ -22,6 +22,9 @@ pub struct DavResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: String,
+    /// The response's `Retry-After`, anchored by bifrost-net when the
+    /// response arrived. Status classification reads this, never `headers`.
+    pub retry_after: Option<bifrost_types::RetryHint>,
     /// Effective request URI, after any redirects the walk followed.
     ///
     /// RFC 4918 relative hrefs in a Multi-Status resolve against the effective
@@ -234,7 +237,7 @@ pub fn settle_body(
         })
     } else {
         Err(crate::error::status_error(
-            &response.headers,
+            response.retry_after,
             operation,
             response.status,
             response.body,
@@ -290,6 +293,7 @@ mod tests {
             .headers(headers.clone())
             .body("body-secret");
         let response = DavResponse {
+            retry_after: None,
             status: StatusCode::FORBIDDEN,
             headers,
             body: "body-secret".to_string(),

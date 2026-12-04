@@ -1151,7 +1151,10 @@ those transitions therefore live on the registry holding the relevant lock.
     evidence. The pick (`promotion_rank`, lowest submission position among
     equals): a failure the user must act on (`AuthLost` severity and above)
     first, then one carrying a throttle hold, the longest wait first
-    (`min_delay` against one sampled `now`), because the engine paces only
+    (`RetryHint::remaining` against one sample of both clocks; each hint was
+    anchored when its own chunk's response arrived, so the chunks that ran
+    after a throttled one shorten its wait rather than extending it),
+    because the engine paces only
     from the promoted error's own hold and must not retry before Graph's
     `Retry-After`, then plain `RecoveryClass::severity`. Every other
     operational failure's throttle holds ride on the promoted error too
@@ -1164,7 +1167,11 @@ those transitions therefore live on the registry holding the relevant lock.
     degraded and no reauthorization prompt or pacing, where a user who lost
     the network or their sign-in expects a retry. The accepted cost: a chunk
     Graph persistently fails denies push to its translated siblings, and a
-    reopen recreating them fails each time until it clears.
+    reopen recreating them fails each attempt until it clears. The engine,
+    not Graph, bounds that: a restart's final attempt commits with push
+    polled, warns `PushDegraded`, and owes the coverage to the next reopen
+    (`reference/sync.md`, reopen asks), so the fault alone does not spend
+    the restart budget into a pause.
 - The built `AccountCapabilities`, `PushConfig`, shared lane lease and shutdown
   token, plus `PushTasks` for effects that survive a dropped session.
 - An `Arc<RwLock<CursorIndex>>` (scope list) and `Arc<RwLock<FolderTree>>`
@@ -2340,8 +2347,9 @@ because the request itself has no in-process seam:
   failure, and for `ErrorServerBusy` / `TooManyRequests` a hintless
   throttle stamped with the mailbox budget that chunk's POST was metered
   against. The list is closed on purpose: a code read as transient fails
-  the whole request and aborts a reopen's recreate ask every time it
-  recurs, while a transient code read as a refusal only leaves that
+  the whole request and aborts a reopen's recreate ask each time it
+  recurs (a restart's final attempt commits without that coverage
+  instead, polled and owed to the next reopen), while a transient code read as a refusal only leaves that
   folder polling until the next push ask asks for it again. No
   arm degrades to sending the untranslated `restId`.
 - **Idempotent despite the operation** (`GraphErrorContext::idempotent`). The
@@ -3129,8 +3137,11 @@ Mapping highlights:
   contradict it and map to `Protocol(ContractViolation)`; a bare 410 there is
   a status-bearing server error.
 - `TooManyRequests` / 429 -> `Server(RateLimited)`, `throttle_scope: Account`,
-  `retry_hint: After(_)` from `Retry-After` (seconds + HTTP-date parsed as a
-  `RetryHint` via `bifrost_net::request::parse_retry_after_hint`), plus the
+  `retry_hint` from `Retry-After` as bifrost-net anchored it at receipt
+  (`Until(_)` for seconds, `At(_)` for an HTTP-date; `GraphResponseError`
+  carries it, and a `$batch` subresponse's hint is anchored when the envelope
+  is decoded, so an item classified after its siblings or after a
+  move-absence probe does not restart its wait), plus the
   Outlook mailbox
   `ThrottleBudget` wherever the request can be attributed (see "Throttle
   budgets" below); 503 / 504 -> `Server(Unavailable)` ->

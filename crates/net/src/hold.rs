@@ -24,10 +24,41 @@ impl HoldDeadline {
         }
     }
 
+    /// Pair an already-resolved monotonic deadline (a receipt-anchored
+    /// `RetryHint::Until`) with its wall projection for reporting. The
+    /// monotonic instant is kept exactly, so the hold expires when the
+    /// server's wait does, whatever the wall clock does meanwhile; a
+    /// projection past the wall clock's range saturates at `wall_now`'s
+    /// furthest representable offset rather than failing.
+    #[must_use]
+    pub fn from_instant(instant: Instant, wall_now: SystemTime, now: Instant) -> Self {
+        let remaining = instant.saturating_duration_since(now);
+        Self {
+            instant,
+            at: wall_now
+                .checked_add(remaining)
+                .unwrap_or_else(|| far_wall(wall_now, remaining)),
+        }
+    }
+
     #[must_use]
     pub fn remaining(self) -> Duration {
         self.instant.saturating_duration_since(Instant::now())
     }
+}
+
+/// The furthest wall time reachable from `start` toward `start + delay`.
+fn far_wall(start: SystemTime, delay: Duration) -> SystemTime {
+    let mut step = delay;
+    let mut at = start;
+    while !step.is_zero() {
+        if let Some(next) = at.checked_add(step) {
+            at = next;
+        } else {
+            step /= 2;
+        }
+    }
+    at
 }
 
 /// Provider classification belonging to the winning deadline.
@@ -239,9 +270,15 @@ mod tests {
             else {
                 panic!("rate cause")
             };
+            // The enforced deadline itself, never extended by a refusal,
+            // so its remaining time shrinks as the clock advances.
             assert_eq!(
                 *retry_hint,
-                Some(bifrost_types::RetryHint::After(end.remaining()))
+                Some(bifrost_types::RetryHint::Until(end.instant))
+            );
+            assert_eq!(
+                retry_hint.map(|hint| hint.min_delay(std::time::SystemTime::now())),
+                Some(end.remaining())
             );
             assert!(error.chain().iter().any(|cause| matches!(cause, Cause::Attempt(attempt) if attempt.transmission_state == TransmissionState::Unsent)));
             assert_eq!(gate.current().unwrap().deadline, end);

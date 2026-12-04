@@ -1598,6 +1598,7 @@ mod submission_status_tests {
                         }))
                         .unwrap()
                         .into(),
+                        retry_after: None,
                     }),
                     retry_after_history: vec![],
                     stop_reason: bifrost_net::RetryStopReason::AttemptBudget,

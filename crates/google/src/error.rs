@@ -1,12 +1,13 @@
 use std::error::Error as StdError;
 use std::fmt::{self, Display, Formatter};
 #[cfg(test)]
-use std::time::Duration;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use bifrost_types::AccountOperation;
 use bytes::Bytes;
-use reqwest::header::{HeaderMap, RETRY_AFTER};
+use reqwest::header::HeaderMap;
+#[cfg(test)]
+use reqwest::header::RETRY_AFTER;
 use serde::Deserialize;
 
 #[cfg(test)]
@@ -46,34 +47,23 @@ impl Display for ApiSurface {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GmailResponseHeaders {
+    /// The `Retry-After` bifrost-net anchored when the response arrived.
+    /// Never reparsed from the headers, so a late reader does not restart a
+    /// relative wait, and never projected onto a wall clock for pacing.
     pub(crate) retry_after: Option<bifrost_types::RetryHint>,
-    pub(crate) retry_at: Option<SystemTime>,
     pub(crate) project: Option<crate::quota::ProjectObservation>,
     pub(crate) request_id: Option<String>,
     pub(crate) trace_id: Option<String>,
 }
 
 impl GmailResponseHeaders {
-    pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
-        // Only the response observer has the client's clock. Parsing elsewhere
-        // preserves delta syntax rather than inventing a second wall-clock epoch.
-        Self::parse_headers(headers, None)
-    }
-
-    pub(crate) fn from_headers_at(headers: &HeaderMap, now: SystemTime) -> Self {
-        Self::parse_headers(headers, Some(now))
-    }
-
-    fn parse_headers(headers: &HeaderMap, now: Option<SystemTime>) -> Self {
-        let retry_after = bifrost_net::request::parse_retry_after_hint(headers.get(RETRY_AFTER));
+    /// Headers of a response, with the hint bifrost-net anchored at its
+    /// receipt (`Response::retry_after`, `FinalResponse::retry_after`).
+    pub(crate) fn from_headers(
+        headers: &HeaderMap,
+        retry_after: Option<bifrost_types::RetryHint>,
+    ) -> Self {
         Self {
-            retry_at: retry_after.and_then(|hint| match hint {
-                bifrost_types::RetryHint::At(at) => Some(at),
-                bifrost_types::RetryHint::After(delta) => {
-                    now.and_then(|now| now.checked_add(delta))
-                }
-                _ => None,
-            }),
             retry_after,
             project: None,
             // The shared net policy owns the header list and the shape check.
@@ -535,28 +525,37 @@ pub(crate) fn parse_gmail_envelope(body: &[u8]) -> Option<GmailErrorEnvelope> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn shared_retry_parser_preserves_syntax_and_resolves_once() {
+    /// The headers keep net's receipt-anchored hint as it is, even when the
+    /// raw header would read differently now: nothing here reparses it.
+    #[tokio::test(start_paused = true)]
+    async fn shared_retry_hint_is_the_receipt_anchored_one() {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(784111777);
-        let now = at + Duration::from_secs(60);
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            RETRY_AFTER,
-            reqwest::header::HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
-        );
-        let parsed = GmailResponseHeaders::from_headers_at(&headers, now);
+        let received = tokio::time::Instant::now();
+        let response = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                RETRY_AFTER,
+                reqwest::header::HeaderValue::from_static(value),
+            );
+            bifrost_net::FinalResponse::received(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                headers,
+                Bytes::new(),
+                received,
+            )
+        };
+        let date = response("Sun, 06 Nov 1994 08:49:37 GMT");
+        let parsed = GmailResponseHeaders::from_headers(&date.headers, date.retry_after);
         assert_eq!(parsed.retry_after, Some(bifrost_types::RetryHint::At(at)));
-        assert_eq!(parsed.retry_at, Some(at));
-        headers.insert(RETRY_AFTER, reqwest::header::HeaderValue::from_static("30"));
-        let parsed = GmailResponseHeaders::from_headers_at(&headers, now);
+        let delta = response("30");
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let parsed = GmailResponseHeaders::from_headers(&delta.headers, delta.retry_after);
         assert_eq!(
             parsed.retry_after,
-            Some(bifrost_types::RetryHint::After(Duration::from_secs(30)))
+            Some(bifrost_types::RetryHint::Until(
+                received + Duration::from_secs(30)
+            ))
         );
-        assert_eq!(parsed.retry_at, Some(now + Duration::from_secs(30)));
-        let unobserved = GmailResponseHeaders::from_headers(&headers);
-        assert_eq!(unobserved.retry_after, parsed.retry_after);
-        assert_eq!(unobserved.retry_at, None);
     }
 
     #[test]
@@ -622,13 +621,13 @@ mod tests {
             "x-cloud-trace-context",
             "trace-123/1;token=echoed".parse().unwrap(),
         );
-        let parsed = GmailResponseHeaders::from_headers(&headers);
+        let parsed = GmailResponseHeaders::from_headers(&headers, None);
         // Invalid priority ids are skipped; even an unsafe suffix rejects a trace.
         assert_eq!(parsed.request_id.as_deref(), Some("req-123"));
         assert_eq!(parsed.trace_id, None);
         headers.insert("x-request-id", " padded-id".parse().unwrap());
         assert_eq!(
-            GmailResponseHeaders::from_headers(&headers)
+            GmailResponseHeaders::from_headers(&headers, None)
                 .request_id
                 .as_deref(),
             Some("req-123")

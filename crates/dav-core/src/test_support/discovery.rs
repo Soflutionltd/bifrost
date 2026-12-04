@@ -22,6 +22,7 @@ const REDIRECT_HOME: &str = "https://homes.example.test/dav/homes/ada/";
 
 fn response(body: String) -> DavResponse {
     DavResponse {
+        retry_after: None,
         status: StatusCode::MULTI_STATUS,
         headers: reqwest::header::HeaderMap::new(),
         body,

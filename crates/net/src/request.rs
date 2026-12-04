@@ -797,6 +797,7 @@ impl RequestBuilder {
         Ok(Response {
             status: internal.status,
             headers: internal.headers,
+            retry_after: internal.retry_after,
             body: Bytes::from(accum),
             bytes_in: internal.bytes_in.bytes_in(),
             bytes_out: internal.bytes_out,
@@ -844,6 +845,7 @@ impl RequestBuilder {
         Ok(StreamingResponse {
             status: internal.status,
             headers: internal.headers,
+            retry_after: internal.retry_after,
             body: hold_permit(body, internal.permit),
             bytes_in: internal.bytes_in,
             bytes_out: internal.bytes_out,
@@ -859,6 +861,9 @@ pub struct Response {
     pub status: StatusCode,
     /// Response headers as received.
     pub headers: HeaderMap,
+    /// The `Retry-After` resolved when the headers arrived. Read this,
+    /// never reparse `headers`; see `FinalResponse::retry_after`.
+    pub retry_after: Option<bifrost_types::RetryHint>,
     /// Buffered response body.
     pub body: Bytes,
     /// Response-body bytes read for this request.
@@ -890,6 +895,7 @@ impl Response {
             code: self.status,
             headers: self.headers,
             body: crate::error::cap_status_body(self.body),
+            retry_after: self.retry_after,
         };
         // A gateway's server error can follow a committed write. Selecting
         // that response as data must not authorize blind engine replay if
@@ -964,6 +970,9 @@ pub struct StreamingResponse {
     pub status: StatusCode,
     /// Response headers as received.
     pub headers: HeaderMap,
+    /// The `Retry-After` resolved when the headers arrived. Read this,
+    /// never reparse `headers`; see `FinalResponse::retry_after`.
+    pub retry_after: Option<bifrost_types::RetryHint>,
     /// Response body as an erased byte stream. Increments the
     /// bandwidth meter on every chunk.
     pub body: ByteStream,
@@ -1055,13 +1064,15 @@ impl AttemptEvidence {
 struct ExchangeBody {
     status: StatusCode,
     headers: HeaderMap,
+    retry_after: Option<bifrost_types::RetryHint>,
     response: reqwest::Response,
 }
 
 impl ExchangeBody {
-    fn new(response: reqwest::Response) -> Self {
+    fn new(response: reqwest::Response, received: tokio::time::Instant) -> Self {
         Self {
             status: response.status(),
+            retry_after: retry_after_hint(response.headers(), received),
             headers: response.headers().clone(),
             response,
         }
@@ -1076,6 +1087,7 @@ pub(crate) struct InternalStreaming {
     pub(crate) evidence: AttemptEvidence,
     pub(crate) status: StatusCode,
     pub(crate) headers: HeaderMap,
+    pub(crate) retry_after: Option<bifrost_types::RetryHint>,
     pub(crate) body: ByteStream,
     pub(crate) account: AccountNet,
     /// The total request deadline the retry loop computed. Carried out
@@ -1466,6 +1478,10 @@ pub(crate) async fn send_streaming_inner(
                 .bound_dispatch(dispatched)
                 .await
                 .and_then(std::convert::identity);
+            // The moment this attempt's headers arrived: every
+            // `Retry-After` the response carries is anchored here, before
+            // any body drain, sleep or caller can delay its reading.
+            let received = tokio::time::Instant::now();
             let response = match dispatched {
                 Ok(r) => {
                     // A 401 explicitly rejects the request before
@@ -1473,11 +1489,12 @@ pub(crate) async fn send_streaming_inner(
                     // non-idempotent attempt committed. Keep any earlier
                     // commit evidence sticky across redirects and retries.
                     ledger.record(crate::AttemptOutcome::Response(r.status()), replayable);
-                    pending_response = Some(FinalResponse {
-                        status: r.status(),
-                        headers: r.headers().clone(),
-                        body: Bytes::new(),
-                    });
+                    pending_response = Some(FinalResponse::received(
+                        r.status(),
+                        r.headers().clone(),
+                        Bytes::new(),
+                        received,
+                    ));
                     if let Some(debit) = rate_debit.as_mut() {
                         debit.disarm();
                     }
@@ -1516,11 +1533,12 @@ pub(crate) async fn send_streaming_inner(
                 && route.as_ref().is_some_and(|route| route.forward)
             {
                 pending_response = None;
-                let final_response = FinalResponse {
+                let final_response = FinalResponse::received(
                     status,
-                    headers: response.headers().clone(),
-                    body: Bytes::new(),
-                };
+                    response.headers().clone(),
+                    Bytes::new(),
+                    received,
+                );
                 drop(response);
                 return Err(Error::ProxyAuthenticationResponse { final_response });
             }
@@ -1528,6 +1546,7 @@ pub(crate) async fn send_streaming_inner(
             if status.as_u16() >= 400 && !statuses_as_data.contains(&status) {
                 let evidence = final_response_from_response(
                     response,
+                    received,
                     &account,
                     deadline,
                     &bytes_in,
@@ -1578,11 +1597,13 @@ pub(crate) async fn send_streaming_inner(
                     || policy.statuses.contains(&status)
                     || status.is_server_error()
                 {
-                    // Resolve HTTP-date hints only when choosing the actual
-                    // wait. An elapsed date means no server-imposed wait;
+                    // The hint was anchored when the headers arrived, so
+                    // the body drain above already counts against it.
+                    // Resolve it to a wait only when choosing the actual
+                    // wait. An elapsed hint means no server-imposed wait;
                     // dropping it as an absent duration would select local
                     // exponential backoff instead.
-                    let retry_after = parse_retry_after_hint(evidence.headers.get(RETRY_AFTER));
+                    let retry_after = evidence.retry_after;
                     if let Some(ra) = retry_after {
                         retry_after_history.push(ra);
                     }
@@ -1643,7 +1664,7 @@ pub(crate) async fn send_streaming_inner(
             // with the same limits and evidence as any other response.
             let pass_through = status.is_success() || statuses_as_data.contains(&status);
             if pass_through {
-                return Ok(ExchangeBody::new(response));
+                return Ok(ExchangeBody::new(response, received));
             }
 
             if status.is_redirection() {
@@ -1653,7 +1674,7 @@ pub(crate) async fn send_streaming_inner(
                     FollowRedirects::Enabled(p) => Some(p),
                 };
                 match active_policy {
-                    None => return Ok(ExchangeBody::new(response)),
+                    None => return Ok(ExchangeBody::new(response, received)),
                     Some(policy) => {
                         let response = response;
                         let action = if let Some(hop_policy) = &hop_policy {
@@ -1670,7 +1691,7 @@ pub(crate) async fn send_streaming_inner(
                         };
                         match action {
                             RedirectAction::PassThrough => {
-                                return Ok(ExchangeBody::new(response));
+                                return Ok(ExchangeBody::new(response, received));
                             }
                             RedirectAction::Follow(step) => {
                                 if redirect_guard
@@ -1685,7 +1706,7 @@ pub(crate) async fn send_streaming_inner(
                                     });
                                 }
                                 let evidence = final_response_from_response(
-                                    response, &account, deadline, &bytes_in, None,
+                                    response, received, &account, deadline, &bytes_in, None,
                                 )
                                 .await?;
                                 prior_attempts.push(status_evidence(&evidence));
@@ -1720,6 +1741,7 @@ pub(crate) async fn send_streaming_inner(
             return Err(Error::Status {
                 code: status,
                 body,
+                retry_after: retry_after_hint(&headers_out, received),
                 headers: headers_out,
             });
         }
@@ -1737,6 +1759,7 @@ pub(crate) async fn send_streaming_inner(
             evidence,
             status: response.status,
             headers: response.headers,
+            retry_after: response.retry_after,
             body: into_byte_stream(response.response, account.read_timeout()),
             account,
             deadline,
@@ -1937,11 +1960,13 @@ fn status_evidence(response: &FinalResponse) -> Error {
         code: response.status,
         headers: response.headers.clone(),
         body: response.body.clone(),
+        retry_after: response.retry_after,
     }
 }
 
 async fn final_response_from_response(
     response: reqwest::Response,
+    received: tokio::time::Instant,
     account: &AccountNet,
     deadline: RequestDeadline,
     request_bytes: &RequestByteCounter,
@@ -1949,14 +1974,16 @@ async fn final_response_from_response(
 ) -> Result<FinalResponse, Error> {
     let status = response.status();
     let headers = response.headers().clone();
-    let body =
-        read_capped_response_body_observed(response, account, deadline, request_bytes, observer)
-            .await?;
-    Ok(FinalResponse {
-        status,
-        headers,
-        body,
-    })
+    let body = read_capped_response_body_observed(
+        response,
+        received,
+        account,
+        deadline,
+        request_bytes,
+        observer,
+    )
+    .await?;
+    Ok(FinalResponse::received(status, headers, body, received))
 }
 
 /// Drain a terminal-status body up to `STATUS_BODY_CAP`, so the error the
@@ -1975,11 +2002,15 @@ async fn read_capped_response_body(
     deadline: RequestDeadline,
     request_bytes: &RequestByteCounter,
 ) -> Result<Bytes, Error> {
-    read_capped_response_body_observed(response, account, deadline, request_bytes, None).await
+    // No observer, so no evidence is built and the receipt anchor is unused.
+    let received = tokio::time::Instant::now();
+    read_capped_response_body_observed(response, received, account, deadline, request_bytes, None)
+        .await
 }
 
 async fn read_capped_response_body_observed(
     response: reqwest::Response,
+    received: tokio::time::Instant,
     account: &AccountNet,
     deadline: RequestDeadline,
     request_bytes: &RequestByteCounter,
@@ -1991,11 +2022,12 @@ async fn read_capped_response_body_observed(
     let headers = response.headers().clone();
     let observe = |body: &Bytes| {
         if let Some(observer) = observer {
-            observer(&FinalResponse {
+            observer(&FinalResponse::received(
                 status,
-                headers: headers.clone(),
-                body: body.clone(),
-            });
+                headers.clone(),
+                body.clone(),
+                received,
+            ));
         }
     };
 
@@ -2084,20 +2116,43 @@ fn retry_after_delay(
     now: std::time::SystemTime,
     cap: Duration,
 ) -> Option<Duration> {
-    parse_retry_after_hint(value).map(|hint| hint.min_delay(now).min(cap))
+    let received = tokio::time::Instant::now();
+    parse_retry_after_hint(value, received).map(|hint| hint.remaining(now, received).min(cap))
 }
 
-/// Parse a server hint without resolving an HTTP-date against the local clock.
-/// Delta-seconds become `RetryHint::After`; HTTP-dates remain `RetryHint::At`,
-/// including elapsed dates. Invalid or absent values return `None`.
+/// The `Retry-After` of a response whose headers arrived at `received`.
+/// See `parse_retry_after_hint`.
+#[must_use]
+pub fn retry_after_hint(
+    headers: &HeaderMap,
+    received: tokio::time::Instant,
+) -> Option<bifrost_types::RetryHint> {
+    parse_retry_after_hint(headers.get(RETRY_AFTER), received)
+}
+
+/// Parse a server hint, anchoring a relative one at `received`, the moment
+/// the response carrying it arrived. Delta-seconds become
+/// `RetryHint::Until(received + delta)`, so whoever paces on the hint later
+/// waits only what is left of it; anchoring at the reader instead restarted
+/// the server's clock at every late reader (a 429 whose body drain stalled,
+/// a transport that slept the hint then gave up, a push subscribe whose
+/// other chunks ran first). HTTP-dates remain `RetryHint::At`, including
+/// elapsed dates, without reading the wall clock. A delta past the clock's
+/// range saturates to the furthest deadline it can name rather than being
+/// dropped. Invalid or absent values return `None`.
 /// The `retry_hint` fields on server causes and retry advice carry this value.
 /// Retry policy caps belong to the transport wait, not the server evidence.
-pub fn parse_retry_after_hint(value: Option<&HeaderValue>) -> Option<bifrost_types::RetryHint> {
+#[must_use]
+pub fn parse_retry_after_hint(
+    value: Option<&HeaderValue>,
+    received: tokio::time::Instant,
+) -> Option<bifrost_types::RetryHint> {
     let raw = value?.to_str().ok()?.trim();
-    if let Ok(seconds) = raw.parse::<u64>() {
-        return Some(bifrost_types::RetryHint::After(Duration::from_secs(
-            seconds,
-        )));
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        let delay = raw
+            .parse::<u64>()
+            .map_or(Duration::MAX, Duration::from_secs);
+        return Some(bifrost_types::RetryHint::until_from(received, delay));
     }
     httpdate::parse_http_date(raw)
         .ok()
@@ -2494,7 +2549,7 @@ mod tests {
                     ..
                 } => {
                     assert_eq!(retry_after_history.len(), 1);
-                    assert!(parse_retry_after_hint(response.headers.get(RETRY_AFTER)).is_none());
+                    assert!(response.retry_after.is_none());
                 }
                 other => panic!("unexpected retry result: {other:?}"),
             }
@@ -3533,7 +3588,13 @@ mod tests {
                 .err()
                 .expect("the total deadline must interrupt retry backoff");
 
-            let hint = Some(RetryHint::After(Duration::from_secs(30)));
+            // Anchored at the 429's arrival: the transport already slept
+            // five seconds of it, so the caller owes only the remaining 25.
+            let hint = Some(RetryHint::Until(started + Duration::from_secs(30)));
+            assert_eq!(
+                hint.map(|hint| hint.min_delay(std::time::SystemTime::now())),
+                Some(Duration::from_secs(25))
+            );
             assert!(
                 matches!(
                     error.terminal(),
@@ -3592,9 +3653,19 @@ mod tests {
         else {
             panic!("expected a rate limit, got {error:?}");
         };
+        // The hint was anchored when the headers arrived, so the five
+        // seconds the body drain stalled already count against it: the
+        // caller owes the server 25 more seconds, not a fresh 30.
         assert_eq!(
             *retry_after,
-            Some(bifrost_types::RetryHint::After(Duration::from_secs(30)))
+            Some(bifrost_types::RetryHint::Until(
+                started + Duration::from_secs(30)
+            ))
+        );
+        assert_eq!(final_response.retry_after, *retry_after);
+        assert_eq!(
+            retry_after.map(|hint| hint.min_delay(std::time::SystemTime::now())),
+            Some(Duration::from_secs(25))
         );
         assert!(final_response.body.starts_with(b"partial"));
         assert!(final_response.body.ends_with(STATUS_BODY_TIMEOUT_MARKER));
@@ -4065,6 +4136,7 @@ mod tests {
             },
         );
 
+        let started = tokio::time::Instant::now();
         let error = match account
             .get("https://retry.test/resource")
             .without_bearer_auth()
@@ -4085,13 +4157,17 @@ mod tests {
         };
         assert_eq!(final_response.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(final_response.body, Bytes::from_static(b"final"));
+        // Each hint is anchored at its own response: the second answer
+        // arrived after the transport slept the first one's second.
+        let final_hint = bifrost_types::RetryHint::Until(started + Duration::from_secs(1 + 2));
         assert_eq!(
             *retry_after_history,
             vec![
-                bifrost_types::RetryHint::After(Duration::from_secs(1)),
-                bifrost_types::RetryHint::After(Duration::from_secs(2))
+                bifrost_types::RetryHint::Until(started + Duration::from_secs(1)),
+                final_hint,
             ]
         );
+        assert_eq!(final_response.retry_after, Some(final_hint));
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -4306,13 +4382,14 @@ mod tests {
         use bifrost_types::RetryHint;
         let date = "Sun, 06 Nov 1994 08:49:37 GMT";
         let at = httpdate::parse_http_date(date).expect("fixed HTTP-date");
+        let received = tokio::time::Instant::now();
         assert_eq!(
-            parse_retry_after_hint(Some(&hv(date))),
+            parse_retry_after_hint(Some(&hv(date)), received),
             Some(RetryHint::At(at))
         );
         assert_eq!(
-            parse_retry_after_hint(Some(&hv(" 30 "))),
-            Some(RetryHint::After(Duration::from_secs(30)))
+            parse_retry_after_hint(Some(&hv(" 30 ")), received),
+            Some(RetryHint::Until(received + Duration::from_secs(30)))
         );
         assert_eq!(
             RetryHint::At(at).min_delay(at + Duration::from_secs(60)),
@@ -4332,28 +4409,32 @@ mod tests {
             Some(Duration::from_secs(10)),
             "the policy cap applies only when resolving the actual wait"
         );
-        for invalid in ["", "-5", "soon", "1.5"] {
-            assert_eq!(parse_retry_after_hint(Some(&hv(invalid))), None);
+        for invalid in ["", "-5", "+5", "soon", "1.5"] {
+            assert_eq!(parse_retry_after_hint(Some(&hv(invalid)), received), None);
         }
-        assert_eq!(parse_retry_after_hint(None), None);
+        assert_eq!(parse_retry_after_hint(None, received), None);
     }
 
     #[test]
     fn retry_after_hint_absent_header_is_none() {
-        assert_eq!(parse_retry_after_hint(None), None);
+        assert_eq!(
+            parse_retry_after_hint(None, tokio::time::Instant::now()),
+            None
+        );
     }
 
     #[test]
-    fn retry_after_hint_parses_delta_seconds() {
+    fn retry_after_hint_anchors_delta_seconds_at_receipt() {
         use bifrost_types::RetryHint;
 
+        let received = tokio::time::Instant::now();
         assert_eq!(
-            parse_retry_after_hint(Some(&hv("30"))),
-            Some(RetryHint::After(Duration::from_secs(30)))
+            parse_retry_after_hint(Some(&hv("30")), received),
+            Some(RetryHint::Until(received + Duration::from_secs(30)))
         );
         assert_eq!(
-            parse_retry_after_hint(Some(&hv("0"))),
-            Some(RetryHint::After(Duration::ZERO)),
+            parse_retry_after_hint(Some(&hv("0")), received),
+            Some(RetryHint::Until(received)),
             "a zero hint is a real instruction, not an absent one"
         );
     }
@@ -4362,18 +4443,36 @@ mod tests {
     fn retry_after_hint_trims_surrounding_whitespace() {
         use bifrost_types::RetryHint;
 
+        let received = tokio::time::Instant::now();
         assert_eq!(
-            parse_retry_after_hint(Some(&hv("  45  "))),
-            Some(RetryHint::After(Duration::from_secs(45)))
+            parse_retry_after_hint(Some(&hv("  45  ")), received),
+            Some(RetryHint::Until(received + Duration::from_secs(45)))
         );
     }
 
     #[test]
     fn retry_after_hint_rejects_negative_and_garbage() {
-        assert_eq!(parse_retry_after_hint(Some(&hv("-5"))), None);
-        assert_eq!(parse_retry_after_hint(Some(&hv("soon"))), None);
-        assert_eq!(parse_retry_after_hint(Some(&hv(""))), None);
-        assert_eq!(parse_retry_after_hint(Some(&hv("1.5"))), None);
+        let received = tokio::time::Instant::now();
+        assert_eq!(parse_retry_after_hint(Some(&hv("-5")), received), None);
+        assert_eq!(parse_retry_after_hint(Some(&hv("soon")), received), None);
+        assert_eq!(parse_retry_after_hint(Some(&hv("")), received), None);
+        assert_eq!(parse_retry_after_hint(Some(&hv("1.5")), received), None);
+    }
+
+    /// A delta past the clock's range (and past `u64`) is still a real,
+    /// very long instruction: it saturates rather than panicking on the
+    /// addition or being dropped as unparseable.
+    #[test]
+    fn retry_after_hint_saturates_an_unrepresentable_delta() {
+        let received = tokio::time::Instant::now();
+        for huge in ["18446744073709551615", "99999999999999999999999"] {
+            let hint = parse_retry_after_hint(Some(&hv(huge)), received)
+                .expect("an all-digit delta is a hint");
+            let bifrost_types::RetryHint::Until(deadline) = hint else {
+                panic!("expected a monotonic deadline, got {hint:?}");
+            };
+            assert!(deadline > received + Duration::from_secs(31_536_000 * 100));
+        }
     }
 
     #[test]
@@ -4383,7 +4482,7 @@ mod tests {
         let date = "Fri, 01 Jan 2100 00:00:00 GMT";
         let at = httpdate::parse_http_date(date).expect("fixed HTTP-date");
         assert_eq!(
-            parse_retry_after_hint(Some(&hv(date))),
+            parse_retry_after_hint(Some(&hv(date)), tokio::time::Instant::now()),
             Some(RetryHint::At(at)),
             "the parser preserves the server deadline without resolving it against local time"
         );
@@ -4391,11 +4490,12 @@ mod tests {
 
     #[test]
     fn retry_after_wait_caps_absurd_server_hints() {
+        let received = tokio::time::Instant::now();
         assert_eq!(
-            parse_retry_after_hint(Some(&hv("31536000"))),
-            Some(bifrost_types::RetryHint::After(Duration::from_secs(
-                31_536_000
-            ))),
+            parse_retry_after_hint(Some(&hv("31536000")), received),
+            Some(bifrost_types::RetryHint::Until(
+                received + Duration::from_secs(31_536_000)
+            )),
             "the parsed evidence keeps the server's full hint"
         );
         assert_eq!(
@@ -5332,7 +5432,7 @@ mod tests {
                         assert!(
                             matches!(error.terminal(), Error::RetryBudgetExhausted { final_response: Some(r), retry_after_history,
             ..
-        } if r.status == status && r.body.as_ref() == b"ambiguous" && r.headers["request-id"] == "replay-test" && retry_after_history == &[bifrost_types::RetryHint::After(Duration::from_secs(60))])
+        } if r.status == status && r.body.as_ref() == b"ambiguous" && r.headers["request-id"] == "replay-test" && retry_after_history == &[bifrost_types::RetryHint::Until(started + Duration::from_secs(60))])
                         );
                         assert_eq!(script.requests().len(), 1);
                         assert_eq!(script.remaining(), 1);
@@ -5375,6 +5475,7 @@ mod tests {
             Vec::new(),
             RetryPolicy::disabled(),
         );
+        let started = tokio::time::Instant::now();
         let error = account
             .post("https://replay.test/action")
             .replay(ReplayPolicy::Never)
@@ -5383,7 +5484,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            matches!(error, Error::RateLimited { retry_after: Some(delay), final_response } if delay == bifrost_types::RetryHint::After(Duration::from_secs(60)) && final_response.body.as_ref() == b"rate refusal")
+            matches!(error, Error::RateLimited { retry_after: Some(delay), final_response } if delay == bifrost_types::RetryHint::Until(started + Duration::from_secs(60)) && final_response.body.as_ref() == b"rate refusal")
         );
     }
 

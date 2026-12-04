@@ -205,6 +205,12 @@ pub(crate) struct BatchResponseItem {
     #[serde(default)]
     pub(crate) headers: Option<std::collections::HashMap<String, String>>,
     pub(crate) body: Option<serde_json::Value>,
+    /// When this answer was decoded, right after the `$batch` envelope
+    /// arrived. A relative `Retry-After` in `headers` is anchored here
+    /// (`account::batch::response_parts`), so an item classified after
+    /// its siblings does not restart its wait.
+    #[serde(skip, default = "tokio::time::Instant::now")]
+    pub(crate) received: tokio::time::Instant,
 }
 
 #[derive(Debug, Deserialize)]

@@ -66,11 +66,12 @@ fn network(state: TransmissionState) -> Error {
 }
 
 fn final_response(status: StatusCode, headers: HeaderMap, body: &'static [u8]) -> FinalResponse {
-    FinalResponse {
+    FinalResponse::received(
         status,
         headers,
-        body: Bytes::from_static(body),
-    }
+        Bytes::from_static(body),
+        tokio::time::Instant::now(),
+    )
 }
 
 fn header(name: &'static str, value: &'static str) -> (HeaderName, HeaderValue) {
@@ -271,6 +272,7 @@ fn status_404_with_message_scope_maps_not_found() {
             code: StatusCode::NOT_FOUND,
             body: Bytes::new(),
             headers: HeaderMap::new(),
+            retry_after: None,
         },
         message_ctx(AccountOperation::HydrateMessage, "m1"),
     );
@@ -294,6 +296,7 @@ fn gone() -> Error {
         code: StatusCode::GONE,
         body: Bytes::new(),
         headers: HeaderMap::new(),
+        retry_after: None,
     }
 }
 
@@ -545,6 +548,10 @@ fn refresh_failed_with_deadline_propagates_to_recovery() {
             source: Arc::new(Error::Status {
                 code: StatusCode::TOO_MANY_REQUESTS,
                 body: Bytes::new(),
+                retry_after: bifrost_net::request::retry_after_hint(
+                    &headers,
+                    tokio::time::Instant::now(),
+                ),
                 headers,
             }),
         },
@@ -578,6 +585,7 @@ fn status_400_body_text_is_not_exported() {
             code: StatusCode::BAD_REQUEST,
             body: Bytes::from_static(b"bad input"),
             headers: HeaderMap::new(),
+            retry_after: None,
         },
         ctx(AccountOperation::Search),
     );
@@ -625,6 +633,7 @@ fn traceparent_extracts_w3c_trace_id() {
             code: StatusCode::SERVICE_UNAVAILABLE,
             body: Bytes::new(),
             headers,
+            retry_after: None,
         },
         ctx(AccountOperation::SyncChanges),
     );
@@ -646,6 +655,7 @@ fn x_ms_ags_diagnostic_is_support_only() {
             code: StatusCode::SERVICE_UNAVAILABLE,
             body: Bytes::new(),
             headers,
+            retry_after: None,
         },
         graph_ctx(AccountOperation::SyncChanges),
     );
@@ -675,6 +685,7 @@ fn shared_http_status_precondition_and_payload_refusals() {
                 code: StatusCode::from_u16(status).unwrap(),
                 headers: HeaderMap::new(),
                 body: Bytes::new(),
+                retry_after: None,
             },
             ctx(AccountOperation::Hydrate),
         );
@@ -691,6 +702,7 @@ fn http_413_is_a_terminal_payload_refusal_without_throttling() {
                 code: StatusCode::PAYLOAD_TOO_LARGE,
                 headers: HeaderMap::from_iter([header("retry-after", "120")]),
                 body: Bytes::from_static(b"attachment exceeds upload limit"),
+                retry_after: Some(bifrost_types::RetryHint::After(Duration::from_secs(120))),
             },
             ctx(operation),
             bifrost_net::HttpErrorPolicy {
@@ -738,6 +750,7 @@ fn shared_http_status_policy_survives_attempt_history() {
                     code: StatusCode::from_u16(status).unwrap(),
                     headers: HeaderMap::new(),
                     body: Bytes::new(),
+                    retry_after: None,
                 }),
                 evidence,
             },
@@ -787,6 +800,7 @@ fn echoed_credentials_never_enter_debug_or_diagnostic_exports() {
         status: StatusCode::BAD_REQUEST,
         headers: headers.clone(),
         body: Bytes::from_static(b"Bearer secret-password-cookie"),
+        retry_after: None,
     };
     let debug = format!("{response:?}");
     assert!(!debug.contains(secret));
@@ -796,6 +810,7 @@ fn echoed_credentials_never_enter_debug_or_diagnostic_exports() {
         code: response.status,
         headers,
         body: response.body,
+        retry_after: None,
     };
     assert!(!format!("{error:?}").contains(secret));
     let error = convert(error, ctx(AccountOperation::Search));
@@ -840,6 +855,7 @@ fn correlation_ids_validate_the_entire_header() {
                     code: StatusCode::BAD_REQUEST,
                     headers,
                     body: Bytes::new(),
+                    retry_after: None,
                 },
                 ctx(AccountOperation::Search),
             );
@@ -873,6 +889,7 @@ fn correlation_ids_validate_the_entire_header() {
                 code: StatusCode::BAD_REQUEST,
                 headers,
                 body: Bytes::new(),
+                retry_after: None,
             },
             ctx(AccountOperation::Search),
         );
@@ -900,6 +917,7 @@ fn invalid_correlation_headers_fall_back_to_valid_provider_ids() {
             code: StatusCode::BAD_REQUEST,
             headers,
             body: Bytes::new(),
+            retry_after: None,
         },
         ctx(AccountOperation::Search),
     );

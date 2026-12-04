@@ -67,13 +67,25 @@ pub(crate) fn resolve_deadline(
     wall_now: SystemTime,
     now: tokio::time::Instant,
 ) -> HoldDeadline {
-    let at = headers.retry_at.unwrap_or_else(|| match kind {
-        HoldKind::QuotaExhausted => next_pacific_midnight(wall_now),
-        // The engine uses the same one-second fallback for a stamped budget
-        // without a provider hint. Resolve it here once, not at each refusal.
-        _ => wall_now + Duration::from_secs(1),
-    });
-    HoldDeadline::new(at, wall_now, now)
+    match headers.retry_after {
+        // A delta anchored when the response arrived keeps its monotonic
+        // deadline exactly; the wall time is only its reporting projection.
+        Some(bifrost_types::RetryHint::Until(instant)) => {
+            HoldDeadline::from_instant(instant, wall_now, now)
+        }
+        Some(bifrost_types::RetryHint::At(at)) => HoldDeadline::new(at, wall_now, now),
+        Some(hint) => HoldDeadline::from_instant(hint.deadline(wall_now, now), wall_now, now),
+        None => {
+            let at = match kind {
+                HoldKind::QuotaExhausted => next_pacific_midnight(wall_now),
+                // The engine uses the same one-second fallback for a stamped
+                // budget without a provider hint. Resolve it here once, not
+                // at each refusal.
+                _ => wall_now + Duration::from_secs(1),
+            };
+            HoldDeadline::new(at, wall_now, now)
+        }
+    }
 }
 
 pub(crate) fn next_pacific_midnight(now: SystemTime) -> SystemTime {
@@ -186,21 +198,21 @@ mod tests {
         let crate::Error::ObservedNet(observed) = &error else {
             panic!("observed response")
         };
-        assert_eq!(
-            observed.headers.retry_after,
-            if value == "7200" {
-                Some(bifrost_types::RetryHint::After(Duration::from_secs(7200)))
-            } else {
-                Some(bifrost_types::RetryHint::At(expected))
-            }
-        );
+        let hint = observed.headers.retry_after.expect("observed hint");
+        if value == "7200" {
+            // Anchored at receipt on the paused clock, so nothing elapsed.
+            assert!(matches!(hint, bifrost_types::RetryHint::Until(_)));
+            assert_eq!(hint.min_delay(wall()), Duration::from_secs(7200));
+        } else {
+            assert_eq!(hint, bifrost_types::RetryHint::At(expected));
+        }
         let error = into_account_error(error, GmailErrorContext::inventory());
         assert_eq!(
             error.kind(),
             &AccountErrorKind::Server(ServerErrorKind::QuotaExhausted)
         );
         assert!(
-            matches!(error.chain().outermost(), Cause::Server(ServerCause::QuotaExhausted { throttle: _,  retry_hint: Some(RetryHint::At(at)) }) if *at == expected)
+            matches!(error.chain().outermost(), Cause::Server(ServerCause::QuotaExhausted { throttle: _,  retry_hint: Some(hint @ RetryHint::Until(_)) }) if wall() + hint.min_delay(wall()) == expected)
         );
         let budget = ThrottleBudget::new("gmail-project|123");
         assert_eq!(error.throttle_budgets(), std::slice::from_ref(&budget));
@@ -246,7 +258,7 @@ mod tests {
         let midnight =
             SystemTime::try_from("2026-10-20T07:00:00Z".parse::<Timestamp>().unwrap()).unwrap();
         assert!(
-            matches!(error.chain().outermost(), Cause::Server(ServerCause::QuotaExhausted { throttle: _,  retry_hint: Some(RetryHint::At(at)) }) if *at == midnight)
+            matches!(error.chain().outermost(), Cause::Server(ServerCause::QuotaExhausted { throttle: _,  retry_hint: Some(hint @ RetryHint::Until(_)) }) if wall() + hint.min_delay(wall()) == midnight)
         );
     }
 
@@ -276,7 +288,7 @@ mod tests {
             &[ThrottleBudget::new("gmail-project|123")]
         );
         assert!(
-            matches!(error.chain().outermost(), Cause::Server(ServerCause::RateLimited { throttle: _,  retry_hint: Some(RetryHint::At(at)) }) if *at == wall() + Duration::from_secs(1))
+            matches!(error.chain().outermost(), Cause::Server(ServerCause::RateLimited { throttle: _,  retry_hint: Some(hint @ RetryHint::Until(_)) }) if hint.min_delay(wall()) == Duration::from_secs(1))
         );
     }
 
@@ -305,7 +317,7 @@ mod tests {
             &AccountErrorKind::Server(ServerErrorKind::QuotaExhausted)
         );
         assert!(
-            matches!(refusal.chain().outermost(), Cause::Server(ServerCause::QuotaExhausted { throttle: _,  retry_hint: Some(RetryHint::After(delay)) }) if *delay == Duration::from_secs(7200))
+            matches!(refusal.chain().outermost(), Cause::Server(ServerCause::QuotaExhausted { throttle: _,  retry_hint: Some(hint @ RetryHint::Until(_)) }) if hint.min_delay(wall()) == Duration::from_secs(7200))
         );
         assert!(other.get::<serde_json::Value>("/profile").await.is_ok());
         assert_eq!(script.requests().len(), 2);
@@ -335,7 +347,7 @@ mod tests {
         );
         assert!(error.throttle_budgets().is_empty());
         assert!(
-            matches!(error.chain().outermost(), Cause::Server(ServerCause::QuotaExhausted { throttle: _,  retry_hint: Some(RetryHint::At(at)) }) if *at == wall() + Duration::from_secs(60))
+            matches!(error.chain().outermost(), Cause::Server(ServerCause::QuotaExhausted { throttle: _,  retry_hint: Some(hint @ RetryHint::Until(_)) }) if hint.min_delay(wall()) == Duration::from_secs(60))
         );
         let bifrost_types::RecoveryClass::Retry(advice) = error.recovery() else {
             panic!("retry")
@@ -380,8 +392,7 @@ mod tests {
         assert!(error.throttle_budgets().is_empty());
         // A non-mail response must also reject a project annotation, even
         // when handed Gmail-shaped response metadata.
-        let mut headers =
-            crate::error::GmailResponseHeaders::from_headers_at(&HeaderMap::new(), wall());
+        let mut headers = crate::error::GmailResponseHeaders::from_headers(&HeaderMap::new(), None);
         headers.project = Some(ProjectObservation {
             budget: ThrottleBudget::new("gmail-project|123"),
             deadline: HoldDeadline::new(

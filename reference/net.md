@@ -238,8 +238,9 @@ GET reconciles as `ThrottledMidFlight` for a non-idempotent operation, rather
 than replaying the POST. The original acknowledged response remains in the
 secondary evidence. It never replaces earlier uncertainty
 with a synthetic unsent replacement attempt. Generic translation produces the
-hold's server kind and a `RetryHint::After` from the remaining monotonic
-duration; the protocol crate stamps its own budget identity.
+hold's server kind and `RetryHint::Until(deadline.instant)`, the very
+deadline net enforces, so pacing read later neither outruns the hold nor
+waits past it; the protocol crate stamps its own budget identity.
 
 Translation also stamps `AccountError::is_local_hold()` provenance. Net owns
 the existing provider deadline; the engine receives operation-only pacing from
@@ -570,14 +571,28 @@ feeds the per-account meter and the bandwidth-cap throttle.
   `retry_after_history` before surfacing, so consumers see the
   server's last hint.
 
-`bifrost_net::request::parse_retry_after_hint` is the shared syntax-preserving
-parser: delta-seconds produce `RetryHint::After`, and HTTP-dates produce
-`RetryHint::At`, including elapsed deadlines. Net, Graph, JMAP, Google and DAV use
-this parser for error evidence. The `retry_hint` fields on
+`bifrost_net::request::parse_retry_after_hint(value, received)` (and
+`retry_after_hint(headers, received)`) is the shared parser, and it anchors:
+delta-seconds produce `RetryHint::Until(received + delta)` against the instant
+the response's headers arrived, and HTTP-dates produce `RetryHint::At`,
+including elapsed deadlines, without reading the wall clock. A delta past the
+clock's range (or past `u64`) saturates to the furthest representable deadline
+rather than being dropped; a non-digit delta (`+5`, `1.5`) is invalid. The
+retry loop samples `received` once per attempt, before any body drain, and
+stores the result on the evidence it hands out: `FinalResponse::retry_after`
+(built by `FinalResponse::received`), `Error::Status::retry_after`, and
+`Response::retry_after` / `StreamingResponse::retry_after` for statuses passed
+through as data. Every reader - net's own translation and auth refresh, Graph,
+JMAP, Google and DAV - reads that field and never reparses `Retry-After` from
+headers, because a reparse anchors a delta at the reader's moment and restarts
+the server's wait: a 429 whose diagnostic body stalled, or one whose backoff
+the transport had already slept when the deadline ran out, would hand the
+engine the whole wait again. The `retry_hint` fields on
 `ServerCause::{Unavailable, RateLimited, QuotaExhausted}` and `RetryAdvice`
-carry the hint. Retry envelopes store these same lossless hints at observation;
-classification reads the stored hints without reparsing their response headers. Google resolves deltas once when
-observing the response for its provider hold.
+carry the hint. For an exhausted budget the terminal response's own hint
+decides, never `retry_after_history.last()`, which skips unhinted responses.
+Google's observer projects what remains of the anchored hint onto its wall
+clock only for its project hold's paired deadline.
 
 Retry waits apply `honor_retry_after_cap` after parsing; that cap does not
 rewrite server evidence.
@@ -688,10 +703,11 @@ the driver fans `Arc<Error>` clones to every waiter (because
 `Error::RefreshFailed { retry_after, source: Arc<Error> }` preserves
 transient-vs-permanent: `Network`/`Timeout` survive as themselves;
 true auth failures (token-endpoint 401/403) map to `AuthLost`.
-OAuth 429/503 `Retry-After` values are parsed as `RetryHint` before the auth
-wrapper stores that same hint. HTTP-dates remain `At`, including elapsed dates,
-and delta-seconds remain `After`. Only actual transport waits resolve and cap
-hints; the stored server evidence is never capped.
+OAuth 429/503 `Retry-After` values are the receipt-anchored hints the token
+response's evidence carries, and the auth wrapper stores that same hint.
+HTTP-dates remain `At`, including elapsed dates, and delta-seconds are
+`Until` deadlines from the response's arrival. Only actual transport waits
+cap hints; the stored server evidence is never capped.
 
 A waiter whose driver drops the sender without answering - task
 cancelled, panicked, or the runtime shutting down - also gets
@@ -1452,8 +1468,8 @@ answered 3xx was already recorded in the ledger and attempt list (pinned by
 `a_loop_top_hop_refusal_keeps_the_answered_hops_commit_evidence`). `admit` may
 run more than once per hop, so a policy must keep it a pure decision.
 There is no DAV redirect walker, separate refresh-once loop or RedirectHistory.
-DAV's status ladder uses `request::parse_retry_after_hint`, preserving absolute
-HTTP dates; exhausted rate/retry failures retain the history-aware conversion,
+DAV's status ladder reads the response's receipt-anchored `retry_after`,
+preserving absolute HTTP dates; exhausted rate/retry failures retain the history-aware conversion,
 while 501 remains data for MOVE fallback.
 
 ### A 401 on a hop the transport disarmed itself
@@ -1653,7 +1669,8 @@ local-hold mappings. `Option<ThrottleScope>` is accepted for callers needing
 only the common status table. Graph, Google, JMAP and DAV funnels pass their
 documented scope explicitly. `None` leaves throttle scope unset; net does not
 infer policy from the provider or protocol. `parse_retry_after_hint` is the
-shared parser for both transport waits and structured error evidence.
+shared parser for both transport waits and structured error evidence, applied
+once at response receipt.
 
 ### Shared HTTP status classification
 

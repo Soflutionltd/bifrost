@@ -1886,7 +1886,9 @@ arrived) and, unless its primary cause already is one, the typed
   throttle as plain text or as a problem document.
 - The transport reads a problem document from `Error::Status` or the final
   response carried by `RateLimited` or `RetryBudgetExhausted`. Retry advice
-  uses the final response's `Retry-After` header or the parsed rate-limit hint.
+  uses that response's `retry_after`, the hint bifrost-net anchored when the
+  response arrived; the header is never reparsed, since a reparse here would
+  restart a wait the transport may already have partly slept.
   `AuthLost` retains bifrost-net's typed 401 classification and transmission
   evidence.
 - `Transport(_)` always carries either local or bifrost-net provenance.

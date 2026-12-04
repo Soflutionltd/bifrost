@@ -97,6 +97,7 @@ impl TransportError {
             code: status,
             body: body.into(),
             headers: reqwest::header::HeaderMap::new(),
+            retry_after: None,
         })
     }
 

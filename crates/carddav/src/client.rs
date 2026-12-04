@@ -419,7 +419,12 @@ impl CardDavClient {
                     .try_build()
                     .expect("valid answered filter refusal")
             } else {
-                status_error(&response.headers, operation, response.status, response.body)
+                status_error(
+                    response.retry_after,
+                    operation,
+                    response.status,
+                    response.body,
+                )
             });
         }
         let (report, truncated) =
@@ -686,7 +691,7 @@ mod tests {
     fn every_error_this_crate_mints_is_stamped_carddav() {
         let errors = [
             status_error(
-                &reqwest::header::HeaderMap::new(),
+                None,
                 AccountOperation::ContactGet,
                 StatusCode::NOT_FOUND,
                 String::new(),
@@ -704,7 +709,7 @@ mod tests {
             );
         }
         let missing = status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             AccountOperation::ContactGet,
             StatusCode::NOT_FOUND,
             String::new(),
@@ -873,6 +878,7 @@ mod tests {
             );
             let script = dav_script([
                 DavResponse {
+                    retry_after: None,
                     status: StatusCode::OK,
                     headers,
                     body: "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:One\r\nEND:VCARD\r\n".to_string(),
@@ -880,6 +886,7 @@ mod tests {
                         .expect("test DAV URL"),
                 },
                 DavResponse {
+                    retry_after: None,
                     status: if expected.is_some() {
                         StatusCode::PRECONDITION_FAILED
                     } else {
@@ -978,6 +985,7 @@ mod tests {
 
         for expected in [Some("stale"), None] {
             let script = dav_script([DavResponse {
+                retry_after: None,
                 status: if expected.is_some() {
                     StatusCode::PRECONDITION_FAILED
                 } else {
@@ -1082,6 +1090,7 @@ mod tests {
                 headers.insert(ETAG, HeaderValue::from_str(etag).expect("etag"));
             }
             DavResponse {
+                retry_after: None,
                 status,
                 headers,
                 body: String::new(),
@@ -1131,6 +1140,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_an_already_absent_contact_is_not_found() {
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::NOT_FOUND,
             headers: HeaderMap::new(),
             body: String::new(),
@@ -1245,6 +1255,7 @@ mod tests {
         let script = dav_script([
             dav_dropped_after_send(),
             DavResponse {
+                retry_after: None,
                 status: StatusCode::NO_CONTENT,
                 headers: HeaderMap::new(),
                 body: String::new(),
@@ -1274,6 +1285,7 @@ mod tests {
         let script = dav_script([
             dav_dropped_after_send(),
             DavResponse {
+                retry_after: None,
                 status: StatusCode::NO_CONTENT,
                 headers: HeaderMap::new(),
                 body: String::new(),
@@ -1303,6 +1315,7 @@ mod tests {
         let script = dav_script([
             dav_dropped_after_send(),
             Canned::from(DavResponse {
+                retry_after: None,
                 status: StatusCode::NO_CONTENT,
                 headers,
                 body: String::new(),
@@ -1347,6 +1360,7 @@ mod tests {
     #[tokio::test]
     async fn poll_snapshot_never_relists_the_address_book_home() {
         let multistatus = |body: &str| DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: body.to_string(),
@@ -1429,6 +1443,7 @@ mod tests {
     async fn depth_zero_ctag_read_observes_a_directory_marker() {
         let addressbook = "https://dav.example.test/books/ada/personal/";
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/">
@@ -1548,6 +1563,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(ETAG, HeaderValue::from_static("\"etag-9\""));
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::OK,
             headers,
             body: "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada Lovelace\r\nEND:VCARD\r\n".to_string(),
@@ -1600,6 +1616,7 @@ mod tests {
         const EXPLANATION: &str = "Authorization: Bearer echoed-secret";
         let url = "https://dav.example.test/books/ada/personal/one.vcf";
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::NOT_FOUND,
             headers: HeaderMap::new(),
             body: EXPLANATION.to_string(),
@@ -1675,6 +1692,7 @@ mod tests {
             "BEGIN:VCARD\r\nFN:Ada\r\nEMAIL;TYPE=\"unterminated:ada@example.test\r\nEND:VCARD\r\n";
         let url = "https://dav.example.test/books/ada/personal/one.vcf";
         let malformed = || DavResponse {
+            retry_after: None,
             status: StatusCode::OK,
             headers: HeaderMap::new(),
             body: MALFORMED.to_string(),
@@ -1747,6 +1765,7 @@ mod tests {
         use bifrost_types::account::Account as _;
 
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: "<D:multistatus xmlns:D=\"DAV:\"/>".to_string(),
@@ -1850,6 +1869,7 @@ mod tests {
     #[tokio::test]
     async fn a_principal_naming_no_home_is_a_missing_field() {
         let response = |body: &str| DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: body.to_string(),
@@ -1890,6 +1910,7 @@ mod tests {
 
     fn discovery_script(home_href: &str) -> Arc<ScriptedDispatch> {
         let response = |body: String| DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body,
@@ -1966,6 +1987,7 @@ mod tests {
                 "https://dav.example.test/dav/users/ada/addressbook/",
             ),
             DavResponse {
+                retry_after: None,
                 status: StatusCode::MULTI_STATUS,
                 headers: HeaderMap::new(),
                 body: "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>one.vcf</D:href><D:propstat><D:prop><D:getetag>\"e1\"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>".to_string(),
@@ -2026,6 +2048,7 @@ mod tests {
 
         // The current resource is read with a plain GET now, not a multiget.
         let fetched = || DavResponse {
+            retry_after: None,
             status: StatusCode::OK,
             headers: HeaderMap::new(),
             body: "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:One\r\nEND:VCARD\r\n".to_string(),
@@ -2043,6 +2066,7 @@ mod tests {
         let script = dav_script([
             fetched(),
             DavResponse {
+                retry_after: None,
                 status: StatusCode::CREATED,
                 headers: HeaderMap::new(),
                 body: String::new(),
@@ -2090,6 +2114,7 @@ mod tests {
         let script = dav_script([
             fetched(),
             DavResponse {
+                retry_after: None,
                 status: StatusCode::NO_CONTENT,
                 headers: HeaderMap::new(),
                 body: String::new(),
@@ -2124,6 +2149,7 @@ mod tests {
         use bifrost_types::account::Account as _;
 
         let response = |status: StatusCode, body: &str| DavResponse {
+            retry_after: None,
             status,
             headers: HeaderMap::new(),
             body: body.to_string(),
@@ -2201,6 +2227,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_vcards_uses_scripted_report_transcript() {
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: "<D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:carddav\"><D:response><D:href>/book/one.vcf</D:href><D:propstat><D:prop><C:address-data>BEGIN:VCARD\nVERSION:4.0\nFN:One\nEND:VCARD</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>".to_string(),
@@ -2287,6 +2314,7 @@ mod tests {
         // reauthorization error. Script both wire answers so this exercises
         // that path rather than exhausting the transport double.
         let unauthorized = || DavResponse {
+            retry_after: None,
             status: StatusCode::UNAUTHORIZED,
             headers: HeaderMap::new(),
             body: "<html><body>401 Unauthorized</body></html>".to_string(),
@@ -2358,6 +2386,7 @@ mod tests {
     #[tokio::test]
     async fn addressbook_multiget_uses_depth_zero() {
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: HeaderMap::new(),
             body: "<D:multistatus xmlns:D=\"DAV:\"/>".to_string(),
@@ -2440,7 +2469,7 @@ mod tests {
     #[test]
     fn a_refused_leg_after_a_usable_one_keeps_the_cards_and_the_recovery_class() {
         let refusal = status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             AccountOperation::ContactSearch,
             StatusCode::UNAUTHORIZED,
             "refused".to_string(),
@@ -2459,7 +2488,7 @@ mod tests {
     #[test]
     fn a_refused_leg_with_nothing_usable_stays_an_error() {
         let refusal = status_error(
-            &reqwest::header::HeaderMap::new(),
+            None,
             AccountOperation::ContactSearch,
             StatusCode::UNAUTHORIZED,
             "refused".to_string(),
@@ -2591,6 +2620,7 @@ mod directory_guard_contract_tests {
             declared
         );
         let script = dav_script([DavResponse {
+            retry_after: None,
             status: StatusCode::MULTI_STATUS,
             headers: Default::default(),
             body: String::new(),

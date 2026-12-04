@@ -937,7 +937,7 @@ async fn submit_write_batch_resource(
         // scope translation. Per-item 2xx and destroy-404 short-
         // circuit as `Succeeded`; everything else surfaces as a failed
         // entry carrying its own classified error.
-        let (headers, body) = super::super::batch::response_parts(&item);
+        let (headers, body, retry_after) = super::super::batch::response_parts(&item);
         // Per-item failures carry `ErrorScope::Message { id }` when
         // the caller provided a parallel `targets` slice; otherwise
         // we fall back to `ErrorScope::Account` (graph-F3 done for
@@ -974,6 +974,7 @@ async fn submit_write_batch_resource(
             item.status,
             headers,
             body,
+            retry_after,
             if operation.skips_absent_target()
                 && !crate::account::mutate::skips_absent_write(operation, absent_source)
             {

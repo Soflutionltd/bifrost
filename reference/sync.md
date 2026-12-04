@@ -3163,7 +3163,27 @@ the replacement discovered, so nothing is widened. It first asks for the scopes
 `desired` rows hold as accepted, in row order, so a bounded provider budget
 keeps admitting the coverage the user had; an `Err` there aborts and retries
 the reopen, including one attributed to a single scope, since attribution is
-neither an eligibility verdict nor a rollback guarantee. It then asks, best
+neither an eligibility verdict nor a rollback guarantee. The exception is
+`restart_account`'s final budgeted attempt (`RecreateFault::Degrade`): there an
+`Err` other than `AccountClosed` (which says the replacement itself is
+unusable) does not by itself fail the attempt, since the alternative is pausing
+an account whose replacement opened, discovered and established, and an
+enterprise user whose live updates fail still expects mail to keep arriving.
+That attempt records the throttle evidence, skips the best-effort ask below, and
+commits with the whole intent polled; once the cutover has committed it
+publishes an account-scope `Warning` of kind
+`Engine(EngineNotice::PushDegraded { lane: None })` carrying the fault (a
+detach that refused the install suppresses it). The recreate scopes become the
+registry's owed coverage, which the next reopen's first ask names after the
+`desired` rows, so they keep their place ahead of never-covered scopes. The
+registry settles owed coverage at each committed cutover: an owed scope that
+reopen did not ask (not discovered, or no push) carries in order, an asked one
+is settled by any `Ok` answer and returns to ordinary intent, and a scope an
+installed `desired` row accepted, or a later `subscribe_push` accepted, is
+never owed; `take` clears it with intent. A pacing wait that exhausts its
+allowance, or any other abort on that attempt, can still pause. The public
+`SyncEngine::reattach` is one attempt and always aborts. Pinned by
+`a_persistent_recreate_fault_degrades_the_final_restart_attempt`. It then asks, best
 effort, for the rest of the intent: an `Err` there is recorded as throttle
 evidence and logged, never fails the reopen, and the scopes stay polled and
 are asked again on the next reopen. Graph returns a handle-less `Ok` when
@@ -4959,10 +4979,21 @@ prove, and that is settled once, in the engine, rather than per producer:
   with no data page proves nothing. A completion holding a barrier flushes the
   held page debt-only before it is judged, because the barrier records the last
   accepted checkpoint as its resume point.
+- **A partition's completion proves only the partition it walked.** The
+  runner holds the completion's domain to `CoverageDomain::for_partition` of
+  the request (`backfill::extent::terminal_extent`; page bounds compared
+  without the snapshot rule, since a report is compared with its own request).
+  Within the request, the last page carries the proof (`PageClaim::Terminal`).
+  Same scope and wider (a `Full` report over a window) closes the window but
+  proves nothing (`PageClaim::TerminalDebt`): beyond the request the report is
+  not evidence, and narrowing it would rebind its debt. Another scope, epoch or
+  unrelated coordinate is a contract violation: the held page is flushed as
+  debt and the partition terminates, since the completion may describe another
+  enumeration and its `end` cannot stand for the window either.
 
 Pinned by `only_a_terminal_page_claim_carries_proof`,
-`only_the_completion_decides_whether_a_backfill_walk_proves` and
-`a_resumed_walk_proves_nothing`.
+`only_the_completion_decides_whether_a_backfill_walk_proves`,
+`a_resumed_walk_proves_nothing` and the `backfill::extent` tests.
 
 An acknowledgement proves only that the acknowledging receiver committed the
 publication it names, not the walk's earlier pages: a receiver that joined
@@ -4988,9 +5019,50 @@ the proof stands. Pinned by `a_walk_that_lost_a_page_neither_writes_its_row_nor_
 `every_page_carries_the_walks_starting_watermark` and
 `a_loss_before_the_next_attempt_begins_restarts_it_from_scratch`.
 
-Fusion is NOT covered. Its checkpoint-free pages are never registered, so their
-loss is recorded nowhere, and its terminal `Done` installs the change cursor,
-which a proof check alone would not withhold.
+Fusion cannot use a loss count: its checkpoint-free pages are never registered,
+so their loss is recorded nowhere, and its terminal `Done` installs the change
+cursor, which a proof check alone would not withhold. It runs inside an
+ESTABLISHMENT WINDOW instead (`cursor::establishment`, held with the fences on
+`PendingCoverage`). The walk opens it after its lineage decision and before its
+first send; opening over an undisturbed, unconfirmed window extends it back
+over the previous attempt. Any numbered receiver's departure and any controlled
+receiver's lag (even one that abandoned nothing) while a window is open
+DISTURBS it, in one ledger transition: every change publication of the scope
+from the window's opening up to then becomes void, and its outstanding change
+registrations are retired with their debt carried, so none can fold into a
+later token. A receiver joining is not a disturbance: the receiver holding the
+prefix is still live, and two live acknowledgers are outside the
+one-acknowledger contract. Then:
+
+- a change registration of a disturbed scope is refused before the mint: the
+  walk answers `FusionOutcome::Undelivered` (the owner retries), and an
+  installed live drive's next publication is refused, which terminates it with
+  the scope-restart error, so the scope is walked again;
+- the cursor install checks the window too (best effort at that instant: a
+  later disturbance is caught by the two rules around it);
+- the ack writer answers a void publication `Withheld(WalkNotWhole)` BEFORE the
+  claim lookup, so a later row's watermark cannot answer it durable: no row, no
+  proof, the receipt's debt re-imported;
+- the window closes only when a change row numbered at or above the walk's
+  terminal `Done` is durably written undisturbed. An intermediate page's row
+  certifies only its own prefix. A void publication whose write landed anyway
+  (the disturbance closed while it awaited the store, the ruled
+  one-acknowledger window) is remembered, so a retry is answered durable as
+  before;
+- a reset, lineage begin or account reset clears the scope's state.
+
+Residuals: a scope that publishes nothing after a disturbance keeps its
+installed in-memory cursor until its next drive publication restarts it, so a
+replacement consumer sees the missing inventory only then (nothing durable
+advances meanwhile); a reattach's staged install and cutover do not consult
+the window. Pinned by `a_receiver_departing_mid_walk_voids_the_establishment`,
+`a_lag_after_done_voids_its_acknowledgement`,
+`a_departure_before_the_terminal_row_voids_it`,
+`an_undisturbed_walk_commits_and_is_then_confirmed`,
+`a_void_write_that_landed_is_not_void_on_retry` and the
+`cursor::establishment` tests. An ordinary live change batch has the same
+replacement hole (A departs with a batch unacknowledged, B acknowledges a
+successor) outside any establishment; it is not covered here.
 
 Restart seeds the allocator from durable rows only, so a receipt the previous
 attachment minted can carry a generation this attachment issues again. No
@@ -5409,10 +5481,18 @@ is a legitimate choice for a test double, which is what
 sled / sqlite default; storage is consumer-owned.
 
 `get_backfill` uses `cursor::store::backfill_checkpoint_is_later`, the public
-engine-owned comparison helper. Proven completion wins before count ordering.
-Other rows retain the greatest `items_done`, then greatest parsed page upper
-bound, then lexicographically greatest bytes. This preserves existing partial
-resume positions. `backfill::marker::BackfillKey` (re-exported by `partitioner`)
+engine-owned comparison helper. It compares one lexicographic sort key, so the
+order is total and a store reducing its rows in any order picks the same row:
+proven completion first; then a page row over any other row; then, between
+page rows, the position an open-ended walk would resume from (a closed window's
+end, an open window's start, 0 for an unmarked row, the mapping
+`open_pages_resume` applies); then `items_done`, parsed page upper bound and raw
+bytes. `items_done` is a per-partition count, so ordering by it first kept a
+dense earlier window over a sparse later one and re-walked the gap. Only an
+open-ended page walk reads a page row back, and a non-page row resumes it from
+0, so promoting page rows loses nothing; rows past a known hole are discarded
+with the walk that lost the page, so the furthest surviving position is the
+consumer's furthest persisted one. `backfill::marker::BackfillKey` (re-exported by `partitioner`)
 owns versioned and legacy completion keys and their proof rules. It delegates full, time, UID
 and page key encoding and decoding to
 `bifrost_types::wire::partition::InventoryKey`, retaining unknown bytes as
@@ -5645,7 +5725,9 @@ account-wide `RestartAccount` exhaustion tail applies the same rule to its last
 error: terminal and existing operator-attention errors stay intact, while retry,
 reconciliation, and other engine-action errors become account-scope operator
 attention because no automatic action remains. The tail then pauses with
-`PauseReason::RetryBudgetExhausted`.
+`PauseReason::RetryBudgetExhausted`. A push fault on the final attempt's
+recreate ask does not reach this tail: that attempt commits with push polled
+(see the reopen asks under push subscriptions).
 Account exhaustion then publishes
 `AccountControl::Pause(PauseReason::RetryBudgetExhausted)` and
 flips the boundary to `Pause` so workers park, unless detach has already
@@ -5870,9 +5952,13 @@ when no tokio clock is in force, so production behaviour is unchanged. Nothing
 persists a throttle deadline (the bucket is one in-memory `Arc<ThrottleBucket>` per
 engine, never serialized), so a monotonic instant never has to survive a
 process. The wall-clock-to-monotonic conversion happens at exactly one
-boundary, `ThrottleBucket::observe`: a provider `RetryHint` - a duration
-(`After`) or an absolute HTTP date (`At`) - is resolved through `min_delay`
-against `SystemTime::now()` and immediately anchored to `Instant::now()`.
+boundary, `ThrottleBucket::observe`: it samples `SystemTime::now()` and
+`Instant::now()` once and resolves every hold through `RetryHint::deadline`.
+A relative server hint arrives already anchored at its response's receipt
+(`Until`, a tokio instant) and keeps that deadline, so an error the engine
+observes late waits only what is left of the server's ask; an absolute HTTP
+date (`At`) is converted against the wall sample, and a caller-relative
+`After` (the hintless fallback) anchors at the monotonic sample.
 `account_throttle_wait` takes no `now` for the same reason: there is one
 correct clock for a wait site, and a caller-supplied instant is how the wrong
 one got read. Deadlines and the timers that retire them must use the same

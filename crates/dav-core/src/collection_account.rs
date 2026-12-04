@@ -145,7 +145,7 @@ impl<D: Dialect> DavCollectionAccount<D> {
                     .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
                 {
                     Some(status) => crate::status_error(
-                        &reqwest::header::HeaderMap::new(),
+                        None,
                         operation,
                         status,
                         format!(

@@ -1618,6 +1618,7 @@ mod tests {
                         reqwest::StatusCode::TOO_MANY_REQUESTS,
                         reqwest::header::HeaderMap::new(),
                         Bytes::from_static(br#"{"error":{"code":"TooManyRequests"}}"#),
+                        None,
                     ),
                 )),
             },

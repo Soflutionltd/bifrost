@@ -674,6 +674,7 @@ fn unreplayed_unavailable() -> EwsError {
                 status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
                 headers: reqwest::header::HeaderMap::new(),
                 body: bytes::Bytes::new(),
+                retry_after: None,
             }),
             retry_after_history: Vec::new(),
             stop_reason: bifrost_net::RetryStopReason::ReplayForbidden,

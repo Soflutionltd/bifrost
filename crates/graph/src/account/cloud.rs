@@ -704,8 +704,12 @@ async fn upload_chunks(
             // pre-resolving error statuses, this becomes the live error path
             // and wants a scripted test.
             _ => {
-                let err =
-                    GraphResponseError::from_response(status, response.headers, response.body);
+                let err = GraphResponseError::from_response(
+                    status,
+                    response.headers,
+                    response.body,
+                    response.retry_after,
+                );
                 return Err(GraphError::Response(err));
             }
         }

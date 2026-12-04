@@ -166,6 +166,7 @@ mod tests {
                 code: reqwest::StatusCode::BAD_REQUEST,
                 headers: reqwest::header::HeaderMap::new(),
                 body: Bytes::new(),
+                retry_after: None,
             }),
             Ok(Bytes::from_static(b"must not escape")),
         ]));

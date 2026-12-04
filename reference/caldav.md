@@ -156,8 +156,9 @@ travel through `Error::HopPolicy` and the same history envelope. Earlier
 acknowledged responses remain diagnostic evidence, including when a target is
 refused before its dispatch.
 
-Status classification receives the HTTP response headers and uses
-`bifrost_net::request::parse_retry_after_hint`, preserving HTTP dates as
+Status classification receives the response's `Retry-After` as bifrost-net
+anchored it at receipt (`DavResponse::retry_after`), never a reparse of the
+headers: delta-seconds are `RetryHint::Until`, HTTP dates stay
 `RetryHint::At`, including elapsed dates. Rate-limit and quota errors carry account
 throttle scope as DAV's conservative scheduling policy. Client refusals other
 than 401/408/429 and the unsupported-method 501 are selected as data through net, preserving complete DAV precondition bodies and

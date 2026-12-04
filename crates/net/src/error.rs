@@ -49,6 +49,31 @@ pub struct FinalResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// The response's `Retry-After`, resolved once when its headers
+    /// arrived (`crate::request::retry_after_hint`). Readers take this
+    /// rather than reparsing `headers`: a reparse later anchors a
+    /// delta-seconds hint at the reader's moment and restarts the
+    /// server's clock.
+    pub retry_after: Option<bifrost_types::RetryHint>,
+}
+
+impl FinalResponse {
+    /// Evidence for a response whose headers arrived at `received`.
+    #[must_use]
+    pub fn received(
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Bytes,
+        received: tokio::time::Instant,
+    ) -> Self {
+        let retry_after = crate::request::retry_after_hint(&headers, received);
+        Self {
+            status,
+            headers,
+            body,
+            retry_after,
+        }
+    }
 }
 
 // A server can echo credentials in any header or body, including on failure.
@@ -208,6 +233,9 @@ pub enum Error {
         body: Bytes,
         /// Response headers as received.
         headers: HeaderMap,
+        /// The `Retry-After` resolved when the headers arrived; see
+        /// `FinalResponse::retry_after`. Read this, never `headers`.
+        retry_after: Option<bifrost_types::RetryHint>,
     },
 
     /// A protocol expected a successful response but received a passed-through
@@ -407,12 +435,14 @@ impl std::fmt::Debug for Error {
                 code,
                 headers,
                 body,
+                retry_after,
             } => f
                 .debug_struct("Status")
                 .field("status", code)
                 .field("header_names", &headers.keys().collect::<Vec<_>>())
                 .field("header_count", &headers.len())
                 .field("body_bytes", &body.len())
+                .field("retry_after", retry_after)
                 .finish(),
             Self::HopPolicy(_) => f.write_str("HopPolicy"),
             Self::LocalHold { .. } => f.write_str("LocalHold"),
@@ -719,6 +749,7 @@ mod tests {
             code: StatusCode::IM_A_TEAPOT,
             body: Bytes::from_static(b"secret-token-in-body"),
             headers: HeaderMap::new(),
+            retry_after: None,
         };
         let rendered = err.to_string();
         // `StatusCode` renders its canonical reason too, so pin the prefix

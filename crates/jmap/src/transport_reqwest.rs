@@ -494,6 +494,7 @@ impl ReqwestTransport {
                         status: response.status,
                         headers: response.headers,
                         body,
+                        retry_after: response.retry_after,
                     },
                 },
             ));
@@ -579,6 +580,7 @@ impl ReqwestTransport {
                     status: response.status,
                     body,
                     headers: response.headers,
+                    retry_after: response.retry_after,
                 },
             },
         ))
@@ -965,6 +967,7 @@ mod tests {
                 body: Bytes::from_static(
                     br#"{"type":"urn:ietf:params:jmap:error:limit","status":429}"#,
                 ),
+                retry_after: None,
             },
         });
         assert!(matches!(

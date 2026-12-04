@@ -451,6 +451,7 @@ mod tests {
                 status,
                 reqwest::header::HeaderMap::new(),
                 bytes::Bytes::new(),
+                None,
             ))
         };
         assert!(subscription_is_gone(&gone(reqwest::StatusCode::NOT_FOUND)));
@@ -481,6 +482,7 @@ mod tests {
                 code: status,
                 body: bytes::Bytes::new(),
                 headers: reqwest::header::HeaderMap::new(),
+                retry_after: None,
             })
         };
         assert!(subscription_is_gone(&net_gone(
@@ -499,6 +501,7 @@ mod tests {
                 status,
                 reqwest::header::HeaderMap::new(),
                 bytes::Bytes::new(),
+                None,
             ))
         };
 
