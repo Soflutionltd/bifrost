@@ -25,6 +25,17 @@ use crate::{
     },
 };
 
+/// Whether a direct DATA send must go over BDAT instead: the message
+/// declares `binary` content, which needs BODY=BINARYMIME (RFC 3030 section
+/// 3). The user expects the attachment to arrive intact and does not care
+/// which command carried it, so the switch is silent; the BDAT path still
+/// refuses before MAIL FROM without CHUNKING or BINARYMIME. An
+/// unclassifiable message stays on DATA, where envelope construction
+/// refuses it.
+pub(super) fn needs_bdat(email: &[u8]) -> bool {
+    bifrost_mime::scan_wire_requirements(email).is_ok_and(|wire| wire.binary)
+}
+
 pub(super) struct EnvelopeBuilder<'a> {
     pub(super) server_info: &'a ServerInfo,
     pub(super) encrypted: bool,
@@ -156,16 +167,59 @@ impl EnvelopeBuilder<'_> {
             .iter()
             .any(|parameter| matches!(parameter, MailParameter::Body(_)));
 
-        if has_non_ascii && !has_smtputf8 {
+        // What the bytes themselves demand of the transaction: raw UTF-8 in
+        // any exposed header section (an EAI Reply-To, an attached message's
+        // headers) needs SMTPUTF8 even with an ASCII envelope, and a
+        // `binary` declaration anywhere needs BODY=BINARYMIME, which only
+        // BDAT carries. Read off the bytes so typed and raw, direct and batch
+        // sends classify a message alike. A structure too large to classify
+        // is refused: the unread part could hide an all-ASCII binary part.
+        let wire = bifrost_mime::scan_wire_requirements(email)
+            .map_err(|unclassifiable| error::invalid_input(unclassifiable.to_string()))?;
+
+        if (has_non_ascii || wire.utf8_headers) && !has_smtputf8 {
             if !self.server_info.supports_feature(Extension::SmtpUtfEight) {
-                return Err(error::feature_unsupported(
-                    "Envelope contains non-ascii chars but server does not support SMTPUTF8",
-                ));
+                return Err(error::feature_unsupported(if has_non_ascii {
+                    "Envelope contains non-ascii chars but server does not support SMTPUTF8"
+                } else {
+                    "Message has internationalized headers but server does not support SMTPUTF8"
+                }));
             }
             mail_options.push(MailParameter::SmtpUtfEight);
         }
 
-        if !email.is_ascii() && !has_body_parameter {
+        if wire.binary {
+            // A user sending a binary attachment expects it to arrive
+            // intact; DATA would expose it to line-oriented relays, so the
+            // send is refused before MAIL FROM rather than corrupted.
+            if !allow_binary_mime {
+                return Err(error::invalid_input(
+                    "a message declaring binary content needs BDAT with BODY=BINARYMIME, which this send path does not use",
+                ));
+            }
+            match options
+                .mail_parameters()
+                .iter()
+                .find_map(|parameter| match parameter {
+                    MailParameter::Body(body) => Some(body),
+                    _ => None,
+                }) {
+                Some(MailBodyParameter::BinaryMime) => {}
+                Some(_) => {
+                    return Err(error::invalid_input(
+                        "a message declaring binary content needs BODY=BINARYMIME, not another BODY",
+                    ));
+                }
+                None => {
+                    if !self.server_info.supports_binary_mime() {
+                        return Err(error::feature_unsupported(
+                            "Message declares binary content but server does not support BINARYMIME",
+                        ));
+                    }
+                    mail_options.push(MailParameter::Body(MailBodyParameter::BinaryMime));
+                }
+            }
+        } else if !email.is_ascii() && !has_body_parameter {
             if !self.server_info.supports_feature(Extension::EightBitMime) {
                 return Err(error::feature_unsupported(
                     "Message contains non-ascii chars but server does not support 8BITMIME",

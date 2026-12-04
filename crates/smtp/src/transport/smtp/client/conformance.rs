@@ -2373,6 +2373,163 @@ async fn send_bdat_uses_chunking_without_dot_stuffing() {
     }
 }
 
+fn plain_envelope() -> Envelope {
+    Envelope::new(
+        Some("sender@example.com".parse().unwrap()),
+        vec!["recipient@example.com".parse().unwrap()],
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_message_declaring_binary_on_the_data_path_goes_over_bdat() {
+    // All-ASCII bytes: only the declaration says binary, so no octet
+    // heuristic could have chosen BINARYMIME.
+    let message = b"Subject: test\r\nContent-Transfer-Encoding: binary\r\n\r\n.a\0b";
+    for &adapter in ADAPTERS {
+        let hello = ClientId::Domain("client.example".to_owned());
+        let transcript = Transcript::new("220 smtp.example\r\n")
+            .expect(
+                HELLO,
+                "250-smtp.example\r\n250-CHUNKING\r\n250 BINARYMIME\r\n",
+            )
+            .expect(
+                "MAIL FROM:<sender@example.com> BODY=BINARYMIME\r\n",
+                "250 sender ok\r\n",
+            )
+            .expect(
+                "RCPT TO:<recipient@example.com>\r\n",
+                "250 recipient ok\r\n",
+            )
+            .expect(format!("BDAT {} LAST\r\n", message.len()), "")
+            .expect(message, "250 queued\r\n");
+        let mut connection =
+            Connection::from_transcript(adapter, transcript.clone(), &hello, Dialect::Smtp)
+                .await
+                .unwrap();
+        let response = connection.send(&plain_envelope(), message).await.unwrap();
+        assert!(response.has_code(250));
+        transcript.assert_exhausted();
+    }
+}
+
+#[tokio::test]
+async fn a_binary_message_is_refused_before_mail_from_without_binarymime() {
+    let message = b"Subject: test\r\nContent-Transfer-Encoding: binary\r\n\r\na\0b";
+    for (ehlo, needle) in [
+        ("250 smtp.example\r\n", "CHUNKING"),
+        ("250-smtp.example\r\n250 CHUNKING\r\n", "BINARYMIME"),
+    ] {
+        for &adapter in ADAPTERS {
+            let hello = ClientId::Domain("client.example".to_owned());
+            let transcript = Transcript::new("220 smtp.example\r\n")
+                .expect(HELLO, ehlo)
+                .expect("NOOP\r\n", "250 ok\r\n");
+            let mut connection =
+                Connection::from_transcript(adapter, transcript.clone(), &hello, Dialect::Smtp)
+                    .await
+                    .unwrap();
+            let error = connection
+                .send(&plain_envelope(), message)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(needle), "{error}");
+            assert!(connection.test_connected().await);
+            transcript.assert_exhausted();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_binary_message_is_refused_on_the_batch_path_before_mail_from() {
+    let message = b"Subject: test\r\nContent-Transfer-Encoding: binary\r\n\r\na\0b";
+    for &adapter in ADAPTERS {
+        let hello = ClientId::Domain("client.example".to_owned());
+        let transcript = Transcript::new("220 smtp.example\r\n")
+            .expect(
+                HELLO,
+                "250-smtp.example\r\n250-CHUNKING\r\n250 BINARYMIME\r\n",
+            )
+            .expect("NOOP\r\n", "250 ok\r\n");
+        let batch = vec![SmtpBatchRecipient {
+            id: BatchItemId("item-0".to_owned()),
+            address: "recipient@example.com".parse().unwrap(),
+        }];
+        let mut connection =
+            Connection::from_transcript(adapter, transcript.clone(), &hello, Dialect::Smtp)
+                .await
+                .unwrap();
+        let (error, _) = connection
+            .send_smtp_batch(
+                Some("sender@example.com".parse().unwrap()),
+                batch,
+                message,
+                &SendOptions::default(),
+            )
+            .await
+            .expect_err("a binary message must not go over batch DATA");
+        assert!(error.to_string().contains("BINARYMIME"), "{error}");
+        assert!(connection.test_connected().await);
+        transcript.assert_exhausted();
+    }
+}
+
+#[tokio::test]
+async fn utf8_header_content_requests_smtputf8_with_an_ascii_envelope() {
+    // The internationalized headers sit inside an 8bit message/rfc822 part;
+    // the envelope and the top-level headers are ASCII.
+    let message = "Subject: fwd\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+                   --b\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\
+                   From: jos\u{e9}@example.org\r\n\r\nhi\r\n--b--";
+    for &adapter in ADAPTERS {
+        let hello = ClientId::Domain("client.example".to_owned());
+        let transcript = Transcript::new("220 smtp.example\r\n")
+            .expect(
+                HELLO,
+                "250-smtp.example\r\n250-SMTPUTF8\r\n250 8BITMIME\r\n",
+            )
+            .expect(
+                "MAIL FROM:<sender@example.com> SMTPUTF8 BODY=8BITMIME\r\n",
+                "250 sender ok\r\n",
+            )
+            .expect(
+                "RCPT TO:<recipient@example.com>\r\n",
+                "250 recipient ok\r\n",
+            )
+            .expect("DATA\r\n", "354 send body\r\n")
+            .expect(message, "")
+            .expect("\r\n.\r\n", "250 queued\r\n");
+        let mut connection =
+            Connection::from_transcript(adapter, transcript.clone(), &hello, Dialect::Smtp)
+                .await
+                .unwrap();
+        let response = connection
+            .send(&plain_envelope(), message.as_bytes())
+            .await
+            .unwrap();
+        assert!(response.has_code(250));
+        transcript.assert_exhausted();
+
+        let transcript = Transcript::new("220 smtp.example\r\n")
+            .expect(HELLO, "250-smtp.example\r\n250 8BITMIME\r\n")
+            .expect("NOOP\r\n", "250 ok\r\n");
+        let mut connection =
+            Connection::from_transcript(adapter, transcript.clone(), &hello, Dialect::Smtp)
+                .await
+                .unwrap();
+        let error = connection
+            .send(&plain_envelope(), message.as_bytes())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("internationalized headers"),
+            "{error}"
+        );
+        assert!(connection.test_connected().await);
+        transcript.assert_exhausted();
+    }
+}
+
 /// The peer closes right after accepting `DATA`. The body write fails, so
 /// the message may or may not have been seen: every recipient must land in
 /// the `uncertain` lane, never `succeeded`.

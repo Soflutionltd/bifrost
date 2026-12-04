@@ -247,6 +247,19 @@ Three layers, each with one owner:
   framing. Every boundary is checked against every child and re-rolled on a
   collision; no encoding is trusted to make a collision impossible.
 
+## Wire requirements
+
+`scan_wire_requirements` reads what a serialized message demands of the SMTP
+transaction: raw UTF-8 in any exposed header section (`SMTPUTF8`) and a
+`binary` declaration on any exposed entity (`BODY=BINARYMIME`). "Exposed"
+means what a receiver walks on the wire: multipart parts and identity-encoded
+`message/rfc822`, `message/global` and `message/global-headers` bodies; an
+encoded `message/*` part is opaque. It is bounded in depth and entity count
+and returns `Unclassifiable` past the bound rather than a partial answer, since
+an unread part could hide an all-ASCII binary declaration. bifrost-smtp runs it
+on every send path; reference/smtp.md "Requirements read off the message
+bytes" states the transport rule.
+
 ## File map
 
 ```
@@ -261,6 +274,7 @@ crates/mime/src/
   render.rs     outbound renderer, Date and Message-ID minting
   select.rs     body and attachment selection
   transfer.rs   base64 / quoted-printable transfer decoding
+  wire.rs       scan_wire_requirements: SMTPUTF8 and BINARYMIME needs of serialized bytes
   words.rs      RFC 2047 encoded-word decoding
   writer.rs     structured outbound header encoding and folding
 ```

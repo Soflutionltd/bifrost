@@ -21,6 +21,7 @@ mod parse;
 mod render;
 mod select;
 mod transfer;
+mod wire;
 mod words;
 mod writer;
 
@@ -35,6 +36,7 @@ pub use render::{
 };
 pub use select::{DecodedAttachment, DecodedBody, SelectOptions, select_body, select_body_with};
 pub use transfer::TransferEncoding;
+pub use wire::{Unclassifiable, WireRequirements, scan_wire_requirements};
 pub use words::decode_encoded_words;
 
 pub use writer::{HeaderValue, format_address, write_header};

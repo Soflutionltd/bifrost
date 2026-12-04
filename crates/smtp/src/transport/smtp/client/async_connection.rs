@@ -457,6 +457,9 @@ impl AsyncSmtpConnection {
         email: &[u8],
         options: &SendOptions,
     ) -> Result<Response, Error> {
+        if super::envelope::needs_bdat(email) {
+            return self.send_bdat_with_options(envelope, email, options).await;
+        }
         let (mail, recipients) = self.build_envelope(envelope, email, options, false)?;
         let pipelined = self.server_info().supports_pipelining();
         let mut machine = core::DirectSmtp::new(mail, recipients, pipelined, core::BodyKind::Data);
@@ -500,6 +503,11 @@ impl AsyncSmtpConnection {
         email: &[u8],
         options: &SendOptions,
     ) -> Result<Vec<Response>, Error> {
+        if super::envelope::needs_bdat(email) {
+            return self
+                .send_lmtp_bdat_with_options(envelope, email, options)
+                .await;
+        }
         let (mail, recipients) = self.build_envelope(envelope, email, options, false)?;
         let mut machine = core::DirectLmtp::new(
             mail,

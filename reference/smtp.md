@@ -794,7 +794,13 @@ addresses; hostile values fail before either command is written.
 
 ## BDAT
 
-Opt-in via explicit `send_raw_bdat` / `send_raw_bdat_with_options`. Defaults still use DATA so dot-stuffing and BINARYMIME behavior are not changed silently. BDAT requires `CHUNKING` to be advertised.
+Explicit via `send_raw_bdat` / `send_raw_bdat_with_options`, and automatic for a message that declares `binary` content: the direct DATA entry points (`send`, `send_raw`, `send_raw_with_options`, SMTP and LMTP, sync and async, so the typed `Transport::send` / `AsyncTransport::send` too) switch to BDAT with `BODY=BINARYMIME` when the bytes declare `Content-Transfer-Encoding: binary` anywhere in their exposed MIME structure. A user sending a binary attachment expects it to arrive intact and does not care which command carried it, so the switch is silent; without `CHUNKING` or `BINARYMIME` the send is refused before `MAIL FROM`, never downgraded to DATA. Every other message keeps DATA by default. BDAT requires `CHUNKING` to be advertised.
+
+The batch path (`send_raw_batch_with_options`, `Submission::submit`) has no BDAT entry point, so it refuses a binary-declaring message before `MAIL FROM` instead of corrupting it over DATA. The renderer never emits `binary`, so only caller-supplied raw bytes reach that refusal.
+
+## Requirements read off the message bytes
+
+`EnvelopeBuilder::mail_options`, which every send path runs before `MAIL FROM`, classifies the message through `bifrost_mime::scan_wire_requirements`: the top-level header section, every part of a multipart body (a `multipart/digest` child without a Content-Type is `message/rfc822`), and the body of an identity-encoded `message/rfc822`, `message/global` or `message/global-headers` entity. A base64 or quoted-printable `message/*` part is opaque. Raw UTF-8 in any exposed header section - an EAI address in `Reply-To`, the headers of an attached 8bit `message/rfc822` - requests `SMTPUTF8` even with an ASCII envelope (RFC 6531 section 3.2, RFC 6532), refused with `feature_unsupported` when not advertised: an internationalized reply address or forwarded header the user composed must arrive as composed. A `binary` declaration requests `BODY=BINARYMIME`; an explicit matching `BODY` is kept, a conflicting one is `invalid_input`. Declarations, not octets, decide binary, because an all-ASCII body with a NUL is still binary. A structure beyond the scan's depth or entity bound is refused as `invalid_input`: the unread part could hide an all-ASCII binary declaration. Non-binary non-ASCII bytes still infer `BODY=8BITMIME`. Reading the bytes rather than a flag carried beside them is what lets typed, raw, direct and batch sends classify alike, and keeps `BoxedAsyncTransport` (which forwards only `send_raw`) correct.
 
 ## SIZE enforcement
 
