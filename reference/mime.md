@@ -115,7 +115,11 @@ opening angle bracket. Empty or unfinished structural brackets do not become
 bare identifiers. For outbound correlation, `HeaderMap::submission_message_id`
 selects the first structural ID and returns an error if any Message-ID field
 contains invalid UTF-8. This keeps the tolerant display decoding out of
-submission receipts.
+submission receipts. `HeaderMap::bare_message_id` is the repair door for a
+sender finalizing a draft: the identifier of a lone Message-ID field written
+without angle brackets, only when it is `dot-atom-text@dot-atom-text` and
+the only Message-ID field; two fields or an obsolete or literal form give
+`None`, so a repair never picks a winner.
 
 ## Submission envelope
 
@@ -145,15 +149,22 @@ someone who did not ask for mail, to its own To/Cc/Bcc deduplicated by
 mailbox with the first address kept. The type is the tolerant
 `parse_content_type` reading, so RFC 2231 continuations and quoting count.
 More than one `report-type`, a `report-type` in RFC 2047 encoded-word form
-(which that reader decodes and a conforming one does not), a receipt beside
+(which readers split on; judged on the value resolved without RFC 2047
+decoding, refused when it holds a word that decodes to something else, so a
+quoted-pair, RFC 2231 sections or an extended value cannot hide the word), a
+receipt beside
 a second Content-Type field,
 a malformed header line, and recipients that do not parse, are not mailboxes
 or name nobody are errors, since each would let a reader's choice decide
 whether the path is null or who receives it. IMAP's raw and draft
-submission use it ahead of `submission_envelope`.
+submission use it ahead of `submission_envelope`, and JMAP's raw lane uses it
+to build its explicit EmailSubmission envelope; there is no second copy.
 
-`generate_message_id` owns fresh sender-domain correlation ids for both
-composed messages and raw IMAP submissions missing a structural Message-ID.
+`generate_message_id` owns fresh sender-domain ids, written into the bytes:
+the renderer's for composed messages, IMAP `draft_send` finalization's for a
+draft carrying none, and the uniqueness of IMAP's local correlation token. A
+domain whose sanitized form would leave an empty dot-separated label falls
+back to `localhost`, so the id stays `dot-atom-text`.
 
 ## Renderer
 

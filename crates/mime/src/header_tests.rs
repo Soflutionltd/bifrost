@@ -313,3 +313,85 @@ fn standalone_message_id_parser_borrows_the_raw_value() {
     assert!(std::ptr::eq(id, &raw[start..start + id.len()]));
     assert_eq!(crate::first_message_id("  "), None);
 }
+
+fn receipt_recipients(content_type: &str) -> Result<Option<Vec<String>>, &'static str> {
+    let raw = format!(
+        "To: asker@example.test\r\nCc: asker@EXAMPLE.test, Asker@example.test\r\n\
+         Content-Type: {content_type}\r\n\r\nx"
+    );
+    headers(raw.as_bytes())
+        .read_receipt_recipients()
+        .map(|found| found.map(|all| all.into_iter().map(|a| a.address).collect()))
+}
+
+#[test]
+fn a_read_receipt_is_recognised_however_its_report_type_is_spelled() {
+    let receipt = Ok(Some(vec![
+        "asker@example.test".to_string(),
+        // Local-part case is the receiving host's to judge; domain case is not.
+        "Asker@example.test".to_string(),
+    ]));
+    for content_type in [
+        "multipart/report; report-type=disposition-notification; boundary=b",
+        "Multipart/Report; report-type=\"Disposition-Notification\"; boundary=b",
+        "multipart/report; report-type=global-disposition-notification; boundary=b",
+        // RFC 2231 sections resolve to the type a recipient's reader sees.
+        "multipart/report;\r\n\treport-type*0=disposition-; report-type*1=notification; boundary=b",
+    ] {
+        assert_eq!(receipt_recipients(content_type), receipt, "{content_type}");
+    }
+    // A delivery report is not a receipt, even with a stray `;` the strict
+    // grammar refuses.
+    for content_type in [
+        "multipart/report; report-type=delivery-status; boundary=b",
+        "multipart/report; report-type=delivery-status; boundary=b;",
+        "multipart/report; report-type=delivery-status; boundary=notification;",
+        // Not a valid encoded word, so both readers see the same non-receipt.
+        "multipart/report; report-type=\"=?broken\"; boundary=b",
+    ] {
+        assert_eq!(receipt_recipients(content_type), Ok(None), "{content_type}");
+    }
+}
+
+#[test]
+fn an_encoded_word_report_type_is_refused_however_it_is_hidden() {
+    for content_type in [
+        "multipart/report; report-type=\"=?UTF-8?Q?disposition-notification?=\"; boundary=b",
+        // A quoted-pair the tokenizer resolves before the decoder runs.
+        "multipart/report; report-type=\"=\\?UTF-8?Q?disposition-notification?=\"; boundary=b",
+        // An RFC 2231 extended value, which the tolerant reader leaves
+        // undecoded but a reader decoding after RFC 2231 would not.
+        "multipart/report; report-type*=UTF-8''=?UTF-8?Q?disposition-notification?=; boundary=b",
+        // A word split across RFC 2231 sections, joined before decoding.
+        "multipart/report; report-type*0=\"=\"; report-type*1=\"?UTF-8?Q?disposition-notification?=\"; boundary=b",
+    ] {
+        assert_eq!(
+            receipt_recipients(content_type),
+            Err("a multipart/report report-type is in encoded-word form"),
+            "{content_type}"
+        );
+    }
+}
+
+#[test]
+fn a_lone_bare_message_id_is_offered_for_wrapping() {
+    let bare = |raw: &str| headers(raw.as_bytes()).bare_message_id().map(str::to_owned);
+    assert_eq!(
+        bare("Message-ID:  id.1@host.test \r\n"),
+        Some("id.1@host.test".into())
+    );
+    for raw in [
+        "Subject: none\r\n",
+        "Message-ID: <id@host.test>\r\n",
+        "Message-ID: a@host.test\r\nMessage-ID: b@host.test\r\n",
+        "Message-ID: .a@host.test\r\n",
+        "Message-ID: a..b@host.test\r\n",
+        "Message-ID: a@\r\n",
+        "Message-ID: a@exam,ple.test\r\n",
+        "Message-ID: a@b@host.test\r\n",
+        "Message-ID: a @host.test\r\n",
+        "Message-ID: a@[127.0.0.1]\r\n",
+    ] {
+        assert_eq!(bare(raw), None, "{raw}");
+    }
+}

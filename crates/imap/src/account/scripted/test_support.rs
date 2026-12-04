@@ -113,7 +113,7 @@ pub(super) async fn sent_append_receipt(reply: Option<&'static str>) -> bifrost_
             &account,
             bytes::Bytes::from_static(b"HELLO"),
             true,
-            "m1@example.com",
+            bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
         ),
     )
     .await
@@ -197,28 +197,109 @@ pub(super) async fn draft_send_scripted_saving(
     save_to_sent: Option<bool>,
     origination_date: Option<std::time::SystemTime>,
 ) -> Result<bifrost_types::SendReceipt, bifrost_types::AccountError> {
+    let wire = if origination_date.is_some() {
+        SENT_DRAFT.replacen(
+            "Sun, 9 Sep 2001 01:46:40 +0000",
+            "Thu, 1 Jan 1970 00:00:00 +0000",
+            1,
+        )
+    } else {
+        SENT_DRAFT.to_owned()
+    };
+    draft_send_through(DraftScript {
+        greeting_caps,
+        store_reply,
+        tail,
+        save_default,
+        save_to_sent,
+        origination_date,
+        ..DraftScript::plain(wire)
+    })
+    .await
+    .outcome
+}
+
+/// One scripted `draft_send`: the IMAP peer serves `saved` as the draft,
+/// the SMTP peer expects `mail_from`, one accepted RCPT per `rcpts` entry and
+/// `wire` byte for byte, and the discard runs as `store_reply` and `tail`
+/// say. With `sent_append` set the account resolves a Sent folder and the
+/// IMAP peer reads the LITERAL+ Sent APPEND before the discard, answering it
+/// with that reply; otherwise no Sent folder resolves.
+pub(super) struct DraftScript {
+    pub(super) greeting_caps: &'static str,
+    pub(super) store_reply: &'static str,
+    pub(super) tail: DiscardTail,
+    pub(super) save_default: bool,
+    pub(super) save_to_sent: Option<bool>,
+    pub(super) origination_date: Option<std::time::SystemTime>,
+    pub(super) saved: String,
+    pub(super) wire: String,
+    pub(super) mail_from: &'static str,
+    pub(super) rcpts: &'static [&'static str],
+    pub(super) sent_append: Option<&'static str>,
+    pub(super) mint: fn(&bifrost_types::Address) -> String,
+}
+
+impl DraftScript {
+    /// `SAVED_DRAFT` sent as `wire` from the account address to its one
+    /// recipient, on a UIDPLUS server with a clean discard and no Sent copy.
+    /// The draft carries its own Message-ID, so minting one is a defect.
+    pub(super) fn plain(wire: String) -> Self {
+        Self {
+            greeting_caps: "IMAP4rev1 UIDPLUS",
+            store_reply: "OK stored",
+            tail: DiscardTail::UidExpunge("OK expunged"),
+            save_default: false,
+            save_to_sent: None,
+            origination_date: None,
+            saved: SAVED_DRAFT.to_owned(),
+            wire,
+            mail_from: "user@example.com",
+            rcpts: &["to@example.com"],
+            sent_append: None,
+            mint: |_| panic!("a draft carrying a Message-ID needs none minted"),
+        }
+    }
+}
+
+/// What one scripted `draft_send` produced.
+pub(super) struct DraftSent {
+    pub(super) outcome: Result<bifrost_types::SendReceipt, bifrost_types::AccountError>,
+    /// The Sent APPEND literal, when the script asked for one.
+    pub(super) appended: Option<Vec<u8>>,
+}
+
+pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
     use bifrost_smtp::transport::smtp::extension::ClientId;
     use bifrost_smtp::transport::smtp::{ScriptedConnector, Transcript};
 
+    let DraftScript {
+        greeting_caps,
+        store_reply,
+        tail,
+        save_default,
+        save_to_sent,
+        origination_date,
+        saved,
+        wire,
+        mail_from,
+        rcpts,
+        sent_append,
+        mint,
+    } = script;
     let transcripts: Arc<std::sync::Mutex<Vec<Transcript>>> = Arc::default();
     let dialed = Arc::clone(&transcripts);
     let connector = ScriptedConnector::new(move || {
         let hello = format!("EHLO {}\r\n", ClientId::default());
-        let wire = if origination_date.is_some() {
-            SENT_DRAFT.replacen(
-                "Sun, 9 Sep 2001 01:46:40 +0000",
-                "Thu, 1 Jan 1970 00:00:00 +0000",
-                1,
-            )
-        } else {
-            SENT_DRAFT.to_owned()
-        };
-        let transcript = Transcript::new("220 peer\r\n")
+        let mut transcript = Transcript::new("220 peer\r\n")
             .expect(&hello, "250-peer\r\n250 AUTH PLAIN\r\n")
             .expect("AUTH PLAIN AHVzZXIAcGFzcw==\r\n", "235 authenticated\r\n")
             .expect(&hello, "250 peer\r\n")
-            .expect("MAIL FROM:<user@example.com>\r\n", "250 sender\r\n")
-            .expect("RCPT TO:<to@example.com>\r\n", "250 recipient\r\n")
+            .expect(format!("MAIL FROM:<{mail_from}>\r\n"), "250 sender\r\n");
+        for rcpt in rcpts {
+            transcript = transcript.expect(format!("RCPT TO:<{rcpt}>\r\n"), "250 recipient\r\n");
+        }
+        let transcript = transcript
             .expect("DATA\r\n", "354 send\r\n")
             .expect(wire.as_bytes(), "")
             .expect(".\r\n", "250 delivered\r\n");
@@ -242,6 +323,9 @@ pub(super) async fn draft_send_scripted_saving(
 
     let (conn, mut server) = driver_pair(&preauth_greeting(greeting_caps)).await;
     let mut parts = scripted_account_parts(conn, 1);
+    if sent_append.is_some() {
+        parts.folders = Arc::new(sent_registry());
+    }
     parts.submission = Some(Arc::new(submission));
     let account = ImapAccount::new(parts);
     let script = tokio::spawn(async move {
@@ -259,12 +343,31 @@ pub(super) async fn draft_send_scripted_saving(
         respond(
             &mut server,
             &format!(
-                "* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{SAVED_DRAFT})\r\n{} OK fetched\r\n",
-                SAVED_DRAFT.len(),
+                "* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{saved})\r\n{} OK fetched\r\n",
+                saved.len(),
                 tag_of(&line)
             ),
         )
         .await;
+        let appended = match sent_append {
+            None => None,
+            Some(reply) => {
+                let header = read_line(&mut server).await;
+                assert!(
+                    header.contains(" APPEND \"Sent\" (\\Seen) {"),
+                    "expected a Seen APPEND to Sent, got {header}"
+                );
+                let size = header
+                    .rsplit_once('{')
+                    .and_then(|(_, rest)| rest.split_once("+}"))
+                    .map(|(size, _)| size.parse::<usize>().unwrap())
+                    .expect("a LITERAL+ APPEND literal");
+                let body = crate::connection::test_support::read_exact(&mut server, size).await;
+                assert_eq!(read_line(&mut server).await, "\r\n");
+                respond(&mut server, &format!("{} {reply}\r\n", tag_of(&header))).await;
+                Some(body)
+            }
+        };
         let line = read_line(&mut server).await;
         assert!(line.contains("SELECT"), "expected SELECT, got {line}");
         respond(&mut server, &selected(tag_of(&line))).await;
@@ -310,7 +413,7 @@ pub(super) async fn draft_send_scripted_saving(
                 }
             }
         }
-        server
+        (server, appended)
     });
     let draft = crate::account::encode_object_id(
         &crate::types::MailboxName::new("Drafts").unwrap(),
@@ -325,15 +428,16 @@ pub(super) async fn draft_send_scripted_saving(
             save_to_sent,
             origination_date,
             draft_send_clock,
+            mint,
         ),
     )
     .await
     .expect("draft_send must finish");
-    let _server = script.await.unwrap();
+    let (_server, appended) = script.await.unwrap();
     let transcripts = transcripts.lock().unwrap();
     assert_eq!(transcripts.len(), 1, "one SMTP session");
     transcripts[0].assert_exhausted();
-    outcome
+    DraftSent { outcome, appended }
 }
 
 pub(super) fn assert_discard_failure(

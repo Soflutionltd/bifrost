@@ -4016,30 +4016,6 @@ Disposition: manual-action/MDN-sent-manually; displayed\r\n--b--\r\n";
     );
 }
 
-#[test]
-fn a_read_receipt_is_recognised_however_its_report_type_is_spelled() {
-    // RFC 2231 continuations resolve to the type a recipient's reader sees.
-    let headers = raw_header_block(
-        b"To: asker@example.test\r\nContent-Type: multipart/report;\r\n\
-\treport-type*0=disposition-; report-type*1=notification; boundary=b\r\n\r\nx",
-    );
-    assert_eq!(
-        raw_receipt_recipients(&headers),
-        Ok(Some(vec!["asker@example.test".to_string()]))
-    );
-    // A delivery report is not a receipt and keeps the derived envelope,
-    // even with a stray `;` the strict grammar refuses.
-    for content_type in [
-        "multipart/report; report-type=delivery-status; boundary=b",
-        "multipart/report; report-type=delivery-status; boundary=b;",
-        "multipart/report; report-type=delivery-status; boundary=notification;",
-    ] {
-        let raw = format!("To: asker@example.test\r\nContent-Type: {content_type}\r\n\r\nx");
-        let headers = raw_header_block(raw.as_bytes());
-        assert_eq!(raw_receipt_recipients(&headers), Ok(None), "{content_type}");
-    }
-}
-
 #[tokio::test]
 async fn raw_read_receipt_with_an_unclear_declaration_is_refused_before_any_call() {
     for raw in [
@@ -4066,6 +4042,10 @@ Content-Type: multipart/report; report-type*0=delivery-status;\r\n\
         // A dropped line could have carried a recipient field.
         &b"From: identity@example.test\r\nTo: asker@example.test\r\nCc other@example.test\r\n\
 Content-Type: multipart/report; report-type=disposition-notification; boundary=b\r\n\r\nx"[..],
+        // An encoded word is a receipt only to a reader that decodes it.
+        &b"From: identity@example.test\r\nTo: asker@example.test\r\n\
+Content-Type: multipart/report;\r\n\
+\treport-type=\"=?UTF-8?Q?disposition-notification?=\"; boundary=b\r\n\r\nx"[..],
     ] {
         let transport = SendTransport::new(false, false, false, false);
         let error = send_raw_message(raw_send_slot(&transport), Bytes::from(raw.to_vec()), None)

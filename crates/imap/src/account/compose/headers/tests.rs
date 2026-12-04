@@ -94,7 +94,7 @@ fn draft_send_round_trips_escaped_and_encoded_display_names() {
             assert_eq!(recipient.address, "x@y");
             assert_eq!(recipient.name.as_deref(), Some(name));
         }
-        assert_eq!(parsed.message_id, "id@test");
+        assert_eq!(parsed.message_id.as_deref(), Some("id@test"));
         let body = String::from_utf8(parsed.body).expect("UTF-8 draft");
         assert!(!body.contains("Bcc:"));
         assert!(body.ends_with("\r\n\r\nbody"));
@@ -158,7 +158,7 @@ body text\r\n";
         ]
     );
     assert_eq!(reverse_path(&parsed).address, "me@sender.test");
-    assert_eq!(parsed.message_id, "draft-123@sender.test");
+    assert_eq!(parsed.message_id.as_deref(), Some("draft-123@sender.test"));
 
     // Bcc header is stripped from the transmitted body; To/Cc remain.
     let body = String::from_utf8(parsed.body).expect("utf8");
@@ -182,17 +182,19 @@ fn submission_rejects_message_id_with_invalid_utf8() {
     }
 }
 
+/// Parsing reports only an id the bytes carry: one it minted would name a
+/// Message-ID no copy of the message holds. A bare value is not structural.
 #[test]
-fn raw_submissions_without_message_id_get_distinct_correlation_ids() {
-    let raw = b"From: shared@example.test\r\nSender: delegate@example.test\r\nTo: target@example.test\r\n\r\nbody";
-    let default_from = Address::bare("default@example.test");
-    let first = parse_draft_for_submission(raw, &default_from, AccountOperation::Send)
-        .expect("first submission");
-    let second = parse_draft_for_submission(raw, &default_from, AccountOperation::Send)
-        .expect("second submission");
-    assert_eq!(reverse_path(&first).address, "shared@example.test");
-    assert_ne!(first.message_id, second.message_id);
-    assert!(first.message_id.ends_with("@example.test"));
+fn parsing_never_mints_a_message_id() {
+    for raw in [
+        &b"From: shared@example.test\r\nSender: delegate@example.test\r\nTo: target@example.test\r\n\r\nbody"[..],
+        b"To: target@example.test\r\nMessage-ID: bare@example.test\r\n\r\nbody",
+    ] {
+        let parsed =
+            parse_draft_for_submission(raw, &Address::bare("default@example.test"), AccountOperation::Send)
+                .expect("submission");
+        assert_eq!(parsed.message_id, None);
+    }
 }
 
 #[test]
@@ -301,49 +303,125 @@ fn fixed_now() -> jiff::Timestamp {
     "2026-11-05T12:00:00Z".parse().expect("timestamp")
 }
 
+/// Names the address it mints for, so a test sees which one was chosen.
+fn mint(from: &Address) -> String {
+    format!("minted.{}", from.address)
+}
+
+fn finalize(raw: &[u8]) -> Result<Vec<u8>, AccountError> {
+    finalize_draft(
+        raw,
+        fixed_now(),
+        &Address::bare("default@sender.test"),
+        mint,
+        AccountOperation::DraftSend,
+    )
+}
+
 #[test]
-fn restamp_replaces_every_date_field_and_keeps_lookalikes() {
-    let raw = b"Date: Mon, 2 Nov 2026 09:00:00 +0000\r\nTo: a@b.test\r\nDATE: Tue,\r\n 3 Nov 2026 09:00:00 +0000\r\nResent-Date: kept\r\nX-Date: kept\r\n\r\nDate: in the body\r\n";
-    let out = restamp_draft_date(raw, fixed_now(), AccountOperation::DraftSend).expect("restamped");
+fn finalize_replaces_every_date_field_and_keeps_lookalikes() {
+    let raw = b"Date: Mon, 2 Nov 2026 09:00:00 +0000\r\nTo: a@b.test\r\nDATE: Tue,\r\n 3 Nov 2026 09:00:00 +0000\r\nResent-Date: kept\r\nX-Date: kept\r\nMessage-ID: <kept@b.test>\r\n\r\nDate: in the body\r\n";
+    let out = finalize(raw).expect("finalized");
     let text = String::from_utf8(out).expect("ascii");
     assert_eq!(
         text,
-        "Date: Thu, 5 Nov 2026 12:00:00 +0000\r\nTo: a@b.test\r\nResent-Date: kept\r\nX-Date: kept\r\n\r\nDate: in the body\r\n"
+        "Date: Thu, 5 Nov 2026 12:00:00 +0000\r\nTo: a@b.test\r\nResent-Date: kept\r\nX-Date: kept\r\nMessage-ID: <kept@b.test>\r\n\r\nDate: in the body\r\n"
     );
 }
 
 #[test]
-fn restamp_inserts_a_date_into_a_draft_without_one() {
-    let raw = b"To: a@b.test\nSubject: hi\n\nbody\n";
-    let out = restamp_draft_date(raw, fixed_now(), AccountOperation::DraftSend).expect("restamped");
+fn finalize_inserts_a_date_and_message_id_into_a_draft_without_them() {
+    let raw = b"From: Me <me@from.test>\nTo: a@b.test\nSubject: hi\n\nbody\n";
+    let out = finalize(raw).expect("finalized");
+    assert_eq!(
+        String::from_utf8(out).expect("ascii"),
+        "Date: Thu, 5 Nov 2026 12:00:00 +0000\nMessage-ID: <minted.me@from.test>\nFrom: Me <me@from.test>\nTo: a@b.test\nSubject: hi\n\nbody\n"
+    );
+}
+
+/// The id's domain is the single author's, never the reverse path's: a
+/// receipt has none, and a delegate's Sender is not the author.
+#[test]
+fn finalize_mints_from_the_single_author_else_the_account_default() {
+    let minted = |raw: &[u8]| {
+        let out = String::from_utf8(finalize(raw).expect("finalized")).expect("ascii");
+        out.lines().nth(1).expect("id line").to_owned()
+    };
+    assert_eq!(
+        minted(b"From: a@one.test\r\nSender: d@two.test\r\nTo: x@y.test\r\n\r\n"),
+        "Message-ID: <minted.a@one.test>"
+    );
+    for raw in [
+        &b"To: x@y.test\r\n\r\n"[..],
+        b"From: a@one.test, b@two.test\r\nTo: x@y.test\r\n\r\n",
+    ] {
+        assert_eq!(minted(raw), "Message-ID: <minted.default@sender.test>");
+    }
+}
+
+/// A lone bare id is wrapped and kept, since a reader may have recorded
+/// it; an unusable one, or two bare ones, is replaced whole, folds included.
+#[test]
+fn finalize_repairs_a_bare_message_id_and_replaces_an_unusable_one() {
+    let out =
+        finalize(b"To: x@y.test\r\nMessage-ID:  bare.1@host.test \r\n\r\nbody").expect("finalized");
     assert_eq!(
         out,
-        b"Date: Thu, 5 Nov 2026 12:00:00 +0000\nTo: a@b.test\nSubject: hi\n\nbody\n"
+        b"Date: Thu, 5 Nov 2026 12:00:00 +0000\r\nMessage-ID: <bare.1@host.test>\r\nTo: x@y.test\r\n\r\nbody"
     );
+    for raw in [
+        &b"To: x@y.test\r\nMessage-ID: <>\r\n (empty)\r\n\r\nbody"[..],
+        b"To: x@y.test\r\nMessage-ID: a@host.test\r\nMessage-ID: b@host.test\r\n\r\nbody",
+    ] {
+        let out = finalize(raw).expect("finalized");
+        assert_eq!(
+            out,
+            b"Date: Thu, 5 Nov 2026 12:00:00 +0000\r\nMessage-ID: <minted.default@sender.test>\r\nTo: x@y.test\r\n\r\nbody"
+        );
+    }
+}
+
+/// A lossy id, or a malformed line the rewrite would read as a field it
+/// drops and so hide from submission's own refusal, is refused.
+#[test]
+fn finalize_refuses_a_lossy_id_or_a_malformed_line() {
+    for raw in [
+        &b"To: x@y.test\r\nMessage-ID: <id\xff@host.test>\r\n\r\nbody"[..],
+        b"To: x@y.test\r\nMessage-ID\x0c: <id@host.test>\r\n\r\nbody",
+        b"To: x@y.test\r\nDate\x0c: old\r\nMessage-ID: <id@host.test>\r\n\r\nbody",
+    ] {
+        let err = finalize(raw).expect_err("refused");
+        assert_eq!(
+            *err.kind(),
+            AccountErrorKind::Request(RequestErrorKind::Malformed)
+        );
+    }
 }
 
 #[test]
-fn restamp_handles_an_unterminated_header_only_draft() {
+fn finalize_handles_an_unterminated_header_only_draft() {
     let raw = b"To: a@b.test\r\nDate: old";
-    let out = restamp_draft_date(raw, fixed_now(), AccountOperation::DraftSend).expect("restamped");
+    let out = finalize(raw).expect("finalized");
     assert_eq!(
         out,
-        b"Date: Thu, 5 Nov 2026 12:00:00 +0000\r\nTo: a@b.test\r\n\r\n"
+        b"Date: Thu, 5 Nov 2026 12:00:00 +0000\r\nMessage-ID: <minted.default@sender.test>\r\nTo: a@b.test\r\n\r\n"
     );
 }
 
+/// A signature can cover a field's absence, so neither a missing `Date` nor
+/// a missing `Message-ID` is added to a signed draft.
 #[test]
-fn restamp_leaves_a_dkim_signed_draft_verbatim() {
-    let raw = b"DKIM-Signature: v=1; h=date:from\r\nDate: old\r\nTo: a@b.test\r\n\r\nbody";
-    let out = restamp_draft_date(raw, fixed_now(), AccountOperation::DraftSend).expect("verbatim");
+fn finalize_leaves_a_dkim_signed_draft_verbatim() {
+    let raw =
+        b"DKIM-Signature: v=1; h=date:from:message-id\r\nDate: old\r\nTo: a@b.test\r\n\r\nbody";
+    let out = finalize(raw).expect("verbatim");
     assert_eq!(out, raw);
 }
 
 #[test]
-fn restamp_rejects_a_leading_continuation_line() {
+fn finalize_rejects_a_leading_continuation_line() {
     let raw = b" bcc: secret@example.test\r\nTo: a@b.test\r\n\r\nbody";
-    let err = restamp_draft_date(raw, fixed_now(), AccountOperation::DraftSend)
-        .expect_err("orphan continuation");
+    let err = finalize(raw).expect_err("orphan continuation");
     assert_eq!(
         *err.kind(),
         AccountErrorKind::Request(RequestErrorKind::Malformed)

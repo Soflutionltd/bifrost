@@ -1695,9 +1695,9 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   SMTP submission. A Message-ID field containing invalid UTF-8 also returns
   `Request(Malformed)` before SMTP submission, so a sender can correct the
   field and the receipt never reports a display-decoded ID. Repeated recipient
-  headers retain wire order. Message IDs
-  without angle brackets are not recognized and use a fresh sender-domain
-  correlation fallback, shared with the MIME renderer. A single From wins over
+  headers retain wire order. Only a structural (angle-bracketed) Message-ID
+  is reported for correlation; parsing never mints one, since an id the
+  submitted bytes do not carry correlates with nothing. A single From wins over
   Sender so a shared mailbox receives its own bounces; without From, Sender
   wins, then the configured default. Multiple authors require a single Sender
   and use it as the reverse path. Header decoding does not rewrite the transmitted draft bytes; only
@@ -1712,14 +1712,20 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   than one `report-type`, a `report-type` in encoded-word form, a second
   Content-Type field, a malformed header
   line, or recipients that do not parse or name nobody are
-  `Request(Malformed)` before SMTP. A relay refusing the null path fails the
+  `Request(Malformed)` before SMTP. The encoded-word check reads the
+  resolved value, so a quoted-pair, RFC 2231 sections or an extended value
+  cannot hide the word. JMAP's raw lane applies the same rule.
+  A relay refusing the null path fails the
   send like any MAIL FROM refusal and is never retried with the account's
   address.
 - Receipt id rule: the `SendReceipt::id` of `send_message`, `send_raw_message`
   and `draft_send` is `SubmissionRef::Message` of the APPENDUID-derived id from
   the Sent APPEND when UIDPLUS yields one, else `SubmissionRef::Correlation` of
-  the generated/parsed `Message-ID` (`imapmsgid1:<id>`), a token that names no
-  addressable IMAP object and is not an `ObjectId`. `Ok` means SMTP accepted
+  `imapmsgid1:<id>` when the submitted bytes carry that structural
+  `Message-ID`, else `imaplocal1:<fresh>`, a local token unique to the send
+  that matches no message (a raw send without an id, which is never given
+  one, or a DKIM-signed draft without one). Neither names an addressable IMAP
+  object or is an `ObjectId`, and a relay may still add or replace the id. `Ok` means SMTP accepted
   the submission; nothing after it turns into `Err`. All three sends take a
   per-call `save_to_sent`; `None` falls back to the configured default.
 - Sent-APPEND contract: after a committed send, a Sent APPEND failure is
@@ -1754,12 +1760,27 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   plain-EXPUNGE fallback as every removal, so it never knowingly expunges
   another `\Deleted` message, and skipping it would leave the sent message live
   in Drafts.
-- `draft_send` finalizes `Date`: before submission every `Date` field (folds
-  included; `Resent-Date` and `X-Date` kept) is dropped. One field carrying
-  the caller's origination instant or the submission second goes first. The
-  SMTP body and the Sent copy derive from those bytes. A draft carrying `DKIM-Signature` is left verbatim, keeping
-  its own `Date`, because rewriting it would break the signature. A header block
-  that opens with a continuation line is `Request(Malformed)`. `send_raw_message`
+- `draft_send` finalizes `Date` and `Message-ID` (`finalize_draft`): before
+  submission every `Date` field (folds included; `Resent-Date` and `X-Date`
+  kept) is dropped. One field carrying the caller's origination instant or the
+  submission second goes first. A draft with a structural `Message-ID` keeps
+  it as written; a lone bare one that is `dot-atom-text@dot-atom-text`
+  (`HeaderMap::bare_message_id`) is wrapped in angle brackets and kept, since
+  a reader may have recorded it; otherwise every `Message-ID` field is
+  replaced by one generated from the single From mailbox's domain, else the
+  configured default, placed second. An Outlook user expects a sent message
+  to have one identity, shared by the recipients' copies, the Sent copy and
+  the receipt's `imapmsgid1:` token, so replies thread to it; an id left to
+  the relay is one the account never learns. The SMTP body and the Sent copy
+  derive from those bytes. Finalization leaves a draft carrying
+  `DKIM-Signature` verbatim, keeping its own `Date` and `Message-ID` (or
+  their absence, which a signature can cover), because rewriting it would
+  break the signature; the SMTP copy still has its Bcc stripped like any
+  other, which breaks a signature that covers a present Bcc field. A
+  header block that opens with a continuation line, a malformed header line
+  (which the rewrite could otherwise drop as a `Date` or `Message-ID` field
+  and so hide from submission's own refusal), or a `Message-ID` field holding
+  invalid UTF-8, is `Request(Malformed)`. `send_raw_message`
   never restamps: caller-supplied raw bytes are sent as given.
 - Sent-copy Bcc retention: the SMTP body strips `Bcc:` but the Sent APPEND
   retains it. `send_message` uses the assembler's `sent_copy` variant (Bcc-bearing,

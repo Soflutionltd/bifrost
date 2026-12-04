@@ -772,8 +772,9 @@ pub(crate) fn send_raw_message(
         // server allow it; one that does not refuses the submission, which
         // is reported rather than sent with a non-null path) and RCPT TO
         // from the message's own recipients. Any other message keeps the
-        // server-derived envelope.
-        let receipt_recipients = raw_receipt_recipients(&headers).map_err(|detail| {
+        // server-derived envelope. The rule, refusals included, is the one
+        // IMAP submits by, owned by bifrost-mime.
+        let receipt_recipients = headers.read_receipt_recipients().map_err(|detail| {
             crate::sync::error::request_malformed(AccountOperation::Send, detail)
         })?;
         // RFC 8621 section 7 requires identityId here too. The bytes are the
@@ -848,7 +849,9 @@ pub(crate) fn send_raw_message(
             if let Some(recipients) = receipt_recipients {
                 submit.envelope(
                     SubmissionAddress::new(String::new()),
-                    recipients.into_iter().map(SubmissionAddress::new),
+                    recipients
+                        .into_iter()
+                        .map(|recipient| SubmissionAddress::new(recipient.address)),
                 );
             }
         }
@@ -1258,73 +1261,6 @@ pub(super) fn raw_header_block(raw: &[u8]) -> bifrost_mime::HeaderMap {
 #[cfg(test)]
 pub(super) fn raw_header_addresses(raw: &[u8], field: &str) -> Option<Vec<String>> {
     header_addresses(&raw_header_block(raw), field)
-}
-
-/// The RCPT TO list of a raw read receipt, or `None` when the message is
-/// not one. A receipt is declared by a top-level `multipart/report` whose
-/// `report-type` is `disposition-notification` (RFC 8098) or
-/// `global-disposition-notification` (RFC 6533). A second Content-Type
-/// field beside such a declaration makes the message's nature depend on
-/// which field a reader takes, so it is refused, as is a receipt whose
-/// To/Cc/Bcc does not parse completely or names nobody. Recipients are
-/// deduplicated by mailbox, keeping the first spelling.
-pub(super) fn raw_receipt_recipients(
-    headers: &bifrost_mime::HeaderMap,
-) -> Result<Option<Vec<String>>, &'static str> {
-    let receipt = |kind: &str| {
-        kind.eq_ignore_ascii_case("disposition-notification")
-            || kind.eq_ignore_ascii_case("global-disposition-notification")
-    };
-    // Every Content-Type field is read. A report's type is the tolerant
-    // reader's, which resolves RFC 2231 continuations (`report-type*0`,
-    // `report-type*1`) and quoted-pairs the way a recipient's MIME reader
-    // will. That reader keeps one value of a repeated `report-type` (plain
-    // twice, or plain beside continued), so a report giving it more than one
-    // is refused: parameter order would otherwise decide whether this is a
-    // receipt, and so whether its reverse path is null.
-    let mut declarations = 0usize;
-    let mut declares_receipt = false;
-    for value in headers.get_all("content-type") {
-        declarations += 1;
-        let content_type = bifrost_mime::parse_content_type(value);
-        if content_type.essence() != "multipart/report" {
-            continue;
-        }
-        if bifrost_mime::parameter_is_repeated(value, "report-type") {
-            return Err("a multipart/report gives more than one report-type");
-        }
-        declares_receipt |= content_type.param("report-type").is_some_and(receipt);
-    }
-    if !declares_receipt {
-        return Ok(None);
-    }
-    if declarations > 1 {
-        return Err("a read receipt carries more than one Content-Type field");
-    }
-    // A header line that is neither a field nor a continuation was dropped,
-    // and a recipient field it carried would be missing from RCPT TO.
-    if headers.has_malformed_lines() {
-        return Err("a read receipt has a malformed header line");
-    }
-    let mut recipients: Vec<String> = Vec::new();
-    for field in ["to", "cc", "bcc"] {
-        let addresses = headers
-            .addresses_checked(field)
-            .map_err(|_| "a read receipt recipient does not parse")?;
-        for address in addresses {
-            let spec = bifrost_mime::parse_addr_spec(&address.address)
-                .ok_or("a read receipt recipient is not a mailbox address")?;
-            if !recipients.iter().any(|seen| {
-                bifrost_mime::parse_addr_spec(seen).is_some_and(|seen| seen.same_mailbox(&spec))
-            }) {
-                recipients.push(address.address);
-            }
-        }
-    }
-    if recipients.is_empty() {
-        return Err("a read receipt names no recipient");
-    }
-    Ok(Some(recipients))
 }
 
 /// The addresses of one address field (`from`, `sender`) of a raw message,

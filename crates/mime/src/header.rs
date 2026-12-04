@@ -184,8 +184,10 @@ impl HeaderMap {
             // The tolerant reader decodes RFC 2047 words in a parameter, which
             // RFC 2047 section 5 forbids there, so a conforming reader sees a
             // different report type in the bytes sent. That disagreement
-            // must not decide whether the reverse path is null.
-            if report_type_has_encoded_word(value) {
+            // must not decide whether the reverse path is null. Judged on the
+            // resolved value, so neither a quoted-pair nor RFC 2231 sections
+            // nor an extended value can hide the word.
+            if super::params::parameter_has_encoded_word(value, "report-type") {
                 return Err("a multipart/report report-type is in encoded-word form");
             }
             declares_receipt |= content_type.param("report-type").is_some_and(receipt);
@@ -249,6 +251,34 @@ impl HeaderMap {
             id = id.or_else(|| first_structural_angle_token(&entry.value));
         }
         Ok(id)
+    }
+
+    /// The identifier of a lone Message-ID field written without its angle
+    /// brackets, when that is the only Message-ID the block carries and it is
+    /// a plain `dot-atom-text "@" dot-atom-text` (RFC 5322 section 3.6.4
+    /// inside the brackets). A sender finalizing a draft wraps it rather than
+    /// minting a new id, since a reader that took the bare spelling may
+    /// already have recorded it. Anything else, including two fields or an
+    /// obsolete or literal form, is `None`: a repair must not pick a winner.
+    #[must_use]
+    pub fn bare_message_id(&self) -> Option<&str> {
+        let mut fields = self
+            .entries
+            .iter()
+            .filter(|entry| entry.lower == "message-id");
+        let field = fields.next()?;
+        if fields.next().is_some() || field.non_utf8 {
+            return None;
+        }
+        let id = field.value.trim();
+        let (local, domain) = id.split_once('@')?;
+        let dot_atom = |text: &str| {
+            !text.is_empty()
+                && text
+                    .split('.')
+                    .all(|label| !label.is_empty() && label.bytes().all(super::writer::is_atext))
+        };
+        (dot_atom(local) && dot_atom(domain)).then_some(id)
     }
 
     /// Extract structural angle-delimited IDs from every occurrence of a field.
@@ -396,17 +426,6 @@ pub(super) fn split_headers(
 /// Content-Type value carries RFC 2047 encoded-word syntax. Parameters are
 /// split on `;` without honouring quotes; a quoted `;` can only make the
 /// check see more of a value, which errs towards refusing.
-fn report_type_has_encoded_word(value: &str) -> bool {
-    value.split(';').any(|param| {
-        let Some((name, text)) = param.split_once('=') else {
-            return false;
-        };
-        let name = name.trim();
-        let base = name.split('*').next().unwrap_or(name);
-        base.eq_ignore_ascii_case("report-type") && text.contains("=?")
-    })
-}
-
 fn find_separator(raw: &[u8]) -> Option<(usize, usize)> {
     let mut index = 0;
     while index < raw.len() {

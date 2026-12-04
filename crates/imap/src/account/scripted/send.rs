@@ -270,7 +270,7 @@ async fn sent_copy_without_a_sent_folder_or_request_writes_nothing() {
         &account,
         raw.clone(),
         true,
-        "m1@example.com",
+        bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
     )
     .await;
     assert!(matches!(
@@ -280,9 +280,13 @@ async fn sent_copy_without_a_sent_folder_or_request_writes_nothing() {
             ..
         }
     ));
-    let declined =
-        crate::account::compose::append_to_sent_or_fallback(&account, raw, false, "m1@example.com")
-            .await;
+    let declined = crate::account::compose::append_to_sent_or_fallback(
+        &account,
+        raw,
+        false,
+        bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
+    )
+    .await;
     assert!(matches!(
         declined.sent_copy,
         bifrost_types::SentCopy::NotRequested
@@ -400,6 +404,38 @@ async fn send_raw_message_transmits_as_given_and_files_the_verbatim_original() {
         receipt.sent_copy,
         bifrost_types::SentCopy::Filed { id: None }
     ));
+}
+
+/// Raw bytes carrying no Message-ID are sent and filed as given, never
+/// given one, so the receipt's token is a local one promising no Message-ID
+/// rather than `imapmsgid1:` naming an id no copy holds. Each send's token
+/// is its own, so two sends of the same bytes are told apart.
+#[tokio::test]
+async fn send_raw_message_without_a_message_id_correlates_by_a_local_token() {
+    const RAW: &str = "From: user@example.com\r\nTo: a@example.com\r\n\r\nbody\r\n";
+    let mut tokens = Vec::new();
+    for _ in 0..2 {
+        let sent = send_through_peers(
+            SendCall::Raw {
+                raw: RAW,
+                wire: RAW,
+                mail_from: "user@example.com",
+                save_to_sent: Some(true),
+            },
+            &[("a@example.com", "250 recipient\r\n")],
+            false,
+            SentPeer::Reply("OK filed"),
+        )
+        .await;
+        let receipt = sent.outcome.expect("sent");
+        assert_eq!(sent.appended.unwrap(), RAW.as_bytes());
+        let bifrost_types::SubmissionRef::Correlation(token) = receipt.id else {
+            panic!("no APPENDUID, so a correlation: {:?}", receipt.id);
+        };
+        assert!(token.0.starts_with("imaplocal1:"), "{token:?}");
+        tokens.push(token);
+    }
+    assert_ne!(tokens[0], tokens[1]);
 }
 
 /// A raw read receipt goes out with `MAIL FROM:<>` although it names its
@@ -579,7 +615,7 @@ async fn sent_filing_reconciles_the_stale_role_before_appending() {
             &account,
             bytes::Bytes::from_static(b"HELLO"),
             true,
-            "m1@example.com",
+            bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
         ),
         script,
     );

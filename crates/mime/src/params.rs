@@ -330,6 +330,26 @@ struct Group {
 }
 
 pub fn decode_rfc2231_params(params: &[(String, String)]) -> Vec<(String, String)> {
+    decode_params(params, true)
+}
+
+/// Whether parameter `name`, once resolved the way a conforming reader
+/// resolves it (quoted-pairs, RFC 2231 sections joined, an extended value
+/// charset-decoded), holds an RFC 2047 word that decodes to something else.
+/// RFC 2047 section 5 forbids encoded words in a parameter, so readers split
+/// on such a value: a tolerant one decodes it and a conforming one does not.
+/// Judged on the resolved value, so a word hidden behind a quoted-pair
+/// (`"=\?..."`), split across sections or carried in an extended value is
+/// caught as surely as a plain one. `name` compares ASCII case-insensitively.
+pub(crate) fn parameter_has_encoded_word(value: &str, name: &str) -> bool {
+    let (_, params) = tokenize(value);
+    decode_params(&params, false)
+        .into_iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .any(|(_, value)| decode_encoded_words(value.as_bytes()) != value)
+}
+
+fn decode_params(params: &[(String, String)], rfc2047: bool) -> Vec<(String, String)> {
     let mut result = Vec::<Option<(String, String)>>::with_capacity(params.len());
     let mut groups = Vec::<Group>::new();
     let mut indices = HashMap::<String, usize>::new();
@@ -437,7 +457,8 @@ pub fn decode_rfc2231_params(params: &[(String, String)]) -> Vec<(String, String
         // value (RFC 2046 section 5.1.1), and RFC 2047 forbids encoded words
         // in a parameter anyway. A reader that wants the legacy decoded
         // spelling asks for it (`ContentType::boundary_spellings`).
-        if !decoded.contains(&index)
+        if rfc2047
+            && !decoded.contains(&index)
             && !key.eq_ignore_ascii_case("boundary")
             && value.contains("=?")
             && value.contains("?=")

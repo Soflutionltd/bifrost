@@ -75,9 +75,10 @@ pub struct ScheduledSendHandle(pub String);
 /// Opaque token for a submission that names no object this
 /// account can address. Comparable and persistable, never an `ObjectId`.
 /// What it correlates with is provider-specific: IMAP's
-/// `imapmsgid1:<Message-ID>` carries the message's `Message-ID` (or, for a
-/// raw message or stored draft that had none, a generated fallback that the
-/// transmitted bytes do not carry, so it matches nothing); Graph's is
+/// `imapmsgid1:<Message-ID>` carries a `Message-ID` the submitted bytes hold
+/// (a relay may still add or replace it), and its `imaplocal1:` token, for a
+/// raw message or DKIM-signed draft that carried none, is unique to the send
+/// and matches nothing; Graph's is
 /// the pre-send draft id, which is not guaranteed to match anything sync
 /// later reports for the Sent copy; JMAP's is the id of an Email the response
 /// proved gone; Gmail generates a local token when the response id is empty.

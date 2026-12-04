@@ -12,7 +12,7 @@ use bifrost_types::compose::{
 use bifrost_types::container::FolderRole;
 use bifrost_types::ids::ObjectId;
 use bifrost_types::{AccountError, AccountFuture, AccountOperation, Application, DiagnosticText};
-use headers::{parse_draft_for_submission, restamp_draft_date};
+use headers::{finalize_draft, parse_draft_for_submission};
 mod headers;
 
 /// Memory budget for the one-shot full-message `BODY[]` fetch in
@@ -191,11 +191,14 @@ where
         // assembler hands back a distinct Bcc-bearing body when a Bcc is
         // present, else the two are identical and we reuse `raw`.
         let sent_body = rendered.sent_copy.unwrap_or(rendered.raw);
-        Ok(
-            append_to_sent_or_fallback(&account, sent_body.into(), save, &rendered.message_id)
-                .await
-                .with_recipients_not_accepted(not_accepted),
+        Ok(append_to_sent_or_fallback(
+            &account,
+            sent_body.into(),
+            save,
+            correlation(Some(&rendered.message_id), submission.default_from()),
         )
+        .await
+        .with_recipients_not_accepted(not_accepted))
     })
 }
 
@@ -232,11 +235,33 @@ pub(crate) fn send_raw_message(
         // verbatim caller bytes (Bcc header retained, the sender's record);
         // only `parsed.body` strips Bcc for the wire.
         let save = save_to_sent.unwrap_or_else(|| submission.save_to_sent_default());
-        Ok(
-            append_to_sent_or_fallback(&account, raw, save, &parsed.message_id)
-                .await
-                .with_recipients_not_accepted(not_accepted),
+        Ok(append_to_sent_or_fallback(
+            &account,
+            raw,
+            save,
+            correlation(parsed.message_id.as_deref(), submission.default_from()),
         )
+        .await
+        .with_recipients_not_accepted(not_accepted))
+    })
+}
+
+/// The receipt's correlation when no APPENDUID names the Sent copy.
+/// `imapmsgid1:<id>` only for a `Message-ID` the submitted bytes carry, so
+/// the token promises nothing the message does not hold. A message with
+/// none (a raw send, which is never rewritten, or a DKIM-signed draft) gets
+/// `imaplocal1:<fresh>`, a local token unique to this send that matches no
+/// message, the way Gmail mints one for an empty response id.
+fn correlation(
+    message_id: Option<&str>,
+    default_from: &bifrost_types::Address,
+) -> CorrelationToken {
+    CorrelationToken(match message_id {
+        Some(id) => format!("imapmsgid1:{id}"),
+        None => format!(
+            "imaplocal1:{}",
+            bifrost_mime::generate_message_id(default_from)
+        ),
     })
 }
 
@@ -252,19 +277,22 @@ pub(crate) fn draft_send(
         save_to_sent,
         origination_date,
         jiff::Timestamp::now,
+        bifrost_mime::generate_message_id,
     )
 }
 
-/// `draft_send` with the send-time clock injected, so a scripted test can
-/// match the restamped `Date` byte for byte. The clock is a callable, not a
-/// timestamp, so it is still read at the restamp site after the draft FETCH,
-/// exactly as production reads it.
+/// `draft_send` with the send-time clock and the `Message-ID` minter
+/// injected, so a scripted test can match the finalized `Date` and a
+/// stamped id byte for byte. Both are callables, not values, so they are
+/// still read at the finalization site after the draft FETCH, exactly as
+/// production reads them.
 pub(super) fn draft_send_with_clock(
     account: ImapAccount,
     draft: DraftHandle,
     save_to_sent: Option<bool>,
     origination_date: Option<std::time::SystemTime>,
     now: fn() -> jiff::Timestamp,
+    mint: fn(&bifrost_types::Address) -> String,
 ) -> AccountFuture<Result<SendReceipt, AccountError>> {
     Box::pin(async move {
         let _send_gate = account.send_gate.read().await;
@@ -293,7 +321,14 @@ pub(super) fn draft_send_with_clock(
         // An outbox replay keeps the time the user pressed Send. Both
         // the transmitted body and the Sent copy derive from these bytes.
         let date = origination_date.unwrap_or_else(now);
-        let raw: bytes::Bytes = restamp_draft_date(&raw, date, AccountOperation::DraftSend)?.into();
+        let raw: bytes::Bytes = finalize_draft(
+            &raw,
+            date,
+            submission.default_from(),
+            mint,
+            AccountOperation::DraftSend,
+        )?
+        .into();
 
         // Parse the draft headers to build the envelope: To/Cc/Bcc drive
         // RCPT TO, From/Sender drive MAIL FROM. The Bcc header is folded
@@ -315,9 +350,14 @@ pub(super) fn draft_send_with_clock(
         // `Bcc:` header (the sender's record of who was blind copied) -
         // only `parsed.body` (the transmitted bytes) strips it.
         let save = save_to_sent.unwrap_or_else(|| submission.save_to_sent_default());
-        let receipt = append_to_sent_or_fallback(&account, raw, save, &parsed.message_id)
-            .await
-            .with_recipients_not_accepted(not_accepted);
+        let receipt = append_to_sent_or_fallback(
+            &account,
+            raw,
+            save,
+            correlation(parsed.message_id.as_deref(), submission.default_from()),
+        )
+        .await
+        .with_recipients_not_accepted(not_accepted);
 
         // Discard the original draft. The draft is discarded even when the
         // Sent copy above was not filed: a submitted message left in Drafts,
@@ -357,9 +397,9 @@ pub(super) fn draft_send_with_clock(
 /// Append the raw message to the Sent folder when requested and a Sent
 /// role folder resolves. The receipt id is `SubmissionRef::Message` of the
 /// APPENDUID-derived `ObjectId` when the server surfaces one under UIDPLUS,
-/// else `SubmissionRef::Correlation` of the supplied `Message-ID`
-/// (`imapmsgid1:<Message-ID>`), which names no addressable IMAP object and
-/// is deliberately not an `ObjectId`. A failed APPEND after a
+/// else `SubmissionRef::Correlation` of the supplied token (see
+/// [`correlation`]), which names no addressable IMAP object and is
+/// deliberately not an `ObjectId`. A failed APPEND after a
 /// committed send is non-fatal: the send already succeeded, so we never
 /// re-drive SMTP. The receipt's `sent_copy` says what happened: an APPEND
 /// failure whose transmission evidence leaves its application unknown is
@@ -373,13 +413,9 @@ pub(super) async fn append_to_sent_or_fallback(
     account: &ImapAccount,
     raw: bytes::Bytes,
     save: bool,
-    fallback_message_id: &str,
+    correlation: CorrelationToken,
 ) -> SendReceipt {
-    let fallback = || {
-        SubmissionRef::Correlation(CorrelationToken(format!(
-            "imapmsgid1:{fallback_message_id}"
-        )))
-    };
+    let fallback = || SubmissionRef::Correlation(correlation.clone());
     let not_filed =
         |reason, detail| SendReceipt::new(fallback(), SentCopy::NotFiled { reason, detail });
     if !save {

@@ -461,13 +461,26 @@ face.
   Both fall back to ordinary polling. The `draft_send` draft FETCH
   (`account/compose/mod.rs`) now wakes too, but no transcript pins it: the
   scripted draft-send helper hard-codes its FETCH answer.
-- **No test pins an account clear's backfill-loss carry.**
-  `reset_account_for_schema_recovery` (`crates/sync/src/engine/writer/reset.rs`)
-  turns every outstanding discard request into a backfill purge mark, which a
-  committed clear forgets with the rows and a failed clear persists. The new
-  `engine/reset_loss_tests.rs` covers only the scope reset, and the failed-clear
-  tests in `engine/tests.rs` record no loss, so a failed clear that drops the
-  marks again (rows past the hole resumed on the next attachment) passes.
+- **No pass-level test pins a refused repair outcome publishing nothing.**
+  `run_repair_pass_observed` (`crates/sync/src/repair.rs`) refuses an outcome
+  of the wrong kind or a provably invalid region proof before collecting its
+  recovered ids, and routes it to `RepairResolution::Refused`. The test calls
+  `validate_outcome_shape` directly, so a dispatch that skipped the validator
+  and published the ids, or sent `Deferred` instead of `Refused`, passes.
+- **An IMAP DKIM-signed draft whose signature covers Bcc breaks on send.**
+  `draft_send` finalization leaves a `DKIM-Signature` draft verbatim, but the
+  SMTP copy still has its Bcc stripped (`strip_bcc_header` in
+  `crates/imap/src/account/compose/headers.rs`), which invalidates a signature
+  whose `h=` covers a present Bcc field. The same holds on the raw lane. Needs
+  a ruling: keep stripping (privacy wins, signature breaks), refuse such a
+  message, or send it with the Bcc field intact.
+- **IMAP and JMAP split a raw message's header block with separate helpers.**
+  `split_header_body` (`crates/imap/src/account/compose/headers.rs`) and
+  `raw_header_block` (`crates/jmap/src/sync/pim/submission.rs`) each find the
+  blank line before `HeaderMap::parse`, so the shared read-receipt rule can be
+  fed different header blocks for the same bytes if the two ever disagree on
+  mixed line endings. Not compared; a shared splitter in bifrost-mime would
+  remove the question.
 
 - **Coalesced acks can make an incomplete baseline durable.** A consumer that
   acknowledges a later change page without committing a walk's earlier pages

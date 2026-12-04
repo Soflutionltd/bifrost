@@ -620,7 +620,9 @@ pub fn generate_message_id(from: &Address) -> String {
         .address
         .rsplit_once('@')
         .map(|(_, domain)| sanitize_msg_id_domain(domain))
-        .filter(|domain| !domain.is_empty())
+        // A leading, trailing or doubled dot would leave the id outside
+        // `dot-atom-text`, malformed on the wire.
+        .filter(|domain| domain.split('.').all(|label| !label.is_empty()))
         .unwrap_or_else(|| "localhost".to_string());
     format!("bifrost.{nanos}.{sequence}@{domain}")
 }

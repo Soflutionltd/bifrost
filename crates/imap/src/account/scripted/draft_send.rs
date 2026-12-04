@@ -92,6 +92,74 @@ async fn draft_send_stamps_the_queued_origination_instant() {
     .expect("the SMTP transcript contains the queued instant, floored to seconds");
 }
 
+/// A read receipt saved as a draft goes out as the raw lane sends one:
+/// `MAIL FROM:<>` although it names its author, RCPT TO its own recipients
+/// including a folded Bcc, which leaves the payload whole.
+#[tokio::test]
+async fn draft_send_sends_a_saved_read_receipt_with_the_null_reverse_path() {
+    const RECEIPT: &str = "Date: Mon, 1 Jan 2001 00:00:00 +0000\r\n\
+        From: user@example.com\r\n\
+        To: a@example.com\r\n\
+        Bcc: b@example.com,\r\n \
+        c@example.com\r\n\
+        Message-ID: <mdn1@example.com>\r\n\
+        Content-Type: multipart/report; report-type=disposition-notification; boundary=x\r\n\
+        \r\n\
+        --x--\r\n";
+    const RECEIPT_ON_THE_WIRE: &str = "Date: Sun, 9 Sep 2001 01:46:40 +0000\r\n\
+        From: user@example.com\r\n\
+        To: a@example.com\r\n\
+        Message-ID: <mdn1@example.com>\r\n\
+        Content-Type: multipart/report; report-type=disposition-notification; boundary=x\r\n\
+        \r\n\
+        --x--\r\n";
+    let sent = draft_send_through(DraftScript {
+        saved: RECEIPT.to_owned(),
+        mail_from: "",
+        rcpts: &["a@example.com", "b@example.com", "c@example.com"],
+        ..DraftScript::plain(RECEIPT_ON_THE_WIRE.to_owned())
+    })
+    .await;
+    let receipt = sent.outcome.expect("the receipt was sent");
+    assert!(receipt.draft_discard.is_none());
+}
+
+/// A draft another client saved without a Message-ID is given one at
+/// finalization, and the same id is on the wire, in the Sent copy and in
+/// the receipt's correlation token.
+#[tokio::test]
+async fn draft_send_stamps_one_message_id_on_the_wire_the_sent_copy_and_the_receipt() {
+    const SAVED: &str = "From: user@example.com\r\n\
+        To: to@example.com\r\n\
+        Subject: hi\r\n\
+        \r\n\
+        body\r\n";
+    const FINALIZED: &str = "Date: Sun, 9 Sep 2001 01:46:40 +0000\r\n\
+        Message-ID: <stamped.user@example.com>\r\n\
+        From: user@example.com\r\n\
+        To: to@example.com\r\n\
+        Subject: hi\r\n\
+        \r\n\
+        body\r\n";
+    let sent = draft_send_through(DraftScript {
+        greeting_caps: "IMAP4rev1 LITERAL+ UIDPLUS",
+        save_to_sent: Some(true),
+        saved: SAVED.to_owned(),
+        sent_append: Some("OK filed"),
+        mint: |from| format!("stamped.{}", from.address),
+        ..DraftScript::plain(FINALIZED.to_owned())
+    })
+    .await;
+    let receipt = sent.outcome.expect("the message was sent");
+    assert_eq!(sent.appended.unwrap(), FINALIZED.as_bytes());
+    assert_eq!(
+        receipt.id,
+        bifrost_types::SubmissionRef::Correlation(bifrost_types::CorrelationToken(
+            "imapmsgid1:stamped.user@example.com".into()
+        ))
+    );
+}
+
 /// Without UIDPLUS, `draft_send` still discards: `UID SEARCH DELETED` finds
 /// only the draft just marked, so the plain EXPUNGE runs and the receipt is
 /// clean.

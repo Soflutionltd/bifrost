@@ -263,6 +263,7 @@ async fn draft_send_against(
             None,
             None,
             draft_send_clock,
+            bifrost_mime::generate_message_id,
         ),
     )
     .await
