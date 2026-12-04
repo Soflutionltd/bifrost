@@ -456,6 +456,61 @@ async fn deleting_a_folder_while_no_folder_cursor_is_registered_still_routes_the
     );
 }
 
+/// The engine's reader hands a deletion's pending mark over inside the
+/// request, so it holds exactly as long as the request is unhandled: through
+/// the queue, released when the request is dropped (the listener drops it
+/// after the purge), and released at once when the queue refuses the send.
+/// That the mark precedes the epoch bump is not observable from here.
+///
+/// Ablation: sending a plain `ScopeDeleted` leaves nothing pending.
+#[tokio::test]
+async fn a_deletion_stays_pending_until_its_request_is_handled_or_refused() {
+    let cursors = CursorRegistry::new();
+    let folder = bifrost_types::FolderId("Gone".into());
+    let scope = CursorScope::Folder(folder.clone());
+    put_folder_cursor(&cursors, &scope);
+    let membership = bifrost_types::MembershipScope::Folder(folder);
+    cursors.link_membership(membership.clone(), scope.clone());
+    let tokens = scope_tokens();
+    let deletions = Arc::new(PendingDeletions::default());
+    let (tx, mut rx) = mpsc::channel(4);
+    let reopen_tx = ReopenSender::supervisor_with_deletions(tx, Arc::clone(&deletions));
+    let control = lag_test_control();
+
+    apply_lifecycle_transition(
+        &cursors,
+        &control,
+        &tokens,
+        &reopen_tx,
+        ScopeLifecycle::Deleted(membership.clone()),
+    )
+    .await;
+    assert!(deletions.pending(&scope), "queued and unhandled");
+    let request = rx.try_recv().expect("deletion queued");
+    assert!(matches!(
+        &request,
+        crate::engine::supervisor::SupervisorRequest::Deletion { scope: sent, .. } if *sent == scope
+    ));
+    assert!(deletions.pending(&scope), "still unhandled while staged");
+    drop(request);
+    assert!(!deletions.pending(&scope), "handled");
+
+    drop(rx);
+    put_folder_cursor(&cursors, &scope);
+    apply_lifecycle_transition(
+        &cursors,
+        &control,
+        &tokens,
+        &reopen_tx,
+        ScopeLifecycle::Deleted(membership),
+    )
+    .await;
+    assert!(
+        !deletions.pending(&scope),
+        "a refused send releases its mark"
+    );
+}
+
 /// A shape a reattach's replacement topology dropped no longer
 /// authorizes creation, but deletion still reaches it: an establishment
 /// raised under the earlier model may still be queued or parked.

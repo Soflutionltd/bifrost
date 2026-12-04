@@ -12,6 +12,7 @@
 //! broadcast channel.
 
 pub mod changes;
+mod deletions;
 #[cfg(test)]
 mod disturbance_tests;
 pub mod fusion;
@@ -47,6 +48,7 @@ use crate::types::MultiplexerConfig;
 
 pub(crate) use crate::delivery::{ChangeDelivery, EventScope, MultiplexerEvent, PagePublisher};
 pub use changes::{ChangesEvent, drive_changes_stream};
+pub(crate) use deletions::{DeletionMark, PendingDeletions};
 pub use fusion::{FusionOutcome, InventoryFusion};
 pub use poll::{AdaptiveCadence, PollSchedule};
 

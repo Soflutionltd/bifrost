@@ -475,7 +475,11 @@ impl SyncEngine {
         // observation that the channel is bounded and the listener is serial
         // is not that evidence.
         let (reopen_tx, reopen_rx) = mpsc::channel::<SupervisorRequest>(16);
-        let worker_reopen = ReopenSender::supervisor(reopen_tx.clone());
+        let pending_deletions = Arc::new(crate::multiplexer::PendingDeletions::default());
+        let worker_reopen = ReopenSender::supervisor_with_deletions(
+            reopen_tx.clone(),
+            Arc::clone(&pending_deletions),
+        );
 
         let sink_target = crate::push::SinkTarget {
             ingress: Arc::clone(&ingress),
@@ -670,6 +674,7 @@ impl SyncEngine {
             backfill_capacity: self.config.backfill.lane_capacity,
             reopen_tx: reopen_tx.clone(),
             deferred_repairs: Arc::new(DeferredScopeRepairs::new()),
+            pending_deletions,
             deferred_schema_reset: Arc::new(DeferredSchemaReset::default()),
             scope_tokens: Arc::clone(&scope_tokens),
             push_health_tx,

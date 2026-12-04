@@ -154,6 +154,7 @@ impl Harness {
             backfill_capacity: 64,
             reopen_tx: mpsc::channel(8).0,
             deferred_repairs: Arc::new(DeferredScopeRepairs::new()),
+            pending_deletions: Arc::default(),
             scope_tokens: Arc::new(Mutex::new(HashMap::new())),
             push_health_tx: watch::channel(crate::push::health::PushHealth {
                 generation: crate::types::Incarnation::initial_generation(),

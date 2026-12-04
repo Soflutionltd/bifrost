@@ -126,6 +126,7 @@ pub(in crate::engine) async fn handle_schema_incompatible(
                     let walk_fence = ctx.coverage.scope_fence(&scope);
                     if ctx.cursors.lifecycle_epoch(&scope) != epoch
                         || ctx.cursors.snapshot(&scope).is_some()
+                        || scoped::deletion_pending(ctx, &scope)
                     {
                         continue;
                     }

@@ -176,6 +176,14 @@ pub(crate) fn current_scope_incarnation(
 #[derive(Debug)]
 pub(crate) enum SupervisorRequest {
     Worker(ReopenRequest),
+    /// The engine's own lifecycle reader's [`ReopenRequest::ScopeDeleted`],
+    /// carrying the deletion's pending mark, which the arm releases once the
+    /// deletion is handled. Until then every fresh establishment of the scope
+    /// declines (see [`crate::multiplexer::PendingDeletions`]).
+    Deletion {
+        scope: CursorScope,
+        mark: crate::multiplexer::DeletionMark,
+    },
     /// Establish `scope` unless it is already registered or a provider
     /// deletion moved its lifecycle epoch past `epoch` since the obligation
     /// was recorded. Raised by parked scope repairs and by the deferred
@@ -225,7 +233,13 @@ impl From<ReopenRequest> for SupervisorRequest {
 /// wrapped only once capacity is reserved, so a full or closed queue hands
 /// the original request back exactly as `mpsc::Sender` does.
 #[derive(Debug, Clone)]
-pub struct ReopenSender(Route);
+pub struct ReopenSender {
+    route: Route,
+    /// The attachment's pending-deletion witness, carried only by the sender
+    /// the engine hands its own lifecycle reader. A consumer-built sender has
+    /// no listener consuming deletions in this handshake, so it carries none.
+    deletions: Option<Arc<crate::multiplexer::PendingDeletions>>,
+}
 
 #[derive(Debug, Clone)]
 enum Route {
@@ -235,13 +249,64 @@ enum Route {
 
 impl From<mpsc::Sender<ReopenRequest>> for ReopenSender {
     fn from(sender: mpsc::Sender<ReopenRequest>) -> Self {
-        Self(Route::Worker(sender))
+        Self {
+            route: Route::Worker(sender),
+            deletions: None,
+        }
     }
 }
 
 impl ReopenSender {
     pub(crate) fn supervisor(sender: mpsc::Sender<SupervisorRequest>) -> Self {
-        Self(Route::Supervisor(sender))
+        Self {
+            route: Route::Supervisor(sender),
+            deletions: None,
+        }
+    }
+
+    /// [`Self::supervisor`], also marking every deletion the lifecycle reader
+    /// raises through it in `deletions`, which the listener's deletion arm
+    /// releases. See [`crate::multiplexer::PendingDeletions`].
+    pub(crate) fn supervisor_with_deletions(
+        sender: mpsc::Sender<SupervisorRequest>,
+        deletions: Arc<crate::multiplexer::PendingDeletions>,
+    ) -> Self {
+        Self {
+            route: Route::Supervisor(sender),
+            deletions: Some(deletions),
+        }
+    }
+
+    /// Mark a deletion of `scope` as pending, before the reader's local
+    /// retirement bumps its epoch; `None` where no listener consumes marks.
+    pub(crate) fn mark_deletion(
+        &self,
+        scope: &CursorScope,
+    ) -> Option<crate::multiplexer::DeletionMark> {
+        self.deletions
+            .as_ref()
+            .map(|deletions| deletions.mark(scope.clone()))
+    }
+
+    /// Send a deletion of `scope` carrying its `mark`, which then ends with the
+    /// request: released by the listener once handled, or here when the queue
+    /// refuses it or the send is cancelled. Without a mark it is a plain
+    /// [`ReopenRequest::ScopeDeleted`].
+    pub(crate) async fn send_deletion(
+        &self,
+        scope: CursorScope,
+        mark: Option<crate::multiplexer::DeletionMark>,
+    ) -> Result<(), ()> {
+        match (&self.route, mark) {
+            (Route::Supervisor(sender), Some(mark)) => sender
+                .send(SupervisorRequest::Deletion { scope, mark })
+                .await
+                .map_err(|_| ()),
+            (_, _) => self
+                .send(ReopenRequest::ScopeDeleted { scope })
+                .await
+                .map_err(|_| ()),
+        }
     }
 
     /// Wait for capacity, then enqueue `request`; `Err` hands it back when
@@ -251,7 +316,7 @@ impl ReopenSender {
         &self,
         request: ReopenRequest,
     ) -> Result<(), mpsc::error::SendError<ReopenRequest>> {
-        match &self.0 {
+        match &self.route {
             Route::Worker(sender) => sender.send(request).await,
             Route::Supervisor(sender) => match sender.reserve().await {
                 Ok(permit) => {
@@ -268,7 +333,7 @@ impl ReopenSender {
         &self,
         request: ReopenRequest,
     ) -> Result<(), mpsc::error::TrySendError<ReopenRequest>> {
-        match &self.0 {
+        match &self.route {
             Route::Worker(sender) => sender.try_send(request),
             Route::Supervisor(sender) => match sender.try_reserve() {
                 Ok(permit) => {
@@ -442,11 +507,11 @@ pub(super) async fn dispatch(
             )
             .await;
         }
-        // The epoch is read here, under the lock, not by
-        // the multiplexer: a deletion queued ahead of
-        // this request has bumped it by now, and one
-        // queued behind it bumps it later and retires
-        // what this establishes.
+        // The epoch is read here, under the lock, not by the multiplexer: a
+        // deletion queued ahead of this request has bumped it by now. One
+        // queued behind it has already been retired locally by the reader,
+        // whose pending mark `establish_if_absent` declines on, so the
+        // deleted folder is not established in the meantime.
         SupervisorRequest::Worker(ReopenRequest::ScopeCreated { scope }) => {
             let writer = reopen_ctx.writer();
             let recovery = reopen_ctx.recovery(&writer);
@@ -467,67 +532,79 @@ pub(super) async fn dispatch(
             reopen_ctx.park_followup(followup);
         }
         SupervisorRequest::Worker(ReopenRequest::ScopeDeleted { scope }) => {
-            // Keep retirement and its writer delete inside the same topology
-            // transaction as reattach. Otherwise a replacement can establish
-            // between them and lose its newly earned cursor to this delete.
-            let _guard = reopen_ctx.reopen_lock.lock().await;
-            // A repair or schema reset parked for this
-            // scope under a pause must not establish it
-            // after resume: the folder it was for is
-            // gone.
-            reopen_ctx.deferred_repairs.unpark(&scope);
-            reopen_ctx.deferred_schema_reset.unpark_scope(&scope);
-            // A cursor here was established after the
-            // deletion was raised: a `Created` whose
-            // repair was still queued ahead of this
-            // request on this same channel. Retire it
-            // exactly as the multiplexer retires a
-            // registered scope - epoch, fence, then
-            // registry, then the poll token - before
-            // purging its rows, or the rows would be
-            // deleted out from under a live cursor for
-            // a folder that no longer exists. The
-            // retirement runs unconditionally: this
-            // second epoch bump and fence raise is what
-            // revokes an establishment still in flight
-            // for the scope.
-            let registered = reopen_ctx.cursors.snapshot(&scope).is_some();
-            crate::multiplexer::retire_deleted_scope(
-                &reopen_ctx.cursors,
-                &reopen_ctx.control,
-                &scope,
-            );
-            if registered {
-                crate::multiplexer::cancel_scope_token(&reopen_ctx.scope_tokens, &scope);
-            }
-            // A provider-deleted folder retires its
-            // durable rows in full: change cursor and
-            // backfill rows, completion marker
-            // included. A surviving marker would make
-            // a folder recreated under the same id
-            // skip its cold-start walk entirely.
-            // A failure is only logged: what the deletion owes is recorded in
-            // the ledger's deletion-purge table, and the writer settles it
-            // before any later read or write of either lane of the scope. No
-            // retry is driven from here, and none is needed: a folder never
-            // recreated leaves inert rows behind a mark (storage only), and a
-            // recreated folder's own establishment settles the purge, its
-            // refused read parking a capacity-recheck restart that retries it.
-            // A retry here would also have to avoid re-running this
-            // unconditional deletion over a newer establishment's rows; the
-            // mark-gated settle cannot do that.
-            let writer = reopen_ctx.writer();
-            if let Err(error) = writer.reset_scope_for_deletion(scope.clone()).await {
-                tracing::warn!(
-                    target: "bifrost.sync.changes",
-                    account = ?reopen_ctx.account_id,
-                    scope = ?scope,
-                    error = %error,
-                    "failed to purge durable rows for a provider-deleted scope"
-                );
-            }
+            handle_deletion(reopen_ctx, scope, None).await;
+        }
+        SupervisorRequest::Deletion { scope, mark } => {
+            handle_deletion(reopen_ctx, scope, Some(mark)).await;
         }
     }
+}
+
+/// Retire and purge a provider-deleted scope, then release the deletion's
+/// pending `mark` while still holding the reopen lock, so no establishment
+/// dispatched after this one can precede the deletion it marks.
+async fn handle_deletion(
+    reopen_ctx: &SlotContext,
+    scope: CursorScope,
+    mark: Option<crate::multiplexer::DeletionMark>,
+) {
+    // Keep retirement and its writer delete inside the same topology
+    // transaction as reattach. Otherwise a replacement can establish
+    // between them and lose its newly earned cursor to this delete.
+    let guard = reopen_ctx.reopen_lock.lock().await;
+    // A repair or schema reset parked for this
+    // scope under a pause must not establish it
+    // after resume: the folder it was for is
+    // gone.
+    reopen_ctx.deferred_repairs.unpark(&scope);
+    reopen_ctx.deferred_schema_reset.unpark_scope(&scope);
+    // A cursor here was established after the deletion was raised:
+    // by a consumer-assembled reader's unmarked deletion, or by an
+    // establishment the pending mark does not cover (reattach
+    // discovery). Retire it
+    // exactly as the multiplexer retires a
+    // registered scope - epoch, fence, then
+    // registry, then the poll token - before
+    // purging its rows, or the rows would be
+    // deleted out from under a live cursor for
+    // a folder that no longer exists. The
+    // retirement runs unconditionally: this
+    // second epoch bump and fence raise is what
+    // revokes an establishment still in flight
+    // for the scope.
+    let registered = reopen_ctx.cursors.snapshot(&scope).is_some();
+    crate::multiplexer::retire_deleted_scope(&reopen_ctx.cursors, &reopen_ctx.control, &scope);
+    if registered {
+        crate::multiplexer::cancel_scope_token(&reopen_ctx.scope_tokens, &scope);
+    }
+    // A provider-deleted folder retires its
+    // durable rows in full: change cursor and
+    // backfill rows, completion marker
+    // included. A surviving marker would make
+    // a folder recreated under the same id
+    // skip its cold-start walk entirely.
+    // A failure is only logged: what the deletion owes is recorded in
+    // the ledger's deletion-purge table, and the writer settles it
+    // before any later read or write of either lane of the scope. No
+    // retry is driven from here, and none is needed: a folder never
+    // recreated leaves inert rows behind a mark (storage only), and a
+    // recreated folder's own establishment settles the purge, its
+    // refused read parking a capacity-recheck restart that retries it.
+    // A retry here would also have to avoid re-running this
+    // unconditional deletion over a newer establishment's rows; the
+    // mark-gated settle cannot do that.
+    let writer = reopen_ctx.writer();
+    if let Err(error) = writer.reset_scope_for_deletion(scope.clone()).await {
+        tracing::warn!(
+            target: "bifrost.sync.changes",
+            account = ?reopen_ctx.account_id,
+            scope = ?scope,
+            error = %error,
+            "failed to purge durable rows for a provider-deleted scope"
+        );
+    }
+    drop(mark);
+    drop(guard);
 }
 
 #[cfg(test)]

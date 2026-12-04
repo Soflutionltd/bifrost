@@ -25,6 +25,9 @@ pub(crate) struct AccountSlot {
     pub writer: std::sync::Mutex<Option<WriterHandle>>,
     pub subscriptions: Arc<SubscriptionRegistry>,
     pub deferred_repairs: Arc<DeferredScopeRepairs>,
+    /// Provider deletions the lifecycle reader raised that the reopen listener
+    /// has not handled yet; every fresh establishment of such a scope declines.
+    pub pending_deletions: Arc<crate::multiplexer::PendingDeletions>,
     pub scope_tokens: crate::multiplexer::ScopeTokens,
     pub backfill_capacity: usize,
     pub push_drain_wait: Duration,

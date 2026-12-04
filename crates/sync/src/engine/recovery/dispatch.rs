@@ -215,13 +215,32 @@ async fn handle_engine_directive(
             // restart dispatched under the lock lands either before the
             // sample, which then names what it left, or after it, which the
             // tail's checks see. See `tail_context`.
-            let sampled = {
+            //
+            // The account the restart targets is pinned under the same guard:
+            // the stamp's, or for an unstamped request the one installed now.
+            // `restart_account` reads an unstamped request's target when it
+            // starts, after this guard is released, so an explicit reattach
+            // landing in between would have made it restart the replacement
+            // while the tail still carried a scope sample from the account it
+            // replaced. Pinned, that reattach supersedes the request instead.
+            let (sampled, pinned) = {
                 let _reopen_guard = ctx.reopen_lock.lock().await;
                 if stale_generation(ctx) || stale_attribution(ctx, &EngineDirective::RestartAccount)
                 {
                     return RecoveryFollowUp::None;
                 }
-                match error.scope() {
+                let pinned = RecoveryContext {
+                    slot: ctx.slot,
+                    writer: ctx.writer,
+                    expected_generation: Some(
+                        ctx.expected_generation
+                            .unwrap_or_else(|| ctx.current.load().generation()),
+                    ),
+                    attributed: ctx.attributed.clone(),
+                    scope_presence: ctx.scope_presence,
+                    observed_schema_reset: ctx.observed_schema_reset,
+                };
+                let sampled = match error.scope() {
                     Some(ErrorScope::Cursor(scoped)) => {
                         let epoch = ctx.cursors.lifecycle_epoch(scoped);
                         Some((
@@ -233,7 +252,8 @@ async fn handle_engine_directive(
                         ))
                     }
                     _ => None,
-                }
+                };
+                (sampled, pinned)
             };
             // Only an account that actually restarted gets the warning and the
             // scope repair. `restart_account` declines a stale request (by
@@ -244,7 +264,10 @@ async fn handle_engine_directive(
             // cursor before it re-establishes; after an exhausted budget the
             // account is paused, the establishment is refused, and the deleted
             // scope would stay gone after resume.
-            let Some(installed) = restart_account(ctx).await else {
+            // The tail below keeps the request's own context: its authority is
+            // the generation this restart installed, not the pinned one the
+            // restart itself replaced.
+            let Some(installed) = restart_account(&pinned).await else {
                 return RecoveryFollowUp::None;
             };
             // Route the warning to the scope the downgrade is actually
@@ -381,14 +404,11 @@ async fn handle_engine_directive(
 /// apart: the cutover's own establishment, which the tail should bring
 /// forward, and a later one, which it should leave alone, look the same. That
 /// needs the cutover's disposition of the scope, which only the restart
-/// transaction knows; the tail restarts it as before. And the sample cannot
-/// see a provider deletion that bumped the epoch before it was taken: local
-/// retirement runs outside the reopen lock, before its `ScopeDeleted` reaches
-/// the listener. Sampled mid-retirement (new epoch, retiring cursor) or after
-/// it (new epoch, no cursor), the tail can find the scope cursorless at the
-/// sampled epoch and repair it, re-establishing a deleted scope; the
-/// deletion's `ScopeDeleted`, queued behind on the reopen channel, retires it
-/// again and purges what it wrote.
+/// transaction knows; the tail restarts it as before. The sample cannot see a
+/// provider deletion that bumped the epoch before it was taken (local
+/// retirement runs outside the reopen lock), but such a deletion is still
+/// pending until the listener handles its queued `ScopeDeleted`, and
+/// `repair_or_park` declines a pending deletion's scope.
 pub(super) fn tail_context<'a>(
     ctx: &RecoveryContext<'a>,
     scope: &CursorScope,
@@ -438,7 +458,8 @@ pub(super) fn tail_context<'a>(
 /// raises it again.
 ///
 /// `announce` is broadcast once the engine has taken the failure on: when the
-/// repair is admitted, or when the cursorless scope's obligation is parked.
+/// restart passes its recheck under the scope's owner, or when the cursorless
+/// scope's obligation is parked.
 /// A capacity park is installed here; a returned `ParkScope` is installed by
 /// the listener or absorbed by a `Restart` already parked at the same epoch,
 /// which serves it either way (a pending obligation at a newer epoch cannot
@@ -448,15 +469,20 @@ async fn repair_or_park(
     scope: CursorScope,
     announce: Option<bifrost_types::Warning>,
 ) -> RecoveryFollowUp {
-    let emit = |scope: &CursorScope| {
+    let emit = |scope: &CursorScope, announce: Option<bifrost_types::Warning>| {
         if let Some(warning) = announce {
             broadcast_warning(&ctx.delivery, Some(scope.clone()), warning);
         }
     };
     let epoch = repair_epoch(ctx, &scope);
+    // A folder the provider deleted is not restarted, nor its restart parked:
+    // the queued deletion retires and purges it.
+    if deletion_pending(ctx, &scope) {
+        return RecoveryFollowUp::None;
+    }
     if let Some(parked) = defer_or_park(ctx, &scope, epoch, ScopeRepair::Restart).await {
         if parked {
-            emit(&scope);
+            emit(&scope, announce);
         }
         return RecoveryFollowUp::None;
     }
@@ -466,12 +492,14 @@ async fn repair_or_park(
         }
         let followup = park_declined_restart(ctx, scope.clone(), epoch).await;
         if matches!(followup, RecoveryFollowUp::ParkScope { .. }) {
-            emit(&scope);
+            emit(&scope, announce);
         }
         return followup;
     };
-    emit(&scope);
-    restart_scope_admitted(ctx, scope, &activity).await;
+    // Announced by the restart once its owner-side recheck has decided it
+    // runs: a deletion or replacement landing while it waited for the owner
+    // declines it, and a declined repair is not one the engine took on.
+    restart_scope_admitted(ctx, scope, epoch, &activity, |scope| emit(scope, announce)).await;
     RecoveryFollowUp::None
 }
 

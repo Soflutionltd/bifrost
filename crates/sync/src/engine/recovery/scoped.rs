@@ -31,7 +31,10 @@ pub(crate) async fn establish_if_absent(
     // installs after it; one that installed first leaves the record behind,
     // inert while the scope is registered and discharged by its next
     // committed restart.
-    if ctx.cursors.lifecycle_epoch(&scope) != epoch || ctx.cursors.snapshot(&scope).is_some() {
+    if ctx.cursors.lifecycle_epoch(&scope) != epoch
+        || ctx.cursors.snapshot(&scope).is_some()
+        || deletion_pending(ctx, &scope)
+    {
         return RecoveryFollowUp::None;
     }
     if defer_scope_establishment(ctx, &scope, epoch, ScopeRepair::Restart).await {
@@ -126,6 +129,20 @@ pub(crate) async fn establish_if_absent(
     RecoveryFollowUp::None
 }
 
+/// Whether the lifecycle reader has raised a deletion of `scope` that the
+/// reopen listener has not handled yet. Every fresh establishment checks it
+/// after sampling the epoch it acts at, and declines while it holds: the
+/// folder is known deleted, and an epoch comparison cannot tell whether the
+/// deletion that moved the epoch was the last one queued. A deletion marked
+/// after the check bumps the epoch after it too, which the establishment's
+/// own later epoch rechecks see. An enqueued deletion's mark is released only
+/// by the listener, which runs one request at a time under the reopen lock
+/// every caller holds; one refused or cancelled before enqueue is released by
+/// the reader, and that deletion never reaches the listener at all.
+pub(super) fn deletion_pending(ctx: &RecoveryContext<'_>, scope: &CursorScope) -> bool {
+    ctx.pending_deletions.pending(scope)
+}
+
 /// Take `scope`'s establishment owner, preempting a deferred-attach walk as
 /// every recovery path under the reopen lock does; `None` on shutdown.
 async fn scope_owner(
@@ -186,7 +203,10 @@ pub(in crate::engine) async fn establish_without_reset(
         return establish_if_absent(ctx, scope, epoch).await;
     }
     let walk_fence = ctx.coverage.scope_fence(&scope);
-    if ctx.cursors.lifecycle_epoch(&scope) != epoch || ctx.cursors.snapshot(&scope).is_some() {
+    if ctx.cursors.lifecycle_epoch(&scope) != epoch
+        || ctx.cursors.snapshot(&scope).is_some()
+        || deletion_pending(ctx, &scope)
+    {
         return RecoveryFollowUp::None;
     }
     if defer_scope_establishment(ctx, &scope, epoch, repair).await {
@@ -376,7 +396,10 @@ async fn condemn_absent(
     // record inert, so none is written. Nor is one written once the request's
     // own attribution is lost (the incarnation it was about was replaced while
     // this waited for the owner): whoever replaced it owns the scope now.
-    if ctx.cursors.lifecycle_epoch(scope) != epoch || attribution_lost(ctx, scope) {
+    if ctx.cursors.lifecycle_epoch(scope) != epoch
+        || attribution_lost(ctx, scope)
+        || deletion_pending(ctx, scope)
+    {
         return false;
     }
     ctx.deferred_repairs.record_purge(scope.clone(), epoch);
@@ -443,15 +466,18 @@ pub(in crate::engine) fn begin_scope_repair(
 /// `SyncEvent::Terminated(last_error)` is broadcast for that scope, and the
 /// operator is alerted via `EngineNotice::EstablishRetryBudgetExhausted`. The
 /// other scopes keep running. (sync-D6, sync-D7)
+///
+/// `epoch` is the one the caller's admission checks ran at
+/// ([`repair_epoch`]), never a fresh read: for an unattributed request a
+/// provider deletion that bumped the epoch after those checks would otherwise
+/// be adopted, and the post-reset check below would pass against it.
 pub(in crate::engine) async fn restart_scope_admitted(
     ctx: &RecoveryContext<'_>,
     scope: CursorScope,
+    epoch: crate::cursor::LifecycleEpoch,
     activity: &SyncActivityGuard,
+    announce: impl FnOnce(&CursorScope),
 ) {
-    // The attributed epoch, not a fresh read: a provider deletion that bumped
-    // the epoch after the dispatch check but before this read would otherwise
-    // be adopted, and the post-reset check below would pass against it.
-    let epoch = repair_epoch(ctx, &scope);
     // Held across the delete and the reset, as `establish_if_absent` holds it:
     // between the two the scope has no cursor and its fence has not moved
     // yet, so a deferred-attach walk could otherwise install the condemned
@@ -461,10 +487,15 @@ pub(in crate::engine) async fn restart_scope_admitted(
     };
     // The request's own authority is checked last here, under the owner and
     // before the delete; the delete consumes it, and the continuation runs on
-    // the epoch and fence it established.
-    if attribution_lost(ctx, &scope) {
+    // the epoch and fence it established. A deletion or quarantine since the
+    // admission owns the scope, attributed or not.
+    if attribution_lost(ctx, &scope)
+        || ctx.cursors.lifecycle_epoch(&scope) != epoch
+        || deletion_pending(ctx, &scope)
+    {
         return;
     }
+    announce(&scope);
     ctx.cursors.delete(&scope);
     let purged = purge_for_restart(ctx, &scope, epoch).await;
     drop(owner);

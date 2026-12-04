@@ -492,16 +492,17 @@ async fn a_folder_deleted_and_recreated_during_a_pause_is_established_once() {
 }
 
 /// On a RUNNING account, a folder deleted while its `Created` repair is still
-/// queued on the reopen listener is established by that repair, and the
-/// deletion that follows on the same channel must retire the cursor, not only
-/// purge its rows. Purging alone left a live cursor for a deleted folder, its
-/// durable rows deleted out from under it.
+/// queued on the reopen listener is never established: the lifecycle reader
+/// marked the deletion pending before retiring the folder, and the queued
+/// repair declines while that mark holds. No cursor polls and no durable row
+/// is left for the deleted folder.
 ///
 /// Staged with the reopen lock: a parked `subscribe_push` holds it, so the
 /// `Created` repair queues behind it and the `Deleted` queues behind that.
 ///
-/// Ablation: dropping the arm's cursor retirement leaves the deleted folder's
-/// cursor polling after the deletion was handled.
+/// Ablation: dropping the pending check from `establish_if_absent` establishes
+/// the deleted folder (the deletion's own retirement then revokes it, so only
+/// the establishment count tells).
 #[tokio::test(start_paused = true)]
 async fn a_folder_deleted_while_its_repair_is_queued_leaves_no_live_cursor() {
     let id = AccountId("created-deleted-queued".to_owned());
@@ -560,8 +561,8 @@ async fn a_folder_deleted_while_its_repair_is_queued_leaves_no_live_cursor() {
     tokio::time::sleep(POLL_CADENCE_PASSED).await;
     assert_eq!(
         times_established(&account, &created_scope()),
-        1,
-        "the queued repair established the folder, or the race was never staged"
+        0,
+        "the queued repair established a folder whose deletion was pending"
     );
     let settled = polls.load(Ordering::SeqCst);
     tokio::time::sleep(POLL_CADENCE_PASSED).await;

@@ -213,10 +213,6 @@ async fn a_downgrade_tail_spares_a_scope_replaced_within_its_generation() {
     engine.detach(&id).await.expect("detach");
 }
 
-/// A downgrade whose account restart exhausts its budget changed nothing the
-/// user can see, so it is not announced: the account is paused instead, with
-/// its own notice.
-///
 /// A downgrade about a scope that had no cursor when it was dispatched, and
 /// that was quarantined before its trailing repair, must not
 /// establish the quarantined scope: the tail is attributed to the epoch read
@@ -285,7 +281,7 @@ async fn an_absent_tail_repair_leaves_a_cursor_installed_since_alone() {
     assert!(installed.is_some());
 
     let activity = scoped::begin_scope_repair(&ctx, &late).expect("running");
-    scoped::restart_scope_admitted(&ctx, late.clone(), &activity).await;
+    scoped::restart_scope_admitted(&ctx, late.clone(), epoch, &activity, |_| {}).await;
     drop(activity);
     assert_eq!(
         crate::engine::supervisor::current_scope_incarnation(&slot.cursors, &late),
@@ -383,6 +379,10 @@ async fn the_tail_context_expects_what_the_registry_shows_under_the_lock() {
     engine.detach(&id).await.expect("detach");
 }
 
+/// A downgrade whose account restart exhausts its budget changed nothing the
+/// user can see, so it is not announced: the account is paused instead, with
+/// its own notice.
+///
 /// Ablation: broadcasting the warning before `restart_account` announces it.
 #[tokio::test(start_paused = true)]
 async fn an_exhausted_downgrade_is_not_announced() {

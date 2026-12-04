@@ -323,13 +323,13 @@ pub(super) fn lifecycle_termination(error: &AccountError) -> LifecycleTerminatio
 /// Apply one `ScopeLifecycle` transition to the live registry, the poll
 /// tokens, and the engine's reopen channel.
 ///
-/// `Created` asks the engine (`ReopenRequest::ScopeCreated`) to
-/// establish the new scope's cursor unless it is already registered. `Deleted` cancels the poll task,
-/// drops the in-memory cursor, and raises `ReopenRequest::ScopeDeleted`
-/// so the engine purges the scope's DURABLE rows too - change cursor and
-/// backfill rows, completion marker included; without that, a folder
-/// recreated under the same id would find the old completion marker and
-/// skip its entire cold-start walk. `Renamed` across ids is the delete
+/// `Created` asks the engine (`ReopenRequest::ScopeCreated`) to establish the
+/// new scope's cursor unless it is already registered. `Deleted` marks the
+/// deletion pending, cancels the poll task, drops the in-memory cursor, and
+/// raises `ReopenRequest::ScopeDeleted` so the engine purges the scope's
+/// DURABLE rows too - change cursor and backfill rows, completion marker
+/// included; without that, a folder recreated under the same id would find
+/// the old completion marker and skip its entire cold-start walk. `Renamed` across ids is the delete
 /// half on the old id plus the create half on the new one, whose shapes
 /// are read before the delete; `Renamed` on one stable id is the create
 /// half alone.
@@ -381,6 +381,18 @@ pub(super) async fn apply_lifecycle_transition(
         // leave durable rows behind, and an unbounded buffer would be a
         // second queue. They delay the durable purge and the reader's next
         // pull, never the local retirement.
+        //
+        // Each deletion is marked pending before any retirement bumps an
+        // epoch, so an establishment queued ahead of the `ScopeDeleted` (a
+        // `ScopeCreated`, which reads the epoch only when the listener
+        // handles it) declines instead of reinstalling the deleted folder;
+        // see `PendingDeletions`. The mark travels in the request and ends
+        // with it, so a refused or cancelled send releases it here.
+        let marks: Vec<_> = indexed
+            .iter()
+            .chain(&unindexed)
+            .map(|scope| reopen_tx.mark_deletion(scope))
+            .collect();
         for scope in &indexed {
             // Registry first. `delete` cancels the scope's liveness token as
             // it drops the cursor, under one write lock, so there is no
@@ -401,10 +413,10 @@ pub(super) async fn apply_lifecycle_transition(
             cancel_scope_token(tokens, scope);
         }
         // The listener's `ScopeDeleted` arm retires each scope again, which
-        // revokes a cursor that work queued ahead of this request
-        // established after the retirement above.
-        for scope in indexed.into_iter().chain(unindexed) {
-            let _ = reopen_tx.send(ReopenRequest::ScopeDeleted { scope }).await;
+        // revokes a cursor that an establishment the mark does not cover
+        // installed after the retirement above.
+        for (scope, mark) in indexed.into_iter().chain(unindexed).zip(marks) {
+            let _ = reopen_tx.send_deletion(scope, mark).await;
         }
     }
 
@@ -421,8 +433,10 @@ pub(super) async fn apply_lifecycle_transition(
             // a fact about the server (the folder exists), and the
             // replacement's discovery may have run before the folder was
             // created. Deletion is ordered by the channel itself: a later
-            // `Deleted` queues its `ScopeDeleted` behind this request, and the
-            // listener reads the lifecycle epoch only when it handles it. An
+            // `Deleted` queues its `ScopeDeleted` behind this request, having
+            // marked it pending first, so the listener declines this request
+            // while that deletion is unhandled, and reads the lifecycle epoch
+            // only when it handles it. An
             // epoch read here would predate the listener's own bump for a
             // deletion queued ahead, and revoke a folder deleted and then
             // created again.

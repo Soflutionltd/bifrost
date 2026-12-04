@@ -4,6 +4,8 @@ use super::*;
 
 #[cfg(test)]
 mod attribution_tests;
+#[cfg(test)]
+mod deletion_tests;
 mod dispatch;
 #[cfg(test)]
 mod downgrade_tail_tests;
