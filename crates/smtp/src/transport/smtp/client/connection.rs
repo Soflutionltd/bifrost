@@ -336,17 +336,7 @@ impl SmtpConnection {
         email: &[u8],
         options: &SendOptions,
     ) -> Result<SendProgress, (Error, SendProgress)> {
-        let (mail_cmd, rcpt_cmds, progress) =
-            self.build_batch(Dialect::Smtp, from, recipients, email, options)?;
-        let pipelined = self.server_info().supports_pipelining();
-        let mut machine = core::BatchTransaction::batch(
-            mail_cmd,
-            rcpt_cmds,
-            pipelined,
-            core::BodyKind::Data,
-            progress,
-        );
-        self.drive(&mut machine, email)
+        self.send_batch(Dialect::Smtp, from, recipients, email, options)
     }
 
     /// Account-oriented LMTP multi-recipient send.
@@ -361,35 +351,34 @@ impl SmtpConnection {
         email: &[u8],
         options: &SendOptions,
     ) -> Result<SendProgress, (Error, SendProgress)> {
-        let (mail_cmd, rcpt_cmds, progress) =
-            self.build_batch(Dialect::Lmtp, from, recipients, email, options)?;
-        let mut machine = core::BatchTransaction::batch(
-            mail_cmd,
-            rcpt_cmds,
-            self.server_info.supports_pipelining(),
-            core::BodyKind::Data,
-            progress,
-        );
-        self.drive(&mut machine, email)
+        self.send_batch(Dialect::Lmtp, from, recipients, email, options)
     }
 
-    /// Local validation and command construction for a batch send, all of it
-    /// before `MAIL FROM` opens a transaction (see `build_envelope`).
-    #[allow(clippy::type_complexity)]
+    /// Local validation, command construction and framing choice for a batch
+    /// send, all of it before `MAIL FROM` opens a transaction (see
+    /// `build_envelope`), then the drive over the prepared payload.
     #[cfg(feature = "account-error")]
-    fn build_batch(
-        &self,
+    fn send_batch(
+        &mut self,
         protocol: Dialect,
         from: Option<Address>,
         recipients: Vec<SmtpBatchRecipient>,
         email: &[u8],
         options: &SendOptions,
-    ) -> Result<(Mail, Vec<Rcpt>, SendProgress), (Error, SendProgress)> {
-        super::envelope::EnvelopeBuilder {
+    ) -> Result<SendProgress, (Error, SendProgress)> {
+        let plan = super::envelope::EnvelopeBuilder {
             server_info: self.server_info(),
             encrypted: self.is_encrypted(),
         }
-        .build_batch(protocol, from, recipients, email, options)
+        .build_batch(protocol, from, recipients, email, options)?;
+        let mut machine = core::BatchTransaction::batch(
+            plan.mail,
+            plan.recipients,
+            self.server_info.supports_pipelining(),
+            plan.body,
+            plan.progress,
+        );
+        self.drive(&mut machine, &plan.payload)
     }
 
     /// Run a sans-I/O protocol machine to completion.

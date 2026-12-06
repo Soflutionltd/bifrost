@@ -2,6 +2,8 @@
 //! Commands are built before MAIL FROM opens a transaction, so local errors
 //! cannot return a connection to the pool with a half-open transaction.
 
+#[cfg(feature = "account-error")]
+use super::core::BodyKind;
 use super::smtp_data_size;
 #[cfg(feature = "account-error")]
 use crate::transport::smtp::batch::{SendProgress, SmtpBatchRecipient};
@@ -24,6 +26,8 @@ use crate::{
         },
     },
 };
+#[cfg(feature = "account-error")]
+use std::borrow::Cow;
 
 /// Whether a direct DATA send must go over BDAT instead: the message
 /// declares `binary` content, which needs BODY=BINARYMIME (RFC 3030 section
@@ -34,6 +38,18 @@ use crate::{
 /// refuses it.
 pub(super) fn needs_bdat(email: &[u8]) -> bool {
     bifrost_mime::scan_wire_requirements(email).is_ok_and(|wire| wire.binary)
+}
+
+/// A batch send ready for the wire: commands, recipient ledger, the body
+/// framing chosen from the server's capabilities, and the exact payload that
+/// framing writes (the bytes SIZE was computed from).
+#[cfg(feature = "account-error")]
+pub(super) struct BatchPlan<'e> {
+    pub(super) mail: Mail,
+    pub(super) recipients: Vec<Rcpt>,
+    pub(super) progress: SendProgress,
+    pub(super) body: BodyKind,
+    pub(super) payload: Cow<'e, [u8]>,
 }
 
 pub(super) struct EnvelopeBuilder<'a> {
@@ -60,17 +76,45 @@ impl EnvelopeBuilder<'_> {
         build_transaction_commands(envelope, mail_options, &rcpt_options)
     }
 
-    #[allow(clippy::type_complexity)]
+    /// Validate and build a batch send, choosing its body framing.
+    ///
+    /// A batch goes over `BDAT ... LAST` whenever the server advertises
+    /// CHUNKING (RFC 3030): no 354 round trip, no dot transparency, and the
+    /// only path that can carry BODY=BINARYMIME, so a binary attachment
+    /// reaches its recipients intact instead of being refused. Without
+    /// CHUNKING the batch keeps DATA and a binary message is refused before
+    /// MAIL FROM. The payload is prepared here, once, so SIZE and the bytes
+    /// written are the same bytes: a non-binary message lacking a final
+    /// CRLF gets one, as the DATA writer would have supplied, while a
+    /// binary one (by scan or by an explicit BODY=BINARYMIME) is sent
+    /// byte-exact.
     #[cfg(feature = "account-error")]
-    pub(super) fn build_batch(
+    pub(super) fn build_batch<'e>(
         &self,
         protocol: Dialect,
         from: Option<Address>,
         recipients: Vec<SmtpBatchRecipient>,
-        email: &[u8],
+        email: &'e [u8],
         options: &SendOptions,
-    ) -> Result<(Mail, Vec<Rcpt>, SendProgress), (Error, SendProgress)> {
+    ) -> Result<BatchPlan<'e>, (Error, SendProgress)> {
         let progress = SendProgress::new(protocol, recipients);
+        let bdat = self.server_info.supports_chunking();
+        let body = if bdat { BodyKind::Bdat } else { BodyKind::Data };
+        let binary = needs_bdat(email)
+            || options.mail_parameters().iter().any(|parameter| {
+                matches!(
+                    parameter,
+                    MailParameter::Body(MailBodyParameter::BinaryMime)
+                )
+            });
+        let payload: Cow<'e, [u8]> = if bdat && !binary && !email.ends_with(b"\r\n") {
+            let mut owned = Vec::with_capacity(email.len() + 2);
+            owned.extend_from_slice(email);
+            owned.extend_from_slice(b"\r\n");
+            Cow::Owned(owned)
+        } else {
+            Cow::Borrowed(email)
+        };
         let addresses: Vec<_> = progress.recipients.iter().map(|r| &r.address).collect();
         let rcpt_options_all = self.rcpt_options(&addresses, options).map_err(|error| {
             (
@@ -84,7 +128,7 @@ impl EnvelopeBuilder<'_> {
         let has_non_ascii =
             Envelope::addresses_need_smtputf8(from.iter().chain(addresses.iter().copied()));
         let mail_options = self
-            .mail_options(has_non_ascii, email, options, false)
+            .mail_options(has_non_ascii, &payload, options, bdat)
             .map_err(|error| {
                 (
                     error
@@ -108,7 +152,13 @@ impl EnvelopeBuilder<'_> {
         )
         .map_err(|e| (e, progress.clone()))?;
 
-        Ok((mail_cmd, rcpt_cmds, progress))
+        Ok(BatchPlan {
+            mail: mail_cmd,
+            recipients: rcpt_cmds,
+            progress,
+            body,
+            payload,
+        })
     }
 
     fn rcpt_options_single(
@@ -193,8 +243,8 @@ impl EnvelopeBuilder<'_> {
             // intact; DATA would expose it to line-oriented relays, so the
             // send is refused before MAIL FROM rather than corrupted.
             if !allow_binary_mime {
-                return Err(error::invalid_input(
-                    "a message declaring binary content needs BDAT with BODY=BINARYMIME, which this send path does not use",
+                return Err(error::feature_unsupported(
+                    "a message declaring binary content needs BDAT with BODY=BINARYMIME, but the server does not advertise CHUNKING",
                 ));
             }
             match options
@@ -683,7 +733,7 @@ mod tests {
                 id: BatchItemId("recipient".to_owned()),
                 address: envelope.to()[0].clone(),
             }];
-            let Ok((batch_mail, batch_rcpt, _)) = builder.build_batch(
+            let Ok(plan) = builder.build_batch(
                 protocol,
                 envelope.from().cloned(),
                 recipients,
@@ -692,8 +742,75 @@ mod tests {
             ) else {
                 panic!("valid options must build");
             };
-            assert_eq!(batch_mail, mail);
-            assert_eq!(batch_rcpt, rcpt);
+            assert_eq!(plan.mail, mail);
+            assert_eq!(plan.recipients, rcpt);
+            assert_eq!(plan.body, BodyKind::Data);
+            assert_eq!(&*plan.payload, body);
         }
+    }
+
+    #[test]
+    fn a_chunking_server_takes_the_batch_over_bdat_with_size_from_the_payload() {
+        let info = server("250-smtp.example\r\n250-CHUNKING\r\n250 SIZE\r\n");
+        let builder = EnvelopeBuilder {
+            server_info: &info,
+            encrypted: false,
+        };
+        let plan_for = |body: &'static [u8], options: &SendOptions| {
+            let recipients = vec![SmtpBatchRecipient {
+                id: BatchItemId("recipient".to_owned()),
+                address: envelope().to()[0].clone(),
+            }];
+            builder
+                .build_batch(
+                    Dialect::Smtp,
+                    envelope().from().cloned(),
+                    recipients,
+                    body,
+                    options,
+                )
+                .map_err(|(error, _)| error)
+        };
+        // Text without a final CRLF gets the one DATA would have supplied,
+        // and SIZE counts the bytes BDAT will write.
+        let plan = plan_for(b"Subject: x\r\n\r\nbody", &SendOptions::new()).unwrap();
+        assert_eq!(plan.body, BodyKind::Bdat);
+        assert_eq!(&*plan.payload, b"Subject: x\r\n\r\nbody\r\n");
+        assert_eq!(
+            plan.mail.to_string(),
+            "MAIL FROM:<sender@example.com> SIZE=20\r\n"
+        );
+        // An explicit BINARYMIME is byte-exact; it still needs the server
+        // to advertise BINARYMIME, which this one does not.
+        let error = plan_for(
+            b"body",
+            &SendOptions::new().mail_parameter(MailParameter::Body(MailBodyParameter::BinaryMime)),
+        );
+        assert!(error.is_err());
+        let info = server("250-smtp.example\r\n250-CHUNKING\r\n250-BINARYMIME\r\n250 SIZE\r\n");
+        let builder = EnvelopeBuilder {
+            server_info: &info,
+            encrypted: false,
+        };
+        let recipients = vec![SmtpBatchRecipient {
+            id: BatchItemId("recipient".to_owned()),
+            address: envelope().to()[0].clone(),
+        }];
+        let plan = builder
+            .build_batch(
+                Dialect::Smtp,
+                envelope().from().cloned(),
+                recipients,
+                b"body",
+                &SendOptions::new()
+                    .mail_parameter(MailParameter::Body(MailBodyParameter::BinaryMime)),
+            )
+            .map_err(|(error, _)| error)
+            .unwrap();
+        assert_eq!(&*plan.payload, b"body");
+        assert_eq!(
+            plan.mail.to_string(),
+            "MAIL FROM:<sender@example.com> SIZE=4 BODY=BINARYMIME\r\n"
+        );
     }
 }

@@ -127,9 +127,14 @@ pub(crate) struct SendProgress {
 enum SendPhase {
     Envelope,
     DataIssued,
+    /// Negative reply to the `DATA` command: a message refusal shared by
+    /// every accepted recipient, classified under `DataCommand`.
+    DataRefused(Response),
     BodyStarted,
     BodySent,
-    FinalReply(Response),
+    /// SMTP end-of-body reply, with the phase of the framing that produced
+    /// it (`DataFinal` for DATA, `BdatBody` for `BDAT ... LAST`).
+    FinalReply(SmtpCommandPhase, Response),
 }
 
 impl SendProgress {
@@ -203,8 +208,12 @@ impl SendProgress {
         self.phase = SendPhase::BodySent;
     }
 
-    pub(crate) fn set_data_response(&mut self, response: Response) {
-        self.phase = SendPhase::FinalReply(response);
+    pub(crate) fn set_data_refused(&mut self, response: Response) {
+        self.phase = SendPhase::DataRefused(response);
+    }
+
+    pub(crate) fn set_final_reply(&mut self, phase: SmtpCommandPhase, response: Response) {
+        self.phase = SendPhase::FinalReply(phase, response);
     }
 
     /// Build the `BatchOutcome<()>` from the recorded progress. Lane order
@@ -215,13 +224,28 @@ impl SendProgress {
         // An Outlook user may retry a send that never offered message content.
         // Derive that evidence here, even if an envelope exit forgot a mark call.
         let pre_body = matches!(self.phase, SendPhase::Envelope | SendPhase::DataIssued);
-        let smtp_final = match self.phase {
-            SendPhase::FinalReply(response) => Some(response),
-            _ => None,
+        let (data_refused, smtp_final) = match self.phase {
+            SendPhase::DataRefused(response) => (Some(response), None),
+            SendPhase::FinalReply(phase, response) => (None, Some((phase, response))),
+            _ => (None, None),
         };
         let ids: Vec<_> = self.recipients.iter().map(|r| r.id.clone()).collect();
         for rec in self.recipients {
             match rec.rcpt {
+                RcptProgress::Accepted if data_refused.is_some() => {
+                    // The server refused the message, not this address: an
+                    // enterprise user expects "message rejected" here. The
+                    // body was never offered; the refusal is the evidence.
+                    if let Some(resp) = &data_refused {
+                        let err = response_to_account_error(
+                            resp,
+                            &SmtpErrorContext::send(protocol),
+                            Some(SmtpCommandPhase::DataCommand),
+                            Some(SmtpTransmissionState::Acknowledged),
+                        );
+                        builder.push_failed(rec.id, with_recipient_text(err, &rec.address));
+                    }
+                }
                 RcptProgress::Accepted | RcptProgress::Pending if pre_body => {
                     let err = into_account_error(
                         super::error::connection("submission ended before the body write")
@@ -239,7 +263,7 @@ impl SendProgress {
                     // Uncertain). debug_assert! catches the bug in tests
                     // and the defensive partial-completion fallback keeps
                     // the lane from silently disappearing in release.
-                    if let Some(resp) = &smtp_final {
+                    if let Some((final_phase, resp)) = &smtp_final {
                         if resp.is_completion() {
                             builder.push_succeeded(rec.id, ());
                         } else if resp.is_intermediate() {
@@ -249,14 +273,13 @@ impl SendProgress {
                             );
                         } else {
                             // Negative final reply after a successful body
-                            // upload: classify under `DataFinal`, not
-                            // `DataBody`. A future phase-aware rule can
-                            // then distinguish a body-side transport drop
-                            // from a server-rejected final reply.
+                            // upload: classify under the framing's final
+                            // phase (`DataFinal`, or `BdatBody` since BDAT
+                            // has no distinct final phase), not `DataBody`.
                             let err = response_to_account_error(
                                 resp,
                                 &SmtpErrorContext::send(protocol),
-                                Some(SmtpCommandPhase::DataFinal),
+                                Some(*final_phase),
                                 Some(SmtpTransmissionState::Acknowledged),
                             );
                             builder.push_failed(rec.id, with_recipient_text(err, &rec.address));
@@ -515,6 +538,38 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_data_command_rejects_the_message_not_the_addresses() {
+        // A bare 550 to DATA refuses the message. Classified in the RCPT
+        // lane it would read as `NotFound(Mailbox)` - "address unknown" -
+        // against every accepted recipient. The RCPT-refused recipient keeps
+        // its own answer.
+        for protocol in [Dialect::Smtp, Dialect::Lmtp] {
+            let mut progress =
+                SendProgress::new(protocol, vec![recip("a", "a@x.com"), recip("b", "b@x.com")]);
+            progress.record_rcpt_accepted(0);
+            progress.record_rcpt_rejected(1, rcpt_reject_bare_550());
+            progress.set_data_refused(rcpt_reject_bare_550());
+
+            let outcome = progress.resolve();
+            assert_eq!(outcome.failed().len(), 2);
+            for failed in outcome.failed() {
+                let expect_mailbox = failed.item.0 == "b";
+                assert_eq!(
+                    matches!(
+                        failed.error.kind(),
+                        AccountErrorKind::NotFound(ResourceKind::Mailbox)
+                    ),
+                    expect_mailbox,
+                    "{protocol:?} lane {} got {:?}",
+                    failed.item.0,
+                    failed.error.kind()
+                );
+                assert!(!failed.error.recovery().requires_reconciliation());
+            }
+        }
+    }
+
+    #[test]
     fn validation_rejects_empty() {
         let items: Vec<BatchItem<Address>> = Vec::new();
         let account =
@@ -576,14 +631,17 @@ mod tests {
         let mut progress = SendProgress::new(Dialect::Smtp, vec![recip("a", "a@x.com")]);
         progress.record_rcpt_accepted(0);
         progress.set_body_started();
-        progress.set_data_response(Response::new(
-            Code::new(
-                Severity::PositiveIntermediate,
-                Category::MailSystem,
-                Detail::Four,
+        progress.set_final_reply(
+            SmtpCommandPhase::DataFinal,
+            Response::new(
+                Code::new(
+                    Severity::PositiveIntermediate,
+                    Category::MailSystem,
+                    Detail::Four,
+                ),
+                vec!["continue".to_owned()],
             ),
-            vec!["continue".to_owned()],
-        ));
+        );
         let outcome = progress.resolve();
         assert!(outcome.succeeded().is_empty());
         assert_eq!(outcome.uncertain().len(), 1);
@@ -599,7 +657,7 @@ mod tests {
         progress.record_rcpt_accepted(1);
         progress.set_body_started();
         progress.set_body_finished();
-        progress.set_data_response(positive_data_final());
+        progress.set_final_reply(SmtpCommandPhase::DataFinal, positive_data_final());
 
         let outcome = progress.resolve();
         assert_eq!(outcome.succeeded().len(), 2);
@@ -622,7 +680,7 @@ mod tests {
         progress.record_rcpt_accepted(2);
         progress.set_body_started();
         progress.set_body_finished();
-        progress.set_data_response(positive_data_final());
+        progress.set_final_reply(SmtpCommandPhase::DataFinal, positive_data_final());
 
         let outcome = progress.resolve();
         assert_eq!(outcome.succeeded().len(), 2);
@@ -659,7 +717,7 @@ mod tests {
         progress.record_rcpt_accepted(1);
         progress.set_body_started();
         progress.set_body_finished();
-        progress.set_data_response(negative_data_final());
+        progress.set_final_reply(SmtpCommandPhase::DataFinal, negative_data_final());
 
         let outcome = progress.resolve();
         assert_eq!(outcome.failed().len(), 2);
@@ -697,7 +755,7 @@ mod tests {
         progress.record_rcpt_accepted(1);
         progress.set_body_started();
         progress.set_body_finished();
-        progress.set_data_response(positive_data_final());
+        progress.set_final_reply(SmtpCommandPhase::DataFinal, positive_data_final());
 
         let outcome = progress.resolve();
         assert_eq!(outcome.failed().len(), 1);
@@ -852,7 +910,7 @@ mod tests {
         progress.record_rcpt_accepted(0);
         progress.set_body_started();
         progress.set_body_finished();
-        progress.set_data_response(negative_data_final());
+        progress.set_final_reply(SmtpCommandPhase::DataFinal, negative_data_final());
 
         let outcome = progress.resolve();
         assert_eq!(outcome.failed().len(), 1);

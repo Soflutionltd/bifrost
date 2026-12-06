@@ -246,21 +246,30 @@ enum RecipientStatus {
 pub(super) struct TransactionProgress {
     recipients: Vec<RecipientStatus>,
     phase: TransactionPhase,
+    // Only the batch projection reads these: the direct projections report a
+    // DATA refusal and a final reply through their own error path.
+    #[cfg_attr(not(feature = "account-error"), allow(dead_code))]
+    body: BodyKind,
 }
 
 enum TransactionPhase {
     Envelope,
     DataIssued,
+    /// A negative reply to the `DATA` command. It refuses the message, not
+    /// any recipient: RCPT answers stay as the server gave them, and the
+    /// accepted recipients resolve against this reply. No body was offered.
+    DataRefused(#[cfg_attr(not(feature = "account-error"), allow(dead_code))] Response),
     BodyStarted,
     BodySent,
     FinalReply(Response),
 }
 
 impl TransactionProgress {
-    fn new(count: usize) -> Self {
+    fn new(count: usize, body: BodyKind) -> Self {
         Self {
             recipients: vec![RecipientStatus::Pending; count],
             phase: TransactionPhase::Envelope,
+            body,
         }
     }
 
@@ -382,9 +391,12 @@ impl Projection for BatchProgress {
         match wire.phase {
             TransactionPhase::Envelope => {}
             TransactionPhase::DataIssued => progress.set_data_issued(),
+            TransactionPhase::DataRefused(response) => progress.set_data_refused(response),
             TransactionPhase::BodyStarted => progress.set_body_started(),
             TransactionPhase::BodySent => progress.set_body_finished(),
-            TransactionPhase::FinalReply(response) => progress.set_data_response(response),
+            TransactionPhase::FinalReply(response) => {
+                progress.set_final_reply(wire.body.final_phase(), response);
+            }
         }
         if let Err(failure) = result {
             let error = failure.into_error();
@@ -517,7 +529,7 @@ impl<P: Projection> Transaction<P> {
         projection: P,
     ) -> Self {
         Self {
-            progress: Some(TransactionProgress::new(recipients.len())),
+            progress: Some(TransactionProgress::new(recipients.len(), body)),
             mail,
             recipients,
             dialect,
@@ -609,11 +621,11 @@ impl<P: Projection> Transaction<P> {
     ) -> Step<P::Output> {
         let closing = closing_channel(&response);
         let result = if P::BATCH && phase == SmtpCommandPhase::DataCommand {
-            for status in &mut self.progress().recipients {
-                if matches!(status, RecipientStatus::Accepted) {
-                    *status = RecipientStatus::Rejected(response.clone());
-                }
-            }
+            // An enterprise user whose message the server refused at DATA
+            // expects to read "message rejected" against each recipient,
+            // not "address unknown": the refusal is recorded once, as the
+            // transaction's message reply, and the RCPT answers stand.
+            self.progress().phase = TransactionPhase::DataRefused(response);
             Ok(())
         } else {
             Err(PhasedError::new(
@@ -904,6 +916,13 @@ impl<P: Projection> ProtocolMachine for Transaction<P> {
             TransactionStage::DataReply => match outcome {
                 OpOutcome::Failed(error) => self.abort_with(SmtpCommandPhase::DataCommand, error),
                 OpOutcome::Reply(response) if response.has_code(354) => self.start_body(),
+                // Only 354 admits the body. A 2yz or other 3yz is no answer
+                // to DATA; treating it as a refusal (or, worse, a delivery)
+                // would invent an outcome for a body that was never offered.
+                OpOutcome::Reply(response) if response.is_positive() => self.abort_with(
+                    SmtpCommandPhase::DataCommand,
+                    error::parse("unexpected positive reply to DATA"),
+                ),
                 OpOutcome::Reply(response) => {
                     self.rejection(SmtpCommandPhase::DataCommand, response, true)
                 }

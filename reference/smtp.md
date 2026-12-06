@@ -669,9 +669,26 @@ A negative reply to the DATA end-of-data terminator follows the same rule from
 the other end. The peer read the whole message and refused it, so the
 transaction is complete (RFC 5321 4.1.1.4), there is nothing to reset, and the
 connection stays reusable: `DirectSmtp` finishes with the status error and no
-abort, and the batch projection (whose public send APIs use DATA) records the reply through
-`set_data_response` after recording body completion at the write boundary and finishes `Ok(progress)`, so
+abort, and the batch projection records the reply through
+`set_final_reply` (with the framing's final phase) after recording body completion at the write boundary and finishes `Ok(progress)`, so
 `resolve` fans it out as `DataFinal` `failed` lanes carrying `Acknowledged`.
+
+A negative reply to the `DATA` command itself refuses the message, not any
+recipient. The batch projection records it once, as the transaction's
+`DataRefused` reply, leaving every RCPT answer as the server gave it, and
+`resolve` fails each accepted recipient with it classified under
+`DataCommand` with `Acknowledged` evidence. An enterprise user whose message
+the server refused expects to read "message rejected" against each recipient,
+not "address unknown": classified in the `RcptTo` lane, a bare 550 to DATA
+became `NotFound(Mailbox)` on every accepted recipient. A recipient refused
+at RCPT keeps its own answer. The transaction is reset (aborted on a 421).
+Only 354 admits the body: any other positive reply to `DATA` is a protocol
+violation that aborts under `DataCommand` with `Unsent` evidence on every
+projection, rather than being recorded as a refusal or a delivery for a body
+never offered. Pinned by
+`a_refused_batch_data_command_rejects_the_message_not_the_addresses` and
+`a_positive_non_354_data_reply_claims_no_delivery` (both halves) and the
+resolver test `a_refused_data_command_rejects_the_message_not_the_addresses`.
 Routing it through the transport-failure arm instead put every accepted
 recipient in the `uncertain` lane - asking the caller to reconcile a delivery
 the server had explicitly refused - and aborted a healthy connection. An I/O failure, parse failure or intermediate reply at that boundary aborts. Pinned in both halves by
@@ -689,7 +706,8 @@ aborting unless the peer acknowledges the reset. Finishing it the DATA way
 parked the connection `Ok` inside a transaction a strict server still considers
 open, and the next checkout's `MAIL FROM` drew `503 bad sequence`.
 `a_rejected_bdat_last_resets_the_transaction_before_the_connection_is_reused`
-pins it in both halves.
+pins it in both halves. The batch projection takes the same reset for a
+rejected `BDAT ... LAST`, and its lanes resolve under `BdatBody`.
 
 Outside the LMTP per-recipient final drain, one reply overrides those
 transaction boundary decisions: `421`
@@ -794,9 +812,9 @@ addresses; hostile values fail before either command is written.
 
 ## BDAT
 
-Explicit via `send_raw_bdat` / `send_raw_bdat_with_options`, and automatic for a message that declares `binary` content: the direct DATA entry points (`send`, `send_raw`, `send_raw_with_options`, SMTP and LMTP, sync and async, so the typed `Transport::send` / `AsyncTransport::send` too) switch to BDAT with `BODY=BINARYMIME` when the bytes declare `Content-Transfer-Encoding: binary` anywhere in their exposed MIME structure. A user sending a binary attachment expects it to arrive intact and does not care which command carried it, so the switch is silent; without `CHUNKING` or `BINARYMIME` the send is refused before `MAIL FROM`, never downgraded to DATA. Every other message keeps DATA by default. BDAT requires `CHUNKING` to be advertised.
+Explicit via `send_raw_bdat` / `send_raw_bdat_with_options`, and automatic for a message that declares `binary` content: the direct DATA entry points (`send`, `send_raw`, `send_raw_with_options`, SMTP and LMTP, sync and async, so the typed `Transport::send` / `AsyncTransport::send` too) switch to BDAT with `BODY=BINARYMIME` when the bytes declare `Content-Transfer-Encoding: binary` anywhere in their exposed MIME structure. A user sending a binary attachment expects it to arrive intact and does not care which command carried it, so the switch is silent; without `CHUNKING` or `BINARYMIME` the send is refused before `MAIL FROM`, never downgraded to DATA. Every other message on the direct entry points keeps DATA by default. BDAT requires `CHUNKING` to be advertised.
 
-The batch path (`send_raw_batch_with_options`, `Submission::submit`) has no BDAT entry point, so it refuses a binary-declaring message before `MAIL FROM` instead of corrupting it over DATA. The renderer never emits `binary`, so only caller-supplied raw bytes reach that refusal.
+The batch path (`send_raw_batch_with_options`, `Submission::submit`, SMTP and LMTP, sync and async) chooses its framing from the server: whenever `CHUNKING` is advertised it sends one `BDAT n LAST` (no 354 round trip, no dot transparency, and the only framing that carries BODY=BINARYMIME, so a binary attachment arrives intact); without it, DATA. `EnvelopeBuilder::build_batch` makes that choice before `MAIL FROM` and returns a `BatchPlan` holding the framing and the exact payload, from which both SIZE and the written bytes come. A non-binary message lacking a final CRLF gets the CRLF the DATA writer would have supplied; a binary one (declared in the bytes, or by an explicit `BODY=BINARYMIME`) is sent byte-exact. Interior line endings are untouched on either framing. Without `CHUNKING` a binary-declaring message is refused before `MAIL FROM` naming CHUNKING; with `CHUNKING` but no `BINARYMIME`, naming BINARYMIME. Pinned by `a_batch_to_a_chunking_server_goes_over_bdat`, `a_binary_message_is_refused_on_the_batch_path_before_mail_from_without_chunking` and `a_chunking_server_takes_the_batch_over_bdat_with_size_from_the_payload`.
 
 ## Requirements read off the message bytes
 
@@ -1471,9 +1489,9 @@ into lanes would mean returning `Ok(progress)` for a request that never reached
 the peer, which is a worse lie than the lost diagnostics. Both arms carry a
 comment saying so.
 
-`batch.rs` `SendProgress::resolve` is the per-recipient lane resolver. LMTP `DATA`-command negative replies route through `mark_accepted_rejected_with_response` so accepted recipients become per-recipient `Failed` lanes - never a batch-level `Err` (the previous shape let the engine resend the entire non-idempotent `Send` after the server rejected it). DATA-final-negative replies tag `SmtpCommandPhase::DataFinal`,
+`batch.rs` `SendProgress::resolve` is the per-recipient lane resolver. SMTP and LMTP `DATA`-command negative replies are recorded through `set_data_refused`, so accepted recipients become per-recipient `Failed` lanes classified under `DataCommand` - never a batch-level `Err` (the previous shape let the engine resend the entire non-idempotent `Send` after the server rejected it). DATA-final-negative replies tag `SmtpCommandPhase::DataFinal` (`BdatBody` for a batch over BDAT),
 and that arm is live rather than latent: `BatchTransaction` records a negative
-end-of-data reply through `set_data_response` exactly as it records a positive
+end-of-data reply through `set_final_reply` exactly as it records a positive
 one (see "PIPELINING"), so `DataFinal` is a phase a driver actually produces.
 Those lanes derive as a PERMANENT refusal: an SMTP 5xx is RFC 5321's permanent
 negative completion, and `bifrost-types`' `derive_server` reads the error's

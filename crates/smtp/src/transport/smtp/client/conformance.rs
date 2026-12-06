@@ -2441,15 +2441,12 @@ async fn a_binary_message_is_refused_before_mail_from_without_binarymime() {
 }
 
 #[tokio::test]
-async fn a_binary_message_is_refused_on_the_batch_path_before_mail_from() {
+async fn a_binary_message_is_refused_on_the_batch_path_before_mail_from_without_chunking() {
     let message = b"Subject: test\r\nContent-Transfer-Encoding: binary\r\n\r\na\0b";
     for &adapter in ADAPTERS {
         let hello = ClientId::Domain("client.example".to_owned());
         let transcript = Transcript::new("220 smtp.example\r\n")
-            .expect(
-                HELLO,
-                "250-smtp.example\r\n250-CHUNKING\r\n250 BINARYMIME\r\n",
-            )
+            .expect(HELLO, "250-smtp.example\r\n250 BINARYMIME\r\n")
             .expect("NOOP\r\n", "250 ok\r\n");
         let batch = vec![SmtpBatchRecipient {
             id: BatchItemId("item-0".to_owned()),
@@ -2468,7 +2465,165 @@ async fn a_binary_message_is_refused_on_the_batch_path_before_mail_from() {
             )
             .await
             .expect_err("a binary message must not go over batch DATA");
-        assert!(error.to_string().contains("BINARYMIME"), "{error}");
+        assert!(error.to_string().contains("CHUNKING"), "{error}");
+        assert!(connection.test_connected().await);
+        transcript.assert_exhausted();
+    }
+}
+
+/// A batch to a CHUNKING server goes over `BDAT ... LAST`: a binary message
+/// byte-exact with BODY=BINARYMIME, a text message without a final CRLF with
+/// the CRLF DATA would have supplied, both without dot transparency.
+#[tokio::test]
+async fn a_batch_to_a_chunking_server_goes_over_bdat() {
+    let binary = b"Subject: test\r\nContent-Transfer-Encoding: binary\r\n\r\n.a\0b".as_slice();
+    let text = b"Subject: test\r\n\r\n.line".as_slice();
+    for &adapter in ADAPTERS {
+        for (message, mail, sent) in [
+            (
+                binary,
+                "MAIL FROM:<sender@example.com> BODY=BINARYMIME\r\n",
+                binary.to_vec(),
+            ),
+            (
+                text,
+                "MAIL FROM:<sender@example.com>\r\n",
+                [text, b"\r\n"].concat(),
+            ),
+        ] {
+            let hello = ClientId::Domain("client.example".to_owned());
+            let transcript = Transcript::new("220 smtp.example\r\n")
+                .expect(
+                    HELLO,
+                    "250-smtp.example\r\n250-CHUNKING\r\n250 BINARYMIME\r\n",
+                )
+                .expect(mail, "250 sender ok\r\n")
+                .expect(
+                    "RCPT TO:<recipient@example.com>\r\n",
+                    "250 recipient ok\r\n",
+                )
+                .expect(format!("BDAT {} LAST\r\n", sent.len()), "")
+                .expect(sent.clone(), "250 queued\r\n");
+            let batch = vec![SmtpBatchRecipient {
+                id: BatchItemId("item-0".to_owned()),
+                address: "recipient@example.com".parse().unwrap(),
+            }];
+            let mut connection =
+                Connection::from_transcript(adapter, transcript.clone(), &hello, Dialect::Smtp)
+                    .await
+                    .unwrap();
+            let outcome = connection
+                .send_smtp_batch(
+                    Some("sender@example.com".parse().unwrap()),
+                    batch,
+                    message,
+                    &SendOptions::default(),
+                )
+                .await
+                .expect("the batch completes")
+                .resolve();
+            assert_eq!(outcome.succeeded().len(), 1);
+            transcript.assert_exhausted();
+        }
+    }
+}
+
+/// Only 354 admits the body. A 250 to `DATA` is no answer for a body that was
+/// never offered: no lane may read as delivered, the evidence is `Unsent`
+/// (safe to resend), and the confused stream is retired.
+#[tokio::test]
+async fn a_positive_non_354_data_reply_claims_no_delivery() {
+    for &adapter in ADAPTERS {
+        let hello = ClientId::Domain("client.example".to_owned());
+        let transcript = Transcript::new("220 smtp.example\r\n")
+            .expect(HELLO, "250 smtp.example\r\n")
+            .expect("MAIL FROM:<sender@example.com>\r\n", "250 sender ok\r\n")
+            .expect("RCPT TO:<first@example.com>\r\n", "250 first ok\r\n")
+            .expect("DATA\r\n", "250 sure\r\n");
+        let batch = vec![SmtpBatchRecipient {
+            id: BatchItemId("item-0".to_owned()),
+            address: "first@example.com".parse().unwrap(),
+        }];
+        let mut connection =
+            Connection::from_transcript(adapter, transcript.clone(), &hello, Dialect::Smtp)
+                .await
+                .unwrap();
+        let outcome = connection
+            .send_smtp_batch(
+                Some("sender@example.com".parse().unwrap()),
+                batch,
+                b"body",
+                &SendOptions::default(),
+            )
+            .await
+            .expect("a recipient-attributed failure, not a batch-level one")
+            .resolve();
+        assert!(outcome.succeeded().is_empty());
+        assert!(outcome.uncertain().is_empty());
+        assert_eq!(outcome.failed().len(), 1);
+        let error = &outcome.failed()[0].error;
+        assert!(!error.recovery().requires_reconciliation());
+        // Not a refusal the server gave: the positive reply must not be
+        // recorded as an acknowledged rejection of the message.
+        assert!(
+            error.chain().iter().any(|cause| matches!(cause,
+                bifrost_types::Cause::Attempt(attempt)
+                    if attempt.transmission_state == bifrost_types::TransmissionState::Unsent
+            )),
+            "{error:?}"
+        );
+        assert!(!connection.test_connected().await);
+        transcript.assert_exhausted();
+    }
+}
+
+/// A negative reply to `DATA` refuses the message. Every accepted recipient
+/// fails with that refusal classified as a message rejection, never as a
+/// mailbox rejection; a recipient refused at RCPT keeps its own answer; and
+/// the transaction is reset so the connection stays usable.
+#[tokio::test]
+async fn a_refused_batch_data_command_rejects_the_message_not_the_addresses() {
+    use bifrost_types::error::{AccountErrorKind, ResourceKind};
+    for &adapter in ADAPTERS {
+        let hello = ClientId::Domain("client.example".to_owned());
+        let transcript = Transcript::new("220 smtp.example\r\n")
+            .expect(HELLO, "250 smtp.example\r\n")
+            .expect("MAIL FROM:<sender@example.com>\r\n", "250 sender ok\r\n")
+            .expect("RCPT TO:<first@example.com>\r\n", "250 first ok\r\n")
+            .expect("RCPT TO:<second@example.com>\r\n", "550 no such user\r\n")
+            .expect("DATA\r\n", "550 not now\r\n")
+            .expect("RSET\r\n", "250 reset\r\n")
+            .expect("NOOP\r\n", "250 ok\r\n");
+        let batch = ["first@example.com", "second@example.com"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, address)| SmtpBatchRecipient {
+                id: BatchItemId(format!("item-{index}")),
+                address: address.parse().unwrap(),
+            })
+            .collect();
+        let mut connection =
+            Connection::from_transcript(adapter, transcript.clone(), &hello, Dialect::Smtp)
+                .await
+                .unwrap();
+        let outcome = connection
+            .send_smtp_batch(
+                Some("sender@example.com".parse().unwrap()),
+                batch,
+                b"body",
+                &SendOptions::default(),
+            )
+            .await
+            .expect("an answered transaction is not a batch-level failure")
+            .resolve();
+        assert_eq!(outcome.failed().len(), 2);
+        for failed in outcome.failed() {
+            let mailbox = matches!(
+                failed.error.kind(),
+                AccountErrorKind::NotFound(ResourceKind::Mailbox)
+            );
+            assert_eq!(mailbox, failed.item.0 == "item-1", "{:?}", failed.error);
+        }
         assert!(connection.test_connected().await);
         transcript.assert_exhausted();
     }
