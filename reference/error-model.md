@@ -1125,6 +1125,11 @@ retry from per-target evidence. The resulting `AfterObservation` governs the
 operation's duplicate risk only; it does not authorize resending to a target
 whose own leg refused.
 
+Across providers, unknown submission acceptance returns `Err`. An enterprise
+Outlook user needs an actionable error when acceptance is unknown. A
+`SendReceipt` would signal success. Revisit only if a consumer requires a
+distinct "maybe sent" receipt state in its UI.
+
 Scalar projection first preserves auth/permission remediation barriers, since
 observation cannot replace user action and terminal advice authorizes no replay.
 It then projects the first directive (all remain in the plan), but only when no

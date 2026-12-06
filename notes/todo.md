@@ -75,7 +75,6 @@ Re-verify each item against the code as usual.
 - **BUG-683:** refuse a References entry containing whitespace, on every
   provider's References writer, not only Graph's.
 - **BUG-743:** skipped, still open.
-- **"Maybe sent":** stays `Err`; no `Ok` uncertain receipt state.
 - **JMAP `draft_send` declined Sent copy:** deferred.
 - **Graph scheduled-send cancel/reschedule (and BUG-262):** deferred.
 
@@ -217,13 +216,6 @@ by the yardstick, then build.
   from another EWS call (the recurring master's `StartTimeZone`).
 
 ### Error model and published surface
-
-- **Whether "maybe sent" becomes an `Ok` receipt state for all providers.**
-  Today every provider returns `Err` for a send of unknown acceptance (IMAP's
-  SMTP facade with a per-recipient target-local partial-commit record, Graph
-  through `send_progress_error`). An `Ok` "acceptance uncertain" receipt would
-  be a cross-provider `SendReceipt` change; unbuilt unless the consumer wants
-  that UI state.
 
 - **JMAP `draft_send` cannot honour a declined Sent copy.** The per-call
   `save_to_sent = Some(false)` is a documented provider limit on JMAP

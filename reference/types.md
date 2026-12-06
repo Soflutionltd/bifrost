@@ -954,6 +954,11 @@ the instant, because an existing Email's `sentAt` is immutable; its
 replay of a queued draft must not become permanently unsendable over
 metadata. Dav-only accounts refuse `draft_send` outright.
 
+Across providers, unknown submission acceptance returns `Err`. An enterprise
+Outlook user needs an actionable error when acceptance is unknown. A
+`SendReceipt` would signal success. Revisit only if a consumer requires a
+distinct "maybe sent" receipt state in its UI.
+
 `SendReceipt::staging` names the submitted message's Email (a message id,
 never a `DraftHandle`) when a post-submission step meant to file it in Sent
 or remove it was refused or not confirmed, with the step

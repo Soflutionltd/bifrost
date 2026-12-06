@@ -618,6 +618,11 @@ pub struct IdentityId(pub String);
 /// What `send_message`, `send_raw_message` and `draft_send` return once the
 /// provider accepted the submission.
 ///
+/// Across providers, unknown submission acceptance returns `Err`. An
+/// enterprise Outlook user needs an actionable error when acceptance is
+/// unknown. A receipt would signal success. Revisit only if a consumer
+/// requires a distinct "maybe sent" receipt state in its UI.
+///
 /// `Ok` means the message was submitted; it never means every follow-up step
 /// succeeded. The follow-ups a provider performs as separate requests after the
 /// submission commits (IMAP's Sent-folder APPEND and post-send draft discard)
