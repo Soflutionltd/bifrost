@@ -458,6 +458,17 @@ impl BandwidthRegistry {
         Self::default()
     }
 
+    /// The process-wide registry. `bifrost_net::Net::shared_default` and its
+    /// invalid-certificate sibling are built on it, and a socket-protocol
+    /// factory given no registry (IMAP without an injected one) uses it, so
+    /// the HTTP and socket legs of one account share one budget by default
+    /// even when the socket crate is built without an HTTP stack.
+    #[must_use]
+    pub fn shared() -> Arc<Self> {
+        static SHARED: std::sync::OnceLock<Arc<BandwidthRegistry>> = std::sync::OnceLock::new();
+        Arc::clone(SHARED.get_or_init(|| Arc::new(Self::new())))
+    }
+
     /// Look up or create the single live budget for this account id.
     #[must_use]
     pub fn budget(self: &Arc<Self>, id: AccountId) -> BandwidthBudget {

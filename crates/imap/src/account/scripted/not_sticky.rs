@@ -246,7 +246,7 @@ async fn draft_send_against(
         &cfg,
         &crate::types::Credentials::password("user", "pass"),
         None,
-        bifrost_net::BandwidthBudget::default(),
+        bifrost_net_core::BandwidthBudget::default(),
         Some(connector),
     )
     .unwrap();

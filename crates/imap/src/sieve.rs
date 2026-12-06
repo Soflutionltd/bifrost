@@ -41,7 +41,7 @@ pub(crate) enum Error {
         mechanism: AuthMechanism,
     },
     #[error("OAuth token lookup failed: {0}")]
-    OAuthToken(#[source] bifrost_net::Error),
+    OAuthToken(#[source] bifrost_net_core::Error),
     #[error("SASL failed: {0}")]
     Sasl(#[source] bifrost_sasl::SaslError),
     #[error("ManageSieve rejected command: {message}")]
@@ -68,7 +68,7 @@ impl From<std::io::Error> for Error {
     }
 }
 
-pub use bifrost_net::credentials::TlsMode as ManageSieveTlsMode;
+pub use bifrost_net_core::credentials::TlsMode as ManageSieveTlsMode;
 
 #[non_exhaustive]
 #[derive(Clone)]
@@ -86,7 +86,7 @@ impl ManageSieveConfig {
         Self {
             host: host.into(),
             port: ManageSieveTlsMode::StartTls
-                .port_for(bifrost_net::credentials::TlsService::ManageSieve),
+                .port_for(bifrost_net_core::credentials::TlsService::ManageSieve),
             tls_mode: ManageSieveTlsMode::StartTls,
             connect_timeout: Duration::from_secs(30),
             command_timeout: Duration::from_secs(60),
@@ -192,8 +192,8 @@ impl ManageSieveClient {
         config: &ManageSieveConfig,
         credentials: &Credentials,
         policy: &AuthPolicy,
-        budget: bifrost_net::BandwidthBudget,
-        sink: Option<bifrost_net::MeterSinkHandle>,
+        budget: bifrost_net_core::BandwidthBudget,
+        sink: Option<bifrost_net_core::MeterSinkHandle>,
     ) -> Result<Self, Error> {
         validate_tls_server_name(&config.host)?;
         let tcp = tokio::time::timeout(
@@ -265,7 +265,7 @@ impl ManageSieveClient {
         let (client, peer) = tokio::io::duplex(256 * 1024);
         let stream = SieveStream {
             transport: SieveTransport::Memory(client),
-            budget: bifrost_net::BandwidthBudget::default(),
+            budget: bifrost_net_core::BandwidthBudget::default(),
             sink: None,
         };
         let client = Self {
@@ -693,8 +693,8 @@ fn validate_tls_server_name(host: &str) -> Result<(), Error> {
 
 struct SieveStream {
     transport: SieveTransport,
-    budget: bifrost_net::BandwidthBudget,
-    sink: Option<bifrost_net::MeterSinkHandle>,
+    budget: bifrost_net_core::BandwidthBudget,
+    sink: Option<bifrost_net_core::MeterSinkHandle>,
 }
 
 enum SieveTransport {
@@ -757,8 +757,9 @@ async fn write_command(
     timeout: Duration,
     bytes: &[u8],
 ) -> Result<(), Error> {
-    let mut stream = bifrost_net::MeteredStream::new(&mut stream.transport, stream.budget.clone())
-        .with_meter_sink(stream.sink.clone());
+    let mut stream =
+        bifrost_net_core::MeteredStream::new(&mut stream.transport, stream.budget.clone())
+            .with_meter_sink(stream.sink.clone());
     tokio::time::timeout(timeout, async {
         stream.write_all(bytes).await?;
         stream.flush().await
@@ -1471,8 +1472,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for PeerReadTimeout<S> {
 fn metered_reader(
     stream: &mut SieveStream,
     timeout: Duration,
-) -> bifrost_net::MeteredStream<PeerReadTimeout<&mut SieveTransport>> {
-    bifrost_net::MeteredStream::new(
+) -> bifrost_net_core::MeteredStream<PeerReadTimeout<&mut SieveTransport>> {
+    bifrost_net_core::MeteredStream::new(
         PeerReadTimeout {
             inner: &mut stream.transport,
             remaining: timeout,
@@ -1897,7 +1898,7 @@ mod tests {
             let (client, mut peer) = tokio::io::duplex(4096);
             let mut stream = SieveStream {
                 transport: SieveTransport::Memory(client),
-                budget: bifrost_net::BandwidthBudget::default(),
+                budget: bifrost_net_core::BandwidthBudget::default(),
                 sink: None,
             };
             peer.write_all(b"OK\r\n").await.unwrap();
@@ -1956,7 +1957,7 @@ mod tests {
                 let (client, mut peer) = tokio::io::duplex(4096);
                 let mut stream = SieveStream {
                     transport: SieveTransport::Memory(client),
-                    budget: bifrost_net::BandwidthBudget::default(),
+                    budget: bifrost_net_core::BandwidthBudget::default(),
                     sink: None,
                 };
                 let credentials = Credentials::password("user", "pencil");
@@ -2038,7 +2039,7 @@ mod tests {
         let (client, mut peer) = tokio::io::duplex(4096);
         let mut stream = SieveStream {
             transport: SieveTransport::Memory(client),
-            budget: bifrost_net::BandwidthBudget::default(),
+            budget: bifrost_net_core::BandwidthBudget::default(),
             sink: None,
         };
         let credentials = Credentials::oauth2("user", "token");
@@ -2077,10 +2078,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bandwidth_sieve_charges_the_account_and_excludes_admission_from_peer_timeout() {
-        use bifrost_net::{BandwidthBudget, BandwidthDirection};
+        use bifrost_net_core::{BandwidthBudget, BandwidthDirection};
         use tokio::time::Instant;
-        let meter = bifrost_net::BandwidthMeter::new();
-        let id = bifrost_net::AccountId("sieve".to_owned());
+        let meter = bifrost_net_core::BandwidthMeter::new();
+        let id = bifrost_net_core::AccountId("sieve".to_owned());
         meter.register_account(id.clone());
         let observed = meter.account(id);
         let budget = BandwidthBudget::new(Some(4));
@@ -2123,7 +2124,7 @@ mod tests {
         let (client, mut peer) = tokio::io::duplex(64);
         let mut stream = SieveStream {
             transport: SieveTransport::Memory(client),
-            budget: bifrost_net::BandwidthBudget::default(),
+            budget: bifrost_net_core::BandwidthBudget::default(),
             sink: None,
         };
         let writer = tokio::spawn(async move {
@@ -2177,7 +2178,7 @@ mod tests {
         let (client, mut peer) = tokio::io::duplex(256 * 1024);
         let mut stream = SieveStream {
             transport: SieveTransport::Memory(client),
-            budget: bifrost_net::BandwidthBudget::default(),
+            budget: bifrost_net_core::BandwidthBudget::default(),
             sink: None,
         };
         peer.write_all(wire).await.unwrap();
@@ -2508,7 +2509,7 @@ mod tests {
         let (client, mut peer) = tokio::io::duplex(256 * 1024);
         let mut stream = SieveStream {
             transport: SieveTransport::Memory(client),
-            budget: bifrost_net::BandwidthBudget::default(),
+            budget: bifrost_net_core::BandwidthBudget::default(),
             sink: None,
         };
         peer.write_all(wire).await.unwrap();

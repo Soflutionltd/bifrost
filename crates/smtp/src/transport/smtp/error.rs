@@ -221,7 +221,7 @@ impl Error {
     }
 
     /// Preserve an account error already classified by a dependency such as
-    /// bifrost-net. The SMTP account boundary will add its call-site context.
+    /// bifrost-net-core. The SMTP account boundary will add its call-site context.
     #[cfg(feature = "account-error")]
     pub(crate) fn with_preclassified_account_error(mut self, error: AccountError) -> Self {
         self.inner.preclassified_account_error = Some(Arc::new(error));

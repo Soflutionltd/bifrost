@@ -175,12 +175,12 @@ impl ImapErrorContext {
 }
 
 /// Preserve the shared OAuth classification for IMAP and ManageSieve.
-pub(crate) fn oauth_token_error(error: bifrost_net::Error, protocol: Protocol) -> Error {
+pub(crate) fn oauth_token_error(error: bifrost_net_core::Error, protocol: Protocol) -> Error {
     // The operation is a placeholder: into_account_error restamps the
     // caller's operation, scope, provider and protocol when it surfaces this
     // error.
     let classified =
-        bifrost_net::token_source_account_error(error, protocol, AccountOperation::Discover);
+        bifrost_net_core::token_source_account_error(error, protocol, AccountOperation::Discover);
     Error::OAuthToken(crate::error::OAuthFailure(std::sync::Arc::new(classified)))
 }
 
@@ -1768,6 +1768,7 @@ pub(super) mod test_support {
         .expect("valid account error classification")
     }
 
+    #[cfg(feature = "dav")]
     pub(in crate::account) fn factory_transport() -> AccountError {
         bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Transport(
             bifrost_types::TransportCause::new(bifrost_types::TransportErrorKind::Network, None),
@@ -1777,6 +1778,7 @@ pub(super) mod test_support {
         .expect("valid account error classification")
     }
 
+    #[cfg(feature = "dav")]
     pub(in crate::account) fn factory_auth_lost() -> AccountError {
         bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Auth(
             bifrost_types::AuthCause::ReauthorizationRequired,

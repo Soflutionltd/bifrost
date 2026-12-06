@@ -11,10 +11,24 @@ budget, per-host rate limiting, per-account bandwidth metering,
 native-tls, W3C `traceparent` injection, URL component-encoding
 helpers shared by the HTTP protocol crates. Used by `bifrost-jmap`,
 `bifrost-google`, `bifrost-graph`, and - through `bifrost-dav-core` -
-`bifrost-caldav` and `bifrost-carddav`. Not used by `bifrost-imap` or
-`bifrost-smtp` (those carry their own TCP/TLS stacks); IMAP/SMTP
-report bytes-in/out through `MeterSink` for unified bandwidth
-accounting.
+`bifrost-caldav` and `bifrost-carddav`.
+
+The account plumbing every protocol shares lives one crate below, in
+`bifrost-net-core` (`crates/net-core`): `Credentials` and the TLS mode
+vocabulary, `TokenSource` / `OAuthRefresher`, `BandwidthBudget` /
+`BandwidthRegistry` / `BandwidthMeter` / `MeterSink` / `MeteredStream`, the
+hold values, the attempt ledger, the `Error` type with its status policy and
+`AccountError` projection, and `Retry-After` parsing. It depends on `http`
+for status and header vocabulary and on no HTTP client. This crate re-exports
+those modules under their historical paths (`bifrost_net::auth`,
+`bifrost_net::error`, ...), so both spellings name one definition. The split
+exists because `bifrost-smtp` and `bifrost-imap` (which carry their own
+TCP/TLS stacks) need that plumbing but not reqwest, hyper or h2: they depend
+on net-core only, and IMAP reaches this crate only through its optional `dav`
+feature for composed CardDAV/CalDAV. `scripts/check_http_free.py` enforces it.
+`BandwidthRegistry::shared()` is the process-wide registry `shared_default()`
+is built on, so a socket-protocol factory that defaults to it shares budgets
+with the default HTTP transport without naming a `Net`.
 
 ## Two-tier handle
 
@@ -1773,8 +1787,9 @@ DAV collection ancestry and RFC 6764 discovery helpers live in
 
 ```
 crates/net/src/
-  lib.rs          // re-exports; AccountFuture/AccountId/Priority/
-                  // ByteRange from bifrost-types
+  lib.rs          // re-exports, including every bifrost-net-core module;
+                  // AccountFuture/AccountId/Priority/ByteRange from
+                  // bifrost-types
   config.rs       // process-wide NetConfig + with_root_cert
   net.rs          // Net + AccountNet; shared_default; attach/detach;
                   // download_stream
@@ -1783,22 +1798,31 @@ crates/net/src/
   redirect.rs     // FollowRedirects + RedirectPolicy + classify_redirect
                   // (RFC 7231 section 6.4 method rewriting, trusted-host
                   //  allowlist, Authorization stripping)
-  account_error.rs // context-aware conversion to bifrost-types AccountError
-  auth.rs         // TokenSource + OAuthRefresher state machine +
-                  // StaticTokenSource
-  hold.rs         // retained shared hold registry + paired deadlines
+  hold.rs         // retained shared hold registry (values in net-core)
   retry.rs        // RetryPolicy
   rate.rs         // RateLimitGovernor + HostBucket
   status_line.rs  // HTTP status-line parsing shared by the DAV crates
   test_support.rs // scripted wire dispatcher (feature "test-support")
-  metered_stream.rs // MeteredStream byte-stream admission
-  budget.rs       // BandwidthBudget + BandwidthRegistry + Reservation
   upload.rs       // exact-sized outbound Body + admission-aware header clock
-  bandwidth.rs    // BandwidthMeter + AccountMeter + MeterSink +
-                  // MeterSinkHandle
-  error.rs        // Error + cap_status_body
   trace.rs        // traceparent injection (current: uuid trace id)
   url.rs          // distinct path-component and query-value encoders
+
+crates/net-core/src/
+  lib.rs          // re-exports
+  account_error.rs // context-aware conversion to bifrost-types AccountError
+  attempt.rs      // AttemptLedger + RequestEvidence + CommitEvidence
+  auth.rs         // TokenSource + OAuthRefresher state machine +
+                  // StaticTokenSource + CoordinatedTokenSource
+  bandwidth.rs    // BandwidthMeter + AccountMeter + MeterSink +
+                  // MeterSinkHandle
+  budget.rs       // BandwidthBudget + BandwidthRegistry (+ shared()) +
+                  // Reservation
+  credentials.rs  // Credentials + TlsMode + TlsService
+  error.rs        // Error + FinalResponse + cap_status_body
+  hold.rs         // HoldDeadline + HoldKind + Held
+  http_status.rs  // StatusPolicy + classify_status
+  metered_stream.rs // MeteredStream byte-stream admission
+  retry_after.rs  // Retry-After parsing anchored at receipt
 ```
 
 ## Redirect predicate contract
@@ -2129,9 +2153,9 @@ Every password field uses `bifrost_sasl::Secret`, which zeroizes and redacts eve
 when a caller formats the field independently. Constructors can move existing
 zeroizing allocations without extracting a plain String.
 
-Net depends on SASL for secret storage; SASL has no net dependency. Token sources
-stay in net, so this direction has a publication order and does not pull transport
-machinery into SASL. HTTP bearer input intentionally has no SASL identity.
+Net-core depends on SASL for secret storage; SASL has no net dependency. Token
+sources live in net-core, above SASL, so this direction has a publication order
+and pulls no transport machinery into SASL. HTTP bearer input intentionally has no SASL identity.
 DAV still coordinates its source on attachment, while stream protocols keep
 per-connect lookup and their own token error translation.
 

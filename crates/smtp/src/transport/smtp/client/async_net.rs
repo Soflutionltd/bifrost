@@ -17,7 +17,7 @@ use std::{
 // deadline and the timers it hands out must read the same clock.
 use tokio::time::Instant;
 
-use bifrost_net::BandwidthDirection;
+use bifrost_net_core::BandwidthDirection;
 use std::fmt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[cfg(unix)]
@@ -628,7 +628,7 @@ mod tokio_test {
 
         // Six bytes per second, which is exactly one `PING` line: the write
         // spends the schedule's whole second of credit.
-        let cap = bifrost_net::BandwidthBudget::new(Some(6));
+        let cap = bifrost_net_core::BandwidthBudget::new(Some(6));
         let metering = WireMetering::new(None, Some(cap));
         let transcript = Transcript::new("").expect("PING\r\n", "250 pong\r\n");
         let mut stream = AsyncNetworkStream::from_transcript(transcript);
@@ -662,7 +662,7 @@ mod tokio_test {
     #[tokio::test(start_paused = true)]
     async fn a_fresh_connection_first_read_waits_for_shared_inbound_reservations() {
         use crate::transport::smtp::test_support::Transcript;
-        use bifrost_net::{BandwidthBudget, BandwidthDirection};
+        use bifrost_net_core::{BandwidthBudget, BandwidthDirection};
         use tokio::io::AsyncReadExt;
 
         let budget = BandwidthBudget::new(Some(10));
@@ -718,7 +718,7 @@ mod tokio_test {
         use crate::transport::smtp::client::metering::WireMetering;
         use crate::transport::smtp::test_support::SlowSinkPeer;
 
-        let cap = bifrost_net::BandwidthBudget::new(Some(1000));
+        let cap = bifrost_net_core::BandwidthBudget::new(Some(1000));
         let mut stream = AsyncNetworkStream::from_raw_stream_for_test(Box::new(SlowSinkPeer::new(
             usize::MAX,
             Duration::ZERO,
@@ -747,7 +747,10 @@ mod tokio_test {
         use crate::transport::smtp::client::metering::WireMetering;
         use crate::transport::smtp::test_support::SlowSinkPeer;
 
-        let metering = WireMetering::new(None, Some(bifrost_net::BandwidthBudget::new(Some(1000))));
+        let metering = WireMetering::new(
+            None,
+            Some(bifrost_net_core::BandwidthBudget::new(Some(1000))),
+        );
         let sink = || Box::new(SlowSinkPeer::new(usize::MAX, Duration::ZERO));
         let mut first = AsyncNetworkStream::from_raw_stream_for_test(sink());
         first.set_metering(metering.clone());
@@ -815,7 +818,7 @@ mod tokio_test {
     async fn a_pending_retry_keeps_its_length_when_a_cap_is_imposed() {
         use crate::transport::smtp::client::metering::WireMetering;
 
-        let cap = bifrost_net::BandwidthBudget::default();
+        let cap = bifrost_net_core::BandwidthBudget::default();
         let peer = RetryRecordingPeer::default();
         let offers = Arc::clone(&peer.offers);
         let mut stream = AsyncNetworkStream::from_raw_stream_for_test(Box::new(peer));
@@ -881,7 +884,7 @@ mod tokio_test {
         use crate::transport::smtp::test_support::SlowSinkPeer;
 
         // A sink that accepts everything offered, immediately.
-        let cap = bifrost_net::BandwidthBudget::new(Some(100));
+        let cap = bifrost_net_core::BandwidthBudget::new(Some(100));
         let mut stream = AsyncNetworkStream::from_raw_stream_for_test(Box::new(SlowSinkPeer::new(
             usize::MAX,
             Duration::ZERO,

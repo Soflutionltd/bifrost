@@ -671,7 +671,7 @@ impl OAuthRefresher {
     /// Clear a cached proxy authentication refusal on the user's retry.
     ///
     /// Call after clearing the issuer transport's proxy latch with
-    /// [`crate::Net::clear_proxy_rejections`] and before reattaching with this
+    /// `bifrost_net::Net::clear_proxy_rejections` and before reattaching with this
     /// refresher so the user can retry immediately after fixing the proxy.
     /// The next lookup applies the normal token freshness policy.
     /// A usable fallback token and other issuer failures retain their policy.
@@ -879,7 +879,7 @@ fn arc_err_to_error(err: Arc<Error>) -> Error {
         headers,
         retry_after,
     } = err.as_ref()
-        && (*code == reqwest::StatusCode::UNAUTHORIZED || *code == reqwest::StatusCode::FORBIDDEN)
+        && (*code == http::StatusCode::UNAUTHORIZED || *code == http::StatusCode::FORBIDDEN)
     {
         return Error::AuthLost {
             transmission_state: None,
@@ -902,8 +902,8 @@ fn is_terminal_auth_error(err: &Error) -> bool {
         || matches!(
             err,
             Error::Status { code, .. }
-                if *code == reqwest::StatusCode::UNAUTHORIZED
-                    || *code == reqwest::StatusCode::FORBIDDEN
+                if *code == http::StatusCode::UNAUTHORIZED
+                    || *code == http::StatusCode::FORBIDDEN
         )
 }
 
@@ -937,8 +937,8 @@ fn retry_after_hint(err: &Error) -> Option<RetryHint> {
         Error::RateLimited { final_response } => final_response.retry_after,
         Error::Status {
             code, retry_after, ..
-        } if *code == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || *code == reqwest::StatusCode::SERVICE_UNAVAILABLE =>
+        } if *code == http::StatusCode::TOO_MANY_REQUESTS
+            || *code == http::StatusCode::SERVICE_UNAVAILABLE =>
         {
             *retry_after
         }
@@ -1046,7 +1046,7 @@ impl Waiter {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use reqwest::header::{HeaderMap, HeaderValue, WWW_AUTHENTICATE};
+    use http::header::{HeaderMap, HeaderValue, WWW_AUTHENTICATE};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
@@ -1254,7 +1254,7 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
                 Err(Error::Status {
-                    code: reqwest::StatusCode::UNAUTHORIZED,
+                    code: http::StatusCode::UNAUTHORIZED,
                     body: Bytes::from_static(br#"{"error":"invalid_grant"}"#),
                     headers: HeaderMap::new(),
                     retry_after: None,
@@ -1767,13 +1767,13 @@ mod tests {
     fn status_with_retry_after(value: &str, received: tokio::time::Instant) -> Error {
         let mut headers = HeaderMap::new();
         headers.insert(
-            reqwest::header::RETRY_AFTER,
+            http::header::RETRY_AFTER,
             HeaderValue::from_str(value).expect("valid header value"),
         );
         Error::Status {
-            code: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            code: http::StatusCode::TOO_MANY_REQUESTS,
             body: Bytes::new(),
-            retry_after: crate::request::retry_after_hint(&headers, received),
+            retry_after: crate::retry_after::retry_after_hint(&headers, received),
             headers,
         }
     }
@@ -1807,7 +1807,7 @@ mod tests {
         let earlier = RetryHint::At(at);
         let exhausted = || Error::RetryBudgetExhausted {
             final_response: Some(FinalResponse::received(
-                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                http::StatusCode::SERVICE_UNAVAILABLE,
                 HeaderMap::new(),
                 Bytes::new(),
                 tokio::time::Instant::now(),
@@ -1857,7 +1857,7 @@ mod tests {
             HeaderValue::from_static(r#"Bearer error="invalid_grant""#),
         );
         let projected = arc_err_to_error(Arc::new(Error::Status {
-            code: reqwest::StatusCode::UNAUTHORIZED,
+            code: http::StatusCode::UNAUTHORIZED,
             body: Bytes::from_static(br#"{"error":"invalid_grant"}"#),
             headers,
             retry_after: None,
@@ -1871,7 +1871,7 @@ mod tests {
             panic!("expected auth-lost with final response");
         };
         assert_eq!(transmission_state, None);
-        assert_eq!(final_response.status, reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(final_response.status, http::StatusCode::UNAUTHORIZED);
         assert!(final_response.headers.contains_key(WWW_AUTHENTICATE));
         assert_eq!(
             final_response.body,

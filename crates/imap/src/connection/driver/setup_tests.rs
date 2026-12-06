@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use bifrost_net::{BandwidthBudget, BandwidthDirection};
+use bifrost_net_core::{BandwidthBudget, BandwidthDirection};
 use bifrost_types::TransmissionState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

@@ -2,9 +2,9 @@
 
 use super::{Mechanism, OAUTH2_MECHANISMS, PASSWORD_MECHANISMS, Zeroizing};
 use crate::transport::smtp::error::{self, Error, SmtpCommandPhase};
-use bifrost_net::auth::TokenSnapshot;
+use bifrost_net_core::auth::TokenSnapshot;
 
-pub use bifrost_net::{Credentials, IntoSecretString};
+pub use bifrost_net_core::{Credentials, IntoSecretString};
 
 pub(crate) trait SmtpCredentialsExt {
     fn preferred_mechanisms(&self) -> &'static [Mechanism];
@@ -91,7 +91,7 @@ impl SmtpCredentialsExt for Credentials {
     }
 }
 
-/// Preserve bifrost-net's typed projection for token-source failures. In
+/// Preserve bifrost-net-core's typed projection for token-source failures. In
 /// particular, `OAuthRefresher` distinguishes terminal credential loss from a
 /// transient refresh failure. Without account integration the original net
 /// error remains available through the low-level error source chain.
@@ -99,12 +99,12 @@ impl SmtpCredentialsExt for Credentials {
 /// expects a token endpoint outage to retry, not to blame caller input or ask
 /// for a replacement password. The typed projection still distinguishes actual
 /// credential loss from a transient outage for account-aware recovery.
-pub(super) fn oauth_token_error(error: bifrost_net::Error) -> Error {
+pub(super) fn oauth_token_error(error: bifrost_net_core::Error) -> Error {
     #[cfg(feature = "account-error")]
     let message = format!("failed to read OAuth access token: {error}");
     // A token endpoint throttle has no SMTP transaction scope to name.
     #[cfg(feature = "account-error")]
-    let account_error = bifrost_net::token_source_account_error(
+    let account_error = bifrost_net_core::token_source_account_error(
         error,
         bifrost_types::error::Protocol::Smtp,
         bifrost_types::error::AccountOperation::Send,
@@ -120,7 +120,7 @@ pub(super) fn oauth_token_error(error: bifrost_net::Error) -> Error {
 mod tests {
     #[test]
     fn contended_snapshot_has_transient_authentication_without_wire_evidence() {
-        let error = bifrost_net::auth::TokenSnapshot::Contended
+        let error = bifrost_net_core::auth::TokenSnapshot::Contended
             .contention_account_error(
                 bifrost_types::Protocol::Smtp,
                 bifrost_types::AccountOperation::Send,
@@ -140,9 +140,9 @@ mod tests {
 
     #[test]
     fn token_source_failure_has_a_connection_class_in_every_feature_build() {
-        let error = super::oauth_token_error(bifrost_net::Error::RefreshFailed {
+        let error = super::oauth_token_error(bifrost_net_core::Error::RefreshFailed {
             retry_after: None,
-            source: std::sync::Arc::new(bifrost_net::Error::Cancelled),
+            source: std::sync::Arc::new(bifrost_net_core::Error::Cancelled),
         });
 
         assert_eq!(

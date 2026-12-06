@@ -1253,7 +1253,7 @@ mod transcript_tests {
     #[tokio::test(start_paused = true)]
     async fn a_trickled_reply_across_reads_spends_only_cumulative_peer_time() {
         use crate::transport::smtp::test_support::SlowLinePeer;
-        use bifrost_net::{BandwidthBudget, BandwidthDirection};
+        use bifrost_net_core::{BandwidthBudget, BandwidthDirection};
         let budget = BandwidthBudget::new(Some(1000));
         let mut credit = budget.reserve(BandwidthDirection::Inbound, 1000);
         assert!(credit.offer());
@@ -1312,7 +1312,7 @@ mod transcript_tests {
         );
         connection.stream.get_mut().set_metering(WireMetering::new(
             None,
-            Some(bifrost_net::BandwidthBudget::new(Some(1000))),
+            Some(bifrost_net_core::BandwidthBudget::new(Some(1000))),
         ));
 
         for _ in 0..2 {
@@ -1890,7 +1890,7 @@ mod transcript_tests {
         // 1000 B/s against a 200 ms timeout. The first write burns the bucket's
         // initial second of tokens; every one after it parks at least a full
         // second of debt, five times the timeout.
-        let cap = bifrost_net::BandwidthBudget::new(Some(1000));
+        let cap = bifrost_net_core::BandwidthBudget::new(Some(1000));
         connection
             .stream
             .get_mut()
@@ -1927,7 +1927,10 @@ mod transcript_tests {
         use crate::transport::smtp::client::metering::WireMetering;
         use crate::transport::smtp::test_support::SlowSinkPeer;
 
-        let metering = WireMetering::new(None, Some(bifrost_net::BandwidthBudget::new(Some(1000))));
+        let metering = WireMetering::new(
+            None,
+            Some(bifrost_net_core::BandwidthBudget::new(Some(1000))),
+        );
         let mut stream = AsyncNetworkStream::from_raw_stream_for_test(Box::new(
             SlowSinkPeer::accepting(1, 100_000),
         ));

@@ -9,6 +9,7 @@ members = [
     "crates/jmap",
     "crates/mime",
     "crates/net",
+    "crates/net-core",
     "crates/sasl",
     "crates/smtp",
     "crates/sync",

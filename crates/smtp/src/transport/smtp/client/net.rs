@@ -19,7 +19,7 @@ use socket2::{Domain, Protocol, Type};
 use super::metering::WireMetering;
 use super::{ConnectionState, DEFAULT_TLS_HANDSHAKE_TIMEOUT, TlsParameters};
 use crate::transport::smtp::{Error, error};
-use bifrost_net::BandwidthDirection;
+use bifrost_net_core::BandwidthDirection;
 
 /// A network stream
 pub(crate) struct NetworkStream {

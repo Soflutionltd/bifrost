@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use bifrost_net::{BandwidthBudget, BandwidthDirection, MeterSinkHandle, Reservation};
+use bifrost_net_core::{BandwidthBudget, BandwidthDirection, MeterSinkHandle, Reservation};
 use bytes::BytesMut;
 use tracing::{trace, warn};
 

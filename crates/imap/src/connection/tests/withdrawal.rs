@@ -139,17 +139,17 @@ async fn a_claimed_command_whose_caller_timed_out_is_in_flight_and_abandoned() {
 async fn starved_pair() -> (
     Arc<ImapConnection>,
     tokio::io::DuplexStream,
-    bifrost_net::BandwidthBudget,
-    Vec<bifrost_net::Reservation>,
+    bifrost_net_core::BandwidthBudget,
+    Vec<bifrost_net_core::Reservation>,
 ) {
-    let budget = bifrost_net::BandwidthBudget::new(Some(10));
+    let budget = bifrost_net_core::BandwidthBudget::new(Some(10));
     let (conn, server) = crate::connection::test_support::driver_pair_metered(
         &preauth_greeting("IMAP4rev1"),
         budget.clone(),
     )
     .await;
     let hog = (0..10)
-        .map(|_| budget.reserve(bifrost_net::BandwidthDirection::Outbound, 10))
+        .map(|_| budget.reserve(bifrost_net_core::BandwidthDirection::Outbound, 10))
         .collect();
     (Arc::new(conn), server, budget, hog)
 }

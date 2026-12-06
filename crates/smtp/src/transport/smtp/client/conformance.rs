@@ -964,7 +964,7 @@ async fn advertised_pipelining_applies_to_both_dialects_and_body_framings() {
 
 #[tokio::test]
 async fn oauth_token_resolution_uses_each_adapter_once_before_auth() {
-    use bifrost_net::{AccessToken, AccountFuture, TokenSource, auth::TokenSnapshot};
+    use bifrost_net_core::{AccessToken, AccountFuture, TokenSource, auth::TokenSnapshot};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -974,15 +974,15 @@ async fn oauth_token_resolution_uses_each_adapter_once_before_auth() {
         currents: AtomicUsize,
     }
     impl TokenSource for Source {
-        fn snapshot(&self) -> Result<TokenSnapshot, bifrost_net::Error> {
+        fn snapshot(&self) -> Result<TokenSnapshot, bifrost_net_core::Error> {
             self.snapshots.fetch_add(1, Ordering::SeqCst);
             Ok(TokenSnapshot::Usable(AccessToken::new("snapshot", None)))
         }
-        fn current(&self) -> AccountFuture<Result<AccessToken, bifrost_net::Error>> {
+        fn current(&self) -> AccountFuture<Result<AccessToken, bifrost_net_core::Error>> {
             self.currents.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(AccessToken::new("current", None)) })
         }
-        fn refresh(&self) -> AccountFuture<Result<AccessToken, bifrost_net::Error>> {
+        fn refresh(&self) -> AccountFuture<Result<AccessToken, bifrost_net_core::Error>> {
             panic!("the adapter must delegate refresh to current()")
         }
     }

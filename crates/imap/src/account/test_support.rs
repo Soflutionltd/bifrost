@@ -813,7 +813,7 @@ pub(crate) fn scripted_account_parts_from(
     }
     capabilities.batching_policy.max_items = config.mutation_batch_size.max(1);
     let config = Arc::new(config);
-    let bandwidth_budget = bifrost_net::BandwidthBudget::default();
+    let bandwidth_budget = bifrost_net_core::BandwidthBudget::default();
     let pool = Arc::new(super::Pool::new(
         Arc::clone(&config),
         conn,

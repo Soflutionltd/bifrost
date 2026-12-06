@@ -17,8 +17,8 @@ impl ImapConnection {
         tls_mode: TlsMode,
         tls_connector: native_tls::TlsConnector,
         timeout: Duration,
-        meter_sink: Option<bifrost_net::MeterSinkHandle>,
-        bandwidth_budget: Option<bifrost_net::BandwidthBudget>,
+        meter_sink: Option<bifrost_net_core::MeterSinkHandle>,
+        bandwidth_budget: Option<bifrost_net_core::BandwidthBudget>,
         leases: &super::LeaseHandoff,
     ) -> Result<Self, Error> {
         debug!(host, port, ?tls_mode, "connecting to IMAP server");

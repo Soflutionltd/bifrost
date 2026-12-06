@@ -9,30 +9,31 @@
 #![allow(clippy::result_large_err)]
 //! Shared HTTP transport for bifrost protocol clients.
 //!
-//! `bifrost-net` owns the HTTP/2 connection pool, OAuth bearer-token
-//! refresh, retry budget with `Retry-After` honor, per-host token
-//! bucket rate limiter, per-account bandwidth metering, native-tls
-//! configuration, and W3C `traceparent` injection. It does not own
-//! protocol-level JSON shapes, IMAP, or SMTP transport.
+//! `bifrost-net` owns the HTTP/2 connection pool, bearer-token injection,
+//! retry budget with `Retry-After` honor, per-host token bucket rate
+//! limiter, native-tls configuration, and W3C `traceparent` injection. It
+//! does not own protocol-level JSON shapes, IMAP, or SMTP transport.
+//! Credentials, token sources, bandwidth budgets and meters, and the
+//! transport `Error` are `bifrost-net-core`'s, re-exported here.
 //!
 //! Protocol clients attach accounts through `Net` and use `AccountNet` to
 //! build requests, sharing transport policy and accounting across their
 //! HTTP operations.
 
-pub mod account_error;
-pub mod attempt;
-pub mod auth;
-pub mod credentials;
+// The account plumbing the socket protocols share lives in
+// bifrost-net-core so SMTP and IMAP need no HTTP stack. Its modules are
+// re-exported here under their historical paths: they are this transport's
+// own vocabulary too (its methods return `Error`, attach `TokenSource`s and
+// admit against `BandwidthBudget`), and one definition means one type
+// identity across every crate.
+pub use bifrost_net_core::{
+    account_error, attempt, auth, bandwidth, budget, credentials, error, http_status,
+};
 pub use credentials::{Credentials, IntoSecretString};
-pub mod bandwidth;
-pub mod budget;
 pub mod concurrency;
 pub mod config;
-pub mod error;
 pub mod exchange;
 pub mod hold;
-pub mod http_status;
-mod metered_stream;
 pub mod net;
 pub mod pagination;
 pub mod proxy;
@@ -78,6 +79,7 @@ pub use http_status::{HttpErrorPolicy, StatusOverride, StatusPolicy, classify_st
 // bifrost-types is optional could otherwise construct the error only in the
 // configurations where some other feature happened to pull the spelling in,
 // which is a feature-graph accident rather than a contract.
+pub use bifrost_net_core::MeteredStream;
 pub use bifrost_types::{
     AccountFuture, AccountId, ByteRange, Priority, RetryHint, TransmissionState,
 };
@@ -89,7 +91,6 @@ pub use error::{
 pub use exchange::RequestDeadline;
 pub use hold::{Held, HoldDeadline, HoldKind, SharedHold};
 pub use http::Method;
-pub use metered_stream::MeteredStream;
 pub use net::{
     AccountNet, AccountSpec, Net, ResponseHeadersTimeout, SessionRequestBuilder, SessionUrl,
 };

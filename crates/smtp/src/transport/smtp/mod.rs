@@ -290,33 +290,33 @@ pub(super) mod util;
 
 /// Default smtp port
 // pub: callers use standard SMTP ports when building custom configs.
-pub const SMTP_PORT: u16 = PortTls::None.port_for(bifrost_net::credentials::TlsService::Smtp);
+pub const SMTP_PORT: u16 = PortTls::None.port_for(bifrost_net_core::credentials::TlsService::Smtp);
 /// Common LMTP TCP port.
 ///
 /// RFC 2033 does not assign a TCP port for LMTP. Port 24 is the closest
 /// deployed convention, notably used by Dovecot for TCP LMTP listeners.
 // pub: callers use the deployed LMTP TCP convention for local delivery.
-pub const LMTP_PORT: u16 = PortTls::None.port_for(bifrost_net::credentials::TlsService::Lmtp);
+pub const LMTP_PORT: u16 = PortTls::None.port_for(bifrost_net_core::credentials::TlsService::Lmtp);
 /// Default submission port
 // pub: callers use the standard message-submission port in configs.
 pub const SUBMISSION_PORT: u16 =
-    PortTls::StartTls.port_for(bifrost_net::credentials::TlsService::Submission);
+    PortTls::StartTls.port_for(bifrost_net_core::credentials::TlsService::Submission);
 /// Default submission over TLS port
 ///
 /// Defined in [RFC8314](https://tools.ietf.org/html/rfc8314)
 // pub: callers use the standard implicit-TLS submission port in configs.
 pub const SUBMISSIONS_PORT: u16 =
-    PortTls::Implicit.port_for(bifrost_net::credentials::TlsService::Submission);
+    PortTls::Implicit.port_for(bifrost_net_core::credentials::TlsService::Submission);
 
 /// Shared stream TLS mode used for default port selection.
-pub use bifrost_net::credentials::TlsMode as PortTls;
+pub use bifrost_net_core::credentials::TlsMode as PortTls;
 
 /// Default TCP port shared by transport builders, URLs and composed accounts.
 /// LMTP has no assigned TLS ports and retains its deployed port 24 convention.
 pub const fn default_port(protocol: Dialect, tls: PortTls) -> u16 {
     let service = match protocol {
-        Dialect::Smtp => bifrost_net::credentials::TlsService::Smtp,
-        Dialect::Lmtp => bifrost_net::credentials::TlsService::Lmtp,
+        Dialect::Smtp => bifrost_net_core::credentials::TlsService::Smtp,
+        Dialect::Lmtp => bifrost_net_core::credentials::TlsService::Lmtp,
     };
     tls.port_for(service)
 }
@@ -328,7 +328,7 @@ pub const fn default_port(protocol: Dialect, tls: PortTls) -> u16 {
 /// configuring a mail account against an internal relay without TLS expects
 /// the submission service, and client networks commonly block outbound 25.
 pub const fn default_submission_port(tls: PortTls) -> u16 {
-    tls.port_for(bifrost_net::credentials::TlsService::Submission)
+    tls.port_for(bifrost_net_core::credentials::TlsService::Submission)
 }
 
 /// Default timeout

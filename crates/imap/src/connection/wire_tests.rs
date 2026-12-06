@@ -562,7 +562,9 @@ async fn keepalive_and_peer_certificate_are_unavailable_on_memory_streams() {
     assert!(reader.set_keepalive(&ka).is_err());
 }
 
-fn bandwidth_reader(budget: bifrost_net::BandwidthBudget) -> (WireReader, tokio::io::DuplexStream) {
+fn bandwidth_reader(
+    budget: bifrost_net_core::BandwidthBudget,
+) -> (WireReader, tokio::io::DuplexStream) {
     let (client, peer) = tokio::io::duplex(64);
     (
         WireReader::new_metered(
@@ -577,7 +579,7 @@ fn bandwidth_reader(budget: bifrost_net::BandwidthBudget) -> (WireReader, tokio:
 #[tokio::test(start_paused = true)]
 async fn bandwidth_reads_are_bounded_and_redial_keeps_the_schedule() {
     use tokio::time::{Duration, Instant};
-    let budget = bifrost_net::BandwidthBudget::new(Some(4));
+    let budget = bifrost_net_core::BandwidthBudget::new(Some(4));
     let (mut reader, mut peer) = bandwidth_reader(budget.clone());
     peer.write_all(b"abcdefgh").await.unwrap();
     assert_eq!(reader.read_admitted().await.unwrap(), 4);
@@ -594,7 +596,7 @@ async fn bandwidth_reads_are_bounded_and_redial_keeps_the_schedule() {
 async fn bandwidth_pending_idle_read_does_not_hold_a_turn() {
     use futures::FutureExt;
     use tokio::time::{Duration, Instant};
-    let budget = bifrost_net::BandwidthBudget::new(Some(4));
+    let budget = bifrost_net_core::BandwidthBudget::new(Some(4));
     let (mut idle, _silent_peer) = bandwidth_reader(budget.clone());
     let mut pending = Box::pin(idle.read_one(crate::types::wire::WireMode::ModifiedUtf7));
     assert!((&mut pending).now_or_never().is_none());
@@ -609,9 +611,9 @@ async fn bandwidth_pending_idle_read_does_not_hold_a_turn() {
 #[tokio::test(start_paused = true)]
 async fn bandwidth_peer_timeout_starts_after_admission() {
     use tokio::time::{Duration, Instant};
-    let budget = bifrost_net::BandwidthBudget::new(Some(4));
+    let budget = bifrost_net_core::BandwidthBudget::new(Some(4));
     budget
-        .admit(bifrost_net::BandwidthDirection::Inbound, 4)
+        .admit(bifrost_net_core::BandwidthDirection::Inbound, 4)
         .await
         .finish(4);
     let (mut reader, mut peer) = bandwidth_reader(budget);
@@ -686,7 +688,7 @@ async fn setup_peer_budget_keeps_elapsed_wait_when_the_reader_is_rebuilt() {
 
 #[tokio::test(start_paused = true)]
 async fn bandwidth_short_writes_refund_only_the_tail() {
-    use bifrost_net::{BandwidthBudget, BandwidthDirection};
+    use bifrost_net_core::{BandwidthBudget, BandwidthDirection};
     use futures::FutureExt;
     use tokio::io::AsyncReadExt;
     use tokio::time::{Duration, Instant};
@@ -723,7 +725,7 @@ async fn bandwidth_short_writes_refund_only_the_tail() {
 
 #[tokio::test(start_paused = true)]
 async fn bandwidth_cancelled_offered_read_keeps_its_charge() {
-    use bifrost_net::{BandwidthBudget, BandwidthDirection};
+    use bifrost_net_core::{BandwidthBudget, BandwidthDirection};
     use futures::FutureExt;
     use tokio::time::{Duration, Instant};
     let budget = BandwidthBudget::new(Some(4));
@@ -743,7 +745,7 @@ async fn bandwidth_compress_preserves_the_budget_and_bounds_inflation() {
     use super::super::stream::Tracked;
     use super::super::{CompressedStream, InnerStream};
     use tokio::time::{Duration, Instant};
-    let budget = bifrost_net::BandwidthBudget::new(Some(4));
+    let budget = bifrost_net_core::BandwidthBudget::new(Some(4));
     let (mut reader, mut peer) = bandwidth_reader(budget);
     peer.write_all(b"abcd").await.unwrap();
     assert_eq!(reader.read_admitted().await.unwrap(), 4);
@@ -776,7 +778,7 @@ async fn bandwidth_idle_session_allows_a_sibling_command_before_done() {
     };
     use tokio::time::{Duration, Instant};
     use tokio_util::sync::CancellationToken;
-    let budget = bifrost_net::BandwidthBudget::default();
+    let budget = bifrost_net_core::BandwidthBudget::default();
     let (idle_conn, mut idle_peer) =
         driver_pair_metered(&preauth_greeting("IMAP4rev1 IDLE"), budget.clone()).await;
     let (active_conn, mut active_peer) =
@@ -830,7 +832,7 @@ async fn bandwidth_idle_session_allows_a_sibling_command_before_done() {
 #[tokio::test(start_paused = true)]
 async fn bandwidth_cancelled_peer_io_keeps_its_spent_time() {
     use tokio::time::{Duration, Instant};
-    let (mut reader, _peer) = bandwidth_reader(bifrost_net::BandwidthBudget::default());
+    let (mut reader, _peer) = bandwidth_reader(bifrost_net_core::BandwidthBudget::default());
     reader.set_peer_timeout(Some(Duration::from_millis(100)));
     let start = Instant::now();
     let result = tokio::time::timeout(

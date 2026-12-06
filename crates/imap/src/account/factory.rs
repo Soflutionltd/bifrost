@@ -14,7 +14,9 @@ use bifrost_types::{
     Account, AccountError, AccountFactory, AccountFuture, AccountId, OpenedAccount, SkippedScope,
 };
 
+#[cfg(feature = "dav")]
 use bifrost_caldav::{CalDavAccountFactory, CalDavConfig};
+#[cfg(feature = "dav")]
 use bifrost_carddav::{CardDavAccountFactory, CardDavConfig};
 
 use crate::connection::ImapConfig;
@@ -99,10 +101,12 @@ pub struct ImapAccountConfig {
     pub deletion_check_interval: Duration,
     /// Maximum input targets per mutation window, clamped to at least one.
     pub mutation_batch_size: usize,
-    pub bandwidth_meter: Option<Arc<bifrost_net::BandwidthMeter>>,
-    pub meter_sink: Option<Arc<dyn bifrost_net::MeterSink>>,
+    pub bandwidth_meter: Option<Arc<bifrost_net_core::BandwidthMeter>>,
+    pub meter_sink: Option<Arc<dyn bifrost_net_core::MeterSink>>,
     pub sieve: Option<ManageSieveConfig>,
+    #[cfg(feature = "dav")]
     pub carddav: Option<CardDavConfig>,
+    #[cfg(feature = "dav")]
     pub caldav: Option<CalDavConfig>,
     pub submission: Option<SmtpSubmissionConfig>,
 }
@@ -123,7 +127,9 @@ impl ImapAccountConfig {
             bandwidth_meter: None,
             meter_sink: None,
             sieve: None,
+            #[cfg(feature = "dav")]
             carddav: None,
+            #[cfg(feature = "dav")]
             caldav: None,
             submission: None,
         }
@@ -147,12 +153,12 @@ impl ImapAccountConfig {
         }
     }
 
-    pub fn with_bandwidth_meter(mut self, meter: Arc<bifrost_net::BandwidthMeter>) -> Self {
+    pub fn with_bandwidth_meter(mut self, meter: Arc<bifrost_net_core::BandwidthMeter>) -> Self {
         self.bandwidth_meter = Some(meter);
         self
     }
 
-    pub fn with_meter_sink(mut self, sink: Arc<dyn bifrost_net::MeterSink>) -> Self {
+    pub fn with_meter_sink(mut self, sink: Arc<dyn bifrost_net_core::MeterSink>) -> Self {
         self.meter_sink = Some(sink);
         self
     }
@@ -162,11 +168,13 @@ impl ImapAccountConfig {
         self
     }
 
+    #[cfg(feature = "dav")]
     pub fn with_carddav(mut self, config: CardDavConfig) -> Self {
         self.carddav = Some(config);
         self
     }
 
+    #[cfg(feature = "dav")]
     pub fn with_caldav(mut self, config: CalDavConfig) -> Self {
         self.caldav = Some(config);
         self
@@ -178,33 +186,123 @@ impl ImapAccountConfig {
     }
 }
 
-/// IMAP account factory sharing HTTP pools, host governors and account budgets.
+/// IMAP account factory sharing account budgets and, for composed DAV, HTTP
+/// pools and host governors.
 ///
-/// Uses `Net::shared_default()` unless a transport is supplied with `with_net`.
-/// Every account leg resolves its budget from that transport's registry.
+/// Every leg of an account (IMAP sessions, SMTP submission, ManageSieve and
+/// composed DAV) admits against ONE budget from ONE `BandwidthRegistry`,
+/// resolved at open:
+///
+/// - `with_bandwidth_registry(r)`: `r`. With DAV configured and no `with_net`,
+///   the DAV legs ride a default-configured transport this factory builds once
+///   on `r` and reuses across opens.
+/// - `with_net(net)` alone (`dav` feature): the Net's registry, for every leg.
+/// - both: they must be the same registry when DAV is configured, and an open
+///   refuses a mismatch before any session is admitted, rather than silently
+///   splitting the account's budget; a mail-only open uses the registry.
+/// - neither: `BandwidthRegistry::shared()`, the registry
+///   `bifrost_net::Net::shared_default()` is built on, which is also the DAV
+///   transport.
 pub struct ImapAccountFactory {
     cfg: Arc<ImapAccountConfig>,
+    registry: Option<Arc<bifrost_net_core::BandwidthRegistry>>,
+    #[cfg(feature = "dav")]
     net: Option<bifrost_net::Net>,
+    /// The DAV transport built on an injected registry, kept so reopens
+    /// through this factory share its HTTP pool and host governor.
+    #[cfg(feature = "dav")]
+    registry_net: std::sync::Mutex<Option<bifrost_net::Net>>,
 }
 
 impl ImapAccountFactory {
     pub fn new(config: ImapAccountConfig) -> Self {
         Self {
             cfg: Arc::new(config),
+            registry: None,
+            #[cfg(feature = "dav")]
             net: None,
+            #[cfg(feature = "dav")]
+            registry_net: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Admit every leg against this registry. Wire the same `Arc` into the
+    /// sync engine and every other factory of the account: matching account
+    /// ids in different registries do not coordinate.
+    #[must_use]
+    pub fn with_bandwidth_registry(
+        mut self,
+        registry: Arc<bifrost_net_core::BandwidthRegistry>,
+    ) -> Self {
+        self.registry = Some(registry);
+        self
     }
 
     /// Reuse this transport for composed DAV and its registry for every leg.
     /// Clones across opens retain the HTTP pool and per-host rate governor.
+    #[cfg(feature = "dav")]
     #[must_use]
     pub fn with_net(mut self, net: bifrost_net::Net) -> Self {
         self.net = Some(net);
         self
     }
 
-    fn resolve_net(&self, default: impl FnOnce() -> bifrost_net::Net) -> bifrost_net::Net {
-        self.net.clone().unwrap_or_else(default)
+    /// The registry every leg of an open admits against.
+    fn registry(&self) -> Arc<bifrost_net_core::BandwidthRegistry> {
+        if let Some(registry) = &self.registry {
+            return Arc::clone(registry);
+        }
+        #[cfg(feature = "dav")]
+        if let Some(net) = &self.net {
+            return Arc::clone(net.bandwidth_registry());
+        }
+        bifrost_net_core::BandwidthRegistry::shared()
+    }
+
+    /// The transport composed DAV rides, bound to `registry`; `None` when no
+    /// DAV leg is configured.
+    #[cfg(feature = "dav")]
+    fn dav_net(
+        &self,
+        registry: &Arc<bifrost_net_core::BandwidthRegistry>,
+    ) -> Result<Option<Arc<bifrost_net::Net>>, AccountError> {
+        if self.cfg.carddav.is_none() && self.cfg.caldav.is_none() {
+            return Ok(None);
+        }
+        let invariant = |detail: String| {
+            discover_err(crate::Error::Internal {
+                kind: crate::error::InternalFailure::Invariant(detail),
+                mid_exchange: None,
+            })
+        };
+        if let Some(net) = &self.net {
+            if !Arc::ptr_eq(net.bandwidth_registry(), registry) {
+                return Err(invariant(
+                    "the transport given with_net uses a different bandwidth registry \
+                     than with_bandwidth_registry; composed DAV and IMAP would not share \
+                     the account budget"
+                        .to_owned(),
+                ));
+            }
+            return Ok(Some(Arc::new(net.clone())));
+        }
+        if self.registry.is_none() {
+            return Ok(Some(Arc::new(bifrost_net::Net::shared_default())));
+        }
+        let mut slot = self
+            .registry_net
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(net) = slot.as_ref() {
+            return Ok(Some(Arc::new(net.clone())));
+        }
+        let net = bifrost_net::Net::with_bandwidth_registry(
+            bifrost_net::NetConfig::default(),
+            Arc::clone(registry),
+        )
+        .map_err(|error| invariant(format!("DAV transport did not build: {error}")))?;
+        *slot = Some(net.clone());
+        Ok(Some(Arc::new(net)))
     }
 
     // Both seams replace external I/O in tests; selection and account open
@@ -212,17 +310,16 @@ impl ImapAccountFactory {
     fn open_using(
         &self,
         account_id: AccountId,
-        default: impl FnOnce() -> bifrost_net::Net,
         connect: impl FnOnce(
             Arc<ImapAccountConfig>,
-            Option<bifrost_net::MeterSinkHandle>,
-            bifrost_net::BandwidthBudget,
+            Option<bifrost_net_core::MeterSinkHandle>,
+            bifrost_net_core::BandwidthBudget,
             crate::connection::LeaseHandoff,
         ) -> AccountFuture<Result<crate::ImapConnection, crate::Error>>
         + Send
         + 'static,
     ) -> AccountFuture<Result<OpenedAccount, AccountError>> {
-        let opening = self.open_concrete_using(account_id, default, connect);
+        let opening = self.open_concrete_using(account_id, connect);
         Box::pin(async move {
             let (account, skipped_scopes) = opening.await?;
             Ok(OpenedAccount {
@@ -241,11 +338,7 @@ impl ImapAccountFactory {
         &self,
         account_id: AccountId,
     ) -> AccountFuture<Result<(OpenedAccount, super::ImapPoller), AccountError>> {
-        let opening = self.open_concrete_using(
-            account_id,
-            bifrost_net::Net::shared_default,
-            production_connect,
-        );
+        let opening = self.open_concrete_using(account_id, production_connect);
         Box::pin(async move {
             let (account, skipped_scopes) = opening.await?;
             let poller = super::ImapPoller::new(account.clone());
@@ -264,26 +357,26 @@ impl ImapAccountFactory {
     fn open_concrete_using(
         &self,
         account_id: AccountId,
-        default: impl FnOnce() -> bifrost_net::Net,
         connect: impl FnOnce(
             Arc<ImapAccountConfig>,
-            Option<bifrost_net::MeterSinkHandle>,
-            bifrost_net::BandwidthBudget,
+            Option<bifrost_net_core::MeterSinkHandle>,
+            bifrost_net_core::BandwidthBudget,
             crate::connection::LeaseHandoff,
         ) -> AccountFuture<Result<crate::ImapConnection, crate::Error>>
         + Send
         + 'static,
     ) -> AccountFuture<Result<(ImapAccount, Vec<SkippedScope>), AccountError>> {
         let cfg = Arc::clone(&self.cfg);
-        let net = Arc::new(self.resolve_net(default));
-        let bandwidth_budget = net.bandwidth_registry().budget(account_id.clone());
+        let registry = self.registry();
+        #[cfg(feature = "dav")]
+        let dav_net = match self.dav_net(&registry) {
+            Ok(net) => net,
+            Err(error) => return Box::pin(std::future::ready(Err(error))),
+        };
+        let bandwidth_budget = registry.budget(account_id.clone());
         let meter = meter_handle(&cfg, account_id.clone());
-        let sessions = net
-            .bandwidth_registry()
-            .session_budget(account_id.clone(), cfg.session_cap());
-        let incarnation = net
-            .bandwidth_registry()
-            .session_state::<PoolIncarnations>(account_id.clone(), &sessions);
+        let sessions = registry.session_budget(account_id.clone(), cfg.session_cap());
+        let incarnation = registry.session_state::<PoolIncarnations>(account_id.clone(), &sessions);
         let cfg_for_connect = Arc::clone(&cfg);
         let meter_for_connect = meter.clone();
         let budget_for_connect = bandwidth_budget.clone();
@@ -426,13 +519,27 @@ impl ImapAccountFactory {
             // reason. `into_attached` is applied afterwards in a fixed order so
             // the skipped-scope lane stays deterministic - the
             // futures may finish in either order, the reporting may not.
-            let (contacts, calendars) = futures::future::join(
-                open_carddav(&cfg, account_id.clone(), Arc::clone(&net)),
-                open_caldav(&cfg, account_id.clone(), Arc::clone(&net)),
-            )
-            .await;
-            let contacts = contacts.into_attached(&mut skipped_scopes);
-            let calendars = calendars.into_attached(&mut skipped_scopes);
+            #[cfg(feature = "dav")]
+            let (contacts, calendars) = {
+                let (contacts, calendars) = match dav_net {
+                    Some(net) => {
+                        futures::future::join(
+                            open_carddav(&cfg, account_id.clone(), Arc::clone(&net)),
+                            open_caldav(&cfg, account_id.clone(), net),
+                        )
+                        .await
+                    }
+                    None => (DavAttach::None, DavAttach::None),
+                };
+                (
+                    contacts.into_attached(&mut skipped_scopes),
+                    calendars.into_attached(&mut skipped_scopes),
+                )
+            };
+            // Without the `dav` feature there is no way to configure a DAV
+            // leg, so the composed sub-accounts are always absent.
+            #[cfg(not(feature = "dav"))]
+            let (contacts, calendars) = (None::<Arc<dyn Account>>, None::<Arc<dyn Account>>);
             let contact_cursor_folders = dav_cursor_folders(contacts.as_ref()).await;
             let calendar_cursor_folders = dav_cursor_folders(calendars.as_ref()).await;
             let submission = open_submission(&cfg, meter.clone(), bandwidth_budget.clone())?;
@@ -504,8 +611,8 @@ impl ImapAccountFactory {
 
 fn production_connect(
     cfg: Arc<ImapAccountConfig>,
-    meter: Option<bifrost_net::MeterSinkHandle>,
-    budget: bifrost_net::BandwidthBudget,
+    meter: Option<bifrost_net_core::MeterSinkHandle>,
+    budget: bifrost_net_core::BandwidthBudget,
     leases: crate::connection::LeaseHandoff,
 ) -> AccountFuture<Result<crate::ImapConnection, crate::Error>> {
     Box::pin(async move {
@@ -524,11 +631,7 @@ fn production_connect(
 
 impl AccountFactory for ImapAccountFactory {
     fn open(&self, account_id: AccountId) -> AccountFuture<Result<OpenedAccount, AccountError>> {
-        self.open_using(
-            account_id,
-            bifrost_net::Net::shared_default,
-            production_connect,
-        )
+        self.open_using(account_id, production_connect)
     }
 }
 
@@ -555,6 +658,7 @@ async fn dav_cursor_folders(account: Option<&Arc<dyn Account>>) -> Vec<bifrost_t
     folders
 }
 
+#[cfg(feature = "dav")]
 /// Outcome of attempting to attach a composed DAV sub-account. Never an
 /// `Err`: a configured-but-failed open degrades to IMAP-only for this
 /// open cycle rather than failing the whole IMAP account (brick 5).
@@ -571,6 +675,7 @@ enum DavAttach {
     Degraded { skip: SkippedScope },
 }
 
+#[cfg(feature = "dav")]
 impl DavAttach {
     /// Preserve all classified skips on the composed open result.
     fn into_attached(self, skipped: &mut Vec<SkippedScope>) -> Option<Arc<dyn Account>> {
@@ -591,6 +696,7 @@ impl DavAttach {
     }
 }
 
+#[cfg(feature = "dav")]
 /// Classify a DAV `open` outcome into an attach decision. A success
 /// attaches; a failure retains its classified error and recovery without
 /// a second warning lane.
@@ -611,6 +717,7 @@ fn classify_dav_open(
     }
 }
 
+#[cfg(feature = "dav")]
 async fn open_carddav(
     cfg: &ImapAccountConfig,
     account_id: AccountId,
@@ -631,8 +738,8 @@ async fn open_carddav(
 
 fn open_submission(
     cfg: &ImapAccountConfig,
-    meter: Option<bifrost_net::MeterSinkHandle>,
-    bandwidth_budget: bifrost_net::BandwidthBudget,
+    meter: Option<bifrost_net_core::MeterSinkHandle>,
+    bandwidth_budget: bifrost_net_core::BandwidthBudget,
 ) -> Result<Option<Arc<SubmissionTransport>>, AccountError> {
     let Some(config) = &cfg.submission else {
         return Ok(None);
@@ -643,6 +750,7 @@ fn open_submission(
     Ok(Some(Arc::new(transport)))
 }
 
+#[cfg(feature = "dav")]
 async fn open_caldav(
     cfg: &ImapAccountConfig,
     account_id: AccountId,
@@ -664,16 +772,16 @@ async fn open_caldav(
 fn meter_handle(
     cfg: &ImapAccountConfig,
     account_id: AccountId,
-) -> Option<bifrost_net::MeterSinkHandle> {
+) -> Option<bifrost_net_core::MeterSinkHandle> {
     if let Some(meter) = &cfg.bandwidth_meter {
-        return Some(bifrost_net::MeterSinkHandle::from_meter(
+        return Some(bifrost_net_core::MeterSinkHandle::from_meter(
             Arc::clone(meter),
             account_id,
         ));
     }
     cfg.meter_sink
         .as_ref()
-        .map(|sink| bifrost_net::MeterSinkHandle::new(Arc::clone(sink), account_id))
+        .map(|sink| bifrost_net_core::MeterSinkHandle::new(Arc::clone(sink), account_id))
 }
 
 async fn negotiate_qresync(
@@ -1107,14 +1215,12 @@ mod tests {
         cfg.pool_cap = cap;
         cfg.imap.keepalive = None;
         cfg.imap.command_timeout = std::time::Duration::from_secs(10);
-        let script = bifrost_net::test_support::ScriptedDispatch::new([]);
-        let net = bifrost_net::test_support::scripted_net(&script, Default::default());
-        let factory = ImapAccountFactory::new(cfg).with_net(net);
+        let factory = ImapAccountFactory::new(cfg)
+            .with_bandwidth_registry(Arc::new(bifrost_net_core::BandwidthRegistry::new()));
         let id = AccountId("reopen".to_owned());
-        let net = factory.resolve_net(|| unreachable!());
-        let sessions = net.bandwidth_registry().session_budget(id.clone(), cap);
-        let incarnation = net
-            .bandwidth_registry()
+        let registry = factory.registry();
+        let sessions = registry.session_budget(id.clone(), cap);
+        let incarnation = registry
             .session_state::<PoolIncarnations>(id.clone(), &sessions)
             .unwrap();
         incarnation.long_lived_slots(&sessions);
@@ -1131,7 +1237,7 @@ mod tests {
             conn,
             connector,
             None,
-            net.bandwidth_registry().budget(id.clone()),
+            registry.budget(id.clone()),
             Arc::clone(&sessions),
             Arc::clone(&incarnation),
         ));
@@ -1144,10 +1250,9 @@ mod tests {
         use crate::connection::test_support::{driver_pair_leased, preauth_greeting};
 
         let (factory, id, first, _first_peer, _dials) = reopen_fixture_with_cap(3).await;
-        let net = factory.resolve_net(|| unreachable!());
-        let sessions = net.bandwidth_registry().session_budget(id.clone(), 9);
-        let state = net
-            .bandwidth_registry()
+        let registry = factory.registry();
+        let sessions = registry.session_budget(id.clone(), 9);
+        let state = registry
             .session_state::<PoolIncarnations>(id.clone(), &sessions)
             .unwrap();
         let leases = crate::connection::LeaseHandoff::new(vec![Box::new(
@@ -1161,7 +1266,7 @@ mod tests {
             conn,
             connector,
             None,
-            net.bandwidth_registry().budget(id),
+            registry.budget(id),
             Arc::clone(&sessions),
             Arc::clone(&state),
         );
@@ -1207,7 +1312,7 @@ mod tests {
 
     // A primed connection with discovery and replacement handled in memory.
     async fn replaceable_connection(
-        budget: bifrost_net::BandwidthBudget,
+        budget: bifrost_net_core::BandwidthBudget,
     ) -> Result<crate::ImapConnection, crate::Error> {
         use crate::connection::test_support::{
             driver_pair_metered, preauth_greeting, read_line, respond, tag_of,
@@ -1225,42 +1330,33 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn slow_open_does_not_block_spare_capacity_when_old_pool_drops() {
         let (factory, id, pool, peer, _dials) = reopen_fixture_with_cap(3).await;
-        let net = factory.resolve_net(|| unreachable!());
-        let sessions = net.bandwidth_registry().session_budget(id.clone(), 3);
-        let state = net
-            .bandwidth_registry()
+        let registry = factory.registry();
+        let sessions = registry.session_budget(id.clone(), 3);
+        let state = registry
             .session_state::<PoolIncarnations>(id.clone(), &sessions)
             .unwrap();
         let weak = Arc::downgrade(&pool);
         let timeout = factory.cfg.imap.command_timeout;
-        let mut first = factory.open_concrete_using(
-            id.clone(),
-            || unreachable!(),
-            move |_, _, budget, _leases| {
-                Box::pin(async move {
-                    tokio::time::sleep(timeout * 3).await;
-                    replaceable_connection(budget).await
-                })
-            },
-        );
+        let mut first = factory.open_concrete_using(id.clone(), move |_, _, budget, _leases| {
+            Box::pin(async move {
+                tokio::time::sleep(timeout * 3).await;
+                replaceable_connection(budget).await
+            })
+        });
         assert!(futures::poll!(first.as_mut()).is_pending());
         // The first open already owns a permit but has not registered a pool.
         assert_eq!(sessions.available_permits(), 1);
         drop(pool);
         drop(peer);
         assert!(weak.upgrade().is_none());
-        let mut second = factory.open_concrete_using(
-            id,
-            || unreachable!(),
-            move |_, _, budget, _leases| {
-                Box::pin(async move {
-                    // Stay pending beyond the lock timeout, while the first open
-                    // remains in connect. Available capacity must remain usable.
-                    tokio::time::sleep(timeout * 2).await;
-                    replaceable_connection(budget).await
-                })
-            },
-        );
+        let mut second = factory.open_concrete_using(id, move |_, _, budget, _leases| {
+            Box::pin(async move {
+                // Stay pending beyond the lock timeout, while the first open
+                // remains in connect. Available capacity must remain usable.
+                tokio::time::sleep(timeout * 2).await;
+                replaceable_connection(budget).await
+            })
+        });
         assert!(futures::poll!(second.as_mut()).is_pending());
         tokio::time::advance(timeout * 2).await;
         let (second, _) = second
@@ -1276,29 +1372,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn racing_opens_reclaim_pool_registered_during_capacity_wait() {
         let (factory, id, pool, mut peer, _dials) = reopen_fixture().await;
-        let net = factory.resolve_net(|| unreachable!());
-        let sessions = net.bandwidth_registry().session_budget(id.clone(), 1);
+        let registry = factory.registry();
+        let sessions = registry.session_budget(id.clone(), 1);
         let (release, ready) = tokio::sync::oneshot::channel::<()>();
-        let first = factory.open_concrete_using(
-            id.clone(),
-            || unreachable!(),
-            move |_, _, budget, _leases| {
-                Box::pin(async move {
-                    ready.await.unwrap();
-                    replaceable_connection(budget).await
-                })
-            },
-        );
+        let first = factory.open_concrete_using(id.clone(), move |_, _, budget, _leases| {
+            Box::pin(async move {
+                ready.await.unwrap();
+                replaceable_connection(budget).await
+            })
+        });
         let first = tokio::spawn(first);
         answer_reopen_logout(&mut peer).await;
         // Finish the retirement and enter the deliberately blocked connect.
         tokio::task::yield_now().await;
         assert_eq!(sessions.available_permits(), 0);
-        let mut second = factory.open_concrete_using(
-            id,
-            || unreachable!(),
-            |_, _, budget, _leases| Box::pin(replaceable_connection(budget)),
-        );
+        let mut second = factory.open_concrete_using(id, |_, _, budget, _leases| {
+            Box::pin(replaceable_connection(budget))
+        });
         assert!(futures::poll!(second.as_mut()).is_pending());
         release.send(()).unwrap();
         let (first, _) = first.await.unwrap().unwrap();
@@ -1317,23 +1407,19 @@ mod tests {
     async fn reopen_connect_failure_at_cap_keeps_old_pool_usable() {
         let (factory, id, pool, mut peer, mut dials) = reopen_fixture().await;
         assert_eq!(pool.available_sessions(), 0);
-        let opening = factory.open_concrete_using(
-            id,
-            || unreachable!(),
-            |_, _, _, _leases| {
-                Box::pin(async {
-                    Err(crate::Error::Transport {
-                        kind: crate::error::TransportFailure::Io(crate::error::IoFailure(
-                            Arc::new(std::io::Error::new(
-                                std::io::ErrorKind::ConnectionRefused,
-                                "replacement connect refused",
-                            )),
-                        )),
-                        attempt: Some(bifrost_types::TransmissionState::Unsent),
-                    })
+        let opening = factory.open_concrete_using(id, |_, _, _, _leases| {
+            Box::pin(async {
+                Err(crate::Error::Transport {
+                    kind: crate::error::TransportFailure::Io(crate::error::IoFailure(Arc::new(
+                        std::io::Error::new(
+                            std::io::ErrorKind::ConnectionRefused,
+                            "replacement connect refused",
+                        ),
+                    ))),
+                    attempt: Some(bifrost_types::TransmissionState::Unsent),
                 })
-            },
-        );
+            })
+        });
         let (result, ()) = tokio::join!(opening, answer_reopen_logout(&mut peer));
         assert!(result.is_err());
         assert!(!pool.is_closed());
@@ -1373,11 +1459,9 @@ mod tests {
                 .unwrap();
             let retained = older.checkout_any().await.unwrap().detach();
             let (newer, _) = factory
-                .open_concrete_using(
-                    id,
-                    || unreachable!(),
-                    |_, _, budget, _| Box::pin(replaceable_connection(budget)),
-                )
+                .open_concrete_using(id, |_, _, budget, _| {
+                    Box::pin(replaceable_connection(budget))
+                })
                 .await
                 .unwrap();
             let newer_pool = &newer.inner.pool;
@@ -1438,11 +1522,9 @@ mod tests {
     async fn older_push_reservation_reclaims_parked_sibling_capacity() {
         let (factory, id, oldest, mut peer, _dials) = reopen_fixture_with_cap(2).await;
         let open = || {
-            factory.open_concrete_using(
-                id.clone(),
-                || unreachable!(),
-                |_, _, budget, _| Box::pin(replaceable_connection(budget)),
-            )
+            factory.open_concrete_using(id.clone(), |_, _, budget, _| {
+                Box::pin(replaceable_connection(budget))
+            })
         };
         let (middle, _) = open().await.unwrap();
         let (newest, ()) = tokio::join!(open(), answer_reopen_logout(&mut peer));
@@ -1478,13 +1560,11 @@ mod tests {
     async fn fresh_factory_reclaims_parked_session_from_shared_net() {
         let (original, id, pool, mut peer, _dials) = reopen_fixture().await;
         let factory = ImapAccountFactory::new((*original.cfg).clone())
-            .with_net(original.resolve_net(|| unreachable!()));
+            .with_bandwidth_registry(original.registry());
         drop(original);
-        let opening = factory.open_concrete_using(
-            id,
-            || unreachable!(),
-            |_, _, budget, _leases| Box::pin(bandwidth_connection(budget)),
-        );
+        let opening = factory.open_concrete_using(id, |_, _, budget, _leases| {
+            Box::pin(bandwidth_connection(budget))
+        });
         let result = tokio::time::timeout(factory.cfg.imap.command_timeout, async {
             tokio::join!(opening, answer_reopen_logout(&mut peer)).0
         })
@@ -1499,8 +1579,8 @@ mod tests {
         use crate::connection::test_support::{driver_pair_leased, preauth_greeting};
         for latest_busy in [true, false] {
             let (factory, id, oldest, mut peer, _dials) = reopen_fixture_with_cap(2).await;
-            let net = factory.resolve_net(|| unreachable!());
-            let sessions = net.bandwidth_registry().session_budget(id.clone(), 2);
+            let registry = factory.registry();
+            let sessions = registry.session_budget(id.clone(), 2);
             let leases = crate::connection::LeaseHandoff::new(vec![Box::new(
                 Arc::clone(&sessions).try_acquire_owned().unwrap(),
             )]);
@@ -1508,8 +1588,7 @@ mod tests {
             let (conn, _latest_peer) = driver_pair_leased(&greeting, &leases).await;
             let (connector, _latest_dials) =
                 super::super::test_support::scripted_connector(vec![greeting]);
-            let state = net
-                .bandwidth_registry()
+            let state = registry
                 .session_state::<PoolIncarnations>(id.clone(), &sessions)
                 .unwrap();
             let latest = Arc::new(Pool::new_shared(
@@ -1517,7 +1596,7 @@ mod tests {
                 conn,
                 connector,
                 None,
-                net.bandwidth_registry().budget(id.clone()),
+                registry.budget(id.clone()),
                 Arc::clone(&sessions),
                 Arc::clone(&state),
             ));
@@ -1528,11 +1607,8 @@ mod tests {
                 None
             };
             let start = tokio::time::Instant::now();
-            let opening = factory.open_concrete_using(
-                id,
-                || unreachable!(),
-                |_, _, budget, _| Box::pin(bandwidth_connection(budget)),
-            );
+            let opening = factory
+                .open_concrete_using(id, |_, _, budget, _| Box::pin(bandwidth_connection(budget)));
             let result = tokio::time::timeout(factory.cfg.imap.command_timeout, async {
                 tokio::join!(opening, answer_reopen_logout(&mut peer)).0
             })
@@ -1556,11 +1632,8 @@ mod tests {
         let (factory, id, pool, _peer, _dials) = reopen_fixture().await;
         let held = pool.checkout_any().await.unwrap();
         let connection = std::ptr::from_ref(held.connection());
-        let mut opening = factory.open_concrete_using(
-            id,
-            || unreachable!(),
-            |_, _, _, _| unreachable!("cancelled before dial"),
-        );
+        let mut opening =
+            factory.open_concrete_using(id, |_, _, _, _| unreachable!("cancelled before dial"));
         assert!(futures::poll!(opening.as_mut()).is_pending());
         drop(held);
         // The return has delivered into the reclaimer's channel, but the
@@ -1577,11 +1650,9 @@ mod tests {
         let (factory, id, pool, mut peer, _dials) = reopen_fixture().await;
         let held = pool.checkout_any().await.unwrap();
         let weak = Arc::downgrade(&pool);
-        let mut opening = factory.open_concrete_using(
-            id.clone(),
-            || unreachable!(),
-            |_, _, budget, _| Box::pin(bandwidth_connection(budget)),
-        );
+        let mut opening = factory.open_concrete_using(id.clone(), |_, _, budget, _| {
+            Box::pin(bandwidth_connection(budget))
+        });
         assert!(futures::poll!(opening.as_mut()).is_pending());
         drop(pool);
         assert!(
@@ -1593,17 +1664,13 @@ mod tests {
         drop(held);
         let (result, ()) = tokio::join!(opening, answer_reopen_logout(&mut peer));
         let (replacement, _) = result.unwrap();
-        let net = factory.resolve_net(|| unreachable!());
-        let sessions = net.bandwidth_registry().session_budget(id.clone(), 1);
-        let state = net
-            .bandwidth_registry()
+        let registry = factory.registry();
+        let sessions = registry.session_budget(id.clone(), 1);
+        let state = registry
             .session_state::<PoolIncarnations>(id.clone(), &sessions)
             .unwrap();
-        let mut next = factory.open_concrete_using(
-            id,
-            || unreachable!(),
-            |_, _, _, _| unreachable!("cancelled before dial"),
-        );
+        let mut next =
+            factory.open_concrete_using(id, |_, _, _, _| unreachable!("cancelled before dial"));
         assert!(futures::poll!(next.as_mut()).is_pending());
         drop(next);
         let registrations = state.pools.lock().unwrap();
@@ -1614,19 +1681,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reopen_without_a_live_pool_bounds_session_admission() {
         let (factory, id, pool, _peer, _dials) = reopen_fixture().await;
-        let net = factory.resolve_net(|| unreachable!());
-        let sessions = net.bandwidth_registry().session_budget(id.clone(), 1);
-        let state = net
-            .bandwidth_registry()
+        let registry = factory.registry();
+        let sessions = registry.session_budget(id.clone(), 1);
+        let state = registry
             .session_state::<PoolIncarnations>(id.clone(), &sessions)
             .unwrap();
         // Model an unregistered transport tail holding the last permit.
         state.pools.lock().unwrap().clear();
-        let opening = factory.open_concrete_using(
-            id,
-            || unreachable!(),
-            |_, _, _, _| unreachable!("no capacity to dial"),
-        );
+        let opening =
+            factory.open_concrete_using(id, |_, _, _, _| unreachable!("no capacity to dial"));
         let start = tokio::time::Instant::now();
         let result = tokio::time::timeout(factory.cfg.imap.command_timeout * 2, opening)
             .await
@@ -1644,21 +1707,17 @@ mod tests {
     async fn reopen_parked_session_at_cap_succeeds_before_old_pool_closes() {
         let (factory, id, pool, mut peer, _dials) = reopen_fixture().await;
         let factory = ImapAccountFactory::new((*factory.cfg).clone())
-            .with_net(factory.resolve_net(|| unreachable!()));
+            .with_bandwidth_registry(factory.registry());
         assert_eq!(pool.parked_selection().len(), 1);
         assert_eq!(pool.available_sessions(), 0);
         let old = Arc::clone(&pool);
-        let opening = factory.open_concrete_using(
-            id,
-            || unreachable!(),
-            move |_, _, budget, _leases| {
-                assert!(
-                    !old.is_closed(),
-                    "replacement must dial before old pool closes"
-                );
-                Box::pin(bandwidth_connection(budget))
-            },
-        );
+        let opening = factory.open_concrete_using(id, move |_, _, budget, _leases| {
+            assert!(
+                !old.is_closed(),
+                "replacement must dial before old pool closes"
+            );
+            Box::pin(bandwidth_connection(budget))
+        });
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             tokio::join!(opening, answer_reopen_logout(&mut peer))
         })
@@ -1678,11 +1737,7 @@ mod tests {
         let held = pool.checkout_any().await.unwrap();
         let start = tokio::time::Instant::now();
         let result = factory
-            .open_concrete_using(
-                id,
-                || unreachable!(),
-                |_, _, _, _| unreachable!("no capacity to dial"),
-            )
+            .open_concrete_using(id, |_, _, _, _| unreachable!("no capacity to dial"))
             .await;
         assert!(result.is_err());
         assert_eq!(start.elapsed(), factory.cfg.imap.command_timeout);
@@ -1715,11 +1770,15 @@ mod tests {
     }
 
     fn bandwidth_config(calendar: bool) -> ImapAccountConfig {
+        #[cfg_attr(not(feature = "dav"), allow(unused_mut))]
         let mut cfg = ImapAccountConfig::new(
             ImapConfig::plaintext("imap.invalid"),
             Credentials::password("user", "pass"),
             AuthPolicy::default(),
         );
+        #[cfg(not(feature = "dav"))]
+        let _ = calendar;
+        #[cfg(feature = "dav")]
         if calendar {
             cfg.caldav = Some(CalDavConfig::new(
                 "https://dav.invalid",
@@ -1735,25 +1794,98 @@ mod tests {
     }
 
     #[test]
-    fn bandwidth_factory_default_is_the_process_shared_net() {
+    fn bandwidth_factory_default_is_the_process_shared_registry() {
+        let factory = ImapAccountFactory::new(ImapAccountConfig::new(
+            ImapConfig::plaintext("imap.invalid"),
+            Credentials::password("user", "pass"),
+            AuthPolicy::default(),
+        ));
+        let shared = bifrost_net_core::BandwidthRegistry::shared();
+        assert!(Arc::ptr_eq(&factory.registry(), &shared));
+        assert!(Arc::ptr_eq(&factory.registry(), &shared));
+    }
+
+    #[test]
+    fn an_injected_registry_is_used_without_dav() {
+        let registry = Arc::new(bifrost_net_core::BandwidthRegistry::new());
+        let factory = ImapAccountFactory::new(ImapAccountConfig::new(
+            ImapConfig::plaintext("imap.invalid"),
+            Credentials::password("user", "pass"),
+            AuthPolicy::default(),
+        ))
+        .with_bandwidth_registry(Arc::clone(&registry));
+        assert!(Arc::ptr_eq(&factory.registry(), &registry));
+    }
+
+    #[cfg(feature = "dav")]
+    #[test]
+    fn default_dav_rides_the_shared_net_on_the_shared_registry() {
         let factory = ImapAccountFactory::new(bandwidth_config(false));
-        let first = factory.resolve_net(bifrost_net::Net::shared_default);
-        let next = factory.resolve_net(bifrost_net::Net::shared_default);
+        let registry = factory.registry();
+        let net = factory.dav_net(&registry).unwrap().expect("DAV configured");
         let shared = bifrost_net::Net::shared_default();
-        assert!(std::ptr::eq(first.governor(), shared.governor()));
-        assert!(std::ptr::eq(first.governor(), next.governor()));
-        assert!(Arc::ptr_eq(
-            first.bandwidth_registry(),
-            shared.bandwidth_registry()
-        ));
-        assert!(Arc::ptr_eq(
-            first.bandwidth_registry(),
-            next.bandwidth_registry()
-        ));
+        assert!(std::ptr::eq(net.governor(), shared.governor()));
+        assert!(Arc::ptr_eq(net.bandwidth_registry(), &registry));
+        assert!(Arc::ptr_eq(shared.bandwidth_registry(), &registry));
+    }
+
+    #[cfg(feature = "dav")]
+    #[test]
+    fn an_injected_registry_binds_one_reused_dav_transport() {
+        let registry = Arc::new(bifrost_net_core::BandwidthRegistry::new());
+        let factory = ImapAccountFactory::new(bandwidth_config(true))
+            .with_bandwidth_registry(Arc::clone(&registry));
+        assert!(Arc::ptr_eq(&factory.registry(), &registry));
+        let first = factory.dav_net(&registry).unwrap().expect("DAV configured");
+        let next = factory.dav_net(&registry).unwrap().expect("DAV configured");
+        assert!(Arc::ptr_eq(first.bandwidth_registry(), &registry));
+        assert!(
+            std::ptr::eq(first.governor(), next.governor()),
+            "reopens must reuse the transport, not reset its HTTP coordination"
+        );
+    }
+
+    #[cfg(feature = "dav")]
+    #[test]
+    fn a_net_and_a_different_registry_refuse_a_dav_open_only() {
+        use bifrost_net::test_support::{ScriptedDispatch, scripted_net};
+        let script = ScriptedDispatch::new([]);
+        let net = scripted_net(&script, bifrost_net::NetConfig::default());
+        let registry = Arc::new(bifrost_net_core::BandwidthRegistry::new());
+        let factory = ImapAccountFactory::new(bandwidth_config(false))
+            .with_net(net.clone())
+            .with_bandwidth_registry(Arc::clone(&registry));
+        assert!(factory.dav_net(&factory.registry()).is_err());
+
+        let matching = ImapAccountFactory::new(bandwidth_config(false))
+            .with_net(net.clone())
+            .with_bandwidth_registry(Arc::clone(net.bandwidth_registry()));
+        let dav = matching.dav_net(&matching.registry()).unwrap().unwrap();
+        assert!(std::ptr::eq(dav.governor(), net.governor()));
+
+        let mail_only = ImapAccountFactory::new(ImapAccountConfig::new(
+            ImapConfig::plaintext("imap.invalid"),
+            Credentials::password("user", "pass"),
+            AuthPolicy::default(),
+        ))
+        .with_net(net)
+        .with_bandwidth_registry(Arc::clone(&registry));
+        assert!(Arc::ptr_eq(&mail_only.registry(), &registry));
+        assert!(mail_only.dav_net(&registry).unwrap().is_none());
+    }
+
+    #[cfg(feature = "dav")]
+    #[test]
+    fn a_net_alone_supplies_the_registry_for_every_leg() {
+        use bifrost_net::test_support::{ScriptedDispatch, scripted_net};
+        let script = ScriptedDispatch::new([]);
+        let net = scripted_net(&script, bifrost_net::NetConfig::default());
+        let factory = ImapAccountFactory::new(bandwidth_config(false)).with_net(net.clone());
+        assert!(Arc::ptr_eq(&factory.registry(), net.bandwidth_registry()));
     }
 
     async fn bandwidth_connection(
-        budget: bifrost_net::BandwidthBudget,
+        budget: bifrost_net_core::BandwidthBudget,
     ) -> Result<crate::ImapConnection, crate::Error> {
         use crate::connection::test_support::{
             driver_pair_metered, preauth_greeting, read_line, respond, tag_of,
@@ -1787,45 +1919,33 @@ mod tests {
         Ok(conn)
     }
 
+    #[cfg(feature = "dav")]
     #[tokio::test(start_paused = true)]
     async fn bandwidth_factory_opens_reuse_net_and_share_dav_with_fetch() {
+        use bifrost_net::NetConfig;
         use bifrost_net::test_support::{ScriptedDispatch, canned, scripted_net};
-        use bifrost_net::{BandwidthDirection, NetConfig};
+        use bifrost_net_core::BandwidthDirection;
         use futures::StreamExt;
         use tokio::time::{Duration, Instant};
-        for injected in [false, true] {
+        {
             for calendar in [false, true] {
                 let script = ScriptedDispatch::new(
                     (0..2).map(|_| canned(401_u16.try_into().unwrap(), &[b'x'; 4096])),
                 );
                 let net = scripted_net(&script, NetConfig::default());
-                let factory = ImapAccountFactory::new(bandwidth_config(calendar));
-                let factory = if injected {
-                    factory.with_net(net.clone())
-                } else {
-                    factory
-                };
-                let id = AccountId(format!("composed-{injected}-{calendar}"));
+                let factory =
+                    ImapAccountFactory::new(bandwidth_config(calendar)).with_net(net.clone());
+                let id = AccountId(format!("composed-{calendar}"));
                 let budget = net.bandwidth_registry().budget(id.clone());
                 budget.set_cap(Some(4096));
                 let mut accounts = Vec::new();
                 for incarnation in 0..2 {
-                    let selected = factory.resolve_net(|| net.clone());
+                    let selected = factory.dav_net(&factory.registry()).unwrap().unwrap();
                     assert!(std::ptr::eq(selected.governor(), net.governor()));
-                    // Substitute the default provider only to keep HTTP scripted.
-                    // The separate default test pins the real shared singleton.
                     let opened = factory
-                        .open_using(
-                            id.clone(),
-                            || {
-                                assert!(
-                                    !injected,
-                                    "injected opens must not resolve a new default Net"
-                                );
-                                net.clone()
-                            },
-                            |_, _, budget, _leases| Box::pin(bandwidth_connection(budget)),
-                        )
+                        .open_using(id.clone(), |_, _, budget, _leases| {
+                            Box::pin(bandwidth_connection(budget))
+                        })
                         .await
                         .unwrap();
                     assert_eq!(script.requests().len(), incarnation + 1);
@@ -2017,14 +2137,17 @@ mod tests {
         assert!(!server_id_disables_qresync(&id));
     }
 
+    #[cfg(feature = "dav")]
     fn transport_error() -> AccountError {
         crate::account::error::test_support::factory_transport()
     }
 
+    #[cfg(feature = "dav")]
     fn auth_lost_error() -> AccountError {
         crate::account::error::test_support::factory_auth_lost()
     }
 
+    #[cfg(feature = "dav")]
     #[test]
     fn dav_open_classify_maps_transient_and_terminal_and_success() {
         let contact_scope = || bifrost_types::ErrorScope::ContactCollection;
@@ -2065,6 +2188,7 @@ mod tests {
 
     /// A DAV open that SUCCEEDS while reporting skips must forward them onto
     /// the composed account's lane, preserving future partial-open failures.
+    #[cfg(feature = "dav")]
     #[test]
     fn a_successful_dav_open_forwards_its_own_skipped_scopes() {
         let stub = crate::account::test_support::stub_arc(
@@ -2346,6 +2470,7 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[cfg(feature = "dav")]
     fn attach_label(attach: &DavAttach) -> &'static str {
         match attach {
             DavAttach::Attached { .. } => "Attached",

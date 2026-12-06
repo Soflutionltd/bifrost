@@ -18,16 +18,22 @@ doctest = true
 workspace = true
 
 [features]
-default = []
+default = ["dav"]
+# Composed CardDAV and CalDAV sub-accounts (`ImapAccountConfig::with_carddav`,
+# `with_caldav`, `ImapAccountFactory::with_net`). They speak HTTP, so this
+# feature is what brings bifrost-net, reqwest, hyper and h2 into the graph;
+# a mail-only consumer turns default features off and compiles none of them.
+dav = ["dep:bifrost-net", "dep:bifrost-caldav", "dep:bifrost-carddav"]
 
 [dependencies]
 async-stream = { workspace = true }
 base64 = { workspace = true }
 bifrost-types = { path = "../types" }
 bifrost-mime = { path = "../mime" }
-bifrost-net = { path = "../net" }
-bifrost-caldav = { path = "../caldav" }
-bifrost-carddav = { path = "../carddav" }
+bifrost-net-core = { path = "../net-core" }
+bifrost-net = { path = "../net", optional = true }
+bifrost-caldav = { path = "../caldav", optional = true }
+bifrost-carddav = { path = "../carddav", optional = true }
 bifrost-sasl = { path = "../sasl" }
 bifrost-smtp = { path = "../smtp", features = ["tokio"] }
 bytes = { workspace = true }

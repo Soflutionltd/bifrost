@@ -1,6 +1,6 @@
 //! Shared plaintext bandwidth admission and byte accounting for SMTP/LMTP.
 
-use bifrost_net::{BandwidthBudget, BandwidthDirection, MeterSinkHandle};
+use bifrost_net_core::{BandwidthBudget, BandwidthDirection, MeterSinkHandle};
 
 /// Legacy atomic encoding for unlimited bandwidth. Budgets use `None` instead.
 pub const UNLIMITED_BANDWIDTH: u64 = u64::MAX;
@@ -89,10 +89,10 @@ impl std::fmt::Debug for WireMetering {
     }
 }
 
-pub(crate) struct Reservation(bifrost_net::Reservation);
+pub(crate) struct Reservation(bifrost_net_core::Reservation);
 
 impl std::ops::Deref for Reservation {
-    type Target = bifrost_net::Reservation;
+    type Target = bifrost_net_core::Reservation;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -169,7 +169,7 @@ mod tests {
         let meter = WireMetering::disabled();
         assert_eq!(
             meter.reserve_out(usize::MAX).granted(),
-            bifrost_net::budget::MAX_OFFER
+            bifrost_net_core::budget::MAX_OFFER
         );
     }
 

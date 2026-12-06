@@ -6,10 +6,10 @@ use bifrost_types::error::{AccountError, BatchItem, BatchItemId};
 use bifrost_types::{RecipientNotAccepted, RecipientOutcome};
 
 /// Shared stream encryption policy.
-pub use bifrost_net::credentials::TlsMode as SubmissionTls;
+pub use bifrost_net_core::credentials::TlsMode as SubmissionTls;
 
 /// Shared zeroizing password or live OAuth submission credentials.
-pub use bifrost_net::Credentials as SubmissionCredentials;
+pub use bifrost_net_core::Credentials as SubmissionCredentials;
 
 /// Fully configurable transport builder for account submission.
 /// Retains all low-level SMTP builder options, including metering and test transports.
@@ -33,7 +33,7 @@ impl SubmissionConfig {
                 ));
             }
         }
-        .port(tls.port_for(bifrost_net::credentials::TlsService::Submission));
+        .port(tls.port_for(bifrost_net_core::credentials::TlsService::Submission));
         Ok(Self { transport })
     }
 }

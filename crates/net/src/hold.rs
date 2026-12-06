@@ -1,99 +1,15 @@
 //! Shared provider holds, retained by the transport until they expire.
+//!
+//! The hold values themselves (`HoldDeadline`, `HoldKind`, `Held`) live in
+//! `bifrost-net-core`, because the transport error reports them; this module
+//! owns the Net-scoped registry that keeps them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
 
 use tokio::time::Instant;
 
-/// An absolute deadline resolved once from a provider response.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct HoldDeadline {
-    pub instant: Instant,
-    pub at: SystemTime,
-}
-
-impl HoldDeadline {
-    /// Pair a reporting clock with the monotonic enforcement clock.
-    #[must_use]
-    pub fn new(at: SystemTime, wall_now: SystemTime, now: Instant) -> Self {
-        Self {
-            instant: now + at.duration_since(wall_now).unwrap_or_default(),
-            at,
-        }
-    }
-
-    /// Pair an already-resolved monotonic deadline (a receipt-anchored
-    /// `RetryHint::Until`) with its wall projection for reporting. The
-    /// monotonic instant is kept exactly, so the hold expires when the
-    /// server's wait does, whatever the wall clock does meanwhile; a
-    /// projection past the wall clock's range saturates at `wall_now`'s
-    /// furthest representable offset rather than failing.
-    #[must_use]
-    pub fn from_instant(instant: Instant, wall_now: SystemTime, now: Instant) -> Self {
-        let remaining = instant.saturating_duration_since(now);
-        Self {
-            instant,
-            at: wall_now
-                .checked_add(remaining)
-                .unwrap_or_else(|| far_wall(wall_now, remaining)),
-        }
-    }
-
-    #[must_use]
-    pub fn remaining(self) -> Duration {
-        self.instant.saturating_duration_since(Instant::now())
-    }
-}
-
-/// The furthest wall time reachable from `start` toward `start + delay`.
-fn far_wall(start: SystemTime, delay: Duration) -> SystemTime {
-    let mut step = delay;
-    let mut at = start;
-    while !step.is_zero() {
-        if let Some(next) = at.checked_add(step) {
-            at = next;
-        } else {
-            step /= 2;
-        }
-    }
-    at
-}
-
-/// Provider classification belonging to the winning deadline.
-/// This restricted set deliberately excludes generic server errors: only rate
-/// and quota refusals establish timed holds. Using ServerErrorKind directly
-/// would admit Unavailable and Error without defined hold or tie semantics.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum HoldKind {
-    RateLimited,
-    QuotaExhausted,
-}
-
-impl HoldKind {
-    #[must_use]
-    pub fn server_cause(self, retry_hint: bifrost_types::RetryHint) -> bifrost_types::ServerCause {
-        match self {
-            Self::RateLimited => bifrost_types::ServerCause::RateLimited {
-                throttle: Default::default(),
-                retry_hint: Some(retry_hint),
-            },
-            Self::QuotaExhausted => bifrost_types::ServerCause::QuotaExhausted {
-                throttle: Default::default(),
-                retry_hint: Some(retry_hint),
-            },
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct Held {
-    pub deadline: HoldDeadline,
-    pub kind: HoldKind,
-}
+pub use bifrost_net_core::hold::{Held, HoldDeadline, HoldKind};
 
 #[derive(Default)]
 pub(crate) struct HoldRegistry(Mutex<HashMap<crate::HoldKey, Held>>);
@@ -125,7 +41,7 @@ impl SharedHold {
         if deadline.instant <= now {
             return;
         }
-        let candidate = Held { deadline, kind };
+        let candidate = Held::new(deadline, kind);
         entries
             .entry(self.key.clone())
             .and_modify(|held| {
@@ -158,6 +74,7 @@ mod tests {
     use bifrost_types::{AccountOperation, Cause, Protocol, Provider, TransmissionState};
     use futures::FutureExt;
     use reqwest::StatusCode;
+    use std::time::{Duration, SystemTime};
 
     fn deadline(seconds: u64) -> HoldDeadline {
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -203,10 +120,7 @@ mod tests {
         gate.record(deadline(10), HoldKind::RateLimited);
         assert_eq!(
             gate.current(),
-            Some(Held {
-                deadline: long,
-                kind: HoldKind::QuotaExhausted
-            })
+            Some(Held::new(long, HoldKind::QuotaExhausted))
         );
         gate.record(long, HoldKind::RateLimited);
         assert_eq!(gate.current().unwrap().kind, HoldKind::QuotaExhausted);
@@ -214,10 +128,7 @@ mod tests {
         gate.record(later, HoldKind::RateLimited);
         assert_eq!(
             gate.current(),
-            Some(Held {
-                deadline: later,
-                kind: HoldKind::RateLimited
-            })
+            Some(Held::new(later, HoldKind::RateLimited))
         );
         gate.record(later, HoldKind::QuotaExhausted);
         assert_eq!(gate.current().unwrap().kind, HoldKind::QuotaExhausted);

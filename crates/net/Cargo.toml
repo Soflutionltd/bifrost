@@ -1,6 +1,6 @@
 [package]
 name = "bifrost-net"
-description = "Shared HTTP transport for the bifrost JMAP, Gmail, and Graph clients"
+description = "Shared HTTP transport for the bifrost HTTP protocol clients (JMAP, Gmail, Graph, CardDAV, CalDAV)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -22,6 +22,7 @@ workspace = true
 test-support = []
 
 [dependencies]
+bifrost-net-core = { path = "../net-core" }
 bifrost-sasl = { path = "../sasl" }
 bifrost-types = { path = "../types" }
 reqwest = { workspace = true, features = ["native-tls", "stream", "json", "http2"] }

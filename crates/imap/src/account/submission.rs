@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use bifrost_mime::SubmissionEnvelope;
 #[cfg(test)]
-use bifrost_net::TokenSource;
+use bifrost_net_core::TokenSource;
 use bifrost_smtp::transport::smtp::PoolConfig;
 use bifrost_smtp::transport::smtp::authentication::Credentials as SmtpCredentials;
 use bifrost_types::RecipientNotAccepted;
@@ -119,7 +119,7 @@ impl SmtpSubmissionConfig {
 /// default `from` and the MAIL FROM reverse path.
 pub(crate) struct SubmissionTransport {
     transport: bifrost_smtp::submission::Submission,
-    pub(crate) budget: bifrost_net::BandwidthBudget,
+    pub(crate) budget: bifrost_net_core::BandwidthBudget,
     default_from: bifrost_types::Address,
     save_to_sent_default: bool,
 }
@@ -143,8 +143,8 @@ impl SubmissionTransport {
     pub(crate) fn build(
         cfg: &SmtpSubmissionConfig,
         imap_credentials: &Credentials,
-        meter: Option<bifrost_net::MeterSinkHandle>,
-        bandwidth_budget: bifrost_net::BandwidthBudget,
+        meter: Option<bifrost_net_core::MeterSinkHandle>,
+        bandwidth_budget: bifrost_net_core::BandwidthBudget,
     ) -> Result<Self, crate::Error> {
         Self::build_with_connector(
             cfg,
@@ -159,14 +159,14 @@ impl SubmissionTransport {
     pub(super) fn build_with_connector(
         cfg: &SmtpSubmissionConfig,
         imap_credentials: &Credentials,
-        meter: Option<bifrost_net::MeterSinkHandle>,
-        bandwidth_budget: bifrost_net::BandwidthBudget,
+        meter: Option<bifrost_net_core::MeterSinkHandle>,
+        bandwidth_budget: bifrost_net_core::BandwidthBudget,
         #[cfg(test)] connector: Option<bifrost_smtp::transport::smtp::ScriptedConnector>,
     ) -> Result<Self, crate::Error> {
         let credentials = resolve_credentials(cfg, imap_credentials);
         let port = cfg.port.unwrap_or_else(|| {
             cfg.tls
-                .port_for(bifrost_net::credentials::TlsService::Submission)
+                .port_for(bifrost_net_core::credentials::TlsService::Submission)
         });
 
         // A builder error here is a local submission-config fault (bad TLS
@@ -238,7 +238,7 @@ fn resolve_credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bifrost_net::StaticTokenSource;
+    use bifrost_net_core::StaticTokenSource;
 
     #[tokio::test(start_paused = true)]
     async fn account_close_shuts_down_the_owned_submission_pool() {
@@ -276,7 +276,7 @@ mod tests {
                 &cfg,
                 &Credentials::password("user", "pass"),
                 None,
-                bifrost_net::BandwidthBudget::default(),
+                bifrost_net_core::BandwidthBudget::default(),
                 Some(connector),
             )
             .unwrap(),
@@ -311,7 +311,7 @@ mod tests {
             SubmissionTls::None,
             bifrost_types::Address::bare("user@example.com"),
         );
-        let budget = bifrost_net::BandwidthBudget::default();
+        let budget = bifrost_net_core::BandwidthBudget::default();
         let submission = SubmissionTransport::build(
             &config,
             &Credentials::password("user", "pass"),
@@ -335,7 +335,7 @@ mod tests {
         use crate::connection::test_support::{
             driver_pair_metered, preauth_greeting, read_line, respond, select_inbox, tag_of,
         };
-        use bifrost_net::{BandwidthBudget, BandwidthDirection};
+        use bifrost_net_core::{BandwidthBudget, BandwidthDirection};
         use bifrost_types::Account;
         use futures::FutureExt;
         use tokio::time::{Duration, Instant};
@@ -415,19 +415,19 @@ mod tests {
         outbound: std::sync::atomic::AtomicU64,
     }
 
-    impl bifrost_net::MeterSink for CountingSink {
-        fn record_bytes_in(&self, _: &bifrost_net::AccountId, n: u64) {
+    impl bifrost_net_core::MeterSink for CountingSink {
+        fn record_bytes_in(&self, _: &bifrost_net_core::AccountId, n: u64) {
             self.inbound
                 .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         }
-        fn record_bytes_out(&self, _: &bifrost_net::AccountId, n: u64) {
+        fn record_bytes_out(&self, _: &bifrost_net_core::AccountId, n: u64) {
             self.outbound
                 .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    async fn submission_budget_contention(direction: bifrost_net::BandwidthDirection) {
-        use bifrost_net::{AccountId, BandwidthBudget, MeterSinkHandle};
+    async fn submission_budget_contention(direction: bifrost_net_core::BandwidthDirection) {
+        use bifrost_net_core::{AccountId, BandwidthBudget, MeterSinkHandle};
         use bifrost_smtp::transport::smtp::{ScriptedConnector, Transcript};
         use futures::FutureExt;
         use std::sync::atomic::Ordering;
@@ -506,8 +506,8 @@ mod tests {
             Box::pin(submission.send_rfc5322(&envelope, b"Subject: test\r\n\r\nbody\r\n", None));
         assert!((&mut send).now_or_never().is_none());
         let counter = match direction {
-            bifrost_net::BandwidthDirection::Inbound => &sink.inbound,
-            bifrost_net::BandwidthDirection::Outbound => &sink.outbound,
+            bifrost_net_core::BandwidthDirection::Inbound => &sink.inbound,
+            bifrost_net_core::BandwidthDirection::Outbound => &sink.outbound,
             _ => unreachable!(),
         };
         assert_eq!(counter.load(Ordering::Relaxed), 0);
@@ -523,12 +523,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn submission_budget_inbound_io() {
-        submission_budget_contention(bifrost_net::BandwidthDirection::Inbound).await;
+        submission_budget_contention(bifrost_net_core::BandwidthDirection::Inbound).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn submission_budget_outbound_io() {
-        submission_budget_contention(bifrost_net::BandwidthDirection::Outbound).await;
+        submission_budget_contention(bifrost_net_core::BandwidthDirection::Outbound).await;
     }
 
     /// A submission whose single dial plays `after_mail_from` once the
@@ -561,7 +561,7 @@ mod tests {
             &cfg,
             &Credentials::password("user", "pass"),
             None,
-            bifrost_net::BandwidthBudget::default(),
+            bifrost_net_core::BandwidthBudget::default(),
             Some(connector),
         )
         .unwrap();
@@ -763,7 +763,7 @@ mod tests {
             &cfg,
             &Credentials::password("user", "pass"),
             None,
-            bifrost_net::BandwidthBudget::default(),
+            bifrost_net_core::BandwidthBudget::default(),
             Some(ScriptedConnector::new(|| {
                 panic!("invalid envelope must not dial")
             })),
@@ -801,7 +801,7 @@ mod tests {
             &cfg,
             &Credentials::password("user", "pass"),
             None,
-            bifrost_net::BandwidthBudget::default(),
+            bifrost_net_core::BandwidthBudget::default(),
             Some(ScriptedConnector::new(|| {
                 panic!("invalid hold must not dial")
             })),
@@ -850,15 +850,15 @@ mod tests {
     #[test]
     fn submission_tls_default_ports() {
         assert_eq!(
-            SubmissionTls::Implicit.port_for(bifrost_net::credentials::TlsService::Submission),
+            SubmissionTls::Implicit.port_for(bifrost_net_core::credentials::TlsService::Submission),
             465
         );
         assert_eq!(
-            SubmissionTls::StartTls.port_for(bifrost_net::credentials::TlsService::Submission),
+            SubmissionTls::StartTls.port_for(bifrost_net_core::credentials::TlsService::Submission),
             587
         );
         assert_eq!(
-            SubmissionTls::None.port_for(bifrost_net::credentials::TlsService::Submission),
+            SubmissionTls::None.port_for(bifrost_net_core::credentials::TlsService::Submission),
             587
         );
     }

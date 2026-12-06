@@ -229,7 +229,7 @@ impl Net {
         static RESOURCES: OnceLock<SharedNetResources> = OnceLock::new();
         let (registry, governor, meter, holds) = RESOURCES.get_or_init(|| {
             (
-                Arc::new(BandwidthRegistry::new()),
+                BandwidthRegistry::shared(),
                 RateLimitGovernor::new(),
                 Arc::new(BandwidthMeter::new()),
                 Arc::default(),

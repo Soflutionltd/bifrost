@@ -25,7 +25,7 @@ idna = "1"
 bifrost-types = { path = "../types" }
 bifrost-mime = { path = "../mime" }
 bifrost-sasl = { path = "../sasl" }
-bifrost-net = { path = "../net" }
+bifrost-net-core = { path = "../net-core" }
 getrandom = { workspace = true }
 
 tracing = { workspace = true, features = ["std"], optional = true }

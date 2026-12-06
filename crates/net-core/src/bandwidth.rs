@@ -204,7 +204,9 @@ impl BandwidthMeter {
         }
     }
 
-    pub(crate) fn retag_account(&self, old: &AccountId, new: AccountId) {
+    /// Transport-side seam: `bifrost-net` drives this while it dispatches.
+    #[doc(hidden)]
+    pub fn retag_account(&self, old: &AccountId, new: AccountId) {
         if old == &new {
             return;
         }
@@ -236,7 +238,9 @@ impl BandwidthMeter {
         AccountMeter { account, counters }
     }
 
-    pub(crate) fn inert_account(account: AccountId) -> AccountMeter {
+    /// Transport-side seam: `bifrost-net` drives this while it dispatches.
+    #[doc(hidden)]
+    pub fn inert_account(account: AccountId) -> AccountMeter {
         AccountMeter {
             account,
             counters: None,
@@ -345,14 +349,18 @@ impl AccountMeter {
     /// Record `n` inbound bytes against this account. Crate-internal:
     /// the metered body-readers in `request.rs` and `net.rs` call
     /// this on every chunk.
-    pub(crate) fn record_bytes_in(&self, n: u64) {
+    /// Transport-side seam: `bifrost-net` drives this while it dispatches.
+    #[doc(hidden)]
+    pub fn record_bytes_in(&self, n: u64) {
         if let Some(c) = self.counters.as_ref() {
             c.record_in(n);
         }
     }
 
     /// Record `n` outbound bytes against this account.
-    pub(crate) fn record_bytes_out(&self, n: u64) {
+    /// Transport-side seam: `bifrost-net` drives this while it dispatches.
+    #[doc(hidden)]
+    pub fn record_bytes_out(&self, n: u64) {
         if let Some(c) = self.counters.as_ref() {
             c.record_out(n);
         }

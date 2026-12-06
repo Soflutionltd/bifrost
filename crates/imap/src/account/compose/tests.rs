@@ -93,7 +93,7 @@ async fn draft_actions_refuse_ordinary_messages_before_any_write() {
             &cfg,
             &crate::types::Credentials::password("user", "pass"),
             None,
-            bifrost_net::BandwidthBudget::default(),
+            bifrost_net_core::BandwidthBudget::default(),
             Some(ScriptedConnector::new(|| {
                 panic!("non-draft must not submit")
             })),

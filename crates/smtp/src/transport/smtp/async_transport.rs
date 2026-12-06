@@ -580,11 +580,11 @@ mod tests {
             bytes_out: AtomicU64,
         }
 
-        impl bifrost_net::MeterSink for CountingSink {
-            fn record_bytes_in(&self, _account: &bifrost_net::AccountId, n: u64) {
+        impl bifrost_net_core::MeterSink for CountingSink {
+            fn record_bytes_in(&self, _account: &bifrost_net_core::AccountId, n: u64) {
                 self.bytes_in.fetch_add(n, Ordering::Relaxed);
             }
-            fn record_bytes_out(&self, _account: &bifrost_net::AccountId, n: u64) {
+            fn record_bytes_out(&self, _account: &bifrost_net_core::AccountId, n: u64) {
                 self.bytes_out.fetch_add(n, Ordering::Relaxed);
             }
         }
@@ -608,10 +608,10 @@ mod tests {
                 .expect("\r\n.\r\n", "250 queued\r\n");
 
             let sink = Arc::new(CountingSink::default());
-            let erased: Arc<dyn bifrost_net::MeterSink> = Arc::<CountingSink>::clone(&sink);
-            let handle = bifrost_net::MeterSinkHandle::new(
+            let erased: Arc<dyn bifrost_net_core::MeterSink> = Arc::<CountingSink>::clone(&sink);
+            let handle = bifrost_net_core::MeterSinkHandle::new(
                 erased,
-                bifrost_net::AccountId("metered".to_owned()),
+                bifrost_net_core::AccountId("metered".to_owned()),
             );
             let conn = AsyncSmtpConnection::from_transcript_metered(
                 transcript.clone(),
@@ -658,10 +658,12 @@ mod tests {
             use tokio::io::AsyncWriteExt;
 
             let sink = Arc::new(CountingSink::default());
-            let erased: Arc<dyn bifrost_net::MeterSink> = Arc::<CountingSink>::clone(&sink);
-            let handle =
-                bifrost_net::MeterSinkHandle::new(erased, bifrost_net::AccountId("lmtp".into()));
-            let budget = bifrost_net::BandwidthBudget::new(Some(10));
+            let erased: Arc<dyn bifrost_net_core::MeterSink> = Arc::<CountingSink>::clone(&sink);
+            let handle = bifrost_net_core::MeterSinkHandle::new(
+                erased,
+                bifrost_net_core::AccountId("lmtp".into()),
+            );
+            let budget = bifrost_net_core::BandwidthBudget::new(Some(10));
             let builder = AsyncLmtpTransport::builder_dangerous("lmtp.invalid")
                 .bandwidth_metering(Some(handle), Some(budget.clone()));
             // Use the exact configuration the builder hands to its connector.

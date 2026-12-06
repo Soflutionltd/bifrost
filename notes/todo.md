@@ -367,6 +367,43 @@ by the yardstick, then build.
 
 ### Engine behaviour
 
+- **A standalone `drive_changes_stream` with no control and no receivers
+  returns `Done` on a provider warning, progress or termination.** The status
+  branch treats `NoReceivers` as a reason to exit before the event outcome is
+  processed (`crates/sync/src/multiplexer/changes.rs`), so a provider
+  `Terminated` surfaces as `Done` and hides its `AccountError`. The engine
+  always holds a sentinel receiver, so only direct callers see it. (TLAG cold
+  review, P3.)
+
+- **The observer lag warning tells a consumer to reconcile from a durable
+  checkpoint an observer does not hold.** `ChangesReceiver` observer lag
+  (`crates/sync/src/delivery/mod.rs`, the lag warning text) says "reconcile
+  from its last durable checkpoint" and names no door that does it. Numbered
+  receivers can no longer lag, so only observers read it; reword it for a
+  lossy tap (re-read from the store) or drop the recovery advice. (TLAG scout
+  lateral L3.)
+
+- **bifrost-sync still compiles an HTTP stack for bandwidth types only.** Its
+  one normal edge to `bifrost-net` is for `BandwidthMeter`, `BandwidthRegistry`
+  and `BandwidthBudget` (`crates/sync/src/engine/mod.rs`, `engine/attach.rs`,
+  `engine/context.rs`, `control.rs`), all of which now live in
+  `bifrost-net-core` and are only re-exported by net. Switching the
+  `crates/sync/Cargo.toml` dependency and the `bifrost_net::` paths to
+  `bifrost-net-core` drops reqwest, hyper and h2 from sync's install graph
+  (tests keep net through the protocol dev-dependencies). Not done in the
+  net split because `crates/sync/` was owned by another item at the time;
+  add sync to `scripts/check_http_free.py` when it lands.
+
+- **A stored backfill completion marker can hide debt a prior attachment's
+  change receipt reopens.** After any completion marker exists, a change
+  receipt minted by an earlier attachment can import coverage debt onto the
+  scope, but a backfill scan that has already settled does not reopen on that
+  debt, so the marker keeps the scope from being walked again. This already
+  applied to markers the backfill orchestrator writes; fused scopes now earn
+  a marker too (`Writer::record_fused_completion`,
+  `crates/sync/src/engine/writer/acknowledge.rs`), where the old second walk
+  used to repair it by accident. (TDOUBLE implementer lateral.)
+
 - **A cursorless scope can hold a bounded push slot a healthy sibling
   wanted, and nothing re-admits push between reopens.** Reattach asks push for
   every discovered intent scope, including one its establishment skipped
@@ -906,9 +943,8 @@ Narrow edge cases, audits with no known defect, and design work.
   records.** The live drive's pair now goes out in one fenced send under one
   delivery lock (`crates/sync/src/delivery/mod.rs`
   `publish_inventory_if_fence` with an announcement), which closes the
-  subscribe-between-sends race. What remains: a lagging receiver can lose the
-  announcement off the broadcast ring and still read the `Done` checkpoint;
-  and fusion's terminal pair (`crates/sync/src/multiplexer/fusion.rs`, the
+  subscribe-between-sends race. What remains (a numbered receiver can no longer lose the
+  announcement to lag, its queue is lossless): fusion's terminal pair (`crates/sync/src/multiplexer/fusion.rs`, the
   empty announcement page then `publish_page_claimed`) is still two sends, so
   a receiver joining between them acknowledges the checkpoint without the
   announcement. Folding fusion's lead into its terminal send would mint a

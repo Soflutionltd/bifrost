@@ -151,12 +151,12 @@ pub(crate) fn detached(
 /// the session directly in the Authenticated state (RFC 3501 Section 3.2),
 /// which is what most command-level transcripts need.
 pub(crate) async fn driver_pair(greeting: &[u8]) -> (ImapConnection, tokio::io::DuplexStream) {
-    driver_pair_metered(greeting, bifrost_net::BandwidthBudget::default()).await
+    driver_pair_metered(greeting, bifrost_net_core::BandwidthBudget::default()).await
 }
 
 pub(crate) async fn driver_pair_metered(
     greeting: &[u8],
-    budget: bifrost_net::BandwidthBudget,
+    budget: bifrost_net_core::BandwidthBudget,
 ) -> (ImapConnection, tokio::io::DuplexStream) {
     driver_pair_with_capacity_and_budget(greeting, 1 << 16, budget, &super::LeaseHandoff::none())
         .await
@@ -171,7 +171,7 @@ pub(crate) async fn driver_pair_with_capacity(
     driver_pair_with_capacity_and_budget(
         greeting,
         capacity,
-        bifrost_net::BandwidthBudget::default(),
+        bifrost_net_core::BandwidthBudget::default(),
         &super::LeaseHandoff::none(),
     )
     .await
@@ -180,7 +180,7 @@ pub(crate) async fn driver_pair_with_capacity(
 async fn driver_pair_with_capacity_and_budget(
     greeting: &[u8],
     capacity: usize,
-    budget: bifrost_net::BandwidthBudget,
+    budget: bifrost_net_core::BandwidthBudget,
     leases: &super::LeaseHandoff,
 ) -> (ImapConnection, tokio::io::DuplexStream) {
     let (client, mut server) = tokio::io::duplex(capacity);
@@ -307,7 +307,7 @@ pub(crate) async fn driver_pair_leased(
     driver_pair_with_capacity_and_budget(
         greeting,
         1 << 16,
-        bifrost_net::BandwidthBudget::default(),
+        bifrost_net_core::BandwidthBudget::default(),
         leases,
     )
     .await

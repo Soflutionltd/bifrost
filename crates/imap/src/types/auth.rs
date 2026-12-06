@@ -1,7 +1,7 @@
 //! Authentication policy and shared credential storage.
 
-pub use bifrost_net::Credentials;
-pub(crate) use bifrost_net::Credentials as CredentialsKind;
+pub use bifrost_net_core::Credentials;
+pub(crate) use bifrost_net_core::Credentials as CredentialsKind;
 
 /// Shared vocabulary distinguishes IMAP LOGIN from SASL LOGIN.
 pub(crate) use bifrost_sasl::Mechanism as AuthMechanism;
@@ -66,7 +66,7 @@ pub(crate) struct AuthOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bifrost_net::{AccessToken, StaticTokenSource};
+    use bifrost_net_core::{AccessToken, StaticTokenSource};
     use std::sync::Arc;
     async fn current_token(credentials: &Credentials) -> Option<String> {
         match credentials {

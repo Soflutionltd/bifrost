@@ -1,23 +1,20 @@
-//! Typed errors surfaced by the HTTP transport.
+//! Typed errors surfaced by the HTTP transport and by OAuth token sources.
 //!
 //! Protocol crates map each variant onto their own typed errors and
-//! recovery classes. The engine never sees `bifrost_net::Error`
-//! directly.
+//! recovery classes. The engine never sees this `Error` directly.
 //!
-//! `Error::Status` (and `Response` in `request.rs`) carries
-//! `reqwest::StatusCode` and `reqwest::header::HeaderMap` straight
-//! through. That couples downstream protocol crates to reqwest; a
-//! future swap to a different HTTP client would break every
-//! pattern-match on status across the four protocol crates.
-//! Acceptable for v1 because all four current protocols are on
-//! reqwest and `StatusCode` is a thin u16 wrapper. Phase 2 may wrap
-//! these in opaque newtypes if the surface fans out further.
+//! The type lives here rather than beside the transport in `bifrost-net`
+//! because `TokenSource` returns it, and the SMTP and IMAP clients, which
+//! consume token sources but never speak HTTP, must not compile an HTTP
+//! stack to name it. `Error::Status` carries the `http` crate's
+//! `StatusCode` and `HeaderMap`, which are status and header vocabulary
+//! only; reqwest re-exports the same types.
 
 use std::sync::Arc;
 
 use bifrost_types::{RetryHint, TransmissionState};
 use bytes::Bytes;
-use reqwest::{StatusCode, header::HeaderMap};
+use http::{StatusCode, header::HeaderMap};
 use thiserror::Error;
 
 /// Maximum body bytes captured in `Error::Status`. The terminal-error
@@ -31,8 +28,10 @@ pub const STATUS_BODY_CAP: usize = 4096;
 /// that pattern-match the body for diagnostics can detect truncation
 /// without an extra field on the variant.
 const STATUS_BODY_TRUNCATED_MARKER: &[u8] = b" ... (truncated)";
-pub(crate) const STATUS_BODY_TIMEOUT_MARKER: &[u8] = b" ... (body read timed out)";
-pub(crate) const STATUS_BODY_CONNECTION_MARKER: &[u8] = b" ... (body read failed)";
+#[doc(hidden)]
+pub const STATUS_BODY_TIMEOUT_MARKER: &[u8] = b" ... (body read timed out)";
+#[doc(hidden)]
+pub const STATUS_BODY_CONNECTION_MARKER: &[u8] = b" ... (body read failed)";
 
 /// Final HTTP response evidence preserved for retry-budget,
 /// rate-limit, and repeated-auth failures. `body` is capped with the
@@ -50,7 +49,7 @@ pub struct FinalResponse {
     pub headers: HeaderMap,
     pub body: Bytes,
     /// The response's `Retry-After`, resolved once when its headers
-    /// arrived (`crate::request::retry_after_hint`). Readers take this
+    /// arrived (`crate::retry_after::retry_after_hint`). Readers take this
     /// rather than reparsing `headers`: a reparse later anchors a
     /// delta-seconds hint at the reader's moment and restarts the
     /// server's clock.
@@ -66,7 +65,7 @@ impl FinalResponse {
         body: Bytes,
         received: tokio::time::Instant,
     ) -> Self {
-        let retry_after = crate::request::retry_after_hint(&headers, received);
+        let retry_after = crate::retry_after::retry_after_hint(&headers, received);
         Self {
             status,
             headers,
@@ -203,7 +202,7 @@ pub enum Error {
     /// failure. Carries no foreign source, which could quote the request URL.
     ///
     /// Also returned without dialing when this Net already latched the
-    /// route's credential as refused (see [`crate::Net::clear_proxy_rejections`]).
+    /// route's credential as refused (see `bifrost_net::Net::clear_proxy_rejections`).
     /// A 407 arriving as a forward-proxy response is
     /// [`Error::ProxyAuthenticationResponse`].
     #[error("proxy authentication required for CONNECT (HTTP 407)")]

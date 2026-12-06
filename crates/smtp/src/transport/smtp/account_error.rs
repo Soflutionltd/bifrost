@@ -211,7 +211,7 @@ pub(crate) fn into_account_error(error: SmtpError, ctx: SmtpErrorContext) -> Acc
 
 /// Keep a dependency's kind and cause chain while applying the SMTP call-site
 /// context. OAuth token resolution happens before SMTP writes any message
-/// command, and bifrost-net already knows whether its failure is auth loss,
+/// command, and bifrost-net-core already knows whether its failure is auth loss,
 /// refresh-transient, or another typed outcome.
 fn recontextualize_preclassified(error: AccountError, ctx: &SmtpErrorContext) -> AccountError {
     finish(apply_context(error.into_builder(), ctx))

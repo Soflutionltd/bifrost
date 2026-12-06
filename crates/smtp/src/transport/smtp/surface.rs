@@ -12,7 +12,7 @@ use super::{
 use crate::Envelope;
 #[cfg(feature = "account-error")]
 use crate::address::Address;
-use bifrost_net::MeterSinkHandle;
+use bifrost_net_core::MeterSinkHandle;
 #[cfg(feature = "account-error")]
 use bifrost_types::error::{AccountError, BatchItem, BatchOutcome};
 #[cfg(unix)]
@@ -214,7 +214,7 @@ impl<D: WireDialect, R> Builder<D, R> {
     pub fn oauth2_source<I>(
         self,
         identity: I,
-        token_source: Arc<dyn bifrost_net::TokenSource>,
+        token_source: Arc<dyn bifrost_net_core::TokenSource>,
     ) -> Self
     where
         I: Into<String>,
@@ -252,7 +252,7 @@ impl<D: WireDialect, R> Builder<D, R> {
     pub fn bandwidth_metering(
         mut self,
         sink: Option<MeterSinkHandle>,
-        budget: Option<bifrost_net::BandwidthBudget>,
+        budget: Option<bifrost_net_core::BandwidthBudget>,
     ) -> Self {
         self.info.metering = WireMetering::new(sink, budget);
         self

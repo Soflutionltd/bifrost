@@ -446,7 +446,7 @@ pub(crate) struct ImapAccountInner {
     pub(crate) close_completion: std::sync::OnceLock<close::Completion>,
     pub(crate) send_gate: tokio::sync::RwLock<()>,
     pub(crate) priority: AtomicU8,
-    pub(crate) bandwidth_budget: bifrost_net::BandwidthBudget,
+    pub(crate) bandwidth_budget: bifrost_net_core::BandwidthBudget,
     pub(crate) push: push::PushState,
     pub(crate) contacts: Option<Arc<dyn Account>>,
     pub(crate) calendars: Option<Arc<dyn Account>>,
@@ -465,7 +465,7 @@ pub(crate) struct ImapAccountParts {
     pub(crate) folders: Arc<FolderRegistry>,
     pub(crate) qresync: QresyncNegotiation,
     pub(crate) supports_notify: bool,
-    pub(crate) bandwidth_budget: bifrost_net::BandwidthBudget,
+    pub(crate) bandwidth_budget: bifrost_net_core::BandwidthBudget,
     pub(crate) contacts: Option<Arc<dyn Account>>,
     pub(crate) calendars: Option<Arc<dyn Account>>,
     /// Collision-free ownership index for composed DAV folder scopes.
@@ -2630,7 +2630,7 @@ mod guarded_stream_tests {
             primed,
             crate::account::test_support::refusing_connector(),
             None,
-            bifrost_net::BandwidthBudget::default(),
+            bifrost_net_core::BandwidthBudget::default(),
         ))
     }
 

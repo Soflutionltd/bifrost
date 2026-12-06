@@ -27,7 +27,7 @@ impl ImapConfig {
     pub fn tls(host: impl Into<String>) -> Self {
         Self {
             host: host.into(),
-            port: TlsMode::Implicit.port_for(bifrost_net::credentials::TlsService::Imap),
+            port: TlsMode::Implicit.port_for(bifrost_net_core::credentials::TlsService::Imap),
             tls_mode: TlsMode::Implicit,
             connect_timeout: Duration::from_secs(30),
             command_timeout: Duration::from_secs(60),
@@ -43,7 +43,7 @@ impl ImapConfig {
     pub fn starttls(host: impl Into<String>) -> Self {
         Self {
             tls_mode: TlsMode::StartTls,
-            port: TlsMode::StartTls.port_for(bifrost_net::credentials::TlsService::Imap),
+            port: TlsMode::StartTls.port_for(bifrost_net_core::credentials::TlsService::Imap),
             ..Self::tls(host)
         }
     }
@@ -52,7 +52,7 @@ impl ImapConfig {
     pub fn plaintext(host: impl Into<String>) -> Self {
         Self {
             tls_mode: TlsMode::None,
-            port: TlsMode::None.port_for(bifrost_net::credentials::TlsService::Imap),
+            port: TlsMode::None.port_for(bifrost_net_core::credentials::TlsService::Imap),
             ..Self::tls(host)
         }
     }
@@ -91,8 +91,8 @@ impl ImapConfig {
         &self,
         credentials: &crate::types::Credentials,
         policy: &crate::types::AuthPolicy,
-        meter_sink: Option<bifrost_net::MeterSinkHandle>,
-        bandwidth_budget: Option<bifrost_net::BandwidthBudget>,
+        meter_sink: Option<bifrost_net_core::MeterSinkHandle>,
+        bandwidth_budget: Option<bifrost_net_core::BandwidthBudget>,
         leases: &super::LeaseHandoff,
     ) -> Result<(ImapConnection, crate::types::AuthOutcome), Error> {
         let conn =
@@ -125,8 +125,8 @@ impl std::fmt::Debug for ImapConfig {
 impl ImapConnection {
     pub(crate) async fn connect_config_metered(
         config: &ImapConfig,
-        meter_sink: Option<bifrost_net::MeterSinkHandle>,
-        bandwidth_budget: Option<bifrost_net::BandwidthBudget>,
+        meter_sink: Option<bifrost_net_core::MeterSinkHandle>,
+        bandwidth_budget: Option<bifrost_net_core::BandwidthBudget>,
         leases: &super::LeaseHandoff,
     ) -> Result<Self, Error> {
         let conn = if let Some(connector) = &config.tls_connector {
@@ -186,7 +186,7 @@ where
 #[path = "config_tests.rs"]
 mod tests;
 
-pub(crate) use bifrost_net::credentials::TlsMode;
+pub(crate) use bifrost_net_core::credentials::TlsMode;
 
 /// TCP keepalive configuration for the underlying socket.
 #[non_exhaustive]

@@ -16,8 +16,8 @@ pub(crate) struct ConnectRequest {
     /// The account's IMAP config with keepalive disabled: `dial_admitted`
     /// sets keepalive only after the connection is registered.
     pub(crate) config: crate::ImapConfig,
-    pub(crate) meter: Option<bifrost_net::MeterSinkHandle>,
-    pub(crate) bandwidth_budget: bifrost_net::BandwidthBudget,
+    pub(crate) meter: Option<bifrost_net_core::MeterSinkHandle>,
+    pub(crate) bandwidth_budget: bifrost_net_core::BandwidthBudget,
     pub(crate) leases: crate::connection::LeaseHandoff,
 }
 
@@ -174,8 +174,8 @@ struct PoolInner {
     connector: Connector,
     idle: Mutex<IdleState>,
     config: Arc<ImapAccountConfig>,
-    meter: Option<bifrost_net::MeterSinkHandle>,
-    bandwidth_budget: bifrost_net::BandwidthBudget,
+    meter: Option<bifrost_net_core::MeterSinkHandle>,
+    bandwidth_budget: bifrost_net_core::BandwidthBudget,
     closed: std::sync::atomic::AtomicBool,
     /// The account's QRESYNC policy (`ImapAccount::qresync_enabled`). Lives
     /// here because `dial` reads it: a member dialed while it is set is
@@ -208,7 +208,7 @@ struct PoolInner {
 }
 
 impl Pool {
-    pub(super) fn sieve_meter(&self) -> Option<bifrost_net::MeterSinkHandle> {
+    pub(super) fn sieve_meter(&self) -> Option<bifrost_net_core::MeterSinkHandle> {
         self.inner.meter.clone()
     }
 
@@ -217,8 +217,8 @@ impl Pool {
         config: Arc<ImapAccountConfig>,
         primed: ImapConnection,
         connector: Connector,
-        meter: Option<bifrost_net::MeterSinkHandle>,
-        bandwidth_budget: bifrost_net::BandwidthBudget,
+        meter: Option<bifrost_net_core::MeterSinkHandle>,
+        bandwidth_budget: bifrost_net_core::BandwidthBudget,
     ) -> Self {
         let sessions = Arc::new(Semaphore::new(config.session_cap()));
         let incarnations = Arc::new(PoolIncarnations::default());
@@ -242,8 +242,8 @@ impl Pool {
         config: Arc<ImapAccountConfig>,
         primed: ImapConnection,
         connector: Connector,
-        meter: Option<bifrost_net::MeterSinkHandle>,
-        bandwidth_budget: bifrost_net::BandwidthBudget,
+        meter: Option<bifrost_net_core::MeterSinkHandle>,
+        bandwidth_budget: bifrost_net_core::BandwidthBudget,
         sessions: Arc<Semaphore>,
         incarnations: Arc<PoolIncarnations>,
     ) -> Self {
@@ -1318,7 +1318,7 @@ mod tests {
     async fn bandwidth_two_pool_members_share_one_inbound_rate() {
         use crate::connection::test_support::driver_pair_metered;
         use tokio::time::Instant;
-        let budget = bifrost_net::BandwidthBudget::default();
+        let budget = bifrost_net_core::BandwidthBudget::default();
         let (a, mut peer_a) =
             driver_pair_metered(&preauth_greeting("IMAP4rev1"), budget.clone()).await;
         let (b, mut peer_b) =
@@ -1458,7 +1458,7 @@ mod tests {
             primed,
             crate::account::test_support::refusing_connector(),
             None,
-            bifrost_net::BandwidthBudget::default(),
+            bifrost_net_core::BandwidthBudget::default(),
         );
         let mut dial = Box::pin(
             pool.inner.dial_with(
@@ -1508,11 +1508,12 @@ mod tests {
         entered: Arc<tokio::sync::Semaphore>,
     }
 
-    impl bifrost_net::TokenSource for StalledTokenSource {
+    impl bifrost_net_core::TokenSource for StalledTokenSource {
         fn current(
             &self,
-        ) -> bifrost_types::AccountFuture<Result<bifrost_net::AccessToken, bifrost_net::Error>>
-        {
+        ) -> bifrost_types::AccountFuture<
+            Result<bifrost_net_core::AccessToken, bifrost_net_core::Error>,
+        > {
             let entered = Arc::clone(&self.entered);
             Box::pin(async move {
                 entered.add_permits(1);
@@ -1522,8 +1523,9 @@ mod tests {
 
         fn refresh(
             &self,
-        ) -> bifrost_types::AccountFuture<Result<bifrost_net::AccessToken, bifrost_net::Error>>
-        {
+        ) -> bifrost_types::AccountFuture<
+            Result<bifrost_net_core::AccessToken, bifrost_net_core::Error>,
+        > {
             self.current()
         }
     }
@@ -1549,7 +1551,7 @@ mod tests {
             primed,
             crate::account::test_support::refusing_connector(),
             None,
-            bifrost_net::BandwidthBudget::default(),
+            bifrost_net_core::BandwidthBudget::default(),
         );
         let mut dial = Box::pin(
             pool.inner.dial_with(
@@ -1693,7 +1695,7 @@ mod tests {
             primed,
             crate::account::test_support::refusing_connector(),
             None,
-            bifrost_net::BandwidthBudget::default(),
+            bifrost_net_core::BandwidthBudget::default(),
         )
     }
 

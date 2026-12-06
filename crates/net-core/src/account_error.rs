@@ -17,7 +17,7 @@ use bifrost_types::{
     RetryHint, ServerCause, TransmissionState, TransportCause, TransportErrorKind, WireCause,
 };
 use bytes::Bytes;
-use reqwest::{StatusCode, header::HeaderMap};
+use http::{StatusCode, header::HeaderMap};
 
 use crate::error::{Error, FinalResponse, RangeFailureKind};
 use crate::{HttpErrorPolicy, StatusPolicy, classify_status};
@@ -943,8 +943,8 @@ mod retry_hint_tests {
         let at = httpdate::parse_http_date(date).expect("fixed HTTP-date");
         let mut headers = HeaderMap::new();
         headers.insert(
-            reqwest::header::RETRY_AFTER,
-            reqwest::header::HeaderValue::from_static(date),
+            http::header::RETRY_AFTER,
+            http::header::HeaderValue::from_static(date),
         );
         let response = FinalResponse::received(
             StatusCode::SERVICE_UNAVAILABLE,

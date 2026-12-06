@@ -1,0 +1,34 @@
+[package]
+name = "bifrost-net-core"
+description = "Account plumbing shared by every bifrost protocol client: credentials, OAuth token sources, bandwidth budgets and meters, and the transport error with its account-error projection. No HTTP stack."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+# Deliberately free of reqwest, hyper, hyper-util and h2: bifrost-smtp and
+# bifrost-imap (without its `dav` feature) depend on this crate and must not
+# compile an HTTP stack. `http` supplies only the status and header vocabulary
+# the transport error carries. scripts/check_http_free.py enforces it.
+[dependencies]
+bifrost-sasl = { path = "../sasl" }
+bifrost-types = { path = "../types" }
+http = { workspace = true }
+bytes = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "io-util"] }
+futures = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true, features = ["std"] }
+httpdate = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "rt-multi-thread", "test-util", "io-util"] }

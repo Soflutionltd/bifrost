@@ -44,7 +44,7 @@ pub(crate) use framing::{decode_auth_challenge, decode_scram_payload};
 use credentials::oauth_token_error;
 pub use credentials::{Credentials, IntoSecretString};
 // The SMTP-specific credential behavior lives on an extension trait because
-// `Credentials` itself is the shared `bifrost_net` type.
+// `Credentials` itself is the shared `bifrost_net_core` type.
 pub(crate) use credentials::SmtpCredentialsExt;
 
 /// Represents authentication mechanisms
@@ -411,8 +411,8 @@ fn test_binding() -> Option<bifrost_sasl::ChannelBindingData> {
 #[cfg(all(test, feature = "account-error"))]
 mod test {
     use super::{Credentials, Mechanism, SmtpCredentialsExt as _, test_binding};
-    use bifrost_net::auth::TokenSnapshot;
-    use bifrost_net::{AccessToken, StaticTokenSource, TokenSource};
+    use bifrost_net_core::auth::TokenSnapshot;
+    use bifrost_net_core::{AccessToken, StaticTokenSource, TokenSource};
     use std::sync::Arc;
 
     #[test]
@@ -467,7 +467,7 @@ mod test {
     #[test]
     fn oauth_token_source_preserves_terminal_auth_loss_classification() {
         use crate::transport::smtp::account_error::{SmtpErrorContext, into_account_error};
-        use bifrost_net::Error as NetError;
+        use bifrost_net_core::Error as NetError;
         use bifrost_types::error::{AccountErrorKind, AuthErrorKind, RecoveryClass};
 
         let error = super::oauth_token_error(NetError::AuthLost {
@@ -489,7 +489,7 @@ mod test {
     #[test]
     fn oauth_token_source_preserves_transient_refresh_classification() {
         use crate::transport::smtp::account_error::{SmtpErrorContext, into_account_error};
-        use bifrost_net::Error as NetError;
+        use bifrost_net_core::Error as NetError;
         use bifrost_types::error::{
             AccountErrorKind, AuthErrorKind, RecoveryClass, RetryDisposition, RetryReason,
         };
@@ -522,7 +522,7 @@ mod test {
 
     #[test]
     fn blocking_oauth_empty_refresher_needs_async_resolution_without_a_runtime() {
-        let source = bifrost_net::OAuthRefresher::new(Arc::new(StaticTokenSource::new(
+        let source = bifrost_net_core::OAuthRefresher::new(Arc::new(StaticTokenSource::new(
             "issuer-token",
             None,
         )));
@@ -539,17 +539,19 @@ mod test {
 
         struct BusySource;
         impl TokenSource for BusySource {
-            fn snapshot(&self) -> Result<TokenSnapshot, bifrost_net::Error> {
+            fn snapshot(&self) -> Result<TokenSnapshot, bifrost_net_core::Error> {
                 Ok(TokenSnapshot::Contended)
             }
             fn current(
                 &self,
-            ) -> bifrost_net::AccountFuture<Result<AccessToken, bifrost_net::Error>> {
+            ) -> bifrost_net_core::AccountFuture<Result<AccessToken, bifrost_net_core::Error>>
+            {
                 panic!("blocking resolution must never call current")
             }
             fn refresh(
                 &self,
-            ) -> bifrost_net::AccountFuture<Result<AccessToken, bifrost_net::Error>> {
+            ) -> bifrost_net_core::AccountFuture<Result<AccessToken, bifrost_net_core::Error>>
+            {
                 panic!("blocking resolution must never refresh")
             }
         }
@@ -580,20 +582,22 @@ mod test {
 
         struct LostSource;
         impl TokenSource for LostSource {
-            fn snapshot(&self) -> Result<TokenSnapshot, bifrost_net::Error> {
-                Err(bifrost_net::Error::AuthLost {
+            fn snapshot(&self) -> Result<TokenSnapshot, bifrost_net_core::Error> {
+                Err(bifrost_net_core::Error::AuthLost {
                     transmission_state: None,
                     final_response: None,
                 })
             }
             fn current(
                 &self,
-            ) -> bifrost_net::AccountFuture<Result<AccessToken, bifrost_net::Error>> {
+            ) -> bifrost_net_core::AccountFuture<Result<AccessToken, bifrost_net_core::Error>>
+            {
                 panic!("blocking resolution must never call current")
             }
             fn refresh(
                 &self,
-            ) -> bifrost_net::AccountFuture<Result<AccessToken, bifrost_net::Error>> {
+            ) -> bifrost_net_core::AccountFuture<Result<AccessToken, bifrost_net_core::Error>>
+            {
                 panic!("blocking resolution must never refresh")
             }
         }
@@ -612,7 +616,7 @@ mod test {
     #[test]
     fn blocking_oauth_default_snapshot_never_polls_a_source() {
         use crate::transport::smtp::error::SmtpCommandPhase;
-        use bifrost_net::{AccessToken, AccountFuture, Error as NetError, TokenSource};
+        use bifrost_net_core::{AccessToken, AccountFuture, Error as NetError, TokenSource};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1433,7 +1437,7 @@ mod test {
     #[tokio::test]
     #[cfg(feature = "tokio")]
     async fn oauth2_payload_reads_current_token() {
-        use bifrost_net::{AccessToken, StaticTokenSource};
+        use bifrost_net_core::{AccessToken, StaticTokenSource};
         use std::sync::Arc;
 
         let source = StaticTokenSource::new("old-token", None);

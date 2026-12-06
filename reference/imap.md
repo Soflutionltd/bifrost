@@ -868,10 +868,10 @@ ENABLED response strings remain wire observations and are parsed on adoption.
 
 ## Auth
 
-`Credentials` aliases `bifrost_net::Credentials`, with `password(username, password)`,
+`Credentials` aliases `bifrost_net_core::Credentials`, with `password(username, password)`,
 `oauth2(identity, access_token)` (raw string), and
 `oauth2_source(identity, Arc<dyn TokenSource>)` (shared rotation source)
-constructors. The OAuth variant holds an `Arc<dyn TokenSource>` (bifrost-net's
+constructors. The OAuth variant holds an `Arc<dyn TokenSource>` (bifrost-net-core's
 trait), read via `current().await` at every connect/reconnect (in
 `authenticate_best` and the ManageSieve auth path), so a rotated token is
 presented fresh on reconnect. Password material stays in
@@ -2088,13 +2088,25 @@ Stage 2 wires it: a hydration/inventory projection that attaches handles, the
 
 ### Bandwidth metering
 
-`ImapAccountFactory::with_net(bifrost_net::Net)` selects the shared HTTP
-transport used by composed DAV. Before bootstrap, the factory obtains the
-account's `BandwidthBudget` from that Net's registry by account id. The engine
-and other protocol clients must use the same Net or its registry. Overlapping
-incarnations with the same id then share admission. Without `with_net`, the
-factory uses `Net::shared_default()` and resolves the IMAP budget from that
-same shared transport's registry. Sharing therefore also holds by default.
+Every leg of an account (bootstrap and pool sessions, ManageSieve, SMTP
+submission, composed DAV) admits against ONE `BandwidthBudget` from ONE
+`BandwidthRegistry` (`bifrost-net-core`), resolved before bootstrap:
+
+- `ImapAccountFactory::with_bandwidth_registry(r)`: `r`. If DAV is configured
+  and no `with_net` was given, the DAV legs ride a default-configured transport
+  the factory builds once on `r` (`Net::with_bandwidth_registry`) and reuses for
+  every later open, so reopens keep its HTTP pool and host governor.
+- `with_net(net)` alone (`dav` feature): that Net's registry, for every leg.
+- both: with DAV configured they must be the same `Arc`; a mismatch fails the
+  open as an internal invariant before any session is admitted, because
+  silently splitting the account budget between IMAP and DAV is the worse
+  outcome. A mail-only open uses the registry.
+- neither: `BandwidthRegistry::shared()`, the registry `Net::shared_default()`
+  is built on, which is then also the DAV transport. Sharing therefore holds by
+  default, with or without the `dav` feature.
+
+The engine and the account's other factories must be given the same registry:
+the factory can only enforce agreement between its own two inputs.
 `Account::set_bandwidth_cap` retunes this budget directly; there is no cap
 atomic, sentinel, connection-local token bucket or submission-only budget.
 `None` is unlimited; finite account caps use positive `BandwidthCap` values.
@@ -2169,17 +2181,24 @@ actual bytes through the same account sink.
 
 Composed CardDAV and CalDAV attach through the factory's selected Net before
 discovery. Opens and reopens clone that Net; they never construct a new HTTP
-transport. The reqwest connection pool, per-host rate-limit governor and budget
-registry stay shared across accounts and incarnations. The default continues
-to be the process-wide `Net::shared_default()`, including for standalone DAV.
+transport per open. The reqwest connection pool, per-host rate-limit governor
+and budget registry stay shared across accounts and incarnations.
+
+Composition is the default `dav` feature, which alone brings `bifrost-net`,
+`bifrost-caldav` and `bifrost-carddav` (and so reqwest, hyper and h2) into
+the graph. Without it the config has no `carddav`/`caldav` fields, the factory
+has no `with_net`, the composed sub-accounts are always absent, and the crate
+compiles no HTTP stack; `scripts/check_http_free.py` enforces that and the
+`no-default` sweep builds the shape. Credentials, token sources, budgets,
+meters and `MeteredStream` come from `bifrost-net-core` in both builds.
 
 Paused-clock, duplex and scripted-HTTP tests pin shared pool admission,
 redial credit, a real IDLE session alongside sibling work, bounded reads, short
 writes, conservative cancellation, peer timers, Sieve charging, submission/FETCH
-admission, account cap wakeups, the real default Net identity, and repeated account opens sharing
-scripted DAV discovery and IMAP FETCH admission with or without `with_net`.
-The default-provider seam substitutes scripted HTTP in that combined test; a
-separate assertion pins the production fallback to `Net::shared_default()`.
+admission, account cap wakeups, and repeated account opens sharing scripted DAV
+discovery and IMAP FETCH admission through `with_net`. Separate unit tests pin
+each row of the registry resolution above, including the default's identity
+with `Net::shared_default()` and the reuse of the registry-bound DAV transport.
 
 ### Folder lifecycle
 
@@ -2870,7 +2889,7 @@ refusals use `AccountError::invalid_page_cursor`: restart only the caller's walk
 ## OAuth lookup and response-code diagnostics
 
 IMAP and ManageSieve token lookups share `account::error::oauth_token_error`,
-which classifies through `bifrost_net::token_source_account_error` - the same
+which classifies through `bifrost_net_core::token_source_account_error` - the same
 owner SMTP's token lookup uses. Each carries its own leg's protocol: IMAP
 lookups `Protocol::Imap`, ManageSieve lookups `Protocol::ManageSieve`, like
 every other ManageSieve translation (`ImapErrorContext::sieve`). A filter
@@ -2974,7 +2993,7 @@ resources or unspecified errors retry. The account boundary renders mechanism
 names only for support diagnostics. No SCRAM token is recovered from prose and
 no IMAP response code is fabricated for a SCRAM refusal. The cancellation drain
 preserves a typed SCRAM refusal rather than replacing it with a generic tagged
-NO. OAuth token lookup classification remains owned by bifrost-net.
+NO. OAuth token lookup classification remains owned by bifrost-net-core.
 
 ## Decoder ownership and routing tables
 

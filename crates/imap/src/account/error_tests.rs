@@ -150,7 +150,7 @@ fn sieve_failures_carry_the_managesieve_protocol() {
     let refusal = sieve_error(None, AccountOperation::FilterCreate);
     let parse = super::sieve_account_error(crate::sieve::Error::Parse("bad".into()), ctx());
     let token = super::sieve_account_error(
-        crate::sieve::Error::OAuthToken(bifrost_net::Error::AuthLost {
+        crate::sieve::Error::OAuthToken(bifrost_net_core::Error::AuthLost {
             transmission_state: None,
             final_response: None,
         }),
@@ -1240,7 +1240,7 @@ fn permission_denied_answers_token_failures_without_classifying_them() {
     let ctx = ImapErrorContext::operation(AccountOperation::SyncChanges)
         .with_folder_scope(&mailbox("INBOX"));
     let tunneled = super::oauth_token_error(
-        bifrost_net::Error::AuthLost {
+        bifrost_net_core::Error::AuthLost {
             transmission_state: None,
             final_response: None,
         },
@@ -1252,19 +1252,19 @@ fn permission_denied_answers_token_failures_without_classifying_them() {
 #[test]
 fn oauth_token_failures_preserve_net_classification_and_context() {
     let errors = [
-        bifrost_net::Error::RefreshFailed {
+        bifrost_net_core::Error::RefreshFailed {
             retry_after: None,
-            source: std::sync::Arc::new(bifrost_net::Error::Cancelled),
+            source: std::sync::Arc::new(bifrost_net_core::Error::Cancelled),
         },
-        bifrost_net::Error::RefreshFailed {
+        bifrost_net_core::Error::RefreshFailed {
             retry_after: None,
-            source: std::sync::Arc::new(bifrost_net::Error::Network {
+            source: std::sync::Arc::new(bifrost_net_core::Error::Network {
                 message: "token endpoint unavailable".into(),
                 transmission_state: TransmissionState::Unsent,
                 source: None,
             }),
         },
-        bifrost_net::Error::AuthLost {
+        bifrost_net_core::Error::AuthLost {
             transmission_state: None,
             final_response: None,
         },

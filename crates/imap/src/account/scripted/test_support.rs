@@ -322,7 +322,7 @@ pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
         &cfg,
         &crate::types::Credentials::password("user", "pass"),
         None,
-        bifrost_net::BandwidthBudget::default(),
+        bifrost_net_core::BandwidthBudget::default(),
         Some(connector),
     )
     .unwrap();
@@ -615,7 +615,7 @@ pub(super) async fn send_through_peers(
         &cfg,
         &crate::types::Credentials::password("user", "pass"),
         None,
-        bifrost_net::BandwidthBudget::default(),
+        bifrost_net_core::BandwidthBudget::default(),
         Some(connector),
     )
     .unwrap();

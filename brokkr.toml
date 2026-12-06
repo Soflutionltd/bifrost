@@ -83,18 +83,20 @@ no_default_features = true
 features = ["websockets", "mail", "calendars", "blob", "quota", "sync"]
 feature_unification = "selected"
 
-# bifrost-jmap and bifrost-smtp each with NO features, resolved as `cargo
-# install` would - one resolution per package, so no sibling member can donate
-# a feature back. Every default feature of jmap is optional, and a consumer
-# turning them off must still get a crate that builds; before this shape was
-# checked it never had. smtp's default `account-error` gates a large part of
-# the crate, and code exists that only compiles with it off. One entry instead
+# bifrost-jmap, bifrost-smtp and bifrost-imap each with NO features, resolved
+# as `cargo install` would - one resolution per package, so no sibling member
+# can donate a feature back. Every default feature of jmap is optional, and a
+# consumer turning them off must still get a crate that builds; before this
+# shape was checked it never had. smtp's default `account-error` gates a large
+# part of the crate, and code exists that only compiles with it off. imap's
+# only default is `dav`, the composed CardDAV/CalDAV legs; off, it is the
+# mail-only build that compiles no HTTP stack. One entry instead
 # of two because brokkr runs entries strictly one after another, each paying
 # its own floor, while package mode already gives each package its own
 # resolution.
 [[check]]
 name = "no-default"
-packages = ["bifrost-jmap", "bifrost-smtp"]
+packages = ["bifrost-jmap", "bifrost-smtp", "bifrost-imap"]
 no_default_features = true
 feature_unification = "package"
 
@@ -139,6 +141,7 @@ packages = [
     "bifrost-types",
     "bifrost-types-macros",
     "bifrost-mime",
+    "bifrost-net-core",
     "bifrost-net",
     "bifrost-sasl",
     "bifrost-smtp",
@@ -156,6 +159,16 @@ feature_unification = "package"
 # The default profile's `sweeps` list is what `brokkr check` runs, so an entry
 # missing from it is silently skipped. Read-only, so it runs in the background
 # stage rather than in series ahead of clippy.
+# bifrost-smtp (every feature) and bifrost-imap (no default features) must not
+# reach reqwest, hyper, hyper-util or h2 over normal dependency edges: that
+# HTTP stack is bifrost-net's, and the account plumbing they share with it
+# lives in bifrost-net-core for exactly this reason.
+[[script_check]]
+name = "http-free"
+command = "python3 scripts/check_http_free.py"
+expect = "http-free ok"
+stage = "background"
+
 [[script_check]]
 name = "profile-sweeps"
 command = "python3 scripts/check_profile_sweeps.py"

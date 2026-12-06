@@ -1,6 +1,6 @@
 //! Logical-request transmission evidence shared with self-walking callers.
 use crate::{Error, TransmissionState};
-use reqwest::StatusCode;
+use http::StatusCode;
 
 /// An observed wire outcome, independent of translated diagnostic causes.
 #[non_exhaustive]
@@ -79,7 +79,9 @@ impl AttemptLedger {
     }
 
     // Read raw transport evidence, never the account-error diagnostic chain.
-    pub(crate) fn record_error(&mut self, error: &Error, replayable: bool) {
+    /// Transport-side seam: `bifrost-net` drives this while it dispatches.
+    #[doc(hidden)]
+    pub fn record_error(&mut self, error: &Error, replayable: bool) {
         match error {
             Error::AttemptHistory { source, evidence } => {
                 for attempt in evidence.attempts() {
@@ -141,7 +143,9 @@ impl AttemptLedger {
         }
     }
 
-    pub(crate) fn retain_commit(&mut self, commit: CommitEvidence) {
+    /// Transport-side seam: `bifrost-net` drives this while it dispatches.
+    #[doc(hidden)]
+    pub fn retain_commit(&mut self, commit: CommitEvidence) {
         if commit == CommitEvidence::MayHaveCommitted
             || (self.verdict == CommitEvidence::Unsent && commit == CommitEvidence::Acknowledged)
         {
@@ -171,7 +175,9 @@ impl RequestEvidence {
         evidence
     }
 
-    pub(crate) fn from_ledger(attempts: Vec<Error>, mut ledger: AttemptLedger) -> Self {
+    /// Transport-side seam: `bifrost-net` drives this while it dispatches.
+    #[doc(hidden)]
+    pub fn from_ledger(attempts: Vec<Error>, mut ledger: AttemptLedger) -> Self {
         let mut evidence = Self::new(attempts, ledger.verdict());
         ledger.retain_commit(evidence.verdict());
         evidence.ledger = ledger;
@@ -212,11 +218,15 @@ impl RequestEvidence {
         self.ledger.verdict()
     }
 
-    pub(crate) fn into_parts(self) -> (Vec<Error>, AttemptLedger) {
+    /// Transport-side seam: `bifrost-net` drives this while it dispatches.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (Vec<Error>, AttemptLedger) {
         (self.attempts, self.ledger)
     }
 
-    pub(crate) fn redact_request_text(self) -> Self {
+    /// Transport-side seam: `bifrost-net` drives this while it dispatches.
+    #[doc(hidden)]
+    pub fn redact_request_text(self) -> Self {
         Self {
             attempts: self
                 .attempts

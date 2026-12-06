@@ -384,7 +384,7 @@ mod capability_refresh_tests {
         state::ProtocolState, stream::Tracked, tag::TagGenerator, wire::WireReader,
     };
 
-    use bifrost_net::{BandwidthBudget, BandwidthDirection, MeterSink, MeterSinkHandle};
+    use bifrost_net_core::{BandwidthBudget, BandwidthDirection, MeterSink, MeterSinkHandle};
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::AsyncWriteExt;
     use tokio::time::{Duration, Instant};
