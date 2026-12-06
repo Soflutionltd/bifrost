@@ -1889,8 +1889,10 @@ Limits, by design:
   `Proxy-Authorization` on a forward-proxied request replaces the Net's
   credential, so that request neither latches nor is held; on CONNECT the
   configured credential is always sent and the header changes nothing.
-- A forward-proxy 407 does not latch: it cannot be attributed to the
-  credential this Net sent.
+- A forward-proxy 407 stops the current request without latching. A downstream
+  proxy can refuse one destination after the first hop accepts this Net's
+  credential. Latching would also block healthy destinations that share the
+  credential, so a later automatic caller can still send it.
 - Requests already in flight when the first refusal arrives still complete
   against the proxy; the latch holds every later admission.
 - The latch lives as long as the Net. A Net built with new proxy settings

@@ -1512,7 +1512,9 @@ pub(crate) async fn send_streaming_inner(
             // the refused password, and a DAV caller must not read it as an
             // origin answer. The body is not read, so a stalled proxy body
             // cannot turn the refusal into a timeout. Recorded above as the
-            // response it is; it does not latch (see `proxy::Routing`).
+            // response it is. A downstream proxy can refuse this destination
+            // after the first hop accepted our credential, so leave the shared
+            // latch alone and keep healthy destinations reachable.
             if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
                 && route.as_ref().is_some_and(|route| route.forward)
             {

@@ -139,8 +139,10 @@ fn proxy_tls_error(error: impl std::error::Error + Send + Sync + 'static) -> io:
 /// [`crate::Net::clear_proxy_rejections`] is the user-act door for a retry
 /// with the same settings. Only a credentialed route latches (no password,
 /// no lockout to protect, and per-destination 407 policies exist), and only a
-/// CONNECT refusal sets it: a 407 relayed as a forward-proxy response cannot
-/// be attributed to the credential this Net sent.
+/// CONNECT refusal sets it. A chain can relay a downstream proxy's 407 for
+/// one destination even when the first hop accepts this Net's credential.
+/// Latching on [`crate::Error::ProxyAuthenticationResponse`] would then block
+/// healthy destinations that share that credential.
 pub(crate) struct Routing(Matcher, std::sync::Mutex<Rejections>);
 
 /// Refused proxy credentials, and the epoch that orders admissions against
