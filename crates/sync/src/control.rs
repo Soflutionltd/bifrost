@@ -507,6 +507,33 @@ impl SyncControl {
     /// `walk_watermark` is a backfill walk's starting undelivered watermark,
     /// stamped into the receipt so the ack writer can tell whether the walk
     /// is still whole when the page is acknowledged; `None` elsewhere.
+    /// `chain` is a change position's place in its row ancestry
+    /// (`cursor::chain`), carried on the receipt; `None` elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_checkpoint_if_fence_at(
+        &self,
+        checkpoint: Checkpoint,
+        claim: crate::cursor::CoverageClaim,
+        expected_fence: crate::cursor::ScopeFence,
+        lineage: &crate::cursor::coverage::LineageClaim,
+        walk_watermark: Option<crate::cursor::UndeliveredMark>,
+        terminal: bool,
+        chain: Option<crate::cursor::ChainPosition>,
+    ) -> Result<crate::cursor::AckToken, crate::cursor::CoverageClaim> {
+        self.inner.publications.register_if_fence_at(
+            checkpoint,
+            claim,
+            expected_fence,
+            walk_watermark,
+            lineage,
+            terminal,
+            chain,
+        )
+    }
+
+    /// [`Self::publish_checkpoint_if_fence_at`] with no chain position, for
+    /// tests that stage a fenced publication directly.
+    #[cfg(test)]
     pub(crate) fn publish_checkpoint_if_fence(
         &self,
         checkpoint: Checkpoint,
@@ -516,17 +543,18 @@ impl SyncControl {
         walk_watermark: Option<crate::cursor::UndeliveredMark>,
         terminal: bool,
     ) -> Result<crate::cursor::AckToken, crate::cursor::CoverageClaim> {
-        self.inner.publications.register_if_fence(
+        self.publish_checkpoint_if_fence_at(
             checkpoint,
             claim,
             expected_fence,
-            walk_watermark,
             lineage,
+            walk_watermark,
             terminal,
+            None,
         )
     }
 
-    /// The completion-marker flavour of [`Self::publish_checkpoint_if_fence`]:
+    /// The completion-marker flavour of [`Self::publish_checkpoint_if_fence_at`]:
     /// the walk's undelivered watermark is stamped into the receipt so the ack
     /// writer can ask again, at acknowledgement time, whether the walk this
     /// marker concludes is still whole. The marker's claim is empty, so a
@@ -567,11 +595,12 @@ impl SyncControl {
         expected_fence: crate::cursor::ScopeFence,
         lineage: &crate::cursor::coverage::LineageClaim,
         lane_generation: Option<crate::LaneGeneration>,
+        chain: Option<crate::cursor::ChainPosition>,
     ) -> Option<crate::cursor::AckToken> {
         let generation = self.inner.publications.next_generation();
         self.inner
             .publications
-            .register_if_fence(
+            .register_if_fence_at(
                 checkpoint,
                 crate::cursor::CoverageClaim {
                     lane_generation,
@@ -582,6 +611,7 @@ impl SyncControl {
                 None,
                 lineage,
                 false,
+                chain,
             )
             .ok()
     }

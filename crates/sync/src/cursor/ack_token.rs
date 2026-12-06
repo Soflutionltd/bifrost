@@ -24,12 +24,17 @@ use crate::{AckTokenFault, Error};
 // that has one. Version 2 (account binding, no key id) still decodes by trying
 // each keyring key. Version 1 has no account binding and cannot safely be
 // replayed by an account writer, so it is not readable.
+// Version 7 appends the publication's place in its row ancestry
+// (`cursor::chain`), which lets a saved token handed to a later attach make its
+// position durable when it descends from the stored row. Earlier versions
+// decode with none and are never adopted that way.
 const PREFIX: &[u8] = b"bifrost-ack";
 const V2: u8 = 2;
 const V3: u8 = 3;
 const V4: u8 = 4;
 const V5: u8 = 5;
 const V6: u8 = 6;
+const V7: u8 = 7;
 
 /// One application-owned 32-byte token secret and the id tokens name it by.
 #[derive(Clone)]
@@ -123,7 +128,7 @@ impl AckKeyring {
 pub fn encode_ack_token(token: &AckToken, keys: &AckKeyring) -> Vec<u8> {
     let key = keys.current();
     let mut out = PREFIX.to_vec();
-    out.push(V6);
+    out.push(V7);
     out.push(key.id);
     encode_body(&mut out, token);
     match token.1.lineage {
@@ -146,6 +151,22 @@ pub fn encode_ack_token(token: &AckToken, keys: &AckKeyring) -> Vec<u8> {
             out.push(1);
             out.extend_from_slice(&generation.account_reset.to_le_bytes());
             out.extend_from_slice(&generation.lane.to_le_bytes());
+        }
+    }
+    match token.1.chain {
+        None => out.push(0),
+        Some(chain) => {
+            out.push(1);
+            out.extend_from_slice(&chain.tag.epoch.to_le_bytes());
+            out.extend_from_slice(&chain.tag.sequence.to_le_bytes());
+            match chain.root {
+                None => out.push(0),
+                Some(root) => {
+                    out.push(1);
+                    out.extend_from_slice(&root.epoch.to_le_bytes());
+                    out.extend_from_slice(&root.sequence.to_le_bytes());
+                }
+            }
         }
     }
     let tag = authenticate(&key.secret, &out);
@@ -227,7 +248,7 @@ pub fn decode_ack_token(bytes: &[u8], keys: &AckKeyring) -> Result<AckToken, Err
     }
     let version = reader.byte()?;
     match version {
-        V3 | V4 | V5 | V6 => {
+        V3 | V4 | V5 | V6 | V7 => {
             let key_id = reader.byte()?;
             let key = keys
                 .key(key_id)
@@ -320,6 +341,32 @@ fn decode_body(mut reader: Reader<'_>, version: u8) -> Result<AckToken, Error> {
     } else {
         None
     };
+    let chain = if version >= V7 {
+        match reader.byte()? {
+            0 => None,
+            1 => {
+                let tag = crate::RowTag {
+                    epoch: reader.u64()?,
+                    sequence: reader.u64()?,
+                };
+                let root = match reader.byte()? {
+                    0 => None,
+                    1 => Some(crate::RowTag {
+                        epoch: reader.u64()?,
+                        sequence: reader.u64()?,
+                    }),
+                    _ => return Err(invalid()),
+                };
+                if !crate::cursor::ChainPosition::is_chain_tag(tag) {
+                    return Err(invalid());
+                }
+                Some(crate::cursor::ChainPosition { tag, root })
+            }
+            _ => return Err(invalid()),
+        }
+    } else {
+        None
+    };
     if !reader.0.is_empty() {
         return Err(invalid());
     }
@@ -337,6 +384,7 @@ fn decode_body(mut reader: Reader<'_>, version: u8) -> Result<AckToken, Error> {
             replay: Some(reports),
             lineage,
             issuer,
+            chain,
         }),
     ))
 }
@@ -648,6 +696,55 @@ mod tests {
         assert!(!issuing.minted_here(&restored));
         assert!(matches!(
             decode_ack_token(&v2, &AckKeyring::single(AckKey::new(9, [9; 32]))),
+            Err(Error::AckToken(AckTokenFault::Corrupt))
+        ));
+    }
+
+    #[test]
+    fn a_chain_position_survives_encoding_and_a_forged_one_is_refused() {
+        let issuing = PendingCoverage::new();
+        let token = issuing.publish_without_report(issuing.next_generation());
+        let root = crate::RowTag {
+            epoch: 2,
+            sequence: 5,
+        };
+        let chain = crate::cursor::ChainPosition::start(Some(root))
+            .next()
+            .next();
+        let positioned = AckToken(
+            token.0,
+            std::sync::Arc::new(PublicationReceipt {
+                chain: Some(chain),
+                ..(*token.1).clone()
+            }),
+        );
+        let restored =
+            decode_ack_token(&encode_ack_token(&positioned, &KEY), &KEY).expect("restore");
+        assert_eq!(restored.1.chain, Some(chain));
+        let rootless = crate::cursor::ChainPosition::start(None);
+        let positioned = AckToken(
+            token.0,
+            std::sync::Arc::new(PublicationReceipt {
+                chain: Some(rootless),
+                ..(*token.1).clone()
+            }),
+        );
+        let restored =
+            decode_ack_token(&encode_ack_token(&positioned, &KEY), &KEY).expect("restore");
+        assert_eq!(restored.1.chain, Some(rootless));
+        // A position whose tag is a minted row tag is not a chain position.
+        let forged = AckToken(
+            token.0,
+            std::sync::Arc::new(PublicationReceipt {
+                chain: Some(crate::cursor::ChainPosition {
+                    tag: root,
+                    root: None,
+                }),
+                ..(*token.1).clone()
+            }),
+        );
+        assert!(matches!(
+            decode_ack_token(&encode_ack_token(&forged, &KEY), &KEY),
             Err(Error::AckToken(AckTokenFault::Corrupt))
         ));
     }

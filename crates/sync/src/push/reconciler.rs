@@ -271,7 +271,8 @@ impl Reconciler {
                 () = self.shutdown.cancelled() => return Ok(()),
                 driven = self
                 .cursors
-                .with_drive(&scope, |cursor, registry_generation| {
+                .with_drive_entry(&scope, |leased, registry_generation| {
+                    let cursor = leased.cursor.clone();
                     let account_swap = Arc::clone(&self.account);
                     let scheduler = self.scheduler.clone();
                     let shutdown = self.shutdown.clone();
@@ -325,6 +326,7 @@ impl Reconciler {
                                 control: &control,
                                 permit: Some(admitted.permit),
                             }),
+                            Some(leased),
                         )
                         .await;
                         // The keys travel back with the outcome: whether a

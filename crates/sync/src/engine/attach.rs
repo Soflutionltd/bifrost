@@ -135,6 +135,49 @@ impl SyncEngine {
         account_id: AccountId,
         factory: Arc<dyn AccountFactory>,
     ) -> Result<SyncControl, Error> {
+        self.attach_resuming(account_id, factory, Vec::new())
+            .await
+            .map(|(control, _)| control)
+    }
+
+    /// [`Self::attach`], handing back every acknowledgement token the
+    /// consumer committed beside its batches and has not seen answered
+    /// `AckOutcome::Durable`. Hand them all: a later token can stand past a
+    /// batch nobody received, or on a branch an earlier one does not share,
+    /// and then only the earlier one recovers its position.
+    ///
+    /// Answers the control and the tokens this attach did not settle: change
+    /// tokens of a scope it did not establish (not discovered this time, or
+    /// held back by a purge the store refuses). The consumer keeps those and
+    /// hands them again at the next attach; every other token handed in is
+    /// settled, adopted or acknowledged, and is dropped (one not adopted now
+    /// can never be later, and `SyncEngine::ack` answers a prior
+    /// attachment's receipt `Withheld`). A store failure while adopting or
+    /// acknowledging fails the attach; the consumer keeps every token and
+    /// retries.
+    ///
+    /// A process that dies between the consumer's commit and the engine's
+    /// acknowledgement leaves the durable cursor behind what the consumer
+    /// holds. On a snapshot-diff provider (CardDAV, CalDAV without a sync
+    /// token, the IMAP known-UID diff) an object committed from the lost
+    /// position and deleted on the server meanwhile is in neither snapshot,
+    /// so without these tokens its deletion is never reported. Before any
+    /// scope starts syncing, attach makes durable the position of a token
+    /// that descends from the stored row (see `reference/sync.md`, "Saved
+    /// acknowledgements at attach"); every other token is acknowledged the
+    /// ordinary way, which writes no position and keeps a change receipt's
+    /// debt (a prior attachment's backfill receipt imports nothing).
+    ///
+    /// Handing a token asserts what acknowledging it asserts: the consumer's
+    /// store committed every earlier batch of the account stream. The
+    /// consumer must stop committing from the previous attachment's receivers
+    /// before it attaches again.
+    pub async fn attach_resuming(
+        &self,
+        account_id: AccountId,
+        factory: Arc<dyn AccountFactory>,
+        saved: Vec<crate::cursor::AckToken>,
+    ) -> Result<(SyncControl, Vec<crate::cursor::AckToken>), Error> {
         // Take the per-account lifecycle guard to close the duplicate-
         // attach race (existence check + factory.open + spawn workers
         // is a multi-await window between the early bail and the
@@ -158,7 +201,9 @@ impl SyncEngine {
             runtime: tokio::runtime::Handle::current(),
             bandwidth_budget: None,
         };
-        let result = self.attach_inner(account_id, factory, &mut cleanup).await;
+        let result = self
+            .attach_inner(account_id, factory, saved, &mut cleanup)
+            .await;
         if result.is_ok() {
             cleanup.account = None;
         }
@@ -171,8 +216,9 @@ impl SyncEngine {
         &self,
         account_id: AccountId,
         factory: Arc<dyn AccountFactory>,
+        saved: Vec<crate::cursor::AckToken>,
         cleanup: &mut AttachingWriter,
-    ) -> Result<SyncControl, Error> {
+    ) -> Result<(SyncControl, Vec<crate::cursor::AckToken>), Error> {
         let bandwidth_budget = self.bandwidth_registry.as_ref().map(|registry| {
             let budget = registry.budget(account_id.clone());
             budget.set_cap(None);
@@ -195,11 +241,13 @@ impl SyncEngine {
             opened,
             skipped_scopes,
             bandwidth_budget,
+            saved,
             cleanup,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn attach_opened(
         &self,
         account_id: AccountId,
@@ -207,8 +255,9 @@ impl SyncEngine {
         opened: Arc<dyn Account>,
         skipped_scopes: Vec<SkippedScope>,
         bandwidth_budget: Option<bifrost_net::BandwidthBudget>,
+        saved: Vec<crate::cursor::AckToken>,
         cleanup: &mut AttachingWriter,
-    ) -> Result<SyncControl, Error> {
+    ) -> Result<(SyncControl, Vec<crate::cursor::AckToken>), Error> {
         // The open-time skip lane, kept live for the slot's lifetime:
         // reopen replaces it with the replacement open's answer, and
         // `open_skipped_scopes` exposes it to the consumer.
@@ -390,12 +439,26 @@ impl SyncEngine {
             // purge, so nothing is blocked any more.
             blocked.clear();
         }
+        // The consumer's saved change receipts, by scope. Adopted per scope
+        // before its establishment reads the row, so the establishment, the
+        // lineage judgement and the chain the install starts all stand on the
+        // adopted row. Nothing of this attachment publishes yet.
+        let mut saved_by_scope: HashMap<CursorScope, Vec<crate::cursor::AckToken>> = HashMap::new();
+        for token in &saved {
+            if let Some(bifrost_types::Checkpoint::Change(cursor)) = token.checkpoint() {
+                saved_by_scope
+                    .entry(cursor.scope.clone())
+                    .or_default()
+                    .push(token.clone());
+            }
+        }
+        let mut adopted: Vec<crate::cursor::AckToken> = Vec::new();
         let mut deferred_inventory_scopes = Vec::new();
         for scope in scopes.clone() {
             if blocked.contains_key(&scope) {
                 continue;
             }
-            let lane = match stored.remove(&scope) {
+            let mut lane = match stored.remove(&scope) {
                 Some(lane) => lane,
                 // The schema clear advanced the generation, even for lanes
                 // that were empty during preflight.
@@ -404,6 +467,19 @@ impl SyncEngine {
                     .await
                     .map_err(ChangeRead::into_error)?,
             };
+            if let Some(receipts) = saved_by_scope.remove(&scope) {
+                // A store failure fails the attach, as a failed row read does:
+                // resuming from the older row would publish from it, and its
+                // first acknowledgement would make the handed token
+                // ineligible for good, keeping a deleted object the user can
+                // never get rid of. The consumer retries the attach with the
+                // same tokens, as it retries any failed attach.
+                adopted.extend(writer.adopt_saved(scope.clone(), receipts).await?);
+                lane = writer
+                    .get_change_cursor_classified(scope.clone(), None)
+                    .await
+                    .map_err(ChangeRead::into_error)?;
+            }
             let established = Self::establish_one(
                 &control,
                 &writer,
@@ -444,6 +520,42 @@ impl SyncEngine {
                     );
                 }
                 Err(other) => return Err(other),
+            }
+        }
+
+        // Every saved token not adopted is acknowledged the ordinary way: a
+        // prior attachment's receipt writes no position there, but its debt
+        // reaches the ledger, and that may be the only record of an object a
+        // departed attachment could not fetch. A refusal is the token's own
+        // answer and fails nothing; a store failure fails the attach, so the
+        // consumer keeps the token and retries, rather than being told the
+        // attach succeeded with that debt unrecorded.
+        //
+        // A change token of a scope this attach did not establish (not
+        // discovered this time, or held back by a refused purge) is
+        // acknowledged too, for its debt, but handed back unsettled: the
+        // scope's row has not moved, so a later attach can still adopt it.
+        let mut unsettled = Vec::new();
+        for token in saved {
+            if adopted.contains(&token) {
+                continue;
+            }
+            // Only a token adoption could ever take: one with a chain
+            // position, that this account's writer accepts.
+            let keep = token.1.chain.is_some()
+                && matches!(token.checkpoint(),
+                    Some(bifrost_types::Checkpoint::Change(cursor))
+                        if saved_by_scope.contains_key(&cursor.scope));
+            let held = keep.then(|| token.clone());
+            match writer.ack(token).await {
+                Ok(_) => unsettled.extend(held),
+                Err(error @ (Error::AckStore(_) | Error::ShuttingDown)) => return Err(error),
+                Err(error) => tracing::debug!(
+                    target: "bifrost.sync.attach",
+                    account = ?account_id,
+                    error = %error,
+                    "a saved acknowledgement handed to attach was refused"
+                ),
             }
         }
 
@@ -816,7 +928,7 @@ impl SyncEngine {
         *ctx.workers.lock().expect("worker list lock poisoned") = workers;
         self.accounts.insert(account_id.clone(), ctx);
 
-        Ok(control)
+        Ok((control, unsettled))
     }
 
     // ---------- internal helpers ----------
@@ -902,17 +1014,33 @@ impl SyncEngine {
                         )));
                     }
                 }
-                if fresh {
+                // The live chain this install starts (`cursor::chain`): rooted
+                // at the stored row it resumes, or, fresh, written under its
+                // own depth-0 position, which the chain descends from.
+                let chain = if fresh {
+                    let chain = crate::cursor::ChainPosition::start(None);
                     // No coverage claim: the single writer preserves debt.
                     // Unstamped: initial attach runs before any producer that
                     // could retire a scope, so nothing can be queued ahead.
                     writer
-                        .persist_established_at(cursor.clone(), None, lane.generation)
+                        .persist_established_under(
+                            cursor.clone(),
+                            None,
+                            lane.generation,
+                            Some(chain.tag),
+                        )
                         .await?;
-                }
+                    chain
+                } else {
+                    crate::cursor::ChainPosition::start(
+                        lane.row_tag
+                            .filter(|_| lane.checkpoint.as_ref() == Some(&cursor)),
+                    )
+                };
                 cursors.put_registered(crate::cursor::RegisteredCursor {
                     cursor,
                     lane_generation: Some(lane.generation),
+                    chain: Some(chain),
                 });
                 Ok(Established::Scope(InitialScope::Ready))
             }

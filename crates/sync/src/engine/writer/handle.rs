@@ -535,14 +535,45 @@ impl WriterHandle {
             .await
     }
 
+    /// Adopt a consumer's saved change receipts for `scope`; see
+    /// `WriterRequest::AdoptSaved`. Attach only, before any producer exists.
+    pub(crate) async fn adopt_saved(
+        &self,
+        scope: CursorScope,
+        receipts: Vec<crate::cursor::AckToken>,
+    ) -> Result<Vec<crate::cursor::AckToken>, Error> {
+        self.request(|done| WriterRequest::AdoptSaved {
+            scope,
+            receipts,
+            done,
+        })
+        .await?
+    }
+
     /// Persist a live establishment's cursor. `stamp` is the walk it was
     /// established under (see `EstablishedStamp`); `None` only at initial
-    /// attach.
+    /// attach. Tests only: the engine writes under a chain position.
+    #[cfg(test)]
     pub(crate) async fn persist_established_at(
         &self,
         cursor: ChangeCursor,
         stamp: Option<super::EstablishedStamp>,
         generation: crate::LaneGeneration,
+    ) -> Result<(), Error> {
+        self.persist_established_under(cursor, stamp, generation, None)
+            .await
+    }
+
+    /// Persist a live establishment's cursor (`stamp` as for the test-only
+    /// `persist_established_at`), writing the row under `row_tag` when one
+    /// is given: the depth-0 position of the chain the cursor's
+    /// install starts (`cursor::chain`), so that chain descends from the row.
+    pub(crate) async fn persist_established_under(
+        &self,
+        cursor: ChangeCursor,
+        stamp: Option<super::EstablishedStamp>,
+        generation: crate::LaneGeneration,
+        row_tag: Option<crate::RowTag>,
     ) -> Result<(), Error> {
         let (done, recv) = oneshot::channel();
         self.tx
@@ -550,6 +581,7 @@ impl WriterHandle {
                 cursor,
                 stamp,
                 generation,
+                row_tag,
                 done,
             })
             .await
@@ -678,12 +710,14 @@ impl WriterHandle {
             cursor,
             lineage,
             lane.generation,
+            None,
         )
         .await
     }
 
     /// Make `cursor` durable as `attempt`'s provisional row, established
-    /// under the scope's lifecycle `epoch`.
+    /// under the scope's lifecycle `epoch`, born under `birth_tag` when one
+    /// is given (see `WriterRequest::ReattachInsert`).
     pub(crate) async fn reattach_insert_at(
         &self,
         attempt: crate::engine::ReattachAttempt,
@@ -691,6 +725,7 @@ impl WriterHandle {
         cursor: ChangeCursor,
         lineage: Option<crate::cursor::LineageId>,
         generation: crate::LaneGeneration,
+        birth_tag: Option<crate::RowTag>,
     ) -> Result<(), Error> {
         let (done, recv) = oneshot::channel();
         self.tx
@@ -700,6 +735,7 @@ impl WriterHandle {
                 epoch,
                 cursor,
                 lineage,
+                birth_tag,
                 done,
             })
             .await

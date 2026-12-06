@@ -428,6 +428,17 @@ pub(in crate::engine) async fn run_establish(
                         .reattach_confirm(claim.attempt, scope.clone())
                         .await?;
                 }
+                // The live chain this install starts (`cursor::chain`): rooted
+                // at the stored row it resumes; fresh, its row is written under
+                // the chain's own depth-0 position, here or (staged by a
+                // reattach) by the reattach's insert, and the chain descends
+                // from it.
+                let chain = crate::cursor::ChainPosition::start(match origin {
+                    EstablishOrigin::ResumedStored => lane
+                        .row_tag
+                        .filter(|_| lane.checkpoint.as_ref() == Some(&cursor)),
+                    EstablishOrigin::CreatedFresh => None,
+                });
                 if persist_ready && origin == EstablishOrigin::CreatedFresh {
                     // A retirement whose epoch bump preceded the `lifecycle`
                     // sample above but whose fence raise has not landed yet
@@ -452,11 +463,16 @@ pub(in crate::engine) async fn run_establish(
                         epoch: lifecycle,
                     };
                     writer
-                        .persist_established_at(cursor.clone(), Some(stamp), lane.generation)
+                        .persist_established_under(
+                            cursor.clone(),
+                            Some(stamp),
+                            lane.generation,
+                            Some(chain.tag),
+                        )
                         .await?;
                 }
                 let fence = *walk_fence;
-                if !cursors.put_if(cursor, lane.generation, || {
+                if !cursors.put_if(cursor, lane.generation, Some(chain), || {
                     coverage.scope_fence(&scope) == fence
                 }) {
                     return Err(Error::Superseded);

@@ -847,6 +847,17 @@ pub(in crate::engine) async fn reattach_phased(
                 if ctx.cursors.lifecycle_epoch(&cursor.scope) != *epoch {
                     continue;
                 }
+                // The row is born under the depth-0 position of the chain the
+                // staged cursor starts (`cursor::chain`), so the live chain
+                // descends from the row the commit promotes. An insert that
+                // keeps another row leaves the chain rootless, which only
+                // costs a saved receipt its adoption.
+                let birth_tag = staged
+                    .snapshot_registered(&cursor.scope)
+                    .filter(|entry| &entry.cursor == cursor)
+                    .and_then(|entry| entry.chain)
+                    .filter(|chain| chain.depth() == 0 && chain.root.is_none())
+                    .map(|chain| chain.tag);
                 tokio::time::timeout_at(
                     insert_deadline,
                     ctx.writer.reattach_insert_at(
@@ -855,6 +866,7 @@ pub(in crate::engine) async fn reattach_phased(
                         cursor.clone(),
                         *lineage,
                         *generation,
+                        birth_tag,
                     ),
                 )
                 .await

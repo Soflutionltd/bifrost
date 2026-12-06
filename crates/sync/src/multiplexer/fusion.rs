@@ -595,6 +595,15 @@ impl InventoryFusion {
                             .coverage
                             .authorize_establishment_completion(&scope, lane_generations.backfill);
                     }
+                    // The live chain the installed cursor starts (`cursor::chain`).
+                    // Its depth 0 is this `Done` alone: its acknowledgement
+                    // writes the row under that position, so a live successor's
+                    // saved receipt descends from it after a restart. A final
+                    // page whose checkpoint happens to equal it is not given the
+                    // position: it was published before this `Done` existed.
+                    // With no root, the `Done` receipt itself is never adopted
+                    // after a restart.
+                    let chain = crate::cursor::ChainPosition::start(None);
                     if let Some(cp) = checkpoint.clone() {
                         // Register the claim BEFORE publishing: a fast consumer
                         // can acknowledge between the send and a later
@@ -651,6 +660,7 @@ impl InventoryFusion {
                                     crate::cursor::lineage::announcement(&scope, generation)
                                 }),
                             )),
+                            Some(chain),
                         ) {
                             PagePublish::Sent(true) => {}
                             // Retiring a publication does not authorize installing its
@@ -665,7 +675,13 @@ impl InventoryFusion {
                         }
                     }
                     let outcome = self
-                        .finalize(scope.clone(), checkpoint, fence, lane_generations.change)
+                        .finalize(
+                            scope.clone(),
+                            checkpoint,
+                            fence,
+                            lane_generations.change,
+                            chain,
+                        )
                         .await?;
                     if matches!(outcome, FusionOutcome::Invalidated) {
                         Self::warn_invalidated(&scope, delivery);
@@ -957,6 +973,7 @@ impl InventoryFusion {
         checkpoint: Option<Checkpoint>,
         fence: crate::cursor::ScopeFence,
         lane_generation: crate::LaneGeneration,
+        chain: crate::cursor::ChainPosition,
     ) -> Result<FusionOutcome, Error> {
         let Some(Checkpoint::Change(cursor)) = checkpoint else {
             return Ok(FusionOutcome::NoCursor);
@@ -977,13 +994,16 @@ impl InventoryFusion {
         // this walk and refuses the installed drive's next publication, which
         // restarts the scope.
         let mut disturbed = false;
-        if !self.cursors.put_if(cursor, lane_generation, || {
-            disturbed = self
-                .publisher
-                .coverage
-                .establishment_disturbed(&expected_scope);
-            !disturbed && self.publisher.coverage.scope_fence(&expected_scope) == fence
-        }) {
+        if !self
+            .cursors
+            .put_if(cursor, lane_generation, Some(chain), || {
+                disturbed = self
+                    .publisher
+                    .coverage
+                    .establishment_disturbed(&expected_scope);
+                !disturbed && self.publisher.coverage.scope_fence(&expected_scope) == fence
+            })
+        {
             if disturbed {
                 return Ok(FusionOutcome::Undelivered);
             }
@@ -1373,6 +1393,7 @@ mod tests {
                     ))),
                     fusion.expected_fence,
                     fusion.lane_generations.change,
+                    crate::cursor::ChainPosition::start(None),
                 )
                 .await
                 .expect("finalize"),

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 mod acknowledge;
+mod adopt;
 mod fenced;
 mod handle;
 mod ledger_ops;
@@ -523,12 +524,13 @@ impl Writer {
                 epoch,
                 cursor,
                 lineage,
+                birth_tag,
                 done,
             } => {
                 if let Some(refusal) = self.lineage_mismatch(&cursor.scope, lineage).await {
                     let _ = done.send(Err(refusal));
                 } else {
-                    self.reattach_insert(attempt, epoch, cursor, generation, done)
+                    self.reattach_insert(attempt, epoch, cursor, generation, birth_tag, done)
                         .await;
                 }
             }
@@ -628,10 +630,18 @@ impl Writer {
                 cursor,
                 stamp,
                 generation,
+                row_tag,
                 done,
             } => {
-                self.persist_established(cursor, stamp, generation, done)
+                self.persist_established(cursor, stamp, generation, row_tag, done)
                     .await;
+            }
+            WriterRequest::AdoptSaved {
+                scope,
+                receipts,
+                done,
+            } => {
+                let _ = done.send(self.adopt_saved(&scope, receipts).await);
             }
             WriterRequest::IssueBackfillPermit { scope, done } => {
                 self.issue_backfill_permit(scope, done).await;

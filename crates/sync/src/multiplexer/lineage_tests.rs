@@ -202,6 +202,7 @@ impl Harness {
                 self.coverage.scope_fence(&scope()),
                 &crate::cursor::coverage::LineageClaim::Announcing(Some(generation(G))),
                 None,
+                None,
             )
             .expect("current lineage admits the live publication")
     }
@@ -438,6 +439,7 @@ async fn ckpt_live_drive_keeps_fusion_authority_through_cutover() {
     replacement.put_registered(crate::cursor::RegisteredCursor {
         cursor: cursor(b"H1"),
         lane_generation: Some(fusion.lane_generations.change),
+        chain: None,
     });
     fusion
         .cursors
@@ -805,6 +807,7 @@ async fn an_account_clear_does_not_stall_a_scope_without_generations() {
                 Checkpoint::Change(crate::test_common::cursor_for(&plain, b"after")),
                 h.coverage.scope_fence(&plain),
                 &crate::cursor::coverage::LineageClaim::Announcing(None),
+                None,
                 None,
             )
             .is_some(),

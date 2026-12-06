@@ -422,6 +422,7 @@ impl PagePublisher {
                 &lineage,
                 walk_watermark,
                 None,
+                None,
             ) {
                 PagePublish::Sent(reached) => reached,
                 PagePublish::Refused(claim) => return Ok(InventoryPublication::Refused(claim)),
@@ -608,6 +609,7 @@ impl PagePublisher {
             fence,
             &crate::cursor::coverage::LineageClaim::Announcing(None),
             None,
+            None,
         ) {
             PagePublish::Sent(reached) => Ok(reached),
             PagePublish::Refused(claim) | PagePublish::LedgerMismatch(claim) => Err(claim),
@@ -615,7 +617,10 @@ impl PagePublisher {
     }
 
     /// [`Self::publish_page`] for a page that claims a lineage: registration
-    /// and send are both admitted against it.
+    /// and send are both admitted against it. `chain` places a change
+    /// position in its row ancestry (`cursor::chain`); only a fusion
+    /// terminal passes one.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_page_claimed(
         &self,
         scope: &CursorScope,
@@ -624,11 +629,22 @@ impl PagePublisher {
         fence: crate::cursor::ScopeFence,
         lineage: &crate::cursor::coverage::LineageClaim,
         reserved: Option<(DeliveryReservation, Option<bifrost_types::Change>)>,
+        chain: Option<crate::cursor::ChainPosition>,
     ) -> PagePublish {
         let (reservation, lead) = reserved.map_or((None, None), |(reservation, lead)| {
             (Some(reservation), lead)
         });
-        self.register_and_send(reservation, scope, event, claim, fence, lineage, None, lead)
+        self.register_and_send(
+            reservation,
+            scope,
+            event,
+            claim,
+            fence,
+            lineage,
+            None,
+            lead,
+            chain,
+        )
     }
 
     /// [`Self::publish_page_claimed`] with the walk's undelivered watermark
@@ -644,6 +660,7 @@ impl PagePublisher {
         lineage: &crate::cursor::coverage::LineageClaim,
         walk_watermark: Option<crate::cursor::UndeliveredMark>,
         lead: Option<bifrost_types::Change>,
+        chain: Option<crate::cursor::ChainPosition>,
     ) -> PagePublish {
         let Some(checkpoint) = event.checkpoint.clone() else {
             tracing::error!("refusing page without checkpoint");
@@ -683,13 +700,14 @@ impl PagePublisher {
         reservation
             .admit(|admission| {
                 let claim = claim.take().expect("admit runs once");
-                let id = match self.control.publish_checkpoint_if_fence(
+                let id = match self.control.publish_checkpoint_if_fence_at(
                     checkpoint,
                     claim,
                     fence,
                     lineage,
                     walk_watermark,
                     terminal,
+                    chain,
                 ) {
                     Ok(id) => id,
                     Err(claim) => return PagePublish::Refused(claim),

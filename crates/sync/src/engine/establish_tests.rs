@@ -99,6 +99,7 @@ async fn a_reattach_confirms_a_claimed_row_only_when_it_installs_it_as_read() {
                 common::cursor_for(&SCOPE, b"provisional"),
                 None,
                 crate::LaneGeneration::default(),
+                None,
             )
             .await
             .expect("insert");

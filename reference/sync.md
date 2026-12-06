@@ -1903,7 +1903,118 @@ under the same write lock.
 
 On restart the engine reads the last-acked cursor from the store
 and re-runs `changes_stream` from there; items the consumer
-never durably persisted come across again.
+never durably persisted come across again, as far as the server still shows
+them (a change undone on the server meanwhile leaves no evidence). A deletion
+does not on a snapshot-diff provider when the consumer
+committed a batch whose acknowledgement never landed: the restarted consumer
+hands the tokens it committed to `SyncEngine::attach_resuming`, which makes the
+lost position durable before the scope starts (see "Saved acknowledgements at
+attach").
+
+### Saved acknowledgements at attach
+
+On a snapshot-diff provider (CardDAV, CalDAV without a sync token, the IMAP
+known-UID diff) the change cursor is the snapshot, and a deletion is reported
+only for an object the previous snapshot holds. A process that dies between
+the consumer's commit and the acknowledgement leaves the durable row older
+than what the consumer holds: an object created in the lost batch and deleted
+on the server meanwhile is in neither snapshot, so its deletion is never
+reported. An enterprise user would keep a deleted contact for good. The
+consumer's store holds the evidence the engine lacks, the token it committed;
+`SyncEngine::attach_resuming(account, factory, saved)` takes those tokens:
+every one the consumer has not seen answered `AckOutcome::Durable`. All of
+them, not the newest per scope: a later token can stand past a batch nobody
+received (which ends its chain, below) or on a branch an earlier one does not
+share, and then only the earlier one recovers its position. It answers the
+control and the tokens it did not settle: change tokens of a scope this attach
+did not establish (not discovered this time, or held back by a purge the store
+refuses), whose row has not moved; the consumer keeps those for the next
+attach. Every other token handed in is settled, adopted or acknowledged, and
+the consumer drops it: a token not adopted now can never be later (the stored
+row only moves forward on this attachment's own chains), and
+`SyncEngine::ack` answers a prior attachment's receipt `Withheld`.
+
+What orders a prior attachment's receipt against the stored row is its **row
+ancestry** (`cursor::chain`), never cursor bytes, which a snapshot can repeat:
+
+- Every engine install of a live cursor that is not a drive publish starts a
+  chain at depth 0 under a random id. Attach or recovery seeding a stored row
+  names that row's tag as the chain's root. A fresh `Ready` establishment
+  (attach or live recovery) writes its row under the chain's own depth-0
+  position, which the chain descends from, and so does a reattach's
+  provisional insert of a staged fresh cursor once the commit promotes it (an
+  insert that keeps another row leaves the chain unlinked). A value-only `put`
+  and a public `register_cursor` start no chain.
+- A fusion establishment's `Done` publication carries depth 0 of the chain the
+  installed cursor starts, with no root; its acknowledgement writes the row
+  under that position. The fusion's final page does not carry it even when
+  its checkpoint is equal: it is published before the `Done` exists.
+- Each publication of a lease-holding live drive (the multiplexer poll and the
+  push reconciler, through `CursorRegistry::with_drive_entry`) carries the
+  next position of the chain of the entry the lease captured, and installs it.
+  A public `drive_changes_stream` carries none: two callers can start from one
+  entry. A batch of changes that reached no numbered receiver ends the chain:
+  its installed entry starts a new rootless one, so no later receipt is
+  adopted past changes no consumer committed (resuming from the older row
+  offers them again). A checkpoint-free page of changes that reached nobody
+  ends the chain at the next position the same drive installs past it; a
+  drive that stops first leaves the cursor where it was, and the next drive
+  offers the page again. A checkpoint-only `Done` that reached nobody carries
+  no changes and breaks nothing.
+- The position rides the receipt (ack token version 7). A live acknowledgement
+  writes its row under the position's tag (a chain tag: high bit of `epoch`
+  set, so it never equals a minted tag).
+
+At attach, per discovered scope, before establishment reads the row and before
+any producer exists, the writer adopts in one turn: among the handed receipts
+of this scope and account that this ledger did not mint, bound to their own
+checkpoint, of the scope's current lineage and of the stored lane generation,
+whose position **descends from** the stored row (the stored tag is the chain's
+root, or a shallower position of the same chain), it writes the deepest one's
+position under its tag, with the receipt's debt imported and never its proof,
+then reads the row again and repeats. Nothing is adopted while the scope owes a
+durable change-lane retirement or purge or holds a provisional row, for a
+receipt the coverage ledger answers `Unknown` (a raised fence), or when the
+candidates span more than one chain: two branches from one row (two processes
+that each died unacknowledged from the same stored row) have no order, and
+adopting either could step over the other's committed creations. A handed
+receipt with no position is neither a candidate nor a rival (inventory pages
+carry none); a positionless live receipt on another branch (a custom drive)
+therefore goes unseen, an accepted limit. A receipt whose position is the stored row or a
+shallower one of its chain (its acknowledgement, or a later one, landed and the
+reply was lost) is settled with nothing written
+and no debt replayed, which could reopen debt that acknowledgement discharged.
+Every handed
+token not adopted then goes through the ordinary acknowledgement, which writes
+no position and keeps a change receipt's debt (a prior attachment's backfill
+receipt imports nothing, as through `SyncEngine::ack`, and a repair receipt
+has only what its own acknowledgement path records); a store
+failure there fails the attach too, so that debt is never dropped behind a
+successful attach. A store failure
+during adoption (a write, or a lineage read) fails the attach, as a failed row read does: resuming from the older row would publish
+from it, and its first acknowledgement would make the token ineligible for
+good. The consumer retries the attach with the same tokens.
+
+Adoption writes only what the receipt's own live acknowledgement would have
+written, and only when the stored row is its ancestor, so it opens no door
+the live lane does not have. It relies on what handing a token asserts, as
+acknowledging one does: the consumer's store committed every earlier batch of
+the account stream (the shared-prefix contract). The consumer must stop
+committing from the previous attachment's receivers before attaching again.
+`SyncEngine::ack` after attach keeps withholding a prior attachment's position:
+by then a drive may have published from the stored row, and a sibling written
+over its successor would rewind the scope.
+
+Accepted limits, each recovering nothing rather than writing a wrong row:
+a fusion baseline whose `Done` acknowledgement never landed (no durable root;
+the uncommitted inventory baseline is its own ghost on every provider), and
+one whose final inventory page was acknowledged but not its `Done` (the page's
+row is not the chain's depth 0); an untagged baseline (a cursor written with
+`put_change_cursor`, or a row from before row tags); a reattach insert that
+kept another row; a custom drive; a handoff missing the token that bridges two chains; and a
+retirement a prior attachment decided (a raised fence) but died before making
+durable, which adoption cannot see. Pinned by `crates/sync/tests/
+snapshot_diff_ghost.rs` and the `cursor::chain` unit tests.
 
 `InventoryFusion::run_with_broadcast` follows the same shape for
 `EstablishViaInventory` scopes: inventory batches stream as the
@@ -2981,8 +3092,10 @@ snapshot-diff provider an object the consumer committed after that row's
 snapshot and the server deleted before the next diff is in neither snapshot,
 so its deletion is never reported - the window a crash before the ack also
 leaves. A rewound cursor would open the same window over every position this
-attachment made durable since. Letting an eligible late acknowledgement become
-durable again is an open proposal, not a guarantee. `Unvouchable` also covers the
+attachment made durable since. The consumer closes that window by handing the
+token to the next attach instead (`SyncEngine::attach_resuming`, see "Saved
+acknowledgements at attach"), where nothing rests on the stored row yet and
+row ancestry orders the receipt against it. `Unvouchable` also covers the
 no-publication case above. The consumer's acknowledgement succeeds, and only
 the durable row is refused.
 
@@ -4936,7 +5049,9 @@ never takes them as input. Account writers bind the receipt to their account id
 before any publication. A caller must supply that same account when
 acknowledging; a foreign account token is refused before live claim lookup or
 receipt replay, including after process restart. A position issued by a prior
-attachment, change cursor or backfill row, is withheld.
+attachment, change cursor or backfill row, is withheld by `SyncEngine::ack`;
+a change position handed to the next attach can be adopted there (see "Saved
+acknowledgements at attach").
 
 `encode_ack_token(token, keys)` and `decode_ack_token(bytes, keys)` live beside
 `encode_envelope` and `encode_ledger`. The application supplies an `AckKeyring`
@@ -6235,7 +6350,11 @@ A custom producer must capture authority before starting the work that
 creates the position. A later read can belong to a replacement lane.
 
 A writer-minted `RowTag` identifies a change write by attachment epoch and
-sequence. Store it atomically with the row and clear it on an untagged write.
+sequence. A live acknowledgement whose position has a place in its row
+ancestry writes it under a chain tag instead (high bit of `epoch` set, chain id
+and depth; see "Saved acknowledgements at attach"). A store treats every tag
+as opaque identity. Store it atomically with the row and clear it on an
+untagged write.
 `read_change_metadata` reports presence, tag and generation without decoding
 the cursor. A provisional rollback retires only the row with its birth tag.
 This lets a live establishment keep its progress even when it writes the same
@@ -6931,6 +7050,7 @@ crates/sync/src/
                           // request-owned replies when the ledger is unavailable
       handle.rs           // typed WriterHandle; standalone spawn and lane operations
       acknowledge.rs      // acknowledgement persistence and completion judgement
+      adopt.rs            // attach-time adoption of a consumer's saved change receipts
       provisional.rs      // ProvisionalRows: reattach attempt ownership and live reads
       repair.rs           // RepairPairing: recovered proofs paired with consumer acks
       ledger_ops.rs       // debt, barriers, operator policy and ledger-only writes
@@ -7023,6 +7143,7 @@ crates/sync/src/
                           // through Account::flag_target
   cursor/
     mod.rs                // CursorRegistry + membership index
+    chain.rs              // ChainPosition: live row ancestry for attach-time adoption
     membership.rs         // membership projection through remembered cursor models
     coverage.rs           // PendingCoverage: the publication ledger -
                           // claims, boundary registrations, supersession,
@@ -7565,8 +7686,11 @@ Cursor and backfill inspection contracts:
   version 3 adds the signing key's id, and version 4 adds the scope lineage the
   publication was admitted under, and version 5 adds the random issuer
   identity of the ledger that minted it. Version 6 authenticates the
-  optional durable lane generation captured by the walk. The decode window
-  is versions 2 to 6: a version 2 token names no key and is tried against every keyring key, a
+  optional durable lane generation captured by the walk. Version 7 authenticates
+  the optional row-ancestry position of a live change publication (see "Saved
+  acknowledgements at attach"); a version 2 to 6 token decodes with none and is
+  never adopted at attach. The decode window
+  is versions 2 to 7: a version 2 token names no key and is tried against every keyring key, a
   version 2 or 3 token decodes with no lineage, which the writer refuses for a
   scope that has one (`RetiredLineage`), and a version 2 to 4 token decodes
   with no issuer, which makes it foreign to every live ledger.

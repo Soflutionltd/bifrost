@@ -15,13 +15,12 @@ fn retiring_a_deleted_scope_revokes_its_producers_before_its_cursor() {
     let old = coverage.scope_fence(&cursor.scope);
     let epoch = cursors.lifecycle_epoch(&cursor.scope);
     retire_deleted_scope(&cursors, &control, &cursor.scope);
-    assert!(
-        !cursors.put_if(
-            cursor.clone(),
-            crate::LaneGeneration::default(),
-            || coverage.scope_fence(&cursor.scope) == old
-        )
-    );
+    assert!(!cursors.put_if(
+        cursor.clone(),
+        crate::LaneGeneration::default(),
+        None,
+        || coverage.scope_fence(&cursor.scope) == old
+    ));
     assert!(cursors.snapshot(&cursor.scope).is_none());
     assert!(cursors.lifecycle_epoch(&cursor.scope) > epoch);
 }

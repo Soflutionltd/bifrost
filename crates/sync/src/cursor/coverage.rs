@@ -94,6 +94,14 @@ pub struct PublicationReceipt {
     /// made the old receipt answer for the live claim, skip the foreign
     /// backfill withhold, and retire the live publication on a store failure.
     pub(crate) issuer: Option<u128>,
+    /// Where this change publication's position sits in its row ancestry
+    /// (`cursor::chain`), bound to this receipt's own checkpoint: a live
+    /// acknowledgement writes the row under its tag, and a saved receipt
+    /// handed to a later attach may make the position durable when it
+    /// descends from the stored row. Folding and debt replay never move it to
+    /// another receipt. `None` for every other publication, and for a token
+    /// decoded from a codec version older than 7.
+    pub(crate) chain: Option<crate::cursor::ChainPosition>,
 }
 
 /// Which lineage a publication claims, checked under the coverage lock in the
@@ -1309,6 +1317,7 @@ impl PendingCoverage {
             walk_watermark: None,
             lineage: None,
             issuer: Some(self.issuer),
+            chain: None,
         };
         let mut ledger = self.guard();
         let id = self.mint(&mut ledger, receipt);
@@ -1339,6 +1348,7 @@ impl PendingCoverage {
             None,
             &LineageClaim::Unchecked,
             false,
+            None,
         )
         .expect("unconditional registration")
     }
@@ -1360,10 +1370,12 @@ impl PendingCoverage {
             None,
             &LineageClaim::Unchecked,
             false,
+            None,
         )
         .expect("unconditional registration")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_in(
         &self,
         checkpoint: Checkpoint,
@@ -1372,6 +1384,7 @@ impl PendingCoverage {
         expected_fence: Option<crate::cursor::ScopeFence>,
         lineage: &LineageClaim,
         terminal: bool,
+        chain: Option<crate::cursor::ChainPosition>,
     ) -> Result<AckToken, CoverageClaim> {
         let stream = PublicationStream::of(&checkpoint);
         self.register_stream_in(
@@ -1382,6 +1395,7 @@ impl PendingCoverage {
             stream,
             lineage,
             terminal,
+            chain,
         )
     }
 
@@ -1395,6 +1409,7 @@ impl PendingCoverage {
         stream: PublicationStream,
         lineage: &LineageClaim,
         terminal: bool,
+        chain: Option<crate::cursor::ChainPosition>,
     ) -> Result<AckToken, CoverageClaim> {
         let mut ledger = self.guard();
         // The fence comparison is the first step under the SAME guard as the
@@ -1440,6 +1455,7 @@ impl PendingCoverage {
             walk_watermark,
             lineage: admitted,
             issuer: Some(self.issuer),
+            chain: chain.filter(|_| matches!(stream, PublicationStream::Change(_))),
         };
         let mut id = self.mint(&mut ledger, receipt);
         let mut claim = claim;
@@ -1645,6 +1661,30 @@ impl PendingCoverage {
         lineage: &LineageClaim,
         terminal: bool,
     ) -> Result<AckToken, CoverageClaim> {
+        self.register_if_fence_at(
+            checkpoint,
+            claim,
+            expected_fence,
+            walk_watermark,
+            lineage,
+            terminal,
+            None,
+        )
+    }
+
+    /// [`Self::register_if_fence`] for a change publication whose position has
+    /// a place in its row ancestry (`cursor::chain`), carried on its receipt.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_if_fence_at(
+        &self,
+        checkpoint: Checkpoint,
+        claim: CoverageClaim,
+        expected_fence: crate::cursor::ScopeFence,
+        walk_watermark: Option<crate::cursor::UndeliveredMark>,
+        lineage: &LineageClaim,
+        terminal: bool,
+        chain: Option<crate::cursor::ChainPosition>,
+    ) -> Result<AckToken, CoverageClaim> {
         self.register_in(
             checkpoint,
             claim,
@@ -1652,6 +1692,7 @@ impl PendingCoverage {
             Some(expected_fence),
             lineage,
             terminal,
+            chain,
         )
     }
 
@@ -3574,6 +3615,7 @@ mod tests {
             PublicationStream::UnkeyedCheckpoint,
             &super::LineageClaim::Unchecked,
             false,
+            None,
         );
         let claim = result.expect_err("an unkeyed stream cannot pass a scope fence");
         assert_eq!(claim.reports.len(), 1);

@@ -26,7 +26,11 @@
 //! `CheckpointStore` write awaits the ack. On restart the engine reads
 //! the last-acked cursor from the store and re-runs `changes_stream`
 //! from there - any items the consumer never durably persisted come
-//! across again.
+//! across again. A deletion does not on a snapshot-diff provider when the
+//! consumer committed a batch whose acknowledgement never landed; the
+//! consumer's saved tokens handed to the next attach close that window
+//! (`cursor::chain`). Each publication here carries the next position of the
+//! chain of the entry its lease captured.
 
 use std::sync::Arc;
 
@@ -125,10 +129,17 @@ pub async fn drive_changes_stream(
         control,
         registry_generation,
         None,
+        None,
     )
     .await
 }
 
+/// `leased` is the registry entry the drive's lease captured
+/// (`CursorRegistry::with_drive_entry`), whose row ancestry
+/// (`cursor::chain`) the drive's publications extend. Only the engine's own
+/// lease-holding drives pass one: a public caller can start two drives from one
+/// entry, so its publications carry no position and a saved acknowledgement of
+/// one never becomes durable after a restart.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn drive_changes_stream_admitted(
     account: &dyn Account,
@@ -140,6 +151,7 @@ pub(crate) async fn drive_changes_stream_admitted(
     control: Option<SyncControl>,
     registry_generation: Option<crate::cursor::DriveGeneration>,
     mut admission: Option<crate::engine::drive_start::StreamAdmission<'_>>,
+    leased: Option<crate::cursor::RegisteredCursor>,
 ) -> Result<ChangesEvent, Error> {
     let _activity = match &control {
         Some(control) => match control.begin_activity() {
@@ -182,6 +194,17 @@ pub(crate) async fn drive_changes_stream_admitted(
     let lane_generation = registry_generation
         .and(registered)
         .and_then(|entry| entry.lane_generation);
+    // The position the next publication extends. Only from the entry the lease
+    // captured, and only for an engine-owned drive: a position is never
+    // inferred from a byte-equal registry lookup.
+    let mut position = leased
+        .filter(|entry| {
+            entry.cursor == cursor
+                && registry_generation.is_some()
+                && control.is_some()
+                && lane_generation.is_some()
+        })
+        .and_then(|entry| entry.chain);
     // A deferred turn returns before the establishment-window check below, on
     // purpose: a scope whose window was voided is restarted by its first
     // undeferred turn, not by a deferred one. On IMAP, the only provider that
@@ -248,6 +271,11 @@ pub(crate) async fn drive_changes_stream_admitted(
         ));
     }
     let lineage = crate::cursor::coverage::LineageClaim::Announcing(announced.clone());
+    // A page of changes this drive sent to no numbered receiver, not yet
+    // stepped past by an installed position. Only an install steps past it: a
+    // drive that stops first leaves the cursor where it was, and the next
+    // drive offers the page again.
+    let mut unseen_changes = false;
     let mut stream = account.changes_stream(cursor);
     loop {
         if let Some(admission) = &mut admission {
@@ -470,6 +498,8 @@ pub(crate) async fn drive_changes_stream_admitted(
             _ => None,
         };
         let is_done = matches!(&event, SyncEvent::Done(_));
+        let carries_changes = matches!(&event, SyncEvent::Batch(batch)
+            if batch.items.iter().any(|item| !matches!(item, Change::MembershipGeneration(_))));
         // Capture the full `AccountError` so the engine has the
         // derived recovery, scope, operation, provider, protocol, and
         // diagnostics on hand.
@@ -542,6 +572,16 @@ pub(crate) async fn drive_changes_stream_admitted(
         let closed = std::cell::Cell::new(false);
         let mismatch = std::cell::Cell::new(false);
         let interrupted = std::cell::Cell::new(None);
+        // A position stepping past a page of changes this drive sent to no
+        // numbered receiver starts a rootless chain BEFORE its receipt is
+        // minted: the receipt must not claim descent across the gap.
+        let next_position = match &checkpoint {
+            Some(Checkpoint::Change(_)) if unseen_changes => {
+                position.map(|_| crate::cursor::ChainPosition::start(None))
+            }
+            Some(Checkpoint::Change(_)) => position.map(crate::cursor::ChainPosition::next),
+            _ => None,
+        };
         let publish = || {
             let result = reservation.admit(|admission| {
                 let request = boundary.peek();
@@ -560,6 +600,7 @@ pub(crate) async fn drive_changes_stream_admitted(
                             *fence,
                             &lineage,
                             lane_generation,
+                            next_position,
                         )?;
                         me.publication = Some(id.clone());
                         Some(id)
@@ -591,6 +632,7 @@ pub(crate) async fn drive_changes_stream_admitted(
                 change_cursor.map(|cursor| crate::cursor::RegisteredCursor {
                     cursor,
                     lane_generation,
+                    chain: next_position,
                 }),
                 &scope,
                 generation,
@@ -640,6 +682,33 @@ pub(crate) async fn drive_changes_stream_admitted(
             }
             return Ok(ChangesEvent::Terminated(error));
         };
+        // The installed entry is the published position; the next publication
+        // of this drive extends it. An install that steps past changes no
+        // numbered receiver took (on its own page, or a checkpoint-free page
+        // before it) ends the chain instead: a successor's saved receipt must
+        // not be adopted past changes no consumer committed, which a restart
+        // from the older row would at least offer again. The installed entry
+        // starts a rootless chain, so nothing after the gap is adoptable
+        // until a live acknowledgement writes one of its rows. A
+        // checkpoint-only `Done` repeating its batch's position carries no
+        // changes, and missing it breaks nothing.
+        if next_position.is_some() {
+            position = next_position;
+            unseen_changes = false;
+            // Its own changes reached nobody: the installed entry steps past
+            // them, and the receipt (which nobody holds) carried the old
+            // chain.
+            if !reached
+                && carries_changes
+                && let Some(Checkpoint::Change(installed)) = &checkpoint
+            {
+                let broken = crate::cursor::ChainPosition::start(None);
+                cursors.rechain_if(&scope, installed, next_position, broken);
+                position = Some(broken);
+            }
+        } else if !reached && carries_changes {
+            unseen_changes = true;
+        }
         if !reached && let (Some(control), Some(expected)) = (&control, expected) {
             // No numbered receiver saw this batch - only the slot's sentinel
             // and any observers - so no consumer ack is coming for it.

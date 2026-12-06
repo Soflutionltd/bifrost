@@ -228,6 +228,11 @@ pub(crate) enum WriterRequest {
         /// `Superseded` when the scope's lineage has moved on since: a staged
         /// cursor of a retired lineage must not become durable.
         lineage: Option<crate::cursor::LineageId>,
+        /// The tag the row is born under when the insert writes it: the
+        /// depth-0 position of the chain the staged cursor starts
+        /// (`cursor::chain`), so the chain descends from the row it promotes
+        /// to. `None` mints one.
+        birth_tag: Option<crate::RowTag>,
         done: oneshot::Sender<Result<(), Error>>,
     },
     /// Read the scope's durable lineage, through the writer so the answer is
@@ -313,6 +318,16 @@ pub(crate) enum WriterRequest {
         scope: CursorScope,
         done: oneshot::Sender<Result<crate::LaneRead<bifrost_types::BackfillCheckpoint>, Error>>,
     },
+    /// Make durable the deepest of a consumer's saved change receipts for
+    /// `scope` whose position descends from the stored row (`cursor::chain`),
+    /// repeatedly, before any producer of this attachment exists. Answers the
+    /// receipts it adopted; every other one is left for the ordinary
+    /// acknowledgement path.
+    AdoptSaved {
+        scope: CursorScope,
+        receipts: Vec<crate::cursor::AckToken>,
+        done: oneshot::Sender<Result<Vec<crate::cursor::AckToken>, Error>>,
+    },
     /// Persist an established live cursor without making a coverage claim.
     PersistEstablished {
         cursor: ChangeCursor,
@@ -321,6 +336,9 @@ pub(crate) enum WriterRequest {
         /// any producer that could retire a scope runs.
         stamp: Option<EstablishedStamp>,
         generation: crate::LaneGeneration,
+        /// The tag to write the row under (the depth-0 position of the chain
+        /// the install starts, `cursor::chain`); `None` mints one.
+        row_tag: Option<crate::RowTag>,
         done: oneshot::Sender<Result<(), Error>>,
     },
     /// Issue a permit for one consumer backfill attempt on `scope`, together
@@ -564,6 +582,13 @@ impl std::fmt::Debug for WriterRequest {
                 .debug_struct("PersistEstablished")
                 .field("scope", &cursor.scope)
                 .finish(),
+            Self::AdoptSaved {
+                scope, receipts, ..
+            } => f
+                .debug_struct("AdoptSaved")
+                .field("scope", scope)
+                .field("receipts", &receipts.len())
+                .finish(),
             Self::IssueBackfillPermit { scope, .. } => f
                 .debug_struct("IssueBackfillPermit")
                 .field("scope", scope)
@@ -643,6 +668,9 @@ impl WriterRequest {
                 }
             }
             WriterRequest::LoadLineage { done, .. } => {
+                let _ = done.send(Err(error));
+            }
+            WriterRequest::AdoptSaved { done, .. } => {
                 let _ = done.send(Err(error));
             }
             WriterRequest::BeginLineage { done, .. } => {

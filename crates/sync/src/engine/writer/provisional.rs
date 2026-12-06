@@ -149,6 +149,7 @@ impl Writer {
         epoch: crate::cursor::LifecycleEpoch,
         cursor: ChangeCursor,
         generation: crate::LaneGeneration,
+        requested_tag: Option<crate::RowTag>,
         done: oneshot::Sender<Result<(), Error>>,
     ) {
         let account_id = self.account_id.clone();
@@ -239,7 +240,7 @@ impl Writer {
         // for a row it never wrote.
         let mut written = ledger.stage();
         written.owe_purge(&scope, PurgeLane::Change);
-        let birth_tag = store.mint_row_tag();
+        let birth_tag = requested_tag.unwrap_or_else(|| store.mint_row_tag());
         let result = store
             .apply_transition(
                 &account_id,
@@ -620,6 +621,7 @@ impl Writer {
         cursor: ChangeCursor,
         stamp: Option<super::EstablishedStamp>,
         generation: crate::LaneGeneration,
+        row_tag: Option<crate::RowTag>,
         done: oneshot::Sender<Result<(), Error>>,
     ) {
         let scope = cursor.scope.clone();
@@ -682,7 +684,7 @@ impl Writer {
             .apply_transition(
                 &account_id,
                 CheckpointTransition {
-                    row_tag: Some(store.mint_row_tag()),
+                    row_tag: Some(row_tag.unwrap_or_else(|| store.mint_row_tag())),
                     expected_generation: Some(generation),
                     checkpoint: Checkpoint::Change(cursor),
                     ledger: (*written).clone(),

@@ -12,6 +12,8 @@
 
 pub mod ack_token;
 pub use ack_token::{AckKey, AckKeyring, decode_ack_token, encode_ack_token};
+pub(crate) mod chain;
+pub(crate) use chain::ChainPosition;
 pub mod coverage;
 pub mod envelope;
 mod establishment;
@@ -107,6 +109,12 @@ struct RegistryState {
 pub(crate) struct RegisteredCursor {
     pub(crate) cursor: ChangeCursor,
     pub(crate) lane_generation: Option<LaneGeneration>,
+    /// Where this position sits in its row ancestry (`cursor::chain`). `None`
+    /// for an install the engine cannot place (a caller's value-only put, a
+    /// public register): publications descended from it carry no position
+    /// and a saved acknowledgement of one never becomes durable after a
+    /// restart.
+    pub(crate) chain: Option<ChainPosition>,
 }
 
 pub(crate) use bifrost_types::ScopeShapes;
@@ -233,14 +241,35 @@ impl CursorRegistry {
         &self,
         cursor: ChangeCursor,
         lane_generation: LaneGeneration,
+        chain: Option<ChainPosition>,
         admit: impl FnOnce() -> bool,
     ) -> bool {
         let mut guard = self.state.write().expect("poisoned");
         if !admit() {
             return false;
         }
-        self.put_locked(&mut guard, cursor, Some(lane_generation));
+        self.put_locked(&mut guard, cursor, Some(lane_generation), chain);
         true
+    }
+
+    /// Replace the row ancestry of `scope`'s entry with `replacement`, only
+    /// while the entry is still `cursor` at `expected`: a live drive ending a
+    /// chain after a publication that reached no numbered receiver
+    /// (`cursor::chain`). Anything that moved the entry since wins.
+    pub(crate) fn rechain_if(
+        &self,
+        scope: &CursorScope,
+        cursor: &ChangeCursor,
+        expected: Option<ChainPosition>,
+        replacement: ChainPosition,
+    ) {
+        let mut guard = self.state.write().expect("poisoned");
+        if let Some(entry) = guard.cursors.get_mut(scope)
+            && &entry.cursor == cursor
+            && entry.chain == expected
+        {
+            entry.chain = Some(replacement);
+        }
     }
 
     /// Scope-retirement epoch (provider deletion or quarantine), independent
@@ -281,6 +310,7 @@ impl CursorRegistry {
         self.put_registered(RegisteredCursor {
             cursor,
             lane_generation: None,
+            chain: None,
         });
     }
 
@@ -292,12 +322,18 @@ impl CursorRegistry {
         self.put_registered(RegisteredCursor {
             cursor,
             lane_generation: Some(lane_generation),
+            chain: None,
         });
     }
 
     pub(crate) fn put_registered(&self, registered: RegisteredCursor) {
         let mut guard = self.state.write().expect("poisoned");
-        self.put_locked(&mut guard, registered.cursor, registered.lane_generation);
+        self.put_locked(
+            &mut guard,
+            registered.cursor,
+            registered.lane_generation,
+            registered.chain,
+        );
     }
 
     fn put_locked(
@@ -305,6 +341,7 @@ impl CursorRegistry {
         guard: &mut RegistryState,
         cursor: ChangeCursor,
         lane_generation: Option<LaneGeneration>,
+        chain: Option<ChainPosition>,
     ) {
         debug_assert!(
             cursor.validate_envelope().is_ok(),
@@ -328,6 +365,7 @@ impl CursorRegistry {
             RegisteredCursor {
                 cursor,
                 lane_generation,
+                chain,
             },
         );
     }
@@ -368,7 +406,7 @@ impl CursorRegistry {
         }
         let result = publish();
         if let Some(cursor) = cursor {
-            self.put_locked(&mut guard, cursor, None);
+            self.put_locked(&mut guard, cursor, None, None);
         }
         Some(result)
     }
@@ -716,7 +754,7 @@ impl CursorRegistry {
         }
         let result = publish();
         if let Some(cursor) = cursor {
-            self.put_locked(&mut guard, cursor, None);
+            self.put_locked(&mut guard, cursor, None, None);
         }
         Some(result)
     }
@@ -751,7 +789,12 @@ impl CursorRegistry {
         if result.is_some()
             && let Some(cursor) = cursor
         {
-            self.put_locked(&mut guard, cursor.cursor, cursor.lane_generation);
+            self.put_locked(
+                &mut guard,
+                cursor.cursor,
+                cursor.lane_generation,
+                cursor.chain,
+            );
         }
         Some(result)
     }
@@ -794,6 +837,22 @@ impl CursorRegistry {
         F: FnOnce(ChangeCursor, DriveGeneration) -> Fut,
         Fut: Future<Output = T>,
     {
+        self.with_drive_entry(scope, |entry, generation| drive(entry.cursor, generation))
+            .await
+    }
+
+    /// [`Self::with_drive`] handing the whole registered entry the lease
+    /// captured, so a drive extends the row ancestry of exactly the entry it
+    /// started from (`cursor::chain`) rather than one it looks up again.
+    pub(crate) async fn with_drive_entry<T, F, Fut>(
+        &self,
+        scope: &CursorScope,
+        drive: F,
+    ) -> Option<T>
+    where
+        F: FnOnce(RegisteredCursor, DriveGeneration) -> Fut,
+        Fut: Future<Output = T>,
+    {
         let guard = self.claim_drive(scope).await;
         // Cursor and token come out of ONE read: taken separately, a delete
         // landing between them yields a cursor with no token, which is exactly
@@ -811,7 +870,7 @@ impl CursorRegistry {
             "every registered cursor carries a liveness token"
         );
         let generation = guard.drive_generation();
-        let driving = drive(cursor.cursor, generation);
+        let driving = drive(cursor, generation);
         let Some(cancel) = cancel else {
             return Some(driving.await);
         };

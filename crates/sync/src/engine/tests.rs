@@ -3017,6 +3017,7 @@ async fn an_aborted_reattach_spares_a_cursor_an_ack_has_claimed() {
             epoch: crate::cursor::LifecycleEpoch::for_test(0),
             cursor: cursor(name),
             lineage: None,
+            birth_tag: None,
             done,
         })
         .await
@@ -3149,6 +3150,7 @@ impl ProvisionalWriter {
                     envelope_version: bifrost_types::TraitEnvelopeVersion::new(1),
                 },
                 lineage: None,
+                birth_tag: None,
                 done,
             })
             .await
@@ -4353,6 +4355,7 @@ async fn mismatched_ack_scopes_preserve_provisional_ownership_and_checkpoint_row
             epoch: crate::cursor::LifecycleEpoch::for_test(0),
             cursor: provisional_cursor.clone(),
             lineage: None,
+            birth_tag: None,
             done,
         })
         .await

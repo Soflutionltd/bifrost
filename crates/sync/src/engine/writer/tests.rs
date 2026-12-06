@@ -433,6 +433,7 @@ async fn persist_test_cursor(tx: &mpsc::Sender<WriterRequest>) -> Result<(), Err
         cursor: change_cursor(b"next"),
         stamp: None,
         generation: crate::LaneGeneration::default(),
+        row_tag: None,
         done,
     })
     .await
@@ -577,6 +578,7 @@ async fn provisional_ack_abort_case(case: &str) {
         attempt: crate::engine::ReattachAttempt::for_test(71),
         cursor: change_cursor(b"provisional"),
         lineage: None,
+        birth_tag: None,
         done,
     })
     .await
@@ -727,6 +729,7 @@ async fn a_reattach_insert_keeps_a_row_acknowledged_during_its_setup() {
         attempt: crate::engine::ReattachAttempt::for_test(72),
         cursor: change_cursor(b"replacement"),
         lineage: None,
+        birth_tag: None,
         done,
     })
     .await
@@ -769,6 +772,7 @@ async fn a_reattach_commit_deletes_only_its_own_unadmitted_rows() {
         attempt: crate::engine::ReattachAttempt::for_test(81),
         cursor: change_cursor(b"unadmitted"),
         lineage: None,
+        birth_tag: None,
         done,
     })
     .await
@@ -823,6 +827,7 @@ async fn a_reattach_commit_deletes_only_its_own_unadmitted_rows() {
         attempt: crate::engine::ReattachAttempt::for_test(83),
         cursor: change_cursor(b"admitted"),
         lineage: None,
+        birth_tag: None,
         done,
     })
     .await
@@ -869,6 +874,7 @@ async fn a_claim_across_a_retirement_does_not_adopt_an_aborting_row() {
                 attempt: crate::engine::ReattachAttempt::for_test(attempt),
                 cursor: change_cursor(b"aborting"),
                 lineage: None,
+                birth_tag: None,
                 done,
             })
             .await
@@ -1051,6 +1057,7 @@ async fn a_refused_row_survives_its_commit_unpromoted_and_unread() {
         attempt: crate::engine::ReattachAttempt::for_test(91),
         cursor: change_cursor(b"refused"),
         lineage: None,
+        birth_tag: None,
         done,
     })
     .await
@@ -1093,6 +1100,7 @@ async fn insert_reattach_row(tx: &mpsc::Sender<WriterRequest>, attempt: u64) {
         attempt: crate::engine::ReattachAttempt::for_test(attempt),
         cursor: change_cursor(b"condemned"),
         lineage: None,
+        birth_tag: None,
         done,
     })
     .await
@@ -1252,6 +1260,7 @@ async fn a_live_read_neither_sees_nor_adopts_an_unsettled_reattach_row() {
         attempt: crate::engine::ReattachAttempt::for_test(71),
         cursor: change_cursor(b"never-live"),
         lineage: None,
+        birth_tag: None,
         done,
     })
     .await
@@ -1279,6 +1288,7 @@ async fn a_live_read_neither_sees_nor_adopts_an_unsettled_reattach_row() {
         cursor: change_cursor(b"live"),
         stamp: None,
         generation: crate::LaneGeneration::default(),
+        row_tag: None,
         done,
     })
     .await
@@ -1317,6 +1327,7 @@ async fn a_live_read_alone_leaves_an_aborted_reattach_row_to_its_rollback() {
         attempt: crate::engine::ReattachAttempt::for_test(71),
         cursor: change_cursor(b"never-live"),
         lineage: None,
+        birth_tag: None,
         done,
     })
     .await
@@ -3773,6 +3784,7 @@ async fn a_staged_reattach_insert_cannot_adopt_the_replacement_lane_generation()
             change_cursor(b"stale"),
             None,
             staged.generation,
+            None,
         )
         .await;
     assert!(matches!(result, Err(Error::Superseded)), "{result:?}");
@@ -3792,10 +3804,51 @@ async fn a_staged_reattach_insert_cannot_adopt_the_replacement_lane_generation()
             change_cursor(b"fresh"),
             None,
             replacement.generation,
+            None,
         )
         .await
         .expect("current authority inserts");
     assert!(change_mark_durable(&store).await);
+    drop(writer);
+    task.await.unwrap();
+}
+
+/// A reattach insert writes its row under the tag it is handed (the depth-0
+/// position of the staged chain), so the live chain descends from the row the
+/// commit promotes; the saved receipts of a newly discovered collection's
+/// first batches then recover after a crash.
+#[tokio::test]
+async fn a_reattach_insert_is_born_under_the_tag_it_is_handed() {
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    writer.reset_scope_for_restart(scope.clone()).await.unwrap();
+    let lane = store
+        .inner
+        .read_change_metadata(&account, &scope)
+        .await
+        .unwrap();
+    let chain = crate::cursor::ChainPosition::start(None);
+    writer
+        .reattach_insert_at(
+            crate::engine::ReattachAttempt::for_test(92),
+            crate::cursor::LifecycleEpoch::for_test(0),
+            change_cursor(b"staged"),
+            None,
+            lane.generation,
+            Some(chain.tag),
+        )
+        .await
+        .expect("insert");
+    let written = store
+        .inner
+        .read_change_metadata(&account, &scope)
+        .await
+        .unwrap();
+    assert_eq!(written.tag, Some(chain.tag));
+    assert!(chain.next().descends_from(chain.tag));
     drop(writer);
     task.await.unwrap();
 }

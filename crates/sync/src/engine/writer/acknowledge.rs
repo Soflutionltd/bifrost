@@ -685,6 +685,9 @@ pub(super) async fn persist_ack_request(
     // in neither snapshot, so its deletion is never reported - the same window
     // a crash before the ack leaves. A rewound cursor would be worse: it opens
     // that window over every position this attachment has made durable since.
+    // The window is closed at the next attach instead, where the consumer
+    // hands its saved tokens before anything rests on the stored row and the
+    // receipt's row ancestry orders it (`adopt.rs`, `cursor::chain`).
     // Answered `Ok` with nothing durable, as `Unvouchable` is: the
     // consumer did receive that batch, and the engine has nothing to reproach
     // it with.
@@ -861,12 +864,19 @@ pub(super) async fn persist_ack_request(
         matches!(&req.checkpoint, Checkpoint::Backfill(row) if proves_backfill_completion(row))
             .then_some(generation);
 
+    // A live position that has a place in its row ancestry is written under
+    // it (`cursor::chain`), so a successor's saved receipt can tell after a
+    // restart that it descends from this row.
     store
         .apply_transition(
             account_id,
             CheckpointTransition {
-                row_tag: matches!(req.checkpoint, Checkpoint::Change(_))
-                    .then(|| store.mint_row_tag()),
+                row_tag: matches!(req.checkpoint, Checkpoint::Change(_)).then(|| {
+                    req.publication
+                        .1
+                        .chain
+                        .map_or_else(|| store.mint_row_tag(), |chain| chain.tag)
+                }),
                 expected_generation: Some(generation),
                 checkpoint: req.checkpoint.clone(),
                 ledger: (*candidate).clone(),

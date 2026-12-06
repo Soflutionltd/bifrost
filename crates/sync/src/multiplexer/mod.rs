@@ -621,7 +621,8 @@ async fn spawn_scope_poll_inner(
             () = shutdown.cancelled() => return PollExit::Retire,
             () = scope_cancel.cancelled() => return PollExit::Retire,
             driven = cursors
-            .with_drive(&scope, |cursor, registry_generation| {
+            .with_drive_entry(&scope, |leased, registry_generation| {
+                let cursor = leased.cursor.clone();
                 let pre_advance_state = cursor.server_state.bytes.clone();
                 let account = Arc::clone(&account);
                 let scheduler = scheduler.clone();
@@ -681,6 +682,7 @@ async fn spawn_scope_poll_inner(
                                 control: &control,
                                 permit: Some(admitted.permit),
                             }),
+                        Some(leased),
                     )
                     .await;
                     // Read the post-drive cursor while the lease is still
