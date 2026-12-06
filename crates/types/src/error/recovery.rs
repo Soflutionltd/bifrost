@@ -2215,8 +2215,40 @@ mod tests {
                     ReconcileAction::DedupeByClientId,
                 ],
             ),
+            // Moves, label edits and renames carry no client id and their
+            // flat partial-response producers address existing objects by id.
             (
                 Some(AccountOperation::BulkMove),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::MoveThread),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::AddToContainer),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::RemoveFromContainer),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::ContainerRename),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::ContainerMove),
+                None,
+                vec![ReconcileAction::CheckTarget],
+            ),
+            (
+                Some(AccountOperation::ContainerCreate),
                 None,
                 vec![
                     ReconcileAction::CheckTarget,

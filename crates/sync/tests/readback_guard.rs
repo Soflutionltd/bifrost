@@ -2519,11 +2519,11 @@ fn conflict_error() -> AccountError {
     .try_build()
     .unwrap()
 }
-/// A partial response on an operation that can duplicate (a move), which is
-/// what derives `DedupeByClientId`. A destroy never does: see
+/// A partial response on an operation that can duplicate (a send), which is
+/// what derives `DedupeByClientId`. Neither a destroy nor a move does: see
 /// `partial_response_error`.
 fn dedupe_error() -> AccountError {
-    partial_response_error(bifrost_types::AccountOperation::BulkMove)
+    partial_response_error(bifrost_types::AccountOperation::Send)
 }
 fn partial_response_error(operation: bifrost_types::AccountOperation) -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::Protocol {

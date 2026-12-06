@@ -56,13 +56,12 @@ fn a_missing_conditional_subresponse_reconciles() {
             let bifrost_types::RecoveryClass::Reconcile(a) = error.recovery() else {
                 panic!("{error:?}")
             };
-            let mut expected = vec![bifrost_types::ReconcileAction::CheckTarget];
-            // A move can duplicate; a missing permanentDelete creates
-            // nothing to deduplicate and is check-only.
-            if op == AccountOperation::BulkMove {
-                expected.push(bifrost_types::ReconcileAction::DedupeByClientId);
-            }
-            assert_eq!(a.guidance.actions, expected);
+            // Neither a move nor a permanentDelete carries a client id to
+            // deduplicate by: a missing subresponse is check-only for both.
+            assert_eq!(
+                a.guidance.actions,
+                [bifrost_types::ReconcileAction::CheckTarget]
+            );
         }
     }
 }

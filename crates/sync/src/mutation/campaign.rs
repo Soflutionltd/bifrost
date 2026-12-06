@@ -2049,7 +2049,7 @@ mod campaign_tests {
                 detail: None,
             },
         })
-        .operation(AccountOperation::BulkMove)
+        .operation(AccountOperation::Send)
         .try_build()
         .unwrap();
         // A destroy's partial response creates nothing to deduplicate, so it

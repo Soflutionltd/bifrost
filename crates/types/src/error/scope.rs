@@ -431,10 +431,25 @@ impl AccountOperation {
     /// target, and an absent scheduled-send handle is not proof the send was
     /// cancelled (it may have gone out).
     ///
+    /// The relocation family (`BulkMove`, `MoveThread`, `AddToContainer`,
+    /// `RemoveFromContainer`, `ContainerRename`, `ContainerMove`) is `false`
+    /// too: a move, label edit or rename carries no client id, so dedupe by
+    /// client id is advice nobody can act on. Every flat `PartialResponse`
+    /// producer for these addresses an existing object by id (Graph and EWS
+    /// move, JMAP `mailboxIds` and Mailbox updates, Gmail label modify). EWS
+    /// move does create a replacement item, but nothing correlates it by
+    /// client id; whether it landed is a destination read-back, which
+    /// `CheckTarget` already asks for. IMAP's COPY-based move fallback, the
+    /// one path that can leave a second copy, reports through a partial-commit
+    /// record (`Copied`, `Blocking`) whose replay protection never consults
+    /// this table. An Outlook user whose move got no answer expects the
+    /// message shown where it actually is, not a duplicate hunt; and a
+    /// same-submission item the server explicitly declined stays eligible for
+    /// its own retry instead of being swept into protected read-back.
+    ///
     /// Every other non-idempotent operation keeps dedupe advice: creates,
-    /// sends, uploads and subscriptions can duplicate, and moves, copies and
-    /// renames keep protected read-back routing until that is ruled on
-    /// separately. Idempotent operations never reach this question.
+    /// sends, uploads and subscriptions can leave a second object a client
+    /// id finds. Idempotent operations never reach this question.
     #[must_use]
     pub const fn reconcile_dedupes_by_client_id(self) -> bool {
         match self {
@@ -446,21 +461,21 @@ impl AccountOperation {
             | Self::FilterDelete
             | Self::ContactDelete
             | Self::EventDelete
-            | Self::Expunge => false,
-            Self::PushSubscribe
-            | Self::Send
+            | Self::Expunge
             | Self::BulkMove
             | Self::MoveThread
             | Self::AddToContainer
             | Self::RemoveFromContainer
+            | Self::ContainerRename
+            | Self::ContainerMove => false,
+            Self::PushSubscribe
+            | Self::Send
             | Self::AttachmentUpload
             | Self::HostAttachment
             | Self::DraftCreate
             | Self::DraftSend
             | Self::RescheduleSend
             | Self::ContainerCreate
-            | Self::ContainerRename
-            | Self::ContainerMove
             | Self::FilterCreate
             | Self::FilterUpdate
             | Self::ContactCreate

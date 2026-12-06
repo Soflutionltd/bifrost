@@ -494,7 +494,7 @@ operation is treated idempotent). The rules at altitude (read
   `ProviderContractViolation`; `PartialResponse` -> `Retry(SameRequest)`
   if idempotent else `Reconcile(PartialCompletionSignal, [CheckTarget])`,
   plus `DedupeByClientId` only for a table-non-idempotent operation outside
-  the destroy family;
+  the destroy and relocation families;
   `Unknown` -> `UnknownPermanent`.
 - **Internal** -> never retried: an implementation failure is deterministic
   or has left its resource dead, and retrying one in a loop is worse than
@@ -539,8 +539,19 @@ For a non-idempotent PartialResponse input, reconciliation always includes
 CheckTarget. DedupeByClientId is added only when the operation table itself
 calls the operation non-idempotent and
 `AccountOperation::reconcile_dedupes_by_client_id` holds, independent of an
-override. Creates and sends need duplicate detection; moves, copies and renames
-retain protected read-back routing. The destroy family (destroys, thread
+override. Creates, sends, uploads and subscriptions need duplicate detection.
+The relocation family (bulk and thread moves, container add and remove,
+container renames and moves) gets CheckTarget only: none carries a client id,
+and every flat PartialResponse producer for them addresses an existing object
+by id (Graph and EWS move, JMAP `mailboxIds` and Mailbox updates, Gmail label
+modify). EWS move does create a replacement item, but nothing correlates it by
+client id; whether it landed is the destination read-back CheckTarget already
+asks for. IMAP's COPY-based move fallback, the one path that can leave a second
+copy, reports through a partial-commit record (`Copied`, `Blocking`) whose
+replay protection never consults the table. An Outlook user whose move got no
+answer expects the message shown where it actually is, not a duplicate hunt,
+and a same-submission item the server explicitly declined keeps its own retry
+rather than being promoted into protected read-back. The destroy family (destroys, thread
 deletes, draft discards, scheduled-send cancels, container, filter, contact
 and event deletes, expunges) gets CheckTarget only: removing an object
 creates nothing a client id could find twice, and an Outlook user whose

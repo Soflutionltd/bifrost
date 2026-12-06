@@ -32,6 +32,74 @@ has not made, and ruled work that has not landed. Nothing else.
 The order below is a priority triage of the findings taken at face value,
 not verified against the code. Verification happens when an item is worked.
 
+## Rulings, 2026-12-06: nothing below waits on the owner
+
+The owner has ruled that **no entry in this file needs an owner decision**.
+Wherever an entry below says "needs a ruling", "ruling wanted", "decide",
+"the owner's call" or "unbuilt unless the consumer wants it", read it as
+**build it**. Settle each open behaviour question with the AGENTS.md
+yardstick (what an enterprise Outlook user would expect), and record the
+choice and its reason at the code and in the crate's `reference/` doc. Where
+an entry carries a "Recommendation (yardstick, not a ruling)", that
+recommendation is now the ruling. Verify every entry against the code
+before working it, as always.
+
+Specific rulings:
+
+- **Low-level public doors that bypass lineage bookkeeping, and standalone
+  `InventoryFusion` walks:** narrow them. `InventoryFusion::run`,
+  `run_with_broadcast` and `run_resume_with_broadcast`, plus
+  `drive_changes_stream`, become `pub(crate)`. The engine calls all of them
+  internally and always passes a control and holds the establishment owner.
+  `BackfillCheckpointTarget::direct` is narrowed too, or deleted if nothing
+  in the workspace uses it. Removing these consumer doors is approved: the
+  owner is fine with dropping a published door the engine does not need.
+- **`CheckpointStore` contract changes are worth building.** The
+  aborted-writer fence (section 1), the late-ack revision fence (section 1)
+  and the deletion tombstone (the detach-loss entries) are one design: the
+  store refuses a write that is no longer current. Build them as one change,
+  not three. Breaking downstream `CheckpointStore` implementations is fine
+  before 1.0. These touch teardown, ordering and lifetimes, so a cold review
+  is mandatory.
+- **A forward-proxy 407 on plain http:** do not latch. State the reason in a
+  comment at `Error::ProxyAuthenticationResponse` handling in
+  `crates/net/src/proxy.rs` and delete the entry.
+- **Graph scheduled-send cancel:** still deferred. If no provider-backed
+  abort turns up, withdrawing cancel is a capability removal and goes back
+  to the owner.
+- **Entries blocked on a live probe (section 2, the Gmail `internalDate` and
+  `draft_send` Date checks):** still blocked until those probes can run.
+
+## Owner leanings, 2026-12-04 (now rulings)
+
+These began as leanings and the 2026-12-06 ruling above makes them binding.
+Re-verify each item against the code as usual.
+
+- **Recurrence date keys (and BUG-658, JMAP's start-move guard):** one shared
+  syntax: a local date-time in the zone of the series' start (a bare date for
+  all-day), converted at each provider's edge. `recurrence_id` follows the
+  same rule. JMAP may then rekey instead of refusing.
+- **BUG-683:** refuse a References entry containing whitespace, on every
+  provider's References writer, not only Graph's.
+- **Gmail `Body`:** keep the widened match and amend the shared contract in
+  `crates/types/src/search.rs`: a provider may widen `Body` to message text,
+  with Gmail as the documented case.
+- **Internationalized author domain:** convert to the A-label in both smtp
+  and mime, accepted only if it round-trips to the input unchanged.
+- **BUG-690:** normalize RECURRENCE-ID to the shared key form above (read
+  TZID and VALUE, mint ids from the normalized key, write the parameters
+  back), accepting the one-time change of stored override ids.
+- **BUG-743:** skipped, still open.
+- **IMAP data-session event queues:** build it (per-response selection
+  provenance, a wake sink, an EXISTS/RECENT guard).
+- **IMAP Basic flag verification:** build it, on top of the queue-drain work.
+- **"Maybe sent":** stays `Err`; no `Ok` uncertain receipt state.
+- **JMAP `draft_send` declined Sent copy:** deferred.
+- **Graph scheduled-send cancel/reschedule (and BUG-262):** deferred.
+- **Send-path preflight reads:** build the fix. A preflight read before any
+  submission was sent is retried as an ordinary read, not reconciled as a
+  possibly completed send.
+
 ## 1. Priority
 
 Items that leak something or report success for something that did not
@@ -140,22 +208,11 @@ Nothing hermetic can settle these.
   that drops the label restriction, fetches `categories` and evaluates the
   original tree exactly, counting raw rows against the 1,000-result cap.
 
-## 3. Blocked on downstream
+## 4. Product and design work
 
-- **Retire `RATATOSKR_TEST_GCAL_ENDPOINT`.**
-  `GoogleAccountFactory::with_calendar_api_base` exists and takes precedence.
-  The environment variable was KEPT on purpose: `ratatoskr` and `sæhrimnir`
-  both set it, and deleting it would not fail their builds - it would silently
-  point their test traffic at the real Google Calendar API. Once both have
-  migrated, delete `default_calendar_base` and have the constructors take
-  `CALENDAR_API_BASE` directly. That removes the last `std::env::var` read in
-  the workspace and the last place a bifrost crate names a downstream
-  consumer.
-
-## 4. Owner rulings
-
-Product, API-shape and error-model decisions. None is a live defect on its
-face.
+Product, API-shape and error-model work. None is a live defect on its face.
+All of it is ruled (see "Rulings, 2026-12-06" above): decide open questions
+by the yardstick, then build.
 
 ### Recurrence date keys
 
@@ -169,22 +226,6 @@ face.
   while keys ride with it (`refuse_rekeyed_overrides`), rather than rekeyed.
   Ruling wanted: the key syntax and clock basis across providers, after which
   JMAP can rekey instead of refusing.
-
-### Search semantics
-
-- **Gmail `Body` is free text, wider than the shared contract.**
-  `crates/google/src/account/query.rs`. Gmail has no body-only operator, so
-  `SearchFilter::Body` (and a stored `FilterCondition::Body`) is a quoted-if-
-  needed bare term, which Gmail also matches against headers such as the
-  subject. A subject-only hit satisfies `Body("invoice")`, and beneath `Not` it
-  drops a message the user expected; a stored rule can fire on it.
-  `crates/types/src/search.rs` says a leaf is "never approximated by a search
-  over a different field". Kept because refusing would remove body search from
-  Gmail accounts (a capability removal) and Gmail's own UI searches message
-  text the same way; documented in `reference/google.md`. Ruling wanted:
-  keep and amend the shared contract, refuse `Body` on Gmail (raw queries
-  still reach Gmail-wide text), or refuse only beneath `Not` and in stored
-  rules.
 
 ### Error model and published surface
 
@@ -222,12 +263,6 @@ face.
   post-send GET could establish addressability at one instant and would
   still leave queue membership unconfirmed. Found by the cold review of the
   typed receipt id.
-- **Send-path preflight reads carry non-idempotent recovery.** `role_mailboxes`
-  (`crates/jmap/src/sync/pim/containers.rs`) runs its `Mailbox/get` stamped
-  with the send's own operation (`Send`, `DraftSend`), so an unanswered or
-  transport-dropped read before any submission derives the reconcile-first
-  recovery of a possibly completed send, though retrying is safe. Found by the
-  cold review of the typed receipt id; pre-existing.
 - **Decide how JMAP should support rescheduling without a Sent copy.**
   Verified in `crates/jmap/src/sync/pim/submission.rs`. With
   `save_to_sent = Some(false)`, RFC 8621 section 7.5 applies
@@ -263,27 +298,6 @@ face.
   `Retained` / `PossiblyRetained` / `DestroyFailed`, so a sent message never
   sits sendable in Drafts unseen. The low-priority `.ok()` staging-Email entry
   would fold in as the same record on the failure path. Revisit with the owner.
-- **A forward-proxy 407 does not latch, so plain-http automatic callers can
-  still re-send the refused proxy password.** Net now latches a CONNECT-refused
-  proxy credential (`crates/net/src/proxy.rs`, `Routing`), which holds every
-  automatic caller sharing the Net on HTTPS routes and upgrades. A 407 that
-  arrives as a response to a plain-http request (`Error::ProxyAuthenticationResponse`)
-  stops that request but deliberately does not latch: a proxy chain can relay
-  a 407 for one destination while the first hop accepts the credential, so it
-  cannot be attributed to the credential net sent. The orphan retrier,
-  Registration lane reruns and reopen can therefore re-send the password on a
-  plain-http route at their own cadence. Closing it needs either an explicit
-  deployment contract ("this forward proxy is the only authenticator") or
-  transport-level attribution of the challenge. Plain-http mail origins are
-  rare in enterprise deployments; weigh before building.
-- **Moves, copies and renames still derive DedupeByClientId on a
-  PartialResponse.** The destroy family dropped it
-  (`AccountOperation::reconcile_dedupes_by_client_id`); `BulkMove`,
-  `MoveThread`, `AddToContainer`, `RemoveFromContainer`, `ContainerRename` and
-  `ContainerMove` kept it, so an ambiguous move is still never reasserted.
-  Some of these can duplicate (IMAP's COPY-based move fallback), others
-  cannot (label add/remove, rename by id). Decide per operation; the
-  predicate is the one place to change.
 
 ### Engine behaviour
 
@@ -401,47 +415,64 @@ face.
   moves can change the id, which today reaches the consumer only through
   sync. A cross-provider trait change; needs its own ruling.
 
-- **Graph bulk mutation streams lose acknowledged per-item outcomes on drop.**
-  `bulk_mutation_stream` yields a chunk's outcomes only after `submit_batch`
-  returns. For the per-item EWS writes (public flags, destroy, moves) a
-  stream dropped after item A's write was acknowledged but before the chunk
-  finishes loses A's verdict; a mixed move into a Graph mailbox widens the
-  window past the last write by the optional replacement translation. The
-  REST `$batch` lane has the same shape at chunk granularity. A fix changes
-  the chunk contract (one Batch per chunk, metering) for every bulk op, so it
-  needs its own ruling. Surfaced by the link 4 mixed-move spar.
+- **Owner: Graph bulk public-to-mailbox moves, acknowledgment vs correlation.**
+  The Graph bulk lane now releases each verdict before its next request
+  (`chunk_events`, `reference/graph.md` "A chunk releases each outcome as soon
+  as it is decided"). One window is left: an EWS `MoveItem` from a public
+  folder into a Graph mailbox is acknowledged, then `mailbox_replacement`
+  awaits `translateExchangeIds` for the destination REST id, and a stream
+  dropped there loses the acknowledged move (engine records it Unconfirmed).
+  Closing it means releasing `Moved { replacement: None }` at once, which
+  removes the bulk lane's destination correlation - a capability removal, so
+  it is the owner's call. The alternative that keeps both is an enrichment
+  event after the outcome, which the engine (`campaign.rs` rejects a second
+  outcome per target) and `bifrost-types` would have to accept. No supported
+  local EWS-to-REST id conversion was found.
+- **`reference/types.md` says bulk mutation streams are drained; the engine
+  drops them.** Its stream-close passage says `UpdateFlags`, `BulkMove` and
+  `BulkDestroy` streams "drain provider outcomes" on cancellation, but
+  `run_bulk_pipeline` (`crates/sync/src/engine/bulk.rs`) breaks out of its
+  `select!` on `slot.shutdown` and drops the provider stream. One of the two
+  is wrong; the Graph lane now loses only in-flight verdicts either way.
+  Found while working the Graph bulk-drop item.
 
-- **IMAP data-session event queues are never drained.** Only push sessions
-  read `ImapConnection::next_event`; on a pooled data session or a retained
-  selection every response a consumer declines (an unsolicited EXPUNGE during
-  a SEARCH, a FETCH during NOOP) fills the 256-slot channel and is then counted
-  into a `QueueOverflow` nobody reads. Draining at checkin was refused under
-  bz bifrost#9: nothing records which selection a queued response belongs to,
-  and a SELECT flattens the old mailbox's pre-`[CLOSED]` data into the same
-  queue as the new one's (an `A` FETCH before `[CLOSED]` and a `B` VANISHED
-  after it would both be woken as `B`). Building it needs per-response
-  selection provenance at the driver's response router, then a sink like
-  `account/wakes.rs` with the same per-folder spacing; EXISTS and RECENT
-  would need a guard against servers that send them on every command, or
-  every sync pass would wake its own folder.
-- **Basic folders could verify flags on attributable evidence.** A Basic
-  changes pass reads flags only from SELECT's opportunistic FETCH rows, so an
-  out-of-operand FETCH that wakes a Basic folder (`account/wakes.rs`) brings
-  forward a pass that cannot see the flag change. A request-to-verify bound to
-  the folder incarnation and UIDVALIDITY, kept pending until a successful pass
-  fetches FLAGS for the named live UIDs, would surface it without building an
-  `Updated` from an uncertain UID (which `basic_updated_change` turns into a
-  cursor invalidation). New capability on top of the documented Basic
-  limitation; needs a ruling.
+- **IMAP FETCH rows a consumer claims can still bypass the evidence routes.**
+  Surfaced by the IMAP evidence-provenance work (reference/imap.md "Scope
+  wakes from data commands"). Three paths: `SelectConsumer`
+  (`connection/dispatch/select.rs`) claims every post-boundary FETCH into
+  `changed_messages`, so a read or mutation SELECT/EXAMINE that is not a
+  changes pass drops another client's UID+FLAGS row (no wake, no flag check);
+  `FetchConsumer` (`connection/dispatch/fetch.rs`) discards its buffered rows
+  on a tagged refusal or result-limit failure, so a refused hydration or draft
+  FETCH loses an out-of-operand row; and on a legacy server (no CONDSTORE,
+  QRESYNC or rev2) a SELECT switching A to B without `[CLOSED]` folds A's
+  FETCH rows into B's `changed_messages`, which a Basic pass on B announces
+  as `Updated` or, for a UID B does not list, turns into a cursor
+  invalidation (`basic_updated_change`). Fix shape for the first two: route
+  out-of-operand rows to the event sink at the consumer while the command
+  context is available.
+- **Smaller IMAP evidence gaps (P3).** A synchronizing SELECT literal on a
+  server without a guaranteed `[CLOSED]`: a response read while the driver
+  waits for `+` is stamped unknown and cannot be recovered at finalize. An
+  unpromised `[CLOSED]` recovers earlier FETCH and removal evidence for the
+  previous mailbox but not an EXISTS/RECENT count change read before it.
+  QRESYNC takes pending flag checks after its SELECT returns, so a check
+  recorded between the SELECT's HIGHESTMODSEQ snapshot and the take is spent
+  unread; harmless unless the next pass downgrades to Basic on NOMODSEQ.
+- **Basic SELECT arrival expunged before the SEARCH invalidates the cursor.**
+  A new UID in a Basic SELECT's FETCH rows that is expunged before `UID
+  SEARCH ALL` is in neither the baseline nor the live set, so
+  `basic_updated_change` (`account/changes.rs`) reads two valid observations
+  as a contradiction and forces a rebuild. Found by a cold review of the
+  evidence-provenance change.
+- **The no-UIDPLUS destroy fallback can expunge another client's message.**
+  `UID SEARCH DELETED` then a mailbox-wide `EXPUNGE` (`account/mutate.rs`)
+  removes a message another client marked `\Deleted` between the two
+  commands; the race is documented in a comment, not closed. Found by a cold
+  review of the evidence-provenance change.
 
 ## 5. Low priority
 
-- **The Gmail container-query test exists twice.**
-  `container_queries_share_case_insensitive_system_vocabulary` is defined
-  byte for byte in both `crates/google/src/account/pim/search.rs` and
-  `crates/google/src/account/filters.rs`, while `container_query` lives in
-  `crates/google/src/account/query.rs`. One copy beside the function it pins
-  is enough; the other only doubles the edit when the label encoding changes.
 - **The shared calendar rights fields carry no meaning.**
   `Calendar::can_create_events`, `can_update_events` and `can_delete_events`
   (`crates/types/src/calendar.rs`) have no doc comment. JMAP now derives all
@@ -449,18 +480,6 @@ face.
   calendar itself) out of them; nothing in the shared type says that a
   provider's calendar-delete right is not an event-delete right, so a
   provider mapping could repeat the old JMAP mistake unchallenged.
-- **IMAP out-of-operand evidence is lost when its command fails.** Every
-  successful data command now wakes on out-of-operand rows (reference/imap.md
-  "Scope wakes from data commands"). Two failure shapes still drop it: a
-  native `UID MOVE` or a `UID EXPUNGE` that reports removals and then a tagged
-  `NO` surrenders them to the undrained event queue (the same attribution
-  decision as the queue-drain entry above; carrying them out beside the
-  refusal would need `Finalized::failure` to return data), and a no-MOVE
-  fallback whose STORE succeeded but whose `UID EXPUNGE` failed returns
-  `Error::MoveFallbackIncomplete`, which does not carry the STORE's rows.
-  Both fall back to ordinary polling. The `draft_send` draft FETCH
-  (`account/compose/mod.rs`) now wakes too, but no transcript pins it: the
-  scripted draft-send helper hard-codes its FETCH answer.
 - **An IMAP DKIM-signed draft whose signature covers Bcc breaks on send.**
   `draft_send` finalization leaves a `DKIM-Signature` draft verbatim, but the
   SMTP copy still has its Bcc stripped (`strip_bcc_header` in
@@ -468,15 +487,6 @@ face.
   whose `h=` covers a present Bcc field. The same holds on the raw lane. Needs
   a ruling: keep stripping (privacy wins, signature breaks), refuse such a
   message, or send it with the Bcc field intact.
-- **An internationalized author domain mints differently in smtp and mime.**
-  bifrost-smtp's builder A-labels a U-label author or override domain
-  (`idna::domain_to_ascii`) before the shared `message_id_domain` test;
-  `generate_message_id` has no IDNA step, so a U-label author falls through to
-  the account default. UTS 46 processing also folds case and drops ignored
-  code points, so smtp can turn a domain that is not usable as written into
-  one that is. Needs a ruling: A-label in both (with a check that the A-label
-  round-trips to the input), or neither.
-
 - **Coalesced acks can make an incomplete baseline durable.** A consumer that
   acknowledges a later change page without committing a walk's earlier pages
   can leave the store holding a cursor past rows it never committed, so the
@@ -640,16 +650,6 @@ Narrow edge cases, audits with no known defect, and design work.
   read through `declared_keys` at admission. Scope keys are the wrong
   substitute: they describe polling and would refuse a webhook on a
   mailbox-budget hold it never consumes.
-- **A Graph webhook release holding the factory-shared exchange can stall a
-  reopen's RECREATE ask.** Graph runs a delete in a spawned task holding the
-  webhook exchange every account from the factory shares
-  (`crates/graph/src/account/push/webhook.rs`), so a delete the reattach
-  stopped waiting for can still hold it when the retry's RECREATE ask needs
-  it. The ask is now bounded, so this costs an aborted attempt (and holds the
-  account's ask slot until the subscribe answers) rather than a wedged reopen;
-  if the old-handle teardown also needs the exchange, a restart can still
-  exhaust and pause. The fix is Graph's: not holding the shared exchange across
-  a release the engine no longer waits for.
 - **Two standalone `InventoryFusion` walks of one scope can overwrite each
   other's terminal cursor.** `crates/sync/src/multiplexer/fusion.rs` (`run`,
   `run_with_broadcast`, `run_resume_with_broadcast` take no establishment
@@ -677,36 +677,140 @@ Narrow edge cases, audits with no known defect, and design work.
   the retention sweep's `PageRange` / `ProviderRegion` arms scan their scope's
   targets. Fine while one scope holds few same-kind proofs; revisit if a
   provider makes one bucket large.
-- **Graph `close` cannot certify late EWS releases.** A `PushTasks::join`
-  covers the tasks tracked when it starts and gives up waiting after five
-  seconds while the tasks keep running; a Subscribe answered after close
-  tracks its release later, collected only by a later close. Certifying all
-  account cleanup would need Graph to own admitted subscription creation
-  through release, plus an explicit timeout outcome. Rule on whether that is
-  wanted.
+- **A Graph webhook subscribe transaction holds the factory-wide exchange
+  across its own network calls.** `create_and_register`
+  (`crates/graph/src/account/push/webhook.rs`) holds the one exchange every
+  account of a factory shares through every create, recovery PATCH, unowned
+  DELETE and rollback of a multi-resource subscribe, and the renewal step
+  holds it through its PATCH or recreate. A RECREATE ask the engine abandoned
+  keeps running in its owned task, so a slow create for resource X still
+  stalls row work for unrelated resources Y. Releases no longer hold it
+  across their DELETE. The structural fix is per-resource lifecycle
+  ownership (lock the resources a transaction names, in sorted order, or a
+  per-row state with waiters), keeping the whole-transaction rollback
+  invariant. Cold review of the release change also noted a cost it accepted:
+  a subscribe for the SAME resource as an in-flight release now sends its own
+  DELETE under the exchange, and if that one stalls it holds the exchange
+  although the first release may already have proof the row is gone.
+- **Concurrent Graph webhook releases of one row each send a DELETE**
+  (low). `WebhookStore::begin_release`
+  (`crates/graph/src/account/push/registry.rs`) keeps no claim on an
+  in-flight DELETE, so a second `push_unsubscribe`, or `close()`'s walk,
+  meeting a row already being deleted sends its own; serially in the walk, a
+  slow redundant one spends close budget other rows need. A plain skip-claim
+  was tried and refused by cold review: it reported success to the second
+  caller for a DELETE that could still fail and left a skipped close nothing
+  to retry. A fix needs a shared completion each caller awaits outside the
+  exchange, with retry on failure.
+- **A failed DELETE of a handle-only webhook id leaves no retry record.**
+  `plan_release` (`crates/graph/src/account/push/webhook.rs`) deletes the ids
+  a handle names when no row holds them (an orphan of an earlier process).
+  A failure is returned to the `push_unsubscribe` caller, but nothing in the
+  store records the id, so `close()`'s sweep never retries it. Fix shape: a
+  store-side debt list of bare server ids that the close sweep drains.
+- **Graph push teardown tests leave three completion boundaries unpinned**
+  (low, test bite). In `crates/graph/src/account/ews_stream/tests/session.rs`
+  the abandoned-Subscribe ordering test answers its Unsubscribe at once, so an
+  implementation that freed the subscribe turn before the Unsubscribe
+  answered would still pass; gate the Unsubscribe and assert no second
+  Subscribe meanwhile. In `push/tests/webhook.rs` the exchange-free release
+  test ends before its DELETE settles, so dropping the server-id check from
+  `WebhookStore::finish_release` passes; install a replacement row mid-DELETE,
+  then settle and assert it survives. And
+  `retiring_all_subscriptions_cancels_the_shutdown_token_first` drives a
+  test-only wrapper that cancels the token itself; drive production `close()`
+  with the walk blocked on the exchange and assert the cancel landed first.
+  The retirement plan's per-server-id dedupe and the session dropping its
+  handoff ends before a terminal yield have no test of their own either, and
+  `close_waits_for_a_subscribe_in_flight_and_its_release` answers its
+  Unsubscribe at once, so it does not show close waiting for that response.
+- **A webhook subscribe parked across `close()` can return a dead handle.**
+  `run_subscribe` (`crates/graph/src/account/push/webhook.rs`) stops waiting
+  for the caller's ack once the shutdown token fires (so an unpolled waiter
+  cannot hold `close()`), and the close walk then deletes the committed
+  lease. A caller that polls its parked `push_subscribe` future afterwards
+  still takes the queued success and acks it, holding a handle whose rows
+  are gone. Opened by the GPUSH close-certification change and found by its
+  eighth cold-review round; the handoff needs a shutdown check on the waiter
+  side that turns a queued success into `AccountClosed` (the walk already
+  released it) while keeping a queued error.
+- **A dropped EWS session loses a queued uncertain Subscribe failure** (low).
+  `subscribe_task` (`crates/graph/src/account/ews_stream.rs`) logs a failed
+  Subscribe only when its answer cannot be sent; a session dropped after the
+  send but before its next poll discards it unread, losing the diagnostic for
+  a subscription that may occupy a mailbox slot under an unknown id. A
+  stopped-and-polled session drains it. Fix shape: log uncertain failures in
+  the task whenever no ack-equivalent receipt arrives.
+- **An ended EWS session stream keeps its lane lease until dropped** (low).
+  `ews_session` (`crates/graph/src/account/ews_stream.rs`) holds the
+  `LaneLeaseGuard` across its terminal yield, so a consumer that keeps the
+  ended stream while opening a replacement session gets a terminal "already
+  driven" error. The engine supervisor drops the stream first; release the
+  guard before the terminal yield to stop relying on that.
+- **A retired EWS ledger forgets an id whose Unsubscribe failed.**
+  `EwsRegistry::release` (`crates/graph/src/account/ews_stream.rs`) removes
+  the entry on any failure once the ledger is retired, so a transient failure
+  of a late Subscribe answer's release, or of a release already running at
+  close, leaves a known id nothing retries; `close()` still certifies the
+  attempt as settled. Keeping it as debt a repeated close retries would need
+  the retired path to keep failed entries `Orphaned` and the retirement root
+  to release them.
+- **EWS Subscribe keeps only the first returned subscription id.**
+  `subscribe` (`crates/graph/src/account/ews_stream.rs`) takes the first id
+  `parse_subscribe_response` returns. A response carrying more than one would
+  leave the rest live and unreleasable until Exchange times them out. Either
+  release every id beyond the first or refuse the response shape after
+  releasing all of them.
 
-- **JMAP bare ids follow whichever account is primary at open, for mail and
-  PIM alike.** A bare id means "the family primary" (`Registry::object` for
-  mail, `sync/pim_route.rs` for contacts and calendars), resolved against the
-  primary of the current open. If a reopen finds a different primary, a
-  persisted bare id names an object in the new account; on a native-id
-  collision it is a different object, and a version minted by that read then
-  passes a versioned write too. Fix shape: owner-qualify every id, primary
-  included, resolve qualified ids against the current primary plus held
-  shares (so a demoted former primary still routes if access remains), and
-  invalidate legacy bare ids rather than guess. This re-keys every id a
-  consumer has stored, so it wants its own ruling. Documented as a known limit
-  in `reference/jmap.md` ("Shared address books and calendars") and at
-  `pim_route.rs`. New Email ids returned from a separate Submission account
-  carry that owner. Older bare receipt ids still follow primary Mail.
+- **Pending scheduled sends have no listing door.** JMAP ids are now
+  owner-qualified and an unqualified `ScheduledSendHandle` is refused
+  `NotFound` (see "Owner-qualified ids" in `reference/jmap.md`), so a send
+  scheduled before that change can no longer be cancelled or rescheduled
+  through bifrost; it still goes out. The consumer cannot re-key the handle
+  because no `Account` door lists pending sends. JMAP could serve one from
+  `EmailSubmission/query` (`undoStatus: pending`) plus `/get` (`emailId`,
+  `sendAt`); it is a new cross-provider capability (Graph and Gmail semantics
+  differ), so it was filed rather than built inside the id change.
+- **JMAP attachment handles trust their source account without checking
+  it.** `pim/body.rs::copy_attachment_blob` sends `Blob/copy` from the
+  handle's decoded source account without asking whether this session still
+  holds that account, so a handle uploaded before a share was revoked goes to
+  the wire instead of answering a local `NotFound` like every other id with
+  no usable route. And `pim/drafts.rs::attachment_upload` stamps the
+  requested account onto the handle without checking the `accountId` the
+  upload response names (`blob/upload.rs`); a server answering for another
+  account would mint a handle whose blob id is then used in the wrong
+  account. Found reviewing the owner-qualified id change; both predate it.
+- **A JMAP mail search cursor does not bind its criteria.**
+  `page_cursor::encode_search` pins the account, position and `queryState`
+  but not the filter or `collapseThreads`, so a cursor replayed with a
+  different search in the same account pages that search by the first one's
+  offsets and can skip or duplicate hits. The anchored contact and calendar
+  walks already bind a criteria digest (`walk_criteria`); mail search should
+  do the same. Found during the owner-qualified id change, not caused by it.
+- **bifrost-sync: a payload-level schema refusal is met only after
+  establishment.** Attach preflight checks the outer cursor envelope alone
+  (`engine_errors::classify_envelope`), so a provider's
+  `SchemaIncompatible` (JMAP's v2-to-v3 id change, or a `Type(_)` cursor
+  bound to an account that is no longer primary) arrives at `changes_stream`
+  after the scope was established; the clear then re-establishes from a
+  fresh probe and the inventory re-walk waits for the next attach, so the
+  new primary's unchanged mail is missing for the rest of that session. A
+  store holding only completion markers (no change cursor) is never cleared
+  by such a refusal at all. Either the engine re-walks inventory after a
+  mid-session schema clear, or providers get a preflight door that judges
+  their payload before establishment.
+- **JMAP cancel and reschedule are gated by the session's scheduling
+  window.** `cancel_scheduled_send` and `reschedule_send` route a handle to
+  the account that minted it, but refuse `ScheduledSendUnavailable` first
+  whenever the session's Submission primary advertises a zero
+  `maxDelayedSend` (`pim_methods.scheduled_send` off), as every capability
+  flag gates its doors. An Outlook user whose window was reduced to zero
+  after scheduling would expect to still cancel the pending send; cancel
+  needs no window, only the owner's Submission. Decide whether cancel gets
+  its own capability flag or leaves the `scheduled_send` gate.
 - **Lateral findings from the review of the design-hunt batch, unverified.**
   Each wants its own check and, where marked, a ruling.
-  - SMTP: a rejected batch DATA reports per-recipient RCPT rejections. Batch
-    sends have no BDAT entry point (ruling).
-    **Recommendation (yardstick, not a ruling):** batch DATA rejection is
-    reported against every recipient of that batch as a message rejection,
-    not as their RCPT results. BDAT for batches: build when CHUNKING is
-    advertised (it is the better path for large mail).
   - sync: the operator-override warning moved from `user_safe` to
     `support_only` (ruling). **Recommendation (yardstick, not a ruling):** keep `support_only`. An
     operator override is admin configuration; an enterprise user is not shown
