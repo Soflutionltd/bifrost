@@ -1114,6 +1114,83 @@ fn a_moved_start_clock_over_stored_recurrence_keys_is_refused() {
     refuse_rekeyed_overrides(Some(&moved), None, Some(&in_utc), op).expect("same stored clock");
 }
 
+/// A zoneless offset start is written in `Etc/UTC`, and its rule's BY parts
+/// cannot be rekeyed with it: a rule that would expand on the wrong wall
+/// clock is refused, supplied or kept; one proven alike passes.
+#[test]
+fn a_rule_off_the_written_clock_is_refused() {
+    let monday = time("2026-06-01T00:30:00+01:00");
+    let rule = |rrule: &str| EventRecurrence {
+        rrule: Some(rrule.into()),
+        ..EventRecurrence::default()
+    };
+    for operation in [AccountOperation::EventCreate, AccountOperation::EventUpdate] {
+        let error = validate_shared_recurrence(
+            &rule("FREQ=WEEKLY;BYDAY=MO"),
+            Some(&monday),
+            false,
+            operation,
+        )
+        .expect_err("Monday becomes Sunday in UTC");
+        assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
+    }
+    let op = AccountOperation::EventCreate;
+    validate_shared_recurrence(&rule("FREQ=WEEKLY;COUNT=3"), Some(&monday), false, op)
+        .expect("no part reads the date");
+    let nine = time("2026-06-01T09:00:00+01:00");
+    validate_shared_recurrence(&rule("FREQ=WEEKLY;BYDAY=MO"), Some(&nine), false, op)
+        .expect("keeps its date");
+
+    let op = AccountOperation::EventUpdate;
+    let stored = |rule: Value| -> JmapCalendarEvent {
+        serde_json::from_value(json!({
+            "id": "e1",
+            "start": "2026-06-01T00:30:00",
+            "timeZone": "Europe/Paris",
+            "recurrenceRules": [rule],
+        }))
+        .expect("stored event")
+    };
+    let by_monday = stored(
+        json!({ "@type": "RecurrenceRule", "frequency": "weekly", "byDay": [{ "@type": "NDay", "day": "mo" }] }),
+    );
+    let error = refuse_rekeyed_overrides(Some(&monday), None, Some(&by_monday), op)
+        .expect_err("kept rule would move to Monday nights");
+    assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
+    refuse_rekeyed_overrides(
+        Some(&monday),
+        Some(&rule("FREQ=WEEKLY")),
+        Some(&by_monday),
+        op,
+    )
+    .expect("a restated rule is checked as supplied");
+    let plain = stored(json!({ "@type": "RecurrenceRule", "frequency": "weekly" }));
+    refuse_rekeyed_overrides(Some(&monday), None, Some(&plain), op).expect("proven alike");
+    let until = stored(
+        json!({ "@type": "RecurrenceRule", "frequency": "weekly", "until": "2026-07-01T00:00:00" }),
+    );
+    assert!(refuse_rekeyed_overrides(Some(&monday), None, Some(&until), op).is_err());
+    // An exclusion rule outlives a restated recurrence, so it is refused even
+    // then.
+    let excluding: JmapCalendarEvent = serde_json::from_value(json!({
+        "id": "e1",
+        "start": "2026-06-01T00:30:00",
+        "timeZone": "Europe/Paris",
+        "recurrenceRules": [{ "@type": "RecurrenceRule", "frequency": "daily" }],
+        "excludedRecurrenceRules": [{ "@type": "RecurrenceRule", "frequency": "weekly" }],
+    }))
+    .expect("stored event");
+    assert!(
+        refuse_rekeyed_overrides(
+            Some(&monday),
+            Some(&rule("FREQ=DAILY")),
+            Some(&excluding),
+            op
+        )
+        .is_err()
+    );
+}
+
 /// No unparsed text reaches the wire as a `start`: an empty or
 /// unparseable time is refused as `Request(Malformed)` naming `start`,
 /// whichever caller reached the writer. Restoring the raw fallback

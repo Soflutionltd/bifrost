@@ -161,18 +161,6 @@ pub(super) fn write_lines(
     Ok(())
 }
 
-/// The `RECURRENCE-ID` line for `key`, converted like [`write_lines`].
-pub(super) fn write_recurrence_id(
-    key: OccurrenceKey,
-    keys: &SeriesClock,
-    wire: &SeriesClock,
-) -> Result<String, WriteError> {
-    rules::write_key("RECURRENCE-ID", key, keys, wire).map_err(|refusal| WriteError {
-        field: "recurrence id",
-        reason: refusal.reason(),
-    })
-}
-
 /// The tzdb zone for a canonical TZID.
 pub(super) fn zone_for(tzid: &str) -> Option<TimeZone> {
     TimeZone::get(&canonical_tzid(tzid)).ok()

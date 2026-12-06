@@ -591,6 +591,40 @@ pub(crate) fn patch_to_ical(
     // Rewriting them is a recurrence replacement this patch does not carry,
     // so such an edit is refused while any of them is kept, rather than
     // written. An edit on the same clock and mode reads every one the same.
+    // A kept RRULE is the same text on whatever clock the new `DTSTART` is
+    // written on. Moving the start to a zoneless offset start makes the series
+    // the caller's on that offset, written in UTC (`wire_clock`), and the rule
+    // the caller did not restate then expands on the wrong wall clock unless
+    // it is proven not to matter: refused, so the caller restates it. A start
+    // written exactly as stored (an echo, however spelled) changes nothing.
+    // An all-day-only patch rewrites `DTSTART` too (see above), so it is
+    // checked the same way.
+    if (patch.start.is_some() || patch.is_all_day.is_some()) && patch.recurrence.is_none() {
+        let keys = series_clock(&merged.start);
+        let wire = wire_clock(&merged.start);
+        // The stored start's own clock, not the one this writer would put it
+        // on: a stored legacy `DTSTART:20260601T003000+0100` is rewritten in
+        // UTC by the splice even when the instant is echoed.
+        let echo = series_clock(&current.start).same_clock(&wire)
+            && current.start.instant() == merged.start.instant()
+            && current.start.is_all_day() == merged.start.is_all_day();
+        let kept_off_clock = !echo
+            && !keys.same_clock(&wire)
+            && master
+                .props
+                .iter()
+                .filter(|prop| prop.name.eq_ignore_ascii_case("RRULE"))
+                .any(|prop| {
+                    prop.value
+                        .parse::<bifrost_types::calendar::RecurrenceRule>()
+                        .map_or(true, |rule| {
+                            !shared_dates::rule_survives_rekey(&rule, &merged.start, &keys, &wire)
+                        })
+                });
+        if kept_off_clock {
+            return Err(PatchError::UnrepresentableRecurrence);
+        }
+    }
     if patch.start.is_some() || patch.is_all_day.is_some() {
         let after = parse_vevents(&body).map_err(|_| PatchError::NoSpliceableVevent)?;
         if master_clock(&after) != master_clock(&blocks) && keeps_recurrence_values(&after, patch) {
@@ -832,9 +866,9 @@ fn wire_clock(start: &EventTime) -> SeriesClock {
 }
 
 /// Every VEVENT's recurrence key, in block order: `None` for a master, the
-/// override's `RECURRENCE-ID` on the master's clock otherwise (on its own
-/// stated basis when the resource holds no master, the basis RFC 5545 has it
-/// share with the master's `DTSTART`). Listing ids, direct reads, the patch
+/// override's `RECURRENCE-ID` on the master's clock otherwise (on the basis
+/// every override states when the resource holds no master, the basis RFC 5545
+/// has them share with the master's `DTSTART`). Listing ids, direct reads, the patch
 /// writer and the reply all select through this one index, so a key a listing
 /// minted is the key every later lookup compares. An override that will not
 /// convert, or two on one key, fail the resource (see
@@ -844,16 +878,49 @@ fn block_keys(blocks: &[VeventBlock]) -> Result<Vec<Option<OccurrenceKey>>, Even
         .iter()
         .find(|block| !is_override_block(block))
         .map(|block| series_clock(&block_start(block)));
+    // With no master, the series clock is known only through the overrides,
+    // which RFC 5545 has all spelled in the master `DTSTART`'s basis: one clock
+    // and one value type. Overrides that disagree (one `TZID=Europe/Oslo`,
+    // one `Z`; one `VALUE=DATE`, one date-time) leave the series clock
+    // unknown, and keying each on its own would hand one occurrence two ids or
+    // collide two, so the resource is not projected. `Etc/UTC` and `Z` count
+    // as different spellings here: refused, not guessed equal.
+    let basis = match &master {
+        Some(master) => Some(master.clone()),
+        None => {
+            // The value type is the key each identifier reads as (a bare
+            // `20260609` is a date without any `VALUE`), the clock the one it
+            // states.
+            let mut stated = blocks.iter().filter_map(block_recurrence_id).map(|prop| {
+                let clock = recurrence_dates::own_clock(prop);
+                let date = matches!(
+                    recurrence_dates::read_key(prop, &clock),
+                    Some(OccurrenceKey::Date(_))
+                );
+                (clock, date)
+            });
+            let first = stated.next();
+            if let Some(first) = &first
+                && stated.any(|other| !(other.0.same_clock(&first.0) && other.1 == first.1))
+            {
+                tracing::warn!(
+                    "CalDAV overrides with no master state different RECURRENCE-ID bases; the resource is not projected"
+                );
+                return Err(EventProjectionError::UnrepresentableInstance);
+            }
+            first.map(|(clock, _)| clock)
+        }
+    };
     let mut keys = Vec::with_capacity(blocks.len());
     for block in blocks {
         let Some(prop) = block_recurrence_id(block) else {
             keys.push(None);
             continue;
         };
-        let clock = master
-            .clone()
-            .unwrap_or_else(|| recurrence_dates::own_clock(prop));
-        let Some(key) = recurrence_dates::read_key(prop, &clock) else {
+        let Some(key) = basis
+            .as_ref()
+            .and_then(|clock| recurrence_dates::read_key(prop, clock))
+        else {
             tracing::warn!(
                 recurrence_id = prop.value,
                 "CalDAV override RECURRENCE-ID cannot be put on the series clock; the resource is not projected"
@@ -871,33 +938,11 @@ fn block_keys(blocks: &[VeventBlock]) -> Result<Vec<Option<OccurrenceKey>>, Even
     }
     // Two keys can also name one occurrence without being equal: a written
     // spring-forward gap time and the time after the gap resolve to one
-    // instant on the master's clock.
-    // With no master each override is on its own stated clock; one sharing a
-    // zone with another is checked on that zone.
-    let aliased = match &master {
-        Some(master) => shared_dates::aliased_keys(master, keys.iter().flatten()),
-        None => {
-            let clocked = blocks
-                .iter()
-                .zip(&keys)
-                .filter_map(|(block, key)| {
-                    Some((
-                        recurrence_dates::own_clock(block_recurrence_id(block)?),
-                        (*key)?,
-                    ))
-                })
-                .collect::<Vec<_>>();
-            clocked.iter().any(|(clock, _)| {
-                shared_dates::aliased_keys(
-                    clock,
-                    clocked
-                        .iter()
-                        .filter(|(other, _)| other == clock)
-                        .map(|(_, key)| key),
-                )
-            })
-        }
-    };
+    // instant on the series clock (the master's, or the one basis every
+    // override of a masterless resource states).
+    let aliased = basis
+        .as_ref()
+        .is_some_and(|clock| shared_dates::aliased_keys(clock, keys.iter().flatten()));
     if aliased {
         tracing::warn!("two CalDAV overrides name one instant; the resource is not projected");
         return Err(EventProjectionError::UnrepresentableInstance);
@@ -1985,22 +2030,30 @@ fn push_time(
 /// The recurrence lines for an event whose start is `start`. The shared keys
 /// are on the clock `start` names (`series_clock`) and are written on the
 /// clock its `DTSTART` is written in (`wire_clock`), with the `TZID`, `Z` or
-/// `VALUE=DATE` that clock needs, so a `RECURRENCE-ID;TZID=...` read keeps its
-/// parameters when written back.
+/// `VALUE=DATE` that clock needs. The rule text cannot be rekeyed, so a rule
+/// not proven to expand alike on the written clock is refused.
 fn push_recurrence(
     lines: &mut Vec<String>,
     recurrence: &EventRecurrence,
     start: &EventTime,
 ) -> Result<(), WriteError> {
+    let keys = series_clock(start);
+    let wire = wire_clock(start);
     if let Some(rrule) = &recurrence.rrule {
-        recurrence.parsed_rule().map_err(|_| WriteError {
+        let parsed = recurrence.parsed_rule().map_err(|_| WriteError {
             field: "recurrence rrule",
             reason: "is not a valid recurrence rule",
         })?;
+        if let Some(parsed) = parsed
+            && !shared_dates::rule_survives_rekey(&parsed, start, &keys, &wire)
+        {
+            return Err(WriteError {
+                field: "recurrence rrule",
+                reason: RULE_OFF_CLOCK,
+            });
+        }
         lines.push(format!("RRULE:{}", plain_value("recurrence rrule", rrule)?));
     }
-    let keys = series_clock(start);
-    let wire = wire_clock(start);
     recurrence_dates::write_lines(
         lines,
         &recurrence.rdate,
@@ -2021,15 +2074,20 @@ fn push_recurrence(
         &keys,
         &wire,
     )?;
-    if let Some(recurrence_id) = recurrence.recurrence_id {
-        lines.push(recurrence_dates::write_recurrence_id(
-            recurrence_id,
-            &keys,
-            &wire,
-        )?);
-    }
+    // `recurrence_id` is read-side identity and never written. Both callers
+    // write a series, not an exception of one: a create mints a fresh UID, so
+    // a `RECURRENCE-ID` there would name a slot of no series (a copied
+    // occurrence row is meant to become a standalone event, as JMAP, Google
+    // and Graph creates make it), and a recurrence replacement targets the
+    // master. An existing override keeps its stored line, since its patches
+    // never rewrite the recurrence lines.
     Ok(())
 }
+
+/// Why a rule is refused beside a start whose `DTSTART` is written on another
+/// clock than the one the start spells (`rule_survives_rekey`): a valid rule
+/// this writer cannot carry, so `Unsupported`, not a malformed request.
+pub(crate) const RULE_OFF_CLOCK: &str = "would generate different occurrences once its zoneless offset start is written in UTC; send the start with its time zone, or the start and rule restated in UTC";
 
 fn event_availability(value: Option<&str>) -> EventAvailability {
     match value.unwrap_or_default().to_ascii_uppercase().as_str() {
@@ -3113,8 +3171,9 @@ mod tests {
             let body = format!(
                 "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=Europe/Oslo:20260602T090000\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n{overrides}END:VCALENDAR\r\n"
             );
-            // The same overrides with no master are checked on their own clock.
-            if overrides.contains("20260329T023000") {
+            // The same overrides with no master are checked on the one basis
+            // they state; two that state different bases name no series clock.
+            if overrides.contains("20260329T023000") || overrides.contains("20260609T070000Z") {
                 let alone = format!("BEGIN:VCALENDAR\r\n{overrides}END:VCALENDAR\r\n");
                 assert_eq!(
                     events_from_ical(
@@ -3139,6 +3198,37 @@ mod tests {
                 "{overrides}"
             );
         }
+        let alone = |overrides: &str| {
+            events_from_ical(
+                "/cal/one.ics".to_string(),
+                CalendarId("/cal/".to_string()),
+                None,
+                &format!("BEGIN:VCALENDAR\r\n{overrides}END:VCALENDAR\r\n"),
+            )
+        };
+        // A date and a date-time basis (declared, or only spelled), or the
+        // same wall clock on two clocks.
+        for overrides in [
+            "BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260609\r\nDTSTART;VALUE=DATE:20260609\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260610T000000\r\nDTSTART:20260610T100000\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;VALUE=DATE:20260609\r\nDTSTART;VALUE=DATE:20260609\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260610T000000\r\nDTSTART:20260610T100000\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;TZID=Europe/Oslo:20260609T090000\r\nDTSTART:20260609T090000Z\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260610T090000Z\r\nDTSTART:20260610T100000Z\r\nEND:VEVENT\r\n",
+        ] {
+            assert_eq!(
+                alone(overrides).unwrap_err(),
+                EventProjectionError::UnrepresentableInstance,
+                "{overrides}"
+            );
+        }
+        // Overrides sharing one basis still list, each under its own key.
+        let listed = alone(
+            "BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;TZID=Europe/Oslo:20260609T090000\r\nDTSTART:20260609T090000Z\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;TZID=Europe/Oslo:20260610T090000\r\nDTSTART:20260610T100000Z\r\nEND:VEVENT\r\n",
+        )
+        .expect("one basis");
+        assert_eq!(listed.len(), 2);
     }
 
     /// A start edit that moves the master's clock under an override whose
@@ -3212,29 +3302,86 @@ mod tests {
         assert!(patch_to_ical(&excluded, &rewritten).is_ok());
     }
 
-    /// A recurrence id written back carries the parameters its clock needs.
+    /// A create mints a fresh UID, so a copied occurrence's recurrence id
+    /// names no series: the event is created standalone.
     #[test]
-    fn a_recurrence_id_is_written_with_the_start_clock_parameters() {
-        let recurrence = EventRecurrence {
-            recurrence_id: Some(key("2026-06-09T09:00:00")),
+    fn a_created_event_never_carries_a_recurrence_id() {
+        let mut event = writable_create();
+        event.recurrence.recurrence_id = Some(key("2026-06-09T09:00:00"));
+        let body = super::create_to_ical(&event, "u1").expect("writes");
+        assert!(!body.contains("RECURRENCE-ID"), "{body}");
+    }
+
+    /// A zoneless offset start is written in UTC; a rule that would expand on
+    /// the wrong wall clock there is refused, on create and when a start-only
+    /// patch keeps the stored rule.
+    #[test]
+    fn a_rule_off_the_written_clock_is_refused() {
+        let monday = EventTime::parse("2026-06-01T00:30:00+01:00", None).unwrap();
+        let rule = |rrule: &str| EventRecurrence {
+            rrule: Some(rrule.to_string()),
             ..EventRecurrence::default()
         };
-        let zoned = EventTime::from_observed("2026-06-09T10:00:00", Some("Europe/Oslo".into()));
+        let error =
+            push_recurrence(&mut Vec::new(), &rule("FREQ=WEEKLY;BYDAY=MO"), &monday).unwrap_err();
+        assert_eq!(error.field, "recurrence rrule");
         let mut lines = Vec::new();
-        push_recurrence(&mut lines, &recurrence, &zoned).expect("writes");
-        assert_eq!(lines, ["RECURRENCE-ID;TZID=Europe/Oslo:20260609T090000"]);
-        let all_day = EventRecurrence {
-            recurrence_id: Some(key("2026-06-09")),
-            ..EventRecurrence::default()
+        push_recurrence(&mut lines, &rule("FREQ=WEEKLY;COUNT=3"), &monday).expect("alike");
+        assert_eq!(lines, ["RRULE:FREQ=WEEKLY;COUNT=3"]);
+        // The same date on both clocks: date parts are proven alike.
+        let nine = EventTime::parse("2026-06-01T09:00:00+01:00", None).unwrap();
+        push_recurrence(&mut Vec::new(), &rule("FREQ=WEEKLY;BYDAY=MO"), &nine).expect("alike");
+
+        let stored = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=Europe/Paris:20260601T003000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        let moved = |start: EventTime| EventPatch {
+            start: Some(start),
+            ..EventPatch::default()
         };
-        let mut lines = Vec::new();
-        push_recurrence(
-            &mut lines,
-            &all_day,
-            &EventTime::parse("2026-06-10", None).unwrap(),
-        )
-        .expect("writes");
-        assert_eq!(lines, ["RECURRENCE-ID;VALUE=DATE:20260609"]);
+        assert_eq!(
+            patch_to_ical(&stored, &moved(monday.clone())),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+        assert!(patch_to_ical(&stored, &moved(nine)).is_ok());
+        // Restating the rule in the same patch is the way through.
+        let restated = EventPatch {
+            recurrence: Some(rule("FREQ=WEEKLY;BYDAY=SU")),
+            ..moved(EventTime::parse("2026-05-31T23:30:00Z", None).unwrap())
+        };
+        assert!(patch_to_ical(&stored, &restated).is_ok());
+        // A start echoed as it is stored, spelled on another offset, is no move.
+        let in_utc = parse_event(
+            "/cal/two.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u2\r\nDTSTART:20260531T233000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=SU\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert!(patch_to_ical(&in_utc, &moved(monday.clone())).is_ok());
+        // A stored legacy offset start echoed is still rewritten in UTC, so
+        // it is a move off the stored clock.
+        let legacy = parse_event(
+            "/cal/three.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u3\r\nDTSTART:20260601T003000+0100\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(
+            patch_to_ical(&legacy, &moved(monday)),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+        // So is an all-day-only patch, which rewrites `DTSTART` as well.
+        let timed = EventPatch {
+            is_all_day: Some(false),
+            ..EventPatch::default()
+        };
+        assert_eq!(
+            patch_to_ical(&legacy, &timed),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
     }
 
     #[test]

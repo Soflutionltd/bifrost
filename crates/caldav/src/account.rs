@@ -1143,11 +1143,13 @@ fn patch_error(operation: AccountOperation, error: PatchError) -> AccountError {
 /// resource it splices into, since the splice needs its body). The value itself is not echoed into the
 /// message, so a hostile string cannot reach a log through it.
 ///
-/// The one exception is an explicit instant its zone cannot carry (the second
-/// pass of a fall-back hour): the request is valid, the representation is
-/// not, so it is a data-representation refusal rather than a client bug.
+/// The exceptions are an explicit instant its zone cannot carry (the second
+/// pass of a fall-back hour) and a rule not proven to expand alike once its
+/// zoneless offset start is written in UTC: the request is valid, the
+/// representation is not, so each is a data-representation refusal rather
+/// than a client bug.
 fn write_error(operation: AccountOperation, error: WriteError) -> AccountError {
-    if error.reason == crate::ical::REPEATED_HOUR {
+    if error.reason == crate::ical::REPEATED_HOUR || error.reason == crate::ical::RULE_OFF_CLOCK {
         return unsupported_error(operation)
             .into_builder()
             .unsupported_reason(bifrost_types::UnsupportedReason::DataRepresentation)

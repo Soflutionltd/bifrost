@@ -722,6 +722,17 @@ pub(super) fn recurrence_from_jmap(
     // A split-off instance's `recurrenceId` is a LocalDateTime in
     // `recurrenceIdTimeZone`, the main event's zone (RFC 8984 s4.3.1): it is
     // on the series clock already, the shared key as written.
+    //
+    // Whether a midnight key is a date or a date-time follows the series'
+    // all-day mode, and a split-off row carries only its own. Its own is
+    // used: an all-day series instance split off and still all-day is the
+    // common case, and dropping every midnight key (the series mode being
+    // unproven) would leave that row unmatched and the day shown twice.
+    // Accepted limit, recorded in reference/types.md: a split-off whose
+    // all-day mode differs from its series' and whose key is midnight gets
+    // the other key type. `recurrenceIdTimeZone` does not settle it (a zoned
+    // series may be all-day); only the base event's `showWithoutTime` does,
+    // and the projection does not fetch it.
     let recurrence_id = event
         .recurrence_id()
         .and_then(|key| shared_key(key, is_all_day));
@@ -1386,15 +1397,40 @@ pub(super) fn recurrence_overrides_from_shared(
     Ok(overrides)
 }
 
+const RULE_OFF_CLOCK: &str = "JMAP recurrence rule would generate different occurrences once its zoneless offset start is written in Etc/UTC; send the start with its time zone, or the start and rule restated in UTC";
+
+/// Whether `rule`, expanded beside `start` as written (`wire_time_zone`),
+/// generates the occurrences it names on the clock `start` spells. A rule's
+/// BY parts cannot be rekeyed the way date keys are, so a zoneless offset
+/// start's rule that is not proven alike in `Etc/UTC` is refused
+/// (`rule_survives_rekey`): `BYDAY=MO` from Monday `00:30+01:00`, written
+/// beside Sunday `23:30`, would hold the meeting on Monday nights.
+fn rule_on_written_clock(
+    rule: &bifrost_types::calendar::RecurrenceRule,
+    start: &EventTime,
+) -> bool {
+    bifrost_types::calendar::recurrence_dates::rule_survives_rekey(
+        rule,
+        start,
+        &SeriesClock::of_start(start, |name| known_zone(Some(name))),
+        &wire_clock(start),
+    )
+}
+
 pub(super) fn validate_shared_recurrence(
     recurrence: &EventRecurrence,
     start: Option<&EventTime>,
     is_all_day: bool,
     operation: AccountOperation,
 ) -> Result<(), AccountError> {
-    recurrence
+    let parsed = recurrence
         .parsed_rule()
         .map_err(|error| malformed_time(operation, "recurrence.rrule", error.to_string()))?;
+    if let (Some(rule), Some(start)) = (&parsed, start)
+        && !rule_on_written_clock(rule, start)
+    {
+        return Err(unsupported(operation, RULE_OFF_CLOCK));
+    }
     if recurrence
         .rrule
         .as_deref()
@@ -2322,38 +2358,73 @@ pub(super) fn refuse_rekeyed_overrides(
     let Some(start) = start.filter(|start| start_clock_moves(start)) else {
         return Ok(());
     };
-    let keyed = match supplied {
-        Some(_) => false,
-        None => stored.is_some_and(|event| {
-            let has_keys = |name| {
-                event
-                    .property(name)
-                    .and_then(Value::as_object)
-                    .is_some_and(|keys| !keys.is_empty())
-            };
-            let Ok((wire_start, wire_zone)) = jmap_time_from_shared(start, false, operation) else {
-                // The writer refuses this start itself.
-                return false;
-            };
-            let stored_pair = (
-                event
-                    .property("start")
-                    .and_then(Value::as_str)
-                    .and_then(|value| value.parse::<LocalDateTime>().ok())
-                    .map(|value| value.civil()),
-                event.property("timeZone").and_then(Value::as_str),
-            );
-            let moved = stored_pair != (Some(wire_start.civil()), wire_zone.as_deref());
-            moved && (has_keys("recurrenceOverrides") || has_keys("excludedDates"))
-        }),
-    };
+    // A supplied recurrence replaces the rules and keys, but not
+    // `excludedRecurrenceRules`, which the shared model does not carry: those
+    // stay stored and are checked either way.
+    let keyed = stored.is_some_and(|event| {
+        let has_keys = |name| {
+            event
+                .property(name)
+                .and_then(Value::as_object)
+                .is_some_and(|keys| !keys.is_empty())
+        };
+        let Ok((wire_start, wire_zone)) = jmap_time_from_shared(start, false, operation) else {
+            // The writer refuses this start itself.
+            return false;
+        };
+        let stored_pair = (
+            event
+                .property("start")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<LocalDateTime>().ok())
+                .map(|value| value.civil()),
+            event.property("timeZone").and_then(Value::as_str),
+        );
+        let moved = stored_pair != (Some(wire_start.civil()), wire_zone.as_deref());
+        moved
+            && (stored_rules(event, "excludedRecurrenceRules").is_some()
+                || (supplied.is_none()
+                    && (has_keys("recurrenceOverrides")
+                        || has_keys("excludedDates")
+                        || stored_rule_off_clock(event, start))))
+    });
     if keyed {
         return Err(unsupported(
             operation,
-            "JMAP calendar event `start` is written on a different wall clock than its offset spells, which would orphan the series' recurrence date keys; give the start in its time zone",
+            "JMAP calendar event `start` is written on a different wall clock than its offset spells, which would orphan the series' recurrence date keys or move the meetings its kept rule generates; give the start in its time zone, or send the recurrence with it",
         ));
     }
     Ok(())
+}
+
+/// Whether a stored rule the write keeps would generate other occurrences on
+/// the clock `start` is written on than on the one it spells. After the write
+/// the series is the caller's, on the offset it spelled; the rule it did not
+/// restate is read as a rule on that clock (`rule_on_written_clock`). A kept
+/// `until` is a LocalDateTime on the stored clock with no stated meaning on
+/// the new one, so it is unproven. (Exclusion rules, which the shared model
+/// does not carry, are refused by the caller whether or not the rules are
+/// restated.)
+fn stored_rules<'a>(event: &'a JmapCalendarEvent, name: &str) -> Option<&'a Vec<Value>> {
+    event
+        .property(name)
+        .and_then(Value::as_array)
+        .filter(|rules| !rules.is_empty())
+}
+
+fn stored_rule_off_clock(event: &JmapCalendarEvent, start: &EventTime) -> bool {
+    stored_rules(event, "recurrenceRules").is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            if rule.get("until").is_some() {
+                return true;
+            }
+            rrule_from_jmap_recurrence_rule(rule, "", false, None)
+                .ok()
+                .flatten()
+                .and_then(|text| text.parse::<bifrost_types::calendar::RecurrenceRule>().ok())
+                .is_none_or(|rule| !rule_on_written_clock(&rule, start))
+        })
+    })
 }
 
 // The JSCalendar event-query `after`/`before` filter conditions are

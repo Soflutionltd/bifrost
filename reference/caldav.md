@@ -334,8 +334,11 @@ its scope and action.
   instance half is the override's shared recurrence key
   (`2026-06-09T14:00:00`, `2026-06-09`), not the raw `RECURRENCE-ID` text:
   `block_keys` reads each `RECURRENCE-ID` with its `TZID` and `VALUE` onto the
-  master's `DTSTART` clock (the identifier's own basis when the resource holds
-  no master), so `;TZID=Europe/Oslo:20260609T140000` and the same instant in
+  master's `DTSTART` clock (when the resource holds no master, the one basis
+  every identifier states, RFC 5545 putting them all in the master's: one
+  clock and one value type; overrides stating different bases, say one
+  `TZID=Europe/Oslo` and one `Z`, leave the series clock unknown and fail the
+  resource as below), so `;TZID=Europe/Oslo:20260609T140000` and the same instant in
   UTC are one key. Every override's id changed once when this landed
   (`{uri}#20260609T120000Z` became `{uri}#2026-06-09T12:00:00` on a UTC
   series), a change the owner accepted with the shared-key ruling. An override
@@ -550,10 +553,17 @@ its scope and action.
   time, so the cancelled meeting comes back; an override could land on no key
   or another one, and a held id would select a different VEVENT). An edit on
   the same clock and mode passes.
+  The `RRULE` text is written as given and cannot be rekeyed like the date
+  lines, so beside a zoneless offset start written in UTC a rule not proven to
+  expand alike there (`rule_survives_rekey`, `reference/types.md`) is refused
+  `Unsupported`; so is a start-only patch that moves such a start off its
+  stored clock while keeping an `RRULE` not proven alike (an echo of the stored
+  start, however spelled, is no move).
   `RECURRENCE-ID` is read with its `TZID` and `VALUE` onto the master's clock
-  (see the recurrence-qualified ids above) and written, by a create or a
-  recurrence replacement, with the parameters the written `DTSTART` clock
-  needs (`;TZID=`, `Z`, `;VALUE=DATE`).
+  (see the recurrence-qualified ids above) and never written by this writer: a
+  create mints a fresh UID, so a supplied `recurrence_id` would name a slot of
+  no series and the event is created standalone, and a recurrence replacement
+  targets the master. An override's stored line is kept by the scalar splice.
 
   **Empty event times.** A provider projects an empty `start` for "did not
   say" and this crate's own projection does too (no `DTSTART`), and a

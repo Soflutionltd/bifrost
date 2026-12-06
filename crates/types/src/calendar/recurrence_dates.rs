@@ -315,6 +315,46 @@ impl SeriesClock {
     }
 }
 
+/// Whether `rule`, written beside `start` on the `wire` clock, is proven to
+/// generate the occurrences it names on `keys`, the clock the caller's start
+/// names (see [`RecurrenceRule::expands_alike_after_shift`]). The two differ
+/// only when a provider writes a zoneless explicit-offset start in UTC; the
+/// keys are rekeyed for that, and the rule text cannot be, so a writer refuses
+/// the rule this returns `false` for rather than move the meetings.
+///
+/// `false` whenever the shift cannot be shown constant: a clock without fixed
+/// offset rules, or a start with no instant.
+///
+/// [`RecurrenceRule::expands_alike_after_shift`]: super::RecurrenceRule::expands_alike_after_shift
+#[must_use]
+pub fn rule_survives_rekey(
+    rule: &super::RecurrenceRule,
+    start: &EventTime,
+    keys: &SeriesClock,
+    wire: &SeriesClock,
+) -> bool {
+    if keys.same_clock(wire) {
+        return true;
+    }
+    // A fixed offset, or a named zone with no transition ever (`Etc/UTC`
+    // from the tz database is not a `TimeZone::fixed`).
+    let fixed = |clock: &SeriesClock| {
+        clock.zone().is_some_and(|zone| {
+            zone.to_fixed_offset().is_ok() || zone.following(Timestamp::MIN).next().is_none()
+        })
+    };
+    let Some(at) = start.instant() else {
+        return false;
+    };
+    if !fixed(keys) || !fixed(wire) {
+        return false;
+    }
+    let (Some(spelled), Some(written)) = (keys.key_of_instant(at), wire.key_of_instant(at)) else {
+        return false;
+    };
+    rule.expands_alike_after_shift(spelled, written)
+}
+
 /// Whether two distinct date-time keys among `keys` name the same instant on
 /// `clock` (a written spring-forward gap time and the time after the gap).
 /// A recurrence holding such a pair is incomplete: a consumer matching keys
@@ -1005,6 +1045,43 @@ mod tests {
         ] {
             assert!(bad.parse::<OccurrenceKey>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_rule_written_on_a_shifted_clock_is_checked_on_both_walls() {
+        let start = EventTime::from_observed("2026-06-01T00:30:00+01:00", None);
+        let keys = SeriesClock::of_start(&start, |_| None);
+        let rule = |text: &str| text.parse::<super::super::RecurrenceRule>().unwrap();
+        for wire in [
+            SeriesClock::fixed(Offset::UTC),
+            SeriesClock::named("Etc/UTC", TimeZone::get("Etc/UTC").ok()),
+        ] {
+            assert!(!rule_survives_rekey(
+                &rule("FREQ=WEEKLY;BYDAY=MO"),
+                &start,
+                &keys,
+                &wire
+            ));
+            assert!(rule_survives_rekey(
+                &rule("FREQ=WEEKLY"),
+                &start,
+                &keys,
+                &wire
+            ));
+        }
+        // The same clock needs no proof; a clock with transitions has none.
+        assert!(rule_survives_rekey(
+            &rule("FREQ=WEEKLY;BYDAY=MO"),
+            &start,
+            &keys,
+            &keys
+        ));
+        assert!(!rule_survives_rekey(
+            &rule("FREQ=WEEKLY"),
+            &start,
+            &keys,
+            &oslo()
+        ));
     }
 
     #[test]

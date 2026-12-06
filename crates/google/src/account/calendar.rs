@@ -1600,7 +1600,10 @@ fn recurrence_id(time: GoogleEventTime) -> Option<OccurrenceKey> {
         EventTimeKind::Zoned(local) => Some(local),
         // A bare wall clock with neither zone nor offset is no evidence of
         // the series clock; absent (and the row marked incomplete) rather
-        // than guessed.
+        // than guessed. The shared rule that reads a floating value as
+        // series-local presupposes a known series clock, which an instance
+        // row lacks, and Google's Events reference requires an offset or a
+        // `timeZone` here, so this is malformed input, not a floating series.
         EventTimeKind::Floating(_) => None,
         EventTimeKind::Offset(at) => clock.key_of_instant(at),
         _ => None,

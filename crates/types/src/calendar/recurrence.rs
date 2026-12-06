@@ -74,6 +74,67 @@ impl RecurrenceRule {
             .and_then(|v| v.parse().ok())
             .unwrap_or(1)
     }
+
+    /// Whether this rule, anchored at `written` instead of `spelled`, is
+    /// PROVEN to generate the same instants, where the two are one start's
+    /// wall clocks on two fixed-offset clocks (so every occurrence moves by
+    /// the same amount). `false` means unproven, not proven different.
+    ///
+    /// This is the check a writer runs before putting a zoneless offset start
+    /// on the wire in UTC with the rule text unchanged. A rule expands on its
+    /// start's wall clock, so `BYDAY=MO` from Monday `00:30+01:00`, written
+    /// beside Sunday `23:30Z`, generates Mondays at `23:30Z`.
+    ///
+    /// The proof: with no part beyond `FREQ`, `INTERVAL`, `COUNT`, a UTC
+    /// `UNTIL` and `WKST`, a sub-daily, daily or weekly rule advances in fixed
+    /// units on either clock, and a monthly or yearly one keeps its day
+    /// displacement only when both dates are in one month on days every month
+    /// has (the 1st moved to the 31st of the month before, or Feb 29 to Feb
+    /// 28, is not a constant shift). With other parts, a daily-or-longer rule
+    /// whose start keeps its date keeps every candidate's date too (they all
+    /// share the start's time of day), so date-level parts select the same
+    /// days; time-level parts, `BYSETPOS`, `RSCALE`, `SKIP` and extensions are
+    /// left unproven. A floating or DATE `UNTIL` names a different bound on
+    /// each clock, so it is unproven.
+    #[must_use]
+    pub fn expands_alike_after_shift(
+        &self,
+        spelled: jiff::civil::DateTime,
+        written: jiff::civil::DateTime,
+    ) -> bool {
+        if spelled == written {
+            return true;
+        }
+        if !matches!(
+            self.until,
+            None | Some(RecurrenceUntil::DateTime { utc: true, .. })
+        ) {
+            return false;
+        }
+        let frequency = self.value("FREQ").unwrap_or_default().to_ascii_uppercase();
+        let sub_daily = matches!(frequency.as_str(), "SECONDLY" | "MINUTELY" | "HOURLY");
+        let same_date = spelled.date() == written.date();
+        let selectors = self
+            .parts
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .filter(|key| !matches!(*key, "FREQ" | "INTERVAL" | "COUNT" | "UNTIL" | "WKST"))
+            .collect::<Vec<_>>();
+        if !selectors.is_empty() {
+            return !sub_daily
+                && same_date
+                && selectors.iter().all(|key| {
+                    matches!(
+                        *key,
+                        "BYDAY" | "BYMONTHDAY" | "BYMONTH" | "BYYEARDAY" | "BYWEEKNO"
+                    )
+                });
+        }
+        if same_date || !matches!(frequency.as_str(), "MONTHLY" | "YEARLY") {
+            return true;
+        }
+        spelled.month() == written.month() && spelled.day() <= 28 && written.day() <= 28
+    }
 }
 
 impl std::fmt::Display for RecurrenceRule {
@@ -377,6 +438,60 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_shifted_anchor_is_proven_alike_only_where_every_occurrence_moves_together() {
+        let at = |text: &str| text.parse::<jiff::civil::DateTime>().unwrap();
+        let alike = |rule: &str, spelled: &str, written: &str| {
+            rule.parse::<RecurrenceRule>()
+                .unwrap()
+                .expands_alike_after_shift(at(spelled), at(written))
+        };
+        // Monday 00:30+01:00 written as Sunday 23:30Z.
+        let (monday, sunday) = ("2026-06-01T00:30", "2026-05-31T23:30");
+        assert!(!alike("FREQ=WEEKLY;BYDAY=MO", monday, sunday));
+        assert!(alike("FREQ=WEEKLY;BYDAY=MO", monday, monday));
+        assert!(alike(
+            "FREQ=WEEKLY;INTERVAL=2;WKST=SU;COUNT=4",
+            monday,
+            sunday
+        ));
+        assert!(alike("FREQ=DAILY;UNTIL=20260701T000000Z", monday, sunday));
+        assert!(!alike("FREQ=DAILY;UNTIL=20260701T000000", monday, sunday));
+        assert!(!alike("FREQ=DAILY;UNTIL=20260701", monday, sunday));
+        // 09:00+01:00 as 08:00Z keeps its date: date parts select the same
+        // days, time parts do not.
+        let (nine, eight) = ("2026-06-01T09:00", "2026-06-01T08:00");
+        assert!(alike("FREQ=MONTHLY;BYDAY=1MO", nine, eight));
+        assert!(alike("FREQ=YEARLY;BYMONTH=6;BYMONTHDAY=1", nine, eight));
+        assert!(!alike("FREQ=DAILY;BYHOUR=9", nine, eight));
+        assert!(!alike("FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1", nine, eight));
+        assert!(!alike("FREQ=HOURLY;BYDAY=MO", nine, eight));
+        assert!(!alike("FREQ=DAILY;X-NAME=1", nine, eight));
+        // Monthly and yearly without parts: only a shift inside one month on
+        // days every month has.
+        assert!(alike(
+            "FREQ=MONTHLY",
+            "2026-06-15T00:30",
+            "2026-06-14T23:30"
+        ));
+        assert!(!alike(
+            "FREQ=MONTHLY;COUNT=2",
+            "2026-03-01T00:30",
+            "2026-02-28T23:30"
+        ));
+        assert!(!alike(
+            "FREQ=MONTHLY",
+            "2026-05-31T00:30",
+            "2026-05-30T23:30"
+        ));
+        assert!(!alike(
+            "FREQ=YEARLY",
+            "2028-02-29T00:30",
+            "2028-02-28T23:30"
+        ));
+        assert!(alike("FREQ=HOURLY", monday, sunday));
     }
 
     #[test]
