@@ -313,12 +313,11 @@ async fn unsubscribe_graph_deletes_every_server_row() {
     assert!(requests[1].url.ends_with("/subscriptions/two"));
 }
 
-/// A release whose DELETE has not answered must not hold the factory-shared
-/// exchange: a reattach that stopped waiting for it would otherwise find its
-/// RECREATE ask stalled behind it. The row it is deleting reads `Unowned`
-/// meanwhile, so a subscribe replaces it instead of attaching.
+/// A release whose DELETE has not answered holds no lifecycle lock: a
+/// reattach that stopped waiting for it would otherwise find its RECREATE
+/// ask stalled behind it. The row it is deleting reads `Unowned` meanwhile.
 #[tokio::test]
-async fn a_release_waiting_on_its_delete_does_not_hold_the_exchange() {
+async fn a_release_waiting_on_its_delete_holds_no_lock() {
     let client = GraphClient::new("token");
     client.script_aux_pending(1);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
@@ -329,9 +328,9 @@ async fn a_release_waiting_on_its_delete_does_not_hold_the_exchange() {
     ));
     assert!(settle(|| client.wire_attempts() == 1).await);
     let store = std::sync::Arc::clone(account.webhooks.store());
-    let mut exchange = Box::pin(store.exchange());
-    let futures::task::Poll::Ready(exchange) = futures::poll!(&mut exchange) else {
-        panic!("the release holds the exchange across its DELETE");
+    let mut lock = Box::pin(store.lock(["/me/messages".to_string()]));
+    let futures::task::Poll::Ready(exchange) = futures::poll!(&mut lock) else {
+        panic!("the release holds the row's lock across its DELETE");
     };
     assert_eq!(
         store.status(&exchange, "/me/messages"),
@@ -341,6 +340,130 @@ async fn a_release_waiting_on_its_delete_does_not_hold_the_exchange() {
     );
     drop(exchange);
     release.abort();
+}
+
+/// A DELETE that answers after a replacement row was installed under the
+/// same resource forgets nothing: settlement removes the row only if it
+/// still names the id that was deleted.
+#[tokio::test]
+async fn a_settling_delete_leaves_a_replacement_row_alone() {
+    let client = GraphClient::new("token");
+    client.script_rest([deleted()]);
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    lease(&account, "h", "/me/messages", "old");
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    let gate = store.commit_gate.write().await;
+    let release = tokio::spawn(unsubscribe_graph(
+        account.clone(),
+        SubscriptionHandle("h".to_string()),
+    ));
+    assert!(settle(|| client.wire_attempts() == 1).await);
+    store.edit_for_tests(|rows| {
+        rows.get_mut("/me/messages").expect("row").server_id = "replacement".to_string();
+    });
+    drop(gate);
+    release.await.unwrap().expect("the DELETE succeeded");
+    assert_eq!(
+        row_ids(&account),
+        vec![("/me/messages".to_string(), "replacement".to_string())]
+    );
+}
+
+/// Two releases meeting one row share ONE DELETE and its verdict: the second
+/// joins the first's attempt instead of sending its own.
+#[tokio::test]
+async fn concurrent_releases_of_one_row_share_one_delete() {
+    let client = GraphClient::new("token");
+    client.script_rest([deleted()]);
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    lease(&account, "h", "/me/messages", "only");
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    let gate = store.commit_gate.write().await;
+    let first = tokio::spawn(unsubscribe_graph(
+        account.clone(),
+        SubscriptionHandle("h".to_string()),
+    ));
+    assert!(settle(|| client.wire_attempts() == 1).await);
+    let second = tokio::spawn(unsubscribe_graph(
+        account.clone(),
+        SubscriptionHandle("h".to_string()),
+    ));
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !second.is_finished(),
+        "the second release waits on the first's verdict"
+    );
+    drop(gate);
+    first.await.unwrap().expect("first");
+    second.await.unwrap().expect("second shares the verdict");
+    assert_eq!(client.wire_attempts(), 1);
+    assert!(rows_empty(&account));
+}
+
+/// A transaction stalled on one resource (here, its lifecycle lock held as a
+/// slow create would hold it) does not stall a subscribe for another
+/// resource: lifecycle locks are per resource.
+#[tokio::test]
+async fn a_stalled_resource_does_not_block_another_resource() {
+    let client = GraphClient::new("token");
+    client.script_rest([created("other")]);
+    let account = webhook_account(&client);
+    let stalled = resource_for_scope(&account, &email_scope("inbox"))
+        .unwrap()
+        .expect("a resource");
+    let held = account.webhooks.store().lock([stalled]).await;
+    let other = push_subscribe(account.clone(), vec![email_scope("archive")])
+        .await
+        .expect("the unrelated resource subscribes");
+    assert!(other.handle().is_some());
+    drop(held);
+}
+
+/// A handle-only id whose DELETE failed is kept as debt, and close retries
+/// it.
+#[tokio::test]
+async fn a_failed_orphan_delete_is_retried_by_close() {
+    use bifrost_types::Account;
+    let client = GraphClient::new("token");
+    client.script_rest([server_error(), deleted()]);
+    let fresh = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    push_unsubscribe(fresh.clone(), graph_handle("ab12", None, ["stray"]))
+        .await
+        .expect_err("the DELETE failed");
+    assert_eq!(fresh.webhooks.store().bare_debt_for_tests(), ["stray"]);
+    fresh.close().await.expect("close settles");
+    let requests = urls(&client);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests[1].1.ends_with("/subscriptions/stray"));
+    assert!(fresh.webhooks.store().bare_debt_for_tests().is_empty());
+}
+
+/// A subscribe whose result is queued but not taken before `close()`
+/// finishes does not hand out the handle: its rows were released by the
+/// close walk.
+#[tokio::test]
+async fn a_subscribe_taken_after_close_returns_account_closed() {
+    use bifrost_types::Account;
+    let client = GraphClient::new("token");
+    client.script_rest([created("only"), deleted()]);
+    let account = webhook_account(&client);
+    let mut fut = Box::pin(push_subscribe(account.clone(), vec![email_scope("inbox")]));
+    assert!(futures::FutureExt::now_or_never(fut.as_mut()).is_none());
+    assert!(
+        settle(|| !rows_empty(&account)).await,
+        "committed and queued"
+    );
+    account.close().await.expect("close");
+    assert!(
+        rows_empty(&account),
+        "the walk released the committed lease"
+    );
+    let error = fut
+        .await
+        .expect_err("a handle to released rows is not handed out");
+    assert!(matches!(error.kind(), AccountErrorKind::AccountClosed));
 }
 
 #[tokio::test]
@@ -725,16 +848,84 @@ async fn a_subscribe_racing_close_rolls_back_instead_of_registering() {
     assert!(rows_empty(&account));
 }
 
-/// `close()`'s retire walk cancels the token first: that is what pairs with
-/// the registration-time check above.
-///
-/// Fails if `retire_all_graph_subscriptions` stops cancelling the token.
+/// Production `close()` cancels the token before its walk can take a row's
+/// lock: that is what pairs with the registration-time check above. Driven
+/// with the walk blocked on the row's lock, so the cancel is observed while
+/// the walk has not yet run.
 #[tokio::test]
-async fn retiring_all_subscriptions_cancels_the_shutdown_token_first() {
-    let account =
-        GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::GraphSubscriptions);
-    retire_all_graph_subscriptions(&account).await;
-    assert!(account.shutdown.is_cancelled());
+async fn close_cancels_the_shutdown_token_before_its_walk() {
+    use bifrost_types::Account;
+    let client = GraphClient::new("token");
+    client.script_rest([deleted()]);
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    lease(&account, "h", "/me/messages", "only");
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    let held = store.lock(["/me/messages".to_string()]).await;
+    let closer = account.clone();
+    let mut close = Box::pin(async move { closer.close().await });
+    for _ in 0..20 {
+        assert!(futures::poll!(&mut close).is_pending());
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        account.shutdown.is_cancelled(),
+        "cancelled before the walk ran"
+    );
+    assert_eq!(client.wire_attempts(), 0, "the walk is blocked on the lock");
+    drop(held);
+    close.await.expect("close");
+    assert!(rows_empty(&account));
+}
+
+/// A webhook producer admitted before `close()` that installs a lease AFTER
+/// close began (a withdrawal pass's re-acquisition has no later token check)
+/// is waited for before the walk enumerates, so the walk releases that lease
+/// rather than certifying a close over a live subscription.
+#[tokio::test]
+async fn the_close_walk_waits_for_webhook_producers_admitted_before_it() {
+    use bifrost_types::Account;
+    let client = GraphClient::new("token");
+    client.script_rest([deleted()]);
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    let producer = account.clone();
+    assert!(account.push_tasks.admit_webhook(move || {
+        tokio::spawn(async move {
+            let _ = gate.await;
+            lease(&producer, "late", "/me/messages", "late-id");
+        })
+    }));
+    let closer = account.clone();
+    let mut close = Box::pin(async move { closer.close().await });
+    for _ in 0..20 {
+        assert!(futures::poll!(&mut close).is_pending());
+        tokio::task::yield_now().await;
+    }
+    release.send(()).unwrap();
+    close.await.expect("close");
+    let requests = urls(&client);
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].1.ends_with("/subscriptions/late-id"));
+    assert!(rows_empty(&account));
+}
+
+/// Two of this account's handles on one row condemn it once: the walk makes
+/// one DELETE attempt per server id, even when that attempt fails.
+#[tokio::test]
+async fn close_attempts_one_delete_per_server_id() {
+    use bifrost_types::Account;
+    let client = GraphClient::new("token");
+    client.script_rest([server_error()]);
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    lease(&account, "a", "/me/events", "shared");
+    lease(&account, "b", "/me/events", "shared");
+    account.webhooks.store().edit_for_tests(|rows| {
+        for lease in rows.get_mut("/me/events").expect("row").leases.values_mut() {
+            lease.condemned = true;
+        }
+    });
+    account.close().await.expect("close settles");
+    assert_eq!(client.wire_attempts(), 1);
 }
 
 // ---- orphan handles: teardown on an instance that never saw the subscribe ----

@@ -4,8 +4,8 @@
 //! A session belongs to one opened account and renews the rows that account
 //! holds a live lease on. Rows are shared through the factory store (see
 //! `super::registry`), so during a reopen the old and the new account may
-//! both hold one: every renewal step therefore runs under the store's
-//! exchange, re-reads the row before it sends anything, and commits before it
+//! both hold one: every renewal step therefore runs under the row's
+//! lifecycle lock, re-reads the row before it sends anything, and commits before it
 //! lets go, so two sessions never PATCH or recreate the same row twice and no
 //! stale answer is ever applied. What a step finds out that concerns every
 //! holder (a recreated row's gap, a terminal verdict) is queued to each
@@ -32,9 +32,21 @@ pub(crate) fn renewal_session(
     stop: bifrost_types::SessionStop,
     gate: bifrost_types::PushGate,
 ) -> bifrost_types::AccountStream<bifrost_types::PushSessionEvent> {
+    let lease = account.push_lease.clone();
+    super::leased_session(lease, bifrost_types::Protocol::Graph, move || {
+        renewal_session_body(account, stop, gate)
+    })
+}
+
+/// The renewal session itself, run under the lane lease `leased_session`
+/// holds.
+fn renewal_session_body(
+    account: GraphAccount,
+    stop: bifrost_types::SessionStop,
+    gate: bifrost_types::PushGate,
+) -> bifrost_types::AccountStream<bifrost_types::PushSessionEvent> {
     use bifrost_types::{PushSessionEnd as End, PushSessionEvent as E};
     Box::pin(async_stream::stream! {
-        let Some(_lease) = account.push_lease.try_claim() else { yield E::Failed(bifrost_types::push_lane_contract_error(bifrost_types::Protocol::Graph, bifrost_types::PushLane(0), "already driven")); return; };
         let mut topology = account.webhooks.topology();
         let mut established = false;
         loop {
@@ -196,7 +208,7 @@ pub(super) enum RowOutcome {
 
 /// Renew one snapshotted row, or recreate it if Graph lost it.
 ///
-/// The step runs in a task the account owns, holding the store's exchange
+/// The step runs in a task the account owns, holding the row's lifecycle lock
 /// from the re-read through the commit. A session dropped mid-step only
 /// drops the reply: a PATCH that succeeded still records its expiry, and a
 /// create that succeeded is still installed or undone.
@@ -204,11 +216,13 @@ pub(super) async fn maintain_row(account: &GraphAccount, snapshot: DueRow) -> Ro
     let owner = account.clone();
     let (reply, response) = tokio::sync::oneshot::channel();
     // A producer: once `close()` has sealed the account its walk owns the
-    // row, and a renewal started after it would be work close cannot see.
+    // row, and a renewal started after it would be work close cannot see. Not
+    // one the walk waits for: a renewal only changes a row the walk locks
+    // anyway (its lock orders them), and never installs a lease.
     let admitted = account.push_tasks.admit(move || {
         tokio::spawn(async move {
             let store = std::sync::Arc::clone(owner.webhooks.store());
-            let exchange = store.exchange().await;
+            let exchange = store.lock([snapshot.resource.clone()]).await;
             let _ = reply.send(maintain_locked(&owner, &exchange, &snapshot).await);
         })
     });
@@ -307,8 +321,8 @@ pub(super) enum Replacement {
     Obsolete,
 }
 
-/// Create a replacement for a vanished row and install it, under the held
-/// exchange.
+/// Create a replacement for a vanished row and install it, under the row's
+/// held lifecycle lock.
 ///
 /// Admission is "the row still has a live lease", of any account: a recreate
 /// started by an account that is closing still finishes for the other

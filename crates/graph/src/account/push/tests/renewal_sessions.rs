@@ -610,7 +610,7 @@ async fn a_metered_view_shares_its_accounts_leases_and_events() {
         1
     );
     let store = std::sync::Arc::clone(account.webhooks.store());
-    let exchange = store.exchange().await;
+    let exchange = store.lock(["/me/events".to_string()]).await;
     assert!(store.recover(&exchange, "/me/events", Some("new".into()), "x".into()));
     drop(exchange);
     assert!(matches!(

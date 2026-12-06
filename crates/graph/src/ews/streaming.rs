@@ -126,17 +126,27 @@ pub(crate) fn parse_streaming_notifications(
 /// extracts it. Gap coverage is the full reconcile the engine owes at the
 /// next session's `Established` after any lost, failed or reconfigured
 /// session, not a resume token.
+///
+/// Every non-empty `SubscriptionId` inside a `SubscribeResponseMessage` (or
+/// a `StreamingSubscription` within one) is returned, each occurrence once:
+/// two ids in one message no longer overwrite each other. The caller treats
+/// anything but exactly one as a refused response and releases every id
+/// named, so an id outside a result position (evidence of nothing) is not
+/// collected.
 pub(crate) fn parse_subscribe_response(xml: &str) -> Result<Vec<String>, String> {
     let mut reader = Reader::from_str(xml);
     let mut current_tag = String::new();
     let mut buf = String::new();
-    let mut current_subscription_id = None;
+    let mut in_result = 0_usize;
     let mut subscriptions = Vec::new();
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(ref event)) => {
                 current_tag = local_name(event.name().as_ref()).to_string();
+                if current_tag == "SubscribeResponseMessage" {
+                    in_result += 1;
+                }
                 buf.clear();
             }
             Ok(Event::Text(ref event)) => push_text(event, &mut buf)?,
@@ -144,13 +154,15 @@ pub(crate) fn parse_subscribe_response(xml: &str) -> Result<Vec<String>, String>
             Ok(Event::End(ref event)) => {
                 let local = local_name(event.name().as_ref()).to_string();
                 let trimmed = buf.trim();
-                if current_tag == "SubscriptionId" {
-                    current_subscription_id = non_empty(trimmed);
-                }
-                if (local == "StreamingSubscription" || local == "SubscribeResponseMessage")
-                    && let Some(subscription_id) = current_subscription_id.take()
+                if current_tag == "SubscriptionId"
+                    && local == "SubscriptionId"
+                    && in_result > 0
+                    && let Some(subscription_id) = non_empty(trimmed)
                 {
                     subscriptions.push(subscription_id);
+                }
+                if local == "SubscribeResponseMessage" {
+                    in_result = in_result.saturating_sub(1);
                 }
                 current_tag.clear();
                 buf.clear();

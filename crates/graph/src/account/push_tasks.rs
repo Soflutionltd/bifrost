@@ -27,6 +27,13 @@ const CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 #[derive(Default)]
 struct Registry {
     tasks: Vec<TrackedTask>,
+    /// The webhook producers among `tasks` that can install a lease (a
+    /// subscribe transaction, a withdrawal pass): the close walk starts only
+    /// once every one admitted before the seal has finished, since each can
+    /// still commit a lease on a resource the walk would not otherwise lock.
+    /// Releases and renewal steps install none and are not waited for, so
+    /// one stalled on a slow request does not hold the walk off other rows.
+    webhook: Vec<TrackedTask>,
     /// Set by the first close, in the same critical section that publishes
     /// the retirement root. A sealed registry admits no new producer.
     sealed: bool,
@@ -77,15 +84,34 @@ impl PushTasks {
         .shared()
     }
 
-    fn push(&self, registry: &mut Registry, task: tokio::task::JoinHandle<()>) {
+    fn push(&self, registry: &mut Registry, task: tokio::task::JoinHandle<()>) -> TrackedTask {
         prune(&mut registry.tasks);
-        registry.tasks.push(self.wrap(task));
+        prune(&mut registry.webhook);
+        let task = self.wrap(task);
+        registry.tasks.push(task.clone());
+        task
     }
 
     /// Register a child of already-counted work. Never refused.
     pub(crate) fn track(&self, task: tokio::task::JoinHandle<()>) {
         let mut registry = self.lock();
-        self.push(&mut registry, task);
+        drop(self.push(&mut registry, task));
+    }
+
+    /// `admit`, for a webhook producer that can install a lease (see
+    /// `Registry::webhook`).
+    pub(crate) fn admit_webhook(
+        &self,
+        spawn: impl FnOnce() -> tokio::task::JoinHandle<()>,
+    ) -> bool {
+        let mut registry = self.lock();
+        if registry.sealed {
+            return false;
+        }
+        let task = spawn();
+        let task = self.push(&mut registry, task);
+        registry.webhook.push(task);
+        true
     }
 
     /// Start a producer, unless the account is closing. `spawn` runs under
@@ -97,7 +123,7 @@ impl PushTasks {
             return false;
         }
         let task = spawn();
-        self.push(&mut registry, task);
+        drop(self.push(&mut registry, task));
         true
     }
 
@@ -105,11 +131,16 @@ impl PushTasks {
     /// section. Every close publishes one: a repeated close must retry the
     /// webhook rows an earlier walk failed to DELETE (they stay condemned
     /// debt), and the walk and the EWS retirement are both idempotent.
-    fn retire(&self, spawn_root: impl FnOnce() -> tokio::task::JoinHandle<()>) {
+    ///
+    /// The root is handed the webhook producers admitted before the seal
+    /// (the set is final once sealed), to await before its walk.
+    fn retire(&self, spawn_root: impl FnOnce(Vec<TrackedTask>) -> tokio::task::JoinHandle<()>) {
         let mut registry = self.lock();
         registry.sealed = true;
-        let root = spawn_root();
-        self.push(&mut registry, root);
+        prune(&mut registry.webhook);
+        let producers = registry.webhook.clone();
+        let root = spawn_root(producers);
+        drop(self.push(&mut registry, root));
     }
 
     /// Wait, under one bound, until no tracked task is unfinished. The list is
@@ -186,14 +217,22 @@ pub(crate) fn track(account: &super::GraphAccount, task: tokio::task::JoinHandle
 /// running (it keeps running, and a later close waits for it); `Err(Internal(RuntimeFailure))` says a
 /// cleanup task panicked.
 pub(crate) async fn close_account(account: &super::GraphAccount) -> Result<(), AccountError> {
-    // Cancel first: a webhook subscribe checks the token under the exchange
-    // and again right before its commit, so its leases either precede the
-    // walk (and are released by it) or are refused.
+    // Cancel first: a webhook subscribe checks the token under its lifecycle
+    // locks and again right before its commit, so its leases either precede
+    // the walk (and are released by it) or are refused.
     account.shutdown.cancel();
     let root_account = account.clone();
-    account.push_tasks.retire(move || {
+    account.push_tasks.retire(move |webhook_producers| {
         tokio::spawn(async move {
             root_account.ews.retire(&root_account.push_tasks);
+            // Every lease-installing webhook producer admitted before the
+            // seal either commits its lease (which the walk then sees) or
+            // refuses on the token; a withdrawal pass may install one with no
+            // later check. Waiting for them here is what lets the walk lock
+            // one resource at a time without missing a lease committed on a
+            // resource it never enumerated. Releases, renewal steps and EWS
+            // work are not waited for: they cannot change the walk's answer.
+            futures::future::join_all(webhook_producers).await;
             super::push::retire_walk(&root_account).await;
         })
     });
@@ -277,7 +316,7 @@ mod tests {
     #[tokio::test]
     async fn a_sealed_registry_refuses_producers_but_tracks_children() {
         let tasks = PushTasks::default();
-        tasks.retire(|| tokio::spawn(async {}));
+        tasks.retire(|_| tokio::spawn(async {}));
         assert!(!tasks.admit(|| panic!("a sealed registry must not spawn")));
         tasks.track(tokio::spawn(async {}));
         tasks.join().await.unwrap();

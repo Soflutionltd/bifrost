@@ -256,8 +256,12 @@ async fn ews_release_is_claimed_once_and_joined_by_every_caller() {
             releaser,
         },
     );
-    let first = account.ews.release(&account.push_tasks, "id");
-    let second = account.ews.release(&account.push_tasks, "id");
+    let first = account
+        .ews
+        .release(&account.push_tasks, "id", ReleaseAuthority::Counted);
+    let second = account
+        .ews
+        .release(&account.push_tasks, "id", ReleaseAuthority::Session);
     tokio::task::yield_now().await;
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(first.clone().now_or_never().is_none());
@@ -290,7 +294,10 @@ async fn a_failed_ews_release_keeps_its_obligation_without_hiding_a_newer_subscr
             },
         );
     }
-    account.ews.release(&account.push_tasks, "old").await;
+    account
+        .ews
+        .release(&account.push_tasks, "old", ReleaseAuthority::Counted)
+        .await;
     let ledger = account.ews.ledger.lock().unwrap();
     assert!(matches!(
         ledger.entries["old"].state,
@@ -314,7 +321,9 @@ async fn denied_ews_release_is_retired() {
         .boxed()
     });
     assert!(!registry.record("id".into(), denied));
-    registry.release(&tasks, "id").await;
+    registry
+        .release(&tasks, "id", ReleaseAuthority::Counted)
+        .await;
     assert!(registry.orphans().is_empty());
     assert!(registry.ledger.lock().unwrap().entries.is_empty());
 }
@@ -340,11 +349,26 @@ async fn a_forced_session_drop_leaves_the_subscription_for_close_to_release() {
     assert!(bodies[1].contains("Unsubscribe"));
 }
 
+/// An orphan left by an earlier session is released by the next session's
+/// Subscribe task, under the subscribe turn and before its Subscribe goes
+/// out. (The session stream itself no longer releases orphans at its start:
+/// it is nobody's counted child, so after `close()` that release would be
+/// work close cannot see.)
 #[tokio::test]
-async fn a_session_start_releases_orphaned_subscriptions() {
+async fn the_next_subscribe_releases_orphaned_subscriptions_first() {
     use futures::FutureExt;
     let account = GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::EwsStreaming);
-    let releaser: EwsReleaser = Arc::new(|_| async { Ok(()) }.boxed());
+    register(&account, "h", vec![ews_scope("rest", "ews")]).await;
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&released);
+    let releaser: EwsReleaser = Arc::new(move |_| {
+        let seen = Arc::clone(&seen);
+        async move {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        .boxed()
+    });
     account.ews.ledger.lock().unwrap().entries.insert(
         "old".into(),
         EwsEntry {
@@ -352,15 +376,151 @@ async fn a_session_start_releases_orphaned_subscriptions() {
             releaser,
         },
     );
-    let (transport, mut requests) = scripted(vec![]);
+    let (transport, mut requests) = scripted(vec![
+        ScriptStep::Respond(subscribe_response_xml("new")),
+        ScriptStep::Hang,
+    ]);
     let mut session = ews_session(account.clone(), Arc::new(transport), SessionStop::never());
     let mut next = Box::pin(session.next());
     assert!(futures::poll!(&mut next).is_pending());
+    assert!(requests.recv().await.unwrap().contains("<m:Subscribe>"));
+    assert!(
+        released.load(std::sync::atomic::Ordering::SeqCst),
+        "the orphan is released before the Subscribe is sent",
+    );
+    assert!(matches!(next.await, Some(E::Established)));
+    assert!(
+        !account
+            .ews
+            .ledger
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key("old")
+    );
+}
+
+/// A release that fails after the ledger is retired keeps its id as debt,
+/// and a later close retries it. Close still certifies completion, not
+/// success. A session polled after close starts no release of its own.
+#[tokio::test]
+async fn a_failed_release_at_close_stays_debt_a_later_close_retries() {
+    use bifrost_types::Account;
+    use futures::FutureExt;
+    let account = GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::EwsStreaming);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    let releaser: EwsReleaser = Arc::new(move |_| {
+        let count = Arc::clone(&count);
+        async move {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(EwsError::Internal("transient".into()))
+        }
+        .boxed()
+    });
+    account.ews.ledger.lock().unwrap().entries.insert(
+        "id".into(),
+        EwsEntry {
+            state: EwsEntryState::Live,
+            releaser,
+        },
+    );
+    account.close().await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(matches!(
+        account.ews.ledger.lock().unwrap().entries["id"].state,
+        EwsEntryState::Orphaned
+    ));
+
+    register(&account, "h", vec![ews_scope("rest", "ews")]).await;
+    let (transport, _requests) = scripted(vec![]);
+    let mut session = ews_session(account.clone(), Arc::new(transport), SessionStop::never());
+    assert!(matches!(session.next().await, Some(E::Ended(End::Stopped))));
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a session after close starts no release"
+    );
+
+    account.close().await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// A Subscribe response naming more than one subscription is refused, and
+/// every id it named is released before the session fails.
+#[tokio::test]
+async fn a_subscribe_answer_with_two_ids_is_refused_and_both_are_released() {
+    let two = subscribe_response_xml("first").replace(
+        "</m:SubscribeResponseMessage>",
+        "</m:SubscribeResponseMessage><m:SubscribeResponseMessage ResponseClass=\"Success\">\
+         <m:SubscriptionId>second</m:SubscriptionId></m:SubscribeResponseMessage>",
+    );
+    let (account, mut session, mut requests) = setup(vec![
+        ScriptStep::Respond(two),
+        ScriptStep::Respond(unsubscribe_response_xml()),
+        ScriptStep::Respond(unsubscribe_response_xml()),
+    ])
+    .await;
+    assert!(matches!(session.next().await, Some(E::Failed(_))));
+    assert!(session.next().await.is_none());
+    let bodies: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+    assert_eq!(bodies.len(), 3, "{bodies:?}");
+    assert!(bodies[1].contains("Unsubscribe"));
+    assert!(bodies[2].contains("Unsubscribe"));
+    let unsubscribed: Vec<bool> = ["first", "second"]
+        .iter()
+        .map(|id| bodies[1..].iter().any(|body| body.contains(id)))
+        .collect();
+    assert_eq!(unsubscribed, [true, true]);
+    assert!(account.ews.ledger.lock().unwrap().entries.is_empty());
+}
+
+/// A session holding its ended stream does not keep the lane: the lease is
+/// released before the terminal item is yielded, so a replacement session
+/// can claim it while the old stream is still held.
+#[tokio::test]
+async fn an_ended_session_frees_its_lane_before_the_terminal_item() {
+    let (account, mut session, _requests) =
+        setup(vec![ScriptStep::Fail(EwsError::Internal("refused".into()))]).await;
+    assert!(matches!(session.next().await, Some(E::Failed(_))));
+    assert!(
+        account.push_lease.try_claim().is_some(),
+        "the ended stream, still held, must not keep the lane lease"
+    );
+    drop(session);
+}
+
+/// A session stopped while its Subscribe is in flight drops its handoff ends
+/// before the terminal item: the caller may keep the ended stream without
+/// polling it again, and the Subscribe task must still be able to release
+/// the late answer rather than wait on that caller.
+#[tokio::test]
+async fn a_stopped_session_held_unpolled_does_not_hold_the_late_answer() {
+    let account = GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::EwsStreaming);
+    register(&account, "h", vec![ews_scope("rest", "ews")]).await;
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let (transport, mut requests) = scripted(vec![
+        ScriptStep::Delayed(Arc::clone(&ready), subscribe_response_xml("late")),
+        ScriptStep::Respond(unsubscribe_response_xml()),
+    ]);
+    let (stopper, stop) = SessionStop::pair();
+    let mut session = ews_session(account.clone(), Arc::new(transport), stop);
+    let mut next = Box::pin(session.next());
+    assert!(futures::poll!(&mut next).is_pending());
+    assert!(requests.recv().await.unwrap().contains("<m:Subscribe>"));
+    stopper.stop();
+    assert!(matches!(next.await, Some(E::Ended(End::Stopped))));
+    // The ended stream is kept, never polled again.
+    ready.notify_one();
+    assert!(requests.recv().await.unwrap().contains("Unsubscribe"));
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
     assert!(account.ews.ledger.lock().unwrap().entries.is_empty());
-    assert!(requests.try_recv().is_err());
+    drop(session);
 }
 
 /// A Subscribe still in flight when `close()` runs is owned by the account:
@@ -372,9 +532,10 @@ async fn close_waits_for_a_subscribe_in_flight_and_its_release() {
     let account = GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::EwsStreaming);
     register(&account, "h", vec![ews_scope("rest", "ews")]).await;
     let ready = Arc::new(tokio::sync::Notify::new());
+    let unsubscribed = Arc::new(tokio::sync::Notify::new());
     let (transport, mut requests) = scripted(vec![
         ScriptStep::Delayed(Arc::clone(&ready), subscribe_response_xml("late")),
-        ScriptStep::Respond(unsubscribe_response_xml()),
+        ScriptStep::Delayed(Arc::clone(&unsubscribed), unsubscribe_response_xml()),
     ]);
     let mut session = ews_session(account.clone(), Arc::new(transport), SessionStop::never());
     let mut next = Box::pin(session.next());
@@ -392,9 +553,18 @@ async fn close_waits_for_a_subscribe_in_flight_and_its_release() {
     );
     assert!(matches!(next.await, Some(E::Ended(End::Stopped))));
     ready.notify_one();
+    assert!(requests.recv().await.unwrap().contains("Unsubscribe"));
+    for _ in 0..20 {
+        assert!(futures::poll!(&mut close).is_pending());
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        futures::poll!(&mut close).is_pending(),
+        "close must wait for the Unsubscribe to answer",
+    );
+    unsubscribed.notify_one();
     close.await.unwrap();
     assert!(account.ews.ledger.lock().unwrap().entries.is_empty());
-    assert!(requests.recv().await.unwrap().contains("Unsubscribe"));
 }
 
 /// A session dropped while its Subscribe is in flight does not leave the
@@ -405,9 +575,10 @@ async fn an_abandoned_subscribe_answer_is_released_before_the_next_subscribe() {
     let account = GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::EwsStreaming);
     register(&account, "h", vec![ews_scope("rest", "ews")]).await;
     let ready = Arc::new(tokio::sync::Notify::new());
+    let unsubscribed = Arc::new(tokio::sync::Notify::new());
     let (transport, mut requests) = scripted(vec![
         ScriptStep::Delayed(Arc::clone(&ready), subscribe_response_xml("first")),
-        ScriptStep::Respond(unsubscribe_response_xml()),
+        ScriptStep::Delayed(Arc::clone(&unsubscribed), unsubscribe_response_xml()),
         ScriptStep::Respond(subscribe_response_xml("second")),
         ScriptStep::Hang,
     ]);
@@ -434,11 +605,22 @@ async fn an_abandoned_subscribe_answer_is_released_before_the_next_subscribe() {
         "the second Subscribe must wait for the abandoned one to be disposed of",
     );
     ready.notify_one();
+    assert!(requests.recv().await.unwrap().contains("Unsubscribe"));
+    // The abandoned answer's Unsubscribe has not answered: the turn is still
+    // held, so the second Subscribe must not go out yet.
+    for _ in 0..20 {
+        assert!(futures::poll!(&mut next).is_pending());
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        requests.try_recv().is_err(),
+        "the second Subscribe must wait for the abandoned one's Unsubscribe to answer",
+    );
+    unsubscribed.notify_one();
     assert!(matches!(next.await, Some(E::Established)));
     let bodies: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
-    assert_eq!(bodies.len(), 2, "{bodies:?}");
-    assert!(bodies[0].contains("Unsubscribe"));
-    assert!(bodies[1].contains("<m:Subscribe>"));
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert!(bodies[0].contains("<m:Subscribe>"));
     assert!(
         !account
             .ews

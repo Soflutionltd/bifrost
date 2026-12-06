@@ -23,6 +23,45 @@ pub(crate) use ews::{EwsSubscriptionScope, EwsSubscriptionState};
 pub(crate) use webhook::retire_all_graph_subscriptions;
 pub(crate) use webhook::retire_walk;
 
+/// Run a push session stream under its lane lease, releasing the lease
+/// BEFORE the session's terminal item is yielded.
+///
+/// A consumer may keep an ended stream (never polling it again) while it
+/// opens the replacement session; a lease held across the terminal yield
+/// made that replacement fail "already driven" until the old stream was
+/// dropped. On the terminal item (`Failed` or `Ended`; `UnitFailed` is not
+/// terminal) the inner stream is dropped first, so whatever it guards
+/// (an EWS session's live subscription guard, its Subscribe handoff ends) is
+/// disposed of before a replacement can claim the lane, then the lease, and
+/// only then is the item yielded. A stream dropped mid-flight drops them in
+/// the same order (the inner stream is declared after the lease).
+pub(crate) fn leased_session(
+    lease: bifrost_types::LaneLease,
+    protocol: bifrost_types::Protocol,
+    inner: impl FnOnce() -> bifrost_types::AccountStream<bifrost_types::PushSessionEvent>
+    + Send
+    + 'static,
+) -> bifrost_types::AccountStream<bifrost_types::PushSessionEvent> {
+    use bifrost_types::PushSessionEvent as E;
+    use futures::StreamExt;
+    Box::pin(async_stream::stream! {
+        let Some(lease) = lease.try_claim() else {
+            yield E::Failed(bifrost_types::push_lane_contract_error(protocol, bifrost_types::PushLane(0), "already driven"));
+            return;
+        };
+        let mut inner = inner();
+        while let Some(event) = inner.next().await {
+            if matches!(event, E::Failed(_) | E::Ended(_)) {
+                drop(inner);
+                drop(lease);
+                yield event;
+                return;
+            }
+            yield event;
+        }
+    })
+}
+
 pub(crate) fn set_scope_withdrawn(
     account: &super::GraphAccount,
     scope: &bifrost_types::CursorScope,

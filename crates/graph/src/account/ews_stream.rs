@@ -3,7 +3,8 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use bifrost_types::{
-    AccountOperation, CursorScope, DiagnosticText, HintPayload, InvalidationHint, PushSource,
+    AccountError, AccountOperation, CursorScope, DiagnosticText, HintPayload, InvalidationHint,
+    PushSource,
 };
 use futures::StreamExt;
 
@@ -31,6 +32,7 @@ type Completion = futures::future::Shared<futures::future::BoxFuture<'static, ()
 struct EwsLedger {
     retired: bool,
     entries: std::collections::HashMap<String, EwsEntry>,
+    next_claim: u64,
 }
 struct EwsEntry {
     state: EwsEntryState,
@@ -39,7 +41,85 @@ struct EwsEntry {
 enum EwsEntryState {
     Live,
     Orphaned,
-    Releasing(Completion),
+    /// A release attempt is in flight; `claim` identifies it, so only that
+    /// attempt settles the entry.
+    Releasing {
+        claim: u64,
+        done: Completion,
+    },
+}
+
+/// Who is asking for a release, which decides whether it may start a fresh
+/// Unsubscribe once the account is closing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReleaseAuthority {
+    /// Work `close()` already counts: the retirement root, and a Subscribe
+    /// task disposing of ids it recorded itself. Always starts the release,
+    /// tracked as a child.
+    Counted,
+    /// A session stream. It is nobody's counted child, so a fresh attempt
+    /// must pass admission; once the account is sealed it only joins an
+    /// attempt in flight and leaves the id to retirement.
+    Session,
+}
+
+/// A claimed Unsubscribe. Settles its ledger entry through `settle`. If the
+/// task panicked or was dropped before its first poll, dropping the claim
+/// fires every joiner's completion WITHOUT touching the ledger: a runtime
+/// that refuses a spawn drops the future inside `tokio::spawn`, which
+/// `release` calls under the ledger lock, so taking the lock there would
+/// deadlock. The entry is left `Releasing` with a completed completion, which
+/// `release` treats as `Orphaned` (still debt a later Subscribe or close
+/// retries).
+struct ReleaseClaim {
+    owner: EwsRegistry,
+    id: String,
+    claim: u64,
+    done: Option<futures::channel::oneshot::Sender<()>>,
+}
+
+impl ReleaseClaim {
+    fn settle(mut self, result: &Result<(), EwsError>) {
+        let Some(done) = self.done.take() else {
+            return;
+        };
+        // A subscription ownership denial is terminal for this account: a
+        // later session or close must not keep retrying the same release.
+        let denied = matches!(
+            result,
+            Err(EwsError::SoapFault {
+                code: crate::ews::SoapFaultCode::ErrorSubscriptionAccessDenied,
+                ..
+            })
+        );
+        {
+            let mut ledger = self.owner.ledger.lock().expect("EWS ledger lock");
+            let current = ledger.entries.get(&self.id).is_some_and(|entry| {
+                matches!(entry.state, EwsEntryState::Releasing { claim, .. } if claim == self.claim)
+            });
+            if current {
+                // Any other failure keeps the id as an orphan, retired ledger
+                // or not: the mailbox slot is still held, and an Outlook user
+                // removing or reopening the account expects the next close
+                // (which re-runs retirement) to try again, not the id to be
+                // forgotten while Exchange keeps it until it times out.
+                if result.is_ok() || denied {
+                    ledger.entries.remove(&self.id);
+                } else if let Some(entry) = ledger.entries.get_mut(&self.id) {
+                    entry.state = EwsEntryState::Orphaned;
+                }
+            }
+        }
+        let _ = done.send(());
+    }
+}
+
+impl Drop for ReleaseClaim {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            let _ = done.send(());
+        }
+    }
 }
 
 type EwsRegistrations =
@@ -131,17 +211,18 @@ impl EwsRegistry {
             folder,
         )
     }
+    /// Record a subscription id a Subscribe returned. An id already in the
+    /// ledger keeps its entry (and any release in flight on it) rather than
+    /// being reset to `Live`.
     fn record(&self, id: String, releaser: EwsReleaser) -> bool {
         let mut ledger = self.ledger.lock().expect("EWS ledger lock");
-        ledger.entries.insert(
-            id,
-            EwsEntry {
-                state: EwsEntryState::Live,
-                releaser,
-            },
-        );
+        ledger.entries.entry(id).or_insert(EwsEntry {
+            state: EwsEntryState::Live,
+            releaser,
+        });
         ledger.retired
     }
+    #[cfg(test)]
     fn orphans(&self) -> Vec<String> {
         self.ledger
             .lock()
@@ -180,54 +261,90 @@ impl EwsRegistry {
     pub(crate) fn topology_for_tests(&self) -> &tokio::sync::watch::Sender<u64> {
         &self.topology
     }
-    pub(crate) fn release(&self, tasks: &super::push_tasks::PushTasks, id: &str) -> Completion {
+    pub(crate) fn release(
+        &self,
+        tasks: &super::push_tasks::PushTasks,
+        id: &str,
+        authority: ReleaseAuthority,
+    ) -> Completion {
         use futures::FutureExt;
+        let settled = || futures::future::ready(()).boxed().shared();
         let mut ledger = self.ledger.lock().expect("EWS ledger lock");
-        let Some(entry) = ledger.entries.get_mut(id) else {
-            return futures::future::ready(()).boxed().shared();
+        ledger.next_claim += 1;
+        let claim = ledger.next_claim;
+        let Some(entry) = ledger.entries.get(id) else {
+            return settled();
         };
-        if let EwsEntryState::Releasing(done) = &entry.state {
+        // A claim whose completion already fired but which never settled the
+        // entry was abandoned (its task dropped unrun); it is an orphan.
+        if let EwsEntryState::Releasing { done, .. } = &entry.state
+            && done.clone().now_or_never().is_none()
+        {
             return done.clone();
         }
         let releaser = std::sync::Arc::clone(&entry.releaser);
-        let id = id.to_owned();
-        let owner = self.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
         let done = async move {
             let _ = rx.await;
         }
         .boxed()
         .shared();
-        entry.state = EwsEntryState::Releasing(done.clone());
-        let task = tokio::spawn(async move {
-            let result = releaser(id.clone()).await;
-            let mut ledger = owner.ledger.lock().expect("EWS ledger lock");
-            // A subscription ownership denial is terminal for this account.
-            // A later session must not keep retrying the same release.
-            let denied = matches!(
-                &result,
-                Err(EwsError::SoapFault {
-                    code: crate::ews::SoapFaultCode::ErrorSubscriptionAccessDenied,
-                    ..
-                })
-            );
-            if result.is_ok() || denied || ledger.retired {
-                ledger.entries.remove(&id);
-            } else if let Some(entry) = ledger.entries.get_mut(&id) {
-                entry.state = EwsEntryState::Orphaned;
+        let owner = self.clone();
+        let id_owned = id.to_owned();
+        // The claim is built inside the spawn step and moved into the task
+        // before it is spawned, so a task dropped before its first poll still
+        // settles it. A spawn step admission refuses is dropped unrun, which
+        // touches nothing (it drops only the sender).
+        let spawn = move || {
+            let settle = ReleaseClaim {
+                owner,
+                id: id_owned,
+                claim,
+                done: Some(tx),
+            };
+            tokio::spawn(async move {
+                let result = releaser(settle.id.clone()).await;
+                settle.settle(&result);
+                if let Err(error) = result {
+                    let error = ews_error_to_account_error(
+                        error,
+                        GraphErrorContext::ews(AccountOperation::PushUnsubscribe),
+                    );
+                    let telemetry = error.telemetry_fields();
+                    tracing::warn!(
+                        target: "bifrost_graph::push",
+                        message_key = telemetry.message_key,
+                        recovery = telemetry.recovery_discriminant,
+                        "an EWS Unsubscribe failed; the subscription stays orphaned for a \
+                         later Subscribe or close to retry, unless Exchange denied ownership"
+                    );
+                }
+            })
+        };
+        // Ledger -> task registry is the lock order. The entry is marked
+        // Releasing under the same ledger hold that publishes the task, so
+        // close cannot observe a claim it has no task to wait for, and the
+        // task cannot settle before the mark (settling needs this lock).
+        match authority {
+            ReleaseAuthority::Counted => tasks.track(spawn()),
+            ReleaseAuthority::Session => {
+                if !tasks.admit(spawn) {
+                    // Sealed: retirement owns this id.
+                    return settled();
+                }
             }
-            if let Err(error) = result {
-                tracing::debug!(?error, "EWS Unsubscribe failed");
-            }
-            let _ = tx.send(());
-        });
-        // Ledger -> task registry is the lock order. Publish the handle before
-        // close can observe Releasing, so a claimed release cannot slip between
-        // its ledger snapshot and its task join.
-        tasks.track(task);
+        }
+        if let Some(entry) = ledger.entries.get_mut(id) {
+            entry.state = EwsEntryState::Releasing {
+                claim,
+                done: done.clone(),
+            };
+        }
         drop(ledger);
         done
     }
+    /// Every close re-runs this: a release that failed left its id
+    /// `Orphaned`, and this claims it again.
     pub(crate) fn retire(&self, tasks: &super::push_tasks::PushTasks) {
         let ids = {
             let mut ledger = self.ledger.lock().expect("EWS ledger lock");
@@ -235,7 +352,7 @@ impl EwsRegistry {
             ledger.entries.keys().cloned().collect::<Vec<_>>()
         };
         for id in ids {
-            drop(self.release(tasks, &id));
+            drop(self.release(tasks, &id, ReleaseAuthority::Counted));
         }
     }
 }
@@ -274,11 +391,25 @@ fn ews_session<E: EwsExecute + Send + Sync + 'static>(
     ews: std::sync::Arc<E>,
     stop: bifrost_types::SessionStop,
 ) -> bifrost_types::AccountStream<bifrost_types::PushSessionEvent> {
+    let lease = account.push_lease.clone();
+    super::push::leased_session(lease, bifrost_types::Protocol::Ews, move || {
+        ews_session_body(account, ews, stop)
+    })
+}
+
+/// The session itself, run under the lane lease `leased_session` holds.
+///
+/// Orphans left by an earlier session are not released here: a session
+/// stream is nobody's counted child, so a poll after `close()` must not start
+/// an Unsubscribe close cannot see. The Subscribe task, an admitted producer,
+/// releases every unheld id under the subscribe turn before it subscribes.
+fn ews_session_body<E: EwsExecute + Send + Sync + 'static>(
+    account: GraphAccount,
+    ews: std::sync::Arc<E>,
+    stop: bifrost_types::SessionStop,
+) -> bifrost_types::AccountStream<bifrost_types::PushSessionEvent> {
     use bifrost_types::{PushSessionEnd as End, PushSessionEvent as E};
     Box::pin(async_stream::stream! {
-        let Some(_lease) = account.push_lease.try_claim() else { yield E::Failed(bifrost_types::push_lane_contract_error(bifrost_types::Protocol::Ews, bifrost_types::PushLane(0), "already driven")); return; };
-        let orphans = account.ews.orphans();
-        for id in orphans { drop(account.ews.release(&account.push_tasks, &id)); }
         let mut topology = account.ews.topology();
         // Park until something is registered. The Subscribe task re-reads the
         // union once it holds the subscribe turn, which it may wait for.
@@ -310,17 +441,23 @@ fn ews_session<E: EwsExecute + Send + Sync + 'static>(
             answer = &mut answer_rx => Some(answer),
         };
         let Some(answer) = answer else {
-            drop(ack_tx);
             // A Subscribe failure already queued is still evidence the caller
             // needs (an uncertain one may have left a subscription nobody
             // can name); anything else queued dies with the receiver, and
             // the task releases an id it handed over unacked.
             // Close first: a send racing this drain is then either seen
-            // here or rejected, which makes the task log it.
+            // here or rejected, which makes the task log it. The ack end is
+            // kept until the drain: a drained failure is acked in the same
+            // step that takes it (the task logs one nobody took).
             answer_rx.close();
             let queued = answer_rx.try_recv();
             drop(answer_rx);
-            if let Ok(SubscribeAnswer::Failed(e)) = queued { yield E::Failed(ews_error_to_account_error(e, GraphErrorContext::ews(AccountOperation::PushSubscribe))); return; }
+            if let Ok(SubscribeAnswer::Failed(e)) = queued {
+                let _ = ack_tx.send(());
+                yield E::Failed(ews_error_to_account_error(e, GraphErrorContext::ews(AccountOperation::PushSubscribe)));
+                return;
+            }
+            drop(ack_tx);
             yield E::Ended(End::Stopped);
             return;
         };
@@ -328,14 +465,19 @@ fn ews_session<E: EwsExecute + Send + Sync + 'static>(
             Ok(SubscribeAnswer::Subscribed(id)) => id,
             Ok(SubscribeAnswer::Stopped) => { yield E::Ended(End::Stopped); return; }
             Ok(SubscribeAnswer::Reconfigure) => { yield E::Ended(End::Reconfigure); return; }
-            Ok(SubscribeAnswer::Failed(e)) => { yield E::Failed(ews_error_to_account_error(e, GraphErrorContext::ews(AccountOperation::PushSubscribe))); return; }
+            Ok(SubscribeAnswer::Failed(e)) => {
+                // Taken: acked in the same step, so the task does not log it.
+                let _ = ack_tx.send(());
+                yield E::Failed(ews_error_to_account_error(e, GraphErrorContext::ews(AccountOperation::PushSubscribe)));
+                return;
+            }
             Err(_) => { yield E::Failed(ews_error_to_account_error(EwsError::Internal("the EWS Subscribe task ended without an answer".into()), GraphErrorContext::ews(AccountOperation::PushSubscribe))); return; }
         };
         // Ack in the same synchronous step that took the id, and guard it
         // before the next await: no drop point between "received" and owned.
         let _ = ack_tx.send(());
         let _live = LiveSubscription { account: account.clone(), id: id.clone() };
-        if stop.is_stopped() || account.shutdown.is_cancelled() { account.ews.release(&account.push_tasks, &id).await; yield E::Ended(End::Stopped); return; }
+        if stop.is_stopped() || account.shutdown.is_cancelled() { account.ews.release(&account.push_tasks, &id, ReleaseAuthority::Session).await; yield E::Ended(End::Stopped); return; }
         yield E::Established;
         let outcome = 'poll: loop {
             let body = build_get_streaming_events_request(&id, 30);
@@ -369,7 +511,7 @@ fn ews_session<E: EwsExecute + Send + Sync + 'static>(
             }
             yield E::Healthy;
         };
-        account.ews.release(&account.push_tasks, &id).await;
+        account.ews.release(&account.push_tasks, &id, ReleaseAuthority::Session).await;
         yield outcome;
     })
 }
@@ -416,16 +558,26 @@ async fn subscribe_task<E: EwsExecute + Send + Sync + 'static>(
         () = stop.stopped() => None,
         () = answer_tx.closed() => None,
     };
-    let Some(_turn) = turn else {
+    // Held until this task's disposition is done (dropped at its end), or
+    // handed to `fail_subscribe`, which frees it before its receipt wait.
+    let Some(turn) = turn else {
         let _ = answer_tx.send(SubscribeAnswer::Stopped);
         return;
     };
     // Free the mailbox slots this account no longer holds before taking
-    // another: an orphan left after the session's start-of-session scan (an
-    // abandoned Subscribe's failed Unsubscribe), and any release still in
-    // flight (joined through its shared claim, not sent twice).
+    // another: an orphan (a session dropped holding its id, an abandoned
+    // Subscribe's failed Unsubscribe), and any release still in flight
+    // (joined through its shared claim, not sent twice). This is the only
+    // place an open account retries orphans; it stops claiming old debt once
+    // close has begun, which re-runs retirement over every entry itself.
     for id in account.ews.unheld() {
-        account.ews.release(&account.push_tasks, &id).await;
+        if account.shutdown.is_cancelled() {
+            break;
+        }
+        account
+            .ews
+            .release(&account.push_tasks, &id, ReleaseAuthority::Counted)
+            .await;
     }
     // Read the union only now: the turn may have been held by an abandoned
     // Subscribe while registrations changed, and a stale folder list could
@@ -443,31 +595,6 @@ async fn subscribe_task<E: EwsExecute + Send + Sync + 'static>(
         let _ = answer_tx.send(SubscribeAnswer::Reconfigure);
         return;
     }
-    let id = match subscribe(ews.as_ref(), &scopes).await {
-        Ok(id) => id,
-        Err(error) => {
-            // A session that stopped meanwhile cannot surface the failure; an
-            // uncertain one may have left a subscription whose id nobody
-            // read, so it is logged rather than dropped silently.
-            if let Err(SubscribeAnswer::Failed(error)) =
-                answer_tx.send(SubscribeAnswer::Failed(error))
-            {
-                let error = ews_error_to_account_error(
-                    error,
-                    GraphErrorContext::ews(AccountOperation::PushSubscribe),
-                );
-                let telemetry = error.telemetry_fields();
-                tracing::warn!(
-                    target: "bifrost_graph::push",
-                    message_key = telemetry.message_key,
-                    recovery = telemetry.recovery_discriminant,
-                    "an EWS Subscribe failed after its session stopped; \
-                     an uncertain one may have left an unreadable subscription"
-                );
-            }
-            return;
-        }
-    };
     let transport = std::sync::Arc::clone(&ews);
     let releaser: EwsReleaser = std::sync::Arc::new(move |id| {
         let transport = std::sync::Arc::clone(&transport);
@@ -483,9 +610,35 @@ async fn subscribe_task<E: EwsExecute + Send + Sync + 'static>(
         }
         .boxed()
     });
+    let id = match subscribe(ews.as_ref(), &scopes).await {
+        Ok(id) => id,
+        Err(SubscribeFailure { error, ids }) => {
+            // Ids a refused response still named are live subscriptions:
+            // record every one and claim all their releases before awaiting
+            // any, holding the turn until they settle, so the next Subscribe
+            // never stacks beside them.
+            let releases: Vec<Completion> = ids
+                .into_iter()
+                .map(|id| {
+                    account
+                        .ews
+                        .record(id.clone(), std::sync::Arc::clone(&releaser));
+                    account
+                        .ews
+                        .release(&account.push_tasks, &id, ReleaseAuthority::Counted)
+                })
+                .collect();
+            futures::future::join_all(releases).await;
+            fail_subscribe(&account, &stop, answer_tx, ack_rx, turn, error).await;
+            return;
+        }
+    };
     let retired = account.ews.record(id.clone(), releaser);
     if retired || stop.is_stopped() || account.shutdown.is_cancelled() {
-        account.ews.release(&account.push_tasks, &id).await;
+        account
+            .ews
+            .release(&account.push_tasks, &id, ReleaseAuthority::Counted)
+            .await;
         let _ = answer_tx.send(SubscribeAnswer::Stopped);
         return;
     }
@@ -493,7 +646,10 @@ async fn subscribe_task<E: EwsExecute + Send + Sync + 'static>(
         .send(SubscribeAnswer::Subscribed(id.clone()))
         .is_err()
     {
-        account.ews.release(&account.push_tasks, &id).await;
+        account
+            .ews
+            .release(&account.push_tasks, &id, ReleaseAuthority::Counted)
+            .await;
         return;
     }
     let received = tokio::select! {
@@ -508,14 +664,95 @@ async fn subscribe_task<E: EwsExecute + Send + Sync + 'static>(
         () = stop.stopped() => false,
     };
     if !received {
-        account.ews.release(&account.push_tasks, &id).await;
+        account
+            .ews
+            .release(&account.push_tasks, &id, ReleaseAuthority::Counted)
+            .await;
     }
 }
 
+/// Hand a Subscribe failure to the session, and make sure it is not lost.
+///
+/// A `oneshot` send that succeeds is not receipt: a session dropped after
+/// the send but before its next poll discards the value unread. The session
+/// therefore acks a failure in the same step it takes it, and this logs the
+/// failure whenever no ack arrives (the send failed, the session went away,
+/// or stop or close won), so an uncertain Subscribe that may hold a mailbox
+/// slot under an unknown id always leaves a trace. A stop racing the session's
+/// own drain can log a failure the session also yields; that duplicate is
+/// accepted. The subscribe turn is released before the wait: the receipt is
+/// diagnostic, and the next Subscribe must not depend on an error being read.
+async fn fail_subscribe(
+    account: &GraphAccount,
+    stop: &bifrost_types::SessionStop,
+    answer_tx: tokio::sync::oneshot::Sender<SubscribeAnswer>,
+    ack_rx: tokio::sync::oneshot::Receiver<()>,
+    turn: tokio::sync::OwnedMutexGuard<()>,
+    error: EwsError,
+) {
+    drop(turn);
+    let unread = match answer_tx.send(SubscribeAnswer::Failed(error)) {
+        Err(SubscribeAnswer::Failed(error)) => Some(error),
+        Err(_) => None,
+        Ok(()) => {
+            let acked = tokio::select! {
+                biased;
+                ack = ack_rx => ack.is_ok(),
+                () = account.shutdown.cancelled() => false,
+                () = stop.stopped() => false,
+            };
+            if acked {
+                return;
+            }
+            None
+        }
+    };
+    let unread = unread.map(|error| {
+        ews_error_to_account_error(
+            error,
+            GraphErrorContext::ews(AccountOperation::PushSubscribe),
+        )
+    });
+    let telemetry = unread.as_ref().map(AccountError::telemetry_fields);
+    tracing::warn!(
+        target: "bifrost_graph::push",
+        message_key = telemetry.as_ref().map(|t| t.message_key),
+        recovery = telemetry.as_ref().map(|t| t.recovery_discriminant),
+        "an EWS Subscribe failure was never read by its session; a Subscribe whose \
+         answer was lost may hold a streaming subscription nobody can name"
+    );
+}
+
+/// A Subscribe that did not yield exactly one subscription.
+struct SubscribeFailure {
+    error: EwsError,
+    /// Every distinct subscription id the response named anyway, each a
+    /// live subscription the caller must release.
+    ids: Vec<String>,
+}
+
+impl From<EwsError> for SubscribeFailure {
+    fn from(error: EwsError) -> Self {
+        Self {
+            error,
+            ids: Vec::new(),
+        }
+    }
+}
+
+/// One Subscribe request; exactly one subscription id is a success.
+///
+/// The request is one `StreamingSubscriptionRequest`, which Exchange answers
+/// with one subscription. A response naming more than one (or one id twice)
+/// is refused rather than half-used: establishing push on the first would
+/// claim coverage the response has made ambiguous (the others may cover some
+/// of the folders), and an Outlook user is better served by a failed session
+/// the engine retries, with polling meanwhile, than by folders that silently
+/// never notify. Every id it named is returned for release.
 async fn subscribe<E: EwsExecute>(
     ews: &E,
     scopes: &[EwsSubscriptionScope],
-) -> Result<String, EwsError> {
+) -> Result<String, SubscribeFailure> {
     let body = build_subscribe_request(scopes.iter().map(|scope| scope.ews_folder_id.as_str()));
     let xml = ews
         .execute(
@@ -524,13 +761,27 @@ async fn subscribe<E: EwsExecute>(
             bifrost_net::ReplayPolicy::Never,
         )
         .await?;
-    let subscriptions = parse_subscribe_response(&xml)
+    let named = parse_subscribe_response(&xml)
         .map_err(|error| EwsError::MalformedXml(DiagnosticText::support_only(error)))?;
-    subscriptions.into_iter().next().ok_or_else(|| {
-        EwsError::MalformedXml(DiagnosticText::support_only(
+    let mut distinct: Vec<String> = Vec::new();
+    for id in &named {
+        if !distinct.contains(id) {
+            distinct.push(id.clone());
+        }
+    }
+    match named.len() {
+        1 => Ok(named.into_iter().next().expect("one id")),
+        0 => Err(EwsError::MalformedXml(DiagnosticText::support_only(
             "EWS Subscribe returned no StreamingSubscription".to_string(),
         ))
-    })
+        .into()),
+        n => Err(SubscribeFailure {
+            error: EwsError::MalformedXml(DiagnosticText::support_only(format!(
+                "EWS Subscribe returned {n} subscription ids for one request"
+            ))),
+            ids: distinct,
+        }),
+    }
 }
 
 async fn streaming_hints(

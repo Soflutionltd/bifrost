@@ -27,11 +27,14 @@
 //! - A lease is live only while it is not condemned AND its instance is still
 //!   alive, so a dropped, never-closed account cannot pin a row forever.
 //! - Every row-lifecycle network effect (create, attach recovery, renewal,
-//!   recreate) runs under one async exchange lock, held through its local
-//!   commit, inside a task the caller's cancellation cannot reach. A RELEASE
-//!   is the exception: it condemns the row under the exchange, DELETEs
-//!   without it, and retakes it only to forget the row, so a release the
-//!   engine stopped waiting for cannot hold up another account's subscribe.
+//!   recreate) runs under the lifecycle locks of the resources it touches,
+//!   held through its local commit, inside a task the caller's cancellation
+//!   cannot reach. Locks are per resource, so a slow create for one resource
+//!   never stalls row work on another; a transaction takes its whole set at
+//!   once, in sorted order. A RELEASE condemns the row under its lock and
+//!   claims its DELETE in the store's DELETE ledger; the DELETE itself runs
+//!   in its own task without any lock, and every other caller that meets the
+//!   same server id joins that attempt and its verdict.
 //! - Generations come from one counter that never resets, so a queued event
 //!   naming `(resource, generation)` can never match a later incarnation.
 //!
@@ -43,7 +46,7 @@
 //! `webhook.rs` (delete the verified orphan, create once more) is decided but
 //! not built.
 use bifrost_types::{AccountError, CursorScope, SubscriptionHandle};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::sync::{OwnedMutexGuard, watch};
@@ -145,6 +148,108 @@ struct StoreState {
     next_generation: u64,
     rows: BTreeMap<String, Row>,
     instances: HashMap<InstanceId, Weak<InstanceSink>>,
+    /// The DELETE ledger, keyed by server id: every release-shaped DELETE
+    /// (a release, a withdrawal, close's walk, a subscribe's prerequisite
+    /// DELETE of an unowned row, and a handle-only orphan id) goes through
+    /// one entry here, so concurrent callers share one attempt and its real
+    /// verdict instead of each sending their own.
+    deletes: HashMap<String, DeleteEntry>,
+    next_claim: u64,
+}
+
+/// What a server id in the DELETE ledger is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeleteTarget {
+    /// The id a row currently names. A failed DELETE leaves the row's
+    /// condemned leases as the debt, so the entry lives only while claimed.
+    Row(String),
+    /// An id no row holds: named by a handle from an earlier process. Its
+    /// debt has nowhere else to live, so a failed DELETE keeps the entry,
+    /// unclaimed, for any later release or close to retry.
+    Bare,
+}
+
+struct DeleteEntry {
+    target: DeleteTarget,
+    claim: Option<(u64, DeleteCompletion)>,
+}
+
+/// One DELETE attempt's verdict, shared by every caller that joined it.
+pub(crate) type DeleteCompletion =
+    futures::future::Shared<futures::future::BoxFuture<'static, Result<(), AccountError>>>;
+
+/// What a caller gets when it asks for a DELETE of a server id.
+pub(crate) enum DeleteTicket {
+    /// Another caller's attempt is in flight; await its verdict.
+    Join {
+        server_id: String,
+        done: DeleteCompletion,
+    },
+    /// This caller owns a fresh attempt and must run it (see
+    /// `OwnedDelete`).
+    Own(OwnedDelete),
+}
+
+impl DeleteTicket {
+    pub(crate) fn server_id(&self) -> &str {
+        match self {
+            Self::Join { server_id, .. } => server_id,
+            Self::Own(owned) => &owned.server_id,
+        }
+    }
+}
+
+/// A claimed DELETE attempt. Settles its ledger entry exactly once: through
+/// `settle`, or on drop (a task that panicked, or was dropped before its
+/// first poll) as a failure, so a joiner never waits on a claim nobody
+/// runs and the debt stays retryable.
+pub(crate) struct OwnedDelete {
+    store: Arc<WebhookStore>,
+    pub(crate) server_id: String,
+    claim: u64,
+    answer: Option<futures::channel::oneshot::Sender<Result<(), AccountError>>>,
+    done: DeleteCompletion,
+}
+
+impl OwnedDelete {
+    pub(crate) fn completion(&self) -> DeleteCompletion {
+        self.done.clone()
+    }
+
+    /// Test seam between the DELETE's answer and its settlement.
+    pub(crate) async fn pass_commit_gate(&self) {
+        self.store.pass_commit_gate().await;
+    }
+
+    pub(crate) fn settle(mut self, result: Result<(), AccountError>) {
+        self.finish(result);
+    }
+
+    fn finish(&mut self, result: Result<(), AccountError>) {
+        let Some(answer) = self.answer.take() else {
+            return;
+        };
+        self.store
+            .settle_delete(&self.server_id, self.claim, result.is_ok());
+        let _ = answer.send(result);
+    }
+}
+
+impl Drop for OwnedDelete {
+    fn drop(&mut self) {
+        self.finish(Err(abandoned_delete_error()));
+    }
+}
+
+fn abandoned_delete_error() -> AccountError {
+    crate::account::graph_error::into_account_error(
+        crate::error::GraphError::RuntimeFailure {
+            message: "a Graph webhook DELETE task ended without settling".to_string(),
+        },
+        crate::account::graph_error::GraphErrorContext::graph(
+            bifrost_types::AccountOperation::PushUnsubscribe,
+        ),
+    )
 }
 
 impl StoreState {
@@ -185,7 +290,10 @@ impl StoreState {
 
 /// The factory-shared row store. See the module doc.
 pub(crate) struct WebhookStore {
-    exchange: Arc<tokio::sync::Mutex<()>>,
+    /// One async lock per resource, held weakly so an unused resource's lock
+    /// goes away: lookup and upgrade happen under this one mutex, so a
+    /// waiter or holder always shares the identity a new locker finds.
+    locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     state: Mutex<StoreState>,
     next_instance: AtomicU64,
     /// Test seam: every commit that follows a network effect passes through
@@ -198,7 +306,7 @@ pub(crate) struct WebhookStore {
 impl Default for WebhookStore {
     fn default() -> Self {
         Self {
-            exchange: Arc::default(),
+            locks: Mutex::default(),
             state: Mutex::default(),
             next_instance: AtomicU64::new(1),
             #[cfg(test)]
@@ -207,12 +315,33 @@ impl Default for WebhookStore {
     }
 }
 
-/// Proof that the holder owns the store's exchange. Internal operations take
-/// it by reference, so only the owned-task entry points ever acquire it and
-/// nothing re-enters it.
-pub(crate) struct Exchange(#[allow(dead_code)] OwnedMutexGuard<()>);
+/// Proof that the holder owns the lifecycle locks of a set of resources.
+/// Internal row operations take it by reference and check (in debug builds)
+/// that the resource they touch is in the set, so only the owned-task entry
+/// points ever acquire locks and nothing re-enters one.
+///
+/// A transaction takes its whole set at once, in sorted order, so two
+/// transactions over overlapping sets cannot deadlock; nothing that holds a
+/// set acquires another.
+pub(crate) struct Exchange {
+    resources: std::collections::BTreeSet<String>,
+    _guards: Vec<OwnedMutexGuard<()>>,
+}
 
-/// The state of one row as a lifecycle step sees it under the exchange.
+impl Exchange {
+    pub(crate) fn covers(&self, resource: &str) -> bool {
+        self.resources.contains(resource)
+    }
+
+    fn check(&self, resource: &str) {
+        debug_assert!(
+            self.covers(resource),
+            "row step on {resource} without its lifecycle lock"
+        );
+    }
+}
+
+/// The state of one row as a lifecycle step sees it under the row's lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RowStatus {
     Absent,
@@ -242,8 +371,102 @@ impl WebhookStore {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) async fn exchange(&self) -> Exchange {
-        Exchange(Arc::clone(&self.exchange).lock_owned().await)
+    /// Take the lifecycle locks of `resources`, all of them, in sorted order.
+    pub(crate) async fn lock(&self, resources: impl IntoIterator<Item = String>) -> Exchange {
+        let resources: std::collections::BTreeSet<String> = resources.into_iter().collect();
+        let mutexes: Vec<Arc<tokio::sync::Mutex<()>>> = {
+            let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            resources
+                .iter()
+                .map(|resource| {
+                    if let Some(lock) = locks.get(resource).and_then(Weak::upgrade) {
+                        return lock;
+                    }
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(resource.clone(), Arc::downgrade(&lock));
+                    lock
+                })
+                .collect()
+        };
+        let mut guards = Vec::with_capacity(mutexes.len());
+        for mutex in mutexes {
+            guards.push(mutex.lock_owned().await);
+        }
+        Exchange {
+            resources,
+            _guards: guards,
+        }
+    }
+
+    /// Ask for a DELETE of `server_id`: join the attempt in flight, or claim
+    /// a fresh one. Called under the state lock by the planners below.
+    fn ticket(
+        self: &Arc<Self>,
+        state: &mut StoreState,
+        server_id: &str,
+        target: DeleteTarget,
+    ) -> DeleteTicket {
+        use futures::FutureExt;
+        if let Some(entry) = state.deletes.get_mut(server_id) {
+            if let Some((_, done)) = &entry.claim {
+                return DeleteTicket::Join {
+                    server_id: server_id.to_string(),
+                    done: done.clone(),
+                };
+            }
+            entry.target = target.clone();
+        }
+        state.next_claim += 1;
+        let claim = state.next_claim;
+        let (answer, verdict) = futures::channel::oneshot::channel();
+        let done = verdict
+            .map(|verdict| verdict.unwrap_or_else(|_| Err(abandoned_delete_error())))
+            .boxed()
+            .shared();
+        state.deletes.insert(
+            server_id.to_string(),
+            DeleteEntry {
+                target,
+                claim: Some((claim, done.clone())),
+            },
+        );
+        DeleteTicket::Own(OwnedDelete {
+            store: Arc::clone(self),
+            server_id: server_id.to_string(),
+            claim,
+            answer: Some(answer),
+            done,
+        })
+    }
+
+    /// Settle the claim `claim` on `server_id`, and only that claim. A
+    /// success forgets the row if it still names the id (a subscribe that
+    /// replaced it meanwhile installed a new id, which must stay) and any
+    /// bare debt; a failure leaves the debt where it lives (the row's
+    /// condemned leases, or the bare entry) for a later release or close.
+    fn settle_delete(&self, server_id: &str, claim: u64, ok: bool) {
+        let mut state = self.state();
+        let Some(entry) = state.deletes.get_mut(server_id) else {
+            return;
+        };
+        if entry.claim.as_ref().map(|(id, _)| *id) != Some(claim) {
+            return;
+        }
+        entry.claim = None;
+        let target = entry.target.clone();
+        if ok || matches!(target, DeleteTarget::Row(_)) {
+            state.deletes.remove(server_id);
+        }
+        if ok
+            && let DeleteTarget::Row(resource) = target
+            && state
+                .rows
+                .get(&resource)
+                .is_some_and(|row| row.server_id == server_id)
+        {
+            state.rows.remove(&resource);
+        }
     }
 
     #[cfg(test)]
@@ -271,7 +494,8 @@ impl WebhookStore {
         sink
     }
 
-    pub(crate) fn status(&self, _exchange: &Exchange, resource: &str) -> RowStatus {
+    pub(crate) fn status(&self, exchange: &Exchange, resource: &str) -> RowStatus {
+        exchange.check(resource);
         let state = self.state();
         match state.rows.get(resource) {
             None => RowStatus::Absent,
@@ -289,11 +513,12 @@ impl WebhookStore {
     /// transaction that created it, and cleanup debt if it never commits.
     pub(crate) fn insert_row(
         &self,
-        _exchange: &Exchange,
+        exchange: &Exchange,
         resource: String,
         server_id: String,
         expires_at: String,
     ) {
+        exchange.check(&resource);
         let mut state = self.state();
         let generation = state.generation();
         state.rows.insert(
@@ -311,7 +536,8 @@ impl WebhookStore {
 
     /// Forget a row whose server subscription is gone, with every lease on
     /// it: a condemned lease's debt is paid by the same DELETE.
-    pub(crate) fn remove_row(&self, _exchange: &Exchange, resource: &str) {
+    pub(crate) fn remove_row(&self, exchange: &Exchange, resource: &str) {
+        exchange.check(resource);
         self.state().rows.remove(resource);
     }
 
@@ -323,11 +549,12 @@ impl WebhookStore {
     /// gone.
     pub(crate) fn recover(
         &self,
-        _exchange: &Exchange,
+        exchange: &Exchange,
         resource: &str,
         server_id: Option<String>,
         expires_at: String,
     ) -> bool {
+        exchange.check(resource);
         let mut state = self.state();
         if !state.rows.contains_key(resource) {
             return false;
@@ -376,11 +603,14 @@ impl WebhookStore {
     /// A row recovered for this subscribe owes the new lease a gap too.
     pub(crate) fn commit_leases(
         &self,
-        _exchange: &Exchange,
+        exchange: &Exchange,
         sink: &InstanceSink,
         handle: &SubscriptionHandle,
         leases: Vec<(String, Vec<CursorScope>, bool)>,
     ) {
+        for (resource, _, _) in &leases {
+            exchange.check(resource);
+        }
         let mut state = self.state();
         let mut control = sink.scopes();
         for (resource, scopes, recovered) in leases {
@@ -413,21 +643,23 @@ impl WebhookStore {
 
     pub(super) fn lease(
         &self,
-        _exchange: &Exchange,
+        exchange: &Exchange,
         resource: &str,
         handle: &SubscriptionHandle,
     ) -> Option<Lease> {
+        exchange.check(resource);
         self.state().rows.get(resource)?.leases.get(handle).cloned()
     }
 
     pub(super) fn set_live_scopes(
         &self,
-        _exchange: &Exchange,
+        exchange: &Exchange,
         sink: &InstanceSink,
         handle: &SubscriptionHandle,
         resource: &str,
         scopes: Vec<CursorScope>,
     ) {
+        exchange.check(resource);
         if let Some(row) = self.state().rows.get_mut(resource) {
             let previous = row.leases.insert(
                 handle.clone(),
@@ -449,7 +681,8 @@ impl WebhookStore {
         sink.poke();
     }
 
-    pub(crate) fn server_id(&self, _exchange: &Exchange, resource: &str) -> Option<String> {
+    pub(crate) fn server_id(&self, exchange: &Exchange, resource: &str) -> Option<String> {
+        exchange.check(resource);
         self.state()
             .rows
             .get(resource)
@@ -457,6 +690,7 @@ impl WebhookStore {
     }
 
     /// Every resource `handle` holds a lease on, condemned or not.
+    #[cfg(test)]
     pub(crate) fn leased_by(&self, handle: &SubscriptionHandle) -> Vec<String> {
         self.state()
             .rows
@@ -481,13 +715,13 @@ impl WebhookStore {
         handles
     }
 
-    /// Phase one of a release, under the exchange and ONE state lock: if
-    /// another live lease holds the row, only `handle`'s lease goes and
-    /// `None` is returned. Otherwise every lease on the row is condemned and
-    /// the server id to DELETE is returned.
+    /// Phase one of a release, under the row's lifecycle lock and ONE state
+    /// lock: if another live lease holds the row, only `handle`'s lease goes
+    /// and `None` is returned. Otherwise every lease on the row is condemned
+    /// and a ticket for its DELETE is returned.
     ///
-    /// The DELETE then runs WITHOUT the exchange (a release the engine may no
-    /// longer be waiting for must not hold up the factory's other row work),
+    /// The DELETE then runs WITHOUT the lock (a release the engine may no
+    /// longer be waiting for must not hold up other row work on it),
     /// so the row has to be unattachable while it is in flight. Condemning
     /// EVERY lease is what makes it so: the row reads `Unowned`, so a
     /// subscribe deletes and replaces it rather than attaching; renewal and
@@ -501,22 +735,43 @@ impl WebhookStore {
     /// the mask (a withdrawal pass) re-checks it there and backs out of a
     /// restoration that won.
     ///
-    /// No DELETE claim is recorded: a second release (or close's walk) that
-    /// meets a row another release is already deleting sends its own DELETE.
-    /// That costs a redundant request, but every caller then holds its own
-    /// verdict; a claim that let the second caller skip reported success for
-    /// a DELETE that might still fail, and left a skipped close nothing to
-    /// retry.
+    /// The DELETE is claimed in the store's DELETE ledger: a second release,
+    /// close's walk, or a subscribe meeting a row whose DELETE is already in
+    /// flight JOINS that attempt and gets its real verdict, rather than
+    /// sending a redundant DELETE (which, serially in close's walk, spent
+    /// budget other rows needed) or skipping with a success it cannot vouch
+    /// for. A failed attempt clears its claim and leaves the condemned
+    /// leases, so a later release or close makes a fresh one.
+    ///
+    /// `skip` names server ids the caller has already attempted in this
+    /// pass (close's walk over two handles on one row): the lease is still
+    /// condemned, but no second attempt is started for it.
     pub(crate) fn begin_release(
-        &self,
-        _exchange: &Exchange,
+        self: &Arc<Self>,
+        exchange: &Exchange,
         resource: &str,
         handle: &SubscriptionHandle,
+        skip: &HashSet<String>,
         abandon: impl FnOnce() -> bool,
-    ) -> Option<String> {
+    ) -> Option<DeleteTicket> {
+        exchange.check(resource);
         let mut state = self.state();
+        self.begin_release_locked(&mut state, resource, handle, skip, abandon)
+    }
+
+    fn begin_release_locked(
+        self: &Arc<Self>,
+        state: &mut StoreState,
+        resource: &str,
+        handle: &SubscriptionHandle,
+        skip: &HashSet<String>,
+        abandon: impl FnOnce() -> bool,
+    ) -> Option<DeleteTicket> {
         let shared = {
             let row = state.rows.get(resource)?;
+            if !row.leases.contains_key(handle) {
+                return None;
+            }
             row.leases
                 .iter()
                 .any(|(other, lease)| other != handle && state.lease_live(lease))
@@ -530,18 +785,23 @@ impl WebhookStore {
             return None;
         }
         Self::condemn_all(row);
-        Some(row.server_id.clone())
+        let server_id = row.server_id.clone();
+        if skip.contains(&server_id) {
+            return None;
+        }
+        Some(self.ticket(state, &server_id, DeleteTarget::Row(resource.to_string())))
     }
 
     /// Phase one of `close()`'s sweep of a row nobody holds live: re-check,
     /// under the state lock, that no live lease and no lease of `closing`
-    /// holds it, condemn every lease, and return the server id to DELETE.
+    /// holds it, condemn every lease, and claim (or join) its DELETE.
     pub(crate) fn begin_sweep(
-        &self,
-        _exchange: &Exchange,
+        self: &Arc<Self>,
+        exchange: &Exchange,
         resource: &str,
         closing: InstanceId,
-    ) -> Option<String> {
+    ) -> Option<DeleteTicket> {
+        exchange.check(resource);
         let mut state = self.state();
         let eligible = {
             let row = state.rows.get(resource)?;
@@ -553,7 +813,40 @@ impl WebhookStore {
         }
         let row = state.rows.get_mut(resource)?;
         Self::condemn_all(row);
-        Some(row.server_id.clone())
+        let server_id = row.server_id.clone();
+        Some(self.ticket(
+            &mut state,
+            &server_id,
+            DeleteTarget::Row(resource.to_string()),
+        ))
+    }
+
+    /// A subscribe's prerequisite DELETE of a row nobody holds live: join the
+    /// attempt already in flight on its id, or claim one. `None` when the row
+    /// is no longer unowned (gone, or held live again).
+    pub(crate) fn begin_prerequisite_delete(
+        self: &Arc<Self>,
+        exchange: &Exchange,
+        resource: &str,
+    ) -> Option<DeleteTicket> {
+        exchange.check(resource);
+        let mut state = self.state();
+        let row = state.rows.get(resource)?;
+        if state.row_has_live_lease(row) {
+            return None;
+        }
+        // Condemn every lease first, as a release does: a lease that is merely
+        // not live (its scopes withdrawn) must not be restored onto a row
+        // whose DELETE may have taken effect on Graph even if its answer was
+        // lost. Its restoration then reacquires a row, with a gap.
+        let row = state.rows.get_mut(resource)?;
+        Self::condemn_all(row);
+        let server_id = row.server_id.clone();
+        Some(self.ticket(
+            &mut state,
+            &server_id,
+            DeleteTarget::Row(resource.to_string()),
+        ))
     }
 
     fn condemn_all(row: &mut Row) {
@@ -563,26 +856,142 @@ impl WebhookStore {
         }
     }
 
-    /// Phase three: the DELETE of `server_id` succeeded. Forget the row only
-    /// if it still names that id; a subscribe that replaced it while the
-    /// DELETE was in flight installed a new id, which must stay.
-    pub(crate) fn finish_release(&self, _exchange: &Exchange, resource: &str, server_id: &str) {
-        let mut state = self.state();
-        if state
-            .rows
-            .get(resource)
-            .is_some_and(|row| row.server_id == server_id)
-        {
-            state.rows.remove(resource);
-        }
+    /// Every resource a release of `handle` must lock: those it holds a lease
+    /// on, and those any account of the factory keeps an intent for under it
+    /// (a withdrawal pass may be re-acquiring one with no lease yet; a
+    /// reopened account may release its predecessor's handle).
+    pub(crate) fn release_set(&self, handle: &SubscriptionHandle) -> BTreeSet<String> {
+        let state = self.state();
+        Self::release_set_locked(&state, handle)
     }
 
-    /// Whether any row in the store currently names `server_id`.
-    pub(crate) fn holds_id(&self, _exchange: &Exchange, server_id: &str) -> bool {
-        self.state()
+    fn release_set_locked(state: &StoreState, handle: &SubscriptionHandle) -> BTreeSet<String> {
+        let mut set: BTreeSet<String> = state
             .rows
-            .values()
-            .any(|row| row.server_id == server_id)
+            .iter()
+            .filter(|(_, row)| row.leases.contains_key(handle))
+            .map(|(resource, _)| resource.clone())
+            .collect();
+        for sink in state.instances.values().filter_map(Weak::upgrade) {
+            if let Some(intent) = sink.scopes().intents.get(handle) {
+                set.extend(intent.keys().cloned());
+            }
+        }
+        set
+    }
+
+    /// Phase one of a handle release, in ONE state-lock acquisition: confirm
+    /// the held locks still cover every resource the handle touches (`None`
+    /// if the set grew: drop the locks and retry), revoke its intent on
+    /// every account, and plan its DELETEs.
+    ///
+    /// A handle with no lease is either managed (an intent whose rows were
+    /// all withdrawn: nothing to delete) or an orphan from an earlier
+    /// process, whose `bare` ids (decoded from the handle) are claimed in the
+    /// ledger unless a row in the store holds them, so a stale or forged
+    /// handle cannot tear down a row another lease renews.
+    pub(crate) fn plan_handle_release(
+        self: &Arc<Self>,
+        exchange: &Exchange,
+        handle: &SubscriptionHandle,
+        bare: Vec<String>,
+        skip: &HashSet<String>,
+    ) -> Option<Vec<DeleteTicket>> {
+        let mut state = self.state();
+        let needed = Self::release_set_locked(&state, handle);
+        if !needed.iter().all(|resource| exchange.covers(resource)) {
+            return None;
+        }
+        let mut managed = false;
+        for sink in state.instances.values().filter_map(Weak::upgrade) {
+            managed |= sink.scopes().intents.remove(handle).is_some();
+        }
+        let resources: Vec<String> = state
+            .rows
+            .iter()
+            .filter(|(_, row)| row.leases.contains_key(handle))
+            .map(|(resource, _)| resource.clone())
+            .collect();
+        if resources.is_empty() {
+            if managed {
+                return Some(Vec::new());
+            }
+            let tickets = bare
+                .into_iter()
+                .filter(|id| !skip.contains(id))
+                .filter_map(|id| self.bare_ticket_locked(&mut state, &id))
+                .collect();
+            return Some(tickets);
+        }
+        Some(
+            resources
+                .into_iter()
+                .filter_map(|resource| {
+                    self.begin_release_locked(&mut state, &resource, handle, skip, || false)
+                })
+                .collect(),
+        )
+    }
+
+    /// For close's walk: revoke every intent `handles` hold on any account,
+    /// and return, sorted, every resource one of them holds a lease on. The
+    /// walk runs after the account's withdrawal passes have finished (and
+    /// admits no new one), so nothing can re-acquire a row for these handles
+    /// once their intents are gone; it can then lock one resource at a time.
+    pub(crate) fn revoke_for_walk(&self, handles: &[SubscriptionHandle]) -> BTreeSet<String> {
+        let state = self.state();
+        for sink in state.instances.values().filter_map(Weak::upgrade) {
+            let mut control = sink.scopes();
+            for handle in handles {
+                control.intents.remove(handle);
+            }
+        }
+        state
+            .rows
+            .iter()
+            .filter(|(_, row)| handles.iter().any(|handle| row.leases.contains_key(handle)))
+            .map(|(resource, _)| resource.clone())
+            .collect()
+    }
+
+    fn bare_ticket_locked(
+        self: &Arc<Self>,
+        state: &mut StoreState,
+        server_id: &str,
+    ) -> Option<DeleteTicket> {
+        if state.rows.values().any(|row| row.server_id == server_id) {
+            return None;
+        }
+        Some(self.ticket(state, server_id, DeleteTarget::Bare))
+    }
+
+    /// Every bare id the ledger knows (pending debt or in flight), for
+    /// close's walk to claim or join.
+    pub(crate) fn bare_tickets(self: &Arc<Self>, skip: &HashSet<String>) -> Vec<DeleteTicket> {
+        let mut state = self.state();
+        let ids: Vec<String> = state
+            .deletes
+            .iter()
+            .filter(|(id, entry)| entry.target == DeleteTarget::Bare && !skip.contains(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.bare_ticket_locked(&mut state, &id))
+            .collect()
+    }
+
+    /// The bare ids the ledger keeps as debt, for tests.
+    #[cfg(test)]
+    pub(crate) fn bare_debt_for_tests(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .state()
+            .deletes
+            .iter()
+            .filter(|(_, entry)| entry.target == DeleteTarget::Bare)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// The rows this instance should renew: healthy, held live by one of its
@@ -620,15 +1029,16 @@ impl WebhookStore {
         out
     }
 
-    /// Re-read a snapshotted row under the exchange: same identity, still
+    /// Re-read a snapshotted row under its lock: same identity, still
     /// wanted by this instance, still healthy, and (by `due`) still due.
     pub(crate) fn still_due(
         &self,
-        _exchange: &Exchange,
+        exchange: &Exchange,
         instance: InstanceId,
         snapshot: &DueRow,
         due: impl FnOnce(&mut Row) -> bool,
     ) -> bool {
+        exchange.check(&snapshot.resource);
         let mut state = self.state();
         let wanted = state.rows.get(&snapshot.resource).is_some_and(|row| {
             row.server_id == snapshot.server_id
@@ -643,7 +1053,8 @@ impl WebhookStore {
     }
 
     /// Whether some live lease, of any instance, still holds the row.
-    pub(crate) fn wanted(&self, _exchange: &Exchange, resource: &str) -> bool {
+    pub(crate) fn wanted(&self, exchange: &Exchange, resource: &str) -> bool {
+        exchange.check(resource);
         let state = self.state();
         state
             .rows
@@ -652,7 +1063,8 @@ impl WebhookStore {
     }
 
     /// Whether the row still has the identity a recreate started from.
-    pub(crate) fn unchanged(&self, _exchange: &Exchange, snapshot: &DueRow) -> bool {
+    pub(crate) fn unchanged(&self, exchange: &Exchange, snapshot: &DueRow) -> bool {
+        exchange.check(&snapshot.resource);
         self.state()
             .rows
             .get(&snapshot.resource)
@@ -661,7 +1073,8 @@ impl WebhookStore {
             })
     }
 
-    pub(crate) fn renewed(&self, _exchange: &Exchange, snapshot: &DueRow, expires_at: String) {
+    pub(crate) fn renewed(&self, exchange: &Exchange, snapshot: &DueRow, expires_at: String) {
+        exchange.check(&snapshot.resource);
         if let Some(row) = self.state().rows.get_mut(&snapshot.resource)
             && row.generation == snapshot.generation
         {
@@ -671,7 +1084,8 @@ impl WebhookStore {
 
     /// Record a terminal verdict and owe it to every instance holding the
     /// row live, each of which attributes it to its own scopes at delivery.
-    pub(crate) fn terminate(&self, _exchange: &Exchange, snapshot: &DueRow, error: &AccountError) {
+    pub(crate) fn terminate(&self, exchange: &Exchange, snapshot: &DueRow, error: &AccountError) {
+        exchange.check(&snapshot.resource);
         let mut state = self.state();
         let Some(row) = state.rows.get(&snapshot.resource) else {
             return;
@@ -752,7 +1166,7 @@ impl WebhookStore {
     /// whose holders were dropped unclosed. Nobody will release them, so
     /// `close()` retries their DELETE. Rows `closing` has a lease on are left
     /// out: its own release attempts those.
-    pub(crate) fn unowned(&self, _exchange: &Exchange, closing: InstanceId) -> Vec<String> {
+    pub(crate) fn unowned(&self, closing: InstanceId) -> Vec<String> {
         let state = self.state();
         state
             .rows
@@ -851,15 +1265,6 @@ impl WebhookRegistry {
         let mut handles: Vec<_> = handles.into_iter().collect();
         handles.sort_by(|a, b| a.0.cmp(&b.0));
         handles
-    }
-
-    pub(super) fn forget_intent(&self, handle: &SubscriptionHandle) -> bool {
-        let state = self.store.state();
-        let mut managed = false;
-        for sink in state.instances.values().filter_map(Weak::upgrade) {
-            managed |= sink.scopes().intents.remove(handle).is_some();
-        }
-        managed
     }
 
     pub(super) fn remember_runtime(&self) {
