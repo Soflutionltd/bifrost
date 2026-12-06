@@ -8,6 +8,9 @@
 pub mod recurrence;
 pub mod recurrence_dates;
 pub use recurrence::{RecurrenceDay, RecurrenceRule, RecurrenceRuleError, RecurrenceUntil};
+pub use recurrence_dates::{
+    OccurrenceKey, OccurrenceKeyError, Period, PeriodEnd, RecurrenceDate, SeriesClock,
+};
 
 use crate::cursor::ProtocolKind;
 
@@ -52,8 +55,16 @@ pub struct Calendar {
     pub color: Option<String>,
     pub provenance: CalendarProvenance,
     pub is_default: bool,
+    /// The account user may create events in this calendar.
     pub can_create_events: bool,
+    /// The account user may update events in this calendar.
     pub can_update_events: bool,
+    /// The account user may delete events from this calendar. This is an
+    /// EVENT right: a provider's right to delete or rename the calendar
+    /// itself (JMAP `mayDelete`, for one) is a different permission and must
+    /// not be mapped here. A writer share that cannot delete the calendar can
+    /// still delete meetings in it, which is what an Outlook user who can edit
+    /// a team calendar expects.
     pub can_delete_events: bool,
 }
 
@@ -577,17 +588,32 @@ pub struct EventOrganizer {
     pub name: Option<String>,
 }
 
-/// Canonical recurrence payload. `rrule`, `rdate`, and `exdate` use
-/// RFC 5545 text forms; `rdate` and `exdate` hold parameter-free values in
-/// the forms [`recurrence_dates`] normalises to, and providers read and write
-/// them only through it. `recurrence_id` identifies an overridden
-/// occurrence using the provider's canonical string for that instance.
+/// Canonical recurrence payload. `rrule` is RFC 5545 RRULE text. `rdate`,
+/// `exdate` and `recurrence_id` are [`OccurrenceKey`]s: an occurrence's
+/// original start as a wall clock on the series clock (the zone the series'
+/// start names, its own offset for a zoneless explicit instant, floating
+/// otherwise), a bare date for an all-day occurrence. Every provider converts
+/// to and from that one form at its edge; [`recurrence_dates`] holds the
+/// rules. On an occurrence row, `recurrence_id` is still on its SERIES' clock,
+/// not on the clock of the occurrence's own (possibly moved) start.
+///
+/// A consumer expanding `rrule` must match generated slots against these keys
+/// on the same clock: in a spring-forward gap a written wall clock and the time
+/// after the gap name one instant (RFC 5545 s3.3.5).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EventRecurrence {
     pub rrule: Option<String>,
-    pub rdate: Vec<String>,
-    pub exdate: Vec<String>,
-    pub recurrence_id: Option<String>,
+    pub rdate: Vec<RecurrenceDate>,
+    pub exdate: Vec<OccurrenceKey>,
+    pub recurrence_id: Option<OccurrenceKey>,
+    /// The provider read recurrence dates it could not represent: a value was
+    /// dropped (malformed, an unresolvable zone, the second pass of a
+    /// fall-back hour), or two explicit keys name one instant; or this row is
+    /// an occurrence whose original start has no key on its series' clock, so
+    /// `recurrence_id` is absent though the row belongs to a series. The
+    /// recurrence data is then partial, and the source (`raw_ical` where the
+    /// provider has one) is authoritative. Ignored on writes.
+    pub incomplete: bool,
 }
 
 impl EventRecurrence {
@@ -688,9 +714,12 @@ impl EventRange {
                 .as_ref()
                 .is_some_and(|rule| !rule.is_empty())
             || !event.recurrence.rdate.is_empty()
+            || event.recurrence.incomplete
         {
             // UNTIL bounds occurrence starts, not ends; RDATE and overrides can
             // also extend a series. Comparing the master loses valid meetings.
+            // An incomplete recurrence may have lost the very RDATE that put
+            // it in the window.
             return true;
         }
         let instant = EventTime::resolved_instant;
@@ -1104,10 +1133,18 @@ mod tests {
         master.recurrence.rrule = Some("FREQ=DAILY;UNTIL=20260601T233000Z".to_string());
         assert!(range.admits(&master));
         master.recurrence.rrule = None;
-        master.recurrence.rdate.push("20260602T120000Z".to_string());
+        master
+            .recurrence
+            .rdate
+            .push(OccurrenceKey::DateTime("2026-06-02T12:00:00".parse().unwrap()).into());
         assert!(range.admits(&master));
         master.recurrence.rdate.clear();
-        master.recurrence.recurrence_id = Some("20260501T000000Z".to_string());
+        master.recurrence.incomplete = true;
+        assert!(range.admits(&master));
+        master.recurrence.incomplete = false;
+        master.recurrence.recurrence_id = Some(OccurrenceKey::DateTime(
+            "2026-05-01T00:00:00".parse().unwrap(),
+        ));
         assert!(!range.admits(&master));
     }
 }

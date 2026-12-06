@@ -305,6 +305,15 @@ impl CalDavAccount {
                     operation,
                     format!("CalDAV resource is not valid iCalendar: {}", parse.0),
                 ),
+                // The server's body: it does not establish that the requested
+                // occurrence is absent, so this is not `missing_event_error`.
+                EventProjectionError::UnrepresentableInstance => crate::client::parse_error(
+                    operation,
+                    "CalDAV resource holds a recurrence override whose RECURRENCE-ID \
+                     cannot be put on the series clock, or two overrides of one \
+                     occurrence"
+                        .to_string(),
+                ),
             };
             error
                 .into_builder()
@@ -3080,7 +3089,7 @@ mod tests {
         );
         let mut moved = recurring_event("2026-07-20T12:00:00Z", "2026-07-20T13:00:00Z", "");
         moved.recurrence.rrule = None;
-        moved.recurrence.recurrence_id = Some("20260602T120000Z".to_string());
+        moved.recurrence.recurrence_id = Some("2026-06-02T12:00:00".parse().unwrap());
         assert!(!window.admits(&moved));
         let kept = select_range_resource(&window, vec![master, moved.clone()]);
         assert_eq!(kept.len(), 2);

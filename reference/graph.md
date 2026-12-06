@@ -876,11 +876,23 @@ Projection includes subject, start/end and original timezone ids, exclusive
 local all-day dates, location, organizer, required/optional/resource attendees
 and response status, text body with preview fallback, UID/change key,
 cancellation, sensitivity and free/busy status. Occurrence and exception
-`OriginalStart` is preserved in `EventRecurrence::recurrence_id`; a missing
-original start refuses parsing rather than inventing a different identity.
+`OriginalStart` becomes `EventRecurrence::recurrence_id` as the shared key on
+the clock the item's start projects to (its `StartTimeZone`), an all-day one
+the date there; a missing original start refuses parsing rather than inventing
+a different identity.
 Expanded instances do not carry a master RRULE. All-day UTC boundaries are
 converted into the supplied item zone before taking their dates; an unresolved
 all-day zone is refused rather than shifted silently.
+
+On the REST lanes an occurrence's `originalStart` (an instant) becomes
+`recurrence_id` as the shared key (`reference/types.md`, "Recurrence date
+keys") on the clock the row's projected start is on: UTC under the read's
+`Prefer`, the zone Graph sent on the Search path, which sends none. That is
+the clock the series' master projects to on the same lane. An all-day
+occurrence is the date its original start falls on in `originalStartTimeZone`
+(now in the `$select`), since read in UTC a midnight east of UTC names the day
+before; the start's clock stands in when that zone does not resolve. An
+instant with no key leaves `recurrence_id` absent with a warning.
 
 Create, update, delete and RSVP refuse `Unsupported(operation)` before any
 request for a tagged public id, including a REST event patch targeting a
@@ -2714,10 +2726,15 @@ mailboxes is likewise unverified.
 
 An acknowledged move reports `MutationSuccess::Moved` under the original
 batch key. A replacement is the returned EWS id qualified with a public
-destination, or translated ewsId to restId in a mailbox destination and
-owner-qualified. A missing or unusable returned id, or a failed back
-translation, leaves `replacement: None`: the acknowledgment never depends on
-the optional correlation. A missing or contradictory verdict remains uncertain
+destination, or in a mailbox destination converted to its REST id locally and
+owner-qualified. The conversion is Microsoft's client-side one (Office.js
+`convertToRestId`): the same bytes in the base64url-like alphabet, `/` to `-`
+and `+` to `_`, case, length and `=` padding kept; Graph's default `restId`
+format is that format. It is applied only to strict standard base64 (canonical
+padding, zero unused bits). It replaces a post-move `translateExchangeIds`
+call, which put a network await between the acknowledgment and the outcome's
+release. A missing or unusable returned id leaves `replacement: None`: the
+acknowledgment never depends on the optional correlation. A missing or contradictory verdict remains uncertain
 because the source id cannot identify the resulting item. Move
 `ErrorItemNotFound` alone fails the item because it does not independently
 establish source absence. Outlook users expect an unavailable destination to
@@ -2798,14 +2815,12 @@ release takes the chunk's byte tally, so the batches sum to the chunk's
 traffic. Pinned by `a_dropped_bulk_stream_keeps_every_acknowledged_ews_verdict`
 and `a_dropped_bulk_move_keeps_the_envelope_answers_released_before_the_probe`.
 
-Two losses remain. A request still in flight has no decoded verdict, and its
-target is honestly unconfirmed. And an EWS move landing in a Graph mailbox
-translates the returned EWS id to the destination REST id after Exchange
-acknowledged the move; the verdict and its replacement are one outcome, so a
-drop during that translation loses the acknowledged move. Releasing the
-verdict first would mean giving up the bulk lane's destination correlation,
-which only the owner can rule away; no non-network conversion from a
-`MoveItem` EWS id to a Graph REST id is documented.
+One loss remains: a request still in flight has no decoded verdict, and its
+target is honestly unconfirmed. An EWS move landing in a Graph mailbox keeps
+both its acknowledgment and its destination correlation, because the returned
+EWS id is converted to the REST id locally (see the move paragraph above), so
+no request sits between the acknowledgment and the release. An Outlook user
+expects a confirmed move reported as moved, and the correlation is kept.
 
 ## PIM primitives
 

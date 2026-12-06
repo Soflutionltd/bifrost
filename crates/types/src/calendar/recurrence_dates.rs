@@ -1,47 +1,352 @@
-//! RDATE / EXDATE values <-> the shared [`EventRecurrence`] lists, and the
-//! RFC 5545 duration arithmetic a period and a VEVENT end share.
+//! Recurrence date keys: the one syntax and clock every provider puts
+//! [`EventRecurrence::rdate`], [`EventRecurrence::exdate`] and
+//! [`EventRecurrence::recurrence_id`] in, and the RFC 5545 duration arithmetic
+//! a period and a VEVENT end share.
 //!
-//! [`EventRecurrence::rdate`] and [`EventRecurrence::exdate`] hold bare RFC 5545
-//! values with no parameters. A provider that reads iCalendar content lines
-//! normalises each value through this module to a form that keeps its meaning
-//! without a parameter, and its writer restores the one parameter a bare value
-//! cannot imply. Every provider applies the same rules, so an event reads the
-//! same through any of them:
+//! # The key
 //!
-//! - A zoned date-time (`TZID=`) is resolved to the UTC instant it names
-//!   (`YYYYMMDDTHHMMSSZ`). RFC 5545 allows UTC values on a zoned series and an
-//!   occurrence is identified by its instant, so an exclusion still names the
-//!   same meeting after a read and a later write. A fold takes the earlier
-//!   instant and a gap the pre-transition offset (jiff's `compatible`), the
-//!   RFC 5545 date-time rule.
-//! - A date (`VALUE=DATE`, eight digits) stays a bare date and is written back
-//!   as `;VALUE=DATE:`; without the parameter a server reads a malformed
-//!   date-time.
-//! - A period (`VALUE=PERIOD`, RDATE only) keeps both ends, resolved like a
-//!   date-time, and must run forwards. A duration end with a nominal (day or
-//!   week) part under a zone becomes an explicit UTC end, because a UTC start
-//!   plus `P1D` is 24 hours where the zone's day across a DST change is 23 or
-//!   25. An exact duration is carried as written.
-//! - UTC and floating values are kept as they are.
+//! An occurrence is named by its original start as a wall clock on the
+//! SERIES CLOCK, the clock of the series' start ([`SeriesClock::of_start`]):
+//! its named zone when the start names one, the start's own numeric offset
+//! when it is an explicit instant with no zone, floating otherwise. An
+//! all-day occurrence is a bare date. [`OccurrenceKey`] carries it typed, and
+//! spells it as the shared `EventTime` does (`2026-06-03`,
+//! `2026-06-03T09:00:00`). A wall clock follows the series: an RRULE expands
+//! on the start's wall clock, so a key on that clock keeps naming the same
+//! slot when the series moves to another zone, where an instant would not.
+//! JSCalendar keys overrides the same way (RFC 8984 s4.3.5), and the ruling
+//! that settled this asked for exactly that shape.
 //!
-//! A value that cannot be normalised is DROPPED, never guessed: a value type
-//! the property does not allow, a malformed or empty member. Zone lookup is
-//! the provider's (each has its own alias table and tzdb), and a `TZID` it
-//! cannot resolve drops the line's values the same way: guessing it as
-//! floating would read it in the viewer's zone and can name a different
-//! occurrence. A provider that replaces a whole recurrence from its projection
-//! must refuse to do so over a read that dropped anything, since the
-//! replacement would silently delete the dropped exclusion and an
-//! Outlook-style user who only changed the repeat rule would see the meeting
-//! they cancelled come back.
+//! Each provider converts at its own edge: a line value in UTC or another
+//! zone is taken to the instant it names and then to the series clock
+//! ([`SeriesClock::key_of_instant`]); a value in the series' own zone keeps
+//! its written wall clock without resolving the zone at all, so a zone only
+//! the resource's VTIMEZONE defines still reads; a floating value is read as
+//! a series-local wall clock; a date stays a date. A writer converts the other
+//! way, from the clock the caller's start names to the clock the provider
+//! writes the start in ([`SeriesClock::rekey`]); the two differ only when a
+//! provider writes a zoneless explicit-offset start in UTC.
+//!
+//! # What cannot be represented
+//!
+//! A value that cannot be put on the series clock is DROPPED and the
+//! recurrence is marked [`EventRecurrence::incomplete`], never guessed:
+//! a malformed member, a value type the property does not allow, a zone the
+//! provider cannot resolve, and an instant whose wall clock does not name it
+//! back (the second pass of a fall-back hour: RFC 5545 s3.3.5 resolves a
+//! repeated wall clock to the first pass). Two distinct date-time keys of one
+//! series that name the same instant (a written spring-forward gap time and
+//! the time after the gap) also mark it incomplete ([`aliased_keys`]), since a
+//! consumer matching keys would keep an occurrence the source excludes. A
+//! provider that replaces a whole recurrence from its projection must refuse
+//! to do so over a read that dropped anything: the replacement would delete
+//! the dropped exclusion, and an Outlook-style user who only changed the
+//! repeat rule would see the meeting they cancelled come back.
 //!
 //! [`EventRecurrence`]: super::EventRecurrence
 //! [`EventRecurrence::rdate`]: super::EventRecurrence::rdate
 //! [`EventRecurrence::exdate`]: super::EventRecurrence::exdate
+//! [`EventRecurrence::recurrence_id`]: super::EventRecurrence::recurrence_id
+//! [`EventRecurrence::incomplete`]: super::EventRecurrence::incomplete
+
+use std::fmt;
 
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{Offset, TimeZone};
 use jiff::{SignedDuration, Span, Timestamp};
+
+use super::{EventTime, EventTimeKind};
+
+/// One occurrence of a series, by its original start on the series clock
+/// (see the module doc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum OccurrenceKey {
+    /// An all-day occurrence.
+    Date(Date),
+    /// A timed occurrence's wall clock on the series clock.
+    DateTime(DateTime),
+}
+
+impl fmt::Display for OccurrenceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Date(date) => date.fmt(f),
+            Self::DateTime(datetime) => datetime.fmt(f),
+        }
+    }
+}
+
+/// A key spelled as [`OccurrenceKey`]'s `Display` writes it: `YYYY-MM-DD` or
+/// `YYYY-MM-DDTHH:MM:SS` (fractional seconds allowed), nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("expected a date (YYYY-MM-DD) or a local date-time (YYYY-MM-DDTHH:MM:SS)")]
+pub struct OccurrenceKeyError;
+
+impl std::str::FromStr for OccurrenceKey {
+    type Err = OccurrenceKeyError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let well_formed = value.is_ascii()
+            && value.get(4..5) == Some("-")
+            && value.get(7..8) == Some("-")
+            && (value.len() == 10
+                || (value.get(10..11) == Some("T")
+                    && value.get(13..14) == Some(":")
+                    && value.get(16..17) == Some(":")
+                    && value.len() >= 19));
+        if !well_formed {
+            return Err(OccurrenceKeyError);
+        }
+        if value.len() == 10 {
+            return value
+                .parse()
+                .map(Self::Date)
+                .map_err(|_| OccurrenceKeyError);
+        }
+        value
+            .parse()
+            .map(Self::DateTime)
+            .map_err(|_| OccurrenceKeyError)
+    }
+}
+
+/// One member of [`EventRecurrence::rdate`]: an added occurrence, or an
+/// RFC 5545 period (an added occurrence with its own length).
+///
+/// [`EventRecurrence::rdate`]: super::EventRecurrence::rdate
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecurrenceDate {
+    Occurrence(OccurrenceKey),
+    Period(Period),
+}
+
+impl From<OccurrenceKey> for RecurrenceDate {
+    fn from(key: OccurrenceKey) -> Self {
+        Self::Occurrence(key)
+    }
+}
+
+impl fmt::Display for RecurrenceDate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Occurrence(key) => key.fmt(f),
+            Self::Period(period) => period.fmt(f),
+        }
+    }
+}
+
+/// An RDATE period: a start on the series clock and an end that runs
+/// forwards from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Period {
+    pub start: DateTime,
+    pub end: PeriodEnd,
+}
+
+impl fmt::Display for Period {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.start, self.end)
+    }
+}
+
+/// A period's end: a wall clock on the series clock, or a duration from the
+/// start (a nominal day part runs on the series' wall clock, RFC 5545
+/// s3.3.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PeriodEnd {
+    At(DateTime),
+    Duration(RfcDuration),
+}
+
+impl fmt::Display for PeriodEnd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::At(end) => end.fmt(f),
+            Self::Duration(duration) => duration.fmt(f),
+        }
+    }
+}
+
+/// The clock a series' keys are on (see the module doc).
+///
+/// `name` is the zone the series' start names, as the provider spells it;
+/// `zone` the rules the provider resolved for it, when it could. A zoneless
+/// explicit-offset start has a fixed-offset `zone` and no name; a floating or
+/// zoneless all-day start has neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeriesClock {
+    name: Option<String>,
+    zone: Option<TimeZone>,
+}
+
+impl SeriesClock {
+    /// A floating clock: keys are wall clocks read in the viewer's zone.
+    #[must_use]
+    pub fn floating() -> Self {
+        Self {
+            name: None,
+            zone: None,
+        }
+    }
+
+    /// The clock of a named zone, with the rules the provider resolved for
+    /// that name (`None` when it could not).
+    #[must_use]
+    pub fn named(name: impl Into<String>, zone: Option<TimeZone>) -> Self {
+        Self {
+            name: Some(name.into()),
+            zone,
+        }
+    }
+
+    /// A fixed-offset clock with no zone name. `Offset::UTC` is the UTC clock.
+    #[must_use]
+    pub fn fixed(offset: Offset) -> Self {
+        Self {
+            name: None,
+            zone: Some(TimeZone::fixed(offset)),
+        }
+    }
+
+    /// The clock of a series whose start is `start`. The named zone governs
+    /// when there is one (`09:00+01:00` annotated `Europe/Oslo` is on the Oslo
+    /// clock); `resolve` is the provider's lookup for that name. A zoneless
+    /// explicit instant is on its own numeric offset's clock. Anything else
+    /// (floating, a zoneless date, an unusable value) is floating.
+    pub fn of_start(start: &EventTime, resolve: impl FnOnce(&str) -> Option<TimeZone>) -> Self {
+        if let Some(name) = start.timezone().filter(|name| !name.is_empty()) {
+            let zone = resolve(name);
+            return Self::named(name, zone);
+        }
+        if let (EventTimeKind::Offset(at), Some(local)) = (start.kind(), start.local_datetime()) {
+            let offset = Offset::UTC
+                .to_timestamp(local)
+                .ok()
+                .map(|wall| wall.duration_since(at).as_secs())
+                .and_then(|seconds| i32::try_from(seconds).ok())
+                .and_then(|seconds| Offset::from_seconds(seconds).ok());
+            if let Some(offset) = offset {
+                return Self::fixed(offset);
+            }
+        }
+        Self::floating()
+    }
+
+    /// The zone name, when the start named one.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// The resolved rules, when there are any.
+    #[must_use]
+    pub fn zone(&self) -> Option<&TimeZone> {
+        self.zone.as_ref()
+    }
+
+    /// Whether this is the UTC clock with no zone name: the clock a writer
+    /// spells with a `Z` suffix.
+    #[must_use]
+    pub fn is_unnamed_utc(&self) -> bool {
+        self.name.is_none()
+            && self
+                .zone
+                .as_ref()
+                .is_some_and(|zone| zone.to_fixed_offset().ok() == Some(Offset::UTC))
+    }
+
+    /// Whether keys on `self` and on `other` are the same wall clocks with no
+    /// conversion: the same zone name, both floating, or the same fixed
+    /// offset.
+    #[must_use]
+    pub fn same_clock(&self, other: &Self) -> bool {
+        match (&self.name, &other.name) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => match (&self.zone, &other.zone) {
+                (None, None) => true,
+                (Some(left), Some(right)) => {
+                    left.to_fixed_offset().ok().is_some()
+                        && left.to_fixed_offset().ok() == right.to_fixed_offset().ok()
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The instant a wall clock on this clock names, compatibly resolved (a
+    /// fold takes the earlier pass, a gap the pre-transition offset).
+    #[must_use]
+    pub fn instant_of(&self, wall: DateTime) -> Option<Timestamp> {
+        resolve(self.zone.as_ref()?, wall)
+    }
+
+    /// The wall clock on this clock that names `at`, only when it names it
+    /// back: the second pass of a fall-back hour has no key of its own.
+    #[must_use]
+    pub fn key_of_instant(&self, at: Timestamp) -> Option<DateTime> {
+        let zone = self.zone.as_ref()?;
+        let wall = zone.to_datetime(at);
+        (resolve(zone, wall) == Some(at)).then_some(wall)
+    }
+
+    /// `key`, a key on this clock, as the key on `to` naming the same
+    /// occurrence. Dates do not move. `None` when the clocks differ and either
+    /// cannot resolve, or the instant has no key of its own on `to`.
+    #[must_use]
+    pub fn rekey(&self, key: OccurrenceKey, to: &Self) -> Option<OccurrenceKey> {
+        match key {
+            OccurrenceKey::Date(_) => Some(key),
+            OccurrenceKey::DateTime(_) if self.same_clock(to) => Some(key),
+            OccurrenceKey::DateTime(wall) => to
+                .key_of_instant(self.instant_of(wall)?)
+                .map(OccurrenceKey::DateTime),
+        }
+    }
+
+    fn rekey_wall(&self, wall: DateTime, to: &Self) -> Option<DateTime> {
+        match self.rekey(OccurrenceKey::DateTime(wall), to)? {
+            OccurrenceKey::DateTime(wall) => Some(wall),
+            OccurrenceKey::Date(_) => None,
+        }
+    }
+}
+
+/// Whether two distinct date-time keys among `keys` name the same instant on
+/// `clock` (a written spring-forward gap time and the time after the gap).
+/// A recurrence holding such a pair is incomplete: a consumer matching keys
+/// would keep an occurrence the source excludes, or show one occurrence
+/// twice. Without resolvable rules nothing can alias.
+pub fn aliased_keys<'a>(
+    clock: &SeriesClock,
+    keys: impl IntoIterator<Item = &'a OccurrenceKey>,
+) -> bool {
+    let mut seen = std::collections::HashMap::new();
+    for key in keys {
+        let OccurrenceKey::DateTime(wall) = key else {
+            continue;
+        };
+        let Some(at) = clock.instant_of(*wall) else {
+            return false;
+        };
+        if seen.insert(at, *wall).is_some_and(|other| other != *wall) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The keys of every member of an `rdate` list: an occurrence's key and a
+/// period's start.
+pub fn rdate_keys(rdate: &[RecurrenceDate]) -> impl Iterator<Item = OccurrenceKey> + '_ {
+    rdate.iter().map(|date| match date {
+        RecurrenceDate::Occurrence(key) => *key,
+        RecurrenceDate::Period(period) => OccurrenceKey::DateTime(period.start),
+    })
+}
 
 /// Which recurrence-date property a line carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,22 +402,33 @@ impl DateValueType {
     }
 }
 
-/// One member of a line's value list, normalised to a parameter-free RFC 5545
-/// value (see the module doc), or `None` when it must be dropped. `zone` is
-/// the line's resolved `TZID`; `None` means the line named none. An empty
-/// member is a drop.
+/// The basis an iCalendar line states for its values: the `TZID` it names
+/// (the provider's spelling, compared with the series clock's name, and the
+/// rules the provider resolved for it), or none.
+#[derive(Clone, Copy, Debug)]
+pub struct LineZone<'a> {
+    pub name: &'a str,
+    pub zone: Option<&'a TimeZone>,
+}
+
+/// One member of an iCalendar RDATE / EXDATE / RECURRENCE-ID value list, put
+/// on `series` (see the module doc), or `None` when it must be dropped. An
+/// empty member is a drop.
 #[must_use]
-pub fn normalise_value(
+pub fn read_value(
     property: DateProperty,
     value_type: DateValueType,
-    zone: Option<&TimeZone>,
+    tzid: Option<LineZone<'_>>,
+    series: &SeriesClock,
     value: &str,
-) -> Option<String> {
+) -> Option<RecurrenceDate> {
     if let Some((start, end)) = value.split_once('/') {
         // A period is RDATE only, declared or not.
         let allowed = property == DateProperty::Rdate
             && matches!(value_type, DateValueType::Period | DateValueType::Inferred);
-        return allowed.then(|| normalise_period(start, end, zone))?;
+        return allowed
+            .then(|| read_period(start, end, tzid, series))?
+            .map(RecurrenceDate::Period);
     }
     if value_type == DateValueType::Period {
         return None;
@@ -121,8 +437,7 @@ pub fn normalise_value(
         if !matches!(value_type, DateValueType::Date | DateValueType::Inferred) {
             return None;
         }
-        parse_date(value)?;
-        return Some(value.to_owned());
+        return Some(OccurrenceKey::Date(parse_date(value)?).into());
     }
     if !matches!(
         value_type,
@@ -130,27 +445,100 @@ pub fn normalise_value(
     ) {
         return None;
     }
+    read_wall(value, tzid, series).map(|wall| OccurrenceKey::DateTime(wall).into())
+}
+
+/// One date-time on the series clock.
+fn read_wall(value: &str, tzid: Option<LineZone<'_>>, series: &SeriesClock) -> Option<DateTime> {
     let (civil, utc) = parse_date_time(value)?;
     if utc {
-        return Some(value.to_ascii_uppercase());
+        return series.key_of_instant(Offset::UTC.to_timestamp(civil).ok()?);
     }
-    match zone {
-        Some(zone) => Some(utc_text(resolve(zone, civil)?)),
-        None => Some(value.to_owned()),
+    match tzid {
+        // The series' own zone: the written slot, unresolved.
+        Some(line) if series.name() == Some(line.name) => Some(civil),
+        Some(line) => series.key_of_instant(resolve(line.zone?, civil)?),
+        // Floating: a series-local wall clock.
+        None => Some(civil),
     }
 }
 
-/// Why [`write_lines`] refused a stored value.
+/// The clock a line's own values are on, for period arithmetic.
+fn line_clock(tzid: Option<LineZone<'_>>, utc: bool) -> SeriesClock {
+    match tzid {
+        _ if utc => SeriesClock::fixed(Offset::UTC),
+        Some(line) => SeriesClock::named(line.name, line.zone.cloned()),
+        None => SeriesClock::floating(),
+    }
+}
+
+fn read_period(
+    start: &str,
+    end: &str,
+    tzid: Option<LineZone<'_>>,
+    series: &SeriesClock,
+) -> Option<Period> {
+    let start_wall = read_wall(start, tzid, series)?;
+    let (start_civil, start_utc) = parse_date_time(start)?;
+    let source = line_clock(tzid, start_utc);
+    let end = if end.starts_with(['P', 'p', '+', '-']) {
+        let duration = RfcDuration::parse(end)?;
+        if duration.negative || duration.is_zero() {
+            return None;
+        }
+        if duration.days == 0 || source.same_clock(series) || source.zone().is_none() {
+            // Exact time is the same everywhere, and on the series' own clock
+            // (or a floating one) a nominal day means what it says.
+            PeriodEnd::Duration(duration)
+        } else {
+            // A nominal day runs on the line's clock: evaluate it there and
+            // carry the end as the wall clock it lands on.
+            let start_at = source.instant_of(start_civil)?;
+            let end_at = zoned_end(source.zone()?, start_at, &duration)?;
+            PeriodEnd::At(series.key_of_instant(end_at)?)
+        }
+    } else {
+        PeriodEnd::At(read_wall(end, tzid, series)?)
+    };
+    let period = Period {
+        start: start_wall,
+        end,
+    };
+    period_runs_forwards(&period, series).then_some(period)
+}
+
+fn period_runs_forwards(period: &Period, clock: &SeriesClock) -> bool {
+    match period.end {
+        // The fields are public, so each component's sign is checked too.
+        PeriodEnd::Duration(duration) => {
+            !duration.negative
+                && duration.days >= 0
+                && !duration.exact.is_negative()
+                && !duration.is_zero()
+        }
+        PeriodEnd::At(end) => match (clock.instant_of(period.start), clock.instant_of(end)) {
+            (Some(start), Some(end)) => end > start,
+            _ => end > period.start,
+        },
+    }
+}
+
+/// Why a writer refused a stored value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DateWriteRefusal {
-    /// A comma-packed list held an empty member.
-    EmptyMember,
-    /// A period in `exdate`: EXDATE has no PERIOD value type.
-    PeriodInExdate,
-    /// A value the reader would drop on the next fetch (malformed, a
-    /// backwards period, a fractional duration).
-    Malformed,
+    /// A period that does not run forwards.
+    BackwardsPeriod,
+    /// The key is on a clock the written start's clock cannot be converted
+    /// to or from (an unresolvable zone, or the second pass of a fall-back
+    /// hour that has no wall clock of its own on the written clock).
+    Unconvertible,
+    /// A key with a fractional second: iCalendar date-times are whole
+    /// seconds, and truncating could merge two keys or empty a period.
+    FractionalSecond,
+    /// The zone name holds a character no `TZID` parameter can carry (a
+    /// double quote or a control character).
+    UnwritableZone,
 }
 
 impl DateWriteRefusal {
@@ -158,91 +546,164 @@ impl DateWriteRefusal {
     #[must_use]
     pub fn reason(self) -> &'static str {
         match self {
-            Self::EmptyMember => "has an empty member",
-            Self::PeriodInExdate => "is a period, which EXDATE does not allow",
-            Self::Malformed => "is not a valid date, date-time or period",
+            Self::BackwardsPeriod => "is a period that does not run forwards",
+            Self::Unconvertible => "cannot be converted to the clock the event start is written in",
+            Self::FractionalSecond => "has a fractional second, which iCalendar cannot carry",
+            Self::UnwritableZone => "is on a zone whose name no TZID parameter can carry",
         }
     }
 }
 
-/// The content lines for one stored value of `property`. A stored string may
-/// be a comma-packed list, so it is split and each member written on its own
-/// line with the `VALUE` parameter its bare form cannot imply. The writer
-/// refuses anything its own reader would drop, so a value never reaches the
-/// server only to vanish from the next read.
-pub fn write_lines(property: DateProperty, packed: &str) -> Result<Vec<String>, DateWriteRefusal> {
+/// How a writer spells keys: the clock the provider writes the start in. A
+/// named clock is written with `TZID=`, the unnamed UTC clock with `Z`, a
+/// floating one bare. Any other unnamed fixed offset is written as UTC.
+fn spelled_clock(wire: &SeriesClock) -> SeriesClock {
+    if wire.name().is_none() && wire.zone().is_some() {
+        SeriesClock::fixed(Offset::UTC)
+    } else {
+        wire.clone()
+    }
+}
+
+/// The content line for one key under `name` (`RECURRENCE-ID`, or a
+/// one-value `RDATE` / `EXDATE`), converted from `keys` (the clock the
+/// caller's start names) to `wire` (the clock the start is written in).
+pub fn write_key(
+    name: &str,
+    key: OccurrenceKey,
+    keys: &SeriesClock,
+    wire: &SeriesClock,
+) -> Result<String, DateWriteRefusal> {
+    let wire = spelled_clock(wire);
+    match keys
+        .rekey(key, &wire)
+        .ok_or(DateWriteRefusal::Unconvertible)?
+    {
+        OccurrenceKey::Date(date) => Ok(format!("{name};VALUE=DATE:{}", ical_date(date))),
+        OccurrenceKey::DateTime(wall) => Ok(format!(
+            "{name}{}:{}",
+            tzid_param(&wire)?,
+            ical_wall(wall, &wire)?
+        )),
+    }
+}
+
+/// The content lines for an `rdate` or `exdate` list, one value per line,
+/// converted as [`write_key`] does. A period's nominal duration is carried as
+/// written on the same clock, and as the end it lands on otherwise.
+pub fn write_lines(
+    property: DateProperty,
+    values: &[RecurrenceDate],
+    keys: &SeriesClock,
+    wire: &SeriesClock,
+) -> Result<Vec<String>, DateWriteRefusal> {
     let name = property.name();
-    packed
-        .split(',')
-        .map(str::trim)
-        .map(|value| {
-            if value.is_empty() {
-                return Err(DateWriteRefusal::EmptyMember);
+    let spelled = spelled_clock(wire);
+    values
+        .iter()
+        .map(|value| match value {
+            RecurrenceDate::Occurrence(key) => write_key(name, *key, keys, wire),
+            RecurrenceDate::Period(period) => {
+                if !period_runs_forwards(period, keys) {
+                    return Err(DateWriteRefusal::BackwardsPeriod);
+                }
+                // `RfcDuration`'s fields are public, so a caller can build an
+                // exact part no RFC 5545 duration spells; its `Display` would
+                // truncate it (500 ms becomes `PT0S`).
+                if let PeriodEnd::Duration(duration) = period.end
+                    && duration.exact.subsec_nanos() != 0
+                {
+                    return Err(DateWriteRefusal::FractionalSecond);
+                }
+                let start = keys
+                    .rekey_wall(period.start, &spelled)
+                    .ok_or(DateWriteRefusal::Unconvertible)?;
+                let end = match period.end {
+                    PeriodEnd::Duration(duration)
+                        if duration.days == 0 || keys.same_clock(&spelled) =>
+                    {
+                        duration.to_string()
+                    }
+                    PeriodEnd::Duration(duration) => {
+                        let start_at = keys
+                            .instant_of(period.start)
+                            .ok_or(DateWriteRefusal::Unconvertible)?;
+                        let end_at = keys
+                            .zone()
+                            .and_then(|zone| zoned_end(zone, start_at, &duration))
+                            .ok_or(DateWriteRefusal::Unconvertible)?;
+                        ical_wall(
+                            spelled
+                                .key_of_instant(end_at)
+                                .ok_or(DateWriteRefusal::Unconvertible)?,
+                            &spelled,
+                        )?
+                    }
+                    PeriodEnd::At(end) => ical_wall(
+                        keys.rekey_wall(end, &spelled)
+                            .ok_or(DateWriteRefusal::Unconvertible)?,
+                        &spelled,
+                    )?,
+                };
+                Ok(format!(
+                    "{name};VALUE=PERIOD{}:{}/{end}",
+                    tzid_param(&spelled)?,
+                    ical_wall(start, &spelled)?
+                ))
             }
-            if value.contains('/') && property == DateProperty::Exdate {
-                return Err(DateWriteRefusal::PeriodInExdate);
-            }
-            if normalise_value(property, DateValueType::Inferred, None, value).is_none() {
-                return Err(DateWriteRefusal::Malformed);
-            }
-            Ok(if value.contains('/') {
-                format!("{name};VALUE=PERIOD:{value}")
-            } else if is_date(value) {
-                format!("{name};VALUE=DATE:{value}")
-            } else {
-                format!("{name}:{value}")
-            })
         })
         .collect()
 }
 
-/// One end of a period, in the time domain it can be compared in.
-enum PeriodEnd {
-    Instant(Timestamp),
-    Floating(DateTime),
-}
-
-fn period_end(text: &str, zone: Option<&TimeZone>) -> Option<(PeriodEnd, String)> {
-    let (civil, utc) = parse_date_time(text)?;
-    if utc {
-        let at = Offset::UTC.to_timestamp(civil).ok()?;
-        return Some((PeriodEnd::Instant(at), text.to_ascii_uppercase()));
-    }
-    match zone {
-        Some(zone) => {
-            let at = resolve(zone, civil)?;
-            Some((PeriodEnd::Instant(at), utc_text(at)))
-        }
-        None => Some((PeriodEnd::Floating(civil), text.to_owned())),
-    }
-}
-
-fn normalise_period(start: &str, end: &str, zone: Option<&TimeZone>) -> Option<String> {
-    let (start_at, start_text) = period_end(start, zone)?;
-    if end.starts_with(['P', 'p', '+', '-']) {
-        let duration = RfcDuration::parse(end)?;
-        if duration.negative || duration.is_zero() {
-            return None;
-        }
-        return match (start_at, zone) {
-            // A nominal part under a zone runs on the zone's wall clock; the
-            // UTC end written out keeps that length once the zone is gone.
-            (PeriodEnd::Instant(at), Some(zone)) if duration.days != 0 => {
-                let end = zoned_end(zone, at, &duration)?;
-                (end > at).then(|| format!("{start_text}/{}", utc_text(end)))
-            }
-            _ => Some(format!("{start_text}/{}", end.to_ascii_uppercase())),
-        };
-    }
-    let (end_at, end_text) = period_end(end, zone)?;
-    // The ends must be ordered in a shared time domain; a floating end against
-    // a UTC start (or the reverse) has none without a zone to resolve it.
-    let ordered = match (start_at, end_at) {
-        (PeriodEnd::Instant(start), PeriodEnd::Instant(end)) => end > start,
-        (PeriodEnd::Floating(start), PeriodEnd::Floating(end)) => end > start,
-        _ => false,
+/// `;TZID=zone` for a named clock, nothing otherwise, encoded as the
+/// `DTSTART` writers encode a parameter so the date lines name the same zone
+/// on reread: RFC 6868 caret escapes (`^` as `^^`, `"` as `^'`, a newline as
+/// `^n`), then double quotes around a value holding `:`, `;` or `,` (RFC 5545
+/// s3.2). Any other control character cannot be carried at all.
+fn tzid_param(clock: &SeriesClock) -> Result<String, DateWriteRefusal> {
+    let Some(zone) = clock.name() else {
+        return Ok(String::new());
     };
-    ordered.then(|| format!("{start_text}/{end_text}"))
+    // The same encoding bifrost-dav-core's `param_value` applies to DTSTART.
+    let mut encoded = String::with_capacity(zone.len());
+    let mut chars = zone.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '^' => encoded.push_str("^^"),
+            '"' => encoded.push_str("^'"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                encoded.push_str("^n");
+            }
+            '\n' => encoded.push_str("^n"),
+            '\t' => encoded.push(ch),
+            ch if ch.is_ascii_control() => return Err(DateWriteRefusal::UnwritableZone),
+            ch => encoded.push(ch),
+        }
+    }
+    Ok(if encoded.contains([':', ';', ',']) {
+        format!(";TZID=\"{encoded}\"")
+    } else {
+        format!(";TZID={encoded}")
+    })
+}
+
+fn ical_wall(wall: DateTime, clock: &SeriesClock) -> Result<String, DateWriteRefusal> {
+    if wall.subsec_nanosecond() != 0 {
+        return Err(DateWriteRefusal::FractionalSecond);
+    }
+    let text = wall.strftime("%Y%m%dT%H%M%S").to_string();
+    Ok(if clock.is_unnamed_utc() {
+        format!("{text}Z")
+    } else {
+        text
+    })
+}
+
+fn ical_date(date: Date) -> String {
+    date.strftime("%Y%m%d").to_string()
 }
 
 /// An RFC 5545 duration split the way section 3.3.6 reads it: `days` (weeks
@@ -267,9 +728,10 @@ impl RfcDuration {
     /// stays unambiguous and dropping the value would lose data: a week
     /// combined with days or a time part (`P1W2D`, `P1WT1H`; RFC 5545 makes
     /// the week form exclusive), and a skipped middle unit (`PT1H1S`; RFC 5545
-    /// wants `PT1H0M1S`). The writer passes these through as written. Fractions,
-    /// years and months are refused: they are not iCalendar, and a reader that
-    /// accepted them would store a value another client cannot read.
+    /// wants `PT1H0M1S`). The `Display` form is canonical RFC 5545 (weeks as
+    /// days, every time unit spelled). Fractions, years and months are
+    /// refused: they are not iCalendar, and a reader that accepted them would
+    /// store a value another client cannot read.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let upper = text.trim().to_ascii_uppercase();
@@ -344,6 +806,43 @@ impl RfcDuration {
         } else {
             self.exact
         }
+    }
+}
+
+impl fmt::Display for RfcDuration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.negative {
+            f.write_str("-")?;
+        }
+        f.write_str("P")?;
+        // The fields are public: an exact part is spelled even when `has_time`
+        // says none was written, so `Display` never drops a length.
+        let has_time = self.has_time || !self.exact.is_zero();
+        if self.days != 0 || !has_time {
+            write!(f, "{}D", self.days)?;
+        }
+        if has_time {
+            // RFC 5545 spells the units from the first non-zero one to the
+            // last without skipping any between (`PT1H0M1S`, not `PT1H1S`).
+            let seconds = self.exact.as_secs();
+            let parts = [
+                (seconds / 3600, 'H'),
+                ((seconds % 3600) / 60, 'M'),
+                (seconds % 60, 'S'),
+            ];
+            f.write_str("T")?;
+            let first = parts.iter().position(|(amount, _)| *amount != 0);
+            let last = parts.iter().rposition(|(amount, _)| *amount != 0);
+            match (first, last) {
+                (Some(first), Some(last)) => {
+                    for (amount, unit) in &parts[first..=last] {
+                        write!(f, "{amount}{unit}")?;
+                    }
+                }
+                _ => f.write_str("0S")?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -430,19 +929,36 @@ fn parse_date_time(value: &str) -> Option<(DateTime, bool)> {
     Some((date.to_datetime(time), utc))
 }
 
-fn utc_text(at: Timestamp) -> String {
-    Offset::UTC
-        .to_datetime(at)
-        .strftime("%Y%m%dT%H%M%SZ")
-        .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn duration(text: &str) -> Option<(bool, i64, i64, bool)> {
         RfcDuration::parse(text).map(|d| (d.negative, d.days, d.exact.as_secs(), d.has_time))
+    }
+
+    fn oslo() -> SeriesClock {
+        SeriesClock::named("Europe/Oslo", TimeZone::get("Europe/Oslo").ok())
+    }
+
+    fn key(text: &str) -> OccurrenceKey {
+        text.parse().unwrap()
+    }
+
+    fn read(series: &SeriesClock, tzid: Option<&str>, value: &str) -> Option<String> {
+        let zone = tzid.and_then(|name| TimeZone::get(name).ok());
+        let line = tzid.map(|name| LineZone {
+            name,
+            zone: zone.as_ref(),
+        });
+        read_value(
+            DateProperty::Rdate,
+            DateValueType::Inferred,
+            line,
+            series,
+            value,
+        )
+        .map(|value| value.to_string())
     }
 
     #[test]
@@ -459,89 +975,261 @@ mod tests {
         ] {
             assert_eq!(RfcDuration::parse(bad), None, "{bad:?}");
         }
+        for (text, canonical) in [("P1W2D", "P9D"), ("PT1H1S", "PT1H0M1S"), ("-P1D", "-P1D")] {
+            assert_eq!(RfcDuration::parse(text).unwrap().to_string(), canonical);
+        }
+        let built = RfcDuration {
+            negative: false,
+            days: 0,
+            exact: SignedDuration::from_secs(1),
+            has_time: false,
+        };
+        assert_eq!(built.to_string(), "PT1S");
     }
 
     #[test]
-    fn leap_second_clamps_and_past_sixty_drops() {
-        let plus_one = TimeZone::fixed(Offset::constant(1));
-        let value =
-            |text, zone| normalise_value(DateProperty::Exdate, DateValueType::Inferred, zone, text);
-        // Resolved through a zone, the clamp is visible in the instant.
+    fn keys_spell_like_event_times_and_parse_strictly() {
+        assert_eq!(key("2026-06-03").to_string(), "2026-06-03");
         assert_eq!(
-            value("20261231T235960", Some(&plus_one)).as_deref(),
-            Some("20261231T225959Z")
+            key("2026-06-03T09:00:00").to_string(),
+            "2026-06-03T09:00:00"
         );
-        assert_eq!(
-            value("20261231T235960Z", None).as_deref(),
-            Some("20261231T235960Z")
-        );
-        assert_eq!(value("20261231T235961Z", None), None);
-        assert_eq!(value("20261231T235999", None), None);
-        assert_eq!(value("20261231T235961", Some(&plus_one)), None);
-        assert_eq!(
-            RfcDuration::parse("P1WT1H").map(|d| (d.days, d.exact.as_secs())),
-            Some((7, 3600))
-        );
-        assert_eq!(
-            RfcDuration::parse("PT1H1S").map(|d| d.exact.as_secs()),
-            Some(3601)
-        );
-    }
-
-    #[test]
-    fn exdate_never_reads_a_period() {
-        for value_type in [DateValueType::Period, DateValueType::Inferred] {
-            assert_eq!(
-                normalise_value(
-                    DateProperty::Exdate,
-                    value_type,
-                    None,
-                    "20260501T090000Z/PT1H"
-                ),
-                None
-            );
+        for bad in [
+            "20260603",
+            "20260603T090000",
+            "2026-06-03T09:00:00Z",
+            "2026-06-03T09:00",
+            "2026-06-03 09:00:00",
+            "2026-02-30",
+            "",
+        ] {
+            assert!(bad.parse::<OccurrenceKey>().is_err(), "{bad:?}");
         }
     }
 
     #[test]
-    fn periods_must_run_forwards_and_be_icalendar() {
-        let value = |text| normalise_value(DateProperty::Rdate, DateValueType::Period, None, text);
-        assert!(value("20260501T090000Z/20260501T100000Z").is_some());
-        assert_eq!(value("20260501T100000Z/20260501T090000Z"), None);
-        assert_eq!(value("20260501T090000Z/PT0S"), None);
-        assert_eq!(value("20260501T090000Z/-PT1H"), None);
-        assert_eq!(value("20260501T090000Z/PT1.5H"), None);
-        assert_eq!(value("20260501T090000/20260501T100000Z"), None);
+    fn line_values_land_on_the_series_clock() {
+        let series = oslo();
+        // Winter and summer offsets differ; each UTC value converts on its date.
+        assert_eq!(
+            read(&series, None, "20260301T080000Z").as_deref(),
+            Some("2026-03-01T09:00:00")
+        );
+        assert_eq!(
+            read(&series, None, "20260701T070000Z").as_deref(),
+            Some("2026-07-01T09:00:00")
+        );
+        // Another zone goes through its instant.
+        assert_eq!(
+            read(&series, Some("America/New_York"), "20260701T030000").as_deref(),
+            Some("2026-07-01T09:00:00")
+        );
+        // The series' own zone keeps the written slot, even in a gap.
+        assert_eq!(
+            read(&series, Some("Europe/Oslo"), "20260329T023000").as_deref(),
+            Some("2026-03-29T02:30:00")
+        );
+        // An unresolvable zone named by the series still copies; a different
+        // one cannot.
+        let custom = SeriesClock::named("Office", None);
+        assert_eq!(
+            read(&custom, Some("Office"), "20260301T090000").as_deref(),
+            Some("2026-03-01T09:00:00")
+        );
+        assert_eq!(read(&custom, None, "20260301T080000Z"), None);
+        // Floating is series-local; a date stays a date.
+        assert_eq!(
+            read(&series, None, "20260301T090000").as_deref(),
+            Some("2026-03-01T09:00:00")
+        );
+        assert_eq!(
+            read(&series, None, "20260301").as_deref(),
+            Some("2026-03-01")
+        );
+        // The second pass of the Oslo fall-back hour has no key of its own.
+        assert_eq!(read(&series, None, "20261025T013000Z"), None);
+        assert_eq!(
+            read(&series, None, "20261025T003000Z").as_deref(),
+            Some("2026-10-25T02:30:00")
+        );
     }
 
     #[test]
-    fn writer_refuses_what_its_reader_drops() {
+    fn gap_aliases_are_detected_across_a_set() {
+        let series = oslo();
+        let keys = [key("2026-03-29T02:30:00"), key("2026-03-29T03:30:00")];
+        assert!(aliased_keys(&series, &keys));
+        assert!(!aliased_keys(&series, &keys[..1]));
+        assert!(!aliased_keys(&SeriesClock::floating(), &keys));
+    }
+
+    #[test]
+    fn periods_keep_their_length_on_the_series_clock() {
+        let series = oslo();
+        // Noon Saturday to noon Sunday across the Oslo spring change: on the
+        // series' own clock the nominal day is kept as written.
         assert_eq!(
-            write_lines(
-                DateProperty::Rdate,
-                "20260406, 20260420T070000Z,20260501T070000Z/PT1H"
+            read(&series, Some("Europe/Oslo"), "20260328T120000/P1D").as_deref(),
+            Some("2026-03-28T12:00:00/P1D")
+        );
+        // A UTC nominal day is 24 hours, which on the Oslo clock ends at 13:00.
+        assert_eq!(
+            read(&series, None, "20260328T110000Z/P1D").as_deref(),
+            Some("2026-03-28T12:00:00/2026-03-29T13:00:00")
+        );
+        assert_eq!(
+            read(&series, None, "20260328T110000Z/PT1H").as_deref(),
+            Some("2026-03-28T12:00:00/PT1H")
+        );
+        for bad in [
+            "20260501T100000Z/20260501T090000Z",
+            "20260501T090000Z/PT0S",
+            "20260501T090000Z/-PT1H",
+            "20260501T090000Z/PT1.5H",
+        ] {
+            assert_eq!(read(&series, None, bad), None, "{bad}");
+        }
+        assert_eq!(
+            read_value(
+                DateProperty::Exdate,
+                DateValueType::Inferred,
+                None,
+                &series,
+                "20260501T090000Z/PT1H"
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn leap_second_clamps_and_past_sixty_drops() {
+        let utc = SeriesClock::fixed(Offset::UTC);
+        assert_eq!(
+            read(&utc, None, "20261231T235960Z").as_deref(),
+            Some("2026-12-31T23:59:59")
+        );
+        assert_eq!(read(&utc, None, "20261231T235961Z"), None);
+        assert_eq!(read(&utc, None, "20261231T235999"), None);
+    }
+
+    #[test]
+    fn writers_spell_the_written_clock_and_rekey_a_zoneless_offset() {
+        let oslo = oslo();
+        let values = [
+            RecurrenceDate::from(key("2026-04-06")),
+            key("2026-04-20T09:00:00").into(),
+            RecurrenceDate::Period(Period {
+                start: "2026-05-01T09:00:00".parse().unwrap(),
+                end: PeriodEnd::Duration(RfcDuration::parse("PT1H").unwrap()),
+            }),
+        ];
+        assert_eq!(
+            write_lines(DateProperty::Rdate, &values, &oslo, &oslo),
             Ok(vec![
                 "RDATE;VALUE=DATE:20260406".to_owned(),
-                "RDATE:20260420T070000Z".to_owned(),
-                "RDATE;VALUE=PERIOD:20260501T070000Z/PT1H".to_owned(),
+                "RDATE;TZID=Europe/Oslo:20260420T090000".to_owned(),
+                "RDATE;VALUE=PERIOD;TZID=Europe/Oslo:20260501T090000/PT1H".to_owned(),
             ])
         );
+        // A `09:00+01:00` start with no zone is written in UTC: its keys move.
+        let plus_one = SeriesClock::fixed(Offset::constant(1));
         assert_eq!(
-            write_lines(DateProperty::Exdate, "20260501T070000Z/PT1H"),
-            Err(DateWriteRefusal::PeriodInExdate)
+            write_key("EXDATE", key("2026-04-20T09:00:00"), &plus_one, &plus_one),
+            Ok("EXDATE:20260420T080000Z".to_owned())
         );
         assert_eq!(
-            write_lines(DateProperty::Exdate, "20260406,,20260413"),
-            Err(DateWriteRefusal::EmptyMember)
+            write_key(
+                "RECURRENCE-ID",
+                key("2026-04-20T09:00:00"),
+                &SeriesClock::floating(),
+                &SeriesClock::floating()
+            ),
+            Ok("RECURRENCE-ID:20260420T090000".to_owned())
         );
         assert_eq!(
-            write_lines(DateProperty::Rdate, "20260501T070000Z/PT1.5H"),
-            Err(DateWriteRefusal::Malformed)
+            write_key(
+                "EXDATE",
+                key("2026-04-20T09:00:00"),
+                &SeriesClock::floating(),
+                &oslo
+            ),
+            Err(DateWriteRefusal::Unconvertible)
         );
+        // Whole seconds only, and a TZID quoted where DTSTART's would be.
         assert_eq!(
-            write_lines(DateProperty::Exdate, "20261340"),
-            Err(DateWriteRefusal::Malformed)
+            write_key("EXDATE", key("2026-04-20T09:00:00.5"), &oslo, &oslo),
+            Err(DateWriteRefusal::FractionalSecond)
+        );
+        let custom = SeriesClock::named("Office: HQ", None);
+        assert_eq!(
+            write_key("EXDATE", key("2026-04-20T09:00:00"), &custom, &custom),
+            Ok("EXDATE;TZID=\"Office: HQ\":20260420T090000".to_owned())
+        );
+        let caret = SeriesClock::named("Office^n\"HQ\"", None);
+        assert_eq!(
+            write_key("EXDATE", key("2026-04-20T09:00:00"), &caret, &caret),
+            Ok("EXDATE;TZID=Office^^n^'HQ^':20260420T090000".to_owned())
+        );
+        let control = SeriesClock::named("Bad\u{7}Zone", None);
+        assert_eq!(
+            write_key("EXDATE", key("2026-04-20T09:00:00"), &control, &control),
+            Err(DateWriteRefusal::UnwritableZone)
+        );
+        let half_second = [RecurrenceDate::Period(Period {
+            start: "2026-05-01T09:00:00".parse().unwrap(),
+            end: PeriodEnd::Duration(RfcDuration {
+                negative: false,
+                days: 0,
+                exact: SignedDuration::from_millis(500),
+                has_time: true,
+            }),
+        })];
+        assert_eq!(
+            write_lines(DateProperty::Rdate, &half_second, &oslo, &oslo),
+            Err(DateWriteRefusal::FractionalSecond)
+        );
+        let signed_inside = [RecurrenceDate::Period(Period {
+            start: "2026-05-01T09:00:00".parse().unwrap(),
+            end: PeriodEnd::Duration(RfcDuration {
+                negative: false,
+                days: 0,
+                exact: SignedDuration::from_secs(-1),
+                has_time: true,
+            }),
+        })];
+        assert_eq!(
+            write_lines(DateProperty::Rdate, &signed_inside, &oslo, &oslo),
+            Err(DateWriteRefusal::BackwardsPeriod)
+        );
+        let backwards = [RecurrenceDate::Period(Period {
+            start: "2026-05-01T09:00:00".parse().unwrap(),
+            end: PeriodEnd::At("2026-05-01T08:00:00".parse().unwrap()),
+        })];
+        assert_eq!(
+            write_lines(DateProperty::Rdate, &backwards, &oslo, &oslo),
+            Err(DateWriteRefusal::BackwardsPeriod)
+        );
+    }
+
+    #[test]
+    fn series_clock_follows_the_named_zone_then_the_offset() {
+        let named =
+            EventTime::from_observed("2026-06-02T09:00:00+01:00", Some("Europe/Oslo".into()));
+        assert_eq!(
+            SeriesClock::of_start(&named, |name| TimeZone::get(name).ok()),
+            oslo()
+        );
+        let offset = EventTime::from_observed("2026-06-02T09:00:00+01:00", None);
+        assert_eq!(
+            SeriesClock::of_start(&offset, |_| None),
+            SeriesClock::fixed(Offset::constant(1))
+        );
+        let utc = EventTime::from_observed("2026-06-02T09:00:00Z", None);
+        assert!(SeriesClock::of_start(&utc, |_| None).is_unnamed_utc());
+        let floating = EventTime::from_observed("2026-06-02T09:00:00", None);
+        assert_eq!(
+            SeriesClock::of_start(&floating, |_| None),
+            SeriesClock::floating()
         );
     }
 }

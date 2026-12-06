@@ -740,20 +740,6 @@ answer is "outcome unknown": a `Reconcile(CheckTarget)` error the way a MOVE
 dropped mid-flight already classifies, which needs an AccountError built with
 acknowledged-but-unreadable transmission evidence, not a status error.
 
-## BUG-690 - CalDAV reads and writes RECURRENCE-ID without its TZID or VALUE
-
-**Reported by:** T-caldav scout, lateral. Read from source, not run.
-
-`project_event` and `block_recurrence_id` (`crates/caldav/src/ical.rs`) take
-`RECURRENCE-ID` from the bare value, and `push_recurrence` writes
-`RECURRENCE-ID:` with no parameters, so a `RECURRENCE-ID;TZID=Europe/Oslo:...`
-override read and rewritten becomes floating, and a `VALUE=DATE` one a
-malformed date-time. The value mints the override's `EventId` and is the
-exact-match key of `select_block_index`, so a normalisation like RDATE/EXDATE
-changes ids that consumers have stored: a design question, not a mechanical
-fix. Today the write path is reached only through a recurrence patch, which is
-refused on any resource that has overrides.
-
 ## BUG-657 - JMAP cannot update, delete or answer a single edited occurrence
 
 **Reported by:** T-joverride (bz bifrost#18), residue of the landed read side.
@@ -770,21 +756,6 @@ expansion to tell apart. Each must be guarded by the read's state, and the
 scheduling side (`sendSchedulingMessages`, an attendee's delete versus the
 organizer's cancellation) needs its own ruling. CalDAV refuses the same
 delete and RSVP for the same reason.
-
-## BUG-658 - A JMAP occurrence's recurrence id carries no zone
-
-**Reported by:** T-joverride (bz bifrost#18), lateral; narrowed by T-calzone.
-
-An edited JMAP occurrence carries its override key as `recurrence_id`: a bare
-`LocalDateTime` in the series' `timeZone` (RFC 8984 s4.3.5), so a consumer
-matching it against an occurrence must know to read it in the master's zone,
-and an override that patches `timeZone` gives the occurrence a start in a
-different zone from its own recurrence id. Google no longer has the twin:
-it resolves an offset-less `originalStartTime` to a UTC instant. Which clock
-a shared recurrence key is in, and whether it carries a zone, is the question
-the open "Recurrence date keys" ruling in `notes/todo.md` asks for RDATE and
-EXDATE; `recurrence_id` should follow the same ruling rather than get a
-separate one, so this waits on it.
 
 ## BUG-743 - A genuine JMAP or CalDAV time edit cannot say whether its length is nominal days or exact hours
 

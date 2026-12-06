@@ -61,9 +61,6 @@ Specific rulings:
   not three. Breaking downstream `CheckpointStore` implementations is fine
   before 1.0. These touch teardown, ordering and lifetimes, so a cold review
   is mandatory.
-- **A forward-proxy 407 on plain http:** do not latch. State the reason in a
-  comment at `Error::ProxyAuthenticationResponse` handling in
-  `crates/net/src/proxy.rs` and delete the entry.
 - **Graph scheduled-send cancel:** still deferred. If no provider-backed
   abort turns up, withdrawing cancel is a capability removal and goes back
   to the owner.
@@ -75,30 +72,12 @@ Specific rulings:
 These began as leanings and the 2026-12-06 ruling above makes them binding.
 Re-verify each item against the code as usual.
 
-- **Recurrence date keys (and BUG-658, JMAP's start-move guard):** one shared
-  syntax: a local date-time in the zone of the series' start (a bare date for
-  all-day), converted at each provider's edge. `recurrence_id` follows the
-  same rule. JMAP may then rekey instead of refusing.
 - **BUG-683:** refuse a References entry containing whitespace, on every
   provider's References writer, not only Graph's.
-- **Gmail `Body`:** keep the widened match and amend the shared contract in
-  `crates/types/src/search.rs`: a provider may widen `Body` to message text,
-  with Gmail as the documented case.
-- **Internationalized author domain:** convert to the A-label in both smtp
-  and mime, accepted only if it round-trips to the input unchanged.
-- **BUG-690:** normalize RECURRENCE-ID to the shared key form above (read
-  TZID and VALUE, mint ids from the normalized key, write the parameters
-  back), accepting the one-time change of stored override ids.
 - **BUG-743:** skipped, still open.
-- **IMAP data-session event queues:** build it (per-response selection
-  provenance, a wake sink, an EXISTS/RECENT guard).
-- **IMAP Basic flag verification:** build it, on top of the queue-drain work.
 - **"Maybe sent":** stays `Err`; no `Ok` uncertain receipt state.
 - **JMAP `draft_send` declined Sent copy:** deferred.
 - **Graph scheduled-send cancel/reschedule (and BUG-262):** deferred.
-- **Send-path preflight reads:** build the fix. A preflight read before any
-  submission was sent is retried as an ordinary read, not reconciled as a
-  possibly completed send.
 
 ## 1. Priority
 
@@ -216,16 +195,26 @@ by the yardstick, then build.
 
 ### Recurrence date keys
 
-- **`EventRecurrence::rdate` / `exdate` have no defined syntax or clock.**
-  `crates/types/src/calendar.rs` documents them as RFC 5545 text forms
-  (`20260603T090000`), but JMAP reads and writes them as JSCalendar
-  LocalDateTime override keys (`2026-06-03T09:00:00`) copied verbatim
-  (`recurrence_overrides_from_shared`), and neither side says whose wall clock
-  a key is in. A start written on another clock than the caller spelled (an
-  offset start projected into its zone or `Etc/UTC`) is therefore refused
-  while keys ride with it (`refuse_rekeyed_overrides`), rather than rekeyed.
-  Ruling wanted: the key syntax and clock basis across providers, after which
-  JMAP can rekey instead of refusing.
+- **The shared-key change has one unreviewed fix round.** The recurrence
+  key rewrite (typed `OccurrenceKey` on the series clock) went through five
+  cold-review rounds; round 5's three P2 fixes (Google floating
+  `originalStartTime` left absent, JMAP split-off `recurrenceId` marking
+  `incomplete`, CalDAV alias check for override-only resources) were landed
+  without a sixth round, under the gate's landing pressure. A cold review of
+  `crates/types/src/calendar/recurrence_dates.rs`, `crates/caldav/src/ical.rs`
+  `block_keys` and the provider `recurrence_id` readers is owed.
+- **A zoneless offset start written in UTC leaves its RRULE on the UTC
+  clock.** JMAP (`wire_time_zone`) and CalDAV (`ical_time_from_event_time`)
+  write a `09:00+01:00` start with no zone in UTC. Recurrence date keys are
+  now rekeyed with it, but the rule is not: a `BYDAY=MO` series starting
+  Monday `00:30+01:00` becomes Sunday `23:30Z` and the unchanged rule then
+  generates Monday `23:30Z`. Needs either the rule's BY parts rekeyed across
+  midnight or such a write refused.
+- **An EWS exception moved to another zone is keyed on its own clock.**
+  `calendar_public.rs` keys `OriginalStart` on the row's `StartTimeZone`
+  because `CalendarView` returns no master and no series zone; recorded as an
+  accepted limit in `reference/types.md`. Closing it needs the series zone
+  from another EWS call (the recurring master's `StartTimeZone`).
 
 ### Error model and published surface
 
@@ -263,41 +252,50 @@ by the yardstick, then build.
   post-send GET could establish addressability at one instant and would
   still leave queue membership unconfirmed. Found by the cold review of the
   typed receipt id.
-- **Decide how JMAP should support rescheduling without a Sent copy.**
-  Verified in `crates/jmap/src/sync/pim/submission.rs`. With
-  `save_to_sent = Some(false)`, RFC 8621 section 7.5 applies
-  `onSuccessDestroyEmail` when the submission is created. The queued
-  submission survives and can be canceled. Reschedule requires a readable
-  Email to create a replacement, so an explicit Email miss fails preflight
-  before canceling the original. The existing send and reschedule tests pin
-  those two wire behaviors. An Outlook user expects to move the send time
-  without keeping a Sent copy. Supporting both requires deciding where to
-  retain the Email and how to durably establish when to clean it up, including
-  when the provider removes the submission record. The alternative is to
-  expose a cancel-only schedule on the receipt while preserving its cancel
-  capability. The current behavior remains pending that decision.
-- **A JMAP send's leftover staging Email has no routable handle on the
-  receipt.** When the implicit `Email/set` refuses or does not confirm the
-  Sent move, the created/imported Email (or, for `draft_send`, the submitted
-  draft, which now looks sendable) may remain in Drafts with `$draft`; when it
-  refuses or does not confirm the `save_to_sent = false` destroy, the staging
-  Email may survive. The receipt says
-  `NotFiled` / `Uncertain` / `NotRequested` and the destroy case is only logged
-  (`implicit_sent_copy` in `crates/jmap/src/sync/pim/submission.rs`). The
-  receipt id is `SubmissionRef::Message` of that Email in those cases, so a
-  primary-account consumer can address it, but nothing says it needs cleanup. Reusing `DraftDiscardFailure` was rejected:
-  no discard was attempted on the move path, and `draft_discard` routes only
-  through the primary draft account, so a foreign send-as staging Email cannot
-  be addressed by a `DraftHandle`. Decide whether `SendReceipt` grows a field
-  naming the retained or possibly retained Email with an owner-preserving
-  handle, distinguishing refused, uncertain and failed-destroy.
-  **Recommendation (owner unsure, not endorsed; not a ruling):** an optional
-  `SendReceipt` field naming the leftover Email by a properly typed,
-  owner-preserving handle (typed like `bifrost_types::SubmissionRef`'s
-  members, no implicit conversion to `ObjectId`), with state
-  `Retained` / `PossiblyRetained` / `DestroyFailed`, so a sent message never
-  sits sendable in Drafts unseen. The low-priority `.ok()` staging-Email entry
-  would fold in as the same record on the failure path. Revisit with the owner.
+- **A JMAP no-Sent-copy schedule is cancel-only, and nothing says so before
+  it is queued.** With `save_to_sent = Some(false)`, RFC 8621 s7.5 runs
+  `onSuccessDestroyEmail` when the submission is created, so the schedule
+  has no Email to resubmit; `reschedule_send` now refuses it
+  `Unsupported(RescheduleSend)` / `RequestShape` scoped to the submission
+  (still queued, still cancellable) instead of a false `NotFound`. Residual:
+  an Outlook user expects to move the send time without keeping a Sent copy.
+  Delivering both needs a durable owner of the scheduled payload (exact MIME,
+  account, identity, envelope) until the schedule resolves - a consumer-owned
+  store or a server-side holding mailbox somebody durably cleans up - so a
+  reschedule can prepare a replacement Email before cancelling, and recover a
+  confirmed cancel followed by a refused or uncertain replacement. Short of
+  that, a caller has no way to learn before enqueueing that such a schedule
+  will be cancel-only. Spar-settled 2026-12-06 (JSUBMIT).
+- **JMAP plan derivation has no non-gating role for an unproven staging
+  create beside a refused send.** `failed_submission`
+  (`crates/jmap/src/sync/pim/submission.rs`) keeps an unanswered,
+  contradicted or undecodable Email create beside a proven submission refusal
+  only as a support-only diagnostic, because `PartialCommit` plan derivation
+  (`crates/types/src/error/partial.rs`) gates replay on every uncertain,
+  effect-bearing sibling with a Reconcile recovery before it reads
+  `StepReplay`, which would turn a retryable refusal into a wait on a target
+  nobody can name. Recording it properly needs an explicit residual role for
+  auxiliary uncertain steps, and the committed-step loop only feeds
+  `Blocking` steps into the plan, so an uncompensated `Repeatable` create
+  (the unidentified one now recorded) never reaches `plan.residual` either.
+  Needs the error-model owner.
+- **An acknowledged JMAP scheduled send with no submission id drops its
+  staging record.** In `send_message` and `draft_send` the receipt id is
+  built (and an unidentified submission returned as `acknowledged_send_error`)
+  before the implicit `Email/set` outcome becomes a receipt, so a refused or
+  unconfirmed Sent move on that path names the Email nowhere. The cancel
+  handle is already lost there; the Email reference need not be.
+- **JMAP `draft_discard` destroys whatever Email the handle names.**
+  `pim::draft_discard` (`crates/jmap/src/sync/pim/drafts.rs`) runs an
+  unconditional `Email/set destroy`: no `$draft` check, no check for a pending
+  submission that still references the Email, no `ifInState`. A stale draft
+  handle to a message since sent or filed deletes it; a scheduled send's
+  draft discarded while pending removes the Email a reschedule needs. The
+  spar on JSUBMIT settled the guard shape (correlated read, require
+  `$draft`, refuse when Submission is available and the pending-submission
+  query fails or finds one, destroy `ifInState` that read) but it was not
+  built there, because the staging record names a message id rather than a
+  `DraftHandle` and so does not steer consumers to this door.
 
 ### Engine behaviour
 
@@ -378,13 +376,25 @@ by the yardstick, then build.
 
 ### New capability
 
-- **JMAP `draft_send` refuses an origination instant.** `Account::draft_send`
-  takes one and IMAP and Gmail honour it, but JMAP refuses a `Some` as
-  `Unsupported(RequestShape)` because the stored Email's `sentAt` is
-  immutable. Honouring it needs a replacement-Email design: create a copy
-  with the queued `sentAt`, submit that, and decide what happens to the
-  original draft (destroy after a confirmed submission, or keep it until
-  then) and how a failure between the legs is recorded and recovered.
+- **JMAP `draft_send` does not apply an origination instant.** It no longer
+  refuses one (an outbox's queued draft must not become unsendable over
+  metadata); the stored Email goes out with whatever Date it holds, as
+  Graph's does. Honouring the instant needs a replacement Email, and the
+  JSUBMIT spar (2026-12-06) set what a correct one requires: an
+  attempt-specific claim on the source (claim marker plus `$draft` cleared in
+  one guarded update) taken on every `draft_send` path, signed and unsigned,
+  so a direct send cannot race a replacement; the replacement staged outside
+  the draft lifecycle with a fresh Message-ID (RFC 8621 s4.8 lets import
+  reject a duplicate) and its returned `blobId` verified before submitting,
+  so import and submission are separate requests; retirement and restoration
+  of the source each guarded by a read proving the claim is still this
+  attempt's; a dedicated original-retirement receipt outcome
+  (`DraftDiscardFailure` steers to `draft_discard`, which a claimed source
+  must refuse); and restart recovery. A shared keyword gives durable linkage
+  between source and staging, but not submission evidence: after a dropped
+  call it cannot tell a crash before dispatch from an accepted submission
+  whose answer was lost, so the recovery contract has to carry that
+  ambiguity to the consumer.
 - **Gmail Sent view may show the server's clock, not the `Date`.** Gmail
   hydration maps `Message::date` from `internalDate`
   (`crates/google/src/account/pim/hydrate.rs`), while IMAP reads the `Date`
@@ -415,19 +425,6 @@ by the yardstick, then build.
   moves can change the id, which today reaches the consumer only through
   sync. A cross-provider trait change; needs its own ruling.
 
-- **Owner: Graph bulk public-to-mailbox moves, acknowledgment vs correlation.**
-  The Graph bulk lane now releases each verdict before its next request
-  (`chunk_events`, `reference/graph.md` "A chunk releases each outcome as soon
-  as it is decided"). One window is left: an EWS `MoveItem` from a public
-  folder into a Graph mailbox is acknowledged, then `mailbox_replacement`
-  awaits `translateExchangeIds` for the destination REST id, and a stream
-  dropped there loses the acknowledged move (engine records it Unconfirmed).
-  Closing it means releasing `Moved { replacement: None }` at once, which
-  removes the bulk lane's destination correlation - a capability removal, so
-  it is the owner's call. The alternative that keeps both is an enrichment
-  event after the outcome, which the engine (`campaign.rs` rejects a second
-  outcome per target) and `bifrost-types` would have to accept. No supported
-  local EWS-to-REST id conversion was found.
 - **`reference/types.md` says bulk mutation streams are drained; the engine
   drops them.** Its stream-close passage says `UpdateFlags`, `BulkMove` and
   `BulkDestroy` streams "drain provider outcomes" on cancellation, but
@@ -473,20 +470,13 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
-- **The shared calendar rights fields carry no meaning.**
-  `Calendar::can_create_events`, `can_update_events` and `can_delete_events`
-  (`crates/types/src/calendar.rs`) have no doc comment. JMAP now derives all
-  three from the event write rights and keeps `mayDelete` (deleting the
-  calendar itself) out of them; nothing in the shared type says that a
-  provider's calendar-delete right is not an event-delete right, so a
-  provider mapping could repeat the old JMAP mistake unchallenged.
-- **An IMAP DKIM-signed draft whose signature covers Bcc breaks on send.**
-  `draft_send` finalization leaves a `DKIM-Signature` draft verbatim, but the
-  SMTP copy still has its Bcc stripped (`strip_bcc_header` in
-  `crates/imap/src/account/compose/headers.rs`), which invalidates a signature
-  whose `h=` covers a present Bcc field. The same holds on the raw lane. Needs
-  a ruling: keep stripping (privacy wins, signature breaks), refuse such a
-  message, or send it with the Bcc field intact.
+- **IMAP raw sends transmit `Resent-Bcc` and ARC signatures that copy Bcc.**
+  `strip_bcc_header` (`crates/imap/src/account/compose/headers.rs`) drops
+  `Bcc` and every `DKIM-Signature` whose `z=` copies a `Bcc` field, but not
+  `Resent-Bcc` (RFC 5322 section 3.6.6) nor an `ARC-Message-Signature`
+  whose `z=` copies Bcc; removing an AMS also invalidates its ARC set.
+  Needs a ruling on whether the blind-recipient guarantee extends to resent
+  fields and to ARC sets on raw input.
 - **Coalesced acks can make an incomplete baseline durable.** A consumer that
   acknowledges a later change page without committing a walk's earlier pages
   can leave the store holding a cursor past rows it never committed, so the
@@ -669,6 +659,24 @@ Narrow edge cases, audits with no known defect, and design work.
   `Metadata` to get a token from the same response. Closing it needs a shared
   version carrier on the flags-only kind in bifrost-types, which every
   provider's hydration then fills.
+  Design sparred (2026-12-06): reshape to `FlagsOnly { flags, version:
+  ServerVersion }`, `version` being a precondition for exactly the flags
+  returned. JMAP: the same `StateAt` its Metadata arm builds from that
+  `Email/get`. IMAP: a `ModSeq` only when it provably came with the returned
+  FLAGS under usable CONDSTORE, else `Unavailable`. Graph REST: the validator
+  `inventory.rs` already extracts from the same body (`@odata.etag`, else the
+  changeKey fallback). Gmail and Graph EWS public folders: `Unavailable` (no
+  caller-versioned door enforces them). Graph's lenient degrade arms must
+  carry `Unavailable` or validate complete flags first. Blocked only on
+  ownership: the sync read-back match (`crates/sync/src/mutation/readback.rs`)
+  and three sync test constructions must change to the struct variant.
+- **IMAP FETCH fold can pair a newer MODSEQ with older FLAGS.**
+  `FetchResponse::merge` (`crates/imap/src/types/fetch.rs`) takes `flags` and
+  `mod_seq` independently, so a later row carrying MODSEQ without FLAGS yields
+  a guard newer than the flags it sits beside. The Metadata fingerprint takes
+  that folded MODSEQ today, so a caller passing it to `UID STORE
+  (UNCHANGEDSINCE)` can have a write admitted on stale flags. Fix: drop or
+  downgrade a MODSEQ not observed with the FLAGS it is paired with.
 
 - **`record_proof` still scans within one bucket** (low, performance). Both
   halves are indexed now (`ProofIndex` for discharge, the target index for
@@ -833,17 +841,6 @@ Narrow edge cases, audits with no known defect, and design work.
   documents how a direct `Account` consumer persists and migrates a cursor.
   Design work, no consumer asking today.
 
-- **A refused JMAP send drops an unanswered Email create or import.** In
-  `send_message` / `send_raw_message` the failure branch reads the Email
-  result with `.ok()`, so an Email create answered in neither map, beside a
-  proven submission refusal, becomes `email: None` and `failed_submission`
-  returns the bare refusal: nothing records that a staging Email may exist.
-  The same `.ok()` swallows an Email created with no usable id (the
-  `require_created_email_id` MissingField leaf), where the Email certainly
-  exists.
-  Recording it needs an uncertain, unidentified staging-Email step, which sits
-  next to the owner-ruling entry on leftover staging Emails having no
-  routable handle.
 - **Consumer-injected terminations cannot be attributed to an incarnation.**
   `InvalidationSink::push` (`route_watch_event` in
   `crates/sync/src/push/mod.rs`) sends `ReopenRequest::Recovery` with

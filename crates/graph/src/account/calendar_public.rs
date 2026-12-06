@@ -706,11 +706,17 @@ fn project(folder: &str, node: &Node) -> Result<CalendarEvent, ews::EwsError> {
             }
         }
     }
+    let start = time("Start", "StartTimeZone")?;
+    // `OriginalStart` is an instant; the shared key is on the clock the item's
+    // start projects to (its `StartTimeZone`), an all-day one the date there.
     let recurrence_id = match node.value("CalendarItemType").as_deref() {
-        Some("Occurrence" | "Exception") => Some(
-            node.value("OriginalStart")
-                .ok_or_else(|| malformed("occurrence missing OriginalStart"))?,
-        ),
+        Some("Occurrence" | "Exception") => {
+            let original = node
+                .value("OriginalStart")
+                .ok_or_else(|| malformed("occurrence missing OriginalStart"))?;
+            let zone = node.child("StartTimeZone").and_then(|n| n.id.clone());
+            occurrence_key(&original, &start, zone.as_deref(), all_day)
+        }
         _ => None,
     };
     Ok(CalendarEvent {
@@ -734,7 +740,7 @@ fn project(folder: &str, node: &Node) -> Result<CalendarEvent, ews::EwsError> {
         title: node.value("Subject"),
         description: node.value("Body").or_else(|| node.value("Preview")),
         location: node.value("Location"),
-        start: time("Start", "StartTimeZone")?,
+        start,
         end: node
             .value("End")
             .map(|_| time("End", "EndTimeZone"))
@@ -765,6 +771,12 @@ fn project(folder: &str, node: &Node) -> Result<CalendarEvent, ews::EwsError> {
         reminders: Vec::new(),
         recurrence: EventRecurrence {
             rrule: recurrence_rule(node)?,
+            // An occurrence whose original slot has no key lost its link to
+            // the series.
+            incomplete: matches!(
+                node.value("CalendarItemType").as_deref(),
+                Some("Occurrence" | "Exception")
+            ) && recurrence_id.is_none(),
             recurrence_id,
             ..Default::default()
         },
@@ -925,9 +937,14 @@ mod tests {
             assert_eq!(event.location.as_deref(), Some("Room"));
             assert_eq!(event.start.timezone(), Some("UTC"));
             assert_eq!(event.end.as_ref().unwrap().value(), "2026-10-20T12:00:00Z");
+            // The occurrence key is on the item's (UTC) start clock.
             assert_eq!(
-                event.recurrence.recurrence_id.as_deref(),
-                Some("2026-10-20T09:00:00Z")
+                event
+                    .recurrence
+                    .recurrence_id
+                    .map(|key| key.to_string())
+                    .as_deref(),
+                Some("2026-10-20T09:00:00")
             );
             assert_eq!(event.organizer.as_ref().unwrap().email, "ada@example.test");
             assert_eq!(event.attendees[0].status, RsvpStatus::Tentative);

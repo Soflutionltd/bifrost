@@ -947,11 +947,19 @@ whose overlap cannot be established locally.
 schedule. It carries the time the user pressed Send independently of deferred
 delivery. IMAP and Gmail use it to finalize the Date for unsigned drafts. Exchange
 owns the date for Graph draft submissions, which ignore the instant. JMAP
-refuses a supplied instant as `Unsupported(DraftSend)` with
-`UnsupportedReason::RequestShape` before any request, because a stored
-Email's `sentAt` is immutable; its `pim_methods.origination_date` stays true
-because that flag describes `send_message`. Dav-only accounts refuse
-`draft_send` outright.
+submits the stored Email with the Date it already carries and does not apply
+the instant, because an existing Email's `sentAt` is immutable; its
+`pim_methods.origination_date` stays true because that flag describes
+`send_message`. No provider refuses a draft send over the instant: an outbox
+replay of a queued draft must not become permanently unsendable over
+metadata. Dav-only accounts refuse `draft_send` outright.
+
+`SendReceipt::staging` names the submitted message's Email (a message id,
+never a `DraftHandle`) when a post-submission step meant to file it in Sent
+or remove it was refused or not confirmed, with the step
+(`StagingAction`) and how it ended (`StagingOutcome`). Only JMAP sets it,
+from the implicit `Email/set` that follows its submission; it is set for a
+scheduled send too, whose receipt id is the schedule handle.
 
 `SendRequest::validate_recipients` and `compose::validate_send_recipients`
 own the requirement for at least one To, Cc or Bcc recipient. Draft patches
@@ -1078,19 +1086,55 @@ it before writing RECUR text. Malformed caller rules are request faults;
 valid rules a provider cannot express remain Unsupported. This does not change
 `EventRange::admits`, which retains recurring masters without expanding them.
 
-`EventRecurrence::rdate` and `exdate` hold parameter-free RFC 5545 values, and
-`calendar::recurrence_dates` is the one rule for them that every provider
-reading iCalendar lines (CalDAV, Google) goes through: a zoned date-time becomes
-the UTC instant it names (`compatible` for folds and gaps), a date stays bare
-`YYYYMMDD`, an RDATE period keeps both ends and must run forwards, UTC and
-floating values stay as written; a value that cannot be normalised is dropped,
-never guessed. The writer restores `VALUE=DATE` / `VALUE=PERIOD`, never writes
-a period into EXDATE, and refuses any value its reader would drop. The module
-also owns the strict RFC 5545 duration split (`RfcDuration`: nominal days,
-exact time) and `zoned_end`, which counts days from the RESOLVED start. Zone
-lookup and content-line tokenising stay with the provider. A provider that
-replaces a whole recurrence from its projection refuses to do so over a read
-that dropped anything.
+**Recurrence date keys.** `EventRecurrence::rdate`, `exdate` and
+`recurrence_id` are typed keys (`OccurrenceKey`: a date, or a wall clock;
+`RecurrenceDate` adds an RDATE `Period`), in one syntax and on one clock for
+every provider, as the owner ruled: an occurrence's original start as a local
+date-time on the SERIES CLOCK, a bare date for an all-day occurrence. The
+series clock (`SeriesClock::of_start`) is the zone the series' start names,
+else the start's own numeric offset for a zoneless explicit instant, else
+floating. A key's spelling is `EventTime`'s (`2026-06-03`,
+`2026-06-03T09:00:00`). A wall clock follows the series as RRULE expansion
+does, where an instant would stop matching once the series moved zone; JSCalendar
+keys its overrides the same way. On an occurrence row `recurrence_id` is on its
+series' clock, not on its own start's. Each provider converts at its edge
+through `calendar::recurrence_dates`: a line value in the series' own zone keeps
+its written wall clock unresolved (so a zone only a VTIMEZONE defines still
+reads); a value in UTC or another zone goes through its instant, accepted only
+when the series clock's wall clock names that instant back (the second pass of
+a fall-back hour has no key); a floating value is series-local; a date stays a
+date. A nominal period duration is kept as written on the series' own clock and
+carried as its end otherwise. The writers convert from the clock the caller's
+start names to the clock the provider writes the start in
+(`SeriesClock::rekey`), which differs only for a zoneless explicit-offset
+start that a provider writes in UTC, and spell the result with `TZID=`, a `Z`,
+or `VALUE=DATE` / `VALUE=PERIOD` as that clock needs.
+
+A value that cannot be put on the series clock is dropped and
+`EventRecurrence::incomplete` is set, as it is when two explicit keys name one
+instant (`aliased_keys`: a spring-forward gap time and the time after the gap):
+the date lists are then partial and the source is authoritative, and
+`EventRange::admits` keeps such a series rather than prune it on a master that
+may have lost the very RDATE that put it in the window. Nothing is guessed.
+
+One accepted limit: Graph's EWS public-folder lane reads `CalendarView`, which
+returns expanded rows and never a master, and nothing on an EXCEPTION row names
+its series' zone. An exception is keyed on its own `StartTimeZone`, which is the
+series zone unless the exception was moved to another zone; for that rare
+exception the key is on the exception's clock, not the series'. A consumer expanding `rrule` must match generated slots against keys
+on the same clock. The module also owns the strict RFC 5545 duration split
+(`RfcDuration`: nominal days, exact time, a canonical `Display`) and
+`zoned_end`, which counts days from the RESOLVED start. Zone lookup and
+content-line tokenising stay with the provider. A provider that replaces a
+whole recurrence from its projection refuses to do so over a read that dropped
+anything.
+
+**Calendar rights.** `Calendar::can_create_events`, `can_update_events` and
+`can_delete_events` are rights over the calendar's EVENTS. A provider's right
+to delete or rename the calendar itself (JMAP `mayDelete`) is a different
+permission and is never mapped onto them: a writer share that cannot delete the
+calendar can still delete meetings in it, which is what an Outlook user who can
+edit a team calendar expects.
 
 ## Account composition ownership
 

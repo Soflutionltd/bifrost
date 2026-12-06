@@ -3,19 +3,22 @@
 //! Google returns `recurrence` as RFC 5545 content lines, and an event written
 //! by another client routinely carries parameterised forms:
 //! `EXDATE;TZID=Europe/Oslo:20260330T090000`, `EXDATE;VALUE=DATE:20260330`,
-//! `RDATE;VALUE=PERIOD:...`, comma-packed value lists. The value rules (zoned
-//! value to UTC instant, date and period forms, the writer refusing what the
-//! reader drops, the strict RFC 5545 duration grammar) are
+//! `RDATE;VALUE=PERIOD:...`, comma-packed value lists. The value rules (every
+//! value put on the series clock, the event start's `timeZone`; date and
+//! period forms; the writer converting keys to the clock the start is written
+//! in; the strict RFC 5545 duration grammar) are
 //! `bifrost_types::calendar::recurrence_dates`, shared with every provider.
 //! What stays here is Google's side: tokenising the `recurrence[]` strings and
-//! resolving a `TZID` through the bundled IANA tzdb.
+//! resolving a `TZID` through the bundled IANA tzdb. Lines are written with
+//! `TZID=` the start's `timeZone`, or in UTC when the start names none.
 //!
-//! A `TZID` the bundled tzdb cannot resolve drops that line's values with a
-//! warning. Guessing it as floating would read it in the series zone, which
-//! can name a different occurrence: an Outlook-style user would then see the
-//! excluded meeting come back AND a valid meeting disappear on the next save,
-//! which is worse than the excluded meeting alone coming back. Google stores
-//! IANA zone ids, which the bundled tzdb covers, so this is a degraded path.
+//! A value that must be converted through a `TZID` the bundled tzdb cannot
+//! resolve is dropped with a warning. Guessing it as floating would read it in
+//! the series zone, which can name a different occurrence: an Outlook-style
+//! user would then see the excluded meeting come back AND a valid meeting
+//! disappear on the next save, which is worse than the excluded meeting alone
+//! coming back. Google stores IANA zone ids, which the bundled tzdb covers, so
+//! this is a degraded path.
 //!
 //! A read reports whether the projection carried every line whole
 //! ([`Recurrence::lossy`]): a dropped value, a second RRULE, an EXRULE, a line
@@ -25,22 +28,32 @@
 //! server state rather than delete what the projection could not show.
 
 use bifrost_types::calendar::recurrence_dates::{
-    self as rules, DateProperty, DateValueType, DateWriteRefusal,
+    self as rules, DateProperty, DateValueType, DateWriteRefusal, LineZone,
 };
+use bifrost_types::calendar::{OccurrenceKey, RecurrenceDate, SeriesClock};
 use jiff::tz::TimeZone;
 
 /// The shared projection of a `recurrence[]` array.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Recurrence {
     pub(super) rrule: Option<String>,
-    pub(super) rdate: Vec<String>,
-    pub(super) exdate: Vec<String>,
+    pub(super) rdate: Vec<RecurrenceDate>,
+    pub(super) exdate: Vec<OccurrenceKey>,
     /// Some line was not carried whole (see the module doc).
     pub(super) lossy: bool,
+    /// A date value was dropped, or two keys name one instant: the shared
+    /// `EventRecurrence::incomplete`.
+    pub(super) incomplete: bool,
 }
 
-/// Project Google's `recurrence` array.
-pub(super) fn read(lines: Option<&[String]>) -> Recurrence {
+/// The clock a Google series' keys are on: its start's `timeZone`, else the
+/// start's own offset.
+pub(super) fn series_clock(start: &bifrost_types::EventTime) -> SeriesClock {
+    SeriesClock::of_start(start, |name| TimeZone::get(name).ok())
+}
+
+/// Project Google's `recurrence` array onto `series`.
+pub(super) fn read(lines: Option<&[String]>, series: &SeriesClock) -> Recurrence {
     let mut out = Recurrence::default();
     for line in lines.unwrap_or_default() {
         let Some((name, params, values)) = split_content_line(line) else {
@@ -48,7 +61,9 @@ pub(super) fn read(lines: Option<&[String]>) -> Recurrence {
                 line,
                 "Google recurrence line does not tokenise; it is dropped"
             );
+            // It may have been a date line, whose values are now missing.
             out.lossy = true;
+            out.incomplete = true;
             continue;
         };
         let property = if name.eq_ignore_ascii_case("RRULE") {
@@ -73,10 +88,6 @@ pub(super) fn read(lines: Option<&[String]>) -> Recurrence {
             out.lossy = true;
             continue;
         };
-        let target = match property {
-            DateProperty::Exdate => &mut out.exdate,
-            _ => &mut out.rdate,
-        };
         if !has_only_date_params(&params) {
             tracing::warn!(
                 line,
@@ -84,9 +95,27 @@ pub(super) fn read(lines: Option<&[String]>) -> Recurrence {
             );
             out.lossy = true;
         }
-        if !read_line(&params, values, property, target) {
+        let mut read = Vec::new();
+        if !read_line(&params, values, property, series, &mut read) {
             out.lossy = true;
+            out.incomplete = true;
         }
+        for value in read {
+            match (property, value) {
+                (DateProperty::Exdate, RecurrenceDate::Occurrence(key)) => out.exdate.push(key),
+                (DateProperty::Exdate, _) => {}
+                (_, value) => out.rdate.push(value),
+            }
+        }
+    }
+    if rules::aliased_keys(
+        series,
+        rules::rdate_keys(&out.rdate)
+            .collect::<Vec<_>>()
+            .iter()
+            .chain(&out.exdate),
+    ) {
+        out.incomplete = true;
     }
     out
 }
@@ -118,23 +147,15 @@ fn read_line(
     params: &[(&str, &str)],
     values: &str,
     property: DateProperty,
-    out: &mut Vec<String>,
+    series: &SeriesClock,
+    out: &mut Vec<RecurrenceDate>,
 ) -> bool {
-    let zone = match param(params, "TZID") {
-        Some(id) => match TimeZone::get(id) {
-            Ok(zone) => Some(zone),
-            Err(error) => {
-                tracing::warn!(
-                    property = property.name(),
-                    tzid = id,
-                    %error,
-                    "Google recurrence line names a zone the tzdb cannot resolve; its values are dropped"
-                );
-                return false;
-            }
-        },
-        None => None,
-    };
+    let tzid = param(params, "TZID");
+    let zone = tzid.and_then(|id| TimeZone::get(id).ok());
+    let line = tzid.map(|name| LineZone {
+        name,
+        zone: zone.as_ref(),
+    });
     let Some(value_type) = DateValueType::from_param(property, param(params, "VALUE")) else {
         tracing::warn!(
             property = property.name(),
@@ -145,13 +166,14 @@ fn read_line(
     };
     let mut complete = true;
     for value in values.split(',').map(str::trim) {
-        match rules::normalise_value(property, value_type, zone.as_ref(), value) {
-            Some(normalised) => out.push(normalised),
+        match rules::read_value(property, value_type, line, series, value) {
+            Some(read) => out.push(read),
             None => {
                 tracing::warn!(
                     property = property.name(),
                     value,
-                    "Google recurrence value is malformed; it is dropped"
+                    tzid,
+                    "Google recurrence value cannot be put on the series clock; it is dropped"
                 );
                 complete = false;
             }
@@ -160,22 +182,18 @@ fn read_line(
     complete
 }
 
-/// The content lines for one property's stored values, through the shared
-/// writer: an empty member, a period in `exdate` and anything the reader
-/// would drop are refused with the caller-facing message returned here.
+/// The content lines for one property's values, on the clock of the start
+/// they are written beside (`series`): its `timeZone` as `TZID=`, or UTC when
+/// it names none. A key that cannot be converted, or a period that runs
+/// backwards, is refused with the caller-facing message returned here.
 pub(super) fn write_lines(
-    values: &[String],
+    values: &[RecurrenceDate],
     property: DateProperty,
+    series: &SeriesClock,
 ) -> Result<Vec<String>, String> {
-    let mut lines = Vec::new();
-    for packed in values {
-        lines.extend(rules::write_lines(property, packed).map_err(
-            |refusal: DateWriteRefusal| {
-                format!("{} value {packed:?} {}", property.name(), refusal.reason())
-            },
-        )?);
-    }
-    Ok(lines)
+    rules::write_lines(property, values, series, series).map_err(|refusal: DateWriteRefusal| {
+        format!("{} value {}", property.name(), refusal.reason())
+    })
 }
 
 /// A content line's `NAME=VALUE` parameters, in written order.
@@ -245,8 +263,28 @@ mod tests {
         values.iter().map(ToString::to_string).collect()
     }
 
+    fn oslo() -> SeriesClock {
+        SeriesClock::named("Europe/Oslo", TimeZone::get("Europe/Oslo").ok())
+    }
+
+    /// `read` on an Oslo series.
+    fn read(lines: Option<&[String]>) -> Recurrence {
+        super::read(lines, &oslo())
+    }
+
+    fn strings<T: std::fmt::Display>(values: &[T]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
     fn exdate(values: &[&str]) -> Vec<String> {
-        read(Some(&lines(values))).exdate
+        strings(&read(Some(&lines(values))).exdate)
+    }
+
+    fn dates(values: &[&str]) -> Vec<RecurrenceDate> {
+        values
+            .iter()
+            .map(|value| RecurrenceDate::from(value.parse::<OccurrenceKey>().unwrap()))
+            .collect()
     }
 
     #[test]
@@ -259,28 +297,52 @@ mod tests {
             "RDATE;TZID=\"Europe/Oslo\":20260501T090000",
         ]);
         let read = read(Some(&recurrence));
+        // A UTC exclusion lands on the Oslo wall clock it names.
         assert_eq!(
-            read.exdate,
+            strings(&read.exdate),
             [
-                "20260330T070000Z",
-                "20260406",
-                "20260413",
-                "20260420T070000Z"
+                "2026-03-30T09:00:00",
+                "2026-04-06",
+                "2026-04-13",
+                "2026-04-20T09:00:00"
             ]
         );
-        assert_eq!(read.rdate, ["20260501T070000Z"]);
+        assert_eq!(strings(&read.rdate), ["2026-05-01T09:00:00"]);
         assert_eq!(read.rrule.as_deref(), Some("FREQ=WEEKLY"));
         assert!(!read.lossy);
+        assert!(!read.incomplete);
     }
 
     #[test]
-    fn zoned_exclusion_keeps_its_instant_across_read_and_write() {
-        // Winter and summer offsets differ; each value resolves on its own date.
+    fn zoned_exclusion_keeps_its_slot_across_read_and_write() {
         let values = exdate(&["EXDATE;TZID=Europe/Oslo:20260301T090000,20260701T090000"]);
-        assert_eq!(values, ["20260301T080000Z", "20260701T070000Z"]);
+        assert_eq!(values, ["2026-03-01T09:00:00", "2026-07-01T09:00:00"]);
         assert_eq!(
-            write_lines(&values, DateProperty::Exdate).unwrap(),
-            ["EXDATE:20260301T080000Z", "EXDATE:20260701T070000Z"]
+            write_lines(
+                &dates(&["2026-03-01T09:00:00", "2026-07-01T09:00:00"]),
+                DateProperty::Exdate,
+                &oslo()
+            )
+            .unwrap(),
+            [
+                "EXDATE;TZID=Europe/Oslo:20260301T090000",
+                "EXDATE;TZID=Europe/Oslo:20260701T090000"
+            ]
+        );
+        // A start with no `timeZone` is written with its offset, so its keys
+        // go out in UTC.
+        let offset = series_clock(&bifrost_types::EventTime::from_observed(
+            "2026-03-01T09:00:00+01:00",
+            None,
+        ));
+        assert_eq!(
+            write_lines(
+                &dates(&["2026-03-02T09:00:00"]),
+                DateProperty::Exdate,
+                &offset
+            )
+            .unwrap(),
+            ["EXDATE:20260302T080000Z"]
         );
     }
 
@@ -294,64 +356,74 @@ mod tests {
             "EXDATE;VALUE=DATE-TIME:20260403T090000Z",
         ]);
         let read = read(Some(&recurrence));
-        assert_eq!(read.exdate, ["20260403T090000Z"]);
+        assert_eq!(strings(&read.exdate), ["2026-04-03T11:00:00"]);
         assert!(read.lossy);
-        let period = lines(&["20260401T090000Z/PT1H"]);
-        assert!(write_lines(&period, DateProperty::Exdate).is_err());
+        assert!(read.incomplete);
     }
 
     #[test]
-    fn nominal_period_from_a_gap_start_stays_non_empty() {
+    fn nominal_period_on_another_clock_keeps_its_length() {
         // Apia skipped 2011-12-30 entirely; the start resolves into Dec 31,
-        // and one nominal day must run from there, not from the written date.
+        // and one nominal day runs from there on the Apia clock. On the Oslo
+        // series clock that period is carried by its end.
         let recurrence = lines(&["RDATE;VALUE=PERIOD;TZID=Pacific/Apia:20111230T120000/P1D"]);
         assert_eq!(
-            read(Some(&recurrence)).rdate,
-            ["20111230T220000Z/20111231T220000Z"]
+            strings(&read(Some(&recurrence)).rdate),
+            ["2011-12-30T23:00:00/2011-12-31T23:00:00"]
         );
     }
 
     #[test]
-    fn dst_fold_and_gap_follow_rfc_5545() {
+    fn dst_fold_and_gap_keep_their_written_slot() {
         assert_eq!(
             exdate(&[
                 "EXDATE;TZID=Europe/Oslo:20261025T023000",
                 "EXDATE;TZID=Europe/Oslo:20260329T023000",
             ]),
-            ["20261025T003000Z", "20260329T013000Z"]
+            ["2026-10-25T02:30:00", "2026-03-29T02:30:00"]
         );
+        // The second pass of the fall-back hour names no Oslo key.
+        let second_pass = read(Some(&lines(&["EXDATE:20261025T013000Z"])));
+        assert!(second_pass.exdate.is_empty());
+        assert!(second_pass.incomplete);
+        // A written gap time and the time after the gap name one instant.
+        let aliased = read(Some(&lines(&[
+            "RDATE;TZID=Europe/Oslo:20260329T023000",
+            "EXDATE:20260329T013000Z",
+        ])));
+        assert!(aliased.incomplete);
+        assert!(!aliased.lossy);
     }
 
     #[test]
     fn dates_and_periods_write_their_value_type() {
-        let stored = lines(&[
-            "20260406,20260413",
-            "20260420T070000Z",
-            "20260501T070000Z/PT1H",
-        ]);
+        let mut stored = dates(&["2026-04-06", "2026-04-20T09:00:00"]);
+        stored.push(RecurrenceDate::Period(bifrost_types::calendar::Period {
+            start: "2026-05-01T09:00:00".parse().unwrap(),
+            end: bifrost_types::calendar::PeriodEnd::Duration(
+                rules::RfcDuration::parse("PT1H").unwrap(),
+            ),
+        }));
         assert_eq!(
-            write_lines(&stored, DateProperty::Rdate).unwrap(),
+            write_lines(&stored, DateProperty::Rdate, &oslo()).unwrap(),
             [
                 "RDATE;VALUE=DATE:20260406",
-                "RDATE;VALUE=DATE:20260413",
-                "RDATE:20260420T070000Z",
-                "RDATE;VALUE=PERIOD:20260501T070000Z/PT1H",
+                "RDATE;TZID=Europe/Oslo:20260420T090000",
+                "RDATE;VALUE=PERIOD;TZID=Europe/Oslo:20260501T090000/PT1H",
             ]
         );
     }
 
     #[test]
-    fn zoned_nominal_period_duration_runs_on_the_zone_clock() {
-        // Noon Saturday to noon Sunday across the Oslo spring change is 23 hours.
+    fn zoned_nominal_period_duration_stays_on_the_zone_clock() {
+        // Noon Saturday to noon Sunday across the Oslo spring change: on the
+        // series' own clock both durations are kept as written.
         let recurrence = lines(&[
             "RDATE;VALUE=PERIOD;TZID=Europe/Oslo:20260328T120000/P1D,20260328T120000/PT24H",
         ]);
         assert_eq!(
-            read(Some(&recurrence)).rdate,
-            [
-                "20260328T110000Z/20260329T100000Z",
-                "20260328T110000Z/PT24H"
-            ]
+            strings(&read(Some(&recurrence)).rdate),
+            ["2026-03-28T12:00:00/P1D", "2026-03-28T12:00:00/PT24H"]
         );
     }
 
@@ -364,8 +436,9 @@ mod tests {
             "EXDATE:20260331T090000",
         ]);
         let read = read(Some(&recurrence));
-        assert_eq!(read.exdate, ["20260331T090000"]);
+        assert_eq!(strings(&read.exdate), ["2026-03-31T09:00:00"]);
         assert!(read.lossy);
+        assert!(read.incomplete);
     }
 
     #[test]
@@ -385,6 +458,8 @@ mod tests {
             assert_eq!(read.rrule.as_deref(), Some("FREQ=WEEKLY"), "{extra:?}");
         }
         assert!(!read(None).lossy);
+        // A line that does not tokenise may have held dates.
+        assert!(read(Some(&lines(&["EXDATE;TZID:20260603T090000"]))).incomplete);
         assert!(read(Some(&lines(&["RRULE;X-FOO=1:FREQ=DAILY"]))).lossy);
     }
 
@@ -423,17 +498,21 @@ mod tests {
     }
 
     #[test]
-    fn the_writer_refuses_what_the_reader_would_drop() {
-        for (values, property) in [
-            (lines(&["20261340"]), DateProperty::Exdate),
-            (lines(&["20260406,,20260413"]), DateProperty::Exdate),
-            (lines(&["20260501T090000Z/PT1.5H"]), DateProperty::Rdate),
-            (
-                lines(&["20260501T100000Z/20260501T090000Z"]),
-                DateProperty::Rdate,
-            ),
-        ] {
-            assert!(write_lines(&values, property).is_err(), "{values:?}");
-        }
+    fn the_writer_refuses_what_it_cannot_convert_or_order() {
+        let backwards = [RecurrenceDate::Period(bifrost_types::calendar::Period {
+            start: "2026-05-01T10:00:00".parse().unwrap(),
+            end: bifrost_types::calendar::PeriodEnd::At("2026-05-01T09:00:00".parse().unwrap()),
+        })];
+        assert!(write_lines(&backwards, DateProperty::Rdate, &oslo()).is_err());
+        // A key on an unresolvable clock cannot be written in UTC.
+        let custom = SeriesClock::named("Custom/Office", None);
+        assert!(
+            write_lines(
+                &dates(&["2026-05-01T09:00:00"]),
+                DateProperty::Exdate,
+                &custom
+            )
+            .is_ok()
+        );
     }
 }

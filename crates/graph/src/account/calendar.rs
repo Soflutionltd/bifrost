@@ -1,6 +1,7 @@
 use crate::calendar::recurrence::*;
 use crate::calendar::time_zone::*;
 use crate::calendar::wire::*;
+use bifrost_types::calendar::{OccurrenceKey, SeriesClock};
 
 #[path = "calendar_public.rs"]
 mod public;
@@ -29,7 +30,7 @@ const DEFAULT_CALENDAR_ID: &str = "calendar";
 /// are minted with this segment to keep `event_get`/`update`/`delete`
 /// routing honest.
 const MAILBOX_SCOPE: &str = "$mailbox";
-const EVENT_SELECT: &str = "id,subject,body,location,start,end,isAllDay,showAs,sensitivity,organizer,attendees,originalStart,webLink,categories,responseStatus,isCancelled,changeKey,recurrence";
+const EVENT_SELECT: &str = "id,subject,body,location,start,end,isAllDay,showAs,sensitivity,organizer,attendees,originalStart,originalStartTimeZone,webLink,categories,responseStatus,isCancelled,changeKey,recurrence";
 const EVENT_TIMEZONE_PREFER: &str = "outlook.timezone=\"UTC\"";
 const EVENT_SEARCH_FIELDS: &[&str] = &[
     "id",
@@ -44,6 +45,7 @@ const EVENT_SEARCH_FIELDS: &[&str] = &[
     "organizer",
     "attendees",
     "originalStart",
+    "originalStartTimeZone",
     "webLink",
     "categories",
     "responseStatus",
@@ -880,6 +882,19 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
             .and_then(|status| status.get("response"))
             .and_then(Value::as_str),
     );
+    let is_all_day = event.is_all_day.unwrap_or(false);
+    let start = event
+        .start
+        .map(|time| event_time(time, is_all_day))
+        .unwrap_or_else(empty_time);
+    let recurrence_id = event.original_start.as_deref().and_then(|original| {
+        occurrence_key(
+            original,
+            &start,
+            event.original_start_time_zone.as_deref(),
+            is_all_day,
+        )
+    });
     CalendarEvent {
         id: EventId(native.clone()),
         calendar_id: CalendarId(calendar_id.clone()),
@@ -904,14 +919,11 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
         title: event.subject,
         description: event.body.and_then(|body| body.content),
         location: event.location.and_then(|location| location.display_name),
-        start: event
-            .start
-            .map(|time| event_time(time, event.is_all_day.unwrap_or(false)))
-            .unwrap_or_else(empty_time),
+        start,
         // A missing or valueless `end` is no end, not an empty time.
         end: event
             .end
-            .map(|time| event_time(time, event.is_all_day.unwrap_or(false)))
+            .map(|time| event_time(time, is_all_day))
             .filter(|time| !time.value().is_empty()),
         status: if event.is_cancelled.unwrap_or(false) {
             EventStatus::Cancelled
@@ -945,7 +957,10 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
             // semantics). Graph's `originalStart` is that identity;
             // `seriesMasterId` - the previous mapping - names the whole
             // series and misled consumers following the docstring.
-            recurrence_id: event.original_start,
+            // An occurrence whose original slot has no key lost its link to
+            // the series; say so rather than look like a standalone event.
+            incomplete: event.original_start.is_some() && recurrence_id.is_none(),
+            recurrence_id,
             ..EventRecurrence::default()
         },
         html_link: event.web_link,
@@ -1470,6 +1485,45 @@ fn event_time(time: GraphDateTime, is_all_day: bool) -> EventTime {
     } else {
         time
     }
+}
+
+/// The shared recurrence key of an occurrence whose Graph `originalStart`
+/// (an instant) is `original`: on the clock the row's own projected `start`
+/// is on, which is UTC under the read's `Prefer` (and the zone Graph sent on
+/// the Search path, which sends none). That is the clock the series' master
+/// projects to on the same path, so the key matches what a consumer expanding
+/// the master generates. An all-day occurrence is the date its original start
+/// falls on in `originalStartTimeZone`, the zone the series' midnight is in;
+/// read in UTC instead, a midnight east of UTC would name the day before. When
+/// that zone does not resolve, the start's clock is the best evidence left.
+/// `None` (with a warning) when the instant has no key: an unparseable value,
+/// a clock that does not resolve, the second pass of a fall-back hour.
+fn occurrence_key(
+    original: &str,
+    start: &EventTime,
+    original_zone: Option<&str>,
+    is_all_day: bool,
+) -> Option<OccurrenceKey> {
+    let clock = SeriesClock::of_start(start, crate::calendar::time_zone::resolve_time_zone);
+    let at = original.parse::<jiff::Timestamp>().ok();
+    let key = at.and_then(|at| {
+        if is_all_day {
+            let zone = original_zone
+                .and_then(crate::calendar::time_zone::resolve_time_zone)
+                .or_else(|| clock.zone().cloned())?;
+            Some(OccurrenceKey::Date(zone.to_datetime(at).date()))
+        } else {
+            clock.key_of_instant(at).map(OccurrenceKey::DateTime)
+        }
+    });
+    if key.is_none() {
+        tracing::warn!(
+            original_start = original,
+            original_start_time_zone = original_zone,
+            "Graph originalStart cannot be put on the series clock; recurrence_id left absent"
+        );
+    }
+    key
 }
 
 fn graph_time(time: &EventTime, is_all_day: bool) -> GraphDateTime {
@@ -2017,12 +2071,30 @@ mod tests {
             original_start: Some("2026-06-09T12:00:00Z".to_string()),
             ..base()
         };
+        // On the UTC clock the start is read in under the `Prefer`.
         assert_eq!(
             event_from_graph("calendar".to_string(), exception)
                 .recurrence
-                .recurrence_id
-                .as_deref(),
-            Some("2026-06-09T12:00:00Z")
+                .recurrence_id,
+            Some(OccurrenceKey::DateTime(
+                "2026-06-09T12:00:00".parse().unwrap()
+            ))
+        );
+        // An all-day occurrence is its date in `originalStartTimeZone`: the
+        // Kiritimati midnight of June 9 is 10:00 UTC on June 8.
+        let all_day = GraphEvent {
+            is_all_day: Some(true),
+            start: Some(graph_time("2026-06-09T00:00:00")),
+            end: Some(graph_time("2026-06-10T00:00:00")),
+            original_start: Some("2026-06-08T10:00:00Z".to_string()),
+            original_start_time_zone: Some("Pacific/Kiritimati".to_string()),
+            ..base()
+        };
+        assert_eq!(
+            event_from_graph("calendar".to_string(), all_day)
+                .recurrence
+                .recurrence_id,
+            Some(OccurrenceKey::Date("2026-06-09".parse().unwrap()))
         );
 
         // A series master (or plain single event) carries no

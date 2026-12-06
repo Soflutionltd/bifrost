@@ -1385,7 +1385,7 @@ mod tests {
         let account =
             crate::account::CalDavAccount::for_tests(client, "https://dav.example.test/calendar/");
         let instance = bifrost_types::EventId(
-            "https://dav.example.test/calendar/series.ics#20260609T120000Z".to_string(),
+            "https://dav.example.test/calendar/series.ics#2026-06-09T12:00:00".to_string(),
         );
 
         account
@@ -1530,7 +1530,7 @@ mod tests {
                 .expect("test DAV URL"),
         };
         let second = bifrost_types::EventId(
-            "https://dav.example.test/calendar/series.ics#20260616T120000Z".to_string(),
+            "https://dav.example.test/calendar/series.ics#2026-06-16T12:00:00".to_string(),
         );
         let account_over = |script: &Arc<_>| {
             let client = Arc::new(CalDavClient::with_account_net(

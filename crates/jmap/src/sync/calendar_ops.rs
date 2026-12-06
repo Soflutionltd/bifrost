@@ -326,6 +326,15 @@ pub(crate) fn update(
             current.as_ref().map(|(raw, _)| raw),
             operation,
         )?;
+        if patch.recurrence.is_some()
+            && let Some((raw, _)) = &current
+            && stored_keys_unreadable(raw)
+        {
+            return Err(unsupported(
+                operation,
+                "this JMAP series holds a recurrence date key the shared model cannot carry; replacing its recurrence would delete it",
+            ));
+        }
         if let Some(attendees) = &patch.attendees {
             validate_shared_attendees(attendees, AccountOperation::EventUpdate)?;
         }

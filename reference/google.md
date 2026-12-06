@@ -2357,19 +2357,26 @@ still clears it. Users expect invalid meeting rules to fail before a write.
 The `recurrence[]` array is read by `account/calendar/recurrence.rs`, which
 tokenises the lines and resolves TZIDs through the bundled tzdb; the RDATE and
 EXDATE value rules are bifrost-types `calendar::recurrence_dates`, shared with
-bifrost-caldav. A `TZID=` date-time becomes the UTC instant it names
-(`YYYYMMDDTHHMMSSZ`, using the RFC 5545 fold and gap rule). A `VALUE=DATE` date
-stays a bare date. An RDATE period keeps both ends and must run forwards, and a
-nominal day or week duration on a zoned start becomes an explicit UTC end
-computed on the zone's clock; the duration grammar is RFC 5545's, so fractions
+bifrost-caldav. Every value is put on the series clock, the event start's
+`timeZone` (its own offset when it names none): a `TZID=` value in that zone
+keeps its written wall clock, a UTC or other-zone value goes through its
+instant, accepted only when the series wall clock names it back, and a
+`VALUE=DATE` date stays a date (`reference/types.md`, "Recurrence date keys").
+An RDATE period keeps both ends and must run forwards; a nominal duration on
+another clock becomes its end. The duration grammar is RFC 5545's, so fractions
 and years or months are not durations. A declared `VALUE` that does not match
-its payload or property, a malformed or empty value, and a TZID the bundled
-tzdb cannot resolve are dropped with a warning; a floating guess could name a
+its payload or property, a malformed or empty value, and a value that must be
+converted through a TZID the bundled tzdb cannot resolve are dropped with a
+warning and mark the recurrence `incomplete`; a floating guess could name a
 different meeting. The RRULE is matched case-insensitively; the first is kept.
-The writer emits `;VALUE=DATE:` for a date and `RDATE;VALUE=PERIOD:` for a
-period, and refuses as caller input a period in `exdate`, an empty member, and
-any value its reader would drop. So a zoned exclusion written by another client
-still excludes the same meeting after a bifrost recurrence save.
+The writer emits each key with `TZID=` the start's `timeZone` (in UTC, `Z`,
+when the start names none, rekeyed from the start's own offset),
+`;VALUE=DATE:` for a date and `RDATE;VALUE=PERIOD:` for a period, and refuses
+as caller input a key it cannot convert and a period that runs backwards. A
+recurrence patch that carries dates and no start is encoded from the stored
+start the snapshot read returns, before any move. So a zoned exclusion written
+by another client still excludes the same meeting after a bifrost recurrence
+save.
 
 A recurrence patch replaces the whole array, so `update` first reads the event
 and refuses the patch as `Unsupported` when the projection did not carry every
@@ -2388,11 +2395,14 @@ and the move response, which is the destination resource, is checked again and
 supplies the `If-Match`; a refusal there reports through the partial-commit
 path, since the move has committed.
 
-`recurrence_id` comes from `originalStartTime`: a `date` stays a date, a
-`dateTime` with an offset is kept as Google wrote it, and an offset-less
-`dateTime` with a `timeZone` is resolved to a UTC instant (`compatible`, a
-bifrost choice; Google does not say). An unresolvable one leaves
-`recurrence_id` absent with a warning rather than a bare wall clock.
+`recurrence_id` comes from `originalStartTime` as the shared key on the
+series clock, its `timeZone`: a `date` is a date key, an offset-less
+`dateTime` is the key as written, and an offset `dateTime` goes through the
+instant it names to that zone's wall clock. With no `timeZone` the value's own
+offset is the clock, the one a master start with no `timeZone` projects to
+(Google requires a zone on recurring events, so that is a degraded path). An
+instant with no key on its clock (an unresolvable zone, the second pass of a
+fall-back hour) leaves `recurrence_id` absent with a warning.
 Single-label writes admit Message or Thread before accepting an empty patch.
 Those are currently the only constructible target variants; the order preserves
 that refusal contract if the shared target vocabulary grows.

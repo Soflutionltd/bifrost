@@ -330,11 +330,25 @@ its scope and action.
   **A recurrence-qualified `EventId` reads and updates the override it names;
   delete and RSVP refuse it.** `EventId("{uri}#{recurrence_id}")` is minted for
   every override the listing lanes return, so it is the only id a consumer
-  holds for one - including every VEVENT of a resource with no master.
+  holds for one - including every VEVENT of a resource with no master. The
+  instance half is the override's shared recurrence key
+  (`2026-06-09T14:00:00`, `2026-06-09`), not the raw `RECURRENCE-ID` text:
+  `block_keys` reads each `RECURRENCE-ID` with its `TZID` and `VALUE` onto the
+  master's `DTSTART` clock (the identifier's own basis when the resource holds
+  no master), so `;TZID=Europe/Oslo:20260609T140000` and the same instant in
+  UTC are one key. Every override's id changed once when this landed
+  (`{uri}#20260609T120000Z` became `{uri}#2026-06-09T12:00:00` on a UTC
+  series), a change the owner accepted with the shared-key ruling. An override
+  whose identifier will not convert (an unresolvable zone that must be
+  converted through, the second pass of a fall-back hour, malformed) or two
+  overrides on one key fail the resource (`UnrepresentableInstance`: into
+  `failed_ids` on a listing, `Protocol(ParseFailed)` on a direct read), since a
+  master projected without the override would regenerate the slot it moved.
   `split_event_id` splits at the first `#`, the wire address is the resource
-  alone, and the
-  `RECURRENCE-ID` value selects the VEVENT by exact match against the value the
-  listing minted the id from. `event_get` returns that VEVENT under the id it
+  alone, and the instance half, parsed as a key, selects the VEVENT whose key
+  `block_keys` gives; every selection site (listing ids, `event_get`, the patch
+  writer, the reply) goes through that one index. An instance half that is no
+  key names no VEVENT. `event_get` returns that VEVENT under the id it
   was asked for; an instance no VEVENT carries any more is `NotFound`, with
   `AbsenceEvidence::Local`: the server returned the resource and the client
   read it as the instance missing, so no consumer settles an absence on it.
@@ -359,8 +373,7 @@ its scope and action.
   one raw is normalized where hrefs are resolved (`parse::resolve_href`, the one
   funnel for every href this crate reads) to `%23`; otherwise `Url::join` keeps
   it as a fragment, no request ever carries it, and the split would cut the
-  resource in two. Splitting at the FIRST `#` also keeps a `RECURRENCE-ID` value
-  that itself held one whole. Pinned by
+  resource in two. A recurrence key never holds a `#`. Pinned by
   `a_raw_hash_in_an_href_resolves_as_a_literal_character` and
   `split_event_id_keeps_an_encoded_hash_in_the_resource`.
 
@@ -494,22 +507,28 @@ its scope and action.
   **RDATE and EXDATE values** (`ical/recurrence_dates.rs`, over the value rules
   in bifrost-types `calendar::recurrence_dates`, which bifrost-google shares;
   this crate keeps only the caldata parameters and TZID lookup). The shared
-  `EventRecurrence.rdate` / `exdate` carry bare values with no parameters, so
-  the reader normalises each one: a zoned
-  date-time (`TZID=`, Windows names through the same alias table) becomes the
-  UTC instant it names, with `compatible` disambiguation; a `VALUE=DATE` value
-  stays a bare `YYYYMMDD`; an RDATE `VALUE=PERIOD` keeps both ends, a nominal
-  duration end under a zone becoming an explicit UTC end; UTC and floating
-  values stay as they are; a comma-packed line yields one value per member.
-  The writer splits packed strings (after `plain_value` checks each whole),
-  restores `;VALUE=DATE:` / `;VALUE=PERIOD:`, and refuses as `WriteError` an
-  empty member, a period in EXDATE, and any member the reader would drop on
-  the next fetch. A value the reader cannot normalise - a TZID
-  the tzdb does not know (including one the resource defines only in its own
-  VTIMEZONE), a value type the property does not allow, a malformed or empty
-  member, a period whose ends are unordered or in no shared time domain - is
-  dropped with a warning, never guessed: read as floating it would name a
-  different occurrence. Because a recurrence replacement is built from the
+  `EventRecurrence.rdate` / `exdate` are typed keys on the series clock (the
+  VEVENT's `DTSTART` clock; see `reference/types.md`, "Recurrence date keys"),
+  so the reader puts each value there: a value whose `TZID` (Windows names
+  through the same alias table) is the `DTSTART` zone keeps its written wall
+  clock without resolving the zone, so a zone only the resource's VTIMEZONE
+  defines still reads; a UTC value or one in another zone goes through its
+  instant and the series zone's wall clock, accepted only when that wall clock
+  names the instant back; a floating value is series-local; a `VALUE=DATE`
+  value is a date; an RDATE `VALUE=PERIOD` keeps both ends, a nominal duration
+  on another clock becoming its end; a comma-packed line yields one value per
+  member. The writer emits one line per value on the clock `DTSTART` is written
+  in (`TZID=` it, `Z` for a UTC start, bare for floating, `;VALUE=DATE:` /
+  `;VALUE=PERIOD:`), rekeyed from the clock the start names when the two differ
+  (a zoneless `09:00+01:00` start is written in UTC, and so are its keys), and
+  refuses as `WriteError` a key it cannot convert and a period that does not run
+  forwards. A value the reader cannot put on the series clock - one that must be
+  converted through a TZID the tzdb does not know, a value type the property
+  does not allow, a malformed or empty member, the second pass of a fall-back
+  hour, a period whose ends are unordered - is dropped with a warning and marks
+  the recurrence `incomplete`, never guessed: read as floating it would name a
+  different occurrence. Two keys naming one instant mark it `incomplete` too.
+  Because a recurrence replacement is built from the
   projection, a patch carrying `recurrence` over a target whose dates did not
   all read, whose date lines carry any parameter but one single-valued `TZID`
   and one single-valued `VALUE` (an `X-` parameter, a repeated `TZID`: the
@@ -521,8 +540,19 @@ its scope and action.
   check is against the body the writer fetched, and both write paths replace
   only that body: in place under its validator, and after a cross-calendar
   MOVE only when the destination reads back byte-identical to it.
-  Scalar patches splice around the stored lines and keep them. `RECURRENCE-ID`
-  is still read and written as its bare value.
+  Scalar patches splice around the stored lines and keep them. Because those
+  lines and the overrides are read on the master's `DTSTART` clock and in its
+  date-or-time mode, a start or all-day edit that changes either is refused as
+  `UnrepresentableRecurrence` while the resource keeps an override, or keeps
+  RDATE / EXDATE lines the patch does not replace: every kept value would
+  change meaning (a `09:00Z` exclusion names 11:00 once the series is on Oslo
+  time, so the cancelled meeting comes back; an override could land on no key
+  or another one, and a held id would select a different VEVENT). An edit on
+  the same clock and mode passes.
+  `RECURRENCE-ID` is read with its `TZID` and `VALUE` onto the master's clock
+  (see the recurrence-qualified ids above) and written, by a create or a
+  recurrence replacement, with the parameters the written `DTSTART` clock
+  needs (`;TZID=`, `Z`, `;VALUE=DATE`).
 
   **Empty event times.** A provider projects an empty `start` for "did not
   say" and this crate's own projection does too (no `DTSTART`), and a
@@ -729,7 +759,7 @@ Supported calendar primitives:
   `event_search` here unchanged, so they inherit all of this.
 
   **The key is the href, never the event id, and that is load-bearing.** The
-  recurrence-qualified `EventId` (`{uri}#{RECURRENCE-ID}`) survives on the
+  recurrence-qualified `EventId` (`{uri}#{recurrence key}`) survives on the
   ITEMS - a time-range filter matches a recurring master whose instances fall
   in the window, `events_from_ical` still projects every VEVENT, and the local
   overlap guard still decides which instances are in range - but the cursor

@@ -5,6 +5,7 @@ use crate::calendar_event::{
     CalendarEvent as JmapCalendarEvent, CalendarEventCreate, CalendarEventId, CalendarEventPatch,
 };
 use crate::sync::page_cursor::PageKind;
+use bifrost_types::calendar::OccurrenceKey;
 use bifrost_types::{
     AccountError, AccountErrorKind, AccountOperation, AttendeeRole, CalendarEvent, CalendarId,
     CalendarProvenance, EventAttendee, EventAvailability, EventCreate, EventId, EventOrganizer,
@@ -1009,28 +1010,81 @@ fn a_zoneless_offset_start_takes_its_until_in_utc() {
     );
 }
 
-/// Recurrence date keys are copied verbatim, so a start moved onto another
-/// wall clock with keys riding along is refused rather than reviving an
-/// excluded meeting; a start whose clock does not move passes.
+fn okey(value: &str) -> OccurrenceKey {
+    value.parse().expect("occurrence key")
+}
+
+/// Supplied recurrence keys are on the clock of the start the caller spelled,
+/// so a zoneless `09:00+01:00` start written as `08:00 Etc/UTC` has its
+/// `09:00` exclusion written as the `08:00` key the UTC series generates; a
+/// start in a named zone keeps its keys as they are.
 #[test]
-fn a_moved_start_clock_with_recurrence_keys_is_refused() {
+fn supplied_recurrence_keys_are_rekeyed_onto_the_written_clock() {
     let op = AccountOperation::EventCreate;
     let keyed = EventRecurrence {
         rrule: Some("FREQ=DAILY".into()),
-        exdate: vec!["2026-06-03T09:00:00".into()],
+        exdate: vec![okey("2026-06-03T09:00:00"), okey("2026-06-05")],
         ..EventRecurrence::default()
     };
     let moved = time("2026-06-02T09:00:00+01:00");
-    let error = refuse_rekeyed_overrides(Some(&moved), Some(&keyed), None, op)
-        .expect_err("keys would be orphaned");
-    assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
-    refuse_rekeyed_overrides(Some(&moved), Some(&EventRecurrence::default()), None, op)
-        .expect("no keys");
-    let agreeing = EventTime::from_observed(
-        "2026-06-02T09:00:00+02:00".to_string(),
+    refuse_rekeyed_overrides(Some(&moved), Some(&keyed), None, op).expect("rekeyed, not refused");
+    let overrides = recurrence_overrides_from_shared(&keyed, Some(&moved), op).expect("rekeys");
+    assert_eq!(
+        Value::Object(overrides),
+        json!({
+            "2026-06-03T08:00:00": { "excluded": true },
+            "2026-06-05T00:00:00": { "excluded": true },
+        })
+    );
+    let named = EventTime::from_observed(
+        "2026-06-02T09:00:00+00:00".to_string(),
         Some("Europe/Oslo".to_string()),
     );
-    refuse_rekeyed_overrides(Some(&agreeing), Some(&keyed), None, op).expect("clock unchanged");
+    let overrides = recurrence_overrides_from_shared(&keyed, Some(&named), op).expect("as is");
+    assert!(overrides.contains_key("2026-06-03T09:00:00"));
+    // A period has no override form, and one key cannot be both added and
+    // excluded.
+    let period = EventRecurrence {
+        rdate: vec![bifrost_types::calendar::RecurrenceDate::Period(
+            bifrost_types::calendar::Period {
+                start: "2026-06-03T09:00:00".parse().unwrap(),
+                end: bifrost_types::calendar::PeriodEnd::At("2026-06-03T10:00:00".parse().unwrap()),
+            },
+        )],
+        ..EventRecurrence::default()
+    };
+    assert!(matches!(
+        recurrence_overrides_from_shared(&period, Some(&named), op)
+            .unwrap_err()
+            .kind(),
+        AccountErrorKind::Unsupported(_)
+    ));
+    let both = EventRecurrence {
+        rdate: vec![okey("2026-06-03T09:00:00").into()],
+        exdate: vec![okey("2026-06-03T09:00:00"), okey("2026-06-03T09:00:00")],
+        ..EventRecurrence::default()
+    };
+    assert!(recurrence_overrides_from_shared(&both, Some(&named), op).is_err());
+    let twice = EventRecurrence {
+        exdate: vec![okey("2026-06-03T09:00:00"), okey("2026-06-03T09:00:00")],
+        ..EventRecurrence::default()
+    };
+    assert_eq!(
+        recurrence_overrides_from_shared(&twice, Some(&named), op)
+            .expect("coalesced")
+            .len(),
+        1
+    );
+}
+
+/// Keys the write leaves STORED are on the stored clock, and nothing says
+/// which clock the caller means them on once the start's written clock moves,
+/// so that write is refused; a start whose written clock matches the stored
+/// one passes.
+#[test]
+fn a_moved_start_clock_over_stored_recurrence_keys_is_refused() {
+    let op = AccountOperation::EventUpdate;
+    let moved = time("2026-06-02T09:00:00+01:00");
     let stored: JmapCalendarEvent = serde_json::from_value(json!({
         "id": "e1",
         "recurrenceOverrides": { "2026-06-03T09:00:00": { "excluded": true } }
@@ -1686,6 +1740,7 @@ fn create_payload_stamps_jscalendar_types() {
             rdate: Vec::new(),
             exdate: Vec::new(),
             recurrence_id: None,
+            incomplete: false,
         },
     });
 
@@ -2253,7 +2308,10 @@ fn patched_overrides_project_as_occurrences_of_their_series() {
     assert_eq!(series.master.id.0, "e1");
     assert_eq!(series.master.title.as_deref(), Some("Shift"));
     assert!(series.master.recurrence.rrule.is_some());
-    assert_eq!(series.master.recurrence.exdate, ["2026-06-29T09:00:00"]);
+    assert_eq!(
+        series.master.recurrence.exdate,
+        [okey("2026-06-29T09:00:00")]
+    );
     assert!(series.master.recurrence.rdate.is_empty());
 
     let ids = series
@@ -2277,7 +2335,7 @@ fn patched_overrides_project_as_occurrences_of_their_series() {
         assert_eq!(event.native_id, "e1");
         assert_eq!(event.provenance.native, "e1");
         assert_eq!(event.uid.as_deref(), Some("series-uid"));
-        assert_eq!(event.recurrence.recurrence_id.as_deref(), Some(key));
+        assert_eq!(event.recurrence.recurrence_id, Some(okey(key)));
         assert!(event.recurrence.rrule.is_none());
         assert!(event.recurrence.exdate.is_empty());
     }
@@ -2539,6 +2597,39 @@ async fn an_update_that_would_undo_an_exception_is_refused_after_the_read() {
     assert_eq!(set["ifInState"], "s1");
 }
 
+/// A recurrence write replaces `recurrenceOverrides` and clears
+/// `excludedDates` from the shared lists, so over a stored key the read had to
+/// drop it is refused after the read, never sent: it would delete the
+/// exclusion the reader could not carry.
+#[tokio::test]
+async fn a_recurrence_write_over_an_unreadable_stored_key_is_refused() {
+    let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_overrides(json!({"not a key": {"excluded": true}}));
+    let error = update(
+        transport.account(),
+        EventId("e1".into()),
+        EventPatch {
+            recurrence: Some(EventRecurrence {
+                rrule: Some("FREQ=WEEKLY".into()),
+                ..EventRecurrence::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("the dropped exclusion would be deleted");
+    assert_eq!(
+        *error.kind(),
+        AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+    );
+    assert!(
+        transport
+            .calls()
+            .iter()
+            .all(|(name, _)| name != "CalendarEvent/set")
+    );
+}
+
 /// A listed occurrence id reads that occurrence through its master; a key
 /// the series no longer holds is a locally concluded `NotFound`.
 #[tokio::test]
@@ -2749,15 +2840,19 @@ fn recurrence_patch_clears_or_writes_recurrence_rules() {
         &EventPatch {
             recurrence: Some(EventRecurrence {
                 rrule: Some("FREQ=DAILY;COUNT=2".to_string()),
-                rdate: vec!["2026-06-03T12:00:00".to_string()],
-                exdate: vec!["2026-06-04T12:00:00".to_string()],
+                rdate: vec![okey("2026-06-03T12:00:00").into()],
+                exdate: vec![okey("2026-06-04T12:00:00")],
                 recurrence_id: None,
+                incomplete: false,
             }),
             ..EventPatch::default()
         },
         AccountOperation::EventUpdate,
     )
     .expect("patch");
+    // The read folds `excludedDates` into `exdate`, so a replacement clears
+    // it rather than leave a removed exclusion in force.
+    assert_eq!(write.properties.get("excludedDates"), Some(&Value::Null));
     let rules = write.properties["recurrenceRules"]
         .as_array()
         .expect("rules array");
@@ -2974,6 +3069,7 @@ fn recurrence_validation_rejects_unsupported_rrule_parts() {
         rdate: Vec::new(),
         exdate: Vec::new(),
         recurrence_id: None,
+        incomplete: false,
     };
 
     let create =
@@ -3008,10 +3104,85 @@ fn recurrence_overrides_read_simple_rdate_and_exdate() {
 
     assert_eq!(
         classified.rdate,
-        vec!["2026-06-03T12:00:00", "2026-06-05T12:00:00"]
+        vec![
+            okey("2026-06-03T12:00:00").into(),
+            okey("2026-06-05T12:00:00").into()
+        ]
     );
-    assert_eq!(classified.exdate, vec!["2026-06-04T12:00:00"]);
+    assert_eq!(classified.exdate, vec![okey("2026-06-04T12:00:00")]);
     assert!(classified.patched.is_empty());
+    assert!(!classified.incomplete);
+}
+
+/// On an all-day series a midnight override key is the shared bare date, and
+/// writes back as midnight; `excludedDates` naming the same day as an excluded
+/// override is one exclusion. A key that is no LocalDateTime is dropped and
+/// marks the recurrence incomplete rather than failing the series.
+#[test]
+fn all_day_override_keys_are_dates_and_bad_keys_mark_the_series_incomplete() {
+    let event = jmap_event(json!({
+        "id": "e1",
+        "start": "2026-06-02T00:00:00",
+        "showWithoutTime": true,
+        "duration": "P1D",
+        "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily"}],
+        "recurrenceOverrides": {
+            "2026-06-03T00:00:00": {"excluded": true},
+            "not a key": {"excluded": true}
+        },
+        "excludedDates": {"2026-06-03T00:00:00": true, "2026-06-04T00:00:00": true}
+    }));
+    let master = event_from_jmap(event, AccountOperation::EventGet).expect("projects");
+    assert_eq!(
+        master.recurrence.exdate,
+        [okey("2026-06-03"), okey("2026-06-04")]
+    );
+    assert!(master.recurrence.incomplete);
+    let start = EventTime::parse("2026-06-02", None).unwrap();
+    let written = recurrence_overrides_from_shared(
+        &master.recurrence,
+        Some(&start),
+        AccountOperation::EventUpdate,
+    )
+    .expect("writes");
+    assert_eq!(
+        Value::Object(written),
+        json!({
+            "2026-06-03T00:00:00": {"excluded": true},
+            "2026-06-04T00:00:00": {"excluded": true},
+        })
+    );
+}
+
+/// A gap time and the time after the gap name one instant: two such keys
+/// mark the recurrence incomplete.
+#[test]
+fn aliased_gap_keys_mark_the_series_incomplete() {
+    let event = jmap_event(json!({
+        "id": "e1",
+        "start": "2026-03-28T02:30:00",
+        "timeZone": "Europe/Oslo",
+        "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily"}],
+        "recurrenceOverrides": {
+            "2026-03-29T02:30:00": {},
+            "2026-03-29T03:30:00": {"excluded": true}
+        }
+    }));
+    let master = event_from_jmap(event, AccountOperation::EventGet).expect("projects");
+    assert!(master.recurrence.incomplete);
+    // An edited occurrence's key collides the same way.
+    let event = jmap_event(json!({
+        "id": "e1",
+        "start": "2026-03-28T02:30:00",
+        "timeZone": "Europe/Oslo",
+        "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily"}],
+        "recurrenceOverrides": {
+            "2026-03-29T02:30:00": {"title": "Moved"},
+            "2026-03-29T03:30:00": {"excluded": true}
+        }
+    }));
+    let series = series_from_jmap(event, AccountOperation::EventGet).expect("projects");
+    assert!(series.master.recurrence.incomplete);
 }
 
 #[test]
@@ -3335,9 +3506,10 @@ fn create_payload_writes_recurrence_rules_as_objects() {
         attendees: Vec::new(),
         recurrence: EventRecurrence {
             rrule: Some("FREQ=DAILY;COUNT=2".to_string()),
-            rdate: vec!["2026-06-03T12:00:00".to_string()],
-            exdate: vec!["2026-06-04T12:00:00".to_string()],
+            rdate: vec![okey("2026-06-03T12:00:00").into()],
+            exdate: vec![okey("2026-06-04T12:00:00")],
             recurrence_id: None,
+            incomplete: false,
         },
     });
 

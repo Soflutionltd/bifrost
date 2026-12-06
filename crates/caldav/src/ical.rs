@@ -7,6 +7,7 @@ use bifrost_dav_core::content_line::{
 };
 
 use bifrost_types::calendar::recurrence_dates as shared_dates;
+use bifrost_types::calendar::{OccurrenceKey, RecurrenceDate, SeriesClock};
 use bifrost_types::{
     AttendeeRole, CalendarEvent, CalendarId, CalendarProvenance, EventAttendee, EventAvailability,
     EventCreate, EventId, EventOrganizer, EventPatch, EventRecurrence, EventReminder, EventStatus,
@@ -38,19 +39,32 @@ pub(crate) enum EventProjectionError {
     /// The event id named the whole resource, which holds several overrides
     /// and no master, so it addresses none of them in particular.
     AmbiguousResource,
+    /// An override's `RECURRENCE-ID` cannot be put on the series clock (a
+    /// malformed value, a zone that must be converted through and cannot be
+    /// resolved, the second pass of a fall-back hour), or two overrides name
+    /// the same occurrence. The resource fails whole: projecting the master
+    /// without that override would let it generate the slot the override
+    /// moved or cancelled, and an Outlook user would see a meeting that is
+    /// not happening.
+    UnrepresentableInstance,
+}
+
+impl From<IcalParseError> for EventProjectionError {
+    fn from(error: IcalParseError) -> Self {
+        Self::Parse(error)
+    }
 }
 
 /// Split an event id into the resource it lives in and, for a
 /// recurrence-qualified id (`{uri}#{recurrence_id}`, the id the listing lanes
-/// mint for an override), the `RECURRENCE-ID` value it names.
+/// mint for an override), the recurrence key it names.
 ///
 /// The first `#` is the separator, and that is correct because no resource URL
 /// holds one. A `#` in an href would be a fragment delimiter, so a conforming
 /// server percent-encodes a literal one (`%23`), which passes through here
 /// untouched. A server that sends one raw is normalized to `%23` where hrefs are
 /// resolved (`parse::resolve_href`), so the ids this crate mints hold exactly
-/// one `#` at most. Splitting at the FIRST one, not the last, also keeps a
-/// `RECURRENCE-ID` value that itself contained a `#` whole in the instance half.
+/// one `#` at most; a recurrence key never holds one.
 pub(crate) fn split_event_id(id: &str) -> (&str, Option<&str>) {
     match id.split_once('#') {
         Some((resource, instance)) => (resource, Some(instance)),
@@ -62,7 +76,16 @@ pub(crate) fn split_event_id(id: &str) -> (&str, Option<&str>) {
 /// recurrence-qualified form for an override. `events_from_ical` and
 /// `event_from_ical` both mint through this, so an id a listing produced is
 /// the id a direct read of the same VEVENT produces.
-fn event_id_for(uri: &str, recurrence_id: Option<&str>) -> EventId {
+///
+/// The instance half is the override's shared recurrence key
+/// (`OccurrenceKey`'s spelling, `2026-06-09T14:00:00` or `2026-06-09`) on the
+/// master's clock, not the raw `RECURRENCE-ID` text: an override written
+/// `;TZID=Europe/Oslo:20260609T140000` and one written as the same instant in
+/// UTC get the same id, and selection compares keys, not strings. This
+/// changed the id of every override once (`{uri}#20260609T120000Z` became
+/// `{uri}#2026-06-09T14:00:00`), a change the owner accepted when ruling the
+/// shared key form.
+fn event_id_for(uri: &str, recurrence_id: Option<OccurrenceKey>) -> EventId {
     match recurrence_id {
         Some(recurrence_id) => EventId(format!("{uri}#{recurrence_id}")),
         None => EventId(uri.to_string()),
@@ -70,9 +93,10 @@ fn event_id_for(uri: &str, recurrence_id: Option<&str>) -> EventId {
 }
 
 /// Project the one VEVENT an event id addresses (see `select_block_index`):
-/// with `instance` the override carrying that `RECURRENCE-ID`, without it the
+/// with `instance` the override carrying that recurrence key, without it the
 /// resource's master. Used by the direct `event_get` / `event_update` paths,
-/// and the patch writer splices into the same VEVENT.
+/// and the patch writer splices into the same VEVENT. An instance half that is
+/// no key names no VEVENT.
 pub(crate) fn event_from_ical(
     uri: String,
     calendar_id: CalendarId,
@@ -80,16 +104,26 @@ pub(crate) fn event_from_ical(
     data: &str,
     instance: Option<&str>,
 ) -> Result<CalendarEvent, EventProjectionError> {
-    let mut blocks = parse_vevents(data).map_err(EventProjectionError::Parse)?;
-    let index = select_block_index(&blocks, instance)?;
+    let instance = instance
+        .map(|instance| {
+            instance
+                .parse::<OccurrenceKey>()
+                .map_err(|_| EventProjectionError::NoInstance)
+        })
+        .transpose()?;
+    let mut blocks = parse_vevents(data)?;
+    let keys = block_keys(&blocks)?;
+    let index = select_block_index(&blocks, &keys, instance)?;
+    let key = keys[index];
     let block = blocks.swap_remove(index);
     Ok(project_event(
-        event_id_for(&uri, block_recurrence_id(&block)),
+        event_id_for(&uri, key),
         uri,
         calendar_id,
         etag,
         data,
         block,
+        key,
     ))
 }
 
@@ -113,19 +147,21 @@ pub(crate) fn events_from_ical(
     calendar_id: CalendarId,
     etag: Option<String>,
     data: &str,
-) -> Result<Vec<CalendarEvent>, IcalParseError> {
+) -> Result<Vec<CalendarEvent>, EventProjectionError> {
     let blocks = parse_vevents(data)?;
+    let keys = block_keys(&blocks)?;
     Ok(blocks
         .into_iter()
-        .map(|block| {
-            let id = event_id_for(&uri, block_recurrence_id(&block));
+        .zip(keys)
+        .map(|(block, key)| {
             project_event(
-                id,
+                event_id_for(&uri, key),
                 uri.clone(),
                 calendar_id.clone(),
                 etag.clone(),
                 data,
                 block,
+                key,
             )
         })
         .collect())
@@ -138,6 +174,7 @@ fn project_event(
     etag: Option<String>,
     data: &str,
     block: VeventBlock,
+    recurrence_id: Option<OccurrenceKey>,
 ) -> CalendarEvent {
     let reminders = reminders_from_valarms(&block.alarms);
     let props = Props(block.props);
@@ -171,11 +208,32 @@ fn project_event(
         .into_iter()
         .filter_map(attendee_from_property)
         .collect::<Vec<_>>();
+    // The block's own DTSTART is the series clock its RDATE / EXDATE are put
+    // on: those lines live on the master, whose start it is.
+    let series = series_clock(&start);
+    let rdate = recurrence_dates::read(&props.0, recurrence_dates::DateProperty::Rdate, &series);
+    let exdate = recurrence_dates::read(&props.0, recurrence_dates::DateProperty::Exdate, &series);
+    let exdate_keys = exdate
+        .values
+        .into_iter()
+        .filter_map(|value| match value {
+            RecurrenceDate::Occurrence(key) => Some(key),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let aliased = shared_dates::aliased_keys(
+        &series,
+        shared_dates::rdate_keys(&rdate.values)
+            .collect::<Vec<_>>()
+            .iter()
+            .chain(&exdate_keys),
+    );
     let recurrence = EventRecurrence {
         rrule: props.first("RRULE").map(ToString::to_string),
-        rdate: recurrence_dates::read(&props.0, recurrence_dates::DateProperty::Rdate).values,
-        exdate: recurrence_dates::read(&props.0, recurrence_dates::DateProperty::Exdate).values,
-        recurrence_id: props.first("RECURRENCE-ID").map(ToString::to_string),
+        incomplete: rdate.lost || exdate.lost || aliased,
+        rdate: rdate.values,
+        exdate: exdate_keys,
+        recurrence_id,
     };
     CalendarEvent {
         id,
@@ -278,7 +336,7 @@ pub(crate) fn create_to_ical(event: &EventCreate, uid: &str) -> Result<String, W
     if let Some(organizer) = &event.organizer {
         vevent.push(organizer_to_line(organizer)?);
     }
-    push_recurrence(&mut vevent, &event.recurrence)?;
+    push_recurrence(&mut vevent, &event.recurrence, &start)?;
     for attendee in &event.attendees {
         vevent.push(attendee_to_line(attendee)?);
     }
@@ -364,10 +422,12 @@ pub(crate) fn patch_to_ical(
     // The VEVENT `event_from_ical` projected, by the same selection: the event
     // carries the `RECURRENCE-ID` of the override it was read from, and none
     // when it is the master.
-    let master = select_block_index(&blocks, current.recurrence.recurrence_id.as_deref())
+    let keys = block_keys(&blocks).map_err(|_| PatchError::NoSpliceableVevent)?;
+    let master = select_block_index(&blocks, &keys, current.recurrence.recurrence_id)
         .ok()
         .and_then(|index| blocks.get(index))
         .ok_or(PatchError::NoSpliceableVevent)?;
+    let master_series = series_clock(&block_start(master));
     // A replacement is built from the projected RRULE and RDATE / EXDATE
     // lists, so a value the reader had to drop, or an RRULE past the first
     // (the shared model holds one; RFC 5545 deprecates several and leaves the
@@ -388,7 +448,9 @@ pub(crate) fn patch_to_ical(
                 recurrence_dates::DateProperty::Exdate,
             ]
             .into_iter()
-            .any(|property| recurrence_dates::read(&master.props, property).dropped))
+            .any(|property| {
+                recurrence_dates::read(&master.props, property, &master_series).dropped
+            }))
     {
         return Err(PatchError::UnrepresentableRecurrence);
     }
@@ -495,7 +557,7 @@ pub(crate) fn patch_to_ical(
         replace_names.push("CLASS");
     }
     if patch.recurrence.is_some() {
-        push_recurrence(&mut replacements, &merged.recurrence)?;
+        push_recurrence(&mut replacements, &merged.recurrence, &merged.start)?;
         replace_names.extend(["RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"]);
     }
     if patch.attendees.is_some() {
@@ -517,7 +579,49 @@ pub(crate) fn patch_to_ical(
         .map(|(_, line)| *line)
         .collect::<Vec<_>>();
     let insert_at = master.span.first_nested.unwrap_or(master.span.end);
-    splice_lines(raw_ical, insert_at, &removed, replacements).ok_or(PatchError::NoSpliceableVevent)
+    let body = splice_lines(raw_ical, insert_at, &removed, replacements)
+        .ok_or(PatchError::NoSpliceableVevent)?;
+    // Overrides and RDATE / EXDATE lines are kept verbatim, but they are read
+    // on the master's `DTSTART` clock and in its date-or-time mode, so an edit
+    // that changes either changes what every kept value means: an exclusion
+    // written `20260609T090000Z` names 09:00 of a UTC series and 11:00 once
+    // the series is on Oslo time, so the excluded meeting comes back; an
+    // override can land on no key, on another override's, or on a key a held
+    // id no longer selects; a timed identifier never matches a date slot.
+    // Rewriting them is a recurrence replacement this patch does not carry,
+    // so such an edit is refused while any of them is kept, rather than
+    // written. An edit on the same clock and mode reads every one the same.
+    if patch.start.is_some() || patch.is_all_day.is_some() {
+        let after = parse_vevents(&body).map_err(|_| PatchError::NoSpliceableVevent)?;
+        if master_clock(&after) != master_clock(&blocks) && keeps_recurrence_values(&after, patch) {
+            return Err(PatchError::UnrepresentableRecurrence);
+        }
+    }
+    Ok(body)
+}
+
+/// The resource master's series clock and all-day mode, `None` without a
+/// master.
+fn master_clock(blocks: &[VeventBlock]) -> Option<(SeriesClock, bool)> {
+    let master = blocks.iter().find(|block| !is_override_block(block))?;
+    let start = block_start(master);
+    Some((series_clock(&start), start.is_all_day()))
+}
+
+/// Whether the body keeps values read on the master's clock that the patch
+/// does not rewrite: any override, or RDATE / EXDATE lines the patch carries
+/// no recurrence replacement for.
+fn keeps_recurrence_values(blocks: &[VeventBlock], patch: &EventPatch) -> bool {
+    blocks.iter().any(is_override_block)
+        || (patch.recurrence.is_none()
+            && blocks
+                .iter()
+                .filter(|block| !is_override_block(block))
+                .flat_map(|block| &block.props)
+                .any(|prop| {
+                    prop.name.eq_ignore_ascii_case("RDATE")
+                        || prop.name.eq_ignore_ascii_case("EXDATE")
+                }))
 }
 
 pub(crate) fn patch_event(current: &CalendarEvent, patch: &EventPatch) -> EventCreate {
@@ -606,7 +710,8 @@ fn reply_sequence(current: &CalendarEvent) -> Option<String> {
     // source VEVENT with the same parser and selection rules as the projection.
     let raw_ical = current.raw_ical.as_deref()?;
     let blocks = parse_vevents(raw_ical).ok()?;
-    let index = select_block_index(&blocks, current.recurrence.recurrence_id.as_deref()).ok()?;
+    let keys = block_keys(&blocks).ok()?;
+    let index = select_block_index(&blocks, &keys, current.recurrence.recurrence_id).ok()?;
     let value = blocks[index]
         .props
         .iter()
@@ -690,22 +795,121 @@ fn is_override_block(block: &VeventBlock) -> bool {
     block.props.iter().any(|prop| prop.name == "RECURRENCE-ID")
 }
 
-/// The top-level `RECURRENCE-ID` value of a VEVENT, the same first-property
-/// read that mints an override's listing id and that `project_event` reports in
-/// `recurrence.recurrence_id`.
-fn block_recurrence_id(block: &VeventBlock) -> Option<&str> {
-    block
+/// The top-level `RECURRENCE-ID` property of a VEVENT, the same first-property
+/// read that mints an override's listing id.
+fn block_recurrence_id(block: &VeventBlock) -> Option<&Prop> {
+    block.props.iter().find(|prop| prop.name == "RECURRENCE-ID")
+}
+
+/// The projected `DTSTART` of a VEVENT, by the projection's own pick.
+fn block_start(block: &VeventBlock) -> EventTime {
+    let starts = block
         .props
         .iter()
-        .find(|prop| prop.name == "RECURRENCE-ID")
-        .map(|prop| prop.value.as_str())
+        .filter(|prop| prop.name == "DTSTART")
+        .collect::<Vec<_>>();
+    pick_datetime(&starts)
+        .map(event_time_from_property)
+        .unwrap_or_else(default_time)
+}
+
+/// The clock a series' recurrence keys are on: its start's, with zone names
+/// resolved through the Windows alias table and the tzdb.
+fn series_clock(start: &EventTime) -> SeriesClock {
+    SeriesClock::of_start(start, |name| known_zone(Some(name)))
+}
+
+/// The clock `push_time` writes a start in: its `TZID` when it names one, UTC
+/// for a zoneless explicit instant (written with `Z`), floating otherwise. It
+/// differs from `series_clock` only for a zoneless offset start
+/// (`09:00+01:00`), whose keys are rekeyed onto UTC with it.
+fn wire_clock(start: &EventTime) -> SeriesClock {
+    match start.timezone().filter(|zone| !zone.is_empty()) {
+        Some(name) => SeriesClock::named(name, known_zone(Some(name))),
+        None if start.instant().is_some() => SeriesClock::fixed(Offset::UTC),
+        None => SeriesClock::floating(),
+    }
+}
+
+/// Every VEVENT's recurrence key, in block order: `None` for a master, the
+/// override's `RECURRENCE-ID` on the master's clock otherwise (on its own
+/// stated basis when the resource holds no master, the basis RFC 5545 has it
+/// share with the master's `DTSTART`). Listing ids, direct reads, the patch
+/// writer and the reply all select through this one index, so a key a listing
+/// minted is the key every later lookup compares. An override that will not
+/// convert, or two on one key, fail the resource (see
+/// `EventProjectionError::UnrepresentableInstance`).
+fn block_keys(blocks: &[VeventBlock]) -> Result<Vec<Option<OccurrenceKey>>, EventProjectionError> {
+    let master = blocks
+        .iter()
+        .find(|block| !is_override_block(block))
+        .map(|block| series_clock(&block_start(block)));
+    let mut keys = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let Some(prop) = block_recurrence_id(block) else {
+            keys.push(None);
+            continue;
+        };
+        let clock = master
+            .clone()
+            .unwrap_or_else(|| recurrence_dates::own_clock(prop));
+        let Some(key) = recurrence_dates::read_key(prop, &clock) else {
+            tracing::warn!(
+                recurrence_id = prop.value,
+                "CalDAV override RECURRENCE-ID cannot be put on the series clock; the resource is not projected"
+            );
+            return Err(EventProjectionError::UnrepresentableInstance);
+        };
+        if keys.contains(&Some(key)) {
+            tracing::warn!(
+                recurrence_id = prop.value,
+                "two CalDAV overrides name one occurrence; the resource is not projected"
+            );
+            return Err(EventProjectionError::UnrepresentableInstance);
+        }
+        keys.push(Some(key));
+    }
+    // Two keys can also name one occurrence without being equal: a written
+    // spring-forward gap time and the time after the gap resolve to one
+    // instant on the master's clock.
+    // With no master each override is on its own stated clock; one sharing a
+    // zone with another is checked on that zone.
+    let aliased = match &master {
+        Some(master) => shared_dates::aliased_keys(master, keys.iter().flatten()),
+        None => {
+            let clocked = blocks
+                .iter()
+                .zip(&keys)
+                .filter_map(|(block, key)| {
+                    Some((
+                        recurrence_dates::own_clock(block_recurrence_id(block)?),
+                        (*key)?,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            clocked.iter().any(|(clock, _)| {
+                shared_dates::aliased_keys(
+                    clock,
+                    clocked
+                        .iter()
+                        .filter(|(other, _)| other == clock)
+                        .map(|(_, key)| key),
+                )
+            })
+        }
+    };
+    if aliased {
+        tracing::warn!("two CalDAV overrides name one instant; the resource is not projected");
+        return Err(EventProjectionError::UnrepresentableInstance);
+    }
+    Ok(keys)
 }
 
 /// The VEVENT an event id addresses.
 ///
-/// A recurrence-qualified id (`instance` is the `RECURRENCE-ID` value) names the
-/// first VEVENT carrying exactly that value - the value the listing lanes
-/// minted the id from - and is `NoInstance` when none does. A bare resource id
+/// A recurrence-qualified id (`instance` is the recurrence key) names the
+/// VEVENT whose key (`block_keys`) is that one - the key the listing lanes
+/// minted the id from - and is `NoInstance` when none is. A bare resource id
 /// names the master: the first VEVENT that is not an override, wherever it sits
 /// in the body (servers do not promise document order). A resource holding only
 /// overrides has no master; a lone one is the event (a single edited instance
@@ -716,15 +920,16 @@ fn block_recurrence_id(block: &VeventBlock) -> Option<&str> {
 /// the event was read from.
 fn select_block_index(
     blocks: &[VeventBlock],
-    instance: Option<&str>,
+    keys: &[Option<OccurrenceKey>],
+    instance: Option<OccurrenceKey>,
 ) -> Result<usize, EventProjectionError> {
     if blocks.is_empty() {
         return Err(EventProjectionError::NoVevent);
     }
     if let Some(instance) = instance {
-        return blocks
+        return keys
             .iter()
-            .position(|block| block_recurrence_id(block) == Some(instance))
+            .position(|key| *key == Some(instance))
             .ok_or(EventProjectionError::NoInstance);
     }
     match blocks.iter().position(|block| !is_override_block(block)) {
@@ -1712,9 +1917,15 @@ fn push_time(
     Ok(())
 }
 
+/// The recurrence lines for an event whose start is `start`. The shared keys
+/// are on the clock `start` names (`series_clock`) and are written on the
+/// clock its `DTSTART` is written in (`wire_clock`), with the `TZID`, `Z` or
+/// `VALUE=DATE` that clock needs, so a `RECURRENCE-ID;TZID=...` read keeps its
+/// parameters when written back.
 fn push_recurrence(
     lines: &mut Vec<String>,
     recurrence: &EventRecurrence,
+    start: &EventTime,
 ) -> Result<(), WriteError> {
     if let Some(rrule) = &recurrence.rrule {
         recurrence.parsed_rule().map_err(|_| WriteError {
@@ -1723,21 +1934,34 @@ fn push_recurrence(
         })?;
         lines.push(format!("RRULE:{}", plain_value("recurrence rrule", rrule)?));
     }
+    let keys = series_clock(start);
+    let wire = wire_clock(start);
     recurrence_dates::write_lines(
         lines,
         &recurrence.rdate,
         recurrence_dates::DateProperty::Rdate,
+        &keys,
+        &wire,
     )?;
+    let exdate = recurrence
+        .exdate
+        .iter()
+        .copied()
+        .map(RecurrenceDate::from)
+        .collect::<Vec<_>>();
     recurrence_dates::write_lines(
         lines,
-        &recurrence.exdate,
+        &exdate,
         recurrence_dates::DateProperty::Exdate,
+        &keys,
+        &wire,
     )?;
-    if let Some(recurrence_id) = &recurrence.recurrence_id {
-        lines.push(format!(
-            "RECURRENCE-ID:{}",
-            plain_value("recurrence id", recurrence_id)?
-        ));
+    if let Some(recurrence_id) = recurrence.recurrence_id {
+        lines.push(recurrence_dates::write_recurrence_id(
+            recurrence_id,
+            &keys,
+            &wire,
+        )?);
     }
     Ok(())
 }
@@ -2222,67 +2446,92 @@ mod tests {
              RDATE;TZID=\"Europe/Oslo\":20261025T023000\r\n\
              END:VEVENT\r\nEND:VCALENDAR\r\n",
         );
+        // Every value is on the Oslo clock the series starts on: a UTC
+        // exclusion becomes the Oslo wall clock it names.
         assert_eq!(
-            event.recurrence.exdate,
+            strings(&event.recurrence.exdate),
             [
-                "20260303T080000Z",
-                "20260701T070000Z",
-                "20260406",
-                "20260420T070000Z"
+                "2026-03-03T09:00:00",
+                "2026-07-01T09:00:00",
+                "2026-04-06",
+                "2026-04-20T09:00:00"
             ]
         );
-        // Noon to noon across the spring change is 23 hours; the fold takes
-        // the earlier instant.
+        // On the series' own clock a nominal day stays nominal, and a written
+        // fold time keeps its slot.
         assert_eq!(
-            event.recurrence.rdate,
+            strings(&event.recurrence.rdate),
             [
-                "20260328T110000Z/20260329T100000Z",
-                "20260328T110000Z/PT2H",
-                "20261025T003000Z"
+                "2026-03-28T12:00:00/P1D",
+                "2026-03-28T12:00:00/PT2H",
+                "2026-10-25T02:30:00"
             ]
         );
+        assert!(!event.recurrence.incomplete);
 
         let mut lines = Vec::new();
-        push_recurrence(&mut lines, &event.recurrence).expect("writes");
+        push_recurrence(&mut lines, &event.recurrence, &event.start).expect("writes");
         assert_eq!(
             lines,
             [
                 "RRULE:FREQ=DAILY",
-                "RDATE;VALUE=PERIOD:20260328T110000Z/20260329T100000Z",
-                "RDATE;VALUE=PERIOD:20260328T110000Z/PT2H",
-                "RDATE:20261025T003000Z",
-                "EXDATE:20260303T080000Z",
-                "EXDATE:20260701T070000Z",
+                "RDATE;VALUE=PERIOD;TZID=Europe/Oslo:20260328T120000/P1D",
+                "RDATE;VALUE=PERIOD;TZID=Europe/Oslo:20260328T120000/PT2H",
+                "RDATE;TZID=Europe/Oslo:20261025T023000",
+                "EXDATE;TZID=Europe/Oslo:20260303T090000",
+                "EXDATE;TZID=Europe/Oslo:20260701T090000",
                 "EXDATE;VALUE=DATE:20260406",
-                "EXDATE:20260420T070000Z",
+                "EXDATE;TZID=Europe/Oslo:20260420T090000",
             ]
         );
     }
 
+    fn strings<T: std::fmt::Display>(values: &[T]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    fn keys(values: &[&str]) -> Vec<OccurrenceKey> {
+        values.iter().map(|value| value.parse().unwrap()).collect()
+    }
+
+    /// A zoneless `09:00+01:00` start is written as UTC, so keys spelled on
+    /// its own clock are rekeyed onto UTC with it instead of naming 09:00 UTC.
     #[test]
-    fn recurrence_date_writer_splits_packed_values_and_refuses_bad_members() {
-        let write = |rdate: &[&str], exdate: &[&str]| {
-            let recurrence = EventRecurrence {
-                rdate: rdate.iter().map(ToString::to_string).collect(),
-                exdate: exdate.iter().map(ToString::to_string).collect(),
-                ..EventRecurrence::default()
-            };
-            let mut lines = Vec::new();
-            push_recurrence(&mut lines, &recurrence).map(|()| lines)
+    fn keys_of_a_zoneless_offset_start_are_written_in_utc_with_it() {
+        let start = EventTime::parse("2026-06-02T09:00:00+01:00", None).unwrap();
+        let recurrence = EventRecurrence {
+            rrule: Some("FREQ=DAILY".to_string()),
+            exdate: keys(&["2026-06-03T09:00:00", "2026-06-05"]),
+            ..EventRecurrence::default()
         };
+        let mut lines = Vec::new();
+        push_recurrence(&mut lines, &recurrence, &start).expect("writes");
         assert_eq!(
-            write(&["20260406,20260413"], &[]).expect("packed dates"),
-            ["RDATE;VALUE=DATE:20260406", "RDATE;VALUE=DATE:20260413"]
+            lines,
+            [
+                "RRULE:FREQ=DAILY",
+                "EXDATE:20260603T080000Z",
+                "EXDATE;VALUE=DATE:20260605",
+            ]
         );
-        let period = write(&[], &["20260401T090000Z/PT1H"]).unwrap_err();
-        assert_eq!(period.field, "recurrence exdate");
-        let empty = write(&[], &["20260401T090000Z,"]).unwrap_err();
-        assert_eq!(empty.field, "recurrence exdate");
-        // What the reader would drop on the next fetch is not stored.
-        for bad in ["20260602T130000Z/20260602T120000Z", "20261340", "tomorrow"] {
-            let error = write(&[bad], &[]).unwrap_err();
-            assert_eq!(error.field, "recurrence rdate", "{bad}");
-        }
+        let floating = EventTime::parse("2026-06-02T09:00:00", None).unwrap();
+        let mut lines = Vec::new();
+        push_recurrence(&mut lines, &recurrence, &floating).expect("writes");
+        assert_eq!(lines[1], "EXDATE:20260603T090000");
+    }
+
+    #[test]
+    fn a_period_that_runs_backwards_is_refused() {
+        let recurrence = EventRecurrence {
+            rdate: vec![RecurrenceDate::Period(shared_dates::Period {
+                start: "2026-06-02T13:00:00".parse().unwrap(),
+                end: shared_dates::PeriodEnd::At("2026-06-02T12:00:00".parse().unwrap()),
+            })],
+            ..EventRecurrence::default()
+        };
+        let start = EventTime::parse("2026-06-02T09:00:00Z", None).unwrap();
+        let error = push_recurrence(&mut Vec::new(), &recurrence, &start).unwrap_err();
+        assert_eq!(error.field, "recurrence rdate");
     }
 
     #[test]
@@ -2330,7 +2579,8 @@ mod tests {
              EXDATE:20260605T090000Z\r\n\
              END:VEVENT\r\nEND:VCALENDAR\r\n",
         );
-        assert_eq!(current.recurrence.exdate, ["20260605T090000Z"]);
+        assert_eq!(strings(&current.recurrence.exdate), ["2026-06-05T09:00:00"]);
+        assert!(current.recurrence.incomplete);
 
         let replaced = patch_to_ical(
             &current,
@@ -2644,8 +2894,8 @@ mod tests {
             event.recurrence.rrule.as_deref(),
             Some("FREQ=WEEKLY;COUNT=3")
         );
-        assert_eq!(event.recurrence.rdate, vec!["20260609T120000Z"]);
-        assert_eq!(event.recurrence.exdate, vec!["20260616T120000Z"]);
+        assert_eq!(strings(&event.recurrence.rdate), ["2026-06-09T12:00:00"]);
+        assert_eq!(strings(&event.recurrence.exdate), ["2026-06-16T12:00:00"]);
         assert_eq!(event.recurrence.recurrence_id, None);
     }
 
@@ -2694,19 +2944,232 @@ mod tests {
 
         let moved = &events[1];
         assert_eq!(moved.title.as_deref(), Some("Moved"));
-        assert_eq!(moved.id.0, "/cal/one.ics#20260609T120000Z");
+        assert_eq!(moved.id.0, "/cal/one.ics#2026-06-09T12:00:00");
         assert_eq!(moved.native_id, "/cal/one.ics");
         assert_eq!(
-            moved.recurrence.recurrence_id.as_deref(),
-            Some("20260609T120000Z")
+            moved.recurrence.recurrence_id,
+            Some(key("2026-06-09T12:00:00"))
         );
 
         let cancelled = &events[2];
         assert_eq!(cancelled.status, EventStatus::Cancelled);
         assert_eq!(
-            cancelled.recurrence.recurrence_id.as_deref(),
-            Some("20260616T120000Z")
+            cancelled.recurrence.recurrence_id,
+            Some(key("2026-06-16T12:00:00"))
         );
+    }
+
+    fn key(value: &str) -> OccurrenceKey {
+        value.parse().unwrap()
+    }
+
+    /// A `RECURRENCE-ID` keeps its meaning through `TZID` and `VALUE`: it is
+    /// put on the master's clock (a UTC identifier on a zoned series becomes
+    /// the zone's wall clock), an all-day identifier is a date, the id is
+    /// minted from that key, and a direct read by the id finds the override.
+    #[test]
+    fn recurrence_ids_are_read_with_their_parameters_onto_the_master_clock() {
+        let body = "BEGIN:VCALENDAR\r\n\
+             BEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=Europe/Oslo:20260602T090000\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;TZID=Europe/Oslo:20260609T090000\r\nDTSTART;TZID=Europe/Oslo:20260609T100000\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260616T070000Z\r\nDTSTART;TZID=Europe/Oslo:20260616T110000\r\nEND:VEVENT\r\n\
+             END:VCALENDAR\r\n";
+        let events = events_from_ical(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            body,
+        )
+        .expect("projects");
+        let ids = events
+            .iter()
+            .map(|event| event.id.0.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "/cal/one.ics",
+                "/cal/one.ics#2026-06-09T09:00:00",
+                "/cal/one.ics#2026-06-16T09:00:00"
+            ]
+        );
+        let read = event_from_ical(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            body,
+            Some("2026-06-16T09:00:00"),
+        )
+        .expect("the id reads back");
+        assert_eq!(read.start.value(), "2026-06-16T11:00:00");
+        // The old raw-value spelling names nothing now.
+        assert_eq!(
+            event_from_ical(
+                "/cal/one.ics".to_string(),
+                CalendarId("/cal/".to_string()),
+                None,
+                body,
+                Some("20260616T070000Z"),
+            )
+            .unwrap_err(),
+            EventProjectionError::NoInstance
+        );
+
+        let all_day = "BEGIN:VCALENDAR\r\n\
+             BEGIN:VEVENT\r\nUID:u2\r\nDTSTART;VALUE=DATE:20260602\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:u2\r\nRECURRENCE-ID;VALUE=DATE:20260603\r\nDTSTART;VALUE=DATE:20260604\r\nEND:VEVENT\r\n\
+             END:VCALENDAR\r\n";
+        let events = events_from_ical(
+            "/cal/two.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            all_day,
+        )
+        .expect("projects");
+        assert_eq!(events[1].id.0, "/cal/two.ics#2026-06-03");
+        assert_eq!(events[1].recurrence.recurrence_id, Some(key("2026-06-03")));
+    }
+
+    /// An identifier that cannot be put on the master's clock, or two
+    /// overrides of one occurrence, fail the resource rather than project a
+    /// master that would regenerate the moved occurrence.
+    #[test]
+    fn an_unrepresentable_or_duplicate_recurrence_id_fails_the_resource() {
+        for overrides in [
+            // The second pass of the Oslo fall-back hour has no Oslo key.
+            "BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20261025T013000Z\r\nDTSTART:20261025T013000Z\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;TZID=Not/AZone:20260609T090000\r\nDTSTART:20260609T090000Z\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;TZID=Europe/Oslo:20260609T090000\r\nDTSTART:20260609T090000Z\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260609T070000Z\r\nDTSTART:20260609T100000Z\r\nEND:VEVENT\r\n",
+            // A gap time and the time after the gap are one occurrence.
+            "BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;TZID=Europe/Oslo:20260329T023000\r\nDTSTART:20260329T090000Z\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;TZID=Europe/Oslo:20260329T033000\r\nDTSTART:20260329T100000Z\r\nEND:VEVENT\r\n",
+        ] {
+            let body = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=Europe/Oslo:20260602T090000\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n{overrides}END:VCALENDAR\r\n"
+            );
+            // The same overrides with no master are checked on their own clock.
+            if overrides.contains("20260329T023000") {
+                let alone = format!("BEGIN:VCALENDAR\r\n{overrides}END:VCALENDAR\r\n");
+                assert_eq!(
+                    events_from_ical(
+                        "/cal/one.ics".to_string(),
+                        CalendarId("/cal/".to_string()),
+                        None,
+                        &alone
+                    )
+                    .unwrap_err(),
+                    EventProjectionError::UnrepresentableInstance
+                );
+            }
+            assert_eq!(
+                events_from_ical(
+                    "/cal/one.ics".to_string(),
+                    CalendarId("/cal/".to_string()),
+                    None,
+                    &body
+                )
+                .unwrap_err(),
+                EventProjectionError::UnrepresentableInstance,
+                "{overrides}"
+            );
+        }
+    }
+
+    /// A start edit that moves the master's clock under an override whose
+    /// identifier then has no key is refused, not written into a resource
+    /// that would no longer read.
+    #[test]
+    fn a_start_edit_that_strands_an_override_key_is_refused() {
+        let body = "BEGIN:VCALENDAR\r\n\
+             BEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20261018T013000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20261025T013000Z\r\nDTSTART:20261025T050000Z\r\nEND:VEVENT\r\n\
+             END:VCALENDAR\r\n";
+        let master = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            body,
+        );
+        let onto = |zone: &str| EventPatch {
+            start: Some(EventTime::from_observed(
+                "2026-10-18T03:30:00",
+                Some(zone.into()),
+            )),
+            ..EventPatch::default()
+        };
+        // 01:30 UTC on 2026-10-25 is the second pass of the Oslo fall-back hour.
+        assert_eq!(
+            patch_to_ical(&master, &onto("Europe/Oslo")),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+        // Every override would move to another key: the id a consumer holds
+        // would select a different VEVENT.
+        assert_eq!(
+            patch_to_ical(&master, &onto("America/New_York")),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+        // Moving the series within its own clock keeps every key.
+        let utc = EventPatch {
+            start: Some(EventTime::parse("2026-10-18T02:30:00Z", None).unwrap()),
+            ..EventPatch::default()
+        };
+        assert!(patch_to_ical(&master, &utc).is_ok());
+
+        // A retained UTC exclusion would name another slot on any other clock
+        // (09:00Z is 11:00 in Oslo), so a clock change that keeps it is
+        // refused; a move on the same clock keeps it meaning what it did.
+        let excluded = parse_event(
+            "/cal/two.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u2\r\nDTSTART:20261018T013000Z\r\nRRULE:FREQ=WEEKLY\r\nEXDATE:20261025T013000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert!(!excluded.recurrence.incomplete);
+        assert_eq!(
+            patch_to_ical(&excluded, &onto("Europe/Oslo")),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+        assert_eq!(
+            patch_to_ical(&excluded, &onto("America/New_York")),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+        assert!(patch_to_ical(&excluded, &utc).is_ok());
+        // A recurrence replacement in the same patch rewrites the lines on
+        // the new clock, so it passes.
+        let rewritten = EventPatch {
+            recurrence: Some(EventRecurrence {
+                rrule: Some("FREQ=WEEKLY".to_string()),
+                ..EventRecurrence::default()
+            }),
+            ..onto("America/New_York")
+        };
+        assert!(patch_to_ical(&excluded, &rewritten).is_ok());
+    }
+
+    /// A recurrence id written back carries the parameters its clock needs.
+    #[test]
+    fn a_recurrence_id_is_written_with_the_start_clock_parameters() {
+        let recurrence = EventRecurrence {
+            recurrence_id: Some(key("2026-06-09T09:00:00")),
+            ..EventRecurrence::default()
+        };
+        let zoned = EventTime::from_observed("2026-06-09T10:00:00", Some("Europe/Oslo".into()));
+        let mut lines = Vec::new();
+        push_recurrence(&mut lines, &recurrence, &zoned).expect("writes");
+        assert_eq!(lines, ["RECURRENCE-ID;TZID=Europe/Oslo:20260609T090000"]);
+        let all_day = EventRecurrence {
+            recurrence_id: Some(key("2026-06-09")),
+            ..EventRecurrence::default()
+        };
+        let mut lines = Vec::new();
+        push_recurrence(
+            &mut lines,
+            &all_day,
+            &EventTime::parse("2026-06-10", None).unwrap(),
+        )
+        .expect("writes");
+        assert_eq!(lines, ["RECURRENCE-ID;VALUE=DATE:20260609"]);
     }
 
     #[test]
@@ -3335,6 +3798,7 @@ mod tests {
                     rdate: Vec::new(),
                     exdate: Vec::new(),
                     recurrence_id: None,
+                    incomplete: false,
                 }),
                 ..EventPatch::default()
             },
@@ -3365,6 +3829,7 @@ mod tests {
                     rdate: Vec::new(),
                     exdate: Vec::new(),
                     recurrence_id: None,
+                    incomplete: false,
                 }),
                 ..EventPatch::default()
             },
@@ -3408,6 +3873,7 @@ mod tests {
                     rdate: Vec::new(),
                     exdate: Vec::new(),
                     recurrence_id: None,
+                    incomplete: false,
                 }),
                 ..EventPatch::default()
             },
@@ -3492,7 +3958,7 @@ mod tests {
         );
         assert_eq!(current.title.as_deref(), Some("Alone"));
         // Read by the bare id, it is still listed under its qualified id.
-        assert_eq!(current.id.0, "/cal/one.ics#20260609T120000Z");
+        assert_eq!(current.id.0, "/cal/one.ics#2026-06-09T12:00:00");
 
         let patched = patch_to_ical(&current, &title_patch("Edited")).expect("splices");
         assert!(patched.contains("SUMMARY:Edited\r\n"));
@@ -3550,7 +4016,7 @@ mod tests {
             EventProjectionError::AmbiguousResource
         );
         assert_eq!(
-            project_instance(TWO_OVERRIDES, Some("20990101T000000Z")).expect_err("absent"),
+            project_instance(TWO_OVERRIDES, Some("2099-01-01T00:00:00")).expect_err("absent"),
             EventProjectionError::NoInstance
         );
     }
@@ -3563,9 +4029,9 @@ mod tests {
         let master = project_instance(OVERRIDE_FIRST, None).expect("master");
         assert_eq!(master.title.as_deref(), Some("Master"));
         let instance =
-            project_instance(OVERRIDE_FIRST, Some("20260609T120000Z")).expect("override");
+            project_instance(OVERRIDE_FIRST, Some("2026-06-09T12:00:00")).expect("override");
         assert_eq!(instance.title.as_deref(), Some("Override"));
-        assert_eq!(instance.id.0, "/cal/one.ics#20260609T120000Z");
+        assert_eq!(instance.id.0, "/cal/one.ics#2026-06-09T12:00:00");
     }
 
     /// Physical lines break on `\n` alone, with one `\r` before it dropped -
@@ -3899,6 +4365,7 @@ mod tests {
                     rdate: Vec::new(),
                     exdate: Vec::new(),
                     recurrence_id: None,
+                    incomplete: false,
                 }),
                 ..EventPatch::default()
             },
@@ -4182,17 +4649,8 @@ mod tests {
         event.recurrence.rrule = Some(INJECTION.to_string());
         assert_eq!(refusal(&event).field, "recurrence rrule");
 
-        let mut event = writable_create();
-        event.recurrence.rdate = vec![INJECTION.to_string()];
-        assert_eq!(refusal(&event).field, "recurrence rdate");
-
-        let mut event = writable_create();
-        event.recurrence.exdate = vec!["20260602T120000Z\nX-EVIL:1".to_string()];
-        assert_eq!(refusal(&event).field, "recurrence exdate");
-
-        let mut event = writable_create();
-        event.recurrence.recurrence_id = Some("20260602T120000Z\rX-EVIL:1".to_string());
-        assert_eq!(refusal(&event).field, "recurrence id");
+        // RDATE, EXDATE and RECURRENCE-ID are typed keys, which hold no text
+        // to smuggle a line break in.
 
         let mut event = writable_create();
         event.attendees = vec![attendee("a@example.test\r\nX-EVIL:1", None)];
@@ -4469,10 +4927,10 @@ mod tests {
             split_event_id("https://h/cal/a%23b.ics"),
             ("https://h/cal/a%23b.ics", None)
         );
-        let minted = event_id_for("https://h/cal/a%23b.ics", Some("20260609T120000Z"));
+        let minted = event_id_for("https://h/cal/a%23b.ics", Some(key("2026-06-09T12:00:00")));
         assert_eq!(
             split_event_id(&minted.0),
-            ("https://h/cal/a%23b.ics", Some("20260609T120000Z"))
+            ("https://h/cal/a%23b.ics", Some("2026-06-09T12:00:00"))
         );
         // A `#` inside the instance half stays whole in it.
         assert_eq!(
@@ -4486,14 +4944,15 @@ mod tests {
             rrule: Some("FREQ=DAILY;COUNT=0".into()),
             ..Default::default()
         };
-        let error = push_recurrence(&mut Vec::new(), &recurrence).unwrap_err();
+        let start = EventTime::parse("2026-06-02T09:00:00Z", None).unwrap();
+        let error = push_recurrence(&mut Vec::new(), &recurrence, &start).unwrap_err();
         assert_eq!(error.field, "recurrence rrule");
         let recurrence = EventRecurrence {
             rrule: Some("FREQ=DAILY;BYHOUR=9".into()),
             ..Default::default()
         };
         let mut lines = Vec::new();
-        push_recurrence(&mut lines, &recurrence).unwrap();
+        push_recurrence(&mut lines, &recurrence, &start).unwrap();
         assert_eq!(lines, ["RRULE:FREQ=DAILY;BYHOUR=9"]);
     }
 }

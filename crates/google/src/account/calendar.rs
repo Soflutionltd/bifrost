@@ -34,6 +34,7 @@ use crate::client::GmailClient;
 
 use super::error::{self, GmailErrorContext};
 use bifrost_types::calendar::recurrence_dates::DateProperty;
+use bifrost_types::calendar::{OccurrenceKey, RecurrenceDate};
 
 mod recurrence;
 use bifrost_types::{AccountError, AccountFuture, AccountOperation};
@@ -251,7 +252,7 @@ pub(crate) fn update(
         // Validate and encode the field patch before a move. The patch's
         // times and attendee statuses cannot be repaired by moving the event,
         // so refusing them afterwards would strand it in the destination.
-        let (google_patch, partial_mode) = if has_field_patch {
+        let (mut google_patch, partial_mode) = if has_field_patch {
             reject_unusable_write_times(
                 AccountOperation::EventUpdate,
                 patch.start.as_ref(),
@@ -259,26 +260,27 @@ pub(crate) fn update(
                 patch.is_all_day,
             )?;
             (
-                Some(google_event_from_patch(&patch)?),
+                Some(google_event_from_patch(&patch, None)?),
                 partial_mode_request(&patch),
             )
         } else {
             (None, None)
         };
+        // Recurrence dates with no start in the patch are keyed on the stored
+        // start's clock, which only the snapshot read knows: they are encoded
+        // from it below, before any move.
+        let recurrence_awaits_clock = google_patch
+            .as_ref()
+            .is_some_and(|wire| wire.recurrence.is_none())
+            && patch.recurrence.is_some();
         // A recurrence patch replaces Google's whole `recurrence[]` array from
         // the shared projection, and a patch with fewer than both bounds keeps
         // the other bound's stored shape, so each is checked against the
         // server state it writes over and conditioned on exactly the version
         // that passed: see `write_snapshot`. The source is checked before any
         // move, so a refusal leaves nothing committed.
-        let checks = SnapshotChecks {
-            recurrence: google_patch
-                .as_ref()
-                .is_some_and(|patch| patch.recurrence.is_some()),
-            mode: partial_mode,
-            patch: google_patch.as_ref(),
-        };
-        let needs_snapshot = checks.recurrence || checks.mode.is_some();
+        let check_recurrence = patch.recurrence.is_some() && google_patch.is_some();
+        let needs_snapshot = check_recurrence || partial_mode.is_some();
         let mut if_match = expected.clone();
         if needs_snapshot {
             let current: GoogleEvent = client
@@ -292,6 +294,24 @@ pub(crate) fn update(
                 .map_err(|error| {
                     event_error(error, AccountOperation::EventUpdate, event.0.clone())
                 })?;
+            if recurrence_awaits_clock
+                && let (Some(wire), Some(recurrence)) = (google_patch.as_mut(), &patch.recurrence)
+            {
+                let stored = current
+                    .start
+                    .clone()
+                    .map(event_time)
+                    .unwrap_or_else(unknown_event_time);
+                wire.recurrence = Some(
+                    recurrence_lines(recurrence, &stored, AccountOperation::EventUpdate)?
+                        .unwrap_or_default(),
+                );
+            }
+            let checks = SnapshotChecks {
+                recurrence: check_recurrence,
+                mode: partial_mode,
+                patch: google_patch.as_ref(),
+            };
             if_match = Some(write_snapshot(&current, expected.as_deref(), checks)?);
         }
         let mut moved = false;
@@ -321,13 +341,38 @@ pub(crate) fn update(
             // the source check and the move is caught here, after the move
             // committed, so it reports through the partial-commit path.
             if needs_snapshot {
-                if_match = Some(write_snapshot(&destination, None, checks).map_err(|error| {
+                let moved_error = |error| {
                     moved_event_patch_error(
                         error,
                         &event,
                         EventId(join_event_id(&calendar_id, &native_event_id)),
                     )
-                })?);
+                };
+                // Recurrence dates keyed on the stored start are encoded again
+                // from the destination, the version the PATCH is conditioned
+                // on: a start changed between the source read and the move
+                // would otherwise go out under keys for the old clock.
+                if recurrence_awaits_clock
+                    && let (Some(wire), Some(recurrence)) =
+                        (google_patch.as_mut(), &patch.recurrence)
+                {
+                    let stored = destination
+                        .start
+                        .clone()
+                        .map(event_time)
+                        .unwrap_or_else(unknown_event_time);
+                    wire.recurrence = Some(
+                        recurrence_lines(recurrence, &stored, AccountOperation::EventUpdate)
+                            .map_err(moved_error)?
+                            .unwrap_or_default(),
+                    );
+                }
+                let checks = SnapshotChecks {
+                    recurrence: check_recurrence,
+                    mode: partial_mode,
+                    patch: google_patch.as_ref(),
+                };
+                if_match = Some(write_snapshot(&destination, None, checks).map_err(moved_error)?);
             }
         }
         // A patch whose only fields have no Google wire form (an `is_all_day`
@@ -492,7 +537,18 @@ fn write_snapshot(
             }
         }
     }
-    if checks.recurrence && recurrence::read(current.recurrence.as_deref()).lossy {
+    if checks.recurrence && {
+        let stored = current
+            .start
+            .clone()
+            .map(event_time)
+            .unwrap_or_else(unknown_event_time);
+        recurrence::read(
+            current.recurrence.as_deref(),
+            &recurrence::series_clock(&stored),
+        )
+        .lossy
+    } {
         return Err(unsupported(
             "Google event recurrence holds lines the shared model cannot carry; replacing it would delete them",
         ));
@@ -1042,6 +1098,9 @@ fn event_from_google(
             ));
         }
     };
+    // The clock this series' RDATE / EXDATE keys are put on: the start's
+    // `timeZone`, else its own offset.
+    let series = recurrence::series_clock(&start);
     Ok(CalendarEvent {
         id: EventId(native.clone()),
         calendar_id: CalendarId(calendar_id.clone()),
@@ -1085,12 +1144,17 @@ fn event_from_google(
         // them.
         reminders: Vec::new(),
         recurrence: {
-            let read = recurrence::read(event.recurrence.as_deref());
+            let read = recurrence::read(event.recurrence.as_deref(), &series);
+            let had_original = event.original_start_time.is_some();
+            let recurrence_id = event.original_start_time.and_then(recurrence_id);
             EventRecurrence {
                 rrule: read.rrule,
                 rdate: read.rdate,
                 exdate: read.exdate,
-                recurrence_id: event.original_start_time.and_then(recurrence_id),
+                // An occurrence whose original slot has no key lost its link to
+                // the series; say so rather than look like a standalone event.
+                incomplete: read.incomplete || (had_original && recurrence_id.is_none()),
+                recurrence_id,
             }
         },
         html_link: event.html_link,
@@ -1109,7 +1173,11 @@ fn google_event_from_create(event: &EventCreate) -> Result<GoogleEventPatch, Acc
         end: Some(google_time(&event.end, event.is_all_day())),
         status: Some(google_event_status(event.status).to_string()),
         attendees: google_attendees(&event.attendees, AccountOperation::EventCreate)?,
-        recurrence: recurrence_lines(&event.recurrence, AccountOperation::EventCreate)?,
+        recurrence: recurrence_lines(
+            &event.recurrence,
+            &event.start,
+            AccountOperation::EventCreate,
+        )?,
         visibility: Some(match event.visibility {
             EventVisibility::Private => "private".to_string(),
             EventVisibility::Public => "public".to_string(),
@@ -1121,7 +1189,15 @@ fn google_event_from_create(event: &EventCreate) -> Result<GoogleEventPatch, Acc
     })
 }
 
-fn google_event_from_patch(patch: &EventPatch) -> Result<GoogleEventPatch, AccountError> {
+/// The wire patch. `stored_start` is the start the event holds, which a
+/// recurrence write that moves no start needs for its keys' clock; without
+/// one (before the snapshot read) such a recurrence is left out, and `update`
+/// encodes it from the snapshot.
+fn google_event_from_patch(
+    patch: &EventPatch,
+    stored_start: Option<&EventTime>,
+) -> Result<GoogleEventPatch, AccountError> {
+    let series_start = patch.start.as_ref().or(stored_start);
     Ok(GoogleEventPatch {
         summary: patch.title.clone(),
         description: patch.description.clone(),
@@ -1151,14 +1227,22 @@ fn google_event_from_patch(patch: &EventPatch) -> Result<GoogleEventPatch, Accou
         // `EventRecurrence` produces an empty array, which is how the
         // Google API clears an existing RRULE/RDATE/EXDATE; an absent
         // patch omits the key and leaves the server value untouched.
-        recurrence: patch
-            .recurrence
-            .as_ref()
-            .map(|recurrence| {
-                recurrence_lines(recurrence, AccountOperation::EventUpdate)
-                    .map(Option::unwrap_or_default)
-            })
-            .transpose()?,
+        recurrence: match (&patch.recurrence, series_start) {
+            (Some(recurrence), Some(start)) => Some(
+                recurrence_lines(recurrence, start, AccountOperation::EventUpdate)?
+                    .unwrap_or_default(),
+            ),
+            // No dates: no clock is needed (the empty start is never read).
+            (Some(recurrence), None) if !recurrence_needs_clock(recurrence) => Some(
+                recurrence_lines(
+                    recurrence,
+                    &unknown_event_time(),
+                    AccountOperation::EventUpdate,
+                )?
+                .unwrap_or_default(),
+            ),
+            _ => None,
+        },
         visibility: patch.visibility.map(|visibility| match visibility {
             EventVisibility::Private => "private".to_string(),
             EventVisibility::Public => "public".to_string(),
@@ -1448,38 +1532,45 @@ fn google_range_bound(time: &EventTime, field: &'static str) -> Result<String, A
     ))
 }
 
-/// The `recurrence_id` an `originalStartTime` names. A `date` stays a date and
-/// a `dateTime` with an offset is already the instant, kept as Google wrote
-/// it. Google also allows a `dateTime` with no offset when `timeZone` is set;
-/// that wall clock is resolved in its zone to a UTC instant (a fold takes the
-/// earlier instant and a gap the pre-transition offset, the RFC 5545
-/// date-time rule, chosen here: Google does not document which one it means).
-/// Without a resolvable zone the value is left absent with a warning rather
-/// than kept as a bare wall clock, which would look like a usable occurrence
-/// key while naming a different instant in every viewer's zone.
-fn recurrence_id(time: GoogleEventTime) -> Option<String> {
+/// The `recurrence_id` an `originalStartTime` names: the shared key, on the
+/// series clock (the module doc of `bifrost_types::calendar::recurrence_dates`).
+/// A `date` is a date key. A `dateTime` is put on the clock of its
+/// `timeZone`, the series' zone: an offset-less wall clock is the key as
+/// written, an offset one goes through the instant it names. With no
+/// `timeZone` the clock is the value's own offset, which is the clock a master
+/// start with no `timeZone` projects to; Google requires a `timeZone` on
+/// recurring events, so that is a degraded path; with neither a `timeZone` nor
+/// an offset there is no clock at all. A value that cannot be put on
+/// its clock (an unresolvable zone under an explicit offset, the second pass
+/// of a fall-back hour, a malformed value) is left absent with a warning
+/// rather than guessed, which would name a different occurrence.
+fn recurrence_id(time: GoogleEventTime) -> Option<OccurrenceKey> {
     let Some(value) = time.date_time else {
-        return time.date;
+        return time
+            .date
+            .as_deref()
+            .and_then(|date| date.parse::<jiff::civil::Date>().ok())
+            .map(OccurrenceKey::Date);
     };
-    if value.parse::<jiff::Timestamp>().is_ok() {
-        return Some(value);
-    }
-    let resolved = value
-        .parse::<jiff::civil::DateTime>()
-        .ok()
-        .and_then(|civil| {
-            let zone = jiff::tz::TimeZone::get(time.time_zone.as_deref()?).ok()?;
-            bifrost_types::calendar::recurrence_dates::resolve(&zone, civil)
-        });
-    if resolved.is_none() {
+    let observed = EventTime::from_observed(value.clone(), time.time_zone.clone());
+    let clock = recurrence::series_clock(&observed);
+    let key = match observed.kind() {
+        EventTimeKind::Zoned(local) => Some(local),
+        // A bare wall clock with neither zone nor offset is no evidence of
+        // the series clock; absent (and the row marked incomplete) rather
+        // than guessed.
+        EventTimeKind::Floating(_) => None,
+        EventTimeKind::Offset(at) => clock.key_of_instant(at),
+        _ => None,
+    };
+    if key.is_none() {
         tracing::warn!(
             original_start = value,
             time_zone = time.time_zone,
-            "Google originalStartTime names no resolvable instant; recurrence_id left absent"
+            "Google originalStartTime cannot be put on the series clock; recurrence_id left absent"
         );
     }
-    // RFC 3339 in UTC, keeping any fractional second the wall clock had.
-    resolved.map(|at| at.to_string())
+    key.map(OccurrenceKey::DateTime)
 }
 
 fn event_time(time: GoogleEventTime) -> EventTime {
@@ -1602,8 +1693,12 @@ fn split_event_id(
         })
 }
 
+/// The `recurrence[]` lines for `recurrence` on a series whose start is
+/// `start` (the start written beside them, or the stored one when the patch
+/// moves no start): its keys are on that start's clock.
 fn recurrence_lines(
     recurrence: &EventRecurrence,
+    start: &EventTime,
     operation: AccountOperation,
 ) -> Result<Option<Vec<String>>, AccountError> {
     // Validate before rendering so malformed caller rules never reach Calendar.
@@ -1614,16 +1709,29 @@ fn recurrence_lines(
     if let Some(rrule) = &recurrence.rrule {
         lines.push(format!("RRULE:{rrule}"));
     }
+    let series = recurrence::series_clock(start);
+    let exdate = recurrence
+        .exdate
+        .iter()
+        .copied()
+        .map(RecurrenceDate::from)
+        .collect::<Vec<_>>();
     for (values, property) in [
-        (&recurrence.rdate, DateProperty::Rdate),
-        (&recurrence.exdate, DateProperty::Exdate),
+        (recurrence.rdate.as_slice(), DateProperty::Rdate),
+        (exdate.as_slice(), DateProperty::Exdate),
     ] {
         lines.extend(
-            recurrence::write_lines(values, property)
+            recurrence::write_lines(values, property, &series)
                 .map_err(|message| caller_input_error(operation, message))?,
         );
     }
     Ok((!lines.is_empty()).then_some(lines))
+}
+
+/// Whether a recurrence write needs to know the series clock: it carries
+/// dates, whose keys are on that clock.
+fn recurrence_needs_clock(recurrence: &EventRecurrence) -> bool {
+    !recurrence.rdate.is_empty() || !recurrence.exdate.is_empty()
 }
 
 fn event_status(value: Option<&str>) -> EventStatus {
@@ -1900,12 +2008,19 @@ mod tests {
             rrule: Some("FREQ=DAILY;COUNT=0".into()),
             ..Default::default()
         };
-        assert!(recurrence_lines(&recurrence, AccountOperation::EventCreate).is_err());
+        assert!(
+            recurrence_lines(
+                &recurrence,
+                &unknown_event_time(),
+                AccountOperation::EventCreate
+            )
+            .is_err()
+        );
         let patch = EventPatch {
             recurrence: Some(recurrence),
             ..Default::default()
         };
-        assert!(google_event_from_patch(&patch).is_err());
+        assert!(google_event_from_patch(&patch, None).is_err());
     }
 
     fn scripted_client(steps: Vec<Canned>) -> (Arc<GmailClient>, Arc<ScriptedDispatch>) {
@@ -1948,10 +2063,35 @@ mod tests {
         .expect("valid event");
 
         assert_eq!(event.availability, EventAvailability::Free);
+        // No `timeZone`: the key is on the value's own (UTC) clock.
         assert_eq!(
-            event.recurrence.recurrence_id.as_deref(),
-            Some("2026-06-01T12:00:00Z")
+            event.recurrence.recurrence_id,
+            Some(OccurrenceKey::DateTime(
+                "2026-06-01T12:00:00".parse().unwrap()
+            ))
         );
+        assert!(!event.recurrence.incomplete);
+
+        // An original start with no key on its clock (the second pass of the
+        // Oslo fall-back hour) leaves the row marked incomplete.
+        let lost = event_from_google(
+            "primary".to_string(),
+            GoogleEvent {
+                id: Some("e1".to_string()),
+                start: Some(timed("2026-10-25T05:00:00Z")),
+                end: Some(timed("2026-10-25T06:00:00Z")),
+                original_start_time: Some(GoogleEventTime {
+                    date: None,
+                    date_time: Some("2026-10-25T01:30:00Z".to_string()),
+                    time_zone: Some("Europe/Oslo".to_string()),
+                }),
+                ..GoogleEvent::default()
+            },
+            AccountOperation::EventGet,
+        )
+        .expect("valid event");
+        assert_eq!(lost.recurrence.recurrence_id, None);
+        assert!(lost.recurrence.incomplete);
     }
 
     #[test]
@@ -2114,7 +2254,11 @@ mod tests {
         let (client, script) = scripted_client(vec![
             canned_json(
                 StatusCode::OK,
-                json!({"etag": "\"v1\"", "recurrence": ["RRULE:FREQ=WEEKLY", "EXDATE:20260603T090000Z"]}),
+                json!({
+                    "etag": "\"v1\"",
+                    "start": {"dateTime": "2026-06-02T09:00:00Z"},
+                    "recurrence": ["RRULE:FREQ=WEEKLY", "EXDATE:20260603T090000Z"],
+                }),
             ),
             canned_json(StatusCode::OK, json!({})),
         ]);
@@ -2128,6 +2272,42 @@ mod tests {
         let requests = script.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1].headers.get("If-Match").unwrap(), "\"v1\"");
+    }
+
+    /// A recurrence patch that carries dates and no start is keyed on the
+    /// stored start's clock, which the snapshot read supplies: the exclusion
+    /// goes out under the stored `timeZone`. Encoding it before the read (with
+    /// no clock) would have to guess one.
+    #[tokio::test]
+    async fn recurrence_dates_without_a_start_are_written_on_the_stored_clock() {
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                json!({
+                    "etag": "\"v1\"",
+                    "start": {"dateTime": "2026-06-02T09:00:00+02:00", "timeZone": "Europe/Oslo"},
+                    "recurrence": ["RRULE:FREQ=WEEKLY"],
+                }),
+            ),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        let mut patch = recurrence_patch(None, None);
+        patch.recurrence.as_mut().unwrap().exdate = vec![OccurrenceKey::DateTime(
+            "2026-06-09T09:00:00".parse().unwrap(),
+        )];
+        update(client, EventId(join_event_id("primary", "e1")), patch)
+            .await
+            .unwrap();
+        let requests = script.requests();
+        let body: Value =
+            serde_json::from_slice(requests[1].body.as_deref().expect("body")).expect("json");
+        assert_eq!(
+            body["recurrence"],
+            json!([
+                "RRULE:FREQ=DAILY",
+                "EXDATE;TZID=Europe/Oslo:20260609T090000"
+            ])
+        );
     }
 
     #[tokio::test]
@@ -2148,6 +2328,48 @@ mod tests {
             &bifrost_types::AccountErrorKind::ConcurrencyConflict
         );
         assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn moved_recurrence_dates_are_keyed_on_the_destination_start() {
+        // The start zone changed between the source read and the move: the
+        // PATCH, conditioned on the destination, carries keys for its clock.
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                json!({
+                    "etag": "\"v1\"",
+                    "start": {"dateTime": "2026-06-02T09:00:00+02:00", "timeZone": "Europe/Oslo"},
+                    "recurrence": ["RRULE:FREQ=WEEKLY"],
+                }),
+            ),
+            canned_json(
+                StatusCode::OK,
+                json!({
+                    "etag": "\"moved\"",
+                    "start": {"dateTime": "2026-06-02T09:00:00-04:00", "timeZone": "America/New_York"},
+                    "recurrence": ["RRULE:FREQ=WEEKLY"],
+                }),
+            ),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        let mut patch = recurrence_patch(None, Some("other"));
+        patch.recurrence.as_mut().unwrap().exdate = vec![OccurrenceKey::DateTime(
+            "2026-06-09T09:00:00".parse().unwrap(),
+        )];
+        update(client, EventId(join_event_id("primary", "e1")), patch)
+            .await
+            .unwrap();
+        let requests = script.requests();
+        let body: Value =
+            serde_json::from_slice(requests[2].body.as_deref().expect("body")).expect("json");
+        assert_eq!(
+            body["recurrence"],
+            json!([
+                "RRULE:FREQ=DAILY",
+                "EXDATE;TZID=America/New_York:20260609T090000"
+            ])
+        );
     }
 
     #[tokio::test]
@@ -2229,31 +2451,44 @@ mod tests {
     }
 
     #[test]
-    fn original_start_time_names_an_instant_or_nothing() {
+    fn original_start_time_names_a_key_on_the_series_clock() {
         let time = |date_time: &str, zone: Option<&str>| GoogleEventTime {
             date: None,
             date_time: Some(date_time.into()),
             time_zone: zone.map(Into::into),
         };
+        let id = |time| recurrence_id(time).map(|key| key.to_string());
+        // An instant goes onto its zone's clock, whatever offset spelled it.
         assert_eq!(
-            recurrence_id(time("2026-06-02T12:00:00+02:00", Some("Europe/Oslo"))).as_deref(),
-            Some("2026-06-02T12:00:00+02:00")
+            id(time("2026-06-02T10:00:00Z", Some("Europe/Oslo"))).as_deref(),
+            Some("2026-06-02T12:00:00")
+        );
+        // An offset-less wall clock is the key as written.
+        assert_eq!(
+            id(time("2026-06-02T12:00:00", Some("Europe/Oslo"))).as_deref(),
+            Some("2026-06-02T12:00:00")
         );
         assert_eq!(
-            recurrence_id(time("2026-06-02T12:00:00", Some("Europe/Oslo"))).as_deref(),
-            Some("2026-06-02T10:00:00Z")
+            id(time("2026-06-02T12:00:00.5", Some("Europe/Oslo"))).as_deref(),
+            Some("2026-06-02T12:00:00.5")
         );
         assert_eq!(
-            recurrence_id(time("2026-06-02T12:00:00.5", Some("Europe/Oslo"))).as_deref(),
-            Some("2026-06-02T10:00:00.5Z")
+            id(time("2026-06-02T12:00:00", Some("Not/AZone"))).as_deref(),
+            Some("2026-06-02T12:00:00")
         );
-        assert_eq!(recurrence_id(time("2026-06-02T12:00:00", None)), None);
+        // Neither zone nor offset: no evidence of the series clock.
+        assert_eq!(id(time("2026-06-02T12:00:00", None)), None);
+        // No zone: the value's own offset is the clock.
         assert_eq!(
-            recurrence_id(time("2026-06-02T12:00:00", Some("Not/AZone"))),
-            None
+            id(time("2026-06-02T12:00:00+02:00", None)).as_deref(),
+            Some("2026-06-02T12:00:00")
         );
+        // An instant under a zone nobody can resolve, and the second pass of
+        // a fall-back hour, have no key.
+        assert_eq!(id(time("2026-06-02T10:00:00Z", Some("Not/AZone"))), None);
+        assert_eq!(id(time("2026-10-25T01:30:00Z", Some("Europe/Oslo"))), None);
         assert_eq!(
-            recurrence_id(GoogleEventTime {
+            id(GoogleEventTime {
                 date: Some("2026-06-02".into()),
                 date_time: None,
                 time_zone: None,
@@ -3431,13 +3666,16 @@ mod tests {
 
     #[test]
     fn google_event_patch_serializes_clears_as_null_and_omits_absent_fields() {
-        let patch = google_event_from_patch(&EventPatch {
-            title: Some(None),
-            description: None,
-            location: Some(Some("Room 1".to_string())),
-            status: Some(EventStatus::Cancelled),
-            ..EventPatch::default()
-        })
+        let patch = google_event_from_patch(
+            &EventPatch {
+                title: Some(None),
+                description: None,
+                location: Some(Some("Room 1".to_string())),
+                status: Some(EventStatus::Cancelled),
+                ..EventPatch::default()
+            },
+            None,
+        )
         .expect("patch is expressible");
         let value = serde_json::to_value(&patch).expect("patch json");
 
@@ -3455,17 +3693,20 @@ mod tests {
 
     #[test]
     fn google_event_patch_keeps_all_day_date_shape() {
-        let patch = google_event_from_patch(&EventPatch {
-            start: Some(EventTime::from_observed(
-                "2026-06-02".to_string(),
-                Some("UTC".to_string()),
-            )),
-            end: Some(EventTime::from_observed(
-                "2026-06-03".to_string(),
-                Some("UTC".to_string()),
-            )),
-            ..EventPatch::default()
-        })
+        let patch = google_event_from_patch(
+            &EventPatch {
+                start: Some(EventTime::from_observed(
+                    "2026-06-02".to_string(),
+                    Some("UTC".to_string()),
+                )),
+                end: Some(EventTime::from_observed(
+                    "2026-06-03".to_string(),
+                    Some("UTC".to_string()),
+                )),
+                ..EventPatch::default()
+            },
+            None,
+        )
         .expect("patch is expressible");
         let value = serde_json::to_value(&patch).expect("patch json");
 
@@ -3486,10 +3727,13 @@ mod tests {
 
     #[test]
     fn google_event_patch_clears_recurrence_with_empty_array() {
-        let patch = google_event_from_patch(&EventPatch {
-            recurrence: Some(EventRecurrence::default()),
-            ..EventPatch::default()
-        })
+        let patch = google_event_from_patch(
+            &EventPatch {
+                recurrence: Some(EventRecurrence::default()),
+                ..EventPatch::default()
+            },
+            None,
+        )
         .expect("patch is expressible");
         let value = serde_json::to_value(&patch).expect("patch json");
 
@@ -3503,10 +3747,13 @@ mod tests {
 
     #[test]
     fn google_event_patch_omits_recurrence_when_absent() {
-        let patch = google_event_from_patch(&EventPatch {
-            title: Some(Some("Planning".to_string())),
-            ..EventPatch::default()
-        })
+        let patch = google_event_from_patch(
+            &EventPatch {
+                title: Some(Some("Planning".to_string())),
+                ..EventPatch::default()
+            },
+            None,
+        )
         .expect("patch is expressible");
         let value = serde_json::to_value(&patch).expect("patch json");
 
@@ -3515,18 +3762,76 @@ mod tests {
 
     #[test]
     fn google_event_patch_emits_recurrence_lines_when_present() {
-        let patch = google_event_from_patch(&EventPatch {
-            recurrence: Some(EventRecurrence {
-                rrule: Some("FREQ=WEEKLY".to_string()),
-                ..EventRecurrence::default()
-            }),
-            ..EventPatch::default()
-        })
+        let patch = google_event_from_patch(
+            &EventPatch {
+                recurrence: Some(EventRecurrence {
+                    rrule: Some("FREQ=WEEKLY".to_string()),
+                    ..EventRecurrence::default()
+                }),
+                ..EventPatch::default()
+            },
+            None,
+        )
         .expect("patch is expressible");
 
         assert_eq!(
             patch.recurrence.as_deref(),
             Some(["RRULE:FREQ=WEEKLY".to_string()].as_slice())
+        );
+    }
+
+    /// Recurrence dates are keyed on the series clock: with the start in the
+    /// patch they are written on it, and without one they wait for the stored
+    /// start (`update` fills them from its snapshot read).
+    #[test]
+    fn google_patch_recurrence_dates_are_written_on_the_series_clock() {
+        let recurrence = EventRecurrence {
+            rrule: Some("FREQ=DAILY".to_string()),
+            exdate: vec![OccurrenceKey::DateTime(
+                "2026-06-03T09:00:00".parse().unwrap(),
+            )],
+            ..EventRecurrence::default()
+        };
+        let stored = EventTime::from_observed(
+            "2026-06-02T09:00:00+02:00".to_string(),
+            Some("Europe/Oslo".to_string()),
+        );
+        let lines = |patch: &EventPatch, stored: Option<&EventTime>| {
+            google_event_from_patch(patch, stored)
+                .expect("patch is expressible")
+                .recurrence
+        };
+        let patch = EventPatch {
+            recurrence: Some(recurrence.clone()),
+            ..EventPatch::default()
+        };
+        assert_eq!(lines(&patch, None), None);
+        assert_eq!(
+            lines(&patch, Some(&stored)),
+            Some(vec![
+                "RRULE:FREQ=DAILY".to_string(),
+                "EXDATE;TZID=Europe/Oslo:20260603T090000".to_string(),
+            ])
+        );
+        // A start with no zone is written with its offset; its keys go in UTC.
+        let moved = EventPatch {
+            start: Some(EventTime::from_observed(
+                "2026-06-02T09:00:00+01:00".to_string(),
+                None,
+            )),
+            end: Some(EventTime::from_observed(
+                "2026-06-02T10:00:00+01:00".to_string(),
+                None,
+            )),
+            recurrence: Some(recurrence),
+            ..EventPatch::default()
+        };
+        assert_eq!(
+            lines(&moved, Some(&stored)),
+            Some(vec![
+                "RRULE:FREQ=DAILY".to_string(),
+                "EXDATE:20260603T080000Z".to_string(),
+            ])
         );
     }
 
@@ -3815,10 +4120,13 @@ mod tests {
     #[test]
     fn patch_echoing_an_empty_end_omits_it() {
         let value = serde_json::to_value(
-            google_event_from_patch(&EventPatch {
-                end: Some(write_time("")),
-                ..EventPatch::default()
-            })
+            google_event_from_patch(
+                &EventPatch {
+                    end: Some(write_time("")),
+                    ..EventPatch::default()
+                },
+                None,
+            )
             .expect("patch is expressible"),
         )
         .expect("patch json");
@@ -3830,10 +4138,13 @@ mod tests {
     #[test]
     fn patch_with_a_real_end_sends_it() {
         let value = serde_json::to_value(
-            google_event_from_patch(&EventPatch {
-                end: Some(write_time("2026-06-02T13:00:00Z")),
-                ..EventPatch::default()
-            })
+            google_event_from_patch(
+                &EventPatch {
+                    end: Some(write_time("2026-06-02T13:00:00Z")),
+                    ..EventPatch::default()
+                },
+                None,
+            )
             .expect("patch is expressible"),
         )
         .expect("patch json");

@@ -19,6 +19,8 @@ use crate::calendar_event::{
     CalendarEvent as JmapCalendarEvent, CalendarEventCreate, CalendarEventId, CalendarEventPatch,
 };
 use crate::core::SetCreate;
+use bifrost_types::calendar::recurrence_dates;
+use bifrost_types::calendar::{OccurrenceKey, RecurrenceDate, SeriesClock};
 use bifrost_types::{
     AccountError, AccountOperation, AttendeeRole, Calendar, CalendarEvent, CalendarId,
     CalendarProvenance, EventAttendee, EventAvailability, EventCreate, EventId, EventOrganizer,
@@ -119,12 +121,31 @@ pub(super) fn series_from_jmap(
         rdate,
         exdate,
         patched,
+        incomplete,
     } = classify_overrides(&event).map_err(|message| unsupported(operation, message))?;
     let instances = patched
         .iter()
         .map(|(key, patch)| occurrence_from_patch(&event, key, patch, operation))
         .collect::<Result<Vec<_>, _>>()?;
-    let master = master_from_jmap(event, rdate, exdate, operation)?;
+    let mut master = master_from_jmap(event, rdate, exdate, operation)?;
+    master.recurrence.incomplete |= incomplete;
+    // An edited occurrence's key aliasing an added or excluded one (a gap
+    // time and the time after the gap) is the same collision the master's own
+    // lists are checked for.
+    if !master.recurrence.incomplete
+        && let Some(zone) = master.start.timezone().filter(|zone| !zone.is_empty())
+    {
+        let clock = SeriesClock::named(zone, known_zone(Some(zone)));
+        let keys = recurrence_dates::rdate_keys(&master.recurrence.rdate)
+            .chain(master.recurrence.exdate.iter().copied())
+            .chain(
+                instances
+                    .iter()
+                    .filter_map(|instance| instance.recurrence.recurrence_id),
+            )
+            .collect::<Vec<_>>();
+        master.recurrence.incomplete = recurrence_dates::aliased_keys(&clock, &keys);
+    }
     Ok(Series { master, instances })
 }
 
@@ -253,27 +274,86 @@ fn classify_override(entry: &Value) -> Result<OverrideEntry<'_>, &'static str> {
 /// unmodified occurrence (RDATE), and an override that edits its occurrence
 /// is a patched occurrence projected as an event of its own.
 pub(super) struct ClassifiedOverrides<'a> {
-    pub(super) rdate: Vec<String>,
-    pub(super) exdate: Vec<String>,
+    pub(super) rdate: Vec<RecurrenceDate>,
+    pub(super) exdate: Vec<OccurrenceKey>,
     pub(super) patched: Vec<(String, &'a Map<String, Value>)>,
+    /// A key that is no LocalDateTime was dropped.
+    pub(super) incomplete: bool,
 }
 
 pub(super) fn classify_overrides(
     event: &JmapCalendarEvent,
 ) -> Result<ClassifiedOverrides<'_>, &'static str> {
+    let is_all_day = event.show_without_time().unwrap_or(false);
     let mut out = ClassifiedOverrides {
         rdate: Vec::new(),
         exdate: Vec::new(),
         patched: Vec::new(),
+        incomplete: false,
     };
     for (key, entry) in raw_overrides(event)?.into_iter().flatten() {
-        match classify_override(entry)? {
-            OverrideEntry::Excluded => out.exdate.push(key.clone()),
-            OverrideEntry::Added => out.rdate.push(key.clone()),
-            OverrideEntry::Patched(patch) => out.patched.push((key.clone(), patch)),
+        let entry = classify_override(entry)?;
+        if let OverrideEntry::Patched(patch) = entry {
+            out.patched.push((key.clone(), patch));
+            continue;
+        }
+        let Some(shared) = shared_key(key, is_all_day) else {
+            tracing::warn!(
+                key,
+                "JMAP recurrenceOverrides key is not a LocalDateTime; it is dropped"
+            );
+            out.incomplete = true;
+            continue;
+        };
+        match entry {
+            OverrideEntry::Excluded => out.exdate.push(shared),
+            _ => out.rdate.push(shared.into()),
         }
     }
     Ok(out)
+}
+
+/// Whether the stored series holds a `recurrenceOverrides` or `excludedDates`
+/// key the read had to drop. A recurrence write replaces both maps from the
+/// shared lists, so it would delete the entry the reader could not carry: an
+/// Outlook-style user who only changed the repeat rule would see the meeting
+/// they cancelled come back. The update refuses such a write.
+pub(super) fn stored_keys_unreadable(event: &JmapCalendarEvent) -> bool {
+    let unreadable = |key: &String| key.parse::<LocalDateTime>().is_err();
+    let overrides = raw_overrides(event)
+        .ok()
+        .flatten()
+        .is_some_and(|map| map.keys().any(unreadable));
+    overrides
+        || event
+            .excluded_dates()
+            .is_some_and(|dates| dates.keys().any(unreadable))
+}
+
+/// The shared recurrence key a JSCalendar override key names. The key is a
+/// LocalDateTime on the series' `timeZone` clock (RFC 8984 s4.3.5), which is
+/// the shared series clock already; on an all-day (`showWithoutTime`) series a
+/// midnight key is the bare date the shared model uses for all-day
+/// occurrences. A non-midnight key there keeps its time, so no two keys
+/// collapse into one. `None` when the key is no LocalDateTime.
+pub(super) fn shared_key(key: &str, is_all_day: bool) -> Option<OccurrenceKey> {
+    let local = key.parse::<LocalDateTime>().ok()?.civil();
+    Some(if is_all_day && local.time() == civil::Time::MIN {
+        OccurrenceKey::Date(local.date())
+    } else {
+        OccurrenceKey::DateTime(local)
+    })
+}
+
+/// The JSCalendar override key for a shared key: a date is midnight
+/// (JSCalendar has no date-only key). `None` for a key form this mapper does
+/// not know.
+fn jmap_key(key: OccurrenceKey) -> Option<String> {
+    match key {
+        OccurrenceKey::Date(date) => Some(date.to_datetime(civil::Time::MIN).to_string()),
+        OccurrenceKey::DateTime(local) => Some(local.to_string()),
+        _ => None,
+    }
 }
 
 /// Build the patched occurrence `key`: the master with its series-only
@@ -287,8 +367,11 @@ fn occurrence_from_patch(
     operation: AccountOperation,
 ) -> Result<CalendarEvent, AccountError> {
     let refuse = |message| unsupported(operation, message);
-    key.parse::<LocalDateTime>()
-        .map_err(|_| refuse("JMAP recurrenceOverrides key is not a LocalDateTime"))?;
+    // The occurrence's identity is on its SERIES' clock and mode: an override
+    // that patches `timeZone` or `showWithoutTime` moves the occurrence's own
+    // start, never the key it is filed under.
+    let recurrence_id = shared_key(key, master.show_without_time().unwrap_or(false))
+        .ok_or_else(|| refuse("JMAP recurrenceOverrides key is not a LocalDateTime"))?;
     let mut properties = master.as_properties().clone();
     for property in SERIES_ONLY_PROPERTIES {
         properties.remove(*property);
@@ -318,7 +401,7 @@ fn occurrence_from_patch(
     )?;
     event.id = EventId(occurrence_event_id(&native, key));
     event.recurrence = EventRecurrence {
-        recurrence_id: Some(key.to_owned()),
+        recurrence_id: Some(recurrence_id),
         ..EventRecurrence::default()
     };
     Ok(event)
@@ -392,8 +475,8 @@ pub(super) fn apply_patch_object(
 
 fn master_from_jmap(
     event: JmapCalendarEvent,
-    rdate: Vec<String>,
-    mut exdate: Vec<String>,
+    rdate: Vec<RecurrenceDate>,
+    mut exdate: Vec<OccurrenceKey>,
     operation: AccountOperation,
 ) -> Result<CalendarEvent, AccountError> {
     let native = event
@@ -434,8 +517,40 @@ fn master_from_jmap(
                 .into(),
         ))
     })?;
+    let mut incomplete = false;
     if let Some(dates) = event.excluded_dates() {
-        exdate.extend(dates.keys().cloned());
+        for key in dates.keys() {
+            match shared_key(key, is_all_day) {
+                // `excludedDates` and an excluded override can name the same
+                // occurrence; the shared list holds it once.
+                Some(key) if exdate.contains(&key) => {}
+                Some(key) => exdate.push(key),
+                None => {
+                    tracing::warn!(
+                        key,
+                        "JMAP excludedDates key is not a LocalDateTime; it is dropped"
+                    );
+                    incomplete = true;
+                }
+            }
+        }
+    }
+    // Two keys naming one instant (a spring-forward gap time and the time
+    // after it) leave a consumer matching keys with the wrong set.
+    let clock = SeriesClock::named(
+        timezone.clone().unwrap_or_default(),
+        known_zone(timezone.as_deref()),
+    );
+    if timezone.is_some()
+        && recurrence_dates::aliased_keys(
+            &clock,
+            recurrence_dates::rdate_keys(&rdate)
+                .collect::<Vec<_>>()
+                .iter()
+                .chain(&exdate),
+        )
+    {
+        incomplete = true;
     }
     let alerts = event.alerts();
     let reminders = reminders_from_alerts(alerts.as_value().copied());
@@ -471,6 +586,7 @@ fn master_from_jmap(
         recurrence: EventRecurrence {
             rdate,
             exdate,
+            incomplete: incomplete || recurrence.incomplete,
             ..recurrence
         },
         html_link: None,
@@ -603,9 +719,18 @@ pub(super) fn recurrence_from_jmap(
         .map(|rule| rrule_from_jmap_recurrence_rule(rule, start, is_all_day, timezone))
         .transpose()?
         .flatten();
+    // A split-off instance's `recurrenceId` is a LocalDateTime in
+    // `recurrenceIdTimeZone`, the main event's zone (RFC 8984 s4.3.1): it is
+    // on the series clock already, the shared key as written.
+    let recurrence_id = event
+        .recurrence_id()
+        .and_then(|key| shared_key(key, is_all_day));
     Ok(EventRecurrence {
         rrule,
-        recurrence_id: event.recurrence_id().map(ToString::to_string),
+        // A split-off instance whose `recurrenceId` is no LocalDateTime lost
+        // its link to the series.
+        incomplete: event.recurrence_id().is_some() && recurrence_id.is_none(),
+        recurrence_id,
         ..EventRecurrence::default()
     })
 }
@@ -892,12 +1017,18 @@ pub(super) fn jmap_patch_from_event_patch(
                 out.recurrence_rules(vec![rule]);
             }
         }
-        let overrides = recurrence_overrides_from_shared(recurrence);
+        let overrides =
+            recurrence_overrides_from_shared(recurrence, context.start.as_ref(), operation)?;
         if overrides.is_empty() {
             out.set_property("recurrenceOverrides", Value::Null);
         } else {
             out.recurrence_overrides(overrides);
         }
+        // The read folds `excludedDates` into the shared `exdate`, and the
+        // replacement writes every exclusion as an override, so the stored
+        // `excludedDates` would otherwise keep excluding an occurrence the
+        // caller just removed from the list.
+        out.set_property("excludedDates", Value::Null);
     }
     Ok(out)
 }
@@ -1131,7 +1262,8 @@ pub(super) fn write_event_create(
         })?;
         target.recurrence_rules(vec![rule]);
     }
-    let overrides = recurrence_overrides_from_shared(&event.recurrence);
+    let overrides =
+        recurrence_overrides_from_shared(&event.recurrence, Some(&event.start), operation)?;
     if !overrides.is_empty() {
         target.recurrence_overrides(overrides);
     }
@@ -1181,15 +1313,77 @@ pub(super) fn patch_disturbs_occurrences(
         })
 }
 
-pub(super) fn recurrence_overrides_from_shared(recurrence: &EventRecurrence) -> Map<String, Value> {
+/// The clock JSCalendar override keys are written on for a series whose
+/// `start` the caller spelled: the zone `wire_time_zone` writes beside the
+/// start, floating without one.
+fn wire_clock(start: &EventTime) -> SeriesClock {
+    match wire_time_zone(start) {
+        Some(name) => SeriesClock::named(name, known_zone(Some(name))),
+        None => SeriesClock::floating(),
+    }
+}
+
+/// The `recurrenceOverrides` the shared RDATE / EXDATE keys write as, for a
+/// series whose start is `start`.
+///
+/// The shared keys are on the clock `start` names (`SeriesClock::of_start`),
+/// and a JSCalendar key is a LocalDateTime on the clock the start is WRITTEN
+/// in. The two differ only for a zoneless explicit-offset start, which is
+/// written in `Etc/UTC` (`wire_time_zone`): a caller that spelled the start
+/// `09:00+01:00` and excluded the `09:00` occurrence has the exclusion written
+/// as the `08:00` key the UTC series generates, rather than one that names no
+/// occurrence and brings the cancelled meeting back.
+///
+/// A period RDATE is refused: an override can only add an occurrence of the
+/// series' own length, and one carrying a `duration` reads back as an edited
+/// occurrence, not as the period written. The same key both added and
+/// excluded is refused as a contradiction; a key repeated in one list is
+/// written once.
+pub(super) fn recurrence_overrides_from_shared(
+    recurrence: &EventRecurrence,
+    start: Option<&EventTime>,
+    operation: AccountOperation,
+) -> Result<Map<String, Value>, AccountError> {
+    let (keys, wire) = match start {
+        Some(start) => (
+            SeriesClock::of_start(start, |name| known_zone(Some(name))),
+            wire_clock(start),
+        ),
+        None => (SeriesClock::floating(), SeriesClock::floating()),
+    };
+    let write_key = |key: OccurrenceKey| {
+        keys.rekey(key, &wire).and_then(jmap_key).ok_or_else(|| {
+            unsupported(
+                operation,
+                "a JMAP recurrence date key cannot be converted to the clock the event start is written in",
+            )
+        })
+    };
     let mut overrides = Map::new();
     for date in &recurrence.rdate {
-        overrides.insert(date.clone(), Value::Object(Map::new()));
+        let RecurrenceDate::Occurrence(key) = date else {
+            return Err(unsupported(
+                operation,
+                "JMAP recurrenceOverrides cannot carry an RDATE period; an added occurrence has the series' own length",
+            ));
+        };
+        overrides.insert(write_key(*key)?, Value::Object(Map::new()));
     }
-    for date in &recurrence.exdate {
-        overrides.insert(date.clone(), json!({ "excluded": true }));
+    for key in &recurrence.exdate {
+        let written = write_key(*key)?;
+        if overrides
+            .get(&written)
+            .is_some_and(|entry| entry.get("excluded").is_none())
+        {
+            return Err(malformed_time(
+                operation,
+                "recurrence.exdate",
+                format!("{key} is both added and excluded"),
+            ));
+        }
+        overrides.insert(written, json!({ "excluded": true }));
     }
-    overrides
+    Ok(overrides)
 }
 
 pub(super) fn validate_shared_recurrence(
@@ -2102,20 +2296,23 @@ fn start_clock_moves(start: &EventTime) -> bool {
     written.is_some_and(|written| Some(written) != start.local_datetime())
 }
 
-/// Refuse a write whose `start` is moved onto another wall clock while
-/// RDATE or EXDATE keys ride with the series.
+/// Refuse a write whose `start` is moved onto another wall clock while the
+/// series KEEPS its stored RDATE / EXDATE keys.
 ///
-/// The keys are copied to `recurrenceOverrides` verbatim, and a JSCalendar
-/// override key is a LocalDateTime in the series' own clock. A caller that
-/// spelled the start as `09:00+01:00` with no zone and excluded the
-/// `09:00` occurrence has the series written at `08:00` in `Etc/UTC`; the
-/// copied exclusion then names no occurrence and the cancelled meeting
-/// comes back. Which clock a shared key is in is not defined, so no rekeying
-/// is attempted: the write is refused. `supplied` is the recurrence the write
-/// sends. With none, `stored` is the series it keeps, whose `recurrenceOverrides`
-/// and `excludedDates` keys are in the stored clock: those are only at risk when
-/// the written `start` and `timeZone` differ from the stored pair, so a write
-/// that lands on the stored clock passes however its start was spelled.
+/// Keys the write supplies are on the clock of the start the caller spelled
+/// (the shared rule) and are rekeyed onto the written clock
+/// (`recurrence_overrides_from_shared`), so they never reach here. Keys the
+/// write leaves stored are another matter: a JSCalendar override key is a
+/// LocalDateTime on the stored series' clock, and nothing in the write says
+/// which clock the caller means them on once the start moves. A caller that
+/// spells the stored `08:00 Etc/UTC` start as `09:00+01:00` changed nothing,
+/// and its exclusions must stay put; one that moves a `09:00 Europe/Paris`
+/// series to `09:00+01:00` (written `08:00 Etc/UTC`) means its `09:00`
+/// exclusions to follow to `08:00`. Guessing either way can bring back a
+/// cancelled meeting, so the write is refused: the caller sends the start in
+/// its zone, or sends the recurrence with it. Only a write whose written
+/// `start` and `timeZone` differ from the stored pair is at risk, so one that
+/// lands on the stored clock passes however its start was spelled.
 pub(super) fn refuse_rekeyed_overrides(
     start: Option<&EventTime>,
     supplied: Option<&EventRecurrence>,
@@ -2126,7 +2323,7 @@ pub(super) fn refuse_rekeyed_overrides(
         return Ok(());
     };
     let keyed = match supplied {
-        Some(recurrence) => !recurrence.rdate.is_empty() || !recurrence.exdate.is_empty(),
+        Some(_) => false,
         None => stored.is_some_and(|event| {
             let has_keys = |name| {
                 event
