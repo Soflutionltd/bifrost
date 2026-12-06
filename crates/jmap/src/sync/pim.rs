@@ -7,6 +7,7 @@ mod draft_update;
 mod drafts;
 mod mail_mutation;
 mod message;
+mod scheduled;
 mod search;
 mod settings;
 mod submission;
@@ -21,6 +22,7 @@ pub(crate) use mail_mutation::{
     set_is_read, set_keyword,
 };
 pub(crate) use message::{message_hydrate, thread_hydrate};
+pub(crate) use scheduled::scheduled_sends_list;
 pub(crate) use search::{search, search_messages};
 pub(crate) use settings::{
     identities_list, identity_update, quota_get, vacation_get, vacation_set,

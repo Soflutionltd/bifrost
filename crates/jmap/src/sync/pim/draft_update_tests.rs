@@ -394,6 +394,93 @@ async fn a_message_that_is_not_an_editable_draft_is_refused_before_any_write() {
     );
 }
 
+async fn discard(server: &DraftServer) -> Result<(), AccountError> {
+    let client = crate::client::Client::with_transport(
+        server.clone(),
+        session(),
+        "https://example.test/.well-known/jmap",
+    )
+    .unwrap();
+    let mail: MailAccount = crate::sync::registry::Slot::new(client, "primary");
+    let submission = mail.view::<crate::core::capability::Submission>().unwrap();
+    super::super::drafts::draft_discard(mail, Some(submission), handle("d1")).await
+}
+
+/// `draft_discard` destroys a draft and nothing else: a message that lost
+/// `$draft` (sent, filed) or that a pending or final submission names is
+/// refused before any write, and a real draft is destroyed under the state
+/// of the read that proved it one.
+#[tokio::test]
+async fn discard_destroys_only_a_draft_and_guards_the_destroy() {
+    let mut stored = stored_header_only();
+    stored["keywords"] = json!({"$seen": true});
+    let server = DraftServer::new(stored);
+    let error = discard(&server).await.unwrap_err();
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(UnsupportedReason::RequestShape)
+    );
+    assert_eq!(server.methods(), ["Email/get"]);
+
+    let mut server = DraftServer::new(stored_header_only());
+    server.pending = true;
+    let error = discard(&server).await.unwrap_err();
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(UnsupportedReason::RequestShape)
+    );
+    assert_eq!(server.methods(), ["Email/get", "EmailSubmission/query"]);
+
+    let server = DraftServer::new(stored_header_only());
+    discard(&server).await.unwrap();
+    assert_eq!(
+        server.methods(),
+        ["Email/get", "EmailSubmission/query", "Email/set"]
+    );
+    let destroy = &server.args("Email/set")[0];
+    assert_eq!(destroy["ifInState"], "s1");
+    assert_eq!(destroy["destroy"], json!(["d1"]));
+}
+
+/// A state that moved between the read and the destroy re-runs the whole
+/// check; one that keeps moving is reported, never destroyed unguarded.
+#[tokio::test]
+async fn a_discard_under_a_moved_state_rechecks_then_gives_up() {
+    let mut server = DraftServer::new(stored_header_only());
+    server.destroy = "mismatch";
+    let error = discard(&server).await.unwrap_err();
+    assert!(
+        matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::ConcurrencyConflict
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        server
+            .methods()
+            .iter()
+            .filter(|m| *m == "Email/get")
+            .count(),
+        super::super::drafts::DISCARD_ATTEMPTS
+    );
+    // Every attempt re-runs the submission check, not only the read.
+    assert_eq!(
+        server
+            .methods()
+            .iter()
+            .filter(|m| *m == "EmailSubmission/query")
+            .count(),
+        super::super::drafts::DISCARD_ATTEMPTS
+    );
+    assert!(
+        server
+            .args("Email/set")
+            .iter()
+            .all(|set| set["ifInState"] == "s1")
+    );
+}
+
 #[tokio::test]
 async fn an_empty_patch_proves_the_draft_editable_and_writes_nothing() {
     let server = DraftServer::new(stored_header_only());

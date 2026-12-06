@@ -295,6 +295,20 @@ async fn copy_attachment_blob(
     op: AccountOperation,
 ) -> Result<crate::core::id::BlobId, AccountError> {
     let blob_id = crate::core::id::BlobId::new(blob_id);
+    // A handle whose source account this session no longer holds (a share
+    // revoked since the upload, a primary that changed) has no usable route,
+    // and is answered locally like every other such id rather than sent to
+    // the wire. Checked before the same-account fast path, so the rule does
+    // not depend on which account the draft lands in. The live session is
+    // the authority, not the open-time registry: uploads also land in the
+    // Submission family account, which need not be a registry Mail slot.
+    if mail.client().session().account(source_account).is_none() {
+        return Err(crate::sync::error::no_route_unscoped(
+            op,
+            bifrost_types::ResourceKind::Account,
+            source_account,
+        ));
+    }
     if source_account == mail.id_str() {
         return Ok(blob_id);
     }

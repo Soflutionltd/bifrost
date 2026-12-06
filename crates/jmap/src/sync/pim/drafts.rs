@@ -2,7 +2,6 @@
 
 use super::body::{build_email_create_from_draft, encode_attachment_handle};
 use super::containers::role_mailbox;
-use super::mail_mutation::destroy_emails;
 use super::{MailAccount, to_acct_err};
 use crate::email::{EmailId, EmailSet};
 use crate::sync::error::answer_error;
@@ -139,17 +138,99 @@ pub(crate) fn draft_create(
     })
 }
 
+/// Reads and guarded destroys before a draft that keeps changing under the
+/// discard is reported rather than chased.
+pub(super) const DISCARD_ATTEMPTS: usize = 3;
+
+/// Discard a draft: destroy only an Email just proved to be an unsent
+/// draft, within the limits below.
+///
+/// A draft handle can outlive its draft: the message may have been sent
+/// since (a failed Sent move leaves `$draft` cleared but the Email in place),
+/// filed, or queued as a scheduled send whose Email a reschedule needs. An
+/// Outlook user discarding a draft expects the draft to go, never a sent or
+/// scheduled message. So the Email is read first and must still carry
+/// `$draft` with no pending or final submission naming it (the check
+/// `draft_update` makes), and the destroy is guarded by the Email state of
+/// that read: a change in between answers `stateMismatch`, provably not
+/// applied, and the whole check runs again.
+///
+/// An Email the read confirms gone is success, as a destroy's `notFound` is
+/// for this operation: the draft is already discarded.
+///
+/// Limits: `ifInState` covers Email state only, so a submission another
+/// client creates between the query and the destroy without moving Email
+/// state is not seen; and a server may purge final submissions, so an empty
+/// query does not prove the Email was never sent. An account without a
+/// Submission view skips the submission check (it cannot queue a send).
 pub(crate) fn draft_discard(
     mail: MailAccount,
+    submission: Option<super::SubmissionAccount>,
     draft: bifrost_types::DraftHandle,
 ) -> AccountFuture<Result<(), AccountError>> {
+    const OP: AccountOperation = AccountOperation::DraftDiscard;
     Box::pin(async move {
-        let native = mail.family_wire(&draft.0, AccountOperation::DraftDiscard)?;
-        destroy_emails(
-            &mail,
-            [EmailId::new(native)],
-            AccountOperation::DraftDiscard,
-        )
-        .await
+        let id = EmailId::new(mail.family_wire(&draft.0, OP)?);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let response = mail
+                .call(
+                    crate::email::EmailGet::new()
+                        .ids([id.clone()])
+                        .properties([crate::email::Property::Id, crate::email::Property::Keywords]),
+                )
+                .await
+                .map_err(to_acct_err(OP))?;
+            let not_found = response.not_found().contains(&id);
+            let answer_context = response.answer_context;
+            let state = response.state().clone();
+            let email = match crate::sync::single_get::require_one(
+                response.into_list(),
+                |email| email.id() == Some(&id),
+                not_found,
+                answer_context,
+                id.as_str(),
+                OP,
+                super::draft_update::message_scope(&mail, &id),
+            ) {
+                Ok(email) => email,
+                Err(error)
+                    if not_found
+                        && matches!(error.kind(), bifrost_types::AccountErrorKind::NotFound(_)) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            super::draft_update::check_editable(&mail, &email, &id, submission.as_ref(), OP)
+                .await?;
+            let target = id.clone();
+            let destroyed = crate::sync::mail_set::execute(
+                &mail,
+                crate::sync::mail_set::Guard::Exact(&state),
+                || Ok(EmailSet::new().destroy([target.clone()])),
+            )
+            .await;
+            let mut response = match destroyed {
+                Ok(response) => response,
+                Err(error) if crate::sync::error::is_state_mismatch(&error) => {
+                    if attempt >= DISCARD_ATTEMPTS {
+                        return Err(to_acct_err(OP)(error));
+                    }
+                    continue;
+                }
+                Err(error) => return Err(to_acct_err(OP)(error)),
+            };
+            return match crate::sync::mail_set::classify_set_response(
+                response.destroyed(&id),
+                bifrost_types::ObjectId(mail.public_id(id.as_str())),
+                OP,
+            ) {
+                bifrost_types::ItemOutcome::Succeeded(_) => Ok(()),
+                bifrost_types::ItemOutcome::Failed(failure) => Err(failure.error),
+                bifrost_types::ItemOutcome::Uncertain(uncertain) => Err(uncertain.error),
+            };
+        }
     })
 }

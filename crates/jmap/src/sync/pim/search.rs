@@ -357,6 +357,14 @@ pub(super) async fn search_email_ids(
         dialect,
         op,
     )?;
+    // The cursor's format, owner and tag were settled by the decode above,
+    // so a retired cursor restarts paging even when its filter can no longer
+    // be built; a well-formed one is compared against the query as it will
+    // go on the wire.
+    let criteria = search_criteria(&query_request);
+    if let Some(minted) = cursor.criteria.as_deref() {
+        crate::sync::page_cursor::check_search_criteria(minted, &criteria, op)?;
+    }
     let query = envelope.call(query_request).map_err(to_acct_err(op))?;
     let response = envelope
         .send_single(&query)
@@ -413,7 +421,8 @@ pub(super) async fn search_email_ids(
     } else {
         true
     };
-    let next_cursor = more.then(|| encode_position(next_position, &query_state, owner).into());
+    let next_cursor =
+        more.then(|| encode_position(next_position, &query_state, &criteria, owner).into());
 
     Ok(Page {
         truncated: false,
@@ -522,6 +531,32 @@ pub(super) struct SearchCursor {
     pub(super) position: u64,
     /// `None` only for the synthetic first page (no cursor supplied).
     pub(super) query_state: Option<String>,
+    /// The criteria digest the cursor was minted under; `None` with
+    /// `query_state`.
+    pub(super) criteria: Option<String>,
+}
+
+/// The selection a search cursor is bound to: the `Email/query` as built,
+/// without the per-page fields (position, limit, total) and the account,
+/// which the owner binding already pins. That covers the filter exactly as
+/// it goes on the wire (so a session dialect change counts), the fixed sort
+/// and `collapseThreads`, which is what separates a thread search from a
+/// message search over the same filter.
+pub(super) fn search_criteria(query: &crate::email::EmailQuery) -> String {
+    let mut selection = serde_json::to_value(query).expect("an Email/query always serializes");
+    if let Some(object) = selection.as_object_mut() {
+        for paging in [
+            "position",
+            "anchor",
+            "anchorOffset",
+            "limit",
+            "calculateTotal",
+            "accountId",
+        ] {
+            object.remove(paging);
+        }
+    }
+    crate::sync::page_cursor::walk_criteria(&selection)
 }
 
 /// Build the `Email/query` a search page issues.
@@ -556,8 +591,13 @@ pub(super) fn build_search_query(
 }
 
 /// Search and anchored walks share the persisted cursor codec.
-pub(super) fn encode_position(position: u64, query_state: &str, owner: Option<&str>) -> Vec<u8> {
-    crate::sync::page_cursor::encode_search(position, query_state, owner)
+pub(super) fn encode_position(
+    position: u64,
+    query_state: &str,
+    criteria: &str,
+    owner: Option<&str>,
+) -> Vec<u8> {
+    crate::sync::page_cursor::encode_search(position, query_state, criteria, owner)
 }
 
 pub(super) fn decode_position(
@@ -565,11 +605,20 @@ pub(super) fn decode_position(
     owner: Option<&str>,
     op: AccountOperation,
 ) -> Result<SearchCursor, AccountError> {
-    let decoded = crate::sync::page_cursor::decode_search(cursor, owner, op)?;
-    Ok(SearchCursor {
-        position: decoded.0,
-        query_state: decoded.1,
-    })
+    Ok(
+        match crate::sync::page_cursor::decode_search(cursor, owner, op)? {
+            Some(decoded) => SearchCursor {
+                position: decoded.position,
+                query_state: Some(decoded.query_state),
+                criteria: Some(decoded.criteria),
+            },
+            None => SearchCursor {
+                position: 0,
+                query_state: None,
+                criteria: None,
+            },
+        },
+    )
 }
 
 /// The server's non-standard search conditions, read from the session.

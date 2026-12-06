@@ -95,6 +95,19 @@ impl<C: crate::core::capability::Capability> Account<C> {
             .client()
             .upload_to(self.id(), data, content_type)
             .await?;
+        // A blob id is only meaningful in the account that holds it. An
+        // answer naming another account cannot bind this upload: a ref built
+        // from it would carry that account's blob id into this one. The bytes
+        // did reach the server, so the refusal is a write whose outcome is
+        // unreadable, never a proven no-op.
+        if response.account_id != *self.id() {
+            return Err(crate::Error::ResponseAccountMismatch {
+                call_id: "upload".to_string(),
+                expected: self.id().as_str().to_string(),
+                actual: Some(response.account_id.as_str().to_string()),
+                write: true,
+            });
+        }
 
         let mut blob = BlobRef::new(response.account_id, response.blob_id);
         if !response.type_.is_empty() {
@@ -227,5 +240,42 @@ mod tests {
             .await
             .expect("an upload at the advertised maximum is allowed");
         assert_eq!(script.requests().len(), 1);
+    }
+
+    /// The server answered for account `a`; an upload addressed to `other`
+    /// must not mint a ref carrying `a`'s blob id.
+    #[tokio::test]
+    async fn an_upload_answered_for_another_account_is_refused() {
+        let script = upload_server();
+        let client: Client = crate::test_wire::client(&script, session());
+        let account =
+            crate::account::Account::<crate::core::capability::Mail>::new(client, "other");
+
+        let error = account
+            .upload(b"data".to_vec(), None)
+            .await
+            .expect_err("a foreign accountId cannot bind the upload");
+        assert!(matches!(
+            error,
+            crate::Error::ResponseAccountMismatch {
+                ref expected,
+                actual: Some(ref actual),
+                write: true,
+                ..
+            } if expected == "other" && actual == "a"
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_upload_answered_for_its_own_account_binds() {
+        let script = upload_server();
+        let client: Client = crate::test_wire::client(&script, session());
+        let account = crate::account::Account::<crate::core::capability::Mail>::new(client, "a");
+
+        let blob = account
+            .upload(b"data".to_vec(), None)
+            .await
+            .expect("the echo matches");
+        assert_eq!(blob.blob_id.as_str(), "b");
     }
 }

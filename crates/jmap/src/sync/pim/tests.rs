@@ -197,6 +197,19 @@ impl crate::test_wire::ServerDouble for OmittingSetTransport {
             serde_json::from_slice(&body).expect("the client emits JSON");
         let call = &request["methodCalls"][0];
         let method = call[0].as_str().expect("method name").to_string();
+        if method == "Email/get" {
+            // `draft_discard` reads its draft before the destroy.
+            let response = serde_json::json!({
+                "sessionState": "session-1",
+                "methodResponses": [[method, {
+                    "accountId": call[1]["accountId"].clone(),
+                    "state": "s1",
+                    "list": [{"id": "d1", "keywords": {"$draft": true}}],
+                    "notFound": []
+                }, call[2].clone()]]
+            });
+            return Ok(bytes::Bytes::from(response.to_string()));
+        }
         assert!(method.ends_with("/set"), "unexpected {method}");
         let mut answer =
             serde_json::json!({"accountId": "primary", "oldState": "s1", "newState": "s2"});
@@ -454,6 +467,7 @@ async fn an_omitted_mail_set_answer_is_a_partial_response() {
     // replacement answer is pinned with the draft-update tests.
     let discard = draft_discard(
         crate::sync::registry::Slot::from_test(mail(), states()),
+        None,
         bifrost_types::DraftHandle(pq("d1")),
     )
     .await
@@ -1490,11 +1504,32 @@ async fn a_foreign_search_cursor_resumes_on_the_same_account() {
     .expect("search succeeds");
     let cursor = page.next_cursor.expect("a full page has a next cursor");
     assert_eq!(
-        String::from_utf8(cursor.clone().into_bytes()).expect("utf8"),
-        super::super::foreign::encode_object("shared", "search-3:1:q-1"),
+        search_cursor_parts(cursor.as_bytes(), Some("shared")),
+        (1, "q-1".to_string()),
         "the cursor names the account it was minted against, \
              the position it resumes at, and the queryState it belongs to"
     );
+
+    // The same cursor replayed with another search in the same account
+    // (another mailbox, same owner, same queryState) restarts paging
+    // instead of paging that search by this one's offsets.
+    let other = ContainerId(super::super::foreign::encode_foreign("shared", "mbx-2").0);
+    let mut replayed = in_container(other);
+    replayed.page_cursor = Some(cursor.clone());
+    let error = search_messages(
+        std::sync::Arc::new(crate::sync::registry::Registry::from_test(
+            primary.clone(),
+            Arc::clone(&foreign),
+        )),
+        replayed,
+    )
+    .await
+    .expect_err("a cursor may not cross searches");
+    assert!(matches!(
+        error.kind(),
+        bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+    ));
+    assert_eq!(transport.calls("Email/query").len(), 1);
 
     // Page 2 with the same filter resumes on the same account at the
     // decoded position.
@@ -1561,10 +1596,21 @@ async fn a_primary_container_search_names_the_primary_account() {
     );
     assert_eq!(page.items, vec![ObjectId(pq("M1"))]);
     assert_eq!(
-        page.next_cursor
-            .map(|c| String::from_utf8(c.into_bytes()).expect("utf8")),
-        Some(pq("search-3:1:q-1"))
+        search_cursor_parts(
+            page.next_cursor.expect("a next cursor").as_bytes(),
+            Some("primary")
+        ),
+        (1, "q-1".to_string())
     );
+}
+
+/// The position and `queryState` a search cursor carries for `owner`.
+fn search_cursor_parts(cursor: &[u8], owner: Option<&str>) -> (u64, String) {
+    let decoded =
+        crate::sync::page_cursor::decode_search(Some(cursor), owner, AccountOperation::Search)
+            .expect("a well-formed search cursor")
+            .expect("a cursor was supplied");
+    (decoded.position, decoded.query_state)
 }
 
 /// BITES the legacy refusal at the search door: an `In` naming no account
@@ -1722,8 +1768,8 @@ async fn a_short_non_final_page_still_yields_a_next_cursor() {
     assert_eq!(page.estimated_total, Some(9));
     assert_eq!(
         page.next_cursor
-            .map(|c| String::from_utf8(c.into_bytes()).expect("utf8")),
-        Some(pq("search-3:2:q-1")),
+            .map(|c| search_cursor_parts(c.as_bytes(), Some("primary"))),
+        Some((2, "q-1".to_string())),
         "seven hits remain, so the walk must continue"
     );
 }
@@ -2010,11 +2056,12 @@ async fn a_server_that_ignores_position_cannot_page_forever() {
 fn the_search_cursor_round_trips_position_state_and_owner() {
     for owner in [None, Some("shared")] {
         for state in ["q-1", "a:b:c", ""] {
-            let encoded = encode_position(42, state, owner);
+            let encoded = encode_position(42, state, "c0ffee", owner);
             let decoded = decode_position(Some(&encoded), owner, AccountOperation::Search)
                 .expect("round-trips");
             assert_eq!(decoded.position, 42);
             assert_eq!(decoded.query_state.as_deref(), Some(state));
+            assert_eq!(decoded.criteria.as_deref(), Some("c0ffee"));
         }
     }
 }
@@ -2022,12 +2069,12 @@ fn the_search_cursor_round_trips_position_state_and_owner() {
 #[test]
 fn search_cursors_have_a_distinct_tag_and_refuse_the_shared_old_tag() {
     for owner in [None, Some("shared")] {
-        let encoded = encode_position(42, "q:1", owner);
+        let encoded = encode_position(42, "q:1", "c0ffee", owner);
         assert_eq!(
             encoded,
-            qualify(owner, "search-3:42:q:1".to_string()).into_bytes()
+            qualify(owner, "search-4:c0ffee:42:q:1".to_string()).into_bytes()
         );
-        for payload in ["2:42:q:1", "2:[\"c2\",\"q1\"]"] {
+        for payload in ["2:42:q:1", "2:[\"c2\",\"q1\"]", "search-3:42:q:1"] {
             let foreign_or_primary = qualify(owner, payload.to_string()).into_bytes();
             let error = decode_position(Some(&foreign_or_primary), owner, AccountOperation::Search)
                 .expect_err("a cursor with the anchored codec's tag must be refused");
@@ -2067,7 +2114,7 @@ fn a_v1_search_cursor_is_refused_as_invalid_argument() {
 /// primary account, before the wire.
 #[test]
 fn a_v2_cursor_still_refuses_to_cross_accounts() {
-    let cursor = encode_position(3, "q-1", Some("shared"));
+    let cursor = encode_position(3, "q-1", "c0ffee", Some("shared"));
     let error = decode_position(Some(&cursor), Some("primary"), AccountOperation::Search)
         .expect_err("a cursor may not cross accounts");
     assert_eq!(
@@ -2076,7 +2123,7 @@ fn a_v2_cursor_still_refuses_to_cross_accounts() {
     );
     // A primary cursor minted before cursors named their account is
     // refused too: it could page whichever account is primary now.
-    let legacy = encode_position(3, "q-1", None);
+    let legacy = encode_position(3, "q-1", "c0ffee", None);
     decode_position(Some(&legacy), Some("primary"), AccountOperation::Search)
         .expect_err("an unbound cursor may not resume");
 }
@@ -3799,6 +3846,36 @@ async fn foreign_send_copies_uploaded_attachment_into_its_account() {
     assert_eq!(attachments[0].content_type(), Some("image/png"));
 }
 
+/// A handle uploaded to an account the session no longer holds (a revoked
+/// share) is answered locally, whichever account the draft lands in: no
+/// `Blob/copy` reaches the wire, and a same-account handle does not slip
+/// through the fast path either.
+#[tokio::test]
+async fn an_attachment_handle_from_a_departed_account_is_refused_locally() {
+    let transport = SendTransport::new(false, false, false, false);
+    let primary = send_account(transport.clone());
+    let departed: MailAccount =
+        crate::sync::registry::Slot::new(primary.client().clone(), "departed");
+    for mail in [&primary, &departed] {
+        let handle = bifrost_types::AttachmentHandle(encode_attachment_handle(
+            "departed",
+            "source-blob",
+            Some("image/png"),
+        ));
+        let error = attachment_parts(mail, Vec::new(), vec![handle], AccountOperation::Send)
+            .await
+            .expect_err("the source account is gone from the session");
+        assert!(
+            matches!(
+                error.kind(),
+                bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Account)
+            ),
+            "{error:?}"
+        );
+    }
+    assert!(transport.calls("Blob/copy").is_empty());
+}
+
 #[test]
 fn attachment_handles_carry_their_source_account_and_reject_legacy_values() {
     assert_eq!(
@@ -4300,6 +4377,42 @@ async fn scheduled_draft_returns_the_existing_drafts_submission_handle() {
     );
 }
 
+/// The draft door's twin of the structured-send case: an acknowledged
+/// schedule with no submission id is scheduled without a handle, and a
+/// refused Sent move still names the draft's Email on the receipt.
+#[tokio::test]
+async fn a_scheduled_draft_with_no_submission_id_keeps_its_staging_record() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.implicit_email_state = Some("email-after-draft-send");
+    transport.implicit_answer = "refused";
+    transport.submission_reply = Some("missing_submission_id");
+    let receipt = draft_send(
+        crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::DraftHandle(pq("email-old")),
+        None,
+        Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800)),
+        u32::MAX as usize,
+    )
+    .await
+    .expect("an acknowledged schedule is a queued send");
+    assert!(
+        matches!(
+            &receipt.id,
+            bifrost_types::SubmissionRef::ScheduledUnidentified(token) if token.0 == pq("email-old")
+        ),
+        "{receipt:?}"
+    );
+    assert_eq!(
+        receipt
+            .staging
+            .as_ref()
+            .map(|staging| staging.email.0.clone()),
+        Some(pq("email-old"))
+    );
+}
+
 #[tokio::test]
 async fn submission_regression_immediate_draft_uses_identity_and_implicit_state() {
     let mut transport = SendTransport::new(false, false, true, false);
@@ -4717,16 +4830,18 @@ async fn separate_submission_account_routes_receipts_and_drafts() {
     let before = transport.calls("Email/set").len();
     let wrong = super::super::foreign::encode_object("other", "email-created");
     assert!(
-        draft_discard(mail.clone(), DraftHandle(wrong))
+        draft_discard(mail.clone(), Some(submission.clone()), DraftHandle(wrong))
             .await
             .is_err()
     );
     assert_eq!(transport.calls("Email/set").len(), before);
-    draft_discard(mail, draft).await.unwrap();
-    assert_eq!(
-        transport.calls("Email/set").last().unwrap()["destroy"],
-        serde_json::json!(["email-created"])
-    );
+    draft_discard(mail, Some(submission.clone()), draft)
+        .await
+        .unwrap();
+    let destroy = transport.calls("Email/set").last().unwrap().clone();
+    assert_eq!(destroy["destroy"], serde_json::json!(["email-created"]));
+    // Guarded by the state of the read that proved it a draft.
+    assert!(destroy["ifInState"].is_string(), "{destroy}");
 
     let mut scheduled = basic_send_request();
     scheduled.scheduled =
@@ -5547,34 +5662,62 @@ async fn scheduled_send_omits_server_owned_undo_status() {
     assert!(create["envelope"]["mailFrom"]["parameters"]["holduntil"].is_string());
 }
 
+/// An acknowledged scheduled send whose submission answer names no id is a
+/// queued send without a handle, not a failure: the receipt says it was
+/// scheduled, and the Sent copy and staging outcome of the implicit
+/// `Email/set` still reach the consumer.
 #[tokio::test]
-async fn acknowledged_scheduled_send_with_missing_submission_id_is_partial() {
-    let mut transport = SendTransport::new(false, false, false, false);
-    transport.submission_reply = Some("missing_submission_id");
-    let mut request = basic_send_request();
-    request.scheduled = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800));
+async fn acknowledged_scheduled_send_with_missing_submission_id_is_scheduled_unidentified() {
+    for (implicit_answer, staged) in [("applied", false), ("refused", true)] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.submission_reply = Some("missing_submission_id");
+        transport.implicit_email_state = Some("email-after-send");
+        transport.implicit_answer = implicit_answer;
+        let mut request = basic_send_request();
+        request.scheduled =
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800));
 
-    let error = send_message(
-        (crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map()))
+        let receipt = send_message(
+            (crate::sync::registry::Slot::from_test(
+                send_account(transport.clone()),
+                send_state_map(),
+            ))
             .view::<crate::core::capability::Submission>()
             .unwrap(),
-        usize::MAX,
-        None,
-        request,
-    )
-    .await
-    .expect_err("an empty scheduled-send id cannot be returned");
+            usize::MAX,
+            None,
+            request,
+        )
+        .await
+        .expect("an acknowledged schedule is a queued send");
 
-    assert_eq!(
-        error.kind(),
-        &bifrost_types::AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::MissingField)
-    );
-
-    assert_eq!(transport.calls("EmailSubmission/set").len(), 1);
-    assert!(transport.calls("Email/set")[0].get("destroy").is_none());
-    assert!(
-        matches!(error.recovery(), bifrost_types::RecoveryClass::Reconcile(a) if a.reason == bifrost_types::ReconcileReason::PartialCommit && a.guidance.actions == [bifrost_types::ReconcileAction::CheckTarget, bifrost_types::ReconcileAction::DedupeByClientId, bifrost_types::ReconcileAction::ObserveOnly])
-    );
+        assert!(
+            matches!(
+                &receipt.id,
+                bifrost_types::SubmissionRef::ScheduledUnidentified(token)
+                    if token.0 == pq("email-created")
+            ),
+            "{receipt:?}"
+        );
+        assert_eq!(transport.calls("EmailSubmission/set").len(), 1);
+        assert!(transport.calls("Email/set")[0].get("destroy").is_none());
+        // The implicit filing is reported as for any send.
+        assert!(
+            matches!(
+                (&receipt.sent_copy, staged),
+                (bifrost_types::SentCopy::Filed { .. }, false)
+                    | (bifrost_types::SentCopy::NotFiled { .. }, true)
+            ),
+            "{receipt:?}"
+        );
+        match receipt.staging.as_ref() {
+            Some(staging) => {
+                assert!(staged, "{receipt:?}");
+                assert_eq!(staging.email.0, pq("email-created"));
+            }
+            None => assert!(!staged, "the refused filing must be staged: {receipt:?}"),
+        }
+    }
 }
 
 #[tokio::test]

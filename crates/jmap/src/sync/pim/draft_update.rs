@@ -75,7 +75,7 @@ pub(crate) fn draft_update(
         let written = loop {
             attempt += 1;
             let stored = read_stored(&mail, &source, header_only).await?;
-            check_editable(&mail, &stored, &source, submission.as_ref()).await?;
+            check_editable(&mail, &stored.email, &source, submission.as_ref(), OP).await?;
             if empty {
                 // Nothing to write, but the handle was proved a live,
                 // editable draft before success is claimed for it.
@@ -170,7 +170,7 @@ async fn read_stored(
     Ok(Stored { email, state })
 }
 
-fn message_scope(mail: &MailAccount, id: &EmailId) -> ErrorScope {
+pub(super) fn message_scope(mail: &MailAccount, id: &EmailId) -> ErrorScope {
     ErrorScope::Message {
         id: ObjectId(mail.public_id(id.as_str())),
     }
@@ -185,16 +185,21 @@ fn refused(
     unsupported_error(OP, Some(message_scope(mail, id)), reason, message)
 }
 
-async fn check_editable(
+/// Whether a stored Email may still be acted on as a draft: it carries
+/// `$draft`, and (where the account serves Submission) no pending or final
+/// submission names it. Shared by `draft_update` and `draft_discard`, so a
+/// handle one door refuses the other refuses too.
+pub(super) async fn check_editable(
     mail: &MailAccount,
-    stored: &Stored,
+    email: &Email,
     id: &EmailId,
     submission: Option<&SubmissionAccount>,
+    op: AccountOperation,
 ) -> Result<(), AccountError> {
-    if !stored.email.keywords().contains(&DRAFT_KEYWORD) {
+    let refused =
+        |reason, message| unsupported_error(op, Some(message_scope(mail, id)), reason, message);
+    if !email.keywords().contains(&DRAFT_KEYWORD) {
         return Err(refused(
-            mail,
-            id,
             UnsupportedReason::RequestShape,
             "the message is no longer a draft",
         ));
@@ -218,13 +223,11 @@ async fn check_editable(
                 .limit(1),
         )
         .await
-        .map_err(to_acct_err(OP))?;
+        .map_err(to_acct_err(op))?;
     if pending.ids().is_empty() {
         Ok(())
     } else {
         Err(refused(
-            mail,
-            id,
             UnsupportedReason::RequestShape,
             "the draft is scheduled to send or was already sent; a scheduled send is cancelled or rescheduled instead",
         ))

@@ -1067,7 +1067,23 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
             .await,
     );
 
-    wire.arm(vec![forbidden("Email/set", PRIMARY)]);
+    // A discard proves the handle is still an unsent draft first: the read
+    // and the pending-submission query, then the guarded destroy.
+    wire.arm(vec![
+        ok(
+            "Email/get",
+            PRIMARY,
+            json!({"state": "s1", "list": [{"id": "d1", "keywords": {"$draft": true}}],
+                "notFound": []}),
+        ),
+        ok(
+            "EmailSubmission/query",
+            PRIMARY,
+            json!({"queryState": "q1", "canCalculateChanges": false, "position": 0,
+                "ids": []}),
+        ),
+        forbidden("Email/set", PRIMARY),
+    ]);
     report.judge(
         "draft_discard",
         wire,
@@ -1750,16 +1766,38 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
     );
     report.finish();
 
-    wire.arm(Vec::new());
-    let error = account
+    // A send queued before the window closed is still cancellable: cancel
+    // needs only the owner's Submission, never a window.
+    wire.arm(vec![ok(
+        "EmailSubmission/set",
+        PRIMARY,
+        json!({"oldState": "s0", "newState": "s1", "updated": {"sub-1": null}}),
+    )]);
+    account
         .cancel_scheduled_send(bifrost_types::ScheduledSendHandle(
             crate::sync::foreign::encode_object(PRIMARY, "sub-1"),
         ))
         .await
-        .expect_err("scheduling is off");
+        .expect("cancel does not depend on the scheduling window");
+    let (seen, problems) = wire.take();
+    assert!(
+        seen.len() == 1 && problems.is_empty(),
+        "{seen:?} {problems:?}"
+    );
+    // Reschedule is bounded by the owner's own window, which is closed.
+    wire.arm(Vec::new());
+    let error = account
+        .reschedule_send(
+            bifrost_types::ScheduledSendHandle(crate::sync::foreign::encode_object(
+                PRIMARY, "sub-1",
+            )),
+            far_future().0,
+        )
+        .await
+        .expect_err("the owner's window is closed");
     assert_eq!(
-        error.kind(),
-        &AccountErrorKind::Unsupported(bifrost_types::AccountOperation::CancelScheduledSend)
+        error.unsupported_reason(),
+        Some(bifrost_types::UnsupportedReason::ScheduledSendUnavailable)
     );
     let (at, _) = far_future();
     let error = account

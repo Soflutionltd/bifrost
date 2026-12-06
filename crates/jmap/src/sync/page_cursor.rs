@@ -16,9 +16,10 @@
 //!
 //! Anchored payloads carry their query method and a JSON
 //! `[anchor, queryState, criteria]` triple, where `criteria` is the
-//! [`walk_criteria`] digest of what the walk selects. Retired payloads
-//! (including the `pim-3` pair without criteria) restart the caller-owned
-//! walk.
+//! [`walk_criteria`] digest of what the walk selects. Mail search payloads
+//! (`search-4`) carry the same digest over the built `Email/query` filter and
+//! `collapseThreads`. Retired payloads (including the `pim-3` pair and the
+//! `search-3` position without criteria) restart the caller-owned walk.
 
 // The anchored half serves only the PIM families; a mail-only build keeps
 // the search codec and leaves the rest unused.
@@ -49,6 +50,8 @@ enum CursorPayload {
         criteria: String,
     },
     Search {
+        /// [`walk_criteria`] of the search that minted the cursor.
+        criteria: String,
         position: u64,
         query_state: String,
     },
@@ -67,9 +70,10 @@ impl CursorPayload {
                 serde_json::to_string(&(anchor, query_state, criteria))?
             )),
             Self::Search {
+                criteria,
                 position,
                 query_state,
-            } => Ok(format!("search-3:{position}:{query_state}")),
+            } => Ok(format!("search-4:{criteria}:{position}:{query_state}")),
         }
     }
 
@@ -89,11 +93,16 @@ impl CursorPayload {
                     criteria,
                 });
             }
-        } else if let Some(payload) = text.strip_prefix("search-3:")
-            && let Some((position, query_state)) = payload.split_once(':')
+        } else if let Some(payload) = text.strip_prefix("search-4:")
+            && let Some((criteria, rest)) = payload.split_once(':')
+            && !criteria.is_empty()
+            && let Some((position, query_state)) = rest.split_once(':')
             && let Ok(position) = position.parse::<u64>()
         {
+            // The digest is hex and the position decimal, so the first two
+            // colons are theirs; the opaque `queryState` keeps any it holds.
             return Ok(Self::Search {
+                criteria: criteria.to_owned(),
                 position,
                 query_state: query_state.to_owned(),
             });
@@ -106,8 +115,26 @@ impl CursorPayload {
     }
 }
 
-pub(super) fn encode_search(position: u64, query_state: &str, owner: Option<&str>) -> Vec<u8> {
+/// A decoded mail search cursor: the position, the pinned `queryState`, and
+/// the [`walk_criteria`] digest of the search that minted it. The caller
+/// compares the digest against the search it is about to run
+/// ([`check_search_criteria`]) once the filter is built, after this decode
+/// has already settled format, owner and tag.
+#[derive(Debug)]
+pub(super) struct DecodedSearch {
+    pub(super) position: u64,
+    pub(super) query_state: String,
+    pub(super) criteria: String,
+}
+
+pub(super) fn encode_search(
+    position: u64,
+    query_state: &str,
+    criteria: &str,
+    owner: Option<&str>,
+) -> Vec<u8> {
     let payload = CursorPayload::Search {
+        criteria: criteria.to_owned(),
         position,
         query_state: query_state.to_owned(),
     }
@@ -123,9 +150,9 @@ pub(super) fn decode_search(
     cursor: Option<&[u8]>,
     owner: Option<&str>,
     operation: AccountOperation,
-) -> Result<(u64, Option<String>), AccountError> {
+) -> Result<Option<DecodedSearch>, AccountError> {
     let Some(bytes) = cursor else {
-        return Ok((0, None));
+        return Ok(None);
     };
     let text =
         std::str::from_utf8(bytes).map_err(|error| cursor_error(operation, error.to_string()))?;
@@ -142,13 +169,40 @@ pub(super) fn decode_search(
     }
     match CursorPayload::decode(payload, operation)? {
         CursorPayload::Search {
+            criteria,
             position,
             query_state,
-        } => Ok((position, Some(query_state))),
+        } => Ok(Some(DecodedSearch {
+            position,
+            query_state,
+            criteria,
+        })),
         CursorPayload::Anchored { .. } => Err(cursor_error(
             operation,
             "search page cursor has an anchored payload".into(),
         )),
+    }
+}
+
+/// Refuse a search cursor minted by a search with other criteria.
+///
+/// The owner and `queryState` pins do not tell two searches in one account
+/// apart: a server may number query states from one counter, so a cursor
+/// from search A would page search B by A's offsets and skip or repeat hits.
+/// An Outlook user who changes the search expects it to start over, so the
+/// refusal is the same restart-paging signal a retired cursor gets.
+pub(super) fn check_search_criteria(
+    minted: &str,
+    criteria: &str,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    if minted == criteria {
+        Ok(())
+    } else {
+        Err(cursor_error(
+            operation,
+            "search page cursor was minted by a search with other criteria".into(),
+        ))
     }
 }
 
@@ -611,19 +665,32 @@ mod tests {
     fn shared_codec_preserves_search_bytes_and_rejects_cross_codec_payloads() {
         let op = AccountOperation::Search;
         for owner in [None, Some("shared")] {
-            let encoded = encode_search(42, "q:1", owner);
+            let encoded = encode_search(42, "q:1", "c0ffee", owner);
             let expected = match owner {
-                Some(owner) => super::super::foreign::encode_object(owner, "search-3:42:q:1"),
-                None => "search-3:42:q:1".to_owned(),
+                Some(owner) => {
+                    super::super::foreign::encode_object(owner, "search-4:c0ffee:42:q:1")
+                }
+                None => "search-4:c0ffee:42:q:1".to_owned(),
             };
             assert_eq!(encoded, expected.into_bytes());
+            let decoded = decode_search(Some(&encoded), owner, op)
+                .unwrap()
+                .expect("a cursor was supplied");
             assert_eq!(
-                decode_search(Some(&encoded), owner, op).unwrap(),
-                (42, Some("q:1".into()))
+                (
+                    decoded.position,
+                    decoded.query_state.as_str(),
+                    decoded.criteria.as_str()
+                ),
+                (42, "q:1", "c0ffee")
             );
         }
         for bytes in [
-            b"search-3:-1:q".as_slice(),
+            b"search-4:c0ffee:-1:q".as_slice(),
+            // Retired: the positional payload that bound no criteria.
+            b"search-3:42:q",
+            // No digest.
+            b"search-4::42:q",
             b"2:[\"a\",\"q\"]",
             b"7",
             &[0xff],
@@ -634,7 +701,18 @@ mod tests {
             assert_eq!(error.kind(), expected.kind());
             assert_eq!(error.recovery(), expected.recovery());
         }
-        assert!(decode(Some(b"search-3:42:q".to_vec().into())).is_err());
+        assert!(decode(Some(b"search-4:c0ffee:42:q".to_vec().into())).is_err());
+    }
+
+    #[test]
+    fn a_search_cursor_from_other_criteria_restarts_paging() {
+        let op = AccountOperation::Search;
+        check_search_criteria("a", "a", op).expect("same search resumes");
+        let error = check_search_criteria("a", "b", op).expect_err("another search restarts");
+        let expected =
+            AccountError::invalid_page_cursor(op, bifrost_types::Protocol::Jmap, "invalid");
+        assert_eq!(error.kind(), expected.kind());
+        assert_eq!(error.recovery(), expected.recovery());
     }
 
     #[test]

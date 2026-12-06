@@ -100,11 +100,59 @@ pub enum SubmissionRef {
     Message(ObjectId),
     /// A pending scheduled send (JMAP, Graph).
     Scheduled(ScheduledSendHandle),
+    /// A scheduled send the server accepted without naming it, so there is
+    /// no handle to cancel or reschedule it through: JMAP's acknowledged
+    /// `EmailSubmission` create with no usable id. The message is queued and
+    /// will go out; an enterprise user expects to see it as scheduled, not
+    /// as a failed send that invites a duplicate. The token correlates only;
+    /// `scheduled_sends_list` may surface the pending send with a handle.
+    ScheduledUnidentified(CorrelationToken),
     /// No addressable object: IMAP without an APPENDUID-identified Sent copy,
     /// Graph's immediate sends, JMAP's Email once its `save_to_sent = false`
     /// destroy applied or the server answered it `notFound`, and Gmail's
     /// acknowledged sends with an empty message id.
     Correlation(CorrelationToken),
+}
+
+/// One pending scheduled send, as `Account::scheduled_sends_list` reports it.
+///
+/// Pending means the provider has not reported the send as delivered or
+/// withdrawn (JMAP `undoStatus: pending`, which RFC 8621 defines as "may be
+/// possible to cancel"), not that its release time lies ahead nor that a
+/// cancel will succeed: a send due a moment ago, or an immediate send the
+/// relay is still handing off, is listed, and its cancel may be refused. A
+/// consumer never hides a send the user might still stop; `send_at` tells
+/// a scheduled send from one already due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScheduledSend {
+    /// The handle `cancel_scheduled_send` and `reschedule_send` accept,
+    /// owner-qualified like every handle the account mints.
+    pub handle: ScheduledSendHandle,
+    /// The message the provider reports the send was made from. It is the
+    /// provider's reference, not a promise the message can be opened: it may
+    /// name a message since destroyed (a JMAP schedule queued with no Sent
+    /// copy) or one this account cannot read. `None` when the provider names
+    /// none.
+    pub message: Option<ObjectId>,
+    /// When the send is due, at the precision the provider reports (whole
+    /// seconds on JMAP). `None` when the provider gives no release time.
+    pub send_at: Option<std::time::SystemTime>,
+}
+
+impl ScheduledSend {
+    #[must_use]
+    pub fn new(
+        handle: ScheduledSendHandle,
+        message: Option<ObjectId>,
+        send_at: Option<std::time::SystemTime>,
+    ) -> Self {
+        Self {
+            handle,
+            message,
+            send_at,
+        }
+    }
 }
 
 /// A single named recipient. `name` is `None` when only the address
@@ -260,6 +308,15 @@ pub struct SendRequest {
     /// `Unsupported(Send)` rather than silently sent now. `t` is an
     /// absolute wall-clock instant; the provider boundary validates it
     /// is in the future and within the provider's max-delay window.
+    ///
+    /// Known before queueing: on JMAP, `Some(t)` together with
+    /// `save_to_sent = Some(false)` queues a send that can be cancelled but
+    /// not rescheduled. The server removes the message once it accepts the
+    /// submission, and a JMAP server keeps no other copy to resubmit at a
+    /// new time, so `reschedule_send` refuses it `Unsupported(RescheduleSend)`
+    /// while it still goes out as scheduled. A caller that wants to offer
+    /// "move send time" keeps the Sent copy. (If the removal itself was
+    /// refused or not confirmed, the receipt's `staging` says so.)
     pub scheduled: Option<std::time::SystemTime>,
     /// Send-as / send-on-behalf-of a shared or delegate mailbox.
     /// `None` is an ordinary personal send. See `SendAs`.

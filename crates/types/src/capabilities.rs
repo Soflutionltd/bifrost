@@ -367,17 +367,24 @@ pub struct PimMethodSupport {
     pub draft_send: bool => [DraftSend],
     /// Native server-side scheduled send (JMAP `maxDelayedSend > 0`,
     /// Graph `PidTagDeferredSendTime`, IMAP relay FUTURERELEASE). Gates
-    /// `SendRequest::scheduled`, `cancel_scheduled_send`, and
-    /// `reschedule_send`. `false` -> a scheduled request is rejected
-    /// `Unsupported(Send)` and the two primitives return `Unsupported`.
-    pub scheduled_send: bool => [CancelScheduledSend, RescheduleSend],
+    /// `SendRequest::scheduled`: `false` -> a scheduled request is rejected
+    /// `Unsupported(Send)`.
+    ///
+    /// It does not gate the doors that act on a send already queued
+    /// (`cancel_scheduled_send`, `reschedule_send`, `scheduled_sends_list`):
+    /// those answer for the account that queued it, which need not be the
+    /// one this flag describes, and an Outlook user whose scheduling was
+    /// turned off after queueing still expects to cancel. They have no flag
+    /// here; a provider with no scheduled-send model refuses them
+    /// `Unsupported`, and the shared `gate` helper refuses them too, so call
+    /// the doors directly.
+    pub scheduled_send: bool => [],
     /// `draft_send` honours its `scheduled` argument (Graph, by stamping
     /// `PidTagDeferredSendTime` on the existing draft). `false` -> a
     /// `Some(..)` schedule on `draft_send` returns `Unsupported(DraftSend)`
     /// and nothing is sent; a `None` draft send is unaffected. Separate from
-    /// `scheduled_send`, which covers `SendRequest::scheduled` and the
-    /// cancel/reschedule doors: JMAP schedules a structured send but not an
-    /// existing draft.
+    /// `scheduled_send`, which covers `SendRequest::scheduled`; neither gates
+    /// the cancel/reschedule doors.
     pub scheduled_draft_send: bool => [],
     /// Native send-as / send-on-behalf-of routing for a shared or
     /// delegate mailbox (Microsoft Graph: route the draft-create-and-send
@@ -816,13 +823,10 @@ mod gate_tests {
             ..PimMethodSupport::default()
         };
         for operation in [
+            AccountOperation::Send,
+            // Doors over a queued send answer for its owner, never the flag.
             AccountOperation::CancelScheduledSend,
             AccountOperation::RescheduleSend,
-        ] {
-            assert!(caps.gate(operation, Protocol::Jmap).is_ok());
-        }
-        for operation in [
-            AccountOperation::Send,
             AccountOperation::DirectorySearch,
             AccountOperation::Close,
         ] {

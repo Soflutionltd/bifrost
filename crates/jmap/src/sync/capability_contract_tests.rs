@@ -502,24 +502,10 @@ async fn every_false_pim_flag_refuses_without_touching_the_wire() {
         AccountOperation::DraftSend,
         account.draft_send(DraftHandle("d1".to_string()), None, None, None)
     );
-    // `scheduled_send` gates two primitives outright (it also gates
-    // `SendRequest::scheduled`, which is a request-field rejection this file
-    // does not model).
-    refuses!(
-        caps,
-        scheduled_send,
-        AccountOperation::CancelScheduledSend,
-        account.cancel_scheduled_send(bifrost_types::ScheduledSendHandle("s1".to_string()))
-    );
-    refuses!(
-        caps,
-        scheduled_send,
-        AccountOperation::RescheduleSend,
-        account.reschedule_send(
-            bifrost_types::ScheduledSendHandle("s1".to_string()),
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4_000_000_000),
-        )
-    );
+    // `scheduled_send` gates only `SendRequest::scheduled`, a request-field
+    // rejection this file does not model. Cancel and reschedule answer for
+    // the handle's owner whatever the flag says; their routing is pinned in
+    // `capability_true_direction_tests.rs`.
 
     // Search.
     refuses!(

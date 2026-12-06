@@ -2603,6 +2603,7 @@ mod directory_guard_contract_tests {
             AccountOperation::EventAutocomplete,
             AccountOperation::Close,
             AccountOperation::Expunge,
+            AccountOperation::ScheduledSendsList,
         ];
         let source = include_str!("../../types/src/error/scope.rs");
         let declared = source

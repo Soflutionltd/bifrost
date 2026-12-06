@@ -734,6 +734,7 @@ const OPERATIONS: &[AccountOperation] = &[
     AccountOperation::EventAutocomplete,
     AccountOperation::Close,
     AccountOperation::Expunge,
+    AccountOperation::ScheduledSendsList,
 ];
 
 /// Stable operation tag in the ledger vocabulary.

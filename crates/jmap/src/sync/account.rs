@@ -287,52 +287,58 @@ impl JmapAccount {
         let Some(owner) = super::foreign::JmapRef::parse(&handle.0).owner.account() else {
             return Err(not_found());
         };
+        self.submission_owner(owner).ok_or_else(not_found)
+    }
+
+    /// The Submission account `owner` names, if this session can still
+    /// reach it with Submission: the one rule every door over a queued send
+    /// routes by, and the one the listing enumerates owners by.
+    fn submission_owner(&self, owner: &str) -> Option<SubmissionAccount> {
+        // The live session decides whether the owner still serves
+        // Submission: a slot cached at open time can outlive a session
+        // refresh that withdrew it, and must not carry the id to the wire.
+        self.client
+            .session()
+            .account(owner)
+            .and_then(|account| account.submission_capabilities())?;
         if let Some(family) = self
             .registry
             .family(&self.registry.families.submission)
             .filter(|slot| slot.id_str() == owner)
         {
-            return Ok(family.clone());
+            return Some(family.clone());
         }
         // A Mail slot of the owner keeps its observation cell; an owner
         // serving Submission without Mail gets a handle of its own.
         if let Some(slot) = self.registry.route_account(owner).reachable() {
-            return slot
-                .view::<crate::core::capability::Submission>()
-                .map_err(|_| not_found());
+            return slot.view::<crate::core::capability::Submission>().ok();
         }
         self.client
             .account::<crate::core::capability::Submission>(crate::core::id::AccountId::new(owner))
             .map(|account| super::registry::Slot::from_mail(account, self.registry.primary.limits))
-            .map_err(|_| not_found())
+            .ok()
     }
 
-    /// The `scheduled_send` capability gate: a Submission family with a
-    /// non-zero window. Every door the flag advertises refuses when it is
-    /// off, before any handle is read.
-    fn scheduled_send_available(&self, operation: AccountOperation) -> Result<(), AccountError> {
-        if self.registry.families.submission.is_some()
-            && self.registry.families.max_delayed_send != 0
-        {
-            return Ok(());
-        }
-        Err(super::error::unsupported_error(
-            operation,
-            None,
-            bifrost_types::UnsupportedReason::ScheduledSendUnavailable,
-            "JMAP scheduled send not available",
-        ))
+    /// Every account this session can reach with Submission, each once, in
+    /// a stable order: the owners a pending send can live in.
+    fn submission_owners(&self) -> Vec<SubmissionAccount> {
+        let session = self.client.session();
+        let mut owners: Vec<&str> = session
+            .accounts()
+            .map(crate::core::id::AccountId::as_str)
+            .collect();
+        owners.sort_unstable();
+        owners.dedup();
+        owners
+            .into_iter()
+            .filter_map(|owner| self.submission_owner(owner))
+            .collect()
     }
 
-    /// The `maxDelayedSend` window of one Submission account.
+    /// The `maxDelayedSend` window of one Submission account, read from the
+    /// live session for every owner alike, so a window changed since open
+    /// applies to the primary as it does to any other owner.
     fn max_delayed_send_of(&self, account: &str) -> usize {
-        if self
-            .registry
-            .family(&self.registry.families.submission)
-            .is_some_and(|slot| slot.id_str() == account)
-        {
-            return self.registry.families.max_delayed_send;
-        }
         self.client
             .session()
             .account(account)
@@ -1212,7 +1218,12 @@ impl Account for JmapAccount {
 
     fn draft_discard(&self, draft: DraftHandle) -> AccountFuture<Result<(), AccountError>> {
         match self.mail_for_draft(&draft, AccountOperation::DraftDiscard) {
-            Ok(account) => pim::draft_discard(account, draft),
+            Ok(account) => {
+                // The pending-submission check reads the draft's own
+                // account, as `draft_update` does.
+                let submission = account.view::<crate::core::capability::Submission>().ok();
+                pim::draft_discard(account, submission, draft)
+            }
             Err(error) => refused(error),
         }
     }
@@ -1276,12 +1287,12 @@ impl Account for JmapAccount {
         &self,
         handle: bifrost_types::ScheduledSendHandle,
     ) -> AccountFuture<Result<(), AccountError>> {
-        // The advertised `scheduled_send` flag gates the door first, as every
-        // capability flag does; then the submission id goes to the owner's
-        // Submission account that minted it.
-        if let Err(error) = self.scheduled_send_available(AccountOperation::CancelScheduledSend) {
-            return refused(error);
-        }
+        // Not gated by `scheduled_send`: that flag describes scheduling a new
+        // send through this session's Submission primary, while a handle
+        // names a send already queued in its owner. An Outlook user whose
+        // scheduling window was turned off after queueing still expects to
+        // cancel the pending send, and cancelling needs no window, only the
+        // owner's Submission, which the routing below checks.
         match self.submission_for_handle(&handle, AccountOperation::CancelScheduledSend) {
             Ok(submission) => pim::cancel_scheduled_send(submission, handle),
             Err(error) => refused(error),
@@ -1293,12 +1304,10 @@ impl Account for JmapAccount {
         handle: bifrost_types::ScheduledSendHandle,
         scheduled: std::time::SystemTime,
     ) -> AccountFuture<Result<bifrost_types::ScheduledSendHandle, AccountError>> {
-        // The advertised flag first; then the cancel + recreate both target
-        // the handle's owner, and the replacement is bounded by that owner's
-        // own delay window.
-        if let Err(error) = self.scheduled_send_available(AccountOperation::RescheduleSend) {
-            return refused(error);
-        }
+        // The cancel + recreate both target the handle's owner, and the
+        // replacement is bounded by that owner's own delay window, which is
+        // the only window that matters: the session-wide `scheduled_send`
+        // flag reads the Submission primary, which need not be the owner.
         let submission = match self.submission_for_handle(&handle, AccountOperation::RescheduleSend)
         {
             Ok(submission) => submission,
@@ -1314,6 +1323,16 @@ impl Account for JmapAccount {
             ));
         }
         pim::reschedule_send(submission, max_delayed_send, handle, scheduled)
+    }
+
+    fn scheduled_sends_list(
+        &self,
+    ) -> AccountFuture<Result<bifrost_types::Page<bifrost_types::ScheduledSend>, AccountError>>
+    {
+        // Every owner a handle could route to, by the same rule: a send
+        // queued from a shared account's draft, or under a primary that has
+        // since changed, is listed with the handle that reaches it.
+        pim::scheduled_sends_list(self.submission_owners())
     }
 
     fn search(

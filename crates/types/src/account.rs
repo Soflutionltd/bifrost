@@ -1193,8 +1193,11 @@ pub trait Account: Send + Sync {
     /// provider has no scheduled-send model, and `NotFound` /
     /// `ConcurrencyConflict` where the send already left the queue.
     ///
-    /// Gated by `capabilities().pim_methods.scheduled_send`; a
-    /// `false` flag means this returns `Unsupported`.
+    /// Not gated by `capabilities().pim_methods.scheduled_send`, which
+    /// describes scheduling new sends: a handle is answered by the account
+    /// that queued it, so a send queued before scheduling was turned off
+    /// can still be cancelled. A provider may still refuse `Unsupported`
+    /// where it can never mint a handle.
     #[admission(CancelScheduledSend)]
     fn cancel_scheduled_send(
         &self,
@@ -1207,14 +1210,39 @@ pub trait Account: Send + Sync {
     /// `SendRequest::scheduled` is. Returns the (possibly new) handle of
     /// the rescheduled submission; the old one may no longer be valid.
     ///
-    /// Gated by `capabilities().pim_methods.scheduled_send`; a
-    /// `false` flag means this returns `Unsupported`.
+    /// Not gated by `capabilities().pim_methods.scheduled_send`: the
+    /// replacement is bounded by the scheduling window of the account that
+    /// queued the send, which refuses `Unsupported` when that window is
+    /// closed.
     #[admission(RescheduleSend)]
     fn reschedule_send(
         &self,
         handle: crate::ScheduledSendHandle,
         scheduled: std::time::SystemTime,
     ) -> AccountFuture<Result<crate::ScheduledSendHandle, AccountError>>;
+
+    /// List the sends this account still holds queued, each with the handle
+    /// `cancel_scheduled_send` and `reschedule_send` accept.
+    ///
+    /// This is how a consumer finds a pending send it holds no handle for
+    /// (one queued by another client, or whose stored handle a provider's
+    /// id change retired) and re-keys it: an Outlook user expects the outbox
+    /// to show every scheduled message, wherever it was queued.
+    ///
+    /// The page is the whole listing (`next_cursor` is `None`). An owner
+    /// whose queue could not be read is a `skipped_scopes` entry, so a
+    /// consumer never clears its view of sends it did not see; `Err` means
+    /// nothing could be read. Unflagged, like `send_raw_message`: a provider
+    /// with no listing returns `Unsupported(ScheduledSendsList)`, which is
+    /// the default.
+    #[admission(ScheduledSendsList)]
+    fn scheduled_sends_list(
+        &self,
+    ) -> AccountFuture<Result<Page<crate::ScheduledSend>, AccountError>> {
+        let error =
+            AccountError::unsupported(AccountOperation::ScheduledSendsList, self.protocol());
+        Box::pin(async move { Err(error) })
+    }
 
     // ------------------------------------------------------------
     // Search primitives (S1-W1)

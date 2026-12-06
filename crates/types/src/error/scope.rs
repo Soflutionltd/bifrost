@@ -314,6 +314,8 @@ pub enum AccountOperation {
     EventAutocomplete,
     Close,
     Expunge,
+    /// `Account::scheduled_sends_list`.
+    ScheduledSendsList,
 }
 
 impl AccountOperation {
@@ -410,7 +412,8 @@ impl AccountOperation {
             | Self::EventSearch
             | Self::EventAutocomplete
             | Self::Close
-            | Self::Expunge => false,
+            | Self::Expunge
+            | Self::ScheduledSendsList => false,
         }
     }
 
@@ -535,6 +538,7 @@ impl AccountOperation {
             | Self::EventUpdate
             | Self::EventSearch
             | Self::EventAutocomplete
+            | Self::ScheduledSendsList
             | Self::Close => false,
         }
     }
@@ -747,6 +751,7 @@ impl AccountOperation {
             Self::EventAutocomplete => 80,
             Self::Close => 81,
             Self::Expunge => 82,
+            Self::ScheduledSendsList => 83,
         }
     }
 }

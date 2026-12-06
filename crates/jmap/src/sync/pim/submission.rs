@@ -506,6 +506,31 @@ fn submitted_email_ref(
     }
 }
 
+/// The receipt id of a scheduled JMAP send whose submission create the
+/// server correlated and acknowledged: its handle, or, when the answer names
+/// no usable id, `ScheduledUnidentified` over the submitted Email's id.
+///
+/// An acknowledged create is a queued send. Reporting it as an error would
+/// read as a failed send and invite a duplicate, and would drop the Sent
+/// copy and staging outcome the receipt carries; an enterprise user expects
+/// to see the message as scheduled, and only loses the handle to cancel it
+/// through this receipt.
+fn scheduled_ref(
+    submission: &crate::email_submission::EmailSubmission,
+    email: &ObjectId,
+    public: impl Fn(&str) -> String,
+    op: AccountOperation,
+) -> bifrost_types::SubmissionRef {
+    match require_created_submission_id(submission, op) {
+        Ok(id) => bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(
+            public(id.as_str()),
+        )),
+        Err(_) => bifrost_types::SubmissionRef::ScheduledUnidentified(
+            bifrost_types::CorrelationToken(email.0.clone()),
+        ),
+    }
+}
+
 /// The `SentCopy` a JMAP send reports from its implicit `Email/set`, and the
 /// submitted Email when that step was refused or not confirmed.
 /// `public_id` is the email id as the consumer addresses it (foreign-encoded
@@ -517,12 +542,16 @@ fn implicit_sent_copy(
     outcome: ImplicitOutcome,
     on_success: OnSuccess,
     public_id: ObjectId,
+    scheduled: bool,
 ) -> (bifrost_types::SentCopy, Option<bifrost_types::StagingEmail>) {
     use bifrost_types::{SentCopy, SentCopyNotFiled, StagingAction, StagingEmail, StagingOutcome};
+    // A scheduled message has not gone out yet; telling the user it was
+    // sent would be false until its release time.
+    let done = if scheduled { "scheduled" } else { "sent" };
     let warning = |error: &crate::Error, what: &str| {
         bifrost_types::Warning::user_safe(
             bifrost_types::WarningKind::OperatorAttentionNeeded,
-            format!("Message sent, but {what}."),
+            format!("Message {done}, but {what}."),
         )
         .with_protocol_detail(bifrost_types::DiagnosticText::support_only(
             error.to_string(),
@@ -887,11 +916,7 @@ pub(crate) fn send_message(
         // cancel/reschedule (scheduled send-as is refused upstream, so this
         // arm is primary-only). An immediate send returns the Email.
         let id = if scheduled.is_some() {
-            let submission_id = require_created_submission_id(&submission, AccountOperation::Send)
-                .map_err(|error| acknowledged_send_error(error, Some(&public_email_id), None))?;
-            bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(public(
-                submission_id.as_str(),
-            )))
+            scheduled_ref(&submission, &public_object, public, AccountOperation::Send)
         } else {
             submitted_email_ref(implicit.as_ref(), on_success, &public_object)
         };
@@ -899,6 +924,7 @@ pub(crate) fn send_message(
             implicit.expect("the implicit outcome is read whenever the email id is"),
             on_success,
             public_object,
+            scheduled.is_some(),
         );
         // deliveryStatus is asynchronous delivery evidence, not the SMTP
         // acceptance transcript for this submission. Even delivered=no can
@@ -1131,6 +1157,7 @@ pub(crate) fn send_raw_message(
             implicit.expect("the implicit outcome is read whenever the email id is"),
             on_success,
             email,
+            false,
         );
         // deliveryStatus is asynchronous delivery evidence, not the SMTP
         // acceptance transcript for this submission. Even delivered=no can
@@ -1367,24 +1394,17 @@ pub(crate) fn draft_send(
         }
         let email = ObjectId(public_email);
         let id = if scheduled.is_some() {
-            let id = require_created_submission_id(&submission, AccountOperation::DraftSend)
-                .map_err(|error| {
-                    let mut record =
-                        PartialCommitBuilder::new(PrimaryLeg::effectless(StepTargets::unknown()));
-                    record.committed(
-                        StepEffect::Submitted,
-                        submission_targets(None),
-                        StepReplay::Blocking,
-                    );
-                    finish_partial(error, record)
-                })?;
-            bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(
-                mail.public_id(id.as_str()),
-            ))
+            scheduled_ref(
+                &submission,
+                &email,
+                |native| mail.public_id(native),
+                AccountOperation::DraftSend,
+            )
         } else {
             submitted_email_ref(Some(&implicit), OnSuccess::File, &email)
         };
-        let (sent_copy, staging) = implicit_sent_copy(implicit, OnSuccess::File, email);
+        let (sent_copy, staging) =
+            implicit_sent_copy(implicit, OnSuccess::File, email, scheduled.is_some());
         // deliveryStatus is asynchronous delivery evidence, not the SMTP
         // acceptance transcript for this submission. Even delivered=no can
         // describe a later bounce after acceptance. An Outlook user must not
@@ -1474,8 +1494,10 @@ pub(crate) fn cancel_scheduled_send(
         set.update(submission_id.clone())
             .undo_status(UndoStatus::Canceled);
         let mut batch = submission_account.build();
+        // Checked against the request's own session snapshot, so a refresh
+        // that withdrew Submission after routing still keeps it off the wire.
         let handle_ref = batch
-            .call(set)
+            .call_as(set)
             .map_err(to_acct_err(AccountOperation::CancelScheduledSend))?;
         let mut response = batch
             .send()

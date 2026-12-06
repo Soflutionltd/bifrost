@@ -98,8 +98,8 @@ pub use filter::{
 pub use compose::{
     Address, AttachmentHandle, AttachmentInline, CorrelationToken, DraftDiscardFailure,
     DraftHandle, DraftPatch, DraftUpdated, IdentityId, OriginalDraft, RecipientNotAccepted,
-    RecipientOutcome, ScheduledSendHandle, SendAs, SendReceipt, SendRequest, SentCopy,
-    SentCopyNotFiled, StagingAction, StagingEmail, StagingOutcome, SubmissionRef,
+    RecipientOutcome, ScheduledSend, ScheduledSendHandle, SendAs, SendReceipt, SendRequest,
+    SentCopy, SentCopyNotFiled, StagingAction, StagingEmail, StagingOutcome, SubmissionRef,
     validate_scheduled,
 };
 
