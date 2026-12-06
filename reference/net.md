@@ -647,8 +647,8 @@ unreplayable request. Authentication refresh keeps its separate budget; 429
 must still be selected by the retry policy. A generic 5xx acknowledges a response, but
 does not prove refusal (501 is an explicit unsupported-method refusal): it can follow a committed write. The response is drained
 and observed before the gate, preserving diagnostics, holds and Retry-After.
-An allowed retry refunds its quota slot; a policy-stopped attempt neither waits
-nor refunds for a retry that never happens.
+An allowed status retry refunds its quota slot except on 429. A policy-stopped
+attempt neither waits nor refunds for a retry that never happens.
 
 An unreplayable terminal transport failure past Unsent, or an ambiguous
 retryable status, carries `AttemptHistory` with a `MayHaveCommitted` ledger verdict,
@@ -676,18 +676,18 @@ for retry-vs-give-up decisions).
 `policy.statuses` is the additive retry set on top of unconditional
 5xx; explicitly documented to avoid double-counting.
 
-The rate-limit slot is **refunded on every retried failure**, not
-just 429-with-Retry-After. A policy-stopped attempt is not refunded.
-Allowed 5xx retries do not burn quota for work
-the server didn't perform.
+A 429 keeps its rate-limit debit, so a throttled request cannot return
+quota to sibling work. The bucket continues its normal refill schedule.
+Other retried statuses still refund their debit, and a policy-stopped
+status does not refund.
 
 Each acquired slot is held by an armed guard until a response arrives. The debit
 carries the bucket generation returned by `acquire_generation`; both guard-drop
 and acknowledged-response refunds require that generation, so detach and reopen
 cannot credit the replacement bucket.
 Dropping or cancelling the request future before server
-acknowledgement refunds the slot automatically. Response-backed retry
-and redirect paths retain their explicit refund rules.
+acknowledgement refunds the slot automatically. Authentication refresh and
+redirect paths also have explicit refund rules.
 
 ## OAuth single-flight (`OAuthRefresher`)
 

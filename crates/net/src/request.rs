@@ -1614,7 +1614,11 @@ pub(crate) async fn send_streaming_inner(
                                 .min(policy.honor_retry_after_cap)
                         })
                         .unwrap_or_else(|| backoff_for(&policy, attempt));
-                    if let Some(debit) = rate_debit.as_ref() {
+                    // A throttled attempt must keep its debit so sibling
+                    // requests cannot spend the quota it just used.
+                    if status != StatusCode::TOO_MANY_REQUESTS
+                        && let Some(debit) = rate_debit.as_ref()
+                    {
                         debit.refund_acknowledged();
                     }
                     let slept = deadline.sleep(wait).await;
@@ -5407,7 +5411,19 @@ mod tests {
             },
             canned(StatusCode::OK, b"ok"),
         ]);
-        let account = scripted_account(&script, NetConfig::default(), Vec::new(), two_attempts());
+        let account = scripted_account(
+            &script,
+            NetConfig::default(),
+            vec![RateLimit {
+                host: "replay.test".to_string(),
+                quota_scope: crate::QuotaScope::HostOnly,
+                quota_per_second: 1.0,
+                cost_default: 1,
+                burst: 1,
+            }],
+            two_attempts(),
+        );
+        let started = tokio::time::Instant::now();
         account
             .post("https://replay.test/action")
             .replay(ReplayPolicy::Never)
@@ -5415,6 +5431,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(script.requests().len(), 2);
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "the retried 429 must wait for the spent quota token to refill"
+        );
         let mut headers = HeaderMap::new();
         headers.insert(RETRY_AFTER, HeaderValue::from_static("60"));
         let script = ScriptedDispatch::new([Canned::Response {
