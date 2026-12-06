@@ -413,27 +413,30 @@ async fn translate_ids(
 }
 
 /// The owner-qualified REST id of an item a move landed in a Graph mailbox,
-/// when Exchange returned one and its mailbox converts it. Anything else
-/// leaves the acknowledged move without a replacement.
-async fn mailbox_replacement(
-    account: &GraphAccount,
-    owner: Option<&str>,
-    ews: String,
-    operation: AccountOperation,
-) -> Option<ObjectId> {
-    let mut answers = translate_ids(
-        account,
-        owner,
-        vec![ews.clone()],
-        "ewsId",
-        "restId",
-        operation,
-        |_| ErrorScope::Account,
-    )
-    .await;
-    let rest = answers.remove(&ews)?.ok()?;
-    (!rest.contains(['\u{1e}', '\u{1f}']))
-        .then(|| ObjectId(super::foreign::qualify_with_owner(owner, &rest)))
+/// converted locally from the EWS id Exchange returned. Anything that is not
+/// strict standard base64 leaves the acknowledged move without a replacement.
+///
+/// The conversion is Microsoft's own client-side one (Office.js
+/// `convertToRestId`): an EWS item id and its Graph `restId` are the same
+/// bytes in two alphabets, `/` becoming `-` and `+` becoming `_`, with case,
+/// length and `=` padding kept. Graph documents `restId` as its default
+/// Outlook id format and Microsoft documents feeding `convertToRestId` output
+/// straight into Graph message URLs. It is done locally rather than through
+/// `translateExchangeIds` because the move is already acknowledged: a network
+/// await between the acknowledgment and the outcome's release would let a
+/// dropped bulk stream lose a confirmed move, and an Outlook user expects a
+/// confirmed move reported as moved. The id's provenance is the acknowledged
+/// MoveItem response into this mailbox, which is what a server-side
+/// translation would otherwise have vouched for.
+fn mailbox_replacement(owner: Option<&str>, ews: &str) -> Option<ObjectId> {
+    use base64::Engine as _;
+    // STANDARD requires canonical padding and zero unused trailing bits.
+    base64::engine::general_purpose::STANDARD
+        .decode(ews)
+        .ok()
+        .filter(|bytes| !bytes.is_empty())?;
+    let rest = ews.replace('/', "-").replace('+', "_");
+    Some(ObjectId(super::foreign::qualify_with_owner(owner, &rest)))
 }
 
 /// Refuses a move touching a public folder that carries a caller version:
@@ -540,19 +543,16 @@ pub(super) async fn submit(
             let Write::Move { landing, .. } = write else {
                 unreachable!("only a move can return a replacement");
             };
-            // The acknowledgment is fixed before the optional lookup: a
-            // failed or unusable conversion loses only the correlation. A
-            // bulk stream dropped during the lookup does lose the verdict,
-            // since verdict and replacement are one outcome; the bulk lane
-            // keeps the correlation over closing that window until the owner
-            // rules otherwise (see `chunk_events` in `mutate.rs`).
+            // Every replacement is derived without a network await, so the
+            // acknowledged verdict is decided the moment the response is read
+            // and an unusable id costs only the correlation, never the move.
             let replacement = match (landing, replacement) {
                 (_, None) => None,
                 (Landing::Public(destination), Some(native)) => {
                     Some(super::foreign::encode_public_item_id(destination, &native))
                 }
                 (Landing::Mailbox(owner), Some(native)) => {
-                    mailbox_replacement(account, owner.as_deref(), native, operation).await
+                    mailbox_replacement(owner.as_deref(), &native)
                 }
             };
             ItemOutcome::Succeeded(BatchSuccess::new(
@@ -1248,7 +1248,6 @@ mod tests {
             r#"{"id":"inbox-concrete"}"#.to_owned(),
             r#"{"value":[{"sourceId":"inbox-concrete","targetId":"ews-inbox"}]}"#.to_owned(),
             answer("MoveItem", "Success", "NoError", r#"<m:Items><t:Message><t:ItemId Id="new2"/></t:Message></m:Items>"#),
-            r#"{"value":[{"sourceId":"new2","targetId":"rest-new2"}]}"#.to_owned(),
         ].map(typed_write_reply));
         let account = typed_write_account(&script).await;
         let thread = ThreadId(encode_foreign("shared@contoso.com", "conversation").0);
@@ -1273,7 +1272,9 @@ mod tests {
             .expect("public to primary");
 
         let requests = script.requests();
-        assert_eq!(requests.len(), 9);
+        // The landed item's REST id is converted locally: no request
+        // follows the acknowledged move.
+        assert_eq!(requests.len(), 8);
         assert!(
             requests[0]
                 .url
@@ -1288,7 +1289,6 @@ mod tests {
         );
         assert!(requests[5].url.path().contains("/me/mailFolders/Inbox"));
         assert!(requests[6].url.path().contains("/me/translateExchangeIds"));
-        assert!(requests[8].url.path().contains("/me/translateExchangeIds"));
         for index in [2, 3, 4, 7] {
             assert_eq!(
                 requests[index].headers["X-PublicFolderMailbox"],
@@ -1724,7 +1724,7 @@ mod tests {
 
     /// Mixed Graph mailbox and public-folder moves: ids are translated in
     /// their own mailbox, every MoveItem rides the public side's route, and
-    /// a replacement in a mailbox is translated back or dropped, never the
+    /// a replacement in a mailbox is converted locally or dropped, never the
     /// acknowledgment.
     #[tokio::test]
     async fn mixed_moves_translate_per_mailbox_and_route_through_the_public_side() {
@@ -1760,16 +1760,19 @@ mod tests {
                 // A public source into the primary Inbox.
                 json(r#"{"id":"inbox-concrete"}"#),
                 json(r#"{"value":[{"sourceId":"inbox-concrete","targetId":"ews-inbox"}]}"#),
-                soap(ok_move("ews-new")),
-                json(r#"{"value":[{"sourceId":"ews-new","targetId":"rest-new"}]}"#),
-                // A public source into a shared folder; the replacement
-                // does not convert.
+                // The returned EWS id converts locally, so no request
+                // follows the acknowledgment.
+                soap(ok_move("AA+/AA==")),
+                // A public source into a shared folder, converted for the
+                // shared owner.
                 json(r#"{"id":"box"}"#),
                 json(r#"{"value":[{"sourceId":"box","targetId":"ews-box"}]}"#),
-                soap(ok_move("ews-new2")),
-                json(
-                    r#"{"value":[{"sourceId":"ews-new2","errorDetails":{"code":"ErrorInvalidIdMalformed"}}]}"#,
-                ),
+                soap(ok_move("AQ+/")),
+                // A returned id that is not strict base64 costs only the
+                // replacement.
+                json(r#"{"id":"inbox-concrete"}"#),
+                json(r#"{"value":[{"sourceId":"inbox-concrete","targetId":"ews-inbox"}]}"#),
+                soap(ok_move("ews-new")),
                 // The destination cannot be translated: nothing is moved.
                 json(r#"{"id":"inbox-concrete"}"#),
                 json(
@@ -1885,7 +1888,10 @@ mod tests {
 
         let public = |native: &str| encode_public_item_id(&source, native);
         let outcomes = items(collect(FolderId("inbox".into()), vec![public("p1")]).await);
-        assert_eq!(moved(&outcomes[0]), Some(ObjectId("rest-new".into())));
+        let qualify =
+            |owner, native| ObjectId(crate::account::foreign::qualify_with_owner(owner, native));
+        assert_eq!(moved(&outcomes[0]), Some(qualify(None, "AA_-AA==")));
+        assert_eq!(script.requests().len(), 7);
         let outcomes = items(
             collect(
                 encode_foreign("shared@contoso.com", "box"),
@@ -1893,6 +1899,11 @@ mod tests {
             )
             .await,
         );
+        assert_eq!(
+            moved(&outcomes[0]),
+            Some(qualify(Some("shared@contoso.com"), "AQ_-"))
+        );
+        let outcomes = items(collect(FolderId("inbox".into()), vec![public("p5")]).await);
         assert_eq!(moved(&outcomes[0]), None);
         let outcomes = items(collect(FolderId("inbox".into()), vec![public("p3")]).await);
         assert!(
@@ -1925,7 +1936,7 @@ mod tests {
         }
 
         let requests = script.requests();
-        assert_eq!(requests.len(), 17);
+        assert_eq!(requests.len(), 18);
         let body = |index: usize| {
             std::str::from_utf8(requests[index].body.as_deref().unwrap_or_default())
                 .expect("UTF-8")
@@ -1944,7 +1955,8 @@ mod tests {
             (2, "ews1", "dest", "destination@contoso.com"),
             (3, "ews2", "dest", "destination@contoso.com"),
             (6, "p1", "ews-inbox", "source@contoso.com"),
-            (10, "p2", "ews-box", "source@contoso.com"),
+            (9, "p2", "ews-box", "source@contoso.com"),
+            (12, "p5", "ews-inbox", "source@contoso.com"),
         ] {
             assert_eq!(requests[index].headers["X-AnchorMailbox"], anchor);
             assert_eq!(requests[index].headers["X-PublicFolderMailbox"], anchor);
@@ -1958,16 +1970,18 @@ mod tests {
                 "{xml}"
             );
         }
-        assert!(body(7).contains(r#""sourceIdType":"ewsId""#));
-        assert!(body(7).contains(r#""targetIdType":"restId""#));
-        assert!(url(8).contains("/users/shared%40contoso.com/mailFolders/box"));
-        assert!(url(11).ends_with("/users/shared%40contoso.com/translateExchangeIds"));
+        // No mailbox-landing move is followed by an ewsId-to-restId lookup.
+        for index in 0..requests.len() {
+            assert!(!body(index).contains(r#""targetIdType":"restId""#));
+        }
+        assert!(url(7).contains("/users/shared%40contoso.com/mailFolders/box"));
+        assert!(url(8).ends_with("/users/shared%40contoso.com/translateExchangeIds"));
         assert!(
-            body(14).contains(r#""inputIds":["m4","m5","m6"]"#),
+            body(15).contains(r#""inputIds":["m4","m5","m6"]"#),
             "{}",
-            body(14)
+            body(15)
         );
-        for index in [15, 16] {
+        for index in [16, 17] {
             assert!(body(index).contains(r#"<t:ItemId Id="ews4"/>"#));
         }
     }

@@ -280,12 +280,10 @@ fn release(
 /// still sum to the chunk's traffic.
 ///
 /// What remains is a request still in flight, whose verdict is not yet
-/// decoded and is honestly unconfirmed, and one deliberate window: an EWS
-/// move landing in a Graph mailbox translates the returned EWS id to the
-/// destination REST id after Exchange acknowledged the move, and the
-/// verdict and its replacement are one outcome. Releasing the verdict first
-/// would mean dropping the bulk lane's destination correlation, which is a
-/// capability the owner has not ruled away.
+/// decoded and is honestly unconfirmed. An EWS move landing in a Graph
+/// mailbox keeps its destination correlation without reopening that window:
+/// the returned EWS id is converted to the REST id locally, with no request
+/// between the acknowledgment and the release.
 fn chunk_events<'a>(
     account: &'a GraphAccount,
     ids: &'a [ObjectId],
